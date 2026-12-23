@@ -58,7 +58,7 @@ Typed commands (also listed by `/` menu and `/help`):
 - **Setup:** `/mouse`, `/diag`, `/help`
 - **dsh native:** `/compact`, `/permission` (bare opens a preset picker; `/permission <preset>` switches), `/plan`, `/goal`
 
-Keys: `Enter` send, `Alt+Enter`/`Ctrl+J` newline, `↑↓` history, `Ctrl+O` expand/collapse all tool output, `Alt+P` model picker, `Esc` cancel/clear, `Ctrl+C` cancel/clear/quit, `Ctrl+D` quit (when input is empty), `Ctrl+K` kill to end of line, `PgUp`/`PgDn`/`Home`/`End` scroll, `?` help on empty input. Mouse: click thinking/tool blocks to fold or expand, click the ` › ` arrow at the start of a user prompt to hide or show that whole agent turn, drag to select and copy (OSC 52), double/triple-click word/line, wheel scroll; `/mouse` releases the mouse to the terminal.
+Keys: `Enter` send, `Alt+Enter`/`Ctrl+J` newline, `↑↓` history, `Ctrl+O` expand/collapse all tool output, `Alt+P` model picker, `Esc` cancel/clear, `Ctrl+C` cancel/clear/quit, `Ctrl+D` quit (when input is empty), `Ctrl+K` kill to end of line, `PgUp`/`PgDn`/`Home`/`End` scroll, `?` help on empty input. Mouse: click thinking/tool blocks to fold or expand, click the ` › ` arrow at the start of a user prompt to hide or show that whole agent turn, drag to select and copy (OSC 52), double/triple-click word/line, wheel scroll (also while an approval prompt is open — PgUp/PgDn/Home/End scroll during any modal); `/mouse` releases the mouse to the terminal.
 
 `/status` shows the model, target/profile, version, context/tokens, session, cwd, permission preset, capabilities and warnings; `/diag` prints the full diagnostics block (server version, target, route, overlay disabled/inserted rows, bridge methods, recent child stderr with credentials redacted).
 

@@ -680,14 +680,15 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (!fullscreen || !mouseCapture) return
     const direction = wheelDirection(event.button)
     if (direction !== undefined) {
-      if (activePicker !== undefined && pickerView !== undefined) {
+      // The approval prompt keeps the transcript scrollable (wheel scrolls the buffer; Up/Down or click
+      // still choose Allow/Reject). List pickers keep wheel-for-selection.
+      if (activePicker !== undefined && pickerView !== undefined && activePicker.action !== 'approval') {
         const shown = pickerShown(activePicker)
         if (shown.length === 0) return
         const pos = Math.max(0, shown.indexOf(pickerView.index))
         const next = shown[Math.max(0, Math.min(shown.length - 1, pos + direction))]
         if (next === undefined) return
-        if (activePicker.action === 'approval') setApprovalIndex(next)
-        else setPicker({ ...activePicker, index: next })
+        setPicker({ ...activePicker, index: next })
         return
       }
       setSelection(undefined)
@@ -828,6 +829,20 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
     if (activePicker !== undefined && pickerView !== undefined) {
+      if (fullscreen) {
+        const page = Math.max(1, viewportHeight - 2)
+        if (key.pageUp) { setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) }); return }
+        if (key.pageDown) {
+          setAnchor(current => {
+            if (current === null) return null
+            const next = current + page
+            return next >= slice.maxTop ? null : next
+          })
+          return
+        }
+        if (anchor !== null && key.end) { setAnchor(null); return }
+        if (anchor !== null && key.home) { setAnchor(0); return }
+      }
       const pickerRows = effectiveRows(activePicker)
       const shown = pickerShown(activePicker)
       const move = (step: number): void => {
