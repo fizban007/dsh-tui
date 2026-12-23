@@ -33,6 +33,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
   {
     group: 'Setup',
     commands: [
+      { name: '/mouse', about: 'turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)', group: 'Setup', kind: 'local' },
       { name: '/help', about: 'commands and keys', group: 'Setup', kind: 'local' },
     ],
   },

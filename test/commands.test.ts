@@ -18,7 +18,8 @@ describe('slash commands', () => {
   })
   it('offers slash-menu matches for an unfinished token only', () => {
     expect(menuMatches('/').map(command => command.name)).toContain('/model')
-    expect(menuMatches('/mo').map(command => command.name)).toEqual(['/model'])
+    expect(menuMatches('/mo').map(command => command.name)).toEqual(['/model', '/mouse'])
+    expect(menuMatches('/mod').map(command => command.name)).toEqual(['/model'])
     expect(menuMatches('/model ')).toEqual([])
     expect(menuMatches('hello /model')).toEqual([])
   })

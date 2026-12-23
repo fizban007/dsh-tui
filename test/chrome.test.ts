@@ -53,7 +53,7 @@ describe('menu (freehand _menu)', () => {
   it('pages long matches with "N of M · ↑↓ for more"', () => {
     const lines = menuLines('/', p, 100, 0)
     expect(lines.length).toBeGreaterThan(8)
-    expect(text(lines).at(-1)).toBe('   1 of 12 · ↑↓ for more')
+    expect(text(lines).at(-1)).toBe('   1 of 13 · ↑↓ for more')
   })
   it('shows inside matches after starts-with matches', () => {
     expect(text(menuLines('/del', p, 100, 0))[0]).toContain('/model')
@@ -93,6 +93,22 @@ describe('picker (freehand picker_body)', () => {
     expect(selected).toBeDefined()
     expect(selected?.spans.every(span => span.bg === 'band')).toBe(true)
     expect(out.at(-1)).toBe(' ↑↓ move · enter select · esc cancel · type to filter')
+  })
+  it('reports which picker line belongs to which row for click handling', () => {
+    const { lines, lineRows } = pickerLines(picker, p, 100)
+    expect(lineRows.length).toBe(lines.length)
+    const firstRow = lineRows.indexOf(0)
+    const secondRow = lineRows.indexOf(1)
+    expect(firstRow).toBeGreaterThan(0)
+    expect(secondRow).toBeGreaterThan(firstRow)
+    expect(lineRows.filter(row => row === 0)).toHaveLength(1)
+    expect(lineRows.at(-1)).toBe(-1)
+    expect(lineRows[0]).toBe(-1)
+  })
+  it('clips a long flash to one footer row', () => {
+    const line = footerLine(stateWith(), p, 40, { text: 'x'.repeat(200), flash: true })
+    const width = line.spans.reduce((sum, span) => sum + span.text.length, 0)
+    expect(width).toBeLessThanOrEqual(40)
   })
   it('filters rows and offers typed names for the model picker', () => {
     const typed = pickerLines({ ...picker, filter: 'my-model', index: 0 }, p, 100)

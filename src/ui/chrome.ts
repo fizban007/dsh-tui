@@ -141,7 +141,20 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
       : { left: [{ text: `  ${fitText(model, Math.max(width - 4, 1))}`, dim: true }], right: [] }
   }
   const gap = Math.max(0, width - size(chosen.left) - size(chosen.right))
-  return { spans: [...chosen.left, { text: ' '.repeat(gap) }, ...chosen.right].map(span => span).filter(span => span.text.length > 0) }
+  const spans = [...chosen.left, { text: ' '.repeat(gap) }, ...chosen.right].filter(span => span.text.length > 0)
+  const clipped: Span[] = []
+  let used = 0
+  for (const span of spans) {
+    let text = ''
+    for (const ch of span.text) {
+      const w = cellWidth(ch)
+      if (used + w > width) break
+      text += ch
+      used += w
+    }
+    if (text.length > 0) clipped.push({ ...span, text })
+  }
+  return { spans: clipped }
 }
 
 /** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */
@@ -240,19 +253,22 @@ function wrapWords(text: string, width: number): string[] {
 }
 
 /** The picker body: title, subtitle, rows with the selected one on the band, "N of M" and the key hint. */
-export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number } {
+export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number; lineRows: number[] } {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
   const pos = Math.max(0, shown.indexOf(picker.index))
   const index = shown[pos] ?? 0
-  const out: RenderedLine[] = [{ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }] }]
+  const out: RenderedLine[] = []
+  const lineRows: number[] = []
+  const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }
+  push({ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }] })
   if (picker.subtitle !== undefined) {
     for (const line of picker.subtitle.split('\n')) {
-      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) out.push({ spans: [{ text: ` ${wrapped}`, dim: true }] })
+      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) push({ spans: [{ text: ` ${wrapped}`, dim: true }] })
     }
   }
-  out.push({ spans: [] })
-  if (shown.length === 0) out.push({ spans: [{ text: '   nothing matches', dim: true }] })
+  push({ spans: [] })
+  if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }] })
   const start = Math.max(0, Math.min(pos - Math.floor(PICKER_ROWS / 2), shown.length - PICKER_ROWS))
   const room = Math.max(width - 4, 12)
   const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
@@ -279,19 +295,19 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
       const used = cellWidth(spans.map(span => span.text).join(''))
       if (used < width) spans.push({ text: ' '.repeat(width - used), bg: band })
     }
-    out.push({ spans })
+    push({ spans }, i)
     if (stacked && row.detail !== undefined && row.detail.length > 0) {
       for (const extra of wrapWords(row.detail, room - 2)) {
-        out.push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }] })
+        push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }] }, i)
       }
     }
   }
-  if (shown.length > PICKER_ROWS) out.push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }] })
+  if (shown.length > PICKER_ROWS) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }] })
   let hint = '↑↓ move · enter select · esc cancel'
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
-  out.push({ spans: [] })
-  out.push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }] })
-  return { lines: out, index }
+  push({ spans: [] })
+  push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }] })
+  return { lines: out, index, lineRows }
 }
 
 /** /help: the commands by what they are for, then the keys in as many columns as the width takes. */

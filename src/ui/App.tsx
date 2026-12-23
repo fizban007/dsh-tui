@@ -4,12 +4,17 @@ import { Box, Static, Text, useApp, useInput, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import {
-  buildLogLines, sliceViewport, wrapParagraphs, type RenderedLine, type Span,
+  buildLogLines, cellWidth, sliceViewport, wrapParagraphs,
+  type ClickTarget, type RenderedLine, type Span,
 } from './lines.js'
 import {
-  activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, menuLines,
+  activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
   pickerLines, pickerShown, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
+import {
+  applySelection, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
+  type SelectionPoint, type TextSelection,
+} from './selection.js'
 import { PALETTES, detectTheme, type Palette } from './theme.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import type { ApprovalOutcome, SessionController, ThinkingMode } from './controller.js'
@@ -50,6 +55,18 @@ function effortLabel(effort: string, offered: string[]): string {
   return offered.length === 2 && offered[0] === 'none' && offered[1] === 'high' && effort === 'high' ? 'on' : effort
 }
 
+interface SelectionGesture {
+  anchor: SelectionPoint
+  focus: SelectionPoint
+  granularity: 'char' | 'word' | 'line'
+  initial?: { start: SelectionPoint; end: SelectionPoint }
+  moved: boolean
+  pressX: number
+  pressY: number
+}
+
+interface TextClickState { time: number; row: number; wordStart: number; wordEnd: number; count: number }
+
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
   titles: 'not in the conversation (the default; -p prints one line per step)',
   full: "each step's whole summary in the conversation",
@@ -76,7 +93,13 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
+  const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
+  const [mouseCapture, setMouseCapture] = useState(true)
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
+  const selectionGesture = useRef<SelectionGesture | undefined>(undefined)
+  const lastTextClick = useRef<TextClickState | undefined>(undefined)
+  const pickerPress = useRef<{ x: number; y: number; row: number } | undefined>(undefined)
+  const menuPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
   const { exit } = useApp()
   const { stdout } = useStdout()
@@ -106,7 +129,11 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     return () => { clearInterval(timer) }
   }, [busy])
 
-  useEffect(() => { setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); press.current = undefined }, [state.sessionId])
+  useEffect(() => {
+    setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map())
+    setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
+    press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined
+  }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0) }, [input])
   useEffect(() => {
@@ -233,6 +260,16 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       case '/help': controller.addInfo(helpCommandLines(width)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/copy': copyLast(); break
+      case '/mouse': {
+        const next = !mouseCapture
+        setMouseCapture(next)
+        process.stdout.write(next ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '\x1b[?1006l\x1b[?1002l\x1b[?1000l')
+        if (!next) { setSelection(undefined); selectionGesture.current = undefined }
+        showFlash(next
+          ? 'Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the terminal does). /mouse turns it off.'
+          : 'Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.')
+        break
+      }
       case '/thinking': openThinkingPicker(); break
       case '/model': await openModelPicker(); break
       case '/effort': await openEffortPicker(); break
@@ -321,26 +358,89 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     : activity.length + 1 + inputView.length + 1 + bottomLines.length
   const viewportHeight = Math.max(3, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
+
   const indicator = (below: number): RenderedLine => ({
     spans: [{ text: `  ↓ ${below} newer lines · scroll down, PgDn or End`, dim: true }],
     click: { kind: 'tail' },
   })
   const visibleLines = slice.lines.map((line, index) => index === slice.lines.length - 1 && slice.below > 0 ? indicator(slice.below) : line)
 
+  const pickerTop = viewportHeight + 1
+  const menuTop = viewportHeight + activity.length + 1 + inputView.length + 1
+  const menuStart = Math.max(0, Math.min(menuSelection - Math.floor(MENU_ROWS / 2), menu.length - MENU_ROWS))
+
   const debugLayout = process.env.DSH_TUI_DEBUG_LAYOUT
   useEffect(() => {
     if (debugLayout === undefined) return
-    writeFileSync(debugLayout, JSON.stringify(visibleLines.map((line, row) => ({
-      row,
-      text: line.spans.map(span => span.text).join('').trimEnd(),
-      click: line.click ?? null,
-    }))), 'utf8')
+    const debugLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
+    writeFileSync(debugLayout, JSON.stringify({
+      rows: debugLines.map((line, row) => ({
+        row,
+        text: line.spans.map(span => span.text).join('').trimEnd(),
+        click: line.click ?? null,
+        inverse: line.spans.some(span => span.inverse === true),
+      })),
+      flash: flash !== undefined && flash.until > Date.now() ? flash.text : null,
+      selection: selection ?? null,
+      picker: activePicker !== undefined && pickerView !== undefined
+        ? { top: pickerTop, lineRows: pickerView.lineRows, lines: pickerView.lines.map(line => line.spans.map(span => span.text).join('').trimEnd()) }
+        : null,
+      menu: menu.length > 0 ? { top: menuTop, start: menuStart, rows: Math.min(MENU_ROWS, menu.length) } : null,
+    }), 'utf8')
   })
 
+  const selectionLine = (row: number): string => lineText(visibleLines[row])
+  const pointAt = (x: number, y: number): SelectionPoint | undefined => {
+    if (y < 0 || y >= visibleLines.length) return undefined
+    const lineWidth = cellWidth(selectionLine(y))
+    return { row: y, col: Math.max(0, Math.min(x, lineWidth)) }
+  }
+  const computeGestureSelection = (gesture: SelectionGesture, x: number, y: number): TextSelection | undefined => {
+    const point = pointAt(x, y)
+    if (point === undefined) return undefined
+    if (gesture.granularity === 'char' || gesture.initial === undefined) {
+      return selectionFromPoints(gesture.anchor, point, false)
+    }
+    const text = selectionLine(point.row)
+    const range = gesture.granularity === 'word' ? wordRangeAt(text, point.col) : lineRangeAt(text)
+    if (range === undefined) return undefined
+    const initial = gesture.initial
+    const targetStart: SelectionPoint = { row: point.row, col: range.start }
+    const before = targetStart.row < initial.start.row || (targetStart.row === initial.start.row && targetStart.col < initial.start.col)
+    return before
+      ? { start: targetStart, end: initial.end, endBoundary: true }
+      : { start: initial.start, end: { row: point.row, col: range.end }, endBoundary: true }
+  }
+  const copySelectedText = (text: string | undefined): void => {
+    if (text === undefined || text.length === 0) return
+    process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
+    showFlash(`Copied ${text.length} characters`, 2)
+  }
+  const handleClickTarget = (target: ClickTarget): void => {
+    if (target.kind === 'tail') { setAnchor(null); return }
+    if (target.kind === 'reasoning') {
+      setReasoningOpen(current => new Map(current).set(target.id, !target.expanded))
+      return
+    }
+    setToolOpen(current => new Map(current).set(target.key, !target.expanded))
+  }
+
   const handleMouse = (event: SgrMouseEvent): void => {
-    if (!fullscreen) return
+    if (!fullscreen || !mouseCapture) return
     const direction = wheelDirection(event.button)
     if (direction !== undefined) {
+      if (activePicker !== undefined && pickerView !== undefined) {
+        const shown = pickerShown(activePicker)
+        if (shown.length === 0) return
+        const pos = Math.max(0, shown.indexOf(pickerView.index))
+        const next = shown[Math.max(0, Math.min(shown.length - 1, pos + direction))]
+        if (next === undefined) return
+        if (activePicker.action === 'approval') setApprovalIndex(next)
+        else setPicker({ ...activePicker, index: next })
+        return
+      }
+      setSelection(undefined)
+      selectionGesture.current = undefined
       const lines = 3 * ((event.button & 8) !== 0 ? 5 : 1)
       const delta = direction === -1 ? lines : -lines
       setAnchor(current => {
@@ -350,23 +450,103 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       })
       return
     }
-    if (activePicker !== undefined || helpOpen) return
     if (event.release) {
-      const pressed = press.current
       press.current = undefined
-      if (pressed === undefined || pressed.x !== event.x || pressed.y !== event.y) return
-      const target = visibleLines[event.y]?.click
-      if (target === undefined) return
-      if (target.kind === 'tail') { setAnchor(null); return }
-      if (target.kind === 'reasoning') {
-        setReasoningOpen(current => new Map(current).set(target.id, !target.expanded))
+      if (activePicker !== undefined) {
+        const hit = pickerPress.current
+        pickerPress.current = undefined
+        if (hit !== undefined && hit.x === event.x && hit.y === event.y) {
+          const row = effectiveRows(activePicker)[hit.row]
+          if (row !== undefined) void choosePicker(activePicker, row)
+        }
         return
       }
-      setToolOpen(current => new Map(current).set(target.key, !target.expanded))
+      if (menuPress.current !== undefined) {
+        const hit = menuPress.current
+        menuPress.current = undefined
+        if (hit.x === event.x && hit.y === event.y) {
+          const match = menu[hit.index]
+          if (match !== undefined) submitText(match.name)
+        }
+        return
+      }
+      const gesture = selectionGesture.current
+      selectionGesture.current = undefined
+      if (gesture === undefined) return
+      if (gesture.moved) {
+        const sel = computeGestureSelection(gesture, event.x, event.y)
+        if (sel !== undefined) { setSelection(sel); copySelectedText(selectionText(visibleLines, sel)) }
+        return
+      }
+      const target = visibleLines[event.y]?.click
+      if (target !== undefined) { setSelection(undefined); handleClickTarget(target); return }
+      if (gesture.granularity !== 'char' && gesture.initial !== undefined) {
+        const sel: TextSelection = { start: gesture.initial.start, end: gesture.initial.end, endBoundary: true }
+        setSelection(sel)
+        copySelectedText(selectionText(visibleLines, sel))
+        return
+      }
+      setSelection(undefined)
       return
     }
-    if (isMotion(event)) return
-    if (isLeftButton(event)) press.current = { x: event.x, y: event.y }
+    if (isMotion(event)) {
+      const gesture = selectionGesture.current
+      if (gesture === undefined) return
+      if (event.x !== gesture.pressX || event.y !== gesture.pressY) gesture.moved = true
+      if (gesture.moved) {
+        lastTextClick.current = undefined
+        const sel = computeGestureSelection(gesture, event.x, event.y)
+        if (sel !== undefined) setSelection(sel)
+      }
+      return
+    }
+    if (!isLeftButton(event)) return
+    press.current = { x: event.x, y: event.y }
+    if (activePicker !== undefined && pickerView !== undefined) {
+      selectionGesture.current = undefined
+      setSelection(undefined)
+      const lineIndex = event.y - pickerTop
+      const row = lineIndex >= 0 ? pickerView.lineRows[lineIndex] : undefined
+      if (row !== undefined && row >= 0) {
+        if (activePicker.action === 'approval') setApprovalIndex(row)
+        else setPicker({ ...activePicker, index: row })
+        pickerPress.current = { x: event.x, y: event.y, row }
+      }
+      return
+    }
+    if (helpOpen) { selectionGesture.current = undefined; return }
+    if (menu.length > 0 && event.y >= menuTop && event.y < menuTop + menuView.length) {
+      selectionGesture.current = undefined
+      setSelection(undefined)
+      const index = menuStart + (event.y - menuTop)
+      if (menu[index] !== undefined) { setMenuIndex(index); menuPress.current = { x: event.x, y: event.y, index } }
+      return
+    }
+    pickerPress.current = undefined
+    menuPress.current = undefined
+    setSelection(undefined)
+    const point = pointAt(event.x, event.y)
+    if (point === undefined) { selectionGesture.current = undefined; return }
+    const text = selectionLine(point.row)
+    const word = wordRangeAt(text, point.col)
+    const now = Date.now()
+    const previous = lastTextClick.current
+    const count = word !== undefined && previous !== undefined && now - previous.time <= 500
+      && previous.row === point.row && previous.wordStart === word.start && previous.wordEnd === word.end
+      ? (previous.count % 3) + 1
+      : 1
+    lastTextClick.current = word === undefined ? undefined : { time: now, row: point.row, wordStart: word.start, wordEnd: word.end, count }
+    const granularity: 'char' | 'word' | 'line' = count === 2 ? 'word' : count === 3 ? 'line' : 'char'
+    const initial = granularity === 'word' && word !== undefined
+      ? { start: { row: point.row, col: word.start }, end: { row: point.row, col: word.end } }
+      : granularity === 'line'
+        ? { start: { row: point.row, col: 0 }, end: { row: point.row, col: cellWidth(text) } }
+        : undefined
+    selectionGesture.current = {
+      anchor: initial?.start ?? point, focus: initial?.end ?? point, granularity,
+      ...(initial === undefined ? {} : { initial }), moved: false, pressX: event.x, pressY: event.y,
+    }
+    if (initial !== undefined) setSelection({ start: initial.start, end: initial.end, endBoundary: true })
   }
 
   const mouseRef = useRef(handleMouse)
@@ -562,12 +742,14 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     }
   }, { isActive: true })
 
+  const displayedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
+
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>
       {fullscreen
         ? (
           <Box flexDirection="column" height={viewportHeight}>
-            {visibleLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} />)}
+            {displayedLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} />)}
           </Box>
         )
         : (
