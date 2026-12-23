@@ -128,9 +128,30 @@ function describeAction(action) {
 }
 
 /**
+ * Whether the session's DSH approval policy is `never` (the danger-full-access
+ * preset). DSH's approval service rejects requests before dispatch under this
+ * policy, so a flare worker must honor full access itself instead of asking.
+ */
+function approvalPolicyIsNever(approval, agent) {
+  if (approval === undefined || agent?.session === undefined) return false;
+  try {
+    const policy = typeof approval.effectivePolicy === 'function'
+      ? approval.effectivePolicy(agent.session)
+      : typeof approval.overrideOf === 'function'
+        ? approval.overrideOf(agent.session)
+        : undefined;
+    return policy === 'never';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Build an action authorizer for one worker.
  * Screens shell commands and external file operations, then routes flagged
  * actions through DSH's approval service (fail closed when unavailable).
+ * `danger-full-access` (approval policy `never`) auto-allows flagged actions,
+ * matching the preset's no-prompts / full-access promise.
  */
 export function createWorkerAuthorizer({
   ctx,
@@ -140,15 +161,17 @@ export function createWorkerAuthorizer({
   screener,
   config,
   callId,
+  signal,
 }) {
   const safetyEnabled = config.safetyEnabled !== false;
   const allowUnsafeConfig = config.allowUnsafe === true;
   return async (action) => {
     if (allowUnsafeConfig || isUnsafeAllowed(sessionId)) return { ok: true };
     if (!safetyEnabled) return { ok: true };
-    const verdict = await screener.screen(action, capabilities);
-    if (verdict.verdict === 'safe') return { ok: true };
     const approval = ctx.get('approval');
+    if (approvalPolicyIsNever(approval, agent)) return { ok: true };
+    const verdict = await screener.screen(action, capabilities, signal);
+    if (verdict.verdict === 'safe') return { ok: true };
     if (approval === undefined) {
       return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
     }

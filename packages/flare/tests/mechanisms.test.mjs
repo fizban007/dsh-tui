@@ -14,6 +14,7 @@ import {
 import { FlareAdapter } from '../src/adapter.js';
 import { runWorker } from '../src/worker.js';
 import { OverlayWorkspace } from '../src/workspaces.js';
+import { allowUnsafe, clearSessionState } from '../src/state.js';
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -125,7 +126,7 @@ test('worker authorizer asks DSH approval and fails closed', async () => {
   const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
   const makeAuthorizer = (approval, config = {}) => createWorkerAuthorizer({
     ctx: { get: name => (name === 'approval' ? approval : undefined) },
-    agent: { id: 'agent' },
+    agent: { id: 'agent', session: { id: 'session-1' } },
     sessionId: 'session-1',
     capabilities: { allow_logprobs: true, model_id: 'm' },
     screener: { screen: async () => ({ verdict: 'requires_approval', reason: 'low score' }) },
@@ -142,8 +143,34 @@ test('worker authorizer asks DSH approval and fails closed', async () => {
   assert.match(rejected.reason, /unsafe action denied/);
   const unavailable = await makeAuthorizer(undefined)(action);
   assert.equal(unavailable.ok, false);
-  const allowUnsafe = await makeAuthorizer(undefined, { allowUnsafe: true })(action);
-  assert.deepEqual(allowUnsafe, { ok: true });
+  const allowUnsafeConfig = await makeAuthorizer(undefined, { allowUnsafe: true })(action);
+  assert.deepEqual(allowUnsafeConfig, { ok: true });
+
+  // danger-full-access sets DSH's approval policy to never: auto-allow instead of
+  // letting the approval service reject before the UI can prompt.
+  let policyRequests = 0;
+  const neverPolicy = await makeAuthorizer({
+    effectivePolicy: () => 'never',
+    request: async () => { policyRequests += 1; return 'rejected'; },
+  })(action);
+  assert.deepEqual(neverPolicy, { ok: true });
+  assert.equal(policyRequests, 0);
+
+  // A TUI "Allow for session" grant skips screening for the rest of the session.
+  clearSessionState('session-allowed');
+  allowUnsafe('session-allowed');
+  let screened = 0;
+  const sessionApproved = await createWorkerAuthorizer({
+    ctx: { get: () => undefined },
+    agent: { id: 'agent', session: { id: 'session-allowed' } },
+    sessionId: 'session-allowed',
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: { screen: async () => { screened += 1; return { verdict: 'requires_approval', reason: 'low score' }; } },
+    config: {},
+  })(action);
+  assert.deepEqual(sessionApproved, { ok: true });
+  assert.equal(screened, 0);
+  clearSessionState('session-allowed');
 });
 
 test('compaction schema and handoff formatting follow flare-code', () => {

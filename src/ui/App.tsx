@@ -441,7 +441,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
     if (current.action === 'approval') {
-      controller.answerApproval(row.value as ApprovalOutcome)
+      if (row.value === 'allowed-session') void controller.approveForSession()
+      else controller.answerApproval(row.value as ApprovalOutcome)
       return
     }
     if (current.action === 'question') {
@@ -605,11 +606,18 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       : approval.toolName === 'flare_file_op'
         ? 'flare worker file operation'
         : approval.toolName
+  const flareCanGrantSession = approval !== undefined
+    && (approval.toolName === 'flare_shell' || approval.toolName === 'flare_file_op')
+    && state.bridgeMethods.includes('flare/allow-session')
   const activePicker: Picker | undefined = approval !== undefined
     ? {
         action: 'approval', title: `Allow ${approvalName}?`,
         ...(approval.reason === undefined ? {} : { subtitle: approval.reason }),
-        rows: [{ label: 'Allow once', value: 'allowed-once' }, { label: 'Reject', value: 'rejected' }],
+        rows: [
+          { label: 'Allow once', value: 'allowed-once' },
+          ...(flareCanGrantSession ? [{ label: 'Allow for session', value: 'allowed-session' }] : []),
+          { label: 'Reject', value: 'rejected' },
+        ],
         index: approvalIndex, filter: '', filterable: false,
       }
     : picker

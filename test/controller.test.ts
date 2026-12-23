@@ -210,6 +210,18 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
   })
 
+  it('grants a flare approval for the session before allowing the current action', async () => {
+    const { connection, request, calls } = fakeConnection({ 'flare/allow-session': () => ({}) })
+    ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['flare/allow-session'] } }
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const pending = request('approval/request', { toolName: 'flare_shell', reason: 'low SystemOne score' })
+    await controller.approveForSession()
+    await expect(pending).resolves.toEqual({ outcome: 'allowed-once' })
+    expect(calls).toContainEqual(['flare/allow-session', { sessionId }])
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+  })
+
   it('lists sessions and resumes one with working directory and replayed history', async () => {
     const events = [
       { type: 'session/title', time: 1, data: { title: 'Earlier work' } },

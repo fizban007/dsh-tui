@@ -1,6 +1,7 @@
 /** Host plugin for the Flare continuation-gRPC LLM provider. */
 import z from '@deepseek-ai/schemastery';
 import { FlareAdapter } from './src/adapter.js';
+import { allowUnsafe } from './src/state.js';
 
 export const name = 'llm-flare';
 export const inject = ['llm'];
@@ -38,6 +39,10 @@ export function apply(ctx, config) {
       if (typeof listener !== 'function') return () => {};
       progressListeners.add(listener);
       return () => { progressListeners.delete(listener); };
+    },
+    /** Grant every worker safety approval in one session (TUI "Allow for session"). */
+    allowSession(sessionId) {
+      allowUnsafe(sessionId);
     },
     /** Publish one JSON-serializable worker progress event to local listeners. */
     emitWorkerProgress(event) {

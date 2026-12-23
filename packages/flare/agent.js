@@ -171,6 +171,7 @@ export function apply(ctx, config) {
           screener,
           config,
           callId: exec.callId,
+          signal: exec.signal,
         });
         const expectedModify = kind === 'modify'
           ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)

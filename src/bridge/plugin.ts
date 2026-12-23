@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress'] as const
 const PROTOCOL_VERSION = 1
 
@@ -81,12 +81,25 @@ class BridgeServer extends BaseServer {
       case 'permission/catalog': return this.permissionCatalog()
       case 'preset/list': return this.presetList(params)
       case 'preset/select': return this.presetSelect(params)
+      case 'flare/allow-session': return this.allowFlareSession(params)
       default: return super.handleRequest(method, params)
     }
   }
 
   private sessionsMap(): Map<string, any> {
     return (this as any).sessions as Map<string, any>
+  }
+
+  private async allowFlareSession(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const record = this.record(sessionId)
+    const flare = this.service('flare')
+    if (flare === undefined || typeof flare.allowSession !== 'function') {
+      throw new Error('flare/allow-session needs the flare provider in this profile')
+    }
+    flare.allowSession(record.handle.agent.session.id)
+    return {}
   }
 
   /** Subscribe to the local flare provider's worker progress, when that provider is loaded. */

@@ -486,6 +486,23 @@ export class SessionController {
     pending.resolve({ outcome })
   }
 
+  /** Grant a flare worker action for the rest of the session, then allow this one. */
+  async approveForSession(): Promise<void> {
+    const pending = this.state.pendingApproval
+    if (pending === undefined) return
+    if (!this.state.bridgeMethods.includes('flare/allow-session')) {
+      this.answerApproval('allowed-once')
+      return
+    }
+    try {
+      await this.connection.client.request('flare/allow-session', { sessionId: this.state.sessionId })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.addNotice(`allow session failed: ${message}`, 'warn')
+    }
+    this.answerApproval('allowed-once')
+  }
+
   answerQuestion(answers: QuestionAnswer[]): void {
     const pending = this.state.pendingQuestion
     if (pending === undefined) return

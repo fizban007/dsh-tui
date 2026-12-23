@@ -119,6 +119,12 @@ thread registers only `scout`, `audit`, and `modify`:
   and out-of-repo file operation is screened (threshold 0.85). Flagged actions
   route through DSH's `ctx.approval.request` service and fail closed when no
   answerer exists; `allowUnsafe` behaves like flare-code's `--allow-unsafe`.
+  DSH's `danger-full-access` preset sets the approval policy to `never` (DSH
+  itself rejects requests before dispatch), so the authorizer treats `never` as
+  full access and auto-allows flagged worker actions. Under the `ask` policy,
+  `dsh-tui` shows the approval modal with **Allow once**, **Allow for session**
+  (via the bridge's `flare/allow-session` method, which grants the session in
+  the flare service), and **Reject**.
 - Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
   streaming substring, n-gram, low-novelty, and tool-argument repetition
   detection with up to two restarts/nudges per turn, plus repeated-call,
@@ -186,6 +192,7 @@ Verification of the migration:
 
 Remaining differences: worker internal transcripts are summarized into the
 parent DSH tool result rather than persisted as child DSH sessions; DSH approval
-exposes one-shot grants only (flare-code's interactive "allow session" grant is
-not available through `ctx.approval`); and the compaction checkpoint is framed
-by DSH's `<compacted-summary>` wrapper around flare-code's handoff text.
+itself exposes one-shot grants only (the TUI's **Allow for session** is a flare
+session grant carried by `flare/allow-session`, and `danger-full-access`
+auto-allows flagged actions); and the compaction checkpoint is framed by DSH's
+`<compacted-summary>` wrapper around flare-code's handoff text.
