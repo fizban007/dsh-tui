@@ -1,0 +1,25 @@
+import { describe, expect, it } from 'vitest'
+import { isNativeCommand, menuMatches, parseSlash, resolveCommand } from '../src/core/commands.js'
+
+describe('slash commands', () => {
+  it('parses a command and its arguments', () => {
+    expect(parseSlash('/model')).toEqual({ name: '/model', args: '' })
+    expect(parseSlash('  /permission danger-full-access ')).toEqual({ name: '/permission', args: 'danger-full-access' })
+    expect(parseSlash('/plan write the tests')).toEqual({ name: '/plan', args: 'write the tests' })
+    expect(parseSlash('hello')).toBeUndefined()
+    expect(parseSlash('/')).toBeUndefined()
+  })
+  it('resolves aliases and native commands', () => {
+    expect(resolveCommand('/exit')?.name).toBe('/quit')
+    expect(resolveCommand('/clear')?.name).toBe('/new')
+    expect(resolveCommand('/nope')).toBeUndefined()
+    expect(isNativeCommand('/plan')).toBe(true)
+    expect(isNativeCommand('/model')).toBe(false)
+  })
+  it('offers slash-menu matches for an unfinished token only', () => {
+    expect(menuMatches('/').map(command => command.name)).toContain('/model')
+    expect(menuMatches('/mo').map(command => command.name)).toEqual(['/model'])
+    expect(menuMatches('/model ')).toEqual([])
+    expect(menuMatches('hello /model')).toEqual([])
+  })
+})

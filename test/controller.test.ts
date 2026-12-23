@@ -7,6 +7,7 @@ function fakeConnection(): { connection: Connection; notify: (method: string, pa
   let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
   const requests: Array<[string, unknown]> = []
   const connection = {
+    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
     route: { provider: 'flare', model: 'local-model' },
     capabilities: {},
     client: {
@@ -40,18 +41,41 @@ describe('SessionController', () => {
     expect(state.live).toEqual({ reasoning: '', text: '', tools: {} })
     expect(state.items.map(item => item.kind)).toEqual(['user', 'reasoning', 'assistant'])
     expect(state.usage).toEqual({ inputTokens: 5, outputTokens: 2 })
+    controller.toggleThinking()
+    expect(controller.getSnapshot().showThinking).toBe(false)
     notify('session.status', { sessionId, status: 'idle' })
     expect(controller.getSnapshot().status).toBe('idle')
   })
 
-  it('tracks tool calls and results', async () => {
+  it('appends tool calls and results with diffs', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
     notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{"command":"ls"}' } } })
     notify('session.event', { sessionId, event: { type: 'tool/result', data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'file.txt' }] } } } })
-    const tool = controller.getSnapshot().items.find(item => item.kind === 'tool')
-    expect(tool).toMatchObject({ callId: 'c1', name: 'bash', status: 'ok', output: 'file.txt' })
+    const items = controller.getSnapshot().items
+    expect(items.map(item => item.kind)).toEqual(['tool-call', 'tool-result'])
+    expect(items[1]).toMatchObject({ callId: 'c1', name: 'bash', status: 'ok', output: 'file.txt' })
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'c2', name: 'edit', arguments: '{"file_path":"a.txt"}' } } })
+    notify('session.event', { sessionId, event: { type: 'tool/result', data: { message: { toolCallId: 'c2', content: [{ type: 'text', text: 'Updated file' }] }, meta: { diffs: [{ path: '/tmp/a.txt', oldText: 'a', newText: 'b' }] } } } })
+    const edited = controller.getSnapshot().items.find(item => item.kind === 'tool-result' && item.callId === 'c2')
+    expect(edited).toMatchObject({ name: 'edit', status: 'ok', diffs: [{ path: '/tmp/a.txt', oldText: 'a', newText: 'b' }] })
+  })
+
+  it('closes a turn with a turn-end item and starts a new session on /new', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } })
+    const end = controller.getSnapshot().items.find(item => item.kind === 'turn-end')
+    expect(end).toMatchObject({ kind: 'turn-end', reason: 'completed' })
+    notify('session.status', { sessionId, status: 'idle' })
+    await controller.newSession()
+    const fresh = controller.getSnapshot()
+    expect(fresh.sessionId).not.toBe(sessionId)
+    expect(fresh.items).toEqual([])
+    expect(fresh.hint).toBe('new session')
   })
 
   it('asks for approval and resolves with the chosen outcome', async () => {

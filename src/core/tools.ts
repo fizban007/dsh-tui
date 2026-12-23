@@ -1,0 +1,178 @@
+export interface FileDiff {
+  path: string
+  oldText: string | null
+  newText: string
+}
+
+export interface DiffLine {
+  type: 'add' | 'del' | 'ctx'
+  text: string
+}
+
+export function parseArgs(raw: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+  } catch { /* not JSON */ }
+  return undefined
+}
+
+function oneLine(value: unknown): string {
+  if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim()
+  if (value === undefined || value === null) return ''
+  return JSON.stringify(value)
+}
+
+function clip(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, Math.max(1, limit - 1))}…` : text
+}
+
+/** A short, human summary of a tool call's arguments. */
+export function toolArgSummary(name: string, raw: string, limit = 90): string {
+  const args = parseArgs(raw)
+  if (args === undefined) return clip(oneLine(raw), limit)
+  const first = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const value = args[key]
+      if (typeof value === 'string' && value.trim().length > 0) return value
+    }
+    return undefined
+  }
+  let summary: string | undefined
+  switch (name) {
+    case 'bash':
+    case 'pwsh':
+      summary = first('command')
+      break
+    case 'read':
+    case 'read_image':
+    case 'write':
+    case 'edit':
+      summary = first('file_path', 'path')
+      break
+    case 'apply_patch':
+      summary = first('patch', 'input')?.split('\n')[0]
+      break
+    case 'glob':
+      summary = [first('pattern'), first('path')].filter(Boolean).join(' in ')
+      break
+    case 'grep':
+      summary = [first('pattern'), first('path')].filter(Boolean).join(' in ')
+      break
+    case 'skill':
+      summary = first('skill', 'name')
+      break
+    case 'ask_user_question':
+      summary = first('question')
+      break
+    default: {
+      const entry = Object.entries(args).find(([, value]) => typeof value === 'string' && value.length > 0)
+      summary = entry === undefined ? undefined : `${entry[0]}: ${oneLine(entry[1])}`
+    }
+  }
+  if (summary === undefined || summary.length === 0) {
+    const entry = Object.entries(args).find(([, value]) => typeof value === 'string' && value.length > 0)
+    return entry === undefined ? '' : clip(`${entry[0]}: ${oneLine(entry[1])}`, limit)
+  }
+  return clip(summary, limit)
+}
+
+export function textFromBlocks(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((block: any) => (block?.type === 'text' ? String(block.text ?? '') : block?.type === 'image' ? '[image]' : ''))
+    .filter(text => text.length > 0)
+    .join('\n')
+}
+
+/** Unwrap the fs tools' `<path>…</path><content>…</content>` envelope when present. */
+export function cleanToolOutput(raw: string): string {
+  const pathMatch = /<path>([\s\S]*?)<\/path>/.exec(raw)
+  const contentMatch = /<content>\n?([\s\S]*?)\n?<\/content>/.exec(raw)
+  if (contentMatch === null) return raw
+  const body = contentMatch[1] ?? ''
+  return pathMatch === null ? body : `${pathMatch[1] ?? ''}\n${body}`.trim()
+}
+
+/** Narrow the tool result's opaque meta to file diffs (shape: { diffs: FileDiff[] }). */
+export function diffsFromMeta(meta: unknown): FileDiff[] | undefined {
+  if (meta === null || typeof meta !== 'object') return undefined
+  const diffs = (meta as { diffs?: unknown }).diffs
+  if (!Array.isArray(diffs)) return undefined
+  const files: FileDiff[] = []
+  for (const entry of diffs) {
+    if (entry === null || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    if (typeof record.path !== 'string' || typeof record.newText !== 'string') continue
+    const oldText = typeof record.oldText === 'string' ? record.oldText : null
+    files.push({ path: record.path, oldText, newText: record.newText })
+  }
+  return files.length === 0 ? undefined : files
+}
+
+/** Line-level LCS diff; large inputs fall back to a whole-block replacement. */
+export function diffLines(oldText: string | null, newText: string): DiffLine[] {
+  const next = newText.split('\n')
+  if (oldText === null) return next.map(text => ({ type: 'add' as const, text }))
+  const prev = oldText.split('\n')
+  if (prev.length * next.length > 250_000) {
+    return [...prev.map(text => ({ type: 'del' as const, text })), ...next.map(text => ({ type: 'add' as const, text }))]
+  }
+  const rows = prev.length
+  const cols = next.length
+  const lcs: number[][] = Array.from({ length: rows + 1 }, () => new Array<number>(cols + 1).fill(0))
+  for (let i = rows - 1; i >= 0; i--) {
+    for (let j = cols - 1; j >= 0; j--) {
+      lcs[i]![j] = prev[i] === next[j] ? (lcs[i + 1]![j + 1]! + 1) : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!)
+    }
+  }
+  const raw: DiffLine[] = []
+  let i = 0
+  let j = 0
+  while (i < rows && j < cols) {
+    if (prev[i] === next[j]) {
+      raw.push({ type: 'ctx', text: prev[i] ?? '' })
+      i++; j++
+    } else if (lcs[i + 1]![j]! >= lcs[i]![j + 1]!) {
+      raw.push({ type: 'del', text: prev[i] ?? '' })
+      i++
+    } else {
+      raw.push({ type: 'add', text: next[j] ?? '' })
+      j++
+    }
+  }
+  while (i < rows) { raw.push({ type: 'del', text: prev[i] ?? '' }); i++ }
+  while (j < cols) { raw.push({ type: 'add', text: next[j] ?? '' }); j++ }
+  return withContext(raw, 2)
+}
+
+function withContext(lines: DiffLine[], radius: number): DiffLine[] {
+  const keep = new Array<boolean>(lines.length).fill(false)
+  for (let index = 0; index < lines.length; index++) {
+    if (lines[index]!.type === 'ctx') continue
+    for (let k = Math.max(0, index - radius); k <= Math.min(lines.length - 1, index + radius); k++) keep[k] = true
+  }
+  const out: DiffLine[] = []
+  let gap = false
+  for (let index = 0; index < lines.length; index++) {
+    if (keep[index] === true) {
+      out.push(lines[index]!)
+      gap = false
+    } else if (!gap && out.length > 0) {
+      out.push({ type: 'ctx', text: '…' })
+      gap = true
+    }
+  }
+  return out
+}
+
+export function diffCounts(lines: DiffLine[]): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const line of lines) {
+    if (line.type === 'add') added++
+    if (line.type === 'del') removed++
+  }
+  return { added, removed }
+}

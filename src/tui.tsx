@@ -29,7 +29,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     return 1
   }
   const controller = new SessionController(connection)
-  const app = render(React.createElement(App, { controller }), { exitOnCtrlC: false })
+  const app = render(React.createElement(App, { controller, targetName: options.target.name }), { exitOnCtrlC: false })
   try {
     await app.waitUntilExit()
   } finally {
