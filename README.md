@@ -1,0 +1,36 @@
+# dsh-tui
+
+A small, freehand-shaped terminal UI for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) that attaches to whichever dsh profiles you point it at.
+
+The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0 and M1 are implemented:**
+
+- target config (`dsh-tui`, `freehand`, `flare` built in), profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
+- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list`, `session/set-config`, `session/history`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
+- an Ink conversation loop: transcript, streaming reasoning/text, tool call lines with output, approval prompt (`y`/`n`/Esc), `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, footer with route/status/tokens/session id.
+
+## Use
+
+```sh
+pnpm install
+pnpm build
+node dist/cli.js                          # TUI on the default target (dsh-tui)
+node dist/cli.js --target flare           # TUI on another target
+node dist/cli.js probe --target flare     # connect, report route/capabilities/diagnostics
+node dist/cli.js raw --target flare "hi"  # one prompt, raw notifications
+node dist/cli.js --profile web            # ad-hoc target for any dsh profile
+pnpm test
+```
+
+Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
+
+Targets live in `~/.config/dsh-tui/config.toml`:
+
+```toml
+[targets.flare]
+cwd = "~/src/somewhere"
+# provider / model / effort default to the profile's agent-default-model row
+```
+
+## How it attaches to a profile
+
+For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the profile's app runner rows (keeping startup providers that other rows inject), disables an empty `agent-preset-registry` when the profile defines no presets, and inserts the SDK startup provider plus the bridge plugin by `file://` URL. The profile itself is never modified.
