@@ -92,6 +92,7 @@ Environment variables:
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the dsh installation the bridge bundle resolves from (normally derived from the running `dsh`)
 - `DSH_TUI_DEBUG_LAYOUT` — dev/test: write the rendered fullscreen layout as JSON after each render
+- `DSH_TUI_PROGRAM_STATUS` — set to `0` to disable OSC 7501 status reports to the terminal
 
 ## Features
 
@@ -106,6 +107,7 @@ Environment variables:
 - context compaction surfaces a dim `Context compacted · earlier turns summarized for the model` notice in live sessions and when replaying a compacted session; the generated checkpoint user message stays hidden;
 - flare profile worker tools: `scout`/`audit`/`modify` fold into mission-aware summaries (`Scouted 1 question`, `Modified 1 task +1 −0`), treat `success: false` worker output as a failure, and expand to the worker summary, verbatim `Pins`, image-pin notices, and colored unified diffs; while a worker runs, live round/tool/nudge progress from `dsh-flare` streams through the bridge (`dsh-tui/worker-progress`) into the folded summary tail, expanded `↳` step lines, and the activity line; flare safety approvals are labelled as worker shell/file operations and show the screened command or path (carried in the approval reason by `dsh-flare`);
 - diagnostics and hardening: `/status` + `/diag`, child-exit and protocol-warning notices, bridge protocol-version check, bounded shutdown, temp overlay cleanup, terminal/signal cleanup, credential redaction.
+- agent status reporting: the interactive UI emits OSC 7501 Program Status reports (`app=dsh-tui`) so herdr-core (`hc`) and other supporting terminals see it as an agent: `idle` at the prompt, `working` during a turn, `blocked` (`permission`/`question`) while an approval or question modal is open, `done`/`error`/`idle` when a turn ends, and `state=clear` on quit; `DSH_TUI_PROGRAM_STATUS=0` disables the reports.
 
 ## How it attaches to a profile
 

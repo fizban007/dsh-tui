@@ -1,4 +1,5 @@
 import React from 'react'
+import { writeSync } from 'node:fs'
 import { render } from 'ink'
 import { connect } from './dsh/connection.js'
 import type { ConnectionMode } from './dsh/connection.js'
@@ -6,6 +7,7 @@ import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
 import { PALETTES, detectTheme } from './ui/theme.js'
+import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import type { ResolvedTarget } from './types.js'
 
 export interface TuiOptions {
@@ -55,6 +57,18 @@ export async function runTui(options: TuiOptions): Promise<number> {
       controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
     }
   }
+  const programStatus = new ProgramStatusReporter({
+    enabled: process.stdout.isTTY === true && process.env.DSH_TUI_PROGRAM_STATUS !== '0',
+    write: sequence => { process.stdout.write(sequence) },
+    clearWrite: sequence => {
+      try { writeSync(process.stdout.fd ?? 1, sequence) } catch { /* terminal closed */ }
+    },
+  })
+  const syncProgramStatus = (): void => { programStatus.sync(deriveSessionProgramStatus(controller.getSnapshot())) }
+  syncProgramStatus()
+  const stopProgramStatus = controller.subscribe(syncProgramStatus)
+  const clearOnExit = (): void => { programStatus.clear() }
+  process.once('exit', clearOnExit)
   const fullscreen = options.fullscreen === true
   let inAltScreen = false
   const leaveAltScreen = (): void => {
@@ -71,6 +85,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const onSignal = (): void => {
     if (exiting) { process.exit(1); return }
     exiting = true
+    programStatus.clear()
     leaveAltScreen()
     const timer = setTimeout(() => { process.exit(1) }, 5000)
     timer.unref?.()
@@ -85,7 +100,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
   try {
     await app.waitUntilExit()
   } finally {
+    stopProgramStatus()
     await controller.close()
+    process.off('exit', clearOnExit)
+    programStatus.clear()
     process.off('SIGTERM', onSignal)
     process.off('SIGHUP', onSignal)
     if (fullscreen) {

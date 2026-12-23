@@ -102,6 +102,25 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
   })
 
+  it('maps completed, aborted, blocked and failed turn ends to program status outcomes', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const end = (reason: unknown): void => {
+      notify('session.event', { sessionId, event: { type: 'turn/end', data: { turn: 1, reason } } })
+    }
+    end({ kind: 'completed' })
+    expect(controller.getSnapshot().programOutcome).toEqual({ state: 'done' })
+    end({ kind: 'aborted', reason: { kind: 'user' } })
+    expect(controller.getSnapshot().programOutcome).toEqual({ state: 'idle' })
+    end({ kind: 'blocked' })
+    expect(controller.getSnapshot().programOutcome).toEqual({ state: 'blocked' })
+    end({ kind: 'error', error: { message: 'provider failed' } })
+    expect(controller.getSnapshot().programOutcome).toEqual({ state: 'error', msg: 'provider failed' })
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.getSnapshot().programOutcome).toBeUndefined()
+  })
+
   it('shows a dim notice when the harness compacts the context', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

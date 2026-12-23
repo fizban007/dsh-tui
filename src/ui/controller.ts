@@ -3,6 +3,7 @@ import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { redactSecrets, secretValues } from '../core/redact.js'
 import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
+import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, REPLAY_TURNS, replayEvents } from '../core/replay.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
@@ -130,6 +131,8 @@ export interface SessionState {
   live: LiveState
   /** Parent tool-call id -> latest progress from its running flare worker. */
   workerProgress?: Record<string, WorkerProgress>
+  /** OSC 7501 status left behind after a turn stops (done/error/idle/blocked). */
+  programOutcome?: ProgramTurnOutcome | null
   hint: string
   usage?: Usage
   pendingApproval?: PendingApproval
@@ -217,11 +220,12 @@ export class SessionController {
     if (this.state.pendingApproval !== undefined) this.answerApproval('cancelled')
     if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
     this.stepStartedAt = undefined
+    const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
     this.set({
       status: 'idle', inFlight: false, stopping: false, live: emptyLive(), workerProgress: {},
+      programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
     })
-    const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
     this.addNotice(`dsh child exited unexpectedly (${how}) — restart dsh-tui to continue`, 'err')
   }
 
@@ -402,15 +406,16 @@ export class SessionController {
     }
     if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
     if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
-    this.set({ inFlight: true, hint: '', live: emptyLive(), pendingApproval: undefined })
+    this.set({ inFlight: true, hint: '', live: emptyLive(), pendingApproval: undefined, programOutcome: undefined })
     try {
       await this.connection.client.request('session/query', {
         sessionId: this.state.sessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
     } catch (error) {
-      this.set({ inFlight: false })
-      this.addNotice(`send failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+      const message = error instanceof Error ? error.message : String(error)
+      this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
+      this.addNotice(`send failed: ${message}`, 'err')
     }
   }
 
@@ -433,7 +438,7 @@ export class SessionController {
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
       sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      live: emptyLive(), workerProgress: {}, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+      live: emptyLive(), workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
@@ -546,7 +551,7 @@ export class SessionController {
     const title = replayed.title ?? ''
     this.stepStartedAt = undefined
     this.set({
-      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), workerProgress: {},
+      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), workerProgress: {}, programOutcome: undefined,
       usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
@@ -703,7 +708,7 @@ export class SessionController {
       if (p.sessionId !== this.state.sessionId) return
       if (p.status === 'running') {
         this.set({
-          status: 'running', inFlight: true, stopping: false,
+          status: 'running', inFlight: true, stopping: false, programOutcome: undefined,
           ...(this.state.runStartedAt === undefined ? { runStartedAt: Date.now() } : {}),
         })
       } else {
@@ -891,6 +896,7 @@ export class SessionController {
             ...(durationMs === undefined ? {} : { durationMs }),
           }],
           workerProgress: {},
+          programOutcome: turnOutcomeFromReason(rawReason),
         })
         break
       }
