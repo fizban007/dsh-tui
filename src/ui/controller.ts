@@ -75,6 +75,10 @@ export interface SessionState {
   bridgeMethods: string[]
   contextWindow?: number
   runStartedAt?: number
+  /** Wall-clock start of the current model step's stream; undefined once the step stops streaming. */
+  streamStartedAt?: number
+  /** Characters streamed in the current model step (the live tok/s numerator). */
+  stepChars: number
   streamChars: number
   stopping: boolean
   /** Output tokens per second of the last completed model step. */
@@ -120,6 +124,7 @@ export class SessionController {
       hint: '',
       thinking: 'titles',
       bridgeMethods: capabilities?.dshTui?.methods ?? [],
+      stepChars: 0,
       streamChars: 0,
       stopping: false,
     }
@@ -258,8 +263,8 @@ export class SessionController {
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
       sessionId: randomUUID(), title: '', status: 'idle', inFlight: false, items: [], live: emptyLive(),
-      hint: '', usage: undefined, pendingApproval: undefined, runStartedAt: undefined, streamChars: 0, stopping: false,
-      tokensPerSec: undefined,
+      hint: '', usage: undefined, pendingApproval: undefined, runStartedAt: undefined, streamStartedAt: undefined,
+      stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
@@ -348,7 +353,7 @@ export class SessionController {
         this.stepStartedAt = undefined
         this.set({
           status: 'idle', inFlight: false, live: emptyLive(), stopping: false,
-          runStartedAt: undefined, streamChars: 0,
+          runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
         })
       }
       return
@@ -363,13 +368,28 @@ export class SessionController {
     switch (chunk.type) {
       case 'text-delta':
         if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-          this.set({ live: { ...live, text: live.text + chunk.text }, streamChars: this.state.streamChars + chunk.text.length })
+          const length = chunk.text.length
+          this.set({
+            live: { ...live, text: live.text + chunk.text },
+            streamChars: this.state.streamChars + length,
+            stepChars: this.state.stepChars + length,
+            ...(this.state.streamStartedAt === undefined ? { streamStartedAt: Date.now() } : {}),
+          })
         }
         break
       case 'reasoning-delta':
         if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-          this.set({ live: { ...live, reasoning: live.reasoning + chunk.text }, streamChars: this.state.streamChars + chunk.text.length })
+          const length = chunk.text.length
+          this.set({
+            live: { ...live, reasoning: live.reasoning + chunk.text },
+            streamChars: this.state.streamChars + length,
+            stepChars: this.state.stepChars + length,
+            ...(this.state.streamStartedAt === undefined ? { streamStartedAt: Date.now() } : {}),
+          })
         }
+        break
+      case 'finish':
+        this.set({ streamStartedAt: undefined, stepChars: 0 })
         break
       case 'tool-call-delta': {
         const index = typeof chunk.index === 'number' ? chunk.index : 0
@@ -425,13 +445,14 @@ export class SessionController {
         }
         this.stepStartedAt = undefined
         this.set({
-          items, live: emptyLive(),
+          items, live: emptyLive(), streamStartedAt: undefined, stepChars: 0,
           ...(usage === undefined ? {} : { usage }),
           ...(tokensPerSec === undefined ? {} : { tokensPerSec }),
         })
         break
       }
       case 'tool/call': {
+        if (this.state.streamStartedAt !== undefined) this.set({ streamStartedAt: undefined, stepChars: 0 })
         this.append({
           id: this.nextId++, kind: 'tool-call',
           callId: String(data.callId ?? ''), name: String(data.name ?? 'tool'), args: String(data.arguments ?? ''),

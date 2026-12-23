@@ -89,6 +89,32 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().tokensPerSec).toBeCloseTo(50)
   })
 
+  it('tracks stream time and chars per model step so tool waits do not dilute the rate', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'step/start', time: 1000, data: { turn: 1, step: 1 } } })
+    notify('dsh-tui/stream', { sessionId, chunk: { type: 'text-delta', text: 'a'.repeat(40) } })
+    let state = controller.getSnapshot()
+    expect(state.streamStartedAt).toEqual(expect.any(Number))
+    expect(state.stepChars).toBe(40)
+    notify('dsh-tui/stream', { sessionId, chunk: { type: 'finish' } })
+    state = controller.getSnapshot()
+    expect(state.streamStartedAt).toBeUndefined()
+    expect(state.stepChars).toBe(0)
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 3000, data: { message: { content: [{ type: 'text', text: 'a'.repeat(40) }] }, usage: { inputTokens: 10, outputTokens: 100 } } } })
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 't1', name: 'bash', arguments: '{"command":"sleep 5"}' } } })
+    state = controller.getSnapshot()
+    expect(state.tokensPerSec).toBeCloseTo(50)
+    expect(state.streamStartedAt).toBeUndefined()
+    // the next step counts its own chars, while the turn total keeps accumulating
+    notify('dsh-tui/stream', { sessionId, chunk: { type: 'reasoning-delta', text: 'b'.repeat(20) } })
+    state = controller.getSnapshot()
+    expect(state.stepChars).toBe(20)
+    expect(state.streamChars).toBe(60)
+  })
+
   it('counts prompt tokens as input + cached in /status rows', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

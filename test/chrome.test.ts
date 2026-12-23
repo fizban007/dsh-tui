@@ -12,7 +12,7 @@ function stateWith(extra: Partial<SessionState> = {}): SessionState {
   return {
     sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
     status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} }, hint: '',
-    thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
+    thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false, ...extra,
   }
 }
 
@@ -53,6 +53,21 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(text).toContain('  │  ')
     expect(text).not.toContain('━')
     expect(text.length).toBe(120)
+  })
+  it('measures live tok/s over the active model step, not tool-wait time, and keeps the last step rate while waiting', () => {
+    const now = Date.now()
+    const streaming = stateWith({
+      status: 'running', inFlight: true, runStartedAt: now - 60_000,
+      streamStartedAt: now - 2_000, stepChars: 80, streamChars: 800, tokensPerSec: 12,
+    })
+    const live = footerLine(streaming, p, 120, { text: '? for shortcuts', flash: false }, now).spans.map(span => span.text).join('')
+    expect(live).toContain('10.0 tok/s')
+    const waiting = stateWith({
+      status: 'running', inFlight: true, runStartedAt: now - 60_000,
+      streamChars: 800, tokensPerSec: 42.5,
+    })
+    const waitingText = footerLine(waiting, p, 120, { text: '? for shortcuts', flash: false }, now).spans.map(span => span.text).join('')
+    expect(waitingText).toContain('42.5 tok/s')
   })
   it('keeps a large reused flare prefix in the context instead of showing only the fresh delta', () => {
     const state = stateWith({ usage: { inputTokens: 2_000, outputTokens: 40, cacheReadTokens: 98_000 }, contextWindow: 200_000 })

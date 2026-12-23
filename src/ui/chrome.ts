@@ -149,8 +149,10 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
   }
 
   const telemetry: Span[][] = []
-  const elapsed = state.runStartedAt === undefined ? 0 : (nowMs - state.runStartedAt) / 1000
-  const liveRate = busy && state.streamChars > 0 && elapsed > 0.05 ? (state.streamChars / 4) / elapsed : undefined
+  // Live rate counts only time the model spent streaming this step, not tool execution/waits in the turn;
+  // once the step's stream is finished, keep showing that step's rate instead of decaying.
+  const streamElapsed = state.streamStartedAt === undefined ? 0 : (nowMs - state.streamStartedAt) / 1000
+  const liveRate = busy && state.stepChars > 0 && streamElapsed > 0.05 ? (state.stepChars / 4) / streamElapsed : undefined
   const rate = liveRate ?? state.tokensPerSec
   if (rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
   const cache = state.usage?.cacheReadTokens ?? 0
