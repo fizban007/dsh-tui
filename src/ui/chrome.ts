@@ -84,24 +84,6 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   return out
 }
 
-function barCells(level: number, n: number, p: Palette): Span[] {
-  const ke = level * n
-  const ek = Math.min(n - 1, Math.floor(ke))
-  const fr = ke - Math.floor(ke)
-  const last = Math.max(fr >= 0.5 || ke >= n ? ek : ek - 1, level * 100 >= 0.5 ? 0 : -1)
-  const cells: Span[] = []
-  for (let k = 0; k < n; k++) cells.push({ text: '━', color: k <= last ? 'accent' : 'rule' })
-  return cells
-}
-
-export function footerBarWidth(columns: number): number {
-  if (columns < 60) return 0
-  if (columns < 90) return 8
-  if (columns < 110) return 12
-  if (columns < 140) return 20
-  return 28
-}
-
 /** flare-code's footer spinner frames (braille). */
 export const FOOTER_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 
@@ -171,21 +153,17 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
   const liveRate = busy && state.streamChars > 0 && elapsed > 0.05 ? (state.streamChars / 4) / elapsed : undefined
   const rate = liveRate ?? state.tokensPerSec
   if (rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
-  const used = state.usage?.inputTokens
-  if (used !== undefined) {
+  const cache = state.usage?.cacheReadTokens ?? 0
+  const contextTokens = state.usage === undefined ? undefined : (state.usage.inputTokens ?? 0) + cache
+  if (contextTokens !== undefined) {
     const window = state.contextWindow
     if (window !== undefined && window > 0) {
-      const level = Math.min(1, used / window)
-      const n = footerBarWidth(width)
-      const part: Span[] = []
-      if (n > 0) part.push({ text: 'context ' }, ...barCells(level, n, p), { text: ` ${Math.round(level * 100)}% ${kfmt(used)}/${kfmt(window)}` })
-      else part.push({ text: `context ${Math.round(level * 100)}% ${kfmt(used)}/${kfmt(window)}` })
-      telemetry.push(part)
+      const level = Math.min(1, contextTokens / window)
+      telemetry.push([{ text: `context ${Math.round(level * 100)}% ${kfmt(contextTokens)}/${kfmt(window)}` }])
     } else {
-      telemetry.push([{ text: `ctx ${kfmt(used)}` }])
+      telemetry.push([{ text: `ctx ${kfmt(contextTokens)}` }])
     }
-    const cache = state.usage?.cacheReadTokens
-    if (cache !== undefined && used > 0) telemetry.push([{ text: `hit ${Math.min(100, Math.round(100 * cache / used))}%` }])
+    if (cache > 0 && contextTokens > 0) telemetry.push([{ text: `hit ${Math.min(100, Math.round(100 * cache / contextTokens))}%` }])
   }
   if (telemetry.length > 0) {
     if (right.length > 0) right.push({ text: '  │  ', color: 'rule' })

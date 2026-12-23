@@ -38,16 +38,21 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(narrow).toContain(' · effort high')
     expect(narrow).not.toContain(' · tmp')
   })
-  it('draws the context bar with used/window, cache hit and tokens per second', () => {
+  it('shows context as prompt tokens (input + cached) without a progress bar, plus cache hit and tokens per second', () => {
     const state = stateWith({ usage: { inputTokens: 50_000, outputTokens: 300, cacheReadTokens: 20_000 }, contextWindow: 200_000, tokensPerSec: 12.34 })
     const text = footerLine(state, p, 120, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
     expect(text).toContain('12.3 tok/s')
-    expect(text).toContain('context ')
-    expect(text).toContain('━')
-    expect(text).toContain('25% 50.0K/200.0K')
-    expect(text).toContain('hit 40%')
+    expect(text).toContain('context 35% 70.0K/200.0K')
+    expect(text).toContain('hit 29%')
     expect(text).toContain('  │  ')
+    expect(text).not.toContain('━')
     expect(text.length).toBe(120)
+  })
+  it('keeps a large reused flare prefix in the context instead of showing only the fresh delta', () => {
+    const state = stateWith({ usage: { inputTokens: 2_000, outputTokens: 40, cacheReadTokens: 98_000 }, contextWindow: 200_000 })
+    const text = footerLine(state, p, 120, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(text).toContain('context 50% 100.0K/200.0K')
+    expect(text).toContain('hit 98%')
   })
   it('shows the braille working spinner, elapsed seconds and the Esc hint while busy', () => {
     const state = stateWith({ status: 'running', inFlight: true, runStartedAt: Date.now() - 5000 })

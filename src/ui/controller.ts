@@ -178,16 +178,19 @@ export class SessionController {
     const state = this.state
     const route = `${state.route.model} · ${state.route.reasoningEffort ?? 'default'} · ${state.route.provider}`
     const usage = state.usage
-    const cached = usage?.inputTokens !== undefined && usage.inputTokens > 0 && usage.cacheReadTokens !== undefined
-      ? ` (${Math.round(100 * usage.cacheReadTokens / usage.inputTokens)}% cached)`
+    // dsh adapters (flare especially) report fresh prompt tokens as inputTokens and the reused prefix as
+    // cacheReadTokens: the context is their sum, the prompt.
+    const cache = usage?.cacheReadTokens ?? 0
+    const promptTokens = (usage?.inputTokens ?? 0) + cache
+    const cached = usage !== undefined && promptTokens > 0 && cache > 0
+      ? ` (${Math.round(100 * cache / promptTokens)}% cached)`
       : ''
-    const used = usage?.inputTokens
-    const context = used === undefined
+    const context = usage === undefined
       ? 'no request yet'
-      : `${used.toLocaleString()} tokens${state.contextWindow === undefined ? '' : ` of ${state.contextWindow.toLocaleString()} (${Math.round(100 * used / state.contextWindow)}%)`}`
+      : `${promptTokens.toLocaleString()} tokens${state.contextWindow === undefined ? '' : ` of ${state.contextWindow.toLocaleString()} (${Math.round(100 * promptTokens / state.contextWindow)}%)`}`
     const tokens = usage === undefined
       ? 'no tokens reported yet'
-      : `in ${(usage.inputTokens ?? 0).toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
+      : `in ${promptTokens.toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
     const diagnostics = this.connection.diagnostics()
     return [
       ['Model', route],

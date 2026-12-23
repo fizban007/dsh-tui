@@ -10,6 +10,7 @@ function fakeConnection(): { connection: Connection; notify: (method: string, pa
     target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
     route: { provider: 'flare', model: 'local-model' },
     capabilities: {},
+    diagnostics: () => [],
     client: {
       onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
       onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
@@ -85,6 +86,16 @@ describe('SessionController', () => {
     notify('session.event', { sessionId, event: { type: 'step/start', time: 1000, data: { turn: 1, step: 1 } } })
     notify('session.event', { sessionId, event: { type: 'assistant/message', time: 3000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 10, outputTokens: 100 } } } })
     expect(controller.getSnapshot().tokensPerSec).toBeCloseTo(50)
+  })
+
+  it('counts prompt tokens as input + cached in /status rows', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 2_000, outputTokens: 40, cacheReadTokens: 98_000, totalTokens: 100_040 } } } })
+    const rows = Object.fromEntries(controller.statusRows())
+    expect(rows.Context).toContain('100,000 tokens')
+    expect(rows.Tokens).toContain('in 100,000 (98% cached)')
   })
 
   it('asks for approval and resolves with the chosen outcome', async () => {
