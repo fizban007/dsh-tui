@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Box, Static, Text, useApp, useInput, useStdout } from 'ink'
+import { writeFileSync } from 'node:fs'
+import { Box, Static, Text, useApp, useInput, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import {
@@ -10,6 +11,7 @@ import {
   pickerLines, pickerShown, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
 import { PALETTES, detectTheme, type Palette } from './theme.js'
+import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import type { ApprovalOutcome, SessionController, ThinkingMode } from './controller.js'
 
 function typeError(error: unknown): string {
@@ -72,9 +74,13 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
   const [expanded, setExpanded] = useState(false)
   const [anchor, setAnchor] = useState<number | null>(null)
+  const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
+  const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
+  const press = useRef<{ x: number; y: number } | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
   const { exit } = useApp()
   const { stdout } = useStdout()
+  const { stdin } = useStdin()
   const palette = PALETTES[detectTheme()]
 
   useEffect(() => {
@@ -100,7 +106,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     return () => { clearInterval(timer) }
   }, [busy])
 
-  useEffect(() => { setAnchor(null) }, [state.sessionId])
+  useEffect(() => { setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); press.current = undefined }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0) }, [input])
   useEffect(() => {
@@ -281,7 +287,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       }
     : picker
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
-  const logLines = buildLogLines(state, width, expanded, palette)
+  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen })
   const activity = activePicker === undefined ? activityLines(state, palette, width, Date.now()) : []
   const menu = menuDismissed ? [] : menuMatches(input)
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
@@ -315,6 +321,75 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     : activity.length + 1 + inputView.length + 1 + bottomLines.length
   const viewportHeight = Math.max(3, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
+  const indicator = (below: number): RenderedLine => ({
+    spans: [{ text: `  ↓ ${below} newer lines · scroll down, PgDn or End`, dim: true }],
+    click: { kind: 'tail' },
+  })
+  const visibleLines = slice.lines.map((line, index) => index === slice.lines.length - 1 && slice.below > 0 ? indicator(slice.below) : line)
+
+  const debugLayout = process.env.DSH_TUI_DEBUG_LAYOUT
+  useEffect(() => {
+    if (debugLayout === undefined) return
+    writeFileSync(debugLayout, JSON.stringify(visibleLines.map((line, row) => ({
+      row,
+      text: line.spans.map(span => span.text).join('').trimEnd(),
+      click: line.click ?? null,
+    }))), 'utf8')
+  })
+
+  const handleMouse = (event: SgrMouseEvent): void => {
+    if (!fullscreen) return
+    const direction = wheelDirection(event.button)
+    if (direction !== undefined) {
+      const lines = 3 * ((event.button & 8) !== 0 ? 5 : 1)
+      const delta = direction === -1 ? lines : -lines
+      setAnchor(current => {
+        const top = current ?? slice.maxTop
+        const next = Math.max(0, Math.min(slice.maxTop, top - delta))
+        return next >= slice.maxTop ? null : next
+      })
+      return
+    }
+    if (activePicker !== undefined || helpOpen) return
+    if (event.release) {
+      const pressed = press.current
+      press.current = undefined
+      if (pressed === undefined || pressed.x !== event.x || pressed.y !== event.y) return
+      const target = visibleLines[event.y]?.click
+      if (target === undefined) return
+      if (target.kind === 'tail') { setAnchor(null); return }
+      if (target.kind === 'reasoning') {
+        setReasoningOpen(current => new Map(current).set(target.id, !target.expanded))
+        return
+      }
+      setToolOpen(current => new Map(current).set(target.key, !target.expanded))
+      return
+    }
+    if (isMotion(event)) return
+    if (isLeftButton(event)) press.current = { x: event.x, y: event.y }
+  }
+
+  const mouseRef = useRef(handleMouse)
+  mouseRef.current = handleMouse
+  useEffect(() => {
+    // Ink drops SGR mouse reports before useInput, so read them off stdin directly (partial frames buffered).
+    let pending = ''
+    const onData = (data: Buffer | string): void => {
+      pending += typeof data === 'string' ? data : data.toString('utf8')
+      const pattern = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
+      let last = 0
+      for (const match of pending.matchAll(pattern)) {
+        const events = parseMouseChunk(match[0])
+        if (events !== undefined) for (const event of events) mouseRef.current(event)
+        last = (match.index ?? 0) + match[0].length
+      }
+      const rest = pending.slice(last)
+      pending = /^\x1b(?:\[(?:<(?:[0-9;]*)?)?)?$/.test(rest) ? rest : ''
+      if (pending.length > 32) pending = ''
+    }
+    stdin.on('data', onData)
+    return () => { stdin.off('data', onData) }
+  }, [stdin])
 
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
@@ -379,6 +454,8 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     }
     if (key.ctrl && chunk === 'l') { setTick(value => value + 1); return }
     if (key.ctrl && chunk === 'o') {
+      setToolOpen(new Map())
+      setReasoningOpen(new Map())
       setExpanded(current => {
         const next = !current
         showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
@@ -484,9 +561,6 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       edit((value, position) => ({ value: value.slice(0, position) + chunk + value.slice(position), position: position + chunk.length }))
     }
   }, { isActive: true })
-
-  const indicator = (below: number): RenderedLine => ({ spans: [{ text: `  ↓ ${below} newer lines · scroll down, PgDn or End`, dim: true }] })
-  const visibleLines = slice.lines.map((line, index) => index === slice.lines.length - 1 && slice.below > 0 ? indicator(slice.below) : line)
 
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>

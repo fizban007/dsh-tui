@@ -16,7 +16,21 @@ export interface Span {
   inverse?: boolean
 }
 
-export interface RenderedLine { spans: Span[] }
+export type ClickTarget =
+  | { kind: 'reasoning'; id: number; expanded: boolean }
+  | { kind: 'tool'; key: string; expanded: boolean }
+  | { kind: 'tail' }
+
+export interface RenderedLine {
+  spans: Span[]
+  /** What a click on this row does (pi-style MouseRegion targets on thinking and tool blocks). */
+  click?: ClickTarget
+}
+
+export interface FoldOverrides {
+  reasoning?: ReadonlyMap<number, boolean>
+  tools?: ReadonlyMap<string, boolean>
+}
 
 // ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
 function charWidth(ch: string): number {
@@ -249,7 +263,9 @@ export function reasoningTitle(text: string): { title: string; body: string } {
   const trimmed = text.trim()
   if (trimmed.length === 0) return { title: '', body: '' }
   const first = trimmed.split('\n')[0] ?? ''
-  return { title: first.slice(0, 100).trim(), body: trimmed.slice(first.length).trim() }
+  const rest = trimmed.slice(first.length).trim()
+  // dsh reasoning has no bold title: the first line is the label, the whole text is what expands under it.
+  return { title: first.slice(0, 100).trim(), body: rest.length > 0 ? rest : trimmed }
 }
 
 // ---- bash runs: freehand's command kinds and summary line -------------------------------------------------------- //
@@ -389,18 +405,18 @@ function diffViewLines(files: FileDiff[], width: number, expanded: boolean): Ren
       if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
       out.push({ spans })
     }
-    if (diff.length > cap) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… about ${diff.length - cap} more lines`, dim: true }] })
   }
   return out
 }
 
-function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }>, ctx: LogContext): RenderedLine[] {
+function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }>, ctx: LogContext, open: boolean, key: string): RenderedLine[] {
   const { width, palette } = ctx
+  const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const commands = calls.map(entry => bashArgs(entry.call))
   const running = calls.some(entry => entry.result === undefined)
   const failed = calls.filter(entry => entry.result !== undefined && entry.result.status === 'error')
   const out: RenderedLine[] = []
-  if (ctx.expanded) {
+  if (open) {
     calls.forEach((entry, index) => {
       if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
       const result = entry.result
@@ -418,7 +434,7 @@ function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       for (const line of shown) out.push(...wrapSpans([{ text: ' │    ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │    ', color: 'rule' }, ...rendered.spans] }))
     })
-    return out
+    return out.map(line => ({ ...line, click: target }))
   }
   const summary = summarySpans(commands, running)
   if (failed.length > 0) summary.push({ text: ` · ${failed.length} failed`, color: 'err' })
@@ -434,26 +450,33 @@ function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }
       out.push(...wrapSpans([{ text: ' │      ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │      ', color: 'rule' }, ...rendered.spans] }))
     }
   }
-  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (ctrl+o for every command)`, dim: true }] })
-  return out
+  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }] })
+  return out.map(line => ({ ...line, click: target }))
 }
 
-function nonBashToolLines(call: Extract<Item, { kind: 'tool-call' }>, result: Extract<Item, { kind: 'tool-result' }>, ctx: LogContext): RenderedLine[] {
+function nonBashToolLines(call: Extract<Item, { kind: 'tool-call' }>, result: Extract<Item, { kind: 'tool-result' }>, ctx: LogContext, open: boolean, key: string): RenderedLine[] {
   const { width } = ctx
+  const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const meta: Span[] | undefined = result.status === 'error' ? [{ text: statusText(result), color: 'err' }] : undefined
   const out: RenderedLine[] = []
-  out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)] })
-  const lines = result.output.replace(/\n+$/, '').split('\n')
-  const shown = result.output.length === 0 ? [] : lines.slice(0, 3)
+  out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)], click: target })
+  const allLines = result.output.length === 0 ? [] : result.output.replace(/\n+$/, '').split('\n')
+  const shown = open ? allLines.slice(0, 500) : allLines.slice(0, 3)
   for (const line of shown) {
     const rendered = wrapSpans([{ text: INDENT, color: 'rule' }, { text: line, ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }], width)
-    rendered.forEach((row, index) => out.push(index === 0 ? row : { spans: [{ text: INDENT, color: 'rule' }, ...row.spans] }))
+    rendered.forEach((row, index) => out.push({ ...(index === 0 ? row : { spans: [{ text: INDENT, color: 'rule' }, ...row.spans] }), click: target }))
   }
-  if (result.diffs !== undefined) out.push(...diffViewLines(result.diffs, width, ctx.expanded))
+  if (open && allLines.length > 500) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… +${allLines.length - 500} lines`, dim: true }], click: target })
+  if (!open && allLines.length > 3) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… +${allLines.length - 3} more lines (click to expand)`, dim: true }], click: target })
+  if (result.diffs !== undefined) {
+    for (const line of diffViewLines(result.diffs, width, open)) out.push({ ...line, click: target })
+    const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > (open ? 400 : 24))
+    if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: open ? '… more diff lines' : '… more diff lines (click to expand)', dim: true }], click: target })
+  }
   return out
 }
 
-export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette): RenderedLine[] {
+export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette, folds: FoldOverrides = {}): RenderedLine[] {
   const w = Math.max(24, width)
   const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
   const out: RenderedLine[] = []
@@ -511,11 +534,13 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
       case 'reasoning': {
         gap('reasoning')
         if (state.thinking !== 'off' && item.title.length > 0) {
-          out.push({ spans: [{ text: ` ◇ ${pastTense(item.title)}` }] })
-          if (state.thinking === 'full') {
+          const open = folds.reasoning?.get(item.id) ?? state.thinking === 'full'
+          const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
+          out.push({ spans: [{ text: ` ◇ ${pastTense(item.title)}` }], click: target })
+          if (open) {
             for (const line of item.body.split('\n')) {
               if (line.trim().length === 0) continue
-              out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w))
+              out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w).map(rendered => ({ ...rendered, click: target })))
             }
           }
         }
@@ -539,7 +564,9 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
             break
           }
           gap('tool')
-          out.push(...bashGroupLines(calls, ctx))
+          const key = calls[0]?.call.callId !== undefined && calls[0].call.callId.length > 0 ? calls[0].call.callId : `bash-${calls[0]?.call.id ?? 0}`
+          const open = folds.tools?.get(key) ?? ctx.expanded
+          out.push(...bashGroupLines(calls, ctx, open, key))
           i = j - 1
           break
         }
@@ -547,7 +574,9 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         if (result === undefined) break
         consumed.add(result.id)
         gap('tool')
-        out.push(...nonBashToolLines(item, result, ctx))
+        const key = item.callId.length > 0 ? item.callId : `call-${item.id}`
+        const open = folds.tools?.get(key) ?? ctx.expanded
+        out.push(...nonBashToolLines(item, result, ctx, open, key))
         break
       }
       case 'tool-result':

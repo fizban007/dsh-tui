@@ -15,8 +15,8 @@ export interface TuiOptions {
   fullscreen?: boolean
 }
 
-const ENTER_ALT_SCREEN = '\x1b[?1049h'
-const LEAVE_ALT_SCREEN = '\x1b[?1049l\x1b[?25h'
+const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h'
 
 export async function runTui(options: TuiOptions): Promise<number> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
