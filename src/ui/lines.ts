@@ -533,12 +533,13 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
       }
       case 'reasoning': {
         gap('reasoning')
-        if (state.thinking !== 'off' && item.title.length > 0) {
+        if (state.thinking !== 'off' && item.text.trim().length > 0) {
           const open = folds.reasoning?.get(item.id) ?? state.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
-          out.push({ spans: [{ text: ` ◇ ${pastTense(item.title)}` }], click: target })
+          // pi's hidden thinking label: the block folds to one muted label and expands to the whole text.
+          out.push({ spans: [{ text: ' ◇ Thinking...', dim: true, italic: true }], click: target })
           if (open) {
-            for (const line of item.body.split('\n')) {
+            for (const line of item.text.split('\n')) {
               if (line.trim().length === 0) continue
               out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w).map(rendered => ({ ...rendered, click: target })))
             }

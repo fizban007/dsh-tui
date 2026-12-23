@@ -78,11 +78,14 @@ describe('log grammar', () => {
     expect(band.map(span => span.text).join('').length).toBe(60)
     expect(lines[1]?.spans[0]).toEqual({ text: ' │', color: 'rule' })
   })
-  it('shows reasoning titles (titles/full/off) with the past-tense title', () => {
-    const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps' }]
-    expect(textOf(buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p))).toEqual([' ◇ Checked the logs'])
+  it('folds reasoning to pi’s “Thinking...” label and expands to the whole block', () => {
+    const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps', text: 'Checking the logs\nDetailed steps' }]
+    const folded = buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p)
+    expect(textOf(folded)).toEqual([' ◇ Thinking...'])
+    expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 1, expanded: false })
+    expect(folded[0]?.spans.every(span => span.dim === true && span.italic === true)).toBe(true)
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
-    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ◇ Checked the logs', ' │ Detailed steps'])
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ◇ Thinking...', ' │ Checking the logs', ' │ Detailed steps'])
   })
   it('renders a non-bash tool card with elbow result lines and a failed meta', () => {
     const items: Item[] = [
@@ -129,12 +132,13 @@ describe('log grammar', () => {
     expect(del?.spans.every(span => span.bg === 'del_bg')).toBe(true)
   })
   it('tags lines with click targets and expands reasoning and tool blocks through fold overrides', () => {
-    const reasoning: Item[] = [{ id: 7, kind: 'reasoning', title: 'Checking logs', body: 'detail here' }]
+    const reasoning: Item[] = [{ id: 7, kind: 'reasoning', title: 'Checking logs', body: 'detail here', text: 'Checking logs\ndetail here' }]
     const folded = buildLogLines(stateWith(reasoning), 60, false, p)
     expect(folded).toHaveLength(1)
+    expect(textOf(folded)).toEqual([' ◇ Thinking...'])
     expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 7, expanded: false })
     const opened = buildLogLines(stateWith(reasoning), 60, false, p, { reasoning: new Map([[7, true]]) })
-    expect(textOf(opened)).toEqual([' ◇ Checked logs', ' │ detail here'])
+    expect(textOf(opened)).toEqual([' ◇ Thinking...', ' │ Checking logs', ' │ detail here'])
     expect(opened.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
 
     const tool: Item[] = [

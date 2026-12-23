@@ -68,8 +68,8 @@ interface SelectionGesture {
 interface TextClickState { time: number; row: number; wordStart: number; wordEnd: number; count: number }
 
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
-  titles: 'not in the conversation (the default; -p prints one line per step)',
-  full: "each step's whole summary in the conversation",
+  titles: 'folded to “Thinking...” (the default; click to expand)',
+  full: 'each step’s whole reasoning shown',
   off: 'nothing anywhere',
 }
 

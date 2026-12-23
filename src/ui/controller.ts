@@ -14,7 +14,7 @@ export type Item =
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: Span[][] }
   | { id: number; kind: 'assistant'; text: string }
-  | { id: number; kind: 'reasoning'; title: string; body: string }
+  | { id: number; kind: 'reasoning'; title: string; body: string; text: string }
   | { id: number; kind: 'tool-call'; callId: string; name: string; args: string; startedAt: number }
   | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
@@ -398,7 +398,7 @@ export class SessionController {
         const items = [...this.state.items]
         if (reasoning.trim().length > 0) {
           const { title, body } = reasoningTitle(reasoning)
-          items.push({ id: this.nextId++, kind: 'reasoning', title, body })
+          items.push({ id: this.nextId++, kind: 'reasoning', title, body, text: reasoning })
         }
         if (text.trim().length > 0) items.push({ id: this.nextId++, kind: 'assistant', text })
         const usage = data.usage === undefined ? this.state.usage : (normalizeUsage(data.usage) ?? this.state.usage)
