@@ -2,11 +2,11 @@
 
 A small, freehand-shaped terminal UI for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) that attaches to whichever dsh profiles you point it at.
 
-The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M2 are implemented:**
+The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M2.5 are implemented:**
 
 - target config (`dsh-tui`, `freehand`, `flare` built in), profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
 - bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list`, `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
-- freehand-shaped Ink UI: scrollback transcript (`<Static>`) with thread markers, Markdown-lite replies, tool cards with output tails and line diffs, streaming reasoning/text, approval prompt (`y`/`n`/Esc);
+- freehand-shaped Ink UI: **fullscreen by default** (alternate screen, scrollable transcript viewport with `PgUp`/`PgDn` and `Home`/`End`, transcript dumped to scrollback on exit) or `--inline` (`<Static>` scrollback); thread markers, Markdown-lite replies, tool cards with output tails and line diffs, streaming reasoning/text, approval prompt (`y`/`n`/Esc);
 - slash menu and commands: `/help`, `/new`, `/status`, `/model`, `/effort` (pickers), `/copy`, `/thinking`, `/quit`, aliases, with `/compact`, `/permission`, `/plan`, `/goal` routed to dsh;
 - cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, resize handling, footer with route/effort/status/tokens/context/session.
 
@@ -23,7 +23,7 @@ node dist/cli.js --profile web            # ad-hoc target for any dsh profile
 pnpm test
 ```
 
-Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
+Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--inline` (scrollback UI instead of fullscreen), `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
 
 Targets live in `~/.config/dsh-tui/config.toml`:
 
