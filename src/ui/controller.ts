@@ -3,7 +3,7 @@ import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { redactSecrets, secretValues } from '../core/redact.js'
 import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
-import { REPLAY_TURNS, replayEvents } from '../core/replay.js'
+import { COMPACTION_NOTICE, REPLAY_TURNS, replayEvents } from '../core/replay.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
 
@@ -744,6 +744,10 @@ export class SessionController {
         } else if (kind !== 'success' && kind !== 'ok') {
           this.addNotice(`command ${kind}`, 'err')
         }
+        break
+      }
+      case 'compaction/end': {
+        this.addNotice(COMPACTION_NOTICE, 'dim')
         break
       }
       case 'session/title': {

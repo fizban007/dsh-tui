@@ -103,6 +103,7 @@ Environment variables:
 - pi-style mouse: click to fold/expand thinking, tools and shell groups, drag selection with copy-on-release, word/line multi-click, wheel scroll, picker/menu clicks, `/mouse` toggle;
 - sessions: replay on resume (last 40 turns, injected reminders filtered), titles, `/cwd`, `/resume` picker, `/sessions`, `-c`, `--resume [id]`, cross-target continuation via the shared session store;
 - modals: tool approvals and `ask_user_question` (single/multi-select, typed answers, sequential questions, Esc dismiss); native `/permission` preset picker and `/plan`/`/goal`/`/compact` result rendering;
+- context compaction surfaces a dim `Context compacted · earlier turns summarized for the model` notice in live sessions and when replaying a compacted session; the generated checkpoint user message stays hidden;
 - flare profile worker tools: `scout`/`audit`/`modify` fold into mission-aware summaries (`Scouted 1 question`, `Modified 1 task +1 −0`), treat `success: false` worker output as a failure, and expand to the worker summary, verbatim `Pins`, image-pin notices, and colored unified diffs; flare safety approvals are labelled as worker shell/file operations and show the screened command or path (carried in the approval reason by `dsh-flare`);
 - diagnostics and hardening: `/status` + `/diag`, child-exit and protocol-warning notices, bridge protocol-version check, bounded shutdown, temp overlay cleanup, terminal/signal cleanup, credential redaction.
 

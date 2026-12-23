@@ -84,6 +84,15 @@ describe('SessionController', () => {
     expect(edited).toMatchObject({ name: 'edit', status: 'ok', diffs: [{ path: '/tmp/a.txt', oldText: 'a', newText: 'b' }] })
   })
 
+  it('shows a dim notice when the harness compacts the context', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'compaction/end', data: { compactionId: 'c1', turn: 2 } } })
+    const notice = controller.getSnapshot().items.find(item => item.kind === 'notice')
+    expect(notice).toMatchObject({ kind: 'notice', style: 'dim', text: 'Context compacted · earlier turns summarized for the model' })
+  })
+
   it('marks flare worker results with success:false as failed while keeping their text', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

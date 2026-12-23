@@ -3,6 +3,8 @@ import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks } fro
 import { reasoningTitle } from '../ui/lines.js'
 import type { Item } from '../ui/controller.js'
 
+export const COMPACTION_NOTICE = 'Context compacted · earlier turns summarized for the model'
+
 /** Freehand's resume depth: replay the last 40 turns, note how many earlier ones were left out. */
 export const REPLAY_TURNS = 40
 
@@ -24,6 +26,7 @@ export function replayEvents(events: unknown[], nextId: () => number, maxTurns: 
   let current: TurnDraft | undefined
   let explicitTitle: string | undefined
   let firstPrompt: string | undefined
+  let compacted = false
   const ensureTurn = (time?: number): TurnDraft => {
     if (current === undefined) {
       current = { items: [], ...(time === undefined ? {} : { startTime: time }) }
@@ -57,6 +60,10 @@ export function replayEvents(events: unknown[], nextId: () => number, maxTurns: 
           : undefined
         const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
         const durationMs = time !== undefined && turn.startTime !== undefined ? Math.max(0, time - turn.startTime) : undefined
+        if (compacted) {
+          turn.items.push({ id: nextId(), kind: 'notice', text: COMPACTION_NOTICE, style: 'dim' })
+          compacted = false
+        }
         turn.items.push({
           id: nextId(), kind: 'turn-end', outcome,
           ...(why === undefined || why.length === 0 ? {} : { reason: why }),
@@ -72,8 +79,17 @@ export function replayEvents(events: unknown[], nextId: () => number, maxTurns: 
         const text = textFromBlocks(data.content).trim()
         if (text.length > 0) {
           if (firstPrompt === undefined) firstPrompt = text.replace(/\s+/g, ' ').slice(0, 80)
-          ensureTurn(time).items.push({ id: nextId(), kind: 'user', text })
+          const turn = ensureTurn(time)
+          turn.items.push({ id: nextId(), kind: 'user', text })
+          if (compacted) {
+            turn.items.push({ id: nextId(), kind: 'notice', text: COMPACTION_NOTICE, style: 'dim' })
+            compacted = false
+          }
         }
+        break
+      }
+      case 'compaction/end': {
+        compacted = true
         break
       }
       case 'assistant/message': {

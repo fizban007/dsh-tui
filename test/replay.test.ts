@@ -50,6 +50,26 @@ describe('session replay', () => {
     ])
   })
 
+  it('places a compaction notice after the prompt of the turn being compacted and skips the checkpoint message', () => {
+    const replayed = replayEvents([
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'earlier' }], source: { kind: 'user' } } },
+      { type: 'assistant/message', time: 1100, data: { message: { content: [{ type: 'text', text: 'earlier answer' }] } } },
+      { type: 'turn/end', time: 1200, data: { reason: { kind: 'completed' } } },
+      { type: 'turn/start', time: 2000, data: { turn: 2 } },
+      { type: 'compaction/start', time: 2001, data: { compactionId: 'c1' } },
+      { type: 'compaction/end', time: 2002, data: { compactionId: 'c1' } },
+      { type: 'user/message', time: 2003, data: { content: [{ type: 'text', text: 'This is an automatically generated checkpoint' }], source: { kind: 'compact-checkpoint' } } },
+      { type: 'user/message', time: 2004, data: { content: [{ type: 'text', text: 'next question' }], source: { kind: 'user' } } },
+      { type: 'assistant/message', time: 2100, data: { message: { content: [{ type: 'text', text: 'next answer' }] } } },
+      { type: 'turn/end', time: 2200, data: { reason: { kind: 'completed' } } },
+    ], counter())
+    expect(replayed.items.map(item => item.kind)).toEqual([
+      'user', 'assistant', 'turn-end', 'user', 'notice', 'assistant', 'turn-end',
+    ])
+    expect(replayed.items[4]).toMatchObject({ kind: 'notice', style: 'dim', text: 'Context compacted · earlier turns summarized for the model' })
+  })
+
   it('falls back to the first prompt for the title and keeps only the last maxTurns turns', () => {
     const events: unknown[] = []
     for (let turn = 1; turn <= 3; turn++) {
