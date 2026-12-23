@@ -87,6 +87,19 @@ class BridgeServer extends BaseServer {
     return (this as any).sessions as Map<string, any>
   }
 
+  /** Resolve a Cordis service without tripping its inject guard when the service is absent. */
+  private service(name: string): any {
+    try {
+      const value = this.ctxRef.get?.(name)
+      if (value !== undefined) return value
+    } catch { /* fall through */ }
+    try {
+      return this.ctxRef[name]
+    } catch {
+      return undefined
+    }
+  }
+
   private record(sessionId: unknown): any {
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
     const record = this.sessionsMap().get(sessionId)
@@ -115,7 +128,7 @@ class BridgeServer extends BaseServer {
   }
 
   private async listSessions(params: any): Promise<any> {
-    const persistence = this.ctxRef.get?.('sessionPersistence') ?? this.ctxRef.sessionPersistence
+    const persistence = this.service('sessionPersistence')
     if (persistence === undefined || typeof persistence.list !== 'function') {
       throw new Error('session/list needs the sessionPersistence service in this profile')
     }
@@ -197,7 +210,7 @@ class BridgeServer extends BaseServer {
     } else {
       reasoningEffort = current?.reasoningEffort
     }
-    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    const llm = this.service('llm')
     if (llm !== undefined && typeof llm.resolveModelInfo === 'function') {
       const info = await llm.resolveModelInfo(provider, model)
       if (reasoningEffort !== undefined) {
@@ -213,7 +226,7 @@ class BridgeServer extends BaseServer {
   }
 
   private async modelCatalog(params: any): Promise<any> {
-    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    const llm = this.service('llm')
     if (llm === undefined || typeof llm.listModels !== 'function') throw new Error('llm/catalog needs the llm service in this profile')
     const filter = typeof params?.provider === 'string' ? params.provider : undefined
     const providers = (typeof llm.listProviders === 'function' ? llm.listProviders() : [])
@@ -240,7 +253,7 @@ class BridgeServer extends BaseServer {
     const provider = params?.provider
     const model = params?.model
     if (typeof provider !== 'string' || typeof model !== 'string') throw new TypeError('llm/model needs provider and model strings')
-    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    const llm = this.service('llm')
     if (llm === undefined || typeof llm.resolveModelInfo !== 'function') throw new Error('llm/model needs the llm service in this profile')
     const info = await llm.resolveModelInfo(provider, model)
     return {
@@ -258,7 +271,7 @@ class BridgeServer extends BaseServer {
   }
 
   private async permissionCatalog(): Promise<any> {
-    const presets = this.ctxRef.get?.('permissionPresets') ?? this.ctxRef.permissionPresets
+    const presets = this.service('permissionPresets')
     if (presets === undefined || typeof presets.catalog !== 'function') {
       throw new Error('permission/catalog needs the permissionPresets service in this profile')
     }
@@ -276,7 +289,7 @@ class BridgeServer extends BaseServer {
   private async sessionHistory(params: any): Promise<any> {
     const sessionId = params?.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
-    const persistence = this.ctxRef.get?.('sessionPersistence') ?? this.ctxRef.sessionPersistence
+    const persistence = this.service('sessionPersistence')
     if (persistence === undefined || typeof persistence.open !== 'function') {
       throw new Error('session/history needs the sessionPersistence service in this profile')
     }
