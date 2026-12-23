@@ -1,0 +1,138 @@
+import { describe, expect, it } from 'vitest'
+import {
+  activityLines, footerLine, helpCommandLines, helpGridLines, menuLines, pickerLines, SHORTCUTS, statusInfoLines,
+  type Picker,
+} from '../src/ui/chrome.js'
+import { PALETTES } from '../src/ui/theme.js'
+import type { SessionState } from '../src/ui/controller.js'
+
+const p = PALETTES.dark
+
+function stateWith(extra: Partial<SessionState> = {}): SessionState {
+  return {
+    sessionId: 's', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} }, hint: '',
+    thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
+  }
+}
+
+function text(lines: Array<{ spans: Array<{ text: string }> }>): string[] {
+  return lines.map(line => line.spans.map(span => span.text).join(''))
+}
+
+describe('footer (freehand _footer)', () => {
+  it('shows the model and "? for shortcuts" on the left, nothing on the right before usage', () => {
+    const line = text([footerLine(stateWith(), p, 100, { text: '? for shortcuts', flash: false })])[0] ?? ''
+    expect(line.startsWith('  local-model · default   ? for shortcuts')).toBe(true)
+    expect(line.length).toBe(100)
+  })
+  it('draws the context bar and percentage when usage is known', () => {
+    const state = stateWith({ usage: { inputTokens: 50_000 }, contextWindow: 200_000 })
+    const line = text([footerLine(state, p, 100, { text: '? for shortcuts', flash: false })])[0] ?? ''
+    expect(line).toContain('context ')
+    expect(line).toContain('━')
+    expect(line).toContain('25%')
+    expect(line.endsWith('  ')).toBe(true)
+  })
+  it('uses the busy hint and lets a flash take its place in warn colour', () => {
+    const busyLine = text([footerLine(stateWith({ status: 'running', inFlight: true }), p, 100, { text: 'enter queues a message', flash: false })])[0] ?? ''
+    expect(busyLine).toContain('enter queues a message')
+    const flashLine = footerLine(stateWith(), p, 100, { text: 'Copied 12 characters', flash: true })
+    expect(flashLine.spans.some(span => span.text.includes('Copied 12 characters') && span.color === 'warn')).toBe(true)
+  })
+})
+
+describe('menu (freehand _menu)', () => {
+  it('marks the selected row with ❯ and accents it', () => {
+    const lines = menuLines('/mod', p, 100, 0)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]?.spans[0]).toMatchObject({ text: ' ❯ ', color: 'accent' })
+    expect(text(lines)[0]).toContain('/model')
+    expect(text(lines)[0]).toContain('switch the model')
+  })
+  it('pages long matches with "N of M · ↑↓ for more"', () => {
+    const lines = menuLines('/', p, 100, 0)
+    expect(lines.length).toBeGreaterThan(8)
+    expect(text(lines).at(-1)).toBe('   1 of 12 · ↑↓ for more')
+  })
+  it('shows inside matches after starts-with matches', () => {
+    expect(text(menuLines('/del', p, 100, 0))[0]).toContain('/model')
+  })
+})
+
+describe('shortcut grid (freehand _help)', () => {
+  it('lays the freehand shortcuts in columns and pages when needed', () => {
+    expect(SHORTCUTS.some(([key]) => key === 'ctrl+d')).toBe(true)
+    const grid = helpGridLines(p, 40, 12, 0, false)
+    expect(text(grid.lines).join('\n')).toContain('commands')
+    expect(grid.pages).toBeGreaterThan(1)
+    expect(text(grid.lines).at(-1)).toContain('1/')
+    const last = helpGridLines(p, 40, 12, grid.pages - 1, false)
+    expect(text(last.lines).join('\n')).toContain('ctrl+d')
+    expect(text(last.lines).join('\n')).toContain('quit')
+    expect(text(last.lines).at(-1)).toContain('↑↓ more · esc close')
+  })
+})
+
+describe('picker (freehand picker_body)', () => {
+  const picker: Picker = {
+    action: 'model', title: 'Model', subtitle: 'Used for this session and new ones',
+    rows: [
+      { label: 'flare/local-model', detail: 'current', value: 'flare\0local-model' },
+      { label: 'flare/other', value: 'flare\0other' },
+    ],
+    index: 0, filter: '', filterable: true, allowTyped: true,
+  }
+  it('draws the title, subtitle, banded selected row and key hint', () => {
+    const { lines, index } = pickerLines(picker, p, 100)
+    const out = text(lines)
+    expect(index).toBe(0)
+    expect(out[0]).toBe(' Model')
+    expect(out[1]).toBe(' Used for this session and new ones')
+    const selected = lines.find(line => line.spans[0]?.text === ' ❯ ')
+    expect(selected).toBeDefined()
+    expect(selected?.spans.every(span => span.bg === 'band')).toBe(true)
+    expect(out.at(-1)).toBe(' ↑↓ move · enter select · esc cancel · type to filter')
+  })
+  it('filters rows and offers typed names for the model picker', () => {
+    const typed = pickerLines({ ...picker, filter: 'my-model', index: 0 }, p, 100)
+    expect(text(typed.lines).join('\n')).toContain('Use “my-model”')
+    expect(text(typed.lines).join('\n')).toContain('a name the service did not list')
+    const filtered = pickerLines({ ...picker, filter: 'other', index: 0 }, p, 100)
+    const rowsOut = text(filtered.lines)
+    expect(rowsOut.some(line => line.includes('flare/other'))).toBe(true)
+    expect(rowsOut.some(line => line.includes('flare/local-model'))).toBe(false)
+  })
+})
+
+describe('activity (freehand activity line)', () => {
+  it('shows the dot, what it is doing, the clock/tokens/esc tail and the ┆ rule', () => {
+    const state = stateWith({ status: 'running', inFlight: true, runStartedAt: Date.now() - 2000, streamChars: 40 })
+    const out = text(activityLines(state, p, 100, Date.now()))
+    expect(out[0]).toBe(' ┆')
+    expect(out[1]).toMatch(/^ ● Thinking|^ ● \S+…/)
+    expect(out[1]).toContain('esc to interrupt')
+    expect(out[1]).toContain('↓ 10 tokens')
+    expect(out[2]).toBe('')
+  })
+  it('shows the running bash command with its clock', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }]
+    const out = text(activityLines(stateWith({ status: 'running', inFlight: true, items }), p, 100, Date.now()))
+    expect(out[1]).toContain('Running…')
+    expect(out.join('\n')).toContain('$ sleep 3')
+  })
+})
+
+describe('help command & status info', () => {
+  it('prints commands with descriptions then the key grid', () => {
+    const out = helpCommandLines(100).map(spans => spans.map(span => span.text).join('')).join('\n')
+    expect(out).toContain('/model')
+    expect(out).toContain('switch the model')
+    expect(out).toContain('Keys')
+    expect(out).toContain('these keys')
+  })
+  it('prints status rows with a dim label column', () => {
+    const lines = statusInfoLines([['Model', 'local-model · high · flare']])
+    expect(lines[0]).toEqual([{ text: 'Model       ', dim: true }, { text: 'local-model · high · flare' }])
+  })
+})

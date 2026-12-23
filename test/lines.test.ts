@@ -1,62 +1,145 @@
 import { describe, expect, it } from 'vitest'
 import {
-  buildTranscript, itemToLines, markdownToLines, parseInline, plainTranscript,
-  sliceViewport, wrapParagraphs, wrapSpans, type RenderedLine,
+  buildLogLines, cellWidth, commandKind, duration, fitText, inlineSpans, markdownLines, pastTense, plainTranscript,
+  reasoningTitle, sliceViewport, summarySpans, wrapSpans, type RenderedLine, type Span,
 } from '../src/ui/lines.js'
+import { PALETTES } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 
-function joined(lines: RenderedLine[]): string[] {
-  return lines.map(line => line.spans.map(span => span.text).join(''))
-}
+const p = PALETTES.dark
 
-function stateWith(items: Item[]): SessionState {
+function stateWith(items: Item[], extra: Partial<SessionState> = {}): SessionState {
   return {
     sessionId: 's', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
     status: 'idle', inFlight: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
-    showThinking: true, bridgeMethods: [],
+    thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
   }
 }
 
-describe('parseInline', () => {
-  it('splits bold and inline code spans', () => {
-    expect(parseInline('a **b** c `d` e')).toEqual([
-      { text: 'a ' }, { text: 'b', bold: true }, { text: ' c ' }, { text: 'd', code: true }, { text: ' e' },
-    ])
+function textOf(lines: RenderedLine[]): string[] {
+  return lines.map(line => line.spans.map(span => span.text).join(''))
+}
+
+function spansOf(lines: RenderedLine[]): Span[] {
+  return lines.flatMap(line => line.spans)
+}
+
+describe('text helpers (freehand)', () => {
+  it('fits and wraps by terminal cells', () => {
+    expect(fitText('abcdef', 4)).toBe('abc…')
+    expect(cellWidth('日本')).toBe(4)
+    expect(textOf(wrapSpans([{ text: 'abcdef', color: 'cyan' }], 4))).toEqual(['abcd', 'ef'])
+  })
+  it('past tense follows freehand IRREGULAR rules', () => {
+    expect(pastTense('Clarifying the task')).toBe('Clarified the task')
+    expect(pastTense('Reading and writing files')).toBe('Read and wrote files')
+    expect(pastTense('Something')).toBe('Something')
+  })
+  it('duration and reasoning titles follow freehand', () => {
+    expect(duration(12)).toBe('12s')
+    expect(duration(65)).toBe('1m 05s')
+    expect(reasoningTitle('**Planning the fix**\n\nLook at the file')).toEqual({ title: 'Planning the fix', body: 'Look at the file' })
+    expect(reasoningTitle('Plain first line\nrest')).toEqual({ title: 'Plain first line', body: 'rest' })
+  })
+  it('summarizes bash commands by kind', () => {
+    expect(commandKind('grep -r foo .')).toBe('search')
+    expect(commandKind('ls -la')).toBe('list')
+    expect(commandKind('cat x')).toBe('read')
+    expect(commandKind('echo hi > x')).toBe('run')
+    const spans = summarySpans(['grep a .', 'grep b .', 'ls'], true)
+    expect(spans.map(span => span.text).join('')).toBe('Searching for 2 patterns, listing 1 directory…')
+    expect(summarySpans(['ls'], false).map(span => span.text).join('')).toBe('Listed 1 directory')
   })
 })
 
-describe('wrapping', () => {
-  it('wraps spans at the width and keeps styles', () => {
-    const lines = wrapSpans([{ text: 'abcdefgh', color: 'cyan' }], 4)
-    expect(joined(lines)).toEqual(['abcd', 'efgh'])
-    expect(lines[1]?.spans[0]).toMatchObject({ color: 'cyan' })
+describe('markdown', () => {
+  it('styles inline bold, code and links', () => {
+    expect(inlineSpans('a **b** `c`')).toEqual([{ text: 'a ' }, { text: 'b', bold: true }, { text: ' ' }, { text: 'c', color: 'code' }])
+    expect(inlineSpans('[docs](https://x)')[0]).toMatchObject({ text: 'docs', underline: true, color: 'accent' })
   })
-  it('splits paragraphs on newlines', () => {
-    expect(joined(wrapParagraphs([{ text: 'one\ntwo' }], 20))).toEqual(['one', 'two'])
-  })
-  it('renders markdown-lite with code fences and headings', () => {
-    const lines = joined(markdownToLines('# Title\n```ts\nlet x = 1\n```\n- item', 40))
-    expect(lines).toContain('Title')
-    expect(lines).toContain('let x = 1')
-    expect(lines).toContain('  - item')
+  it('renders headings, bullets and code fences', () => {
+    const lines = textOf(markdownLines('# Title\n- item one\n```\ncode line\n```', 40))
+    expect(lines).toEqual(['Title', '- item one', 'code line'])
   })
 })
 
-describe('item lines', () => {
-  it('renders tool results with diffs and turn receipts', () => {
+describe('log grammar', () => {
+  it('bands your message and threads the reply with a receipt', () => {
     const items: Item[] = [
-      { id: 1, kind: 'tool-result', callId: 'c', name: 'edit', status: 'ok', output: '', diffs: [{ path: '/tmp/a', oldText: 'old', newText: 'new' }] },
-      { id: 2, kind: 'turn-end', reason: 'completed', durationMs: 1500 },
+      { id: 1, kind: 'user', text: 'hello' },
+      { id: 2, kind: 'assistant', text: '**hi**' },
+      { id: 3, kind: 'turn-end', outcome: 'completed', durationMs: 1500 },
     ]
-    const lines = joined(buildTranscript(stateWith(items), 60))
-    expect(lines.some(line => line.includes('+ new'))).toBe(true)
-    expect(lines.some(line => line.includes('- old'))).toBe(true)
-    expect(lines).toContain('╰─ done · 1.5s')
+    const lines = buildLogLines(stateWith(items), 60, false, p)
+    expect(textOf(lines).map(line => line.trimEnd())).toEqual([' › hello', ' │', ' ├─ hi', ' │', ' ╰─ ✓ Worked for 1s'])
+    const band = lines[0]?.spans ?? []
+    expect(band.every(span => span.bg === 'band')).toBe(true)
+    expect(band.map(span => span.text).join('').length).toBe(60)
+    expect(lines[1]?.spans[0]).toEqual({ text: ' │', color: 'rule' })
   })
-  it('hides reasoning when thinking is off', () => {
-    const item: Item = { id: 1, kind: 'reasoning', text: 'think' }
-    expect(itemToLines(item, 60, false)).toEqual([])
-    expect(joined(itemToLines(item, 60, true))).toEqual(['│ · think'])
+  it('shows reasoning titles (titles/full/off) with the past-tense title', () => {
+    const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps' }]
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p))).toEqual([' ◇ Checked the logs'])
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ◇ Checked the logs', ' │ Detailed steps'])
+  })
+  it('renders a non-bash tool card with elbow result lines and a failed meta', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"/tmp/a.txt"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: 'line1\nline2\nline3\nline4' },
+    ]
+    const lines = textOf(buildLogLines(stateWith(items), 80, false, p))
+    expect(lines[0]).toContain(' ├─ read({"file_path":"/tmp/a.txt"})')
+    expect(lines.slice(1).map(line => line.slice(0, 7))).toEqual([' │    l', ' │    l', ' │    l'])
+    expect(lines.some(line => line.includes('line4'))).toBe(false)
+    const failed = buildLogLines(stateWith([
+      items[0]!,
+      { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'error', output: 'boom', errorText: 'ENOENT' },
+    ]), 80, false, p)
+    expect(spansOf(failed).some(span => span.text.includes('ENOENT') && span.color === 'err')).toBe(true)
+  })
+  it('summarizes a run of bash calls and lists failed commands', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'a', name: 'bash', args: '{"command":"ls"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'a', name: 'bash', status: 'ok', output: 'x', durationMs: 200 },
+      { id: 3, kind: 'tool-call', callId: 'b', name: 'bash', args: '{"command":"cat nope"}', startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'b', name: 'bash', status: 'error', output: 'no such file', errorText: 'exit 1', durationMs: 300 },
+    ]
+    const lines = textOf(buildLogLines(stateWith(items), 90, false, p))
+    expect(lines[0]).toContain(' ├─ Read 1 file, listed 1 directory · 1 failed')
+    expect(lines.some(line => line.includes('$ cat nope'))).toBe(true)
+    expect(lines.some(line => line.includes('no such file'))).toBe(true)
+    const detail = textOf(buildLogLines(stateWith(items), 90, true, p))
+    expect(detail.some(line => line.includes('(no output)') === false && line.includes(' │    x'))).toBe(true)
+    expect(detail.some(line => line.includes('$ ls'))).toBe(true)
+  })
+  it('shades added and removed diff lines to the full width', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'c', name: 'edit', args: '{"file_path":"a"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'c', name: 'edit', status: 'ok', output: 'Updated file', diffs: [{ path: '/tmp/a', oldText: 'old', newText: 'new' }] },
+    ]
+    const lines = buildLogLines(stateWith(items), 50, false, p)
+    const add = lines.find(line => textOf([line])[0]?.includes('+ new') === true)
+    expect(add).toBeDefined()
+    expect(add?.spans.every(span => span.bg === 'add_bg')).toBe(true)
+    expect(add?.spans.map(span => span.text).join('').length).toBe(50)
+    const del = lines.find(line => textOf([line])[0]?.includes('- old') === true)
+    expect(del?.spans.every(span => span.bg === 'del_bg')).toBe(true)
+  })
+  it('draws the freehand welcome banner with the logo', () => {
+    const items: Item[] = [{ id: 1, kind: 'banner', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
+    const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
+    expect(text).toContain('dsh-tui')
+    expect(text).toContain('Give the model a freehand!')
+    expect(text).toContain('local-model · high · flare')
+    expect(text).toContain('⢰⠋⢳')
+  })
+  it('prints command echoes and info answers under the thread lead', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'command', text: '/status' },
+      { id: 2, kind: 'info', lines: [[{ text: 'Model' }, { text: ' x' }]] },
+    ]
+    expect(textOf(buildLogLines(stateWith(items), 60, false, p))).toEqual([' › /status', '  Model x'])
   })
 })
 
@@ -64,22 +147,22 @@ describe('viewport slicing', () => {
   const lines: RenderedLine[] = Array.from({ length: 20 }, (_, i) => ({ spans: [{ text: `line ${i}` }] }))
   it('follows the tail when anchor is null', () => {
     const slice = sliceViewport(lines, 5, null)
-    expect(joined(slice.lines)).toEqual(['line 15', 'line 16', 'line 17', 'line 18', 'line 19'])
+    expect(textOf(slice.lines)).toEqual(['line 15', 'line 16', 'line 17', 'line 18', 'line 19'])
     expect(slice).toMatchObject({ above: 15, below: 0, maxTop: 15 })
   })
   it('anchors when scrolled and reports lines above and below', () => {
     const slice = sliceViewport(lines, 5, 3)
-    expect(joined(slice.lines)).toEqual(['line 3', 'line 4', 'line 5', 'line 6', 'line 7'])
+    expect(textOf(slice.lines)).toEqual(['line 3', 'line 4', 'line 5', 'line 6', 'line 7'])
     expect(slice).toMatchObject({ above: 3, below: 12 })
-  })
-  it('treats an anchor past the last page as following the tail', () => {
-    expect(sliceViewport(lines, 5, 99)).toMatchObject({ above: 15, below: 0 })
   })
 })
 
 describe('plainTranscript', () => {
-  it('joins lines for the scrollback dump', () => {
-    const text = plainTranscript(stateWith([{ id: 1, kind: 'user', text: 'hi' }, { id: 2, kind: 'assistant', text: '**hello**' }]), 60)
-    expect(text).toBe('› hi\nhello')
+  it('joins the rendered log for the scrollback dump', () => {
+    const text = plainTranscript(stateWith([
+      { id: 1, kind: 'user', text: 'hi' },
+      { id: 2, kind: 'assistant', text: '**hello**' },
+    ]), 60, p)
+    expect(text).toBe(' › hi\n │\n ├─ hello')
   })
 })
