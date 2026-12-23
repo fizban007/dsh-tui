@@ -60,4 +60,17 @@ describe('overlay disabling rules', () => {
     const rows = parseDump("- id: sdk-jsonrpc-server\n  name: '@deepseek-ai/dsh-sdk-jsonrpc-server'\n")
     expect(sdkServerRows(rows).map(row => row.id)).toEqual(['sdk-jsonrpc-server'])
   })
+  it('disables every app runner family, leaving startup rows and unrelated plugins alone', () => {
+    const rows = parseDump([
+      "- id: web-runtime\n  name: '@deepseek-ai/dsh-web-app'",
+      "- id: webserver\n  name: '@deepseek-ai/dsh-host-webserver'",
+      "- id: web-startup\n  name: '@deepseek-ai/dsh-web/startup'",
+      "- id: acp-runner\n  name: '@deepseek-ai/dsh-acp'",
+      "- id: headless-runner\n  name: '@deepseek-ai/dsh-headless'",
+      "- id: headless-startup\n  name: '@deepseek-ai/dsh-headless/startup'",
+      "- id: other\n  name: '@deepseek-ai/dsh-tool-plugin-manager'",
+    ].join('\n') + '\n')
+    expect(appRunnerRows(rows).map(row => row.id)).toEqual(['web-runtime', 'webserver', 'acp-runner', 'headless-runner'])
+    expect(defaultRouteFromDump(rows)).toBeUndefined()
+  })
 })
