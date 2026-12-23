@@ -92,20 +92,32 @@ The repo also carries the pieces the flare target needs, alongside the TUI:
 
 - `packages/flare/` — `dsh-flare`: the Flare continuation-gRPC provider,
   flare-code prompt and scout/audit/modify workers, safety screening, loop
-  guards, and 85% context-anchor compaction (`npm run test:flare` runs its
-  unit tests).
-- `profiles/flare/` — the reference `flare` profile config (`cordis.patch.yml`,
-  `package.json`, `cordis.yml`, `pnpm-workspace.yaml`) that mounts
-  `dsh-flare` and disables the DSH prompt/tool contributors flare-code
-  replaces.
-- `profiles/dsh-tui/` — the reference `dsh-tui` profile config plus its
+  guards, and 85% context-anchor compaction. It is a workspace package, so a
+  root `pnpm install` installs its dependencies and `pnpm run test:flare` runs
+  its unit tests.
+- `profiles/flare/` — the `flare` profile config (`cordis.patch.yml`,
+  `package.json`, `cordis.yml`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) that
+  mounts `dsh-flare` and disables the DSH prompt/tool contributors
+  flare-code replaces.
+- `profiles/dsh-tui/` — the `dsh-tui` profile config plus its
   `plugins/progress-updates.mjs` (Freehand's `## Progress updates` block as a
   `dsh-tui:progress` prompt section).
 
-The profile directories are source configs, not runtime state: copy them to
-`$DSH_HOME/profiles/<name>/` (or point the launcher target there), and install
-the linked packages with
-`dsh plugin --profile flare add link:/home/user/src/dsh-tui/packages/flare`.
+These profile directories are the source configs and are linked into dsh's
+profile directory rather than copied:
+
+```sh
+ln -s "$PWD/profiles/flare" ~/.dsh/profiles/flare
+ln -s "$PWD/profiles/dsh-tui" ~/.dsh/profiles/dsh-tui
+(cd profiles/flare && pnpm install)
+(cd profiles/dsh-tui && pnpm install)
+```
+
+The profile lockfiles are tracked; `node_modules/` and `.plugin-manager/` are
+runtime state. Machine-local absolute paths in the profile `package.json`,
+`cordis.patch.yml` (endpoint, HMR roots, progress plugin), and linked package
+dependencies need updating if the checkout moves. The npm tarball carries
+`packages/flare` and `profiles` alongside `dist`.
 
 Environment variables:
 

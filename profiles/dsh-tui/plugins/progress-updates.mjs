@@ -5,9 +5,9 @@
  * plugin owns the section for both TUI sessions and direct
  * `dsh --profile dsh-tui` boots (section name `dsh-tui:progress`, order 3200).
  *
- * Lives outside the profile's package deps (plain .mjs, inserted by path in
- * ~/.dsh/profiles/dsh-tui/cordis.patch.yml), like acp-effort.mjs and
- * assistant-path-guard.mjs.
+ * A plain .mjs outside the profile's package deps, inserted by absolute path
+ * from profiles/dsh-tui/cordis.patch.yml (the active ~/.dsh/profiles/dsh-tui
+ * entry is a symlink to that directory).
  */
 
 export const name = 'progress-updates'

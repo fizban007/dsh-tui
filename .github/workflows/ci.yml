@@ -25,6 +25,7 @@ jobs:
       - run: npm install --global @deepseek-ai/dsh@${{ matrix.dsh }}
       - run: pnpm typecheck
       - run: pnpm test
+      - run: pnpm run test:flare
       - run: pnpm build
       - name: Smoke (real dsh, bridge + stock)
         run: node scripts/ci-smoke.mjs
