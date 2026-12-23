@@ -394,6 +394,25 @@ describe('flare worker live progress', () => {
   })
 })
 
+describe('btw cards', () => {
+  it('renders live side-question steps and the finished summary', () => {
+    const running = stateWith([
+      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'running', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
+    ])
+    const live = textOf(buildLogLines(running, 100, false, p)).join('\n')
+    expect(live).toContain('◇ btw')
+    expect(live).toContain('where is the parser?')
+    expect(live).toContain('↳ read src/parser.ts:1-40')
+
+    const done = stateWith([
+      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, output: 'success: true\nSummary: It lives in src/parser.ts.' },
+    ])
+    const finished = textOf(buildLogLines(done, 100, false, p)).join('\n')
+    expect(finished).toContain('It lives in src/parser.ts.')
+    expect(finished).not.toContain('success: true')
+  })
+})
+
 describe('viewport slicing', () => {
   const lines: RenderedLine[] = Array.from({ length: 20 }, (_, i) => ({ spans: [{ text: `line ${i}` }] }))
   it('follows the tail when anchor is null', () => {

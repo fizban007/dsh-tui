@@ -13,6 +13,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     commands: [
       { name: '/copy', about: "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)", group: 'Conversation', kind: 'local' },
       { name: '/thinking', about: "show the model's reasoning summaries (full) or leave them out", group: 'Conversation', kind: 'local' },
+      { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
     ],
   },
   {

@@ -38,14 +38,19 @@ function runningTool(state: SessionState): Extract<Item, { kind: 'tool-call' }> 
 
 /** "While the model works": the blinking dot, shimmering what-it-is-doing, the clock/tokens/esc tail, running $ line. */
 export function activityLines(state: SessionState, p: Palette, width: number, nowMs: number): RenderedLine[] {
-  if (!busyState(state)) return []
+  const btw = [...state.items].reverse().find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
+  const mainBusy = busyState(state)
+  if (!mainBusy && btw === undefined) return []
   const now = nowMs / 1000
   const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
-  const tool = runningTool(state)
+  const tool = mainBusy ? runningTool(state) : undefined
   const worker = tool === undefined ? undefined : state.workerProgress?.[tool.callId]
   const liveTitle = state.live.reasoning.length > 0 && state.live.text.length === 0 ? reasoningTitle(state.live.reasoning).title : ''
   let doing = 'Thinking'
-  if (state.stopping) doing = 'Stopping'
+  if (!mainBusy && btw !== undefined) {
+    const last = btw.steps[btw.steps.length - 1]
+    doing = last === undefined ? 'btw' : `btw · ${last}`
+  } else if (state.stopping) doing = 'Stopping'
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
@@ -54,10 +59,14 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   } else if (liveTitle.length > 0) doing = liveTitle
   else if (state.live.text.length > 0) doing = 'Writing'
   const parts: string[] = []
-  if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
-  const tokens = Math.round(state.streamChars / 4)
-  if (tokens > 0) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
-  if (!state.stopping) parts.push('esc to interrupt')
+  if (mainBusy) {
+    if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
+    const tokens = Math.round(state.streamChars / 4)
+    if (tokens > 0) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
+    if (!state.stopping) parts.push('esc to interrupt')
+  } else if (btw !== undefined) {
+    parts.push(duration(Math.max(0, (nowMs - btw.startedAt) / 1000)))
+  }
   while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
   const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''
   doing = fitText(doing, Math.max(width - cellWidth(tail) - 6, 12))

@@ -551,6 +551,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         break
       }
       case '/thinking': openThinkingPicker(); break
+      case '/btw': void controller.askBtw(args); break
       case '/model': await openModelPicker(); break
       case '/effort': await openEffortPicker(); break
       default: controller.addInfo([[{ text: `${name}: not available here`, dim: true }]])
@@ -586,7 +587,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
     }
     remember(trimmed)
-    void controller.submit(trimmed)
+    if (busy) void controller.steer(trimmed)
+    else void controller.submit(trimmed)
   }
 
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
@@ -637,7 +639,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const footerView = [footerLine(state, palette, width, hint)]
 
   const inputView: RenderedLine[] = (() => {
-    const placeholder = busy ? 'Write to the model; it reads this before its next step' : 'Ask anything · / commands · @ files'
+    const placeholder = busy ? 'Steer the active turn · /btw for a side question' : 'Ask anything · / commands · @ files'
     if (input.length === 0) {
       return [{ spans: [
         { text: '› ', color: 'accent', bold: true },

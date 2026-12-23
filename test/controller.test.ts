@@ -210,6 +210,46 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
   })
 
+  it('steers a running turn through session/steer, or queues through session/query without it', async () => {
+    const first = fakeConnection({ 'session/steer': () => ({ steered: true }) })
+    ;(first.connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
+    const controller = new SessionController(first.connection)
+    const sessionId = controller.getSnapshot().sessionId
+    first.notify('session.status', { sessionId, status: 'running' })
+    await controller.steer('focus on the parser tests')
+    expect(first.calls).toContainEqual(['session/steer', { sessionId, contentBlocks: [{ type: 'text', text: 'focus on the parser tests' }] }])
+    expect(controller.getSnapshot().items.some(item => item.kind === 'user' && item.text === 'focus on the parser tests')).toBe(true)
+    expect(controller.getSnapshot().hint).not.toBe('still running')
+
+    const fallback = fakeConnection({ 'session/query': () => ({ kind: 'prompt', messageId: 'm1' }) })
+    const queued = new SessionController(fallback.connection)
+    const queuedSession = queued.getSnapshot().sessionId
+    fallback.notify('session.status', { sessionId: queuedSession, status: 'running' })
+    await queued.steer('after this turn')
+    expect(fallback.calls).toContainEqual(['session/query', { sessionId: queuedSession, contentBlocks: [{ type: 'text', text: 'after this turn' }] }])
+  })
+
+  it('runs /btw off-thread with its own card and live steps', async () => {
+    let resolveBtw: (value: unknown) => void = () => {}
+    const btwResult = new Promise(resolve => { resolveBtw = resolve })
+    const { connection, notify, calls } = fakeConnection({ 'flare/btw': () => btwResult })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw')
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const pending = controller.askBtw('where is the parser?')
+    const started = controller.getSnapshot().items.find(item => item.kind === 'btw')
+    expect(started).toMatchObject({ kind: 'btw', question: 'where is the parser?', status: 'running', steps: [] })
+    if (started?.kind !== 'btw') throw new Error('missing btw item')
+    notify('dsh-tui/worker-progress', { sessionId, callId: started.btwId, kind: 'btw', phase: 'tool', round: 1, tool: 'read', summary: 'src/parser.ts:1-40' })
+    const progressed = controller.getSnapshot().items.find(item => item.kind === 'btw')
+    expect(progressed?.kind === 'btw' ? progressed.steps : []).toContain('read src/parser.ts:1-40')
+    resolveBtw({ output: 'success: true\nSummary: The parser lives in src/parser.ts.' })
+    await pending
+    const done = controller.getSnapshot().items.find(item => item.kind === 'btw')
+    expect(done).toMatchObject({ kind: 'btw', status: 'done', output: 'success: true\nSummary: The parser lives in src/parser.ts.' })
+    expect(calls).toContainEqual(['flare/btw', { sessionId, question: 'where is the parser?', callId: started.btwId }])
+  })
+
   it('grants a flare approval for the session before allowing the current action', async () => {
     const { connection, request, calls } = fakeConnection({ 'flare/allow-session': () => ({}) })
     ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['flare/allow-session'] } }

@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress'] as const
 const PROTOCOL_VERSION = 1
 
@@ -40,14 +40,16 @@ async function importFromDsh(root: string, specifier: string): Promise<any> {
 }
 
 const dshRoot = findDshRoot()
-const [serverModule, protocolModule, cordisModule] = await Promise.all([
+const [serverModule, protocolModule, cordisModule, llmModule] = await Promise.all([
   importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-jsonrpc-server'),
   importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-protocol'),
   importFromDsh(dshRoot, '@deepseek-ai/cordis'),
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-llm'),
 ])
 const BaseServer = serverModule.HarnessSdkJsonRpcServer as new (ctx: any, transport: any, options?: any) => any
 const JsonRpcLineTransport = protocolModule.JsonRpcLineTransport as new (input: any, output: any) => any
 const CordisContext = cordisModule.Context ?? cordisModule.default?.Context
+const createUserMessage = llmModule.createUserMessage
 
 class BridgeServer extends BaseServer {
   private readonly ctxRef: any
@@ -73,6 +75,7 @@ class BridgeServer extends BaseServer {
     switch (method) {
       case 'session/cancel': return this.cancelSession(params)
       case 'session/close': return this.closeSession(params)
+      case 'session/steer': return this.steerSession(params)
       case 'session/list': return this.listSessions(params)
       case 'session/set-config': return this.setSessionConfig(params)
       case 'session/history': return this.sessionHistory(params)
@@ -82,12 +85,43 @@ class BridgeServer extends BaseServer {
       case 'preset/list': return this.presetList(params)
       case 'preset/select': return this.presetSelect(params)
       case 'flare/allow-session': return this.allowFlareSession(params)
+      case 'flare/btw': return this.flareBtw(params)
       default: return super.handleRequest(method, params)
     }
   }
 
   private sessionsMap(): Map<string, any> {
     return (this as any).sessions as Map<string, any>
+  }
+
+  private async steerSession(params: any): Promise<any> {
+    const record = this.record(params?.sessionId)
+    const agent = record.handle.agent
+    if (typeof agent?.steer !== 'function') throw new Error('this agent does not support steering')
+    const blocks = Array.isArray(params?.contentBlocks) ? params.contentBlocks : []
+    const content = blocks
+      .filter((block: any) => block?.type === 'text' && typeof block.text === 'string')
+      .map((block: any) => ({ type: 'text', text: block.text }))
+    if (content.length === 0 || content.every((block: any) => block.text.trim().length === 0)) {
+      throw new TypeError('session/steer needs at least one non-blank text block')
+    }
+    agent.steer(createUserMessage({ content, source: { kind: 'user' } }))
+    return { steered: true }
+  }
+
+  private async flareBtw(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const record = this.record(sessionId)
+    const question = typeof params?.question === 'string' ? params.question.trim() : ''
+    if (question.length === 0) throw new TypeError('flare/btw requires a non-empty question')
+    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`
+    const flare = this.service('flare')
+    if (flare === undefined || typeof flare.runBtw !== 'function') {
+      throw new Error('flare/btw needs the flare provider and flare-agent in this profile')
+    }
+    const result = await flare.runBtw({ agent: record.handle.agent, question, callId })
+    return { output: typeof result?.output === 'string' ? result.output : '' }
   }
 
   private async allowFlareSession(params: any): Promise<any> {

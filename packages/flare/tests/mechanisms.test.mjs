@@ -342,3 +342,52 @@ test('worker shell uses Append prefill and continues from the appended continuat
   assert.deepEqual(starts[1].delta_messages, []);
   await fs.rm(repo, { recursive: true, force: true });
 });
+
+test('/btw forks a read-only side-question worker from the parent continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-'));
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      const finishArgs = JSON.stringify({ success: true, summary: 'side answer', pins: [] });
+      yield {
+        tool_call_delta: {
+          call_index: 0, id: 'call-finish', name: 'finish',
+          arguments_delta: finishArgs, completed: true, arguments_json: finishArgs,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: 'btw-cont' }, finish_reason: 'tool_calls', prompt_tokens: 5, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service,
+    kind: 'btw',
+    assignment: 'where is x?',
+    allTurnCalls: [{ id: 'call-mod', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'btw-1',
+    parentContinuationId: 'trunk-cont',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.match(result, /Summary: side answer/);
+  const first = starts[0];
+  assert.equal(first.parent_continuation_id, 'trunk-cont');
+  assert.equal(first.require_exact_prefix, true);
+  assert.equal(first.delta_messages.length, 2);
+  assert.match(first.delta_messages[0].parts[0].tool_result.content, /SIDE QUESTION \(\/btw\)/);
+  assert.match(first.delta_messages[1].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  assert.match(first.delta_messages[1].parts[0].text, /where is x\?/);
+  assert.ok(progress.some(event => event.phase === 'round' && event.round === 1));
+  await fs.rm(repo, { recursive: true, force: true });
+});

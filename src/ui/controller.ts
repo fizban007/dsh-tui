@@ -24,6 +24,7 @@ export type Item =
   | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
+  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error'; steps: string[]; startedAt: number; output?: string; durationMs?: number }
 
 export interface LiveTool { id?: string; name: string; args: string }
 export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
@@ -274,8 +275,6 @@ export class SessionController {
     const phase = typeof p.phase === 'string' ? p.phase : ''
     const kind = typeof p.kind === 'string' ? p.kind : 'worker'
     const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
-    const previous = this.state.workerProgress?.[callId]
-    const steps = previous === undefined ? [] : [...previous.steps]
     let step: string | undefined
     if (phase === 'tool') {
       const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
@@ -287,8 +286,22 @@ export class SessionController {
     } else if (phase === 'round') {
       step = `round ${round}`
     }
-    if (step !== undefined && step.length > 0) {
-      const clipped = step.length > 120 ? `${step.slice(0, 119)}…` : step
+    const clipped = step !== undefined && step.length > 0
+      ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
+      : undefined
+    const btw = this.state.items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.btwId === callId)
+    if (btw !== undefined) {
+      if (clipped !== undefined) {
+        const steps = [...btw.steps]
+        if (steps[steps.length - 1] !== clipped) steps.push(clipped)
+        while (steps.length > 6) steps.shift()
+        this.set({ items: this.state.items.map(item => item === btw ? { ...btw, steps } : item) })
+      }
+      return
+    }
+    const previous = this.state.workerProgress?.[callId]
+    const steps = previous === undefined ? [] : [...previous.steps]
+    if (clipped !== undefined) {
       if (steps[steps.length - 1] !== clipped) steps.push(clipped)
       while (steps.length > 4) steps.shift()
     }
@@ -416,6 +429,70 @@ export class SessionController {
       const message = error instanceof Error ? error.message : String(error)
       this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
       this.addNotice(`send failed: ${message}`, 'err')
+    }
+  }
+
+  /** Steer the active turn at its next step boundary (or queue a follow-up on stock servers). */
+  async steer(text: string): Promise<void> {
+    const clean = text.trim()
+    if (clean.length === 0) return
+    if (!(this.state.inFlight || this.state.status === 'running')) {
+      await this.submit(clean)
+      return
+    }
+    this.append({ id: this.nextId++, kind: 'user', text: clean })
+    this.set({ hint: '' })
+    const method = this.state.bridgeMethods.includes('session/steer') ? 'session/steer' : 'session/query'
+    try {
+      await this.connection.client.request(method, {
+        sessionId: this.state.sessionId,
+        contentBlocks: [{ type: 'text', text: clean }],
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.addNotice(`steer failed: ${message}`, 'err')
+    }
+  }
+
+  /** Ask a read-only side question off the live trunk without touching the main transcript. */
+  async askBtw(question: string): Promise<void> {
+    const clean = question.trim()
+    if (clean.length === 0) {
+      this.addNotice('Usage: /btw <question>', 'dim')
+      return
+    }
+    if (!this.state.bridgeMethods.includes('flare/btw')) {
+      this.addNotice('btw needs the flare provider and bridge in this profile', 'warn')
+      return
+    }
+    const sessionId = this.state.sessionId
+    const itemId = this.nextId++
+    const btwId = `btw-${itemId}`
+    const startedAt = Date.now()
+    this.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
+    try {
+      const result = await this.connection.client.request('flare/btw', {
+        sessionId, question: clean, callId: btwId,
+      }) as { output?: unknown }
+      if (this.state.sessionId !== sessionId) return
+      const output = typeof result?.output === 'string' ? result.output : ''
+      const parsed = flareWorkerResult('scout', output)
+      const status = parsed?.success === true ? 'done' : 'error'
+      const durationMs = Math.max(0, Date.now() - startedAt)
+      this.set({
+        items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
+          ? { ...item, status, output, durationMs }
+          : item),
+      })
+    } catch (error) {
+      if (this.state.sessionId !== sessionId) return
+      const message = error instanceof Error ? error.message : String(error)
+      const durationMs = Math.max(0, Date.now() - startedAt)
+      this.set({
+        items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
+          ? { ...item, status: 'error', output: `btw failed: ${message}`, durationMs }
+          : item),
+      })
     }
   }
 

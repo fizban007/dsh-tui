@@ -664,7 +664,7 @@ function diffViewLines(files: FileDiff[], width: number, expanded: boolean): Ren
   return out
 }
 
-function unifiedDiffLines(diff: string, width: number, target: ClickTarget): RenderedLine[] {
+function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): RenderedLine[] {
   const out: RenderedLine[] = []
   for (const raw of diff.split('\n')) {
     const add = raw.startsWith('+') && !raw.startsWith('+++')
@@ -692,14 +692,14 @@ function unifiedDiffLines(diff: string, width: number, target: ClickTarget): Ren
     ]
     const used = cellWidth(INDENT) + 2 + cellWidth(shown)
     if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
-    out.push({ spans, click: target })
+    out.push({ spans, ...(target === undefined ? {} : { click: target }) })
   }
   return out
 }
 
-function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target: ClickTarget): RenderedLine[] {
+function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget): RenderedLine[] {
   const out: RenderedLine[] = []
-  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
+  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), ...(target === undefined ? {} : { click: target }) }) }
   const bodyWidth = Math.max(10, width - cellWidth(INDENT))
   for (const line of markdownLines(flare.summary, bodyWidth)) {
     const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, dim: true })
@@ -847,6 +847,34 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   return out.map(line => ({ ...line, click: target }))
 }
 
+function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
+  const out: RenderedLine[] = []
+  const failed = item.status === 'error'
+  const meta = item.status === 'running' ? 'running' : failed ? 'failed' : 'done'
+  out.push(...gutter([{ text: ' ◇ ', color: 'accent', bold: true }], [
+    { text: 'btw · ', color: 'accent', bold: true },
+    { text: item.question, bold: true },
+    { text: `  ${meta}`, ...(failed ? { color: 'err' as const } : { dim: true }) },
+  ], width, [{ text: '   ' }]))
+  if (item.status === 'running') {
+    for (const step of item.steps.slice(-3)) {
+      out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: `↳ ${step}`, dim: true }], width, [{ text: '   ' }]))
+    }
+    return out
+  }
+  if (item.output !== undefined && item.output.length > 0) {
+    const flare = flareWorkerResult('scout', item.output)
+    if (flare !== undefined) {
+      out.push(...flareResultLines(flare, width, failed || flare.success === false))
+    } else {
+      for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : { dim: true }) }], Math.max(8, width - 4))) {
+        out.push({ spans: mergeSpans([{ text: '   ' }, ...line.spans]) })
+      }
+    }
+  }
+  return out
+}
+
 export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette, folds: FoldOverrides = {}): RenderedLine[] {
   const w = Math.max(24, width)
   const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
@@ -992,6 +1020,11 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         st.inTurn = false
         st.inReply = false
         activeCollapsed = false
+        break
+      }
+      case 'btw': {
+        gap('btw')
+        out.push(...btwLines(item, w))
         break
       }
       case 'notice': {

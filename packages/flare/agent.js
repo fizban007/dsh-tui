@@ -223,6 +223,59 @@ export function apply(ctx, config) {
     'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.',
   );
 
+  const flareService = ctx.get('flare');
+  if (flareService !== undefined && typeof flareService === 'object') {
+    /** Run one read-only `/btw` side-question scout forked from the live trunk. */
+    flareService.runBtw = async ({ agent, question, callId, signal }) => {
+      if (agent === undefined) throw new Error('flare /btw requires a live agent session');
+      const session = agent.session;
+      const anchor = lastAssistantContinuation(session);
+      if (anchor === undefined) {
+        throw new Error('flare /btw requires a Flare assistant continuation in the session transcript (ask something first)');
+      }
+      const clean = String(question ?? '').trim();
+      if (clean.length === 0) throw new Error('btw question must not be empty');
+      if (clean.length > MAX_FORK_PROMPT_CHARS) {
+        throw new Error(`btw question exceeds the ${MAX_FORK_PROMPT_CHARS}-character fork prompt limit`);
+      }
+      const repoRoot = currentRepoRoot(ctx, session);
+      const model = agent.model.current();
+      const capabilities = await flareService.adapter.capabilities(signal);
+      const authorizer = createWorkerAuthorizer({
+        ctx,
+        agent,
+        sessionId: session.id,
+        capabilities,
+        screener,
+        config,
+        callId,
+        signal,
+      });
+      const output = await runWorker({
+        service: flareService,
+        kind: 'btw',
+        assignment: clean,
+        allTurnCalls: anchor.calls,
+        parentContinuationId: anchor.continuationId,
+        activeCallId: callId,
+        repoRoot,
+        signal,
+        reasoningEffort: model?.reasoningEffort,
+        sessionId: session.id,
+        authorizer,
+        onProgress: (event) => {
+          flareService.emitWorkerProgress?.({
+            ...event,
+            sessionId: session.id,
+            callId,
+            kind: 'btw',
+          });
+        },
+      });
+      return { output };
+    };
+  }
+
   ctx.on('agent/disposed', ({ agent }) => {
     clearSessionState(agent.session.id);
   });

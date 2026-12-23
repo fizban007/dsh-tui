@@ -313,6 +313,11 @@ function workerUserPrompt(kind, question, capabilities) {
       ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
       : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
   }
+  if (kind === 'btw') {
+    return vision
+      ? `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`view_image\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`view_image\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins, image_pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`
+      : `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\` or \`shell\` if needed, then call \`finish(success: true, summary, pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`;
+  }
   if (kind === 'audit') {
     return `[AUDIT — READ-ONLY REVIEW SUB-MISSION] You have ENTERED an isolated read-only audit workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—do NOT edit files, prototype fixes, or write scratch scripts here. You are executing ONE targeted read-only AUDIT SUB-MISSION for the coordinator: inspect the named files, symbols, or stages against the stated invariants or expected behavior and report concrete violations, root causes, and edge cases with exact \`file:line\` evidence plus targeted \`pins\`${imageClause}—never dump whole files verbatim. Run diagnostics or tests only when this audit sub-mission explicitly asks or strictly requires them to confirm a violation. As soon as your audit findings are complete, call ${finishCall} immediately so the coordinator can act directly.\n\n[YOUR AUDIT SUB-MISSION]\n${question}`;
   }
@@ -424,6 +429,7 @@ export async function runWorker({
   assignment,
   allTurnCalls,
   activeCallId,
+  parentContinuationId,
   repoRoot,
   signal,
   reasoningEffort,
@@ -442,8 +448,26 @@ export async function runWorker({
       ? 'ACTIVE READ-ONLY TRANSACTION'
       : 'ACTIVE EDIT TRANSACTION';
   const prompt = workerUserPrompt(kind, assignment, capabilities);
-  let deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
-  let currentContinuationId = allTurnCalls[0]?.continuationId ?? '';
+  let deltaMessages;
+  if (kind === 'btw') {
+    // `/btw` side questions fork the live trunk read-only. When main-thread tool calls are
+    // pending, close them with an ignore directive first (mirroring flare-code) so the model
+    // sees a valid tool-call/result sequence while keeping the exact prefix.
+    if (allTurnCalls.length > 0) {
+      deltaMessages = allTurnCalls.map(call => toolResultMessage(
+        call.id,
+        call.name,
+        "[SIDE QUESTION (/btw) — this main-thread tool call is running in a separate worker; ignore it here and answer ONLY the user's side question below.]",
+        false,
+      ));
+      deltaMessages.push(textMessage('user', prompt));
+    } else {
+      deltaMessages = [textMessage('user', prompt)];
+    }
+  } else {
+    deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
+  }
+  let currentContinuationId = parentContinuationId ?? allTurnCalls[0]?.continuationId ?? '';
   if (currentContinuationId.length === 0) {
     if (kind === 'modify' && onModifyResult !== undefined) {
       await onModifyResult(workspace, undefined, false).catch(() => {});
