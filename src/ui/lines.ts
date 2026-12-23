@@ -273,7 +273,10 @@ const KINDS: Record<string, [string, string, string, string]> = {
   search: ['Searching for', 'Searched for', 'pattern', 'patterns'],
   read: ['Reading', 'Read', 'file', 'files'],
   list: ['Listing', 'Listed', 'directory', 'directories'],
+  edit: ['Editing', 'Edited', 'file', 'files'],
+  write: ['Writing', 'Wrote', 'file', 'files'],
   run: ['Running', 'Ran', 'shell command', 'shell commands'],
+  tool: ['Calling', 'Called', 'tool', 'tools'],
 }
 const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
 const READ = new Set(['cat', 'head', 'tail', 'less', 'more', 'nl', 'wc', 'bat'])
@@ -291,9 +294,9 @@ export function commandKind(command: string): string {
   return 'run'
 }
 
-export function summarySpans(commands: string[], active: boolean): Span[] {
+function countSpans(kinds: string[], active: boolean): Span[] {
   const counts: Record<string, number> = {}
-  for (const command of commands) { const kind = commandKind(command); counts[kind] = (counts[kind] ?? 0) + 1 }
+  for (const kind of kinds) { if (KINDS[kind] !== undefined) counts[kind] = (counts[kind] ?? 0) + 1 }
   const spans: Span[] = []
   let first = true
   for (const kind of Object.keys(KINDS)) {
@@ -307,6 +310,26 @@ export function summarySpans(commands: string[], active: boolean): Span[] {
   }
   if (active) spans.push({ text: '…' })
   return spans
+}
+
+export function summarySpans(commands: string[], active: boolean): Span[] {
+  return countSpans(commands.map(commandKind), active)
+}
+
+const TOOL_KINDS: Record<string, string> = {
+  bash: 'run', pwsh: 'run',
+  read: 'read', read_image: 'read',
+  grep: 'search', glob: 'search',
+  ls: 'list', list: 'list', list_dir: 'list',
+  edit: 'edit', apply_patch: 'edit', multi_edit: 'edit',
+  write: 'write',
+}
+
+/** Classify a non-bash tool call into the same summary vocabulary as shell commands. */
+export function toolKind(name: string): string { return TOOL_KINDS[name] ?? 'tool' }
+
+export function toolSummarySpans(names: string[], active: boolean): Span[] {
+  return countSpans(names.map(toolKind), active)
 }
 
 export function toolDisplayName(name: string): string { return name }
@@ -409,71 +432,77 @@ function diffViewLines(files: FileDiff[], width: number, expanded: boolean): Ren
   return out
 }
 
-function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }>, ctx: LogContext, open: boolean, key: string): RenderedLine[] {
-  const { width, palette } = ctx
+type ToolEntry = { call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }
+
+function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
+  const { width } = ctx
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
-  const commands = calls.map(entry => bashArgs(entry.call))
-  const running = calls.some(entry => entry.result === undefined)
-  const failed = calls.filter(entry => entry.result !== undefined && entry.result.status === 'error')
+  const running = entries.some(entry => entry.result === undefined)
+  const failed = entries.filter(entry => entry.result !== undefined && entry.result.status === 'error')
   const out: RenderedLine[] = []
   if (open) {
-    calls.forEach((entry, index) => {
+    entries.forEach((entry, index) => {
       if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
       const result = entry.result
       const meta: Span[] = result === undefined
         ? [{ text: 'running', color: 'accent' }]
         : [{ text: statusText(result), ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }]
-      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans('bash', entry.call.args, width, meta)] })
-      const lines = commands[index]?.trim().split('\n') ?? []
-      for (const extra of lines.slice(1)) {
-        out.push(...gutter([{ text: ' │  ', color: 'rule' }], [{ text: `  ${extra}` }], width))
+      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
+      if (shell) {
+        const lines = bashArgs(entry.call).trim().split('\n')
+        for (const extra of lines.slice(1)) {
+          out.push(...gutter([{ text: ' │  ', color: 'rule' }], [{ text: `  ${extra}` }], width))
+        }
       }
       if (result === undefined) return
       const body = result.output.replace(/\n+$/, '')
-      const bodyLines = body.length === 0 ? ['(no output)'] : body.split('\n')
+      const bodyLines = body.length === 0 ? (shell ? ['(no output)'] : []) : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
-      for (const line of shown) out.push(...wrapSpans([{ text: ' │    ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │    ', color: 'rule' }, ...rendered.spans] }))
+      const color = result.status === 'error' && !shell ? { color: 'err' } : { dim: true }
+      for (const line of shown) {
+        const rendered = wrapSpans([{ text: ' │    ', color: 'rule' }, { text: line, ...color }], width)
+        rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │    ', color: 'rule' }, ...row.spans] }))
+      }
+      if (!shell && result.diffs !== undefined) {
+        for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+        const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > 400)
+        if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: '… more diff lines', dim: true }] })
+      }
     })
     return out.map(line => ({ ...line, click: target }))
   }
-  const summary = summarySpans(commands, running)
+  const summary = shell
+    ? summarySpans(entries.map(entry => bashArgs(entry.call)), running)
+    : toolSummarySpans(entries.map(entry => entry.call.name), running)
   if (failed.length > 0) summary.push({ text: ` · ${failed.length} failed`, color: 'err' })
+  if (!shell) {
+    let added = 0
+    let removed = 0
+    for (const entry of entries) {
+      for (const file of entry.result?.diffs ?? []) {
+        const counts = diffCounts(diffLines(file.oldText, file.newText))
+        added += counts.added
+        removed += counts.removed
+      }
+    }
+    if (added > 0) summary.push({ text: ` +${added}`, color: 'ok' })
+    if (removed > 0) summary.push({ text: ` −${removed}`, color: 'err' })
+  }
   out.push(...gutter([{ text: BRANCH, color: 'rule' }], summary, width, [{ text: ' │  ', color: 'rule' }]))
   const FAILED_SHOWN = 3
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
     const meta: Span[] = [{ text: statusText(result), color: 'err' }]
-    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans('bash', entry.call.args, width, meta)] })
+    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
     for (const line of shown) {
-      out.push(...wrapSpans([{ text: ' │      ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │      ', color: 'rule' }, ...rendered.spans] }))
+      const rendered = wrapSpans([{ text: ' │      ', color: 'rule' }, { text: line, dim: true }], width)
+      rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │      ', color: 'rule' }, ...row.spans] }))
     }
   }
   if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }] })
   return out.map(line => ({ ...line, click: target }))
-}
-
-function nonBashToolLines(call: Extract<Item, { kind: 'tool-call' }>, result: Extract<Item, { kind: 'tool-result' }>, ctx: LogContext, open: boolean, key: string): RenderedLine[] {
-  const { width } = ctx
-  const target: ClickTarget = { kind: 'tool', key, expanded: open }
-  const meta: Span[] | undefined = result.status === 'error' ? [{ text: statusText(result), color: 'err' }] : undefined
-  const out: RenderedLine[] = []
-  out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)], click: target })
-  const allLines = result.output.length === 0 ? [] : result.output.replace(/\n+$/, '').split('\n')
-  const shown = open ? allLines.slice(0, 500) : allLines.slice(0, 3)
-  for (const line of shown) {
-    const rendered = wrapSpans([{ text: INDENT, color: 'rule' }, { text: line, ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }], width)
-    rendered.forEach((row, index) => out.push({ ...(index === 0 ? row : { spans: [{ text: INDENT, color: 'rule' }, ...row.spans] }), click: target }))
-  }
-  if (open && allLines.length > 500) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… +${allLines.length - 500} lines`, dim: true }], click: target })
-  if (!open && allLines.length > 3) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… +${allLines.length - 3} more lines (click to expand)`, dim: true }], click: target })
-  if (result.diffs !== undefined) {
-    for (const line of diffViewLines(result.diffs, width, open)) out.push({ ...line, click: target })
-    const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > (open ? 400 : 24))
-    if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: open ? '… more diff lines' : '… more diff lines (click to expand)', dim: true }], click: target })
-  }
-  return out
 }
 
 export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette, folds: FoldOverrides = {}): RenderedLine[] {
@@ -548,36 +577,28 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         break
       }
       case 'tool-call': {
-        if (item.name === 'bash') {
-          const calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }> = []
-          let j = i
-          while (j < items.length) {
-            const next = items[j]
-            if (next === undefined) break
-            if (next.kind === 'tool-call' && next.name === 'bash') {
-              const result = results.get(next.callId)
-              calls.push({ call: next, ...(result === undefined ? {} : { result }) })
-              if (result !== undefined) consumed.add(result.id)
-              j++
-              continue
-            }
-            if (next.kind === 'tool-result' && next.name === 'bash') { consumed.add(next.id); j++; continue }
-            break
+        const shell = item.name === 'bash'
+        const entries: ToolEntry[] = []
+        let j = i
+        while (j < items.length) {
+          const next = items[j]
+          if (next === undefined) break
+          if (next.kind === 'tool-call' && (next.name === 'bash') === shell) {
+            const result = results.get(next.callId)
+            entries.push({ call: next, ...(result === undefined ? {} : { result }) })
+            if (result !== undefined) consumed.add(result.id)
+            j++
+            continue
           }
-          gap('tool')
-          const key = calls[0]?.call.callId !== undefined && calls[0].call.callId.length > 0 ? calls[0].call.callId : `bash-${calls[0]?.call.id ?? 0}`
-          const open = folds.tools?.get(key) ?? ctx.expanded
-          out.push(...bashGroupLines(calls, ctx, open, key))
-          i = j - 1
+          if (next.kind === 'tool-result' && (next.name === 'bash') === shell) { consumed.add(next.id); j++; continue }
           break
         }
-        const result = results.get(item.callId)
-        if (result === undefined) break
-        consumed.add(result.id)
         gap('tool')
-        const key = item.callId.length > 0 ? item.callId : `call-${item.id}`
+        const first = entries[0]?.call
+        const key = first?.callId !== undefined && first.callId.length > 0 ? first.callId : `${shell ? 'bash' : 'tool'}-${first?.id ?? 0}`
         const open = folds.tools?.get(key) ?? ctx.expanded
-        out.push(...nonBashToolLines(item, result, ctx, open, key))
+        out.push(...toolGroupLines(entries, ctx, open, key, shell))
+        i = j - 1
         break
       }
       case 'tool-result':

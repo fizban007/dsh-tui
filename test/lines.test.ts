@@ -87,21 +87,46 @@ describe('log grammar', () => {
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ◇ Thinking...', ' │ Checking the logs', ' │ Detailed steps'])
   })
-  it('renders a non-bash tool card with elbow result lines and a failed meta', () => {
+  it('folds non-bash tool calls to a summary like shell commands and expands to the call and output', () => {
     const items: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"/tmp/a.txt"}', startedAt: 0 },
       { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: 'line1\nline2\nline3\nline4' },
     ]
-    const lines = textOf(buildLogLines(stateWith(items), 80, false, p))
+    const folded = buildLogLines(stateWith(items), 80, false, p)
+    expect(textOf(folded)).toEqual([' ├─ Read 1 file'])
+    expect(folded[0]?.click).toEqual({ kind: 'tool', key: 'c1', expanded: false })
+    const open = buildLogLines(stateWith(items), 80, false, p, { tools: new Map([['c1', true]]) })
+    const lines = textOf(open)
     expect(lines[0]).toContain(' ├─ read({"file_path":"/tmp/a.txt"})')
-    expect(lines.slice(1, 4).map(line => line.slice(0, 7))).toEqual([' │    l', ' │    l', ' │    l'])
-    expect(lines[4]).toContain('… +1 more lines (click to expand)')
-    expect(lines.some(line => line.includes('line4'))).toBe(false)
+    expect(lines.slice(1, 5).map(line => line.slice(0, 7))).toEqual([' │    l', ' │    l', ' │    l', ' │    l'])
+    expect(lines.some(line => line.includes('line4'))).toBe(true)
+    expect(open.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
     const failed = buildLogLines(stateWith([
       items[0]!,
       { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'error', output: 'boom', errorText: 'ENOENT' },
     ]), 80, false, p)
+    const failedText = textOf(failed)
+    expect(failedText[0]).toContain(' ├─ Read 1 file · 1 failed')
+    expect(failedText.some(line => line.includes('read({"file_path":"/tmp/a.txt"})'))).toBe(true)
+    expect(failedText.some(line => line.includes(' │      boom'))).toBe(true)
     expect(spansOf(failed).some(span => span.text.includes('ENOENT') && span.color === 'err')).toBe(true)
+  })
+  it('groups adjacent non-bash calls by kind and summarizes running and edited calls', () => {
+    const calls: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"/a"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: 'a' },
+      { id: 3, kind: 'tool-call', callId: 'c2', name: 'read', args: '{"file_path":"/b"}', startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'c2', name: 'read', status: 'ok', output: 'b' },
+      { id: 5, kind: 'tool-call', callId: 'c3', name: 'grep', args: '{"pattern":"x"}', startedAt: 0 },
+    ]
+    expect(textOf(buildLogLines(stateWith(calls), 90, false, p))).toEqual([' ├─ Searching for 1 pattern, reading 2 files…'])
+    const done: Item[] = [...calls, { id: 6, kind: 'tool-result', callId: 'c3', name: 'grep', status: 'ok', output: 'match' }]
+    expect(textOf(buildLogLines(stateWith(done), 90, false, p))).toEqual([' ├─ Searched for 1 pattern, read 2 files'])
+    const edited: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'e', name: 'edit', args: '{"file_path":"a"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'e', name: 'edit', status: 'ok', output: 'Updated file', diffs: [{ path: '/tmp/a', oldText: 'old', newText: 'new' }] },
+    ]
+    expect(textOf(buildLogLines(stateWith(edited), 80, false, p))).toEqual([' ├─ Edited 1 file +1 −1'])
   })
   it('summarizes a run of bash calls and lists failed commands', () => {
     const items: Item[] = [
@@ -123,7 +148,8 @@ describe('log grammar', () => {
       { id: 1, kind: 'tool-call', callId: 'c', name: 'edit', args: '{"file_path":"a"}', startedAt: 0 },
       { id: 2, kind: 'tool-result', callId: 'c', name: 'edit', status: 'ok', output: 'Updated file', diffs: [{ path: '/tmp/a', oldText: 'old', newText: 'new' }] },
     ]
-    const lines = buildLogLines(stateWith(items), 50, false, p)
+    expect(textOf(buildLogLines(stateWith(items), 50, false, p))).toEqual([' ├─ Edited 1 file +1 −1'])
+    const lines = buildLogLines(stateWith(items), 50, true, p)
     const add = lines.find(line => textOf([line])[0]?.includes('+ new') === true)
     expect(add).toBeDefined()
     expect(add?.spans.every(span => span.bg === 'add_bg')).toBe(true)
@@ -147,7 +173,7 @@ describe('log grammar', () => {
     ]
     const foldedTool = buildLogLines(stateWith(tool), 80, false, p)
     expect(foldedTool.every(line => line.click?.kind === 'tool' && line.click.key === 'c1' && line.click.expanded === false)).toBe(true)
-    expect(textOf(foldedTool).some(line => line.includes('… +2 more lines (click to expand)'))).toBe(true)
+    expect(textOf(foldedTool)).toEqual([' ├─ Read 1 file'])
     const openTool = buildLogLines(stateWith(tool), 80, false, p, { tools: new Map([['c1', true]]) })
     expect(textOf(openTool).some(line => line.includes('five'))).toBe(true)
     expect(openTool.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
