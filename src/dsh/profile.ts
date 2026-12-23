@@ -1,0 +1,116 @@
+import { spawnSync } from 'node:child_process'
+import type { DshRow, ModelRoute, ResolvedTarget } from '../types.js'
+import { dshProcessEnv, dshBin } from './spawn.js'
+
+export interface ProfileDump {
+  rows: DshRow[]
+  raw: string
+  stderr: string
+}
+
+function stripQuotes(value: string): string {
+  const v = value.trim()
+  if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) return v.slice(1, -1)
+  return v
+}
+
+/** Parse the composed profile tree printed by `dsh --profile X --dump-config`. */
+export function parseDump(text: string): DshRow[] {
+  const rows: DshRow[] = []
+  let current: DshRow | undefined
+  let inConfig = false
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\s+$/, '')
+    const idMatch = /^- id:\s*(.+)$/.exec(line)
+    if (idMatch !== null) {
+      current = { id: stripQuotes(idMatch[1] ?? ''), name: '', disabled: false, config: {} }
+      rows.push(current)
+      inConfig = false
+      continue
+    }
+    if (current === undefined) continue
+    if (/^[^\s]/.test(line)) { inConfig = false; continue }
+    if (/^  name:\s*/.test(line)) {
+      current.name = stripQuotes(line.replace(/^  name:\s*/, ''))
+      inConfig = false
+      continue
+    }
+    if (/^  disabled:\s*true\s*$/.test(line)) {
+      current.disabled = true
+      inConfig = false
+      continue
+    }
+    if (/^  config:\s*$/.test(line)) {
+      inConfig = true
+      continue
+    }
+    if (inConfig) {
+      const m = /^    ([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line)
+      if (m !== null && m[2] !== undefined && m[2].length > 0 && !m[2].startsWith('!!')) {
+        current.config[m[1] ?? ''] = stripQuotes(m[2])
+      }
+    }
+  }
+  return rows
+}
+
+export function readProfileDump(target: ResolvedTarget): ProfileDump {
+  const result = spawnSync(dshBin(), ['--profile', target.profile, '--dump-config'], {
+    encoding: 'utf8',
+    env: dshProcessEnv(target),
+    timeout: 30_000,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  if (result.error !== undefined) throw new Error(`dsh --dump-config failed: ${result.error.message}`)
+  const stderr = result.stderr ?? ''
+  if (result.status !== 0) {
+    throw new Error(`dsh --profile ${target.profile} --dump-config exited ${result.status ?? 'signal'}\n${stderr.trim()}`)
+  }
+  return { rows: parseDump(result.stdout ?? ''), raw: result.stdout ?? '', stderr }
+}
+
+/** The profile's effective default route: the first enabled `dsh-agent-default-model` row. */
+export function defaultRouteFromDump(rows: DshRow[]): ModelRoute | undefined {
+  for (const row of rows) {
+    if (row.disabled) continue
+    if (!row.name.endsWith('dsh-agent-default-model')) continue
+    const provider = row.config.provider
+    const model = row.config.model
+    if (provider === undefined || model === undefined) continue
+    const reasoningEffort = row.config.reasoningEffort
+    return reasoningEffort === undefined ? { provider, model } : { provider, model, reasoningEffort }
+  }
+  return undefined
+}
+
+/** App runner rows to disable when swapping the profile's app for the bridge. Startups stay. */
+const APP_RUNNER_NAMES = new Set([
+  '@deepseek-ai/dsh-headless',
+  '@deepseek-ai/dsh-acp',
+  '@deepseek-ai/dsh-web-app',
+  '@deepseek-ai/dsh-host-webserver',
+])
+
+export function appRunnerRows(rows: DshRow[]): DshRow[] {
+  return rows.filter(row => !row.disabled && APP_RUNNER_NAMES.has(row.name))
+}
+
+/** Profiles that enable the preset registry but define no presets cannot resolve a default for SDK-created agents. */
+export function presetRegistryRowsWithoutPresets(rows: DshRow[]): DshRow[] {
+  const registry = rows.filter(row => !row.disabled && row.name === '@deepseek-ai/dsh-agent-preset-registry')
+  if (registry.length === 0) return []
+  const hasPresets = rows.some(row => !row.disabled && row.name === '@deepseek-ai/dsh-agent-preset')
+  return hasPresets ? [] : registry
+}
+
+export function sdkServerRows(rows: DshRow[]): DshRow[] {
+  return rows.filter(row => !row.disabled && row.name === '@deepseek-ai/dsh-sdk-jsonrpc-server')
+}
+
+export function hasSdkStartup(rows: DshRow[]): boolean {
+  return rows.some(row => !row.disabled && row.name === '@deepseek-ai/dsh-sdk-app')
+}
+
+export function hasBridgeRow(rows: DshRow[]): boolean {
+  return rows.some(row => !row.disabled && (row.id === 'dsh-tui-bridge' || row.name.includes('dsh-tui-bridge')))
+}
