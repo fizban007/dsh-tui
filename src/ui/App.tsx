@@ -1,139 +1,63 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Box, Static, Text, useApp, useInput, useStdout } from 'ink'
-import { COMMAND_GROUPS, KEY_HELP, isNativeCommand, menuMatches, parseSlash, resolveCommand } from '../core/commands.js'
-import { diffCounts, diffLines, toolArgSummary, type FileDiff } from '../core/tools.js'
+import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { Markdown } from './markdown.js'
-import type { Item, SessionController } from './controller.js'
-import { buildTranscript, liveLines, sliceViewport, type RenderedLine } from './lines.js'
+import {
+  buildLogLines, sliceViewport, wrapParagraphs, type RenderedLine, type Span,
+} from './lines.js'
+import {
+  activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, menuLines,
+  pickerLines, pickerShown, statusInfoLines, type Picker, type PickerRow,
+} from './chrome.js'
+import { PALETTES, detectTheme, type Palette } from './theme.js'
+import type { ApprovalOutcome, SessionController, ThinkingMode } from './controller.js'
 
-function formatTokens(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`
-  return String(count)
+function typeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
-function preview(text: string, limit: number): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > limit ? `${flat.slice(0, Math.max(1, limit - 1))}…` : flat
+function resolveColor(palette: Palette, value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  return (palette as unknown as Record<string, string>)[value] ?? value
 }
 
-function tailLines(text: string, max: number): { lines: string[]; hidden: number } {
-  const lines = text.replace(/\s+$/, '').split('\n')
-  if (lines.length <= max) return { lines, hidden: 0 }
-  return { lines: lines.slice(-max), hidden: lines.length - max }
-}
-
-function DiffView({ files, width }: { files: FileDiff[]; width: number }): React.ReactElement {
-  return (
-    <>
-      {files.map((file, fileIndex) => {
-        const lines = diffLines(file.oldText, file.newText)
-        const counts = diffCounts(lines)
-        const shown = lines.slice(0, 24)
-        return (
-          <Box key={fileIndex} flexDirection="column">
-            <Text>
-              <Text dimColor>│    </Text>
-              <Text color="gray">{preview(file.path, width - 24)}</Text>
-              <Text color="green"> +{counts.added}</Text>
-              <Text color="red"> −{counts.removed}</Text>
-            </Text>
-            {shown.map((line, lineIndex) => (
-              <Text
-                key={lineIndex}
-                color={line.type === 'add' ? 'green' : line.type === 'del' ? 'red' : undefined}
-                dimColor={line.type === 'ctx'}
-              >
-                <Text dimColor>│    </Text>{line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '} {preview(line.text, width - 10)}
-              </Text>
-            ))}
-            {lines.length > shown.length
-              ? <Text dimColor>│    … {lines.length - shown.length} more diff lines</Text>
-              : null}
-          </Box>
-        )
-      })}
-    </>
-  )
-}
-
-function ItemView({ item, width, showThinking }: { item: Item; width: number; showThinking: boolean }): React.ReactElement | null {
-  switch (item.kind) {
-    case 'user':
-      return <Text color="cyan">› {item.text}</Text>
-    case 'reasoning':
-      return showThinking ? <Text dimColor>│ · {preview(item.text, width * 2)}</Text> : null
-    case 'assistant':
-      return <Markdown text={item.text} />
-    case 'tool-call':
-      return <Text color="yellow">├─ ● {item.name} {toolArgSummary(item.name, item.args, Math.max(24, width - 24))}</Text>
-    case 'tool-result': {
-      const mark = item.status === 'ok' ? '✓' : '✗'
-      const color = item.status === 'ok' ? 'gray' : 'red'
-      const tail = tailLines(item.output, item.status === 'ok' ? 4 : 6)
-      return (
-        <Box flexDirection="column">
-          <Text color={color}>│  {mark} {item.name}{tail.lines.length === 0 && (item.diffs === undefined || item.diffs.length === 0) ? ' — no output' : ''}</Text>
-          {tail.hidden > 0 ? <Text dimColor>│    … {tail.hidden} earlier lines (Ctrl+O for all)</Text> : null}
-          {tail.lines.map((line, index) => (
-            <Text key={index} dimColor>│    {preview(line, width - 8)}</Text>
-          ))}
-          {item.diffs !== undefined ? <DiffView files={item.diffs} width={width} /> : null}
-        </Box>
-      )
-    }
-    case 'turn-end':
-      return (
-        <Text color={item.reason === 'completed' ? 'green' : 'yellow'} dimColor>
-          ╰─ {item.reason === 'completed' ? 'done' : item.reason}{item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`}
-        </Text>
-      )
-    case 'notice':
-      return (
-        <Box flexDirection="column">
-          {item.text.split('\n').map((line, index) => (
-            <Text key={index} color={item.level === 'error' ? 'red' : 'yellow'}>▸ {preview(line, width - 4)}</Text>
-          ))}
-        </Box>
-      )
-  }
-}
-
-interface HelpLine { text: string; bold?: boolean; dim?: boolean; color?: string }
-
-function helpLines(width: number, rows: number): HelpLine[] {
-  const lines: HelpLine[] = []
-  for (const group of COMMAND_GROUPS) {
-    lines.push({ text: group.group, bold: true })
-    for (const command of group.commands) {
-      lines.push({ text: `  ${command.name.padEnd(12)} ${preview(command.about, Math.max(20, width - 18))}`, dim: true })
-    }
-  }
-  lines.push({ text: ' ' })
-  lines.push({ text: 'Keys', bold: true })
-  for (const [keys, about] of KEY_HELP) {
-    lines.push({ text: `  ${keys.padEnd(24)} ${about}`, dim: true })
-  }
-  return lines.slice(0, Math.max(10, rows - 8))
-}
-
-function SpanLine({ line }: { line: RenderedLine }): React.ReactElement {
+function SpanLine({ line, palette }: { line: RenderedLine; palette: Palette }): React.ReactElement {
   if (line.spans.length === 0) return <Text> </Text>
   return (
     <Text>
-      {line.spans.map((span, index) => (
-        <Text key={index} color={span.color} dimColor={span.dim === true} bold={span.bold === true}>{span.text}</Text>
+      {line.spans.map((span: Span, index: number) => (
+        <Text
+          key={index}
+          color={resolveColor(palette, span.color)}
+          backgroundColor={resolveColor(palette, span.bg)}
+          dimColor={span.dim === true}
+          bold={span.bold === true}
+          italic={span.italic === true}
+          underline={span.underline === true}
+          inverse={span.inverse === true}
+        >
+          {span.text}
+        </Text>
       ))}
     </Text>
   )
 }
 
-interface PickerItem { label: string; hint?: string; value: string }
-interface Picker { action: 'model' | 'effort'; title: string; items: PickerItem[]; index: number }
+function effortLabel(effort: string, offered: string[]): string {
+  if (effort === 'none') return 'off'
+  return offered.length === 2 && offered[0] === 'none' && offered[1] === 'high' && effort === 'high' ? 'on' : effort
+}
+
+const THINKING_ABOUT: Record<ThinkingMode, string> = {
+  titles: 'not in the conversation (the default; -p prints one line per step)',
+  full: "each step's whole summary in the conversation",
+  off: 'nothing anywhere',
+}
 
 export function App({ controller, targetName, fullscreen }: { controller: SessionController; targetName: string; fullscreen: boolean }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  const [, setTick] = useState(0)
+  const [dims, setDims] = useState({ cols: 100, rows: 30 })
   const [input, setInput] = useState('')
   const [cursor, setCursor] = useState(0)
   const [menuIndex, setMenuIndex] = useState(0)
@@ -142,13 +66,16 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   const draft = useRef('')
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
+  const [approvalIndex, setApprovalIndex] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [helpPage, setHelpPage] = useState(0)
+  const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
+  const [expanded, setExpanded] = useState(false)
   const [anchor, setAnchor] = useState<number | null>(null)
-  const [, setTick] = useState(0)
-  const [dims, setDims] = useState({ cols: 80, rows: 24 })
   const busySince = useRef<number | undefined>(undefined)
   const { exit } = useApp()
   const { stdout } = useStdout()
+  const palette = PALETTES[detectTheme()]
 
   useEffect(() => {
     const stream = stdout as unknown as {
@@ -157,7 +84,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       off?: (event: string, listener: () => void) => void
     }
     const update = (): void => {
-      setDims({ cols: stream.columns ?? 80, rows: stream.rows ?? 24 })
+      setDims({ cols: stream.columns ?? 100, rows: stream.rows ?? 30 })
       setTick(value => value + 1)
     }
     update()
@@ -169,84 +96,141 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   useEffect(() => {
     if (!busy) { busySince.current = undefined; return }
     busySince.current ??= Date.now()
-    const timer = setInterval(() => { setTick(value => value + 1) }, 200)
+    const timer = setInterval(() => { setTick(value => value + 1) }, 50)
     return () => { clearInterval(timer) }
   }, [busy])
 
+  useEffect(() => { setAnchor(null) }, [state.sessionId])
+  useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
+  useEffect(() => { setMenuIndex(0) }, [input])
+  useEffect(() => {
+    if (flash === undefined) return
+    const timer = setTimeout(() => {
+      setFlash(current => current === flash && current.until <= Date.now() ? undefined : current)
+    }, Math.max(0, flash.until - Date.now()))
+    return () => { clearTimeout(timer) }
+  }, [flash])
+
   const width = dims.cols
   const rows = dims.rows
-  const menu = menuDismissed ? [] : menuMatches(input)
-  const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
-
-  useEffect(() => { setMenuIndex(0) }, [input])
-  useEffect(() => { setAnchor(null) }, [state.sessionId])
+  const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
 
   const quit = (): void => {
     void controller.close().finally(() => { exit() })
   }
 
   const remember = (text: string): void => {
-    setHistory(current => {
-      if (current[current.length - 1] === text) return current
-      const next = [...current, text].slice(-200)
-      return next
-    })
+    setHistory(current => current[current.length - 1] === text ? current : [...current, text].slice(-200))
     appendHistory(text, targetName)
   }
 
   const copyLast = (): void => {
     const text = controller.lastAssistantText()
-    if (text === undefined) { controller.addNotice('nothing to copy yet'); return }
+    if (text === undefined) { controller.addInfo([[{ text: 'Nothing to copy yet.', dim: true }]]); return }
     process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
-    controller.addNotice(`copied ${text.length} chars (OSC 52)`)
+    showFlash(`Copied ${text.length} characters`, 2)
   }
 
-  const runLocalCommand = async (name: string, _args: string): Promise<void> => {
+  const openModelPicker = async (): Promise<void> => {
+    try {
+      const catalog = await controller.catalog()
+      const rowsModel: PickerRow[] = catalog.models.map(model => ({
+        label: `${model.provider}/${model.id}`,
+        ...(model.description !== undefined ? { detail: model.description } : model.name !== model.id ? { detail: model.name } : {}),
+        value: `${model.provider}\u0000${model.id}`,
+      }))
+      if (rowsModel.length === 0) { controller.addInfo([[{ text: 'No models: the service lists none.', dim: true }]]); return }
+      const currentValue = `${state.route.provider}\u0000${state.route.model}`
+      const initial = Math.max(0, rowsModel.findIndex(row => row.value === currentValue))
+      setPicker({
+        action: 'model', title: 'Model',
+        subtitle: 'Used for this session and new ones · type a name the list does not have to use it',
+        rows: rowsModel, index: initial, filter: '', filterable: true, allowTyped: true,
+      })
+    } catch (error) {
+      controller.addNotice(`model list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
+  const openEffortPicker = async (): Promise<void> => {
+    try {
+      const info = await controller.modelInfo()
+      const offered = info.reasoningEfforts
+      if (offered.length === 0) {
+        controller.addInfo([[{ text: `The reasoning effort of ${state.route.model} cannot be set.`, dim: true }]])
+        return
+      }
+      const ids = offered.map(effort => effort.id)
+      const rowsEffort: PickerRow[] = offered.map(effort => ({
+        label: effortLabel(effort.id, ids),
+        ...(effort.id === state.route.reasoningEffort ? { detail: 'current' } : effort.description !== undefined ? { detail: effort.description } : {}),
+        value: effort.id,
+      }))
+      const current = rowsEffort.findIndex(row => row.value === state.route.reasoningEffort)
+      setPicker({ action: 'effort', title: 'Reasoning effort', rows: rowsEffort, index: Math.max(0, current), filter: '', filterable: false })
+    } catch (error) {
+      controller.addNotice(`effort list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
+  const openThinkingPicker = (): void => {
+    const modes: ThinkingMode[] = ['titles', 'full', 'off']
+    setPicker({
+      action: 'thinking', title: 'Reasoning summaries',
+      rows: modes.map(mode => ({ label: mode, detail: THINKING_ABOUT[mode], value: mode })),
+      index: Math.max(0, modes.indexOf(state.thinking)),
+      filter: '', filterable: false,
+    })
+  }
+
+  const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
+    if (current.action === 'approval') {
+      controller.answerApproval(row.value as ApprovalOutcome)
+      return
+    }
+    setPicker(undefined)
+    if (current.action === 'model') {
+      let provider = state.route.provider
+      let model = row.value
+      if (row.value.startsWith('typed:')) model = row.value.slice(6)
+      else {
+        const [p, m] = row.value.split('\u0000')
+        provider = p ?? provider
+        model = m ?? model
+      }
+      try {
+        const route = await controller.setModel(provider, model)
+        controller.addInfo([[{ text: `Model: ${route.model}` }]])
+      } catch (error) {
+        controller.addNotice(`model change failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
+    if (current.action === 'effort') {
+      try {
+        const route = await controller.setEffort(row.value)
+        controller.addInfo([[{ text: `Reasoning effort: ${route.reasoningEffort ?? 'default'}` }]])
+      } catch (error) {
+        controller.addNotice(`effort change failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
+    controller.setThinking(row.value as ThinkingMode)
+    controller.addInfo([[{ text: `Reasoning summaries: ${row.value}` }]])
+  }
+
+  const runLocalCommand = async (name: string, raw: string, _args: string): Promise<void> => {
+    if (name === '/quit') { if (raw.length > 0) controller.addCommand(raw); quit(); return }
+    if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
+    controller.addCommand(raw)
     switch (name) {
-      case '/help': setHelpOpen(true); break
-      case '/quit': quit(); break
-      case '/thinking': controller.toggleThinking(); break
-      case '/new': await controller.newSession(); break
-      case '/status': controller.addNotice(controller.statusLines().join('\n')); break
+      case '/help': controller.addInfo(helpCommandLines(width)); break
+      case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/copy': copyLast(); break
-      case '/model': {
-        try {
-          const catalog = await controller.catalog()
-          const items: PickerItem[] = catalog.models.map(model => ({
-            label: `${model.provider}/${model.id}`,
-            ...(model.description !== undefined ? { hint: model.description } : model.name !== model.id ? { hint: model.name } : {}),
-            value: `${model.provider}\u0000${model.id}`,
-          }))
-          if (items.length === 0) { controller.addNotice('no models in this profile catalog', 'error'); break }
-          setPicker({ action: 'model', title: 'model', items, index: 0 })
-        } catch (error) {
-          controller.addNotice(`model list failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
-        }
-        break
-      }
-      case '/effort': {
-        try {
-          const info = await controller.modelInfo()
-          if (info.reasoningEfforts.length === 0) {
-            controller.addNotice(`${info.provider}/${info.id} declares no reasoning efforts`)
-            break
-          }
-          const items: PickerItem[] = [
-            { label: 'default', ...(info.defaultEffort === undefined ? {} : { hint: `model default (${info.defaultEffort})` }), value: '' },
-            ...info.reasoningEfforts.map(effort => ({
-              label: effort.id,
-              ...(effort.description === undefined ? (effort.name !== effort.id ? { hint: effort.name } : {}) : { hint: effort.description }),
-              value: effort.id,
-            })),
-          ]
-          setPicker({ action: 'effort', title: `effort · ${info.provider}/${info.id}`, items, index: 0 })
-        } catch (error) {
-          controller.addNotice(`effort list failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
-        }
-        break
-      }
-      default:
-        controller.addNotice(`unknown command ${name}`, 'error')
+      case '/thinking': openThinkingPicker(); break
+      case '/model': await openModelPicker(); break
+      case '/effort': await openEffortPicker(); break
+      default: controller.addInfo([[{ text: `${name}: not available here`, dim: true }]])
     }
   }
 
@@ -263,28 +247,19 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       if (parsed !== undefined) {
         const command = resolveCommand(parsed.name)
         if (command !== undefined && command.kind === 'local') {
-          void runLocalCommand(command.name, parsed.args)
+          void runLocalCommand(command.name, trimmed, parsed.args)
           return
         }
         if (isNativeCommand(parsed.name)) {
+          controller.addCommand(trimmed)
           remember(trimmed)
-          void controller.submit(trimmed)
+          void controller.submit(trimmed, false)
           return
         }
       }
     }
     remember(trimmed)
     void controller.submit(trimmed)
-  }
-
-  const choosePicker = async (current: Picker, item: PickerItem): Promise<void> => {
-    setPicker(undefined)
-    if (current.action === 'model') {
-      const [provider, model] = item.value.split('\u0000')
-      await controller.setModel(provider ?? '', model ?? '')
-    } else {
-      await controller.setEffort(item.value === '' ? null : item.value)
-    }
   }
 
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
@@ -295,98 +270,131 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     setHistoryIndex(null)
   }
 
-  const pickerStart = picker === undefined ? 0 : Math.max(0, Math.min(picker.index - 5, picker.items.length - 11))
-  const pickerShown = picker === undefined ? 0 : picker.items.slice(pickerStart, pickerStart + 11).length
-  const helpLineCount = helpOpen ? helpLines(width, rows).length + 1 : 0
-  const menuShown = menu.length > 0 ? Math.min(8, menu.length) : 0
-  const inputLineCount = input.split('\n').length
-  const statusLineCount = state.pendingApproval !== undefined || state.hint.length > 0 ? 1 : 0
-  const fixedLines = 1 + statusLineCount + (picker === undefined ? 0 : 2 + pickerShown) + helpLineCount + menuShown + inputLineCount
-  const viewportHeight = Math.max(3, rows - fixedLines)
-  const allLines = [...buildTranscript(state, width), ...liveLines(state.live, width, state.showThinking)]
-  const slice = sliceViewport(allLines, viewportHeight, anchor)
+  // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
+  const approval = state.pendingApproval
+  const activePicker: Picker | undefined = approval !== undefined
+    ? {
+        action: 'approval', title: `Allow ${approval.toolName}?`,
+        ...(approval.reason === undefined ? {} : { subtitle: approval.reason }),
+        rows: [{ label: 'Allow once', value: 'allowed-once' }, { label: 'Reject', value: 'rejected' }],
+        index: approvalIndex, filter: '', filterable: false,
+      }
+    : picker
+  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
+  const logLines = buildLogLines(state, width, expanded, palette)
+  const activity = activePicker === undefined ? activityLines(state, palette, width, Date.now()) : []
+  const menu = menuDismissed ? [] : menuMatches(input)
+  const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
+  const menuView = menu.length > 0 ? menuLines(input, palette, width, menuSelection) : []
+  const helpGrid = helpGridLines(palette, width, rows, helpPage, busy)
+  const hint = flash !== undefined && flash.until > Date.now()
+    ? { text: flash.text, flash: true }
+    : { text: busy ? 'enter queues a message' : '? for shortcuts', flash: false }
+  const footerView = [footerLine(state, palette, width, hint)]
 
+  const inputView: RenderedLine[] = (() => {
+    const placeholder = busy ? 'Write to the model; it reads this before its next step' : 'Ask anything · / commands · @ files'
+    if (input.length === 0) return [{ spans: [{ text: '› ', color: 'accent', bold: true }, { text: placeholder, dim: true }] }]
+    const before = input.slice(0, cursor)
+    const at = input[cursor]
+    const after = input.slice(cursor + 1)
+    const spans: Span[] = [{ text: before }]
+    spans.push(at === undefined ? { text: ' ', inverse: true } : { text: at, inverse: true })
+    if (after.length > 0) spans.push({ text: after })
+    return wrapParagraphs(spans, Math.max(4, width - 2)).map((line, index) => ({
+      spans: [{ text: index === 0 ? '› ' : '  ', ...(index === 0 ? { color: 'accent', bold: true } : {}) }, ...line.spans],
+    }))
+  })()
+
+  const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
+  const bottomLines: RenderedLine[] = activePicker !== undefined
+    ? []
+    : menu.length > 0 ? menuView : helpOpen ? helpGrid.lines : footerView
+  const fixedLines = activePicker !== undefined && pickerView !== undefined
+    ? 1 + pickerView.lines.length
+    : activity.length + 1 + inputView.length + 1 + bottomLines.length
+  const viewportHeight = Math.max(3, rows - fixedLines)
+  const slice = sliceViewport(logLines, viewportHeight, anchor)
+
+  // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
-    if (picker !== undefined) {
-      if (key.escape) { setPicker(undefined); return }
-      if (key.upArrow || (key.ctrl && chunk === 'p')) {
-        setPicker({ ...picker, index: (picker.index - 1 + picker.items.length) % picker.items.length })
+    if (activePicker !== undefined && pickerView !== undefined) {
+      const pickerRows = effectiveRows(activePicker)
+      const shown = pickerShown(activePicker)
+      const move = (step: number): void => {
+        if (shown.length === 0) return
+        const pos = Math.max(0, shown.indexOf(pickerView.index))
+        const next = shown[(pos + step + shown.length) % shown.length] ?? 0
+        if (activePicker.action === 'approval') setApprovalIndex(next)
+        else setPicker({ ...activePicker, index: next })
+      }
+      if (key.escape) {
+        if (activePicker.action === 'approval') controller.answerApproval('cancelled')
+        else setPicker(undefined)
         return
       }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) {
-        setPicker({ ...picker, index: (picker.index + 1) % picker.items.length })
-        return
-      }
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { move(1); return }
       if (key.return) {
-        const item = picker.items[picker.index]
-        if (item !== undefined) void choosePicker(picker, item)
+        const row = pickerRows[pickerView.index]
+        if (row !== undefined) void choosePicker(activePicker, row)
         return
+      }
+      if (activePicker.filterable) {
+        if (key.backspace || key.delete) {
+          setPicker({ ...activePicker, filter: [...activePicker.filter].slice(0, -1).join(''), index: 0 })
+          return
+        }
+        if (!key.ctrl && !key.meta && !key.escape && !key.return && !key.tab && chunk.length > 0) {
+          setPicker({ ...activePicker, filter: activePicker.filter + chunk, index: 0 })
+          return
+        }
       }
       return
     }
     if (helpOpen) {
-      if (key.escape || key.return || chunk === 'q') setHelpOpen(false)
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { setHelpPage(page => Math.max(0, page - 1)); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { setHelpPage(page => Math.min(helpGrid.pages - 1, page + 1)); return }
+      if (key.escape || key.return || chunk === '?') { setHelpOpen(false); return }
       return
     }
-    if (state.pendingApproval !== undefined) {
-      if (key.escape) { controller.answerApproval('cancelled'); return }
-      if (chunk === 'y' || chunk === 'Y') { controller.answerApproval('allowed-once'); return }
-      if (chunk === 'n' || chunk === 'N') { controller.answerApproval('rejected'); return }
+    if (key.escape && !key.ctrl && !key.meta) {
+      if (busy) { void controller.cancel(); return }
+      if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
       return
-    }
-    if (fullscreen) {
-      const page = Math.max(1, viewportHeight - 1)
-      if (key.pageUp) {
-        setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) })
-        return
-      }
-      if (key.pageDown) {
-        setAnchor(current => {
-          if (current === null) return null
-          const next = current + page
-          return next >= slice.maxTop ? null : next
-        })
-        return
-      }
-      if (anchor !== null && key.home) { setAnchor(0); return }
-      if (anchor !== null && key.end) { setAnchor(null); return }
     }
     if (key.ctrl && chunk === 'c') {
       if (busy) { void controller.cancel(); return }
-      if (input.length > 0) { setInput(''); setCursor(0); return }
+      if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
       quit()
       return
     }
-    if (key.ctrl && chunk === 'd') { quit(); return }
-    if (key.ctrl && chunk === 'l') { setTick(value => value + 1); return }
-    if (key.ctrl && chunk === 'o') {
-      for (let index = state.items.length - 1; index >= 0; index--) {
-        const item = state.items[index]
-        if (item?.kind === 'tool-result' && item.output.length > 0) {
-          controller.addNotice(`full output of ${item.name}:\n${item.output}`)
-          break
-        }
+    if (key.ctrl && chunk === 'd') {
+      if (input.length > 0) {
+        edit((value, position) => position >= value.length ? { value, position } : { value: value.slice(0, position) + value.slice(position + 1), position })
+        return
       }
+      quit()
       return
     }
-    if (chunk === '?' && input.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); return }
+    if (key.ctrl && chunk === 'l') { setTick(value => value + 1); return }
+    if (key.ctrl && chunk === 'o') {
+      setExpanded(current => {
+        const next = !current
+        showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
+        return next
+      })
+      return
+    }
+    if (key.meta && chunk === 'p') { void openModelPicker(); return }
+    if (chunk === '?' && input.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
 
     if (menu.length > 0) {
-      if (key.upArrow || (key.ctrl && chunk === 'p')) {
-        setMenuIndex((menuSelection - 1 + menu.length) % menu.length)
-        return
-      }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) {
-        setMenuIndex((menuSelection + 1) % menu.length)
-        return
-      }
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMenuIndex((menuSelection - 1 + menu.length) % menu.length); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMenuIndex((menuSelection + 1) % menu.length); return }
       if (key.tab) {
         const match = menu[menuSelection]
-        if (match !== undefined) {
-          setInput(`${match.name} `)
-          setCursor(match.name.length + 1)
-          setMenuDismissed(true)
-        }
+        if (match !== undefined) { setInput(match.name); setCursor(match.name.length); setMenuDismissed(true) }
         return
       }
       if (key.escape) { setMenuDismissed(true); return }
@@ -395,6 +403,21 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
         if (match !== undefined) submitText(match.name)
         return
       }
+    }
+
+    if (fullscreen) {
+      const page = Math.max(1, viewportHeight - 2)
+      if (key.pageUp) { setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) }); return }
+      if (key.pageDown) {
+        setAnchor(current => {
+          if (current === null) return null
+          const next = current + page
+          return next >= slice.maxTop ? null : next
+        })
+        return
+      }
+      if (anchor !== null && key.end) { setAnchor(null); return }
+      if (anchor !== null && key.home) { setAnchor(0); return }
     }
 
     if ((key.upArrow || key.downArrow) && menu.length === 0) {
@@ -426,20 +449,26 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       return
     }
     if (key.backspace) {
-      edit((value, position) => position === 0 ? { value, position } : ({ value: value.slice(0, position - 1) + value.slice(position), position: position - 1 }))
+      edit((value, position) => position === 0 ? { value, position } : { value: value.slice(0, position - 1) + value.slice(position), position: position - 1 })
       return
     }
     if (key.delete) {
-      edit((value, position) => position >= value.length ? { value, position } : ({ value: value.slice(0, position) + value.slice(position + 1), position }))
+      edit((value, position) => position >= value.length ? { value, position } : { value: value.slice(0, position) + value.slice(position + 1), position })
       return
     }
     if (key.return) {
-      if (key.ctrl || key.meta) { edit((value, position) => ({ value: `${value.slice(0, position)}\n${value.slice(position)}`, position: position + 1 })); return }
+      if (key.ctrl || key.meta) {
+        edit((value, position) => ({ value: `${value.slice(0, position)}\n${value.slice(position)}`, position: position + 1 }))
+        return
+      }
+      if (input.slice(0, cursor).endsWith('\\')) {
+        edit((value, position) => ({ value: `${value.slice(0, position - 1)}\n${value.slice(position)}`, position }))
+        return
+      }
       submitText(input)
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && /[\r\n]/.test(chunk)) {
-      // A pasted or type-ahead chunk carrying Enter: \r submits, \n inserts a newline.
       if (chunk.includes('\r')) {
         const [head, ...rest] = chunk.split('\r')
         submitText(`${input.slice(0, cursor)}${head ?? ''}${input.slice(cursor)}`)
@@ -456,105 +485,38 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     }
   }, { isActive: true })
 
-  const liveTools = Object.entries(state.live.tools)
-    .sort(([left], [right]) => Number(left) - Number(right))
-    .map(entry => entry[1])
-  const elapsed = busySince.current === undefined ? 0 : Math.max(0, (Date.now() - busySince.current) / 1000)
-
-  let footer = `${state.route.provider}/${state.route.model}`
-  if (state.route.reasoningEffort !== undefined) footer += ` · ${state.route.reasoningEffort}`
-  if (state.title.length > 0) footer += ` · ${state.title}`
-  footer += busy ? ` │ running ${elapsed.toFixed(1)}s` : ' │ idle'
-  if (state.usage !== undefined) {
-    const tokens = state.usage.outputTokens ?? state.usage.totalTokens
-    if (tokens !== undefined) footer += ` │ ${tokens} tok`
-    if (state.contextWindow !== undefined && state.usage.inputTokens !== undefined) {
-      footer += ` │ ctx ${formatTokens(state.usage.inputTokens)}/${formatTokens(state.contextWindow)}`
-    }
-  }
-  footer += ` │ ${state.profile} │ ${state.sessionId.slice(0, 8)}`
-  if (fullscreen && anchor !== null) footer += ` │ ↑${slice.above} ↓${slice.below}`
-
-  const inputBefore = input.slice(0, cursor)
-  const inputAt = input[cursor] ?? ' '
-  const inputAfter = input.slice(cursor + 1)
+  const indicator = (below: number): RenderedLine => ({ spans: [{ text: `  ↓ ${below} newer lines · scroll down, PgDn or End`, dim: true }] })
+  const visibleLines = slice.lines.map((line, index) => index === slice.lines.length - 1 && slice.below > 0 ? indicator(slice.below) : line)
 
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>
       {fullscreen
         ? (
           <Box flexDirection="column" height={viewportHeight}>
-            {slice.lines.map((line, index) => <SpanLine key={index} line={line} />)}
+            {visibleLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} />)}
           </Box>
         )
         : (
+          <Static key={state.sessionId} items={logLines}>
+            {(line, index) => <SpanLine key={index} line={line} palette={palette} />}
+          </Static>
+        )}
+      {activePicker !== undefined && pickerView !== undefined
+        ? (
           <>
-            <Static key={state.sessionId} items={state.items}>
-              {(item) => <ItemView key={item.id} item={item} width={width} showThinking={state.showThinking} />}
-            </Static>
-            {state.showThinking && state.live.reasoning.length > 0
-              ? <Text dimColor>│ · {preview(state.live.reasoning, width * 2)}</Text>
-              : null}
-            {liveTools.map((tool, index) => (
-              <Text key={`live-tool-${index}`} color="yellow">├─ ● {tool.name || 'tool'} {toolArgSummary(tool.name, tool.args, Math.max(24, width - 24))}</Text>
-            ))}
-            {state.live.text.length > 0 ? <Text>{state.live.text}</Text> : null}
+            <Text> </Text>
+            {pickerView.lines.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} />)}
+          </>
+        )
+        : (
+          <>
+            {activity.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} />)}
+            <SpanLine line={rule} palette={palette} />
+            {inputView.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} />)}
+            <SpanLine line={rule} palette={palette} />
+            {bottomLines.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} />)}
           </>
         )}
-
-      {picker !== undefined
-        ? (
-          <Box flexDirection="column">
-            <Text bold>{picker.title}</Text>
-            {picker.items.slice(pickerStart, pickerStart + 11).map((item, offset) => {
-              const index = pickerStart + offset
-              return (
-                <Text key={item.value + index} color={index === picker.index ? 'cyan' : undefined}>
-                  {index === picker.index ? '› ' : '  '}{item.label}{item.hint === undefined ? '' : ` — ${preview(item.hint, Math.max(20, width - 30))}`}
-                </Text>
-              )
-            })}
-            <Text dimColor>Up/Down choose · Enter select · Esc cancel</Text>
-          </Box>
-        )
-        : null}
-
-      {helpOpen
-        ? (
-          <Box flexDirection="column">
-            {helpLines(width, rows).map((line, index) => (
-              <Text key={index} bold={line.bold === true} dimColor={line.dim === true} color={line.color}>
-                {line.text}
-              </Text>
-            ))}
-            <Text dimColor>Esc close</Text>
-          </Box>
-        )
-        : null}
-
-      <Text dimColor>{footer}</Text>
-      {state.pendingApproval !== undefined
-        ? <Text color="yellow">allow {state.pendingApproval.toolName}{state.pendingApproval.reason === undefined ? '' : ` (${preview(state.pendingApproval.reason, 60)})`}?  [y] allow once · [n] reject · Esc cancel</Text>
-        : state.hint.length > 0 ? <Text color="yellow">{state.hint}</Text> : null}
-
-      {menu.length > 0
-        ? (
-          <Box flexDirection="column">
-            {menu.slice(0, 8).map((command, index) => (
-              <Text key={command.name} color={index === menuSelection ? 'cyan' : undefined} dimColor={index !== menuSelection}>
-                {index === menuSelection ? '› ' : '  '}{command.name.padEnd(12)} {command.about}
-              </Text>
-            ))}
-          </Box>
-        )
-        : null}
-
-      <Box>
-        <Text color="cyan">› </Text>
-        {input.length === 0
-          ? <Text dimColor>{busy ? 'running…' : 'type a prompt, or / for commands'}</Text>
-          : <Text>{inputBefore}<Text inverse>{inputAt}</Text>{inputAfter}</Text>}
-      </Box>
     </Box>
   )
 }

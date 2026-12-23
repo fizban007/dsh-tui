@@ -5,6 +5,7 @@ import type { ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
+import { PALETTES, detectTheme } from './ui/theme.js'
 import type { ResolvedTarget } from './types.js'
 
 export interface TuiOptions {
@@ -58,7 +59,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     process.off('SIGHUP', onSignal)
     if (fullscreen) {
       leaveAltScreen()
-      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100)
+      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[detectTheme()])
       if (dump.length > 0) process.stdout.write(dump + '\n')
     }
   }
