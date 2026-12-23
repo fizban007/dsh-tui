@@ -5,6 +5,7 @@ import { diffCounts, diffLines, toolArgSummary, type FileDiff } from '../core/to
 import { appendHistory, loadHistory } from '../state/history.js'
 import { Markdown } from './markdown.js'
 import type { Item, SessionController } from './controller.js'
+import { buildTranscript, liveLines, sliceViewport, type RenderedLine } from './lines.js'
 
 function formatTokens(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`
@@ -117,10 +118,21 @@ function helpLines(width: number, rows: number): HelpLine[] {
   return lines.slice(0, Math.max(10, rows - 8))
 }
 
+function SpanLine({ line }: { line: RenderedLine }): React.ReactElement {
+  if (line.spans.length === 0) return <Text> </Text>
+  return (
+    <Text>
+      {line.spans.map((span, index) => (
+        <Text key={index} color={span.color} dimColor={span.dim === true} bold={span.bold === true}>{span.text}</Text>
+      ))}
+    </Text>
+  )
+}
+
 interface PickerItem { label: string; hint?: string; value: string }
 interface Picker { action: 'model' | 'effort'; title: string; items: PickerItem[]; index: number }
 
-export function App({ controller, targetName }: { controller: SessionController; targetName: string }): React.ReactElement {
+export function App({ controller, targetName, fullscreen }: { controller: SessionController; targetName: string; fullscreen: boolean }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   const [input, setInput] = useState('')
   const [cursor, setCursor] = useState(0)
@@ -131,6 +143,7 @@ export function App({ controller, targetName }: { controller: SessionController;
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [anchor, setAnchor] = useState<number | null>(null)
   const [, setTick] = useState(0)
   const [dims, setDims] = useState({ cols: 80, rows: 24 })
   const busySince = useRef<number | undefined>(undefined)
@@ -166,6 +179,7 @@ export function App({ controller, targetName }: { controller: SessionController;
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
 
   useEffect(() => { setMenuIndex(0) }, [input])
+  useEffect(() => { setAnchor(null) }, [state.sessionId])
 
   const quit = (): void => {
     void controller.close().finally(() => { exit() })
@@ -243,6 +257,7 @@ export function App({ controller, targetName }: { controller: SessionController;
     setCursor(0)
     setMenuDismissed(false)
     setHistoryIndex(null)
+    setAnchor(null)
     if (trimmed.startsWith('/')) {
       const parsed = parseSlash(trimmed)
       if (parsed !== undefined) {
@@ -280,6 +295,17 @@ export function App({ controller, targetName }: { controller: SessionController;
     setHistoryIndex(null)
   }
 
+  const pickerStart = picker === undefined ? 0 : Math.max(0, Math.min(picker.index - 5, picker.items.length - 11))
+  const pickerShown = picker === undefined ? 0 : picker.items.slice(pickerStart, pickerStart + 11).length
+  const helpLineCount = helpOpen ? helpLines(width, rows).length + 1 : 0
+  const menuShown = menu.length > 0 ? Math.min(8, menu.length) : 0
+  const inputLineCount = input.split('\n').length
+  const statusLineCount = state.pendingApproval !== undefined || state.hint.length > 0 ? 1 : 0
+  const fixedLines = 1 + statusLineCount + (picker === undefined ? 0 : 2 + pickerShown) + helpLineCount + menuShown + inputLineCount
+  const viewportHeight = Math.max(3, rows - fixedLines)
+  const allLines = [...buildTranscript(state, width), ...liveLines(state.live, width, state.showThinking)]
+  const slice = sliceViewport(allLines, viewportHeight, anchor)
+
   useInput((chunk, key) => {
     if (picker !== undefined) {
       if (key.escape) { setPicker(undefined); return }
@@ -307,6 +333,23 @@ export function App({ controller, targetName }: { controller: SessionController;
       if (chunk === 'y' || chunk === 'Y') { controller.answerApproval('allowed-once'); return }
       if (chunk === 'n' || chunk === 'N') { controller.answerApproval('rejected'); return }
       return
+    }
+    if (fullscreen) {
+      const page = Math.max(1, viewportHeight - 1)
+      if (key.pageUp) {
+        setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) })
+        return
+      }
+      if (key.pageDown) {
+        setAnchor(current => {
+          if (current === null) return null
+          const next = current + page
+          return next >= slice.maxTop ? null : next
+        })
+        return
+      }
+      if (anchor !== null && key.home) { setAnchor(0); return }
+      if (anchor !== null && key.end) { setAnchor(null); return }
     }
     if (key.ctrl && chunk === 'c') {
       if (busy) { void controller.cancel(); return }
@@ -430,25 +473,34 @@ export function App({ controller, targetName }: { controller: SessionController;
     }
   }
   footer += ` │ ${state.profile} │ ${state.sessionId.slice(0, 8)}`
+  if (fullscreen && anchor !== null) footer += ` │ ↑${slice.above} ↓${slice.below}`
 
-  const pickerStart = picker === undefined ? 0 : Math.max(0, Math.min(picker.index - 5, picker.items.length - 11))
   const inputBefore = input.slice(0, cursor)
   const inputAt = input[cursor] ?? ' '
   const inputAfter = input.slice(cursor + 1)
 
   return (
-    <Box flexDirection="column">
-      <Static key={state.sessionId} items={state.items}>
-        {(item) => <ItemView key={item.id} item={item} width={width} showThinking={state.showThinking} />}
-      </Static>
-
-      {state.showThinking && state.live.reasoning.length > 0
-        ? <Text dimColor>│ · {preview(state.live.reasoning, width * 2)}</Text>
-        : null}
-      {liveTools.map((tool, index) => (
-        <Text key={`live-tool-${index}`} color="yellow">├─ ● {tool.name || 'tool'} {toolArgSummary(tool.name, tool.args, Math.max(24, width - 24))}</Text>
-      ))}
-      {state.live.text.length > 0 ? <Text>{state.live.text}</Text> : null}
+    <Box flexDirection="column" height={fullscreen ? rows : undefined}>
+      {fullscreen
+        ? (
+          <Box flexDirection="column" height={viewportHeight}>
+            {slice.lines.map((line, index) => <SpanLine key={index} line={line} />)}
+          </Box>
+        )
+        : (
+          <>
+            <Static key={state.sessionId} items={state.items}>
+              {(item) => <ItemView key={item.id} item={item} width={width} showThinking={state.showThinking} />}
+            </Static>
+            {state.showThinking && state.live.reasoning.length > 0
+              ? <Text dimColor>│ · {preview(state.live.reasoning, width * 2)}</Text>
+              : null}
+            {liveTools.map((tool, index) => (
+              <Text key={`live-tool-${index}`} color="yellow">├─ ● {tool.name || 'tool'} {toolArgSummary(tool.name, tool.args, Math.max(24, width - 24))}</Text>
+            ))}
+            {state.live.text.length > 0 ? <Text>{state.live.text}</Text> : null}
+          </>
+        )}
 
       {picker !== undefined
         ? (

@@ -4,13 +4,18 @@ import { connect } from './dsh/connection.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
+import { plainTranscript } from './ui/lines.js'
 import type { ResolvedTarget } from './types.js'
 
 export interface TuiOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
+  fullscreen?: boolean
 }
+
+const ENTER_ALT_SCREEN = '\x1b[?1049h'
+const LEAVE_ALT_SCREEN = '\x1b[?1049l\x1b[?25h'
 
 export async function runTui(options: TuiOptions): Promise<number> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
@@ -29,11 +34,33 @@ export async function runTui(options: TuiOptions): Promise<number> {
     return 1
   }
   const controller = new SessionController(connection)
-  const app = render(React.createElement(App, { controller, targetName: options.target.name }), { exitOnCtrlC: false })
+  const fullscreen = options.fullscreen === true
+  let inAltScreen = false
+  const leaveAltScreen = (): void => {
+    if (!inAltScreen) return
+    inAltScreen = false
+    process.stdout.write(LEAVE_ALT_SCREEN)
+  }
+  if (fullscreen) {
+    process.stdout.write(ENTER_ALT_SCREEN)
+    inAltScreen = true
+    process.once('exit', leaveAltScreen)
+  }
+  const onSignal = (): void => { leaveAltScreen(); process.exit(1) }
+  process.once('SIGTERM', onSignal)
+  process.once('SIGHUP', onSignal)
+  const app = render(React.createElement(App, { controller, targetName: options.target.name, fullscreen }), { exitOnCtrlC: false })
   try {
     await app.waitUntilExit()
   } finally {
     await controller.close()
+    process.off('SIGTERM', onSignal)
+    process.off('SIGHUP', onSignal)
+    if (fullscreen) {
+      leaveAltScreen()
+      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100)
+      if (dump.length > 0) process.stdout.write(dump + '\n')
+    }
   }
   return 0
 }

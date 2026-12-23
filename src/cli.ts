@@ -28,6 +28,7 @@ Options:
   --json              machine-readable output
   --yes               answer approval requests with allowed-once in raw mode
   --overlay           print the generated overlay
+  --inline            use the inline scrollback UI instead of the fullscreen TUI
   --help              show this help
 `
 
@@ -66,6 +67,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       yes: { type: 'boolean', default: false },
       overlay: { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
+      inline: { type: 'boolean', default: false },
     },
   })
   if (values.help === true) {
@@ -125,6 +127,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   return runTui({
     target,
     mode,
+    fullscreen: values.inline !== true,
     ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
   })
 }
