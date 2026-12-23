@@ -153,7 +153,6 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
   const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(() => new Map())
-  const [foldReplies, setFoldReplies] = useState(false)
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
   const [mouseCapture, setMouseCapture] = useState(true)
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
@@ -569,15 +568,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
     : picker
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
-  const turnFolds = new Map<number, boolean>()
+  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen })
   let lastUserId: number | undefined
-  for (const item of state.items) {
-    if (item.kind !== 'user') continue
-    lastUserId = item.id
-    turnFolds.set(item.id, turnOpen.get(item.id) ?? !foldReplies)
-  }
-  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen, turns: turnFolds })
-  const activeTurnCollapsed = lastUserId !== undefined && (turnOpen.get(lastUserId) ?? !foldReplies) === false
+  for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
+  const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
   const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now()) : []
   const menu = menuDismissed ? [] : menuMatches(input)
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
@@ -919,22 +913,6 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.ctrl && chunk === 'l') { setTick(value => value + 1); return }
-    if (key.ctrl && !key.meta && chunk.toLowerCase() === 'o' && (key.shift || chunk === 'O')) {
-      const next = !foldReplies
-      setToolOpen(new Map())
-      setTurnOpen(new Map())
-      setExpanded(false)
-      if (next) {
-        const ids = new Map<number, boolean>()
-        for (const item of state.items) if (item.kind === 'reasoning') ids.set(item.id, false)
-        setReasoningOpen(ids)
-      } else {
-        setReasoningOpen(new Map())
-      }
-      setFoldReplies(next)
-      showFlash(next ? 'Agent replies, tools and thinking folded · ctrl+shift+o to show' : 'Agent replies shown · ctrl+shift+o to fold', 3)
-      return
-    }
     if (key.ctrl && chunk === 'o') {
       setToolOpen(new Map())
       setReasoningOpen(new Map())
@@ -999,10 +977,6 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (key.end) { setCursor(input.length); return }
     if (key.leftArrow) { setCursor(position => Math.max(0, position - 1)); return }
     if (key.rightArrow) { setCursor(position => Math.min(input.length, position + 1)); return }
-    if (key.ctrl && !key.meta && chunk.toLowerCase() === 'j') {
-      edit((value, position) => ({ value: `${value.slice(0, position)}\n${value.slice(position)}`, position: position + 1 }))
-      return
-    }
     if (key.ctrl && chunk === 'k') {
       edit((value, position) => killToEndOfLine(value, position))
       return
