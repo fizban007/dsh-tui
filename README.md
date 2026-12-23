@@ -86,6 +86,27 @@ cwd = "~/work"
 
 Precedence: CLI flags > `[targets.<name>]` > the profile's `agent-default-model` > built-in defaults. Unknown target keys, wrong value types, non-existent `cwd`/`patches`, and missing profiles produce actionable errors; profiles are never modified on disk.
 
+## Bundled flare provider and profiles
+
+The repo also carries the pieces the flare target needs, alongside the TUI:
+
+- `packages/flare/` — `dsh-flare`: the Flare continuation-gRPC provider,
+  flare-code prompt and scout/audit/modify workers, safety screening, loop
+  guards, and 85% context-anchor compaction (`npm run test:flare` runs its
+  unit tests).
+- `profiles/flare/` — the reference `flare` profile config (`cordis.patch.yml`,
+  `package.json`, `cordis.yml`, `pnpm-workspace.yaml`) that mounts
+  `dsh-flare` and disables the DSH prompt/tool contributors flare-code
+  replaces.
+- `profiles/dsh-tui/` — the reference `dsh-tui` profile config plus its
+  `plugins/progress-updates.mjs` (Freehand's `## Progress updates` block as a
+  `dsh-tui:progress` prompt section).
+
+The profile directories are source configs, not runtime state: copy them to
+`$DSH_HOME/profiles/<name>/` (or point the launcher target there), and install
+the linked packages with
+`dsh plugin --profile flare add link:/home/user/src/dsh-tui/packages/flare`.
+
 Environment variables:
 
 - `DSH_HOME` — dsh home / session store (default `~/.dsh`)

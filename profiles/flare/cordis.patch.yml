@@ -1,0 +1,130 @@
+# Your patch layer for this dsh profile, applied after every bundle layer:
+# a top-level YAML array of loader patch entries (id-targeted config
+# overrides, disables, and insert lists; `!!js` expressions allowed).
+# The home layer pins `agent-default-model` to example-provider for every profile.
+# Disable that row here and mount a profile-local default so this profile
+# selects the Flare adapter without changing the other profiles.
+- id: agent-default-model
+  disabled: true
+- insert:
+    - id: flare-agent-default-model
+      name: '@deepseek-ai/dsh-agent-default-model'
+      config:
+        provider: flare
+        model: local-model
+
+# Machine-local Flare endpoint for this profile. The adapter registers the
+# `flare` provider route; the model list comes from GetCapabilities. `catalog:
+# flare` declares flare-code's full 8/9-tool worker catalog once at token 0 so
+# scout/audit/modify forks share the live trunk KV prefix.
+- id: llm-flare
+  config:
+    baseURL: http://192.0.2.10:8001
+    catalog: flare
+
+# Mount flare-code's system prompt and scout/audit/modify worker tools.
+- id: flare-agent
+  disabled: false
+
+# Use flare-code's 85% schema-constrained context-anchor compaction instead of
+# DSH's retained-tail compactor.
+- id: compaction-basic
+  disabled: true
+- id: flare-compaction
+  disabled: false
+  config:
+    thresholdRatio: 0.85
+    headroomTokens: 0
+    maxTokens: 8192
+    retainTokens: 0
+
+# The flare-agent plugin owns the complete trunk system prompt (flare-code's
+# DEFAULT_MAIN_SYSTEM_PROMPT plus repository AGENTS.md composition). Suppress
+# the DSH harness identity/runtime context and disable the other prompt/tool
+# contributors so the main thread sees exactly flare-code's prompt and the
+# scout/audit/modify tool catalog.
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+    personaPrefix: ''
+- id: working-directory-context
+  disabled: true
+- id: agent-instructions
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: skill
+  disabled: true
+- id: skill-filesystem
+  disabled: true
+- id: upstream-skills
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: goal
+  disabled: true
+- id: goal-round-driver
+  disabled: true
+- id: command-goal
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: agent-team
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: subagent
+  disabled: true
+- id: subagent-spawn-in-process
+  disabled: true
+- id: subagent-fork-in-process
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: workflow-ptc
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: repeat-tool-reminder
+  disabled: true
+
+# flare-code allows a batch of parallel scout/audit/modify forks; keep DSH's
+# tool scheduler from serializing beyond 10 concurrent calls.
+- id: agent-loop
+  config:
+    maxParallelToolCalls: 32
+
+# Session titles otherwise follow the home layer's example-provider route. Keep the
+# profile local: the deterministic first-prompt title fallback still runs.
+- id: session-title-llm
+  disabled: true
+
+# dsh-headless disables HMR; re-enable it for config reload and watch the
+# linked plugin sources so edits to dsh-plugins take effect without a restart.
+- id: hmr
+  disabled: false
+  config:
+    root: ["/home/user/src/dsh-tui/packages", "/home/user/src/dsh-plugins/packages"]

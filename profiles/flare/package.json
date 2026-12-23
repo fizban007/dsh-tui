@@ -1,0 +1,20 @@
+{
+  "name": "dsh-profile-flare",
+  "private": true,
+  "dependencies": {
+    "dsh-flare": "link:/home/user/src/dsh-tui/packages/flare",
+    "custom-web-plugin": "link:/home/user/src/dsh-plugins/packages/custom-web",
+    "@deepseek-ai/dsh-hook-protocol": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-hooks-claude-code": "0.3.0-rc.5"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-headless",
+        "dsh-flare",
+        "custom-web-plugin"
+      ]
+    }
+  }
+}
