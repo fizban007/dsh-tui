@@ -30,7 +30,8 @@ describe('SessionController', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
-    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', model: 'local-model', provider: 'flare' })
+    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare' })
+    expect(controller.getSnapshot().target).toBe('flare')
     await controller.submit('hi')
     expect(controller.getSnapshot().items.find(item => item.kind === 'user')).toMatchObject({ kind: 'user', text: 'hi' })
     notify('session.status', { sessionId, status: 'running' })

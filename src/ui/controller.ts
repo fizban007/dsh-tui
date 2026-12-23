@@ -9,7 +9,7 @@ export type ThinkingMode = 'titles' | 'full' | 'off'
 export const VERSION = '0.0.0'
 
 export type Item =
-  | { id: number; kind: 'banner'; model: string; effort?: string; provider: string; cwd: string; version: string }
+  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
   | { id: number; kind: 'user'; text: string }
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: Span[][] }
@@ -59,6 +59,7 @@ export interface ModelDetails {
 
 export interface SessionState {
   sessionId: string
+  target: string
   profile: string
   cwd: string
   title: string
@@ -107,6 +108,7 @@ export class SessionController {
     const route = connection.route
     this.state = {
       sessionId: randomUUID(),
+      target: connection.target.name,
       profile: connection.target.profile,
       cwd: connection.target.cwd,
       title: '',
@@ -129,7 +131,8 @@ export class SessionController {
   private bannerItem(): Item {
     const route = this.state?.route ?? this.connection.route
     return {
-      id: this.nextId++, kind: 'banner', model: route.model, provider: route.provider, cwd: this.connection.target.cwd, version: VERSION,
+      id: this.nextId++, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
+      model: route.model, provider: route.provider, cwd: this.connection.target.cwd, version: VERSION,
       ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
     }
   }

@@ -123,7 +123,7 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
   const badgeFg = isDark(p) ? '#0B0B0C' : '#F5F5F2'
   const left: Span[] = [
     { text: ' DSH ', bg: 'code', color: badgeFg, bold: true },
-    { text: ' / TUI ', color: 'code' },
+    { text: ` / ${fitText(state.target, 16)} `, color: 'code' },
     { text: fitText(state.route.model, 26), color: 'text' },
   ]
   const effort = state.route.reasoningEffort

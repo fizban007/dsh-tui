@@ -348,6 +348,11 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
     [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
     [{ text: BRAND_SLOGAN, dim: true, italic: true }],
     [],
+    [
+      { text: 'target ', dim: true },
+      { text: item.target, bold: true, color: 'accent' },
+      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · profile ${item.profile}`, dim: true }] : []),
+    ],
     [{ text: [item.model, item.effort ?? 'default', item.provider].filter(part => part.length > 0).join(' · '), dim: true }],
     [{ text: shortPath(item.cwd), dim: true }],
   ]

@@ -10,7 +10,7 @@ const p = PALETTES.dark
 
 function stateWith(items: Item[], extra: Partial<SessionState> = {}): SessionState {
   return {
-    sessionId: 's', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
     status: 'idle', inFlight: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
     thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
   }
@@ -190,12 +190,15 @@ describe('log grammar', () => {
     expect(textOf(open).join('\n')).toContain(' │    hi')
   })
   it('draws the freehand welcome banner with the logo', () => {
-    const items: Item[] = [{ id: 1, kind: 'banner', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
+    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
     expect(text).toContain('dsh-tui')
     expect(text).toContain('Give the model a freehand!')
+    expect(text).toContain('target flare')
     expect(text).toContain('local-model · high · flare')
     expect(text).toContain('⢰⠋⢳')
+    const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
+    expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('target fast · profile flare')
   })
   it('prints command echoes and info answers under the thread lead', () => {
     const items: Item[] = [

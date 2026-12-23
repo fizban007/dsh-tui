@@ -10,7 +10,7 @@ const p = PALETTES.dark
 
 function stateWith(extra: Partial<SessionState> = {}): SessionState {
   return {
-    sessionId: 's', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
     status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} }, hint: '',
     thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
   }
@@ -25,9 +25,15 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     const line = footerLine(stateWith(), p, 100, { text: '? for shortcuts', flash: false })
     const text = line.spans.map(span => span.text).join('')
     expect(line.spans[0]).toMatchObject({ text: ' DSH ', bg: 'code', bold: true })
-    expect(text.startsWith(' DSH  / TUI local-model · tmp')).toBe(true)
+    expect(text.startsWith(' DSH  / flare local-model · tmp')).toBe(true)
     expect(text).toContain('? for shortcuts')
     expect(text.length).toBe(100)
+  })
+  it('names the active target in the slash segment', () => {
+    const other = footerLine(stateWith({ target: 'freehand', profile: 'freehand' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(other.startsWith(' DSH  / freehand local-model')).toBe(true)
+    const long = footerLine(stateWith({ target: 'a-very-long-target-name' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(long).toContain(' / a-very-long-tar… ')
   })
   it('adds the effort and hides the repo on narrower widths', () => {
     const state = stateWith({ route: { provider: 'flare', model: 'local-model', reasoningEffort: 'high' } })
