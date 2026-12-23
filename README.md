@@ -10,7 +10,7 @@ Requirements:
 
 - **Node.js ≥ 24** (built and tested on Node 24/26).
 - A working **`dsh`** installation on `PATH` (tested against `@deepseek-ai/dsh` 0.3.0-rc.4 and 0.3.0-rc.5), with `DSH_HOME` defaulting to `~/.dsh`.
-- A dsh **profile** to attach to. Built-in targets: `dsh-tui` (default, base-only), `flare`, `freehand`.
+- A dsh **profile** to attach to. Built-in targets: `dsh-tui` (default; base plus the `custom-web-plugin` search/fetch bundle), `flare`, `freehand`.
 
 ```sh
 npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
