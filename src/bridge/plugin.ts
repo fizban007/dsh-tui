@@ -1,0 +1,241 @@
+/**
+ * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus five session verbs the TUI needs:
+ * session/cancel, session/close, session/list, session/set-config, session/history.
+ * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
+ */
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history'] as const
+const NOTIFICATIONS = ['dsh-tui/stream'] as const
+const PROTOCOL_VERSION = 1
+
+function findDshRoot(): string {
+  const override = process.env.DSH_TUI_DSH_ROOT
+  if (override !== undefined && override.length > 0) return override
+  const argv1 = process.argv[1]
+  if (argv1 === undefined) throw new Error('dsh-tui bridge: process.argv[1] is empty')
+  let dir = dirname(realpathSync(argv1))
+  for (let depth = 0; depth < 12; depth++) {
+    const pkgPath = join(dir, 'package.json')
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: string }
+        if (pkg.name === '@deepseek-ai/dsh') return dir
+      } catch { /* keep walking */ }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new Error(`dsh-tui bridge: could not find the dsh installation above ${argv1}`)
+}
+
+async function importFromDsh(root: string, specifier: string): Promise<any> {
+  const require = createRequire(join(root, 'package.json'))
+  const entry = require.resolve(specifier)
+  return import(pathToFileURL(entry).href)
+}
+
+const dshRoot = findDshRoot()
+const [serverModule, protocolModule, cordisModule] = await Promise.all([
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-jsonrpc-server'),
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-protocol'),
+  importFromDsh(dshRoot, '@deepseek-ai/cordis'),
+])
+const BaseServer = serverModule.HarnessSdkJsonRpcServer as new (ctx: any, transport: any, options?: any) => any
+const JsonRpcLineTransport = protocolModule.JsonRpcLineTransport as new (input: any, output: any) => any
+const CordisContext = cordisModule.Context ?? cordisModule.default?.Context
+
+class BridgeServer extends BaseServer {
+  private readonly ctxRef: any
+
+  constructor(ctx: any, transport: any, options: any) {
+    super(ctx, transport, options)
+    this.ctxRef = ctx
+  }
+
+  async initialize(params: any): Promise<any> {
+    const result = await super.initialize(params)
+    const baseCapabilities = result !== null && typeof result === 'object' ? result.capabilities : undefined
+    return {
+      ...(result ?? {}),
+      capabilities: {
+        ...(baseCapabilities ?? {}),
+        dshTui: { version: PROTOCOL_VERSION, methods: [...EXTENSION_METHODS], notifications: [...NOTIFICATIONS] },
+      },
+    }
+  }
+
+  async handleRequest(method: string, params: any): Promise<any> {
+    switch (method) {
+      case 'session/cancel': return this.cancelSession(params)
+      case 'session/close': return this.closeSession(params)
+      case 'session/list': return this.listSessions(params)
+      case 'session/set-config': return this.setSessionConfig(params)
+      case 'session/history': return this.sessionHistory(params)
+      default: return super.handleRequest(method, params)
+    }
+  }
+
+  private sessionsMap(): Map<string, any> {
+    return (this as any).sessions as Map<string, any>
+  }
+
+  private record(sessionId: unknown): any {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const record = this.sessionsMap().get(sessionId)
+    if (record === undefined) throw new Error(`unknown session ${sessionId}`)
+    return record
+  }
+
+  private async cancelSession(params: any): Promise<any> {
+    const record = this.record(params?.sessionId)
+    const agent = record.handle.agent
+    if (typeof agent?.cancel !== 'function') throw new Error('this agent does not support cancellation')
+    agent.cancel({ kind: 'user' })
+    return {}
+  }
+
+  private async closeSession(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const sessions = this.sessionsMap()
+    const record = sessions.get(sessionId)
+    try { (this as any).sessionCreations?.delete?.(sessionId) } catch { /* optional private map */ }
+    if (record === undefined) return { closed: false }
+    sessions.delete(sessionId)
+    await record.handle.dispose()
+    return { closed: true }
+  }
+
+  private async listSessions(params: any): Promise<any> {
+    const persistence = this.ctxRef.get?.('sessionPersistence') ?? this.ctxRef.sessionPersistence
+    if (persistence === undefined || typeof persistence.list !== 'function') {
+      throw new Error('session/list needs the sessionPersistence service in this profile')
+    }
+    const listed = await persistence.list({})
+    const live = this.sessionsMap()
+    const cwdFilter = typeof params?.cwd === 'string' ? resolve(params.cwd) : undefined
+    const sessions: Array<{ sessionId: string; cwd: string; createdAt: number; live: boolean }> = []
+    for (const snapshot of listed) {
+      const header = snapshot?.header
+      if (header === undefined || header.origin === 'subagent') continue
+      if (typeof header.cwd !== 'string' || !header.cwd.startsWith('/')) continue
+      if (cwdFilter !== undefined && resolve(header.cwd) !== cwdFilter) continue
+      sessions.push({ sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt ?? 0, live: live.has(header.id) })
+    }
+    sessions.sort((left, right) => right.createdAt - left.createdAt)
+    return { sessions }
+  }
+
+  private async setSessionConfig(params: any): Promise<any> {
+    const record = this.record(params?.sessionId)
+    const agent = record.handle.agent
+    const modelControl = agent?.model
+    if (modelControl === undefined || typeof modelControl.select !== 'function') {
+      throw new Error('this agent does not support model selection')
+    }
+    const current = typeof modelControl.current === 'function' ? modelControl.current() : undefined
+    const provider = typeof params?.provider === 'string' ? params.provider : current?.provider
+    const model = typeof params?.model === 'string' ? params.model : current?.model
+    if (provider === undefined || model === undefined) throw new Error('session/set-config needs provider and model')
+    let reasoningEffort: string | undefined
+    if (Object.prototype.hasOwnProperty.call(params ?? {}, 'reasoningEffort')) {
+      const requested = params.reasoningEffort
+      reasoningEffort = requested === null || requested === undefined ? undefined : String(requested)
+    } else {
+      reasoningEffort = current?.reasoningEffort
+    }
+    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    if (llm !== undefined && typeof llm.resolveModelInfo === 'function') {
+      const info = await llm.resolveModelInfo(provider, model)
+      if (reasoningEffort !== undefined) {
+        const efforts = info?.reasoning?.efforts
+        if (Array.isArray(efforts) && efforts.length > 0 && !efforts.some((effort: any) => effort?.id === reasoningEffort)) {
+          throw new Error(`unknown reasoning effort "${reasoningEffort}" for ${provider}/${model}`)
+        }
+      }
+    }
+    modelControl.select({ provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
+    const selection = typeof modelControl.current === 'function' ? modelControl.current() : { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+    return { selection }
+  }
+
+  private async sessionHistory(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const persistence = this.ctxRef.get?.('sessionPersistence') ?? this.ctxRef.sessionPersistence
+    if (persistence === undefined || typeof persistence.open !== 'function') {
+      throw new Error('session/history needs the sessionPersistence service in this profile')
+    }
+    const handle = await persistence.open(sessionId, 'read')
+    try {
+      const limit = typeof params?.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : 500
+      const result = await handle.read()
+      const events = result?.events ?? []
+      return { sessionId, header: handle.header, total: events.length, events: events.slice(-limit) }
+    } finally {
+      try { await handle.close() } catch { /* already closed */ }
+    }
+  }
+}
+
+export const name = 'dsh-tui-bridge'
+export const inject = ['agents']
+
+export function apply(ctx: any, config: any = {}): void {
+  const transport = new JsonRpcLineTransport(process.stdin, process.stdout)
+  const server = new BridgeServer(ctx, transport, {
+    maxTokensAsSuccess: false,
+    startupWaitMs: Number(config?.startupWaitMs ?? 0),
+  })
+  try { ctx.provide?.('sdkSessionActivation', { ready: true }) } catch { /* already provided */ }
+
+  const root = CordisContext !== undefined ? ctx[CordisContext.root] : undefined
+  const rootFiber = root?.fiber ?? ctx.root?.fiber
+  let exitTask: Promise<void> | undefined
+  const disposeAndExit = (): Promise<void> => {
+    exitTask ??= (async () => {
+      try { transport.flush?.() } catch { /* best effort */ }
+      if (rootFiber !== undefined) {
+        await Promise.allSettled([Promise.resolve().then(() => rootFiber.dispose())])
+      }
+      process.exit(0)
+    })()
+    return exitTask
+  }
+
+  transport.onRequest(async (method: string, params: any) => {
+    if (method === 'initialize') {
+      const loader = ctx.get?.('loader')
+      if (loader !== undefined && typeof loader.await === 'function') await loader.await()
+    }
+    const result = await server.handleRequest(method, params)
+    if (method === 'shutdown') setImmediate(() => { void disposeAndExit() })
+    return result
+  })
+
+  // Live token deltas: wrap the llm/stream waterfall and relay chunks for this connection's sessions.
+  const tap = (options: any, next: () => AsyncIterable<any>): AsyncIterable<any> => {
+    const sessionId = options?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return next()
+    return (async function* () {
+      for await (const chunk of next()) {
+        try { transport.notify('dsh-tui/stream', { sessionId, chunk }) } catch { /* transport closed */ }
+        yield chunk
+      }
+    })()
+  }
+  ctx.on('llm/stream', tap)
+
+  ctx.effect(() => {
+    transport.start()
+    return async () => {
+      await server.shutdown()
+      transport.close()
+    }
+  }, 'dsh-tui.serve')
+}
