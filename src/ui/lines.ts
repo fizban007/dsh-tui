@@ -1,5 +1,5 @@
 /** Freehand's log grammar, ported from freehand/ui.py: thread, banded user turns, cards, diffs, receipts. */
-import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
+import { diffCounts, diffLines, flareWorkerResult, parseArgs, toolArgSummary, type FileDiff, type FlareWorkerResult } from '../core/tools.js'
 import {
   BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
@@ -493,6 +493,9 @@ const KINDS: Record<string, [string, string, string, string]> = {
   edit: ['Editing', 'Edited', 'file', 'files'],
   write: ['Writing', 'Wrote', 'file', 'files'],
   run: ['Running', 'Ran', 'shell command', 'shell commands'],
+  scout: ['Scouting', 'Scouted', 'question', 'questions'],
+  audit: ['Auditing', 'Audited', 'question', 'questions'],
+  modify: ['Modifying', 'Modified', 'task', 'tasks'],
   tool: ['Calling', 'Called', 'tool', 'tools'],
 }
 const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
@@ -540,7 +543,9 @@ const TOOL_KINDS: Record<string, string> = {
   ls: 'list', list: 'list', list_dir: 'list',
   edit: 'edit', apply_patch: 'edit', multi_edit: 'edit',
   write: 'write',
+  scout: 'scout', audit: 'audit', modify: 'modify',
 }
+const FLARE_WORKER_TOOLS = new Set(['scout', 'audit', 'modify'])
 
 /** Classify a non-bash tool call into the same summary vocabulary as shell commands. */
 export function toolKind(name: string): string { return TOOL_KINDS[name] ?? 'tool' }
@@ -618,8 +623,13 @@ function headerSpans(name: string, argsJson: string, width: number, meta?: Span[
     parts = [{ text: '$ ', color: 'shell' }, { text: fitText(lines[0] ?? '', Math.max(textRoom, 12)) }, ...notes]
   } else {
     let argsText: string
-    const parsed = parseArgs(argsJson)
-    try { argsText = parsed === undefined ? argsJson : JSON.stringify(parsed) } catch { argsText = argsJson }
+    if (FLARE_WORKER_TOOLS.has(name)) {
+      const mission = toolArgSummary(name, argsJson, 400)
+      argsText = mission.length > 0 ? mission : argsJson
+    } else {
+      const parsed = parseArgs(argsJson)
+      try { argsText = parsed === undefined ? argsJson : JSON.stringify(parsed) } catch { argsText = argsJson }
+    }
     parts = [{ text: name, bold: true }, { text: `(${fitText(argsText, Math.max(room - name.length - 2, 12))})` }]
   }
   const used = cellWidth(plain(parts)) + 4
@@ -654,21 +664,108 @@ function diffViewLines(files: FileDiff[], width: number, expanded: boolean): Ren
   return out
 }
 
+function unifiedDiffLines(diff: string, width: number, target: ClickTarget): RenderedLine[] {
+  const out: RenderedLine[] = []
+  for (const raw of diff.split('\n')) {
+    const add = raw.startsWith('+') && !raw.startsWith('+++')
+    const del = raw.startsWith('-') && !raw.startsWith('---')
+    const header = raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('diff ') || raw.startsWith('index ')
+    const hunk = raw.startsWith('@@')
+    const truncated = raw.startsWith('... [truncated')
+    const sign = add ? '+' : del ? '-' : ' '
+    const bg = add ? 'add_bg' : del ? 'del_bg' : undefined
+    const color = add ? 'add' : del ? 'del' : hunk ? 'accent' : undefined
+    const display = add || del ? raw.slice(1) : raw
+    const max = Math.max(8, width - cellWidth(INDENT) - 2)
+    const shown = fitText(display, max)
+    const spans: Span[] = [
+      { text: INDENT, color: 'rule', ...(bg === undefined ? {} : { bg }) },
+      { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
+      { text: ' ', ...(bg === undefined ? {} : { bg }) },
+      {
+        text: shown,
+        ...(color === undefined ? { dim: true } : { color }),
+        ...(header || hunk || truncated ? { dim: true } : {}),
+        ...(truncated ? { italic: true } : {}),
+        ...(bg === undefined ? {} : { bg }),
+      },
+    ]
+    const used = cellWidth(INDENT) + 2 + cellWidth(shown)
+    if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
+    out.push({ spans, click: target })
+  }
+  return out
+}
+
+function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target: ClickTarget): RenderedLine[] {
+  const out: RenderedLine[] = []
+  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
+  const bodyWidth = Math.max(10, width - cellWidth(INDENT))
+  for (const line of markdownLines(flare.summary, bodyWidth)) {
+    const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, dim: true })
+    push([{ text: INDENT, color: 'rule' }, ...styled])
+  }
+  if (flare.pins.length > 0 || flare.droppedPins > 0) {
+    const dropped = flare.droppedPins > 0 ? `, ${flare.droppedPins} dropped` : ''
+    push([{ text: INDENT, color: 'rule' }, { text: `Pins (${flare.pins.length}${dropped})`, bold: true, dim: true }])
+    for (const pin of flare.pins) {
+      push([{ text: INDENT, color: 'rule' }, { text: '  ' }, { text: pin.header, color: 'accent', dim: true }])
+      for (const row of wrapSpans([{ text: pin.snippet, dim: true }], Math.max(8, bodyWidth - 2))) {
+        push([{ text: INDENT, color: 'rule' }, { text: '  ' }, ...row.spans])
+      }
+    }
+  }
+  if (flare.imagePins.length > 0) {
+    push([{ text: INDENT, color: 'rule' }, { text: `Image pins (${flare.imagePins.length})`, bold: true, dim: true }])
+    for (const image of flare.imagePins) {
+      for (const row of wrapSpans([{ text: image, dim: true }], Math.max(8, bodyWidth - 2))) {
+        push([{ text: INDENT, color: 'rule' }, { text: '  ' }, ...row.spans])
+      }
+    }
+  }
+  if (flare.files.length > 0) {
+    const names = flare.files.map(file => file.path).join(', ')
+    push([{ text: INDENT, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, dim: true }])
+  }
+  if (flare.diff !== undefined) {
+    out.push(...unifiedDiffLines(flare.diff, width, target))
+  } else if (flare.noChanges) {
+    push([{ text: INDENT, color: 'rule' }, { text: 'No repository changes', dim: true }])
+  }
+  return out
+}
+
+function statusTextFor(result: Extract<Item, { kind: 'tool-result' }>, flare: FlareWorkerResult | undefined): string {
+  if (result.status === 'ok' && flare?.success === false) return 'worker failed'
+  return statusText(result)
+}
+
 type ToolEntry = { call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }
 
 function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
   const { width } = ctx
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const running = entries.some(entry => entry.result === undefined)
-  const failed = entries.filter(entry => entry.result !== undefined && entry.result.status === 'error')
+  const flareResults = new Map<ToolEntry, FlareWorkerResult | undefined>()
+  for (const entry of entries) {
+    if (entry.result !== undefined) flareResults.set(entry, flareWorkerResult(entry.call.name, entry.result.output))
+  }
+  const entryFailed = (entry: ToolEntry): boolean => {
+    const result = entry.result
+    if (result === undefined) return false
+    return result.status === 'error' || flareResults.get(entry)?.success === false
+  }
+  const failed = entries.filter(entryFailed)
   const out: RenderedLine[] = []
   if (open) {
     entries.forEach((entry, index) => {
       if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
       const result = entry.result
+      const flare = flareResults.get(entry)
+      const bad = entryFailed(entry)
       const meta: Span[] = result === undefined
         ? [{ text: 'running', color: 'accent' }]
-        : [{ text: statusText(result), ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }]
+        : [{ text: statusTextFor(result, flare), ...(bad ? { color: 'err' } : { dim: true }) }]
       out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
       if (shell) {
         const lines = bashArgs(entry.call).trim().split('\n')
@@ -677,6 +774,13 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         }
       }
       if (result === undefined) return
+      if (!shell && flare !== undefined) {
+        out.push(...flareResultLines(flare, width, bad, target))
+        if (result.diffs !== undefined) {
+          for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+        }
+        return
+      }
       const body = result.output.replace(/\n+$/, '')
       const bodyLines = body.length === 0 ? (shell ? ['(no output)'] : []) : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
@@ -706,6 +810,11 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         added += counts.added
         removed += counts.removed
       }
+      const flare = flareResults.get(entry)
+      if (flare !== undefined) {
+        added += flare.added
+        removed += flare.removed
+      }
     }
     if (added > 0) summary.push({ text: ` +${added}`, color: 'ok' })
     if (removed > 0) summary.push({ text: ` −${removed}`, color: 'err' })
@@ -714,7 +823,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   const FAILED_SHOWN = 3
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
-    const meta: Span[] = [{ text: statusText(result), color: 'err' }]
+    const meta: Span[] = [{ text: statusTextFor(result, flareResults.get(entry)), color: 'err' }]
     out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]

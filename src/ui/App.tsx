@@ -598,9 +598,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
   const approval = state.pendingApproval
+  const approvalName = approval === undefined
+    ? ''
+    : approval.toolName === 'flare_shell'
+      ? 'flare worker shell command'
+      : approval.toolName === 'flare_file_op'
+        ? 'flare worker file operation'
+        : approval.toolName
   const activePicker: Picker | undefined = approval !== undefined
     ? {
-        action: 'approval', title: `Allow ${approval.toolName}?`,
+        action: 'approval', title: `Allow ${approvalName}?`,
         ...(approval.reason === undefined ? {} : { subtitle: approval.reason }),
         rows: [{ label: 'Allow once', value: 'allowed-once' }, { label: 'Reject', value: 'rejected' }],
         index: approvalIndex, filter: '', filterable: false,

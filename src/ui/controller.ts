@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { redactSecrets, secretValues } from '../core/redact.js'
 import { VERSION } from '../version.js'
-import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
+import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { REPLAY_TURNS, replayEvents } from '../core/replay.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
@@ -798,13 +798,15 @@ export class SessionController {
             break
           }
         }
-        const failed = data.error !== undefined || message.isError === true
+        const output = cleanToolOutput(textFromBlocks(message.content))
+        const flare = flareWorkerResult(name, output)
+        const failed = data.error !== undefined || message.isError === true || (flare !== undefined && !flare.success)
         const diffs = diffsFromMeta(data.meta)
         const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
         this.append({
           id: this.nextId++, kind: 'tool-result', callId, name,
           status: failed ? 'error' : 'ok',
-          output: cleanToolOutput(textFromBlocks(message.content)),
+          output,
           ...(diffs === undefined ? {} : { diffs }),
           ...(startedAt === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
           ...(errorText === undefined ? {} : { errorText }),

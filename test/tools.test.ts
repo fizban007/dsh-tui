@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cleanToolOutput, diffCounts, diffLines, diffsFromMeta, parseArgs, toolArgSummary } from '../src/core/tools.js'
+import { cleanToolOutput, diffCounts, diffLines, diffsFromMeta, flareWorkerResult, parseArgs, toolArgSummary } from '../src/core/tools.js'
 
 describe('tool argument summaries', () => {
   it('summarizes known tools by their salient argument', () => {
@@ -7,6 +7,9 @@ describe('tool argument summaries', () => {
     expect(toolArgSummary('read', '{"file_path":"/tmp/a.txt","limit":5}')).toBe('/tmp/a.txt')
     expect(toolArgSummary('grep', '{"pattern":"foo","path":"src"}')).toBe('foo in src')
     expect(toolArgSummary('unknown_tool', '{"thing":"value"}')).toBe('thing: value')
+    expect(toolArgSummary('scout', '{"question":"where is x?"}')).toBe('where is x?')
+    expect(toolArgSummary('audit', '{"question":"check y"}')).toBe('check y')
+    expect(toolArgSummary('modify', '{"task":"fix z"}')).toBe('fix z')
   })
   it('falls back to raw text when arguments are not JSON', () => {
     expect(parseArgs('not json')).toBeUndefined()
@@ -46,5 +49,68 @@ describe('cleanToolOutput', () => {
   it('unwraps the fs tools envelope', () => {
     expect(cleanToolOutput('<path>/tmp/a.txt</path>\n<type>file</type>\n<content>\nCreated file\n</content>')).toBe('/tmp/a.txt\nCreated file')
     expect(cleanToolOutput('plain output')).toBe('plain output')
+  })
+})
+
+describe('flare worker results', () => {
+  it('parses scout summaries, pins, and images', () => {
+    const raw = [
+      'success: true',
+      'Summary: data.txt has 2 lines.',
+      '',
+      'Extra detail with a blank line.',
+      '',
+      'Pins (verbatim from disk):',
+      '',
+      '--- data.txt:1-2 (exact lines) ---',
+      'L1: one',
+      'L2: two',
+      '',
+      '--- src/a.ts:4-4 ---',
+      'L4: four',
+      '',
+      'Image pins (attached visually in order from disk):',
+      '[image 1] img.png (image/png, 10x20, 2.0 KiB) — layout',
+      '',
+      '[dropped 1 invalid/out-of-repo pin reference(s)]',
+    ].join('\n')
+    const result = flareWorkerResult('scout', raw)
+    expect(result).toBeDefined()
+    expect(result?.success).toBe(true)
+    expect(result?.summary).toBe('data.txt has 2 lines.\n\nExtra detail with a blank line.')
+    expect(result?.pins).toHaveLength(2)
+    expect(result?.pins[0]).toMatchObject({ path: 'data.txt', start: 1, end: 2, note: 'exact lines', snippet: 'L1: one\nL2: two' })
+    expect(result?.pins[1]?.snippet).toBe('L4: four')
+    expect(result?.droppedPins).toBe(1)
+    expect(result?.imagePins).toEqual(['[image 1] img.png (image/png, 10x20, 2.0 KiB) — layout'])
+  })
+  it('parses modify failures and unified diffs with totals', () => {
+    const failure = flareWorkerResult('modify', 'success: false\nSummary: worker error: boom\n\n[worker reported failure; 0 file changes were applied to the repository]')
+    expect(failure).toMatchObject({ success: false, summary: 'worker error: boom', added: 0, removed: 0 })
+    const diff = flareWorkerResult('modify', [
+      'success: true',
+      'Summary: Created the file.',
+      '',
+      'Changed files (1, +2 -1): live-mod.txt (+2 -1)',
+      '```diff',
+      '--- a/live-mod.txt',
+      '+++ b/live-mod.txt',
+      '@@ -1 +1,2 @@',
+      '-old',
+      '+new',
+      '+extra',
+      '```',
+    ].join('\n'))
+    expect(diff?.files).toEqual([{ path: 'live-mod.txt', added: 2, removed: 1 }])
+    expect(diff?.added).toBe(2)
+    expect(diff?.removed).toBe(1)
+    expect(diff?.diff).toContain('+new')
+    expect(diff?.diffTruncated).toBe(false)
+    expect(diff?.noChanges).toBe(false)
+  })
+  it('ignores other tools and unrecognized output', () => {
+    expect(flareWorkerResult('read', 'success: true\nSummary: x')).toBeUndefined()
+    expect(flareWorkerResult('scout', 'plain output')).toBeUndefined()
+    expect(flareWorkerResult('modify', 'success: true\nSummary: ok\n\nDiff: (no repository changes)')?.noChanges).toBe(true)
   })
 })

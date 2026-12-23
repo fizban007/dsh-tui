@@ -84,6 +84,16 @@ describe('SessionController', () => {
     expect(edited).toMatchObject({ name: 'edit', status: 'ok', diffs: [{ path: '/tmp/a.txt', oldText: 'a', newText: 'b' }] })
   })
 
+  it('marks flare worker results with success:false as failed while keeping their text', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'm1', name: 'modify', arguments: '{"task":"Boom"}' } } })
+    notify('session.event', { sessionId, event: { type: 'tool/result', data: { message: { toolCallId: 'm1', content: [{ type: 'text', text: 'success: false\nSummary: worker error: boom' }] } } } })
+    const result = controller.getSnapshot().items.find(item => item.kind === 'tool-result' && item.callId === 'm1')
+    expect(result).toMatchObject({ name: 'modify', status: 'error', output: 'success: false\nSummary: worker error: boom' })
+  })
+
   it('closes a turn with a turn-end item and starts a new session on /new', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

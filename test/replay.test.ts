@@ -37,6 +37,19 @@ describe('session replay', () => {
     expect(replayed.items[7]).toMatchObject({ kind: 'turn-end', outcome: 'interrupted', durationMs: 500 })
   })
 
+  it('replays flare worker failures as failed tool results', () => {
+    const replayed = replayEvents([
+      { type: 'tool/call', time: 10, data: { callId: 's1', name: 'scout', arguments: '{"question":"q"}' } },
+      { type: 'tool/result', time: 20, data: { message: { toolCallId: 's1', content: [{ type: 'text', text: 'success: false\nSummary: nope' }] } } },
+      { type: 'tool/call', time: 30, data: { callId: 's2', name: 'scout', arguments: '{"question":"q2"}' } },
+      { type: 'tool/result', time: 40, data: { message: { toolCallId: 's2', content: [{ type: 'text', text: 'success: true\nSummary: found it' }] } } },
+    ], counter())
+    expect(replayed.items.filter(item => item.kind === 'tool-result')).toMatchObject([
+      { name: 'scout', status: 'error' },
+      { name: 'scout', status: 'ok' },
+    ])
+  })
+
   it('falls back to the first prompt for the title and keeps only the last maxTurns turns', () => {
     const events: unknown[] = []
     for (let turn = 1; turn <= 3; turn++) {

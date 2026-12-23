@@ -1,5 +1,5 @@
 /** Convert persisted dsh session events into transcript items for resume replay. */
-import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
+import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks } from './tools.js'
 import { reasoningTitle } from '../ui/lines.js'
 import type { Item } from '../ui/controller.js'
 
@@ -114,13 +114,15 @@ export function replayEvents(events: unknown[], nextId: () => number, maxTurns: 
             break
           }
         }
-        const failed = data.error !== undefined || message.isError === true
+        const output = cleanToolOutput(textFromBlocks(message.content))
+        const flare = flareWorkerResult(name, output)
+        const failed = data.error !== undefined || message.isError === true || (flare !== undefined && !flare.success)
         const diffs = diffsFromMeta(data.meta)
         const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
         turn.items.push({
           id: nextId(), kind: 'tool-result', callId, name,
           status: failed ? 'error' : 'ok',
-          output: cleanToolOutput(textFromBlocks(message.content)),
+          output,
           ...(diffs === undefined ? {} : { diffs }),
           ...(startedAt === undefined || time === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
           ...(errorText === undefined ? {} : { errorText }),

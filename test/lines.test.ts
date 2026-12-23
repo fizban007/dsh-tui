@@ -305,6 +305,76 @@ describe('log grammar', () => {
   })
 })
 
+describe('flare worker tools', () => {
+  const scoutOutput = [
+    'success: true',
+    'Summary: Two files matched.',
+    '',
+    'Pins (verbatim from disk):',
+    '',
+    '--- src/a.ts:1-2 (entry) ---',
+    'L1: one',
+    'L2: two',
+  ].join('\n')
+  const modifyOutput = [
+    'success: true',
+    'Summary: Renamed the helper.',
+    '',
+    'Changed files (1, +1 -1): src/a.ts (+1 -1)',
+    '```diff',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    '```',
+  ].join('\n')
+  const workerItems: Item[] = [
+    { id: 1, kind: 'tool-call', callId: 's1', name: 'scout', args: '{"question":"Find two files"}', startedAt: 0 },
+    { id: 2, kind: 'tool-result', callId: 's1', name: 'scout', status: 'ok', output: scoutOutput, durationMs: 1200 },
+    { id: 3, kind: 'tool-call', callId: 'm1', name: 'modify', args: '{"task":"Rename the helper"}', startedAt: 0 },
+    { id: 4, kind: 'tool-result', callId: 'm1', name: 'modify', status: 'ok', output: modifyOutput, durationMs: 4200 },
+  ]
+  it('summarizes and expands scout/audit/modify calls with mission args, pins, and colored diffs', () => {
+    const folded = buildLogLines(stateWith(workerItems), 100, false, p)
+    expect(textOf(folded)).toEqual([' ├─ Scouted 1 question, modified 1 task +1 −1'])
+    expect(folded[0]?.click).toEqual({ kind: 'tool', key: 's1', expanded: false })
+    const open = buildLogLines(stateWith(workerItems), 100, false, p, { tools: new Map([['s1', true]]) })
+    const text = textOf(open)
+    expect(text[0]).toContain('├─ scout(Find two files)')
+    expect(text[0]).toContain('1.2s')
+    expect(text.some(line => line.includes('Two files matched.'))).toBe(true)
+    expect(text.some(line => line.includes('Pins (1)'))).toBe(true)
+    expect(text.some(line => line.includes('--- src/a.ts:1-2 (entry) ---'))).toBe(true)
+    expect(text.some(line => line.includes('L1: one'))).toBe(true)
+    expect(text.some(line => line.includes('modify(Rename the helper)'))).toBe(true)
+    expect(text.some(line => line.includes('Changed files (1, +1 −1): src/a.ts'))).toBe(true)
+    const added = open.find(line => textOf([line])[0]?.includes('+ new') === true)
+    expect(added).toBeDefined()
+    expect(added?.spans.every(span => span.bg === 'add_bg')).toBe(true)
+    const removed = open.find(line => textOf([line])[0]?.includes('- old') === true)
+    expect(removed).toBeDefined()
+    expect(removed?.spans.every(span => span.bg === 'del_bg')).toBe(true)
+  })
+  it('shows running worker tools and treats success:false output as failed even when the tool status is ok', () => {
+    const running: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'a1', name: 'audit', args: '{"question":"Check invariants"}', startedAt: 0 },
+    ]
+    expect(textOf(buildLogLines(stateWith(running), 80, false, p))).toEqual([' ├─ Auditing 1 question…'])
+    const failedItems: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'm2', name: 'modify', args: '{"task":"Boom task"}', startedAt: 0 },
+      {
+        id: 2, kind: 'tool-result', callId: 'm2', name: 'modify', status: 'ok',
+        output: 'success: false\nSummary: worker error: boom\n\n[worker reported failure; 0 file changes were applied to the repository]',
+      },
+    ]
+    const failed = textOf(buildLogLines(stateWith(failedItems), 90, false, p))
+    expect(failed[0]).toContain(' ├─ Modified 1 task · 1 failed')
+    expect(failed.some(line => line.includes('modify(Boom task)'))).toBe(true)
+    expect(failed.some(line => line.includes('worker error: boom'))).toBe(true)
+  })
+})
+
 describe('viewport slicing', () => {
   const lines: RenderedLine[] = Array.from({ length: 20 }, (_, i) => ({ spans: [{ text: `line ${i}` }] }))
   it('follows the tail when anchor is null', () => {
