@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { appendHistory, loadHistory } from '../state/history.js'
+import { killToEndOfLine } from '../core/input.js'
 import {
   buildLogLines, cellWidth, sliceViewport, wrapParagraphs,
   type ClickTarget, type RenderedLine, type Span,
@@ -696,6 +697,10 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     if (key.end) { setCursor(input.length); return }
     if (key.leftArrow) { setCursor(position => Math.max(0, position - 1)); return }
     if (key.rightArrow) { setCursor(position => Math.min(input.length, position + 1)); return }
+    if (key.ctrl && chunk === 'k') {
+      edit((value, position) => killToEndOfLine(value, position))
+      return
+    }
     if (key.ctrl && chunk === 'u') { edit((value, position) => ({ value: value.slice(position), position: 0 })); return }
     if (key.ctrl && chunk === 'w') {
       edit((value, position) => {
