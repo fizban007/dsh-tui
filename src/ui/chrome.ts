@@ -45,7 +45,9 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
   const tool = mainBusy ? runningTool(state) : undefined
   const worker = tool === undefined ? undefined : state.workerProgress?.[tool.callId]
-  const liveTitle = state.live.reasoning.length > 0 && state.live.text.length === 0 ? reasoningTitle(state.live.reasoning).title : ''
+  const liveReasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
+  const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
+  const liveTitle = liveReasoning.length > 0 && liveText.length === 0 ? reasoningTitle(liveReasoning).title : ''
   let doing = 'Thinking'
   if (!mainBusy && btw !== undefined) {
     const last = btw.steps[btw.steps.length - 1]
@@ -54,14 +56,16 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    const last = worker.steps[worker.steps.length - 1]
+    const lastOutput = worker.output?.[worker.output.length - 1]
+    const last = lastOutput !== undefined && worker.phase === 'output' ? lastOutput : worker.steps[worker.steps.length - 1]
     doing = last === undefined ? verb : `${verb} · ${last}`
   } else if (liveTitle.length > 0) doing = liveTitle
-  else if (state.live.text.length > 0) doing = 'Writing'
+  else if (liveText.length > 0) doing = 'Writing'
   const parts: string[] = []
   if (mainBusy) {
     if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
-    const tokens = Math.round(state.streamChars / 4)
+    const draftChars = state.draft === undefined ? 0 : state.draft.text.length + state.draft.reasoning.length
+    const tokens = Math.round((state.draft === undefined ? state.streamChars : draftChars) / 4)
     if (tokens > 0) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
     if (!state.stopping) parts.push('esc to interrupt')
   } else if (btw !== undefined) {
@@ -165,8 +169,12 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
   const telemetry: Span[][] = []
   // Live rate counts only time the model spent streaming this step, not tool execution/waits in the turn;
   // once the step's stream is finished, keep showing that step's rate instead of decaying.
-  const streamElapsed = state.streamStartedAt === undefined ? 0 : (nowMs - state.streamStartedAt) / 1000
-  const liveRate = busy && state.stepChars > 0 && streamElapsed > 0.05 ? (state.stepChars / 4) / streamElapsed : undefined
+  const draftChars = state.draft === undefined ? 0 : state.draft.text.length + state.draft.reasoning.length
+  const streamElapsed = state.draft !== undefined
+    ? (nowMs - state.draft.startedAt) / 1000
+    : state.streamStartedAt === undefined ? 0 : (nowMs - state.streamStartedAt) / 1000
+  const liveChars = state.draft !== undefined ? draftChars : state.stepChars
+  const liveRate = busy && liveChars > 0 && streamElapsed > 0.05 ? (liveChars / 4) / streamElapsed : undefined
   const rate = liveRate ?? state.tokensPerSec
   if (rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
   const cache = state.usage?.cacheReadTokens ?? 0

@@ -24,7 +24,7 @@ export type Item =
   | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
-  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error'; steps: string[]; startedAt: number; output?: string; durationMs?: number }
+  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
 
 export interface LiveTool { id?: string; name: string; args: string }
 export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
@@ -51,6 +51,15 @@ export interface WorkerProgress {
   summary?: string
   message?: string
   steps: string[]
+  /** Recent live shell output lines for this worker's current shell call. */
+  output?: string[]
+}
+
+export interface TrunkDraft {
+  attemptId: string
+  text: string
+  reasoning: string
+  startedAt: number
 }
 
 export interface CatalogModel {
@@ -132,6 +141,8 @@ export interface SessionState {
   live: LiveState
   /** Parent tool-call id -> latest progress from its running flare worker. */
   workerProgress?: Record<string, WorkerProgress>
+  /** Live main-thread text/reasoning preview from the flare adapter before official chunks. */
+  draft?: TrunkDraft
   /** OSC 7501 status left behind after a turn stops (done/error/idle/blocked). */
   programOutcome?: ProgramTurnOutcome | null
   hint: string
@@ -223,7 +234,7 @@ export class SessionController {
     this.stepStartedAt = undefined
     const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
     this.set({
-      status: 'idle', inFlight: false, stopping: false, live: emptyLive(), workerProgress: {},
+      status: 'idle', inFlight: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
     })
@@ -289,13 +300,33 @@ export class SessionController {
     const clipped = step !== undefined && step.length > 0
       ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
       : undefined
+    const outputLines = (previous: string[]): string[] => {
+      if (phase === 'tool' || phase === 'round') return []
+      if (phase !== 'output') return previous
+      const text = typeof p.text === 'string' ? p.text : ''
+      const next = [...previous]
+      for (const raw of text.replace(/\r/g, '').split('\n')) {
+        const line = raw.replace(/\s+$/, '')
+        if (line.length === 0) continue
+        next.push(line.length > 200 ? `${line.slice(0, 199)}…` : line)
+      }
+      while (next.length > 12) next.shift()
+      return next
+    }
     const btw = this.state.items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.btwId === callId)
     if (btw !== undefined) {
-      if (clipped !== undefined) {
-        const steps = [...btw.steps]
-        if (steps[steps.length - 1] !== clipped) steps.push(clipped)
+      const steps = [...btw.steps]
+      if (clipped !== undefined && steps[steps.length - 1] !== clipped) {
+        steps.push(clipped)
         while (steps.length > 6) steps.shift()
-        this.set({ items: this.state.items.map(item => item === btw ? { ...btw, steps } : item) })
+      }
+      const shellOutput = outputLines(btw.shellOutput ?? [])
+      const previousOutput = btw.shellOutput ?? []
+      const outputChanged = shellOutput.length !== previousOutput.length || shellOutput.some((line, index) => line !== previousOutput[index])
+      if (clipped !== undefined || outputChanged) {
+        this.set({
+          items: this.state.items.map(item => item === btw ? { ...btw, steps, shellOutput } : item),
+        })
       }
       return
     }
@@ -303,13 +334,15 @@ export class SessionController {
     const steps = previous === undefined ? [] : [...previous.steps]
     if (clipped !== undefined) {
       if (steps[steps.length - 1] !== clipped) steps.push(clipped)
-      while (steps.length > 4) steps.shift()
+      while (steps.length > 12) steps.shift()
     }
+    const output = outputLines(previous?.output ?? [])
     const next: WorkerProgress = {
       kind, phase, round, steps,
       ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
       ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
       ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
+      ...(output.length > 0 ? { output } : {}),
     }
     this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
   }
@@ -515,7 +548,7 @@ export class SessionController {
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
       sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      live: emptyLive(), workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+      live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
@@ -645,7 +678,7 @@ export class SessionController {
     const title = replayed.title ?? ''
     this.stepStartedAt = undefined
     this.set({
-      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), workerProgress: {}, programOutcome: undefined,
+      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined,
       usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
@@ -794,6 +827,10 @@ export class SessionController {
       if (p.sessionId === this.state.sessionId) this.onWorkerProgress(p)
       return
     }
+    if (method === 'dsh-tui/trunk-progress') {
+      if (p.sessionId === this.state.sessionId) this.onTrunkProgress(p)
+      return
+    }
     if (method === 'session.event') {
       if (p.sessionId === this.state.sessionId) this.onEvent((p.event ?? {}) as Record<string, any>)
       return
@@ -808,7 +845,7 @@ export class SessionController {
       } else {
         this.stepStartedAt = undefined
         this.set({
-          status: 'idle', inFlight: false, live: emptyLive(), stopping: false, workerProgress: {},
+          status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, stopping: false, workerProgress: {},
           runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
         })
       }
@@ -826,6 +863,27 @@ export class SessionController {
     }
   }
 
+  private onTrunkProgress(p: Record<string, any>): void {
+    const type = typeof p.type === 'string' ? p.type : ''
+    const attemptId = typeof p.attemptId === 'string' ? p.attemptId : ''
+    if (type === 'start') {
+      if (this.state.draft !== undefined) this.set({ draft: undefined })
+      return
+    }
+    if (type !== 'text-delta' && type !== 'reasoning-delta') return
+    if (this.state.live.text.length > 0 || this.state.live.reasoning.length > 0) return
+    const text = typeof p.text === 'string' ? p.text : ''
+    if (text.length === 0) return
+    const previous = this.state.draft
+    const base = previous !== undefined && previous.attemptId === attemptId
+      ? previous
+      : { attemptId, text: '', reasoning: '', startedAt: Date.now() }
+    const draft: TrunkDraft = type === 'text-delta'
+      ? { ...base, text: base.text + text }
+      : { ...base, reasoning: base.reasoning + text }
+    this.set({ draft })
+  }
+
   private onStream(chunk: Record<string, any>): void {
     const live = this.state.live
     switch (chunk.type) {
@@ -837,6 +895,7 @@ export class SessionController {
             streamChars: this.state.streamChars + length,
             stepChars: this.state.stepChars + length,
             ...(this.state.streamStartedAt === undefined ? { streamStartedAt: Date.now() } : {}),
+            ...(this.state.draft === undefined ? {} : { draft: undefined }),
           })
         }
         break
@@ -848,11 +907,12 @@ export class SessionController {
             streamChars: this.state.streamChars + length,
             stepChars: this.state.stepChars + length,
             ...(this.state.streamStartedAt === undefined ? { streamStartedAt: Date.now() } : {}),
+            ...(this.state.draft === undefined ? {} : { draft: undefined }),
           })
         }
         break
       case 'finish':
-        this.set({ streamStartedAt: undefined, stepChars: 0 })
+        this.set({ streamStartedAt: undefined, stepChars: 0, draft: undefined })
         break
       case 'tool-call-delta': {
         const index = typeof chunk.index === 'number' ? chunk.index : 0
@@ -863,7 +923,7 @@ export class SessionController {
           ...(typeof chunk.id === 'string' ? { id: chunk.id } : {}),
           args: existing.args + String(chunk.argumentsDelta ?? ''),
         }
-        this.set({ live: { ...live, tools: { ...live.tools, [index]: tool } } })
+        this.set({ live: { ...live, tools: { ...live.tools, [index]: tool } }, ...(this.state.draft === undefined ? {} : { draft: undefined }) })
         break
       }
       case 'usage': {
@@ -931,7 +991,7 @@ export class SessionController {
         }
         this.stepStartedAt = undefined
         this.set({
-          items, live: emptyLive(), streamStartedAt: undefined, stepChars: 0,
+          items, live: emptyLive(), draft: undefined, streamStartedAt: undefined, stepChars: 0,
           ...(usage === undefined ? {} : { usage }),
           ...(tokensPerSec === undefined ? {} : { tokensPerSec }),
         })
@@ -989,7 +1049,7 @@ export class SessionController {
             ...(why === undefined || why.length === 0 ? {} : { reason: why }),
             ...(durationMs === undefined ? {} : { durationMs }),
           }],
-          workerProgress: {},
+          workerProgress: {}, draft: undefined,
           programOutcome: turnOutcomeFromReason(rawReason),
         })
         break

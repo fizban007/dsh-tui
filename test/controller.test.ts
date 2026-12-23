@@ -229,6 +229,25 @@ describe('SessionController', () => {
     expect(fallback.calls).toContainEqual(['session/query', { sessionId: queuedSession, contentBlocks: [{ type: 'text', text: 'after this turn' }] }])
   })
 
+  it('keeps worker shell output and consumes live trunk drafts when official chunks arrive', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'modify', phase: 'tool', round: 2, tool: 'shell', summary: 'npm test' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'modify', phase: 'output', round: 2, tool: 'shell', text: 'PASS a\nPASS b\n' })
+    expect(controller.getSnapshot().workerProgress?.w1?.output).toEqual(['PASS a', 'PASS b'])
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/a.ts' })
+    expect(controller.getSnapshot().workerProgress?.w1?.output).toBeUndefined()
+
+    notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'start' })
+    notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'reasoning-delta', text: 'thinking' })
+    notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'text-delta', text: 'hello' })
+    expect(controller.getSnapshot().draft).toMatchObject({ attemptId: 't1', reasoning: 'thinking', text: 'hello' })
+    notify('dsh-tui/stream', { sessionId, chunk: { type: 'text-delta', text: 'hello' } })
+    expect(controller.getSnapshot().draft).toBeUndefined()
+    expect(controller.getSnapshot().live.text).toBe('hello')
+  })
+
   it('runs /btw off-thread with its own card and live steps', async () => {
     let resolveBtw: (value: unknown) => void = () => {}
     const btwResult = new Promise(resolve => { resolveBtw = resolve })

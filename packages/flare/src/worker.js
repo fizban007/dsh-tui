@@ -729,13 +729,30 @@ export async function runWorker({
           }
         }
         workspaceToolsExecuted += 1;
-        const outcome = await executeWorkspaceTool(
-          workspace,
-          capabilities,
-          call,
-          signal,
-          appendQueue === undefined ? undefined : (chunk) => appendQueue.push(chunk, false),
-        );
+        let liveOutput = '';
+        let liveOutputTimer;
+        const flushLiveOutput = () => {
+          if (liveOutputTimer !== undefined) {
+            clearTimeout(liveOutputTimer);
+            liveOutputTimer = undefined;
+          }
+          if (liveOutput.length === 0) return;
+          const text = liveOutput;
+          liveOutput = '';
+          emitProgress({ phase: 'output', round: round + 1, tool: 'shell', text });
+        };
+        const onShellOutput = (chunk) => {
+          if (appendQueue !== undefined) appendQueue.push(chunk, false);
+          liveOutput += chunk;
+          if (liveOutput.length >= 512) flushLiveOutput();
+          else if (liveOutputTimer === undefined) liveOutputTimer = setTimeout(flushLiveOutput, 80);
+        };
+        let outcome;
+        try {
+          outcome = await executeWorkspaceTool(workspace, capabilities, call, signal, onShellOutput);
+        } finally {
+          flushLiveOutput();
+        }
         let outcomeIsError = outcome.isError === true;
         if (!outcomeIsError) {
           roundHadFreshProgress = true;

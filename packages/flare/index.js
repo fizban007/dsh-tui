@@ -40,6 +40,10 @@ export function apply(ctx, config) {
       progressListeners.add(listener);
       return () => { progressListeners.delete(listener); };
     },
+    /** Subscribe to live main-thread draft deltas before official chunks complete. */
+    onTrunkProgress(listener) {
+      return adapter.onTrunkProgress(listener);
+    },
     /** Grant every worker safety approval in one session (TUI "Allow for session"). */
     allowSession(sessionId) {
       allowUnsafe(sessionId);

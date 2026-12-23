@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw'] as const
-const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress'] as const
+const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
 const PROTOCOL_VERSION = 1
 
 function findDshRoot(): string {
@@ -141,6 +141,14 @@ class BridgeServer extends BaseServer {
     const flare = this.service('flare')
     if (flare === undefined || typeof flare.onWorkerProgress !== 'function') return () => {}
     const dispose = flare.onWorkerProgress(listener)
+    return typeof dispose === 'function' ? dispose : () => {}
+  }
+
+  /** Subscribe to live main-thread draft deltas from the local flare provider. */
+  subscribeTrunkProgress(listener: (event: unknown) => void): () => void {
+    const flare = this.service('flare')
+    if (flare === undefined || typeof flare.onTrunkProgress !== 'function') return () => {}
+    const dispose = flare.onTrunkProgress(listener)
     return typeof dispose === 'function' ? dispose : () => {}
   }
 
@@ -478,6 +486,14 @@ export function apply(ctx: any, config: any = {}): void {
     try { transport.notify('dsh-tui/worker-progress', event) } catch { /* transport closed */ }
   })
   ctx.effect(() => stopWorkerProgress, 'dsh-tui.worker-progress')
+
+  // Live main-thread draft deltas before the official buffered chunks arrive.
+  const stopTrunkProgress = server.subscribeTrunkProgress((event: any) => {
+    if (event === null || typeof event !== 'object') return
+    if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
+    try { transport.notify('dsh-tui/trunk-progress', event) } catch { /* transport closed */ }
+  })
+  ctx.effect(() => stopTrunkProgress, 'dsh-tui.trunk-progress')
 
   ctx.effect(() => {
     transport.start()

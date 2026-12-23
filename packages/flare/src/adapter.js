@@ -144,6 +144,8 @@ export class FlareAdapter extends LlmAdapter {
     this.config = config;
     this.fixedCatalog = config.catalog === 'flare';
     this.capabilitiesCache = undefined;
+    this.trunkSeq = 0;
+    this.trunkProgressListeners = new Set();
     this.client = new FlareClient({
       baseURL: config.baseURL,
       apiKey: config.apiKey,
@@ -208,6 +210,23 @@ export class FlareAdapter extends LlmAdapter {
     return info;
   }
 
+  /** Subscribe to live trunk preview deltas (text/reasoning) before official chunks are yielded. */
+  onTrunkProgress(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.trunkProgressListeners.add(listener);
+    return () => { this.trunkProgressListeners.delete(listener); };
+  }
+
+  emitTrunkProgress(event) {
+    for (const listener of [...this.trunkProgressListeners]) {
+      try {
+        listener(event);
+      } catch {
+        /* a broken observer never interrupts generation */
+      }
+    }
+  }
+
   async *generate(options) {
     const input = requestInput(options);
     const capabilities = await this.capabilities(options.signal);
@@ -236,8 +255,11 @@ export class FlareAdapter extends LlmAdapter {
     let attempts = 0;
     let loopBreaks = 0;
     const baseTurn = turn;
+    const progressSessionId = persistent && typeof options.sessionId === 'string' ? options.sessionId : undefined;
     while (true) {
       let contentEmitted = false;
+      const attemptId = progressSessionId === undefined ? undefined : `trunk-${++this.trunkSeq}`;
+      if (progressSessionId !== undefined) this.emitTrunkProgress({ sessionId: progressSessionId, attemptId, type: 'start' });
       try {
         for await (const chunk of this.turnChunks({
           turn,
@@ -247,6 +269,7 @@ export class FlareAdapter extends LlmAdapter {
           toolsHash,
           inputHash,
           persistent,
+          attemptId,
         })) {
           if (chunk.type !== 'usage' && chunk.type !== 'finish') contentEmitted = true;
           yield chunk;
@@ -334,7 +357,7 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   async *turnChunks({
-    turn, options, capabilities, mappedTools, toolsHash, inputHash, persistent,
+    turn, options, capabilities, mappedTools, toolsHash, inputHash, persistent, attemptId,
   }) {
     const start = {
       parent_continuation_id: turn.parentId,
@@ -364,6 +387,12 @@ export class FlareAdapter extends LlmAdapter {
       return chunk;
     };
     const loopGuard = new LoopGuard();
+    const previewSessionId = persistent && typeof options.sessionId === 'string' ? options.sessionId : undefined;
+    const emitPreview = (type, text) => {
+      if (previewSessionId !== undefined && attemptId !== undefined) {
+        this.emitTrunkProgress({ sessionId: previewSessionId, attemptId, type, text });
+      }
+    };
     let nextIndex = 0;
     let text;
     let reasoning;
@@ -379,6 +408,7 @@ export class FlareAdapter extends LlmAdapter {
         reasoning.text += event.reasoning_delta.text;
         const detection = loopGuard.pushReasoning(event.reasoning_delta.text);
         if (detection !== undefined) throw new LoopDetectedError(detection);
+        emitPreview('reasoning-delta', event.reasoning_delta.text);
         emit({ type: 'reasoning-delta', index: reasoning.index, text: event.reasoning_delta.text });
       } else if (event.text_delta) {
         if (text === undefined) {
@@ -389,6 +419,7 @@ export class FlareAdapter extends LlmAdapter {
         text.text += event.text_delta.text;
         const detection = loopGuard.pushText(event.text_delta.text);
         if (detection !== undefined) throw new LoopDetectedError(detection);
+        emitPreview('text-delta', event.text_delta.text);
         emit({ type: 'text-delta', index: text.index, text: event.text_delta.text });
       } else if (event.tool_call_delta) {
         const delta = event.tool_call_delta;

@@ -335,11 +335,18 @@ describe('flare worker tools', () => {
     { id: 3, kind: 'tool-call', callId: 'm1', name: 'modify', args: '{"task":"Rename the helper"}', startedAt: 0 },
     { id: 4, kind: 'tool-result', callId: 'm1', name: 'modify', status: 'ok', output: modifyOutput, durationMs: 4200 },
   ]
-  it('summarizes and expands scout/audit/modify calls with mission args, pins, and colored diffs', () => {
+  it('renders and expands scout/audit/modify lanes with mission args, pins, and colored diffs', () => {
     const folded = buildLogLines(stateWith(workerItems), 100, false, p)
-    expect(textOf(folded)).toEqual([' ├─ Scouted 1 question, modified 1 task +1 −1'])
+    const foldedText = textOf(folded)
+    expect(foldedText).toHaveLength(2)
+    expect(foldedText[0]).toContain('├─ scout(Find two files)')
+    expect(foldedText[0]).toContain('1.2s')
+    expect(foldedText[1]).toContain('├─ modify(Rename the helper)')
+    expect(foldedText[1]).toContain('4.2s')
+    expect(foldedText[1]).toContain('+1')
+    expect(foldedText[1]).toContain('−1')
     expect(folded[0]?.click).toEqual({ kind: 'tool', key: 's1', expanded: false })
-    const open = buildLogLines(stateWith(workerItems), 100, false, p, { tools: new Map([['s1', true]]) })
+    const open = buildLogLines(stateWith(workerItems), 100, false, p, { tools: new Map([['s1', true], ['m1', true]]) })
     const text = textOf(open)
     expect(text[0]).toContain('├─ scout(Find two files)')
     expect(text[0]).toContain('1.2s')
@@ -360,7 +367,10 @@ describe('flare worker tools', () => {
     const running: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'a1', name: 'audit', args: '{"question":"Check invariants"}', startedAt: 0 },
     ]
-    expect(textOf(buildLogLines(stateWith(running), 80, false, p))).toEqual([' ├─ Auditing 1 question…'])
+    const runningLines = textOf(buildLogLines(stateWith(running), 80, false, p))
+    expect(runningLines).toHaveLength(1)
+    expect(runningLines[0]).toContain('audit(Check invariants)')
+    expect(runningLines[0]).toContain('running')
     const failedItems: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'm2', name: 'modify', args: '{"task":"Boom task"}', startedAt: 0 },
       {
@@ -369,8 +379,8 @@ describe('flare worker tools', () => {
       },
     ]
     const failed = textOf(buildLogLines(stateWith(failedItems), 90, false, p))
-    expect(failed[0]).toContain(' ├─ Modified 1 task · 1 failed')
-    expect(failed.some(line => line.includes('modify(Boom task)'))).toBe(true)
+    expect(failed[0]).toContain('modify(Boom task)')
+    expect(failed[0]).toContain('worker failed')
     expect(failed.some(line => line.includes('worker error: boom'))).toBe(true)
   })
 })
@@ -384,13 +394,40 @@ describe('flare worker live progress', () => {
       },
     })
     const folded = textOf(buildLogLines(state, 100, false, p))
-    expect(folded[0]).toContain(' ├─ Modifying 1 task… · edit src/a.ts')
+    expect(folded[0]).toContain('modify(Fix it)')
+    expect(folded[0]).toContain('running · r2 · edit src/a.ts')
     const openLines = buildLogLines(state, 100, false, p, { tools: new Map([['w1', true]]) })
     const open = textOf(openLines)
     expect(open.some(line => line.includes('↳ round 2'))).toBe(true)
     expect(open.some(line => line.includes('↳ read src/a.ts'))).toBe(true)
     expect(open.some(line => line.includes('↳ edit src/a.ts'))).toBe(true)
     expect(openLines.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
+  })
+})
+
+describe('flare worker lanes', () => {
+  it('renders parallel workers as separate lanes with live shell output', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 's1', name: 'scout', args: '{"question":"Locate x"}', startedAt: 0 },
+      { id: 2, kind: 'tool-call', callId: 'm1', name: 'modify', args: '{"task":"Fix y"}', startedAt: 0 },
+    ]
+    const state = stateWith(items, {
+      workerProgress: {
+        s1: { kind: 'scout', phase: 'output', round: 3, tool: 'shell', steps: ['round 3', 'shell rg x'], output: ['src/a.ts:1:x', 'src/b.ts:2:x'] },
+        m1: { kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/c.ts', steps: ['round 2', 'edit src/c.ts'] },
+      },
+    })
+    const folded = textOf(buildLogLines(state, 110, false, p))
+    expect(folded).toHaveLength(4)
+    expect(folded[0]).toContain('scout(Locate x)')
+    expect(folded[0]).toContain('running · r3')
+    expect(folded[1]).toContain('src/a.ts:1:x')
+    expect(folded[2]).toContain('src/b.ts:2:x')
+    expect(folded[3]).toContain('modify(Fix y)')
+    const open = textOf(buildLogLines(state, 110, false, p, { tools: new Map([['s1', true]]) }))
+    expect(open.some(line => line.includes('↳ shell rg x'))).toBe(true)
+    expect(open.some(line => line.includes('$ src/a.ts:1:x'))).toBe(true)
+    expect(open.some(line => line.includes('$ src/b.ts:2:x'))).toBe(true)
   })
 })
 

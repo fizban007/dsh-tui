@@ -847,6 +847,76 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   return out.map(line => ({ ...line, click: target }))
 }
 
+function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
+  const { width } = ctx
+  const call = entry.call
+  const result = entry.result
+  const progress = entry.progress
+  const running = result === undefined
+  const flare = result === undefined ? undefined : flareWorkerResult(call.name, result.output)
+  const failed = result !== undefined && (result.status === 'error' || flare?.success === false)
+  const key = call.callId.length > 0 ? call.callId : `worker-${call.id}`
+  const open = folds.tools?.get(key) ?? ctx.expanded
+  const target: ClickTarget = { kind: 'tool', key, expanded: open }
+  const out: RenderedLine[] = []
+  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
+  const meta: Span[] = running
+    ? [{
+        text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${progress?.steps.length !== undefined && progress.steps.length > 0 ? ` · ${fitText(progress.steps[progress.steps.length - 1] ?? '', 34)}` : ''}`,
+        color: 'accent',
+      }]
+    : [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
+  if (!running && flare !== undefined) {
+    if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
+    if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
+  }
+  push([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)])
+  if (running) {
+    const steps = progress?.steps ?? []
+    const output = progress?.output ?? []
+    if (open) {
+      for (const step of steps.slice(-6)) {
+        push([{ text: ' │    ', color: 'rule' }, { text: `↳ ${step}`, dim: true }])
+      }
+      for (const line of output.slice(-4)) {
+        push([{ text: ' │    ', color: 'rule' }, { text: `$ ${line}`, color: 'code', dim: true }])
+      }
+    } else {
+      for (const line of output.slice(-2)) {
+        push([{ text: ' │    ', color: 'rule' }, { text: `  ${fitText(line, Math.max(12, width - 8))}`, dim: true }])
+      }
+    }
+    return out
+  }
+  if (open) {
+    if (flare !== undefined) {
+      out.push(...flareResultLines(flare, width, failed, target))
+      if (result.diffs !== undefined) {
+        for (const line of diffViewLines(result.diffs, width, open)) out.push({ ...line, click: target })
+      }
+    } else {
+      const body = result.output.replace(/\n+$/, '')
+      const bodyLines = body.length === 0 ? [] : body.split('\n')
+      const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
+      for (const line of shown) {
+        push([{ text: ' │    ', color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }])
+      }
+    }
+  } else if (failed) {
+    if (flare !== undefined) {
+      for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {
+        push([{ text: ' │    ', color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))])
+      }
+    } else {
+      const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)
+      for (const line of tail) {
+        push([{ text: ' │    ', color: 'rule' }, { text: fitText(line, Math.max(12, width - 8)), color: 'err', dim: true }])
+      }
+    }
+  }
+  return out
+}
+
 function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   const failed = item.status === 'error'
@@ -859,6 +929,9 @@ function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): Rendered
   if (item.status === 'running') {
     for (const step of item.steps.slice(-3)) {
       out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: `↳ ${step}`, dim: true }], width, [{ text: '   ' }]))
+    }
+    for (const line of (item.shellOutput ?? []).slice(-3)) {
+      out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: `$ ${line}`, color: 'code', dim: true }], width, [{ text: '   ' }]))
     }
     return out
   }
@@ -978,6 +1051,31 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         break
       }
       case 'tool-call': {
+        if (FLARE_WORKER_TOOLS.has(item.name)) {
+          const entries: ToolEntry[] = []
+          let j = i
+          while (j < items.length) {
+            const next = items[j]
+            if (next?.kind === 'tool-call' && FLARE_WORKER_TOOLS.has(next.name)) {
+              const result = results.get(next.callId)
+              if (result !== undefined) consumed.add(result.id)
+              const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
+              entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
+              j++
+              continue
+            }
+            if (next?.kind === 'tool-result' && FLARE_WORKER_TOOLS.has(next.name)) {
+              consumed.add(next.id)
+              j++
+              continue
+            }
+            break
+          }
+          gap('tool')
+          for (const entry of entries) out.push(...workerLaneLines(entry, ctx, folds))
+          i = j - 1
+          break
+        }
         const shell = item.name === 'bash'
         const entries: ToolEntry[] = []
         let j = i
@@ -1037,10 +1135,11 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
     }
   }
   // Streaming reply text appears immediately, as freehand prints each completed line.
-  if (state.live.text.length > 0 && !activeCollapsed) {
+  const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
+  if (liveText.length > 0 && !activeCollapsed) {
     const mark = [{ text: BRANCH, color: 'rule' }]
     const rest = [{ text: ' │  ', color: 'rule' }]
-    wrapParagraphs([{ text: state.live.text }], w - 4).forEach((line, index) => {
+    wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
       out.push({ spans: mergeSpans([...(index === 0 ? mark : rest), ...line.spans]) })
     })
   }

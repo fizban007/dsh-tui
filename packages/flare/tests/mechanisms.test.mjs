@@ -268,6 +268,50 @@ test('adapter loop guard restarts the trunk turn with a nudge and emits one clea
   assert.ok(chunks.some(chunk => chunk.type === 'finish'));
 });
 
+test('adapter emits live trunk preview deltas before official chunks', async () => {
+  const adapter = new FlareAdapter({ get: () => undefined }, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    timeoutMs: 1000,
+    catalog: 'flare',
+  });
+  adapter.close();
+  adapter.capabilities = async () => ({
+    model_id: 'local/model',
+    max_model_len: 1_048_576,
+    supports_vision: false,
+    reasoning_efforts: [],
+    default_reasoning_effort: '',
+    strict_tools: false,
+    speculative_grammar_delivery: false,
+  });
+  adapter.client = {
+    async createContinuation() { return { continuation_id: 'trunk-1' }; },
+    async *sessionTurn() {
+      yield { reasoning_delta: { text: 'plan' } };
+      yield { text_delta: { text: 'final answer' } };
+      yield { completed: { continuation: { continuation_id: 'trunk-2' }, finish_reason: 'stop', prompt_tokens: 10, reused_tokens: 0, output_tokens: 3 } };
+    },
+  };
+  const previews = [];
+  const order = [];
+  adapter.onTrunkProgress((event) => { previews.push(event); order.push(`preview:${event.type}`); });
+  for await (const chunk of adapter.stream({
+    sessionId: 'sess-preview',
+    provider: 'flare',
+    model: 'local/model',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    tools: [],
+  })) {
+    order.push(`official:${chunk.type}`);
+  }
+  assert.equal(previews[0]?.type, 'start');
+  assert.equal(previews[0]?.sessionId, 'sess-preview');
+  assert.ok(previews.some(event => event.type === 'reasoning-delta' && event.text === 'plan'));
+  assert.ok(previews.some(event => event.type === 'text-delta' && event.text === 'final answer'));
+  assert.ok(order.indexOf('preview:text-delta') < order.indexOf('official:block-start'));
+});
+
 test('worker shell uses Append prefill and continues from the appended continuation', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-'));
   await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
@@ -333,6 +377,7 @@ test('worker shell uses Append prefill and continues from the appended continuat
   assert.equal(progress[0]?.phase, 'start');
   assert.ok(progress.some(event => event.phase === 'round' && event.round === 1));
   assert.ok(progress.some(event => event.phase === 'tool' && event.tool === 'shell' && event.summary === 'cat hello.txt'));
+  assert.ok(progress.some(event => event.phase === 'output' && event.tool === 'shell' && /hello/.test(event.text)));
   assert.ok(progress.some(event => event.phase === 'tool' && event.tool === 'finish'));
   assert.equal(appended.length, 1);
   assert.equal(appended[0].header.parent_continuation_id, 'worker-1');
