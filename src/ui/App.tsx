@@ -152,6 +152,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
+  const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(() => new Map())
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
   const [mouseCapture, setMouseCapture] = useState(true)
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
@@ -189,7 +190,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   }, [busy])
 
   useEffect(() => {
-    setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map())
+    setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
     setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
     press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined
   }, [state.sessionId])
@@ -567,8 +568,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
     : picker
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
-  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen })
-  const activity = activePicker === undefined ? activityLines(state, palette, width, Date.now()) : []
+  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen })
+  let lastUserId: number | undefined
+  for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
+  const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
+  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now()) : []
   const menu = menuDismissed ? [] : menuMatches(input)
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
   const menuView = menu.length > 0 ? menuLines(input, palette, width, menuSelection) : []
@@ -665,6 +669,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       setReasoningOpen(current => new Map(current).set(target.id, !target.expanded))
       return
     }
+    if (target.kind === 'turn') {
+      setTurnOpen(current => new Map(current).set(target.id, !target.expanded))
+      return
+    }
     setToolOpen(current => new Map(current).set(target.key, !target.expanded))
   }
 
@@ -721,8 +729,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         if (sel !== undefined) { setSelection(sel); copySelectedText(selectionText(visibleLines, sel)) }
         return
       }
-      const target = visibleLines[event.y]?.click
-      if (target !== undefined) { setSelection(undefined); handleClickTarget(target); return }
+      const clickedLine = visibleLines[event.y]
+      const target = clickedLine?.click
+      const inCols = clickedLine?.clickCols === undefined
+        || (event.x >= clickedLine.clickCols[0] && event.x < clickedLine.clickCols[1])
+      if (target !== undefined && inCols) { setSelection(undefined); handleClickTarget(target); return }
       if (gesture.granularity !== 'char' && gesture.initial !== undefined) {
         const sel: TextSelection = { start: gesture.initial.start, end: gesture.initial.end, endBoundary: true }
         setSelection(sel)
@@ -890,6 +901,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (key.ctrl && chunk === 'o') {
       setToolOpen(new Map())
       setReasoningOpen(new Map())
+      setTurnOpen(new Map())
       setExpanded(current => {
         const next = !current
         showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')

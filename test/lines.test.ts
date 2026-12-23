@@ -78,6 +78,50 @@ describe('log grammar', () => {
     expect(band.map(span => span.text).join('').length).toBe(60)
     expect(lines[1]?.spans[0]).toEqual({ text: ' │', color: 'rule' })
   })
+  it('folds a whole turn response when the user prompt arrow is clicked', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'first question' },
+      { id: 2, kind: 'assistant', text: 'first answer' },
+      { id: 3, kind: 'tool-call', callId: 'c1', name: 'bash', args: '{"command":"ls"}', startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'c1', name: 'bash', status: 'ok', output: 'file.txt' },
+      { id: 5, kind: 'turn-end', outcome: 'completed', durationMs: 1200 },
+      { id: 6, kind: 'user', text: 'second question' },
+      { id: 7, kind: 'assistant', text: 'second answer' },
+      { id: 8, kind: 'turn-end', outcome: 'completed', durationMs: 800 },
+    ]
+    const state = stateWith(items)
+    const open = buildLogLines(state, 60, false, p)
+    const openLines = textOf(open)
+    const openPromptRow = openLines.findIndex(line => line.includes('first question'))
+    expect(openPromptRow).toBeGreaterThanOrEqual(0)
+    expect(open[openPromptRow]?.click).toEqual({ kind: 'turn', id: 1, expanded: true })
+    expect(open[openPromptRow]?.clickCols).toEqual([0, 3])
+    expect(openLines.join('\n')).toContain('first answer')
+
+    const folded = buildLogLines(state, 60, false, p, { turns: new Map([[1, false]]) })
+    const foldedLines = textOf(folded)
+    const foldedPromptRow = foldedLines.findIndex(line => line.includes('first question'))
+    expect(folded[foldedPromptRow]?.click).toEqual({ kind: 'turn', id: 1, expanded: false })
+    const joined = foldedLines.join('\n')
+    expect(joined).toContain('first question')
+    expect(joined).not.toContain('first answer')
+    expect(joined).not.toContain('file.txt')
+    expect(joined).not.toContain('Worked for 1s')
+    expect(joined).toContain('second question')
+    expect(joined).toContain('second answer')
+    const secondPromptRow = foldedLines.findIndex(line => line.includes('second question'))
+    expect(folded[secondPromptRow]?.click).toEqual({ kind: 'turn', id: 6, expanded: true })
+  })
+  it('hides live streaming text when the active turn is folded', () => {
+    const running = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
+      status: 'running', inFlight: true, live: { reasoning: 'hmm', text: 'partial answer', tools: {} }, streamChars: 10,
+    })
+    const open = textOf(buildLogLines(running, 60, false, p)).join('\n')
+    expect(open).toContain('partial answer')
+    const folded = textOf(buildLogLines(running, 60, false, p, { turns: new Map([[1, false]]) })).join('\n')
+    expect(folded).toContain('live question')
+    expect(folded).not.toContain('partial answer')
+  })
   it('folds reasoning to pi’s “Thinking...” label and expands to the whole block', () => {
     const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps', text: 'Checking the logs\nDetailed steps' }]
     const folded = buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p)

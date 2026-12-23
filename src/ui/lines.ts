@@ -19,17 +19,22 @@ export interface Span {
 export type ClickTarget =
   | { kind: 'reasoning'; id: number; expanded: boolean }
   | { kind: 'tool'; key: string; expanded: boolean }
+  | { kind: 'turn'; id: number; expanded: boolean }
   | { kind: 'tail' }
 
 export interface RenderedLine {
   spans: Span[]
   /** What a click on this row does (pi-style MouseRegion targets on thinking and tool blocks). */
   click?: ClickTarget
+  /** Optional [start, end) cell columns where the click target is active; the whole row when absent. */
+  clickCols?: readonly [number, number]
 }
 
 export interface FoldOverrides {
   reasoning?: ReadonlyMap<number, boolean>
   tools?: ReadonlyMap<string, boolean>
+  /** User prompt id -> whether its agent response is shown (default true). */
+  turns?: ReadonlyMap<number, boolean>
 }
 
 // ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
@@ -519,6 +524,9 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
   for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
   const consumed = new Set<number>()
   const st = { printed: false, inTurn: false, inReply: false }
+  const turns = folds.turns
+  let silentTurn = false
+  let activeCollapsed = false
   const gap = (kind: string): void => {
     if (st.printed) out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }] } : { spans: [] })
     st.printed = true
@@ -528,6 +536,18 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
     if (item === undefined || consumed.has(item.id)) continue
+    if (silentTurn) {
+      if (item.kind === 'turn-end') {
+        silentTurn = false
+        activeCollapsed = false
+        st.inTurn = false
+        st.inReply = false
+        continue
+      }
+      if (item.kind !== 'user') continue
+      silentTurn = false
+      activeCollapsed = false
+    }
     switch (item.kind) {
       case 'banner':
         out.push(...bannerLines(item, w, palette))
@@ -535,16 +555,25 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         break
       case 'user': {
         gap('user')
+        const open = turns?.get(item.id) ?? true
+        const target: ClickTarget = { kind: 'turn', id: item.id, expanded: open }
         const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
         wrapped.forEach((line, index) => {
           const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
           const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
           const used = cellWidth(plain(spans))
           if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
-          out.push({ spans: mergeSpans(spans) })
+          const rendered: RenderedLine = { spans: mergeSpans(spans) }
+          if (index === 0) {
+            rendered.click = target
+            rendered.clickCols = [0, 3]
+          }
+          out.push(rendered)
         })
         st.inTurn = true
         st.inReply = false
+        if (!open) silentTurn = true
+        activeCollapsed = !open
         break
       }
       case 'command':
@@ -629,6 +658,7 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt] })
         st.inTurn = false
         st.inReply = false
+        activeCollapsed = false
         break
       }
       case 'notice': {
@@ -641,7 +671,7 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
     }
   }
   // Streaming reply text appears immediately, as freehand prints each completed line.
-  if (state.live.text.length > 0) {
+  if (state.live.text.length > 0 && !activeCollapsed) {
     const mark = [{ text: BRANCH, color: 'rule' }]
     const rest = [{ text: ' │  ', color: 'rule' }]
     wrapParagraphs([{ text: state.live.text }], w - 4).forEach((line, index) => {
