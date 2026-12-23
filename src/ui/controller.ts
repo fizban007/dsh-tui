@@ -1,18 +1,24 @@
 import { randomUUID } from 'node:crypto'
 import type { Connection } from '../dsh/connection.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
+import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute } from '../types.js'
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
+export type ThinkingMode = 'titles' | 'full' | 'off'
+export const VERSION = '0.0.0'
 
 export type Item =
+  | { id: number; kind: 'banner'; model: string; effort?: string; provider: string; cwd: string; version: string }
   | { id: number; kind: 'user'; text: string }
+  | { id: number; kind: 'command'; text: string }
+  | { id: number; kind: 'info'; lines: Span[][] }
   | { id: number; kind: 'assistant'; text: string }
-  | { id: number; kind: 'reasoning'; text: string }
-  | { id: number; kind: 'tool-call'; callId: string; name: string; args: string }
-  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[] }
-  | { id: number; kind: 'turn-end'; reason: string; durationMs?: number }
-  | { id: number; kind: 'notice'; text: string; level: 'info' | 'error' }
+  | { id: number; kind: 'reasoning'; title: string; body: string }
+  | { id: number; kind: 'tool-call'; callId: string; name: string; args: string; startedAt: number }
+  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
+  | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
+  | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
 
 export interface LiveTool { id?: string; name: string; args: string }
 export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
@@ -64,9 +70,12 @@ export interface SessionState {
   hint: string
   usage?: Usage
   pendingApproval?: PendingApproval
-  showThinking: boolean
+  thinking: ThinkingMode
   bridgeMethods: string[]
   contextWindow?: number
+  runStartedAt?: number
+  streamChars: number
+  stopping: boolean
 }
 
 function emptyLive(): LiveState {
@@ -87,30 +96,39 @@ function normalizeUsage(raw: any): Usage | undefined {
 export class SessionController {
   private state: SessionState
   private readonly listeners = new Set<() => void>()
-  private readonly blockTypes = new Map<number, string>()
   private nextId = 1
-  private turnStartedAt: number | undefined
   private closing = false
 
   constructor(private readonly connection: Connection) {
     const capabilities = connection.capabilities as { dshTui?: { methods?: string[] } } | undefined
+    const route = connection.route
     this.state = {
       sessionId: randomUUID(),
       profile: connection.target.profile,
       cwd: connection.target.cwd,
       title: '',
-      route: connection.route,
+      route,
       status: 'idle',
       inFlight: false,
-      items: [],
+      items: [this.bannerItem()],
       live: emptyLive(),
       hint: '',
-      showThinking: true,
+      thinking: 'titles',
       bridgeMethods: capabilities?.dshTui?.methods ?? [],
+      streamChars: 0,
+      stopping: false,
     }
     connection.client.onNotification((method, params) => { this.onNotification(method, params) })
     connection.client.onRequest((method, params) => this.onRequest(method, params))
     if (this.state.bridgeMethods.includes('llm/model')) void this.refreshContextWindow()
+  }
+
+  private bannerItem(): Item {
+    const route = this.state?.route ?? this.connection.route
+    return {
+      id: this.nextId++, kind: 'banner', model: route.model, provider: route.provider, cwd: this.connection.target.cwd, version: VERSION,
+      ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
+    }
   }
 
   private async refreshContextWindow(): Promise<void> {
@@ -136,17 +154,48 @@ export class SessionController {
     this.set({ items: [...this.state.items, item] })
   }
 
-  addNotice(text: string, level: 'info' | 'error' = 'info'): void {
-    this.append({ id: this.nextId++, kind: 'notice', text, level })
+  addNotice(text: string, style: 'dim' | 'warn' | 'err' = 'dim'): void {
+    this.append({ id: this.nextId++, kind: 'notice', text, style })
+  }
+
+  addCommand(text: string): void {
+    this.append({ id: this.nextId++, kind: 'command', text })
+  }
+
+  addInfo(lines: Span[][] | string[]): void {
+    const spans = lines.map(line => typeof line === 'string' ? [{ text: line }] : line)
+    this.append({ id: this.nextId++, kind: 'info', lines: spans })
   }
 
   setHint(hint: string): void {
     this.set({ hint })
   }
 
-  toggleThinking(): void {
-    const showThinking = !this.state.showThinking
-    this.set({ showThinking, hint: showThinking ? 'thinking shown' : 'thinking hidden' })
+  statusRows(): Array<[string, string]> {
+    const state = this.state
+    const route = `${state.route.model} · ${state.route.reasoningEffort ?? 'default'} · ${state.route.provider}`
+    const usage = state.usage
+    const cached = usage?.inputTokens !== undefined && usage.inputTokens > 0 && usage.cacheReadTokens !== undefined
+      ? ` (${Math.round(100 * usage.cacheReadTokens / usage.inputTokens)}% cached)`
+      : ''
+    const used = usage?.inputTokens
+    const context = used === undefined
+      ? 'no request yet'
+      : `${used.toLocaleString()} tokens${state.contextWindow === undefined ? '' : ` of ${state.contextWindow.toLocaleString()} (${Math.round(100 * used / state.contextWindow)}%)`}`
+    const tokens = usage === undefined
+      ? 'no tokens reported yet'
+      : `in ${(usage.inputTokens ?? 0).toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
+    const diagnostics = this.connection.diagnostics()
+    return [
+      ['Model', route],
+      ['Target', `${this.connection.target.name} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
+      ['Context', context],
+      ['Tokens', tokens],
+      ['Session', `${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`],
+      ['Cwd', state.cwd],
+      ['Capabilities', state.bridgeMethods.length > 0 ? state.bridgeMethods.join(', ') : 'stock (no extensions)'],
+      ['Diagnostics', diagnostics.length > 0 ? diagnostics.slice(0, 2).join(' | ') : 'none'],
+    ]
   }
 
   lastAssistantText(): string | undefined {
@@ -157,32 +206,18 @@ export class SessionController {
     return undefined
   }
 
-  statusLines(): string[] {
-    const state = this.state
-    const route = `${state.route.provider}/${state.route.model}${state.route.reasoningEffort === undefined ? '' : ` · effort ${state.route.reasoningEffort}`}`
-    const lines = [
-      `target: ${this.connection.target.name} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`,
-      `cwd: ${state.cwd}`,
-      `route: ${route}`,
-      `session: ${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`,
-      state.usage === undefined
-        ? 'tokens: none reported yet'
-        : `tokens: in ${state.usage.inputTokens ?? 0} · out ${state.usage.outputTokens ?? 0} · total ${state.usage.totalTokens ?? 0}${state.contextWindow === undefined ? '' : ` (context ${state.contextWindow})`}`,
-      `capabilities: ${state.bridgeMethods.length > 0 ? state.bridgeMethods.join(', ') : 'stock (no extensions)'}`,
-    ]
-    const diagnostics = this.connection.diagnostics()
-    lines.push(diagnostics.length > 0 ? `diagnostics: ${diagnostics.slice(0, 3).join(' | ')}` : 'diagnostics: none')
-    return lines
+  setThinking(thinking: ThinkingMode): void {
+    this.set({ thinking })
   }
 
-  async submit(text: string): Promise<void> {
+  async submit(text: string, echo = true): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
     if (this.state.inFlight || this.state.status === 'running') {
-      this.set({ hint: 'still running — Ctrl+C to cancel' })
+      this.set({ hint: 'still running' })
       return
     }
-    this.append({ id: this.nextId++, kind: 'user', text: clean })
+    if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
     this.set({ inFlight: true, hint: '', live: emptyLive(), pendingApproval: undefined })
     try {
       await this.connection.client.request('session/query', {
@@ -191,65 +226,57 @@ export class SessionController {
       })
     } catch (error) {
       this.set({ inFlight: false })
-      this.addNotice(`send failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
+      this.addNotice(`send failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
     }
   }
 
   async cancel(): Promise<void> {
+    this.set({ stopping: true })
     try {
       await this.connection.client.request('session/cancel', { sessionId: this.state.sessionId })
-      this.set({ hint: 'cancelling…' })
     } catch (error) {
-      this.set({ hint: `cancel failed: ${error instanceof Error ? error.message : String(error)}` })
+      this.set({ stopping: false })
+      this.addNotice(`cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
     }
   }
 
   async newSession(): Promise<void> {
     if (this.state.inFlight || this.state.status === 'running') {
-      this.set({ hint: 'still running — Ctrl+C to cancel' })
+      this.set({ hint: 'still running' })
       return
     }
     const previous = this.state.sessionId
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
-    this.blockTypes.clear()
-    this.turnStartedAt = undefined
     this.set({
-      sessionId: randomUUID(), title: '', status: 'idle', inFlight: false,
-      items: [], live: emptyLive(), hint: 'new session', usage: undefined, pendingApproval: undefined,
+      sessionId: randomUUID(), title: '', status: 'idle', inFlight: false, items: [], live: emptyLive(),
+      hint: '', usage: undefined, pendingApproval: undefined, runStartedAt: undefined, streamChars: 0, stopping: false,
     })
+    this.set({ items: [this.bannerItem()] })
+    this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
   }
 
-  async setModel(provider: string, model: string): Promise<void> {
-    try {
-      const result = await this.connection.client.request('session/set-config', {
-        sessionId: this.state.sessionId, provider, model, reasoningEffort: null,
-      }) as { selection?: { provider?: string; model?: string } }
-      const next: ModelRoute = {
-        provider: result?.selection?.provider ?? provider,
-        model: result?.selection?.model ?? model,
-      }
-      this.set({ route: next, hint: `model: ${next.provider}/${next.model}` })
-      void this.refreshContextWindow()
-    } catch (error) {
-      this.addNotice(`model change failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
-    }
+  async setModel(provider: string, model: string): Promise<ModelRoute> {
+    const result = await this.connection.client.request('session/set-config', {
+      sessionId: this.state.sessionId, provider, model, reasoningEffort: null,
+    }) as { selection?: { provider?: string; model?: string } }
+    const next: ModelRoute = { provider: result?.selection?.provider ?? provider, model: result?.selection?.model ?? model }
+    this.set({ route: next })
+    void this.refreshContextWindow()
+    return next
   }
 
-  async setEffort(effort: string | null): Promise<void> {
-    try {
-      const result = await this.connection.client.request('session/set-config', {
-        sessionId: this.state.sessionId, reasoningEffort: effort,
-      }) as { selection?: { provider?: string; model?: string; reasoningEffort?: string } }
-      const selection = result?.selection
-      const route: ModelRoute = {
-        provider: selection?.provider ?? this.state.route.provider,
-        model: selection?.model ?? this.state.route.model,
-        ...(selection?.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
-      }
-      this.set({ route, hint: `effort: ${route.reasoningEffort ?? 'default'}` })
-    } catch (error) {
-      this.addNotice(`effort change failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
+  async setEffort(effort: string | null): Promise<ModelRoute> {
+    const result = await this.connection.client.request('session/set-config', {
+      sessionId: this.state.sessionId, reasoningEffort: effort,
+    }) as { selection?: { provider?: string; model?: string; reasoningEffort?: string } }
+    const selection = result?.selection
+    const route: ModelRoute = {
+      provider: selection?.provider ?? this.state.route.provider,
+      model: selection?.model ?? this.state.route.model,
+      ...(selection?.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
     }
+    this.set({ route })
+    return route
   }
 
   async catalog(): Promise<Catalog> {
@@ -276,7 +303,7 @@ export class SessionController {
           toolName: String(p.toolName ?? 'tool'),
           ...(p.reason === undefined ? {} : { reason: String(p.reason) }),
           resolve: (result) => {
-            this.set({ pendingApproval: undefined, hint: '' })
+            this.set({ pendingApproval: undefined })
             resolve(result)
           },
         }
@@ -284,7 +311,7 @@ export class SessionController {
       })
     }
     if (method === 'user-question/ask') {
-      this.addNotice('a question was asked (interactive answers arrive in M3) — dismissed', 'info')
+      this.addNotice('a question was asked (interactive answers arrive in M3) — dismissed', 'dim')
       return Promise.resolve({ cancelled: true })
     }
     throw new Error(`unhandled server request ${method}`)
@@ -303,12 +330,15 @@ export class SessionController {
     if (method === 'session.status') {
       if (p.sessionId !== this.state.sessionId) return
       if (p.status === 'running') {
-        if (this.turnStartedAt === undefined) this.turnStartedAt = Date.now()
-        this.set({ status: 'running', inFlight: true })
+        this.set({
+          status: 'running', inFlight: true, stopping: false,
+          ...(this.state.runStartedAt === undefined ? { runStartedAt: Date.now() } : {}),
+        })
       } else {
-        this.blockTypes.clear()
-        this.turnStartedAt = undefined
-        this.set({ status: 'idle', inFlight: false, live: emptyLive() })
+        this.set({
+          status: 'idle', inFlight: false, live: emptyLive(), stopping: false,
+          runStartedAt: undefined, streamChars: 0,
+        })
       }
       return
     }
@@ -320,14 +350,15 @@ export class SessionController {
   private onStream(chunk: Record<string, any>): void {
     const live = this.state.live
     switch (chunk.type) {
-      case 'block-start':
-        if (typeof chunk.index === 'number') this.blockTypes.set(chunk.index, String(chunk.blockType ?? ''))
-        break
       case 'text-delta':
-        if (typeof chunk.text === 'string' && chunk.text.length > 0) this.set({ live: { ...live, text: live.text + chunk.text } })
+        if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+          this.set({ live: { ...live, text: live.text + chunk.text }, streamChars: this.state.streamChars + chunk.text.length })
+        }
         break
       case 'reasoning-delta':
-        if (typeof chunk.text === 'string' && chunk.text.length > 0) this.set({ live: { ...live, reasoning: live.reasoning + chunk.text } })
+        if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+          this.set({ live: { ...live, reasoning: live.reasoning + chunk.text }, streamChars: this.state.streamChars + chunk.text.length })
+        }
         break
       case 'tool-call-delta': {
         const index = typeof chunk.index === 'number' ? chunk.index : 0
@@ -353,6 +384,7 @@ export class SessionController {
 
   private onEvent(event: Record<string, any>): void {
     const data = (event.data ?? {}) as Record<string, any>
+    const time = typeof event.time === 'number' ? event.time : Date.now()
     switch (event.type) {
       case 'session/title': {
         const title = data.title ?? data.name ?? data.text
@@ -364,7 +396,10 @@ export class SessionController {
         const reasoning = blocks.filter(block => block.type === 'reasoning').map(block => String(block.text ?? block.thinking ?? '')).join('')
         const text = blocks.filter(block => block.type === 'text').map(block => String(block.text ?? '')).join('')
         const items = [...this.state.items]
-        if (reasoning.trim().length > 0) items.push({ id: this.nextId++, kind: 'reasoning', text: reasoning })
+        if (reasoning.trim().length > 0) {
+          const { title, body } = reasoningTitle(reasoning)
+          items.push({ id: this.nextId++, kind: 'reasoning', title, body })
+        }
         if (text.trim().length > 0) items.push({ id: this.nextId++, kind: 'assistant', text })
         const usage = data.usage === undefined ? this.state.usage : (normalizeUsage(data.usage) ?? this.state.usage)
         this.set({ items, live: emptyLive(), ...(usage === undefined ? {} : { usage }) })
@@ -374,6 +409,7 @@ export class SessionController {
         this.append({
           id: this.nextId++, kind: 'tool-call',
           callId: String(data.callId ?? ''), name: String(data.name ?? 'tool'), args: String(data.arguments ?? ''),
+          startedAt: time,
         })
         break
       }
@@ -381,31 +417,48 @@ export class SessionController {
         const message = (data.message ?? {}) as Record<string, any>
         const callId = String(message.toolCallId ?? data.callId ?? '')
         let name = 'tool'
+        let startedAt: number | undefined
         for (let index = this.state.items.length - 1; index >= 0; index--) {
           const item = this.state.items[index]
-          if (item?.kind === 'tool-call' && (callId === '' || item.callId === callId)) { name = item.name; break }
+          if (item?.kind === 'tool-call' && (callId === '' || item.callId === callId)) {
+            name = item.name
+            startedAt = item.startedAt
+            break
+          }
         }
         const failed = data.error !== undefined || message.isError === true
         const diffs = diffsFromMeta(data.meta)
+        const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
         this.append({
           id: this.nextId++, kind: 'tool-result', callId, name,
           status: failed ? 'error' : 'ok',
           output: cleanToolOutput(textFromBlocks(message.content)),
           ...(diffs === undefined ? {} : { diffs }),
+          ...(startedAt === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
+          ...(errorText === undefined ? {} : { errorText }),
         })
         break
       }
       case 'turn/end': {
-        const reason = typeof data.reason === 'string' ? data.reason : String(data.reason?.kind ?? 'ended')
-        const durationMs = this.turnStartedAt === undefined ? undefined : Date.now() - this.turnStartedAt
+        const rawReason = data.reason
+        const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
+        const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined
+          ? String(typeof rawReason.reason === 'string' ? rawReason.reason : rawReason.reason?.kind ?? '')
+          : undefined
+        const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
+        const durationMs = this.state.runStartedAt === undefined ? undefined : Math.max(0, time - this.state.runStartedAt)
         this.set({
-          items: [...this.state.items, { id: this.nextId++, kind: 'turn-end', reason, ...(durationMs === undefined ? {} : { durationMs }) }],
+          items: [...this.state.items, {
+            id: this.nextId++, kind: 'turn-end', outcome,
+            ...(why === undefined || why.length === 0 ? {} : { reason: why }),
+            ...(durationMs === undefined ? {} : { durationMs }),
+          }],
         })
         break
       }
       case 'error': {
         const message = data.message ?? data.error?.message ?? data.reason ?? JSON.stringify(data)
-        this.addNotice(`error: ${typeof message === 'string' ? message : JSON.stringify(message)}`, 'error')
+        this.addNotice(`error: ${typeof message === 'string' ? message : JSON.stringify(message)}`, 'err')
         break
       }
       default:

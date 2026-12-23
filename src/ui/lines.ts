@@ -1,72 +1,94 @@
-import { diffCounts, diffLines, toolArgSummary } from '../core/tools.js'
-import type { Item, LiveState, SessionState } from './controller.js'
+/** Freehand's log grammar, ported from freehand/ui.py: thread, banded user turns, cards, diffs, receipts. */
+import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
+import {
+  BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
+} from './theme.js'
+import type { Item, SessionState } from './controller.js'
 
 export interface Span {
   text: string
   color?: string
+  bg?: string
+  bold?: boolean
   dim?: boolean
-  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  inverse?: boolean
 }
 
-export interface RenderedLine {
-  spans: Span[]
+export interface RenderedLine { spans: Span[] }
+
+// ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
+function charWidth(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0
+  if (code >= 0x1100 && (
+    code <= 0x115f || code === 0x2329 || code === 0x232a ||
+    (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1faff)
+  )) return 2
+  return 1
 }
 
-export interface InlineSegment {
-  text: string
-  bold?: boolean
-  code?: boolean
+export function cellWidth(text: string): number {
+  let width = 0
+  for (const ch of text) width += charWidth(ch)
+  return width
 }
 
-/** Split a line into **bold** and `code` spans (deliberately small). */
-export function parseInline(line: string): InlineSegment[] {
-  const segments: InlineSegment[] = []
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g
-  let last = 0
-  for (const match of line.matchAll(pattern)) {
-    const index = match.index ?? 0
-    if (index > last) segments.push({ text: line.slice(last, index) })
-    const token = match[0]
-    if (token.startsWith('**')) segments.push({ text: token.slice(2, -2), bold: true })
-    else segments.push({ text: token.slice(1, -1), code: true })
-    last = index + token.length
+export function fitText(text: string, width: number): string {
+  if (cellWidth(text) <= width) return text
+  let out = ''
+  let used = 0
+  for (const ch of text) {
+    const w = charWidth(ch)
+    if (used + w > width - 1) break
+    out += ch
+    used += w
   }
-  if (last < line.length) segments.push({ text: line.slice(last) })
-  return segments.length === 0 ? [{ text: line }] : segments
+  return out + '…'
 }
 
-function preview(text: string, limit: number): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > limit ? `${flat.slice(0, Math.max(1, limit - 1))}…` : flat
+export function padText(text: string, width: number): string {
+  return text + ' '.repeat(Math.max(0, width - cellWidth(text)))
 }
 
-/** Wrap styled spans into lines of at most `width` visible columns. */
+function sameStyle(a: Span, b: Span): boolean {
+  return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic && a.underline === b.underline && a.inverse === b.inverse
+}
+
+function mergeSpans(spans: Span[]): Span[] {
+  const out: Span[] = []
+  for (const span of spans) {
+    if (span.text.length === 0) continue
+    const last = out[out.length - 1]
+    if (last !== undefined && sameStyle(last, span)) last.text += span.text
+    else out.push({ ...span })
+  }
+  return out
+}
+
+/** Wrap styled spans to at most `width` cells. */
 export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
   const w = Math.max(4, width)
   const lines: Span[][] = [[]]
   let used = 0
   for (const span of spans) {
-    let rest = span.text
-    while (rest.length > 0) {
-      const room = w - used
-      if (room <= 0) { lines.push([]); used = 0; continue }
-      const piece = rest.slice(0, room)
-      rest = rest.slice(room)
-      lines[lines.length - 1]!.push({ ...span, text: piece })
-      used += piece.length
+    for (const ch of span.text) {
+      const cw = charWidth(ch)
+      if (used + cw > w && used > 0) { lines.push([]); used = 0 }
+      lines[lines.length - 1]!.push({ ...span, text: ch })
+      used += cw
     }
   }
-  return lines.map(lineSpans => ({ spans: lineSpans }))
+  return lines.map(line => ({ spans: mergeSpans(line) }))
 }
 
-/** Split spans on embedded newlines, then wrap each paragraph. */
 export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   let current: Span[] = []
-  const flush = (): void => {
-    out.push(...wrapSpans(current, width))
-    current = []
-  }
+  const flush = (): void => { out.push(...wrapSpans(current, width)); current = [] }
   for (const span of spans) {
     const parts = span.text.split('\n')
     parts.forEach((part, index) => {
@@ -78,136 +100,497 @@ export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
   return out
 }
 
-/** Markdown-lite to styled lines: fences, headings, quotes, lists, bold, inline code. */
-export function markdownToLines(text: string, width: number): RenderedLine[] {
-  const w = Math.max(20, width)
+function plain(spans: Span[]): string {
+  return spans.map(span => span.text).join('')
+}
+
+/** Body beside *mark* on its first line and *rest* on the others (freehand's gutter); body wraps inside. */
+export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[]): RenderedLine[] {
+  const markText = plain(mark)
+  const restSpans = rest ?? [{ text: ' '.repeat(cellWidth(markText)) }]
+  const bodyWidth = Math.max(10, width - cellWidth(markText))
+  const wrapped = wrapParagraphs(body, bodyWidth)
+  return wrapped.map((line, index) => ({ spans: mergeSpans([...(index === 0 ? mark : restSpans).map(s => ({ ...s })), ...line.spans]) }))
+}
+
+// ---- Markdown-lite, following freehand's Md styles -------------------------------------------------------------- //
+export interface InlineSegment { text: string; bold?: boolean; code?: boolean }
+
+export function inlineSpans(line: string): Span[] {
+  const spans: Span[] = []
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/
+  const push = (span: Span): void => { if (span.text.length > 0) spans.push(span) }
+  for (const part of line.split(pattern)) {
+    if (part.length === 0) continue
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) push({ text: part.slice(2, -2), bold: true })
+    else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) push({ text: part.slice(1, -1), color: 'code' })
+    else if (part.startsWith('[') && part.includes('](')) {
+      const match = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part)
+      if (match !== null) {
+        push({ text: match[1] ?? '', color: 'accent', underline: true })
+        push({ text: ` (${match[2] ?? ''})`, dim: true })
+      } else push({ text: part })
+    } else push({ text: part })
+  }
+  return spans
+}
+
+/** Markdown-lite to styled lines: fences, headings, quotes, "- " / "1." lists, inline styles, links. */
+export function markdownLines(text: string, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
+  const lines = text.split('\n')
   let inFence = false
-  for (const line of text.split('\n')) {
-    if (/^\s*```/.test(line)) {
+  let fenceLang = ''
+  for (const raw of lines) {
+    if (/^\s*```/.test(raw) || /^\s*~~~/.test(raw)) {
+      if (!inFence) fenceLang = raw.replace(/^\s*(```|~~~)/, '').trim()
       inFence = !inFence
-      const language = line.replace(/^\s*```/, '').trim()
-      if (inFence && language.length > 0) out.push({ spans: [{ text: language, dim: true }] })
       continue
     }
     if (inFence) {
-      out.push(...wrapParagraphs([{ text: line.length === 0 ? ' ' : line, color: 'cyan' }], w))
+      const plainCode = ['', 'text', 'default', 'plaintext'].includes(fenceLang.toLowerCase())
+      out.push(...wrapParagraphs([{ text: raw.length === 0 ? ' ' : raw, ...(plainCode ? { color: 'code' } : {}) }], width))
       continue
     }
-    if (/^#{1,6}\s+/.test(line)) {
-      out.push(...wrapParagraphs([{ text: line.replace(/^#{1,6}\s+/, ''), bold: true }], w))
+    const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
+    if (heading !== null) {
+      const level = (heading[1] ?? '#').length
+      out.push(...wrapParagraphs([{ text: heading[2] ?? '', bold: true, ...(level === 1 ? { italic: true, underline: true } : {}) }], width))
       continue
     }
-    if (/^\s*>/.test(line)) {
-      out.push(...wrapParagraphs([{ text: line.replace(/^\s*>\s?/, ''), dim: true }], w))
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(raw)) {
+      out.push({ spans: [{ text: '---', color: 'rule' }] })
       continue
     }
-    if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
-      out.push(...wrapParagraphs([{ text: `  ${line.trim()}` }], w))
+    if (/^\s*>/.test(raw)) {
+      out.push(...wrapParagraphs([{ text: raw.replace(/^\s*>\s?/, ''), dim: true, italic: true }], width))
       continue
     }
-    if (line.trim().length === 0) {
-      out.push({ spans: [] })
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(raw)
+    if (bullet !== null) {
+      const prefix = `${bullet[1] ?? ''}- `
+      out.push(...gutter([{ text: prefix }], inlineSpans(bullet[2] ?? ''), width, [{ text: ' '.repeat(cellWidth(prefix)) }]))
       continue
     }
-    const spans: Span[] = parseInline(line).map(segment => ({
-      text: segment.code === true ? ` ${segment.text} ` : segment.text,
-      ...(segment.bold === true ? { bold: true } : {}),
-      ...(segment.code === true ? { color: 'cyan' } : {}),
-    }))
-    out.push(...wrapParagraphs(spans, w))
+    const numbered = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(raw)
+    if (numbered !== null) {
+      const prefix = `${numbered[1] ?? ''}${numbered[2] ?? '1'}. `
+      out.push(...gutter([{ text: prefix }], inlineSpans(numbered[3] ?? ''), width, [{ text: ' '.repeat(cellWidth(prefix)) }]))
+      continue
+    }
+    if (raw.trim().length === 0) { out.push({ spans: [] }); continue }
+    out.push(...wrapParagraphs(inlineSpans(raw), width))
   }
   return out
 }
 
-function tailLines(text: string, max: number): { lines: string[]; hidden: number } {
-  const lines = text.replace(/\s+$/, '').split('\n')
-  if (lines.length <= max) return { lines, hidden: 0 }
-  return { lines: lines.slice(-max), hidden: lines.length - max }
+// ---- freehand's text helpers ------------------------------------------------------------------------------------ //
+const IRREGULAR: Record<string, string> = {
+  being: 'was', beginning: 'began', breaking: 'broke', bringing: 'brought', building: 'built',
+  buying: 'bought', catching: 'caught', choosing: 'chose', coming: 'came', cutting: 'cut',
+  dealing: 'dealt', digging: 'dug', doing: 'did', drawing: 'drew', feeling: 'felt', finding: 'found',
+  getting: 'got', giving: 'gave', going: 'went', having: 'had', hitting: 'hit', holding: 'held',
+  keeping: 'kept', knowing: 'knew', laying: 'laid', leading: 'led', leaving: 'left', letting: 'let',
+  losing: 'lost', making: 'made', meaning: 'meant', meeting: 'met', paying: 'paid', putting: 'put',
+  reading: 'read', running: 'ran', saying: 'said', seeing: 'saw', seeking: 'sought', selling: 'sold',
+  sending: 'sent', setting: 'set', shooting: 'shot', showing: 'showed', sitting: 'sat',
+  speaking: 'spoke', spending: 'spent', splitting: 'split', standing: 'stood', sticking: 'stuck',
+  taking: 'took', teaching: 'taught', telling: 'told', thinking: 'thought', understanding: 'understood',
+  winning: 'won', writing: 'wrote',
 }
+const NOT_VERBS = new Set(['anything', 'billing', 'ceiling', 'evening', 'everything', 'morning', 'nothing', 'pricing', 'something', 'spring', 'string', 'thing', 'things'])
 
-export function itemToLines(item: Item, width: number, showThinking: boolean): RenderedLine[] {
-  const w = Math.max(20, width)
-  switch (item.kind) {
-    case 'user':
-      return wrapParagraphs([{ text: `› ${item.text}`, color: 'cyan' }], w)
-    case 'reasoning':
-      return showThinking ? wrapParagraphs([{ text: `│ · ${item.text}`, dim: true }], w) : []
-    case 'assistant':
-      return markdownToLines(item.text, w)
-    case 'tool-call':
-      return wrapParagraphs([{ text: `├─ ● ${item.name} ${toolArgSummary(item.name, item.args, Math.max(24, w - 24))}`, color: 'yellow' }], w)
-    case 'tool-result': {
-      const out: RenderedLine[] = []
-      const mark = item.status === 'ok' ? '✓' : '✗'
-      const color = item.status === 'ok' ? 'gray' : 'red'
-      const tail = tailLines(item.output, item.status === 'ok' ? 4 : 6)
-      const empty = tail.lines.length === 0 && (item.diffs === undefined || item.diffs.length === 0)
-      out.push({ spans: [{ text: `│  ${mark} ${item.name}${empty ? ' — no output' : ''}`, color }] })
-      if (tail.hidden > 0) out.push({ spans: [{ text: `│    … ${tail.hidden} earlier lines (Ctrl+O for all)`, dim: true }] })
-      for (const text of tail.lines) out.push(...wrapParagraphs([{ text: `│    ${text}`, dim: true }], w))
-      for (const file of item.diffs ?? []) {
-        const diff = diffLines(file.oldText, file.newText)
-        const counts = diffCounts(diff)
-        out.push({ spans: [
-          { text: '│    ', dim: true },
-          { text: preview(file.path, Math.max(12, w - 24)), color: 'gray' },
-          { text: ` +${counts.added}`, color: 'green' },
-          { text: ` −${counts.removed}`, color: 'red' },
-        ] })
-        for (const line of diff.slice(0, 24)) {
-          const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
-          const span: Span = { text: `│    ${sign} ${preview(line.text, w - 10)}` }
-          if (line.type === 'add') span.color = 'green'
-          else if (line.type === 'del') span.color = 'red'
-          else span.dim = true
-          out.push({ spans: [span] })
-        }
-        if (diff.length > 24) out.push({ spans: [{ text: `│    … ${diff.length - 24} more diff lines`, dim: true }] })
+/** "Clarifying the task" -> "Clarified the task" (freehand's past_tense). */
+export function pastTense(title: string): string {
+  const words = title.split(' ')
+  const past = (word: string): string | undefined => {
+    const low = word.toLowerCase()
+    if (!low.endsWith('ing') || low.length < 5 || !/^[a-z]+$/.test(low) || NOT_VERBS.has(low)) return undefined
+    let done: string | undefined
+    for (const prefix of ['', 're', 'un', 'over', 'out', 'mis', 'under']) {
+      if (low.startsWith(prefix)) {
+        const stem = low.slice(prefix.length)
+        if (IRREGULAR[stem] !== undefined) { done = prefix + IRREGULAR[stem]; break }
       }
-      return out
     }
-    case 'turn-end': {
-      const suffix = item.reason === 'completed' ? 'done' : item.reason
-      return [{ spans: [{ text: `╰─ ${suffix}${item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`}`, color: item.reason === 'completed' ? 'green' : 'yellow', dim: true }] }]
+    if (done === undefined) {
+      const stem = low.slice(0, -3)
+      done = stem.endsWith('y') && !'aeiou'.includes(stem.at(-2) ?? '') ? `${stem.slice(0, -1)}ied` : stem.endsWith('e') ? `${stem}d` : `${stem}ed`
     }
-    case 'notice': {
-      const out: RenderedLine[] = []
-      for (const line of item.text.split('\n')) {
-        out.push(...wrapParagraphs([{ text: `▸ ${line}`, color: item.level === 'error' ? 'red' : 'yellow' }], w))
-      }
-      return out
-    }
+    return word[0] === word[0]?.toUpperCase() ? done.charAt(0).toUpperCase() + done.slice(1) : done
   }
+  const first = words.length > 0 ? past(words[0] ?? '') : undefined
+  if (first === undefined) return title
+  words[0] = first
+  for (let i = 1; i < words.length - 1; i++) {
+    if ((words[i] === 'and' || words[i] === 'or') && past(words[i + 1] ?? '') !== undefined) words[i + 1] = past(words[i + 1] ?? '') ?? words[i + 1] ?? ''
+  }
+  return words.join(' ')
 }
 
-export function buildTranscript(state: SessionState, width: number): RenderedLine[] {
-  return state.items.flatMap(item => itemToLines(item, width, state.showThinking))
+export function kfmt(n: number): string {
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(Math.trunc(n))
 }
 
-export function liveLines(live: LiveState, width: number, showThinking: boolean): RenderedLine[] {
-  const w = Math.max(20, width)
+export function duration(seconds: number): string {
+  const s = Math.trunc(seconds)
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.trunc(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.trunc(s / 3600)}h ${String(Math.trunc(s % 3600 / 60)).padStart(2, '0')}m`
+}
+
+export function shortPath(path: string, home: string = process.env.HOME ?? ''): string {
+  if (home.length > 0 && (path === home || path.startsWith(`${home}/`))) return `~${path.slice(home.length)}`
+  return path
+}
+
+/** Extract the reasoning step's title the way freehand does: "**Title**" or the first line. */
+export function reasoningTitle(text: string): { title: string; body: string } {
+  const match = /^\s*\*\*(.+?)\*\*\s*/s.exec(text)
+  if (match !== null) return { title: (match[1] ?? '').trim(), body: text.slice(match[0].length).trim() }
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return { title: '', body: '' }
+  const first = trimmed.split('\n')[0] ?? ''
+  return { title: first.slice(0, 100).trim(), body: trimmed.slice(first.length).trim() }
+}
+
+// ---- bash runs: freehand's command kinds and summary line -------------------------------------------------------- //
+const KINDS: Record<string, [string, string, string, string]> = {
+  search: ['Searching for', 'Searched for', 'pattern', 'patterns'],
+  read: ['Reading', 'Read', 'file', 'files'],
+  list: ['Listing', 'Listed', 'directory', 'directories'],
+  run: ['Running', 'Ran', 'shell command', 'shell commands'],
+}
+const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
+const READ = new Set(['cat', 'head', 'tail', 'less', 'more', 'nl', 'wc', 'bat'])
+const LIST = new Set(['ls', 'tree', 'du', 'exa', 'eza'])
+const WRITES = /(?<![0-9&])>>?\s*(?!\/dev\/null\b|&)\S|\btee\b|\bsed\s+(?:-\w+\s+)*-i|\s-(?:delete|exec)\b/
+
+export function commandKind(command: string): string {
+  if (WRITES.test(command)) return 'run'
+  for (const seg of command.trim().split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
+    const words = seg.trim().split(/\s+/).filter(Boolean)
+    if (words.length === 0 || ['cd', 'export', 'set', 'source', '.', 'pushd', 'popd'].includes(words[0] ?? '')) continue
+    const first = words[0] === 'git' && words[1] === 'grep' ? 'git grep' : words[0] ?? ''
+    return SEARCH.has(first) ? 'search' : READ.has(first) ? 'read' : LIST.has(first) ? 'list' : 'run'
+  }
+  return 'run'
+}
+
+export function summarySpans(commands: string[], active: boolean): Span[] {
+  const counts: Record<string, number> = {}
+  for (const command of commands) { const kind = commandKind(command); counts[kind] = (counts[kind] ?? 0) + 1 }
+  const spans: Span[] = []
+  let first = true
+  for (const kind of Object.keys(KINDS)) {
+    const count = counts[kind]
+    if (count === undefined) continue
+    const [doing, did, one, many] = KINDS[kind] ?? ['', '', '', '']
+    const verb = active ? doing : did
+    const text = first ? verb : `, ${verb.charAt(0).toLowerCase()}${verb.slice(1)}`
+    spans.push({ text: `${text} ` }, { text: String(count), bold: true }, { text: ` ${count === 1 ? one : many}` })
+    first = false
+  }
+  if (active) spans.push({ text: '…' })
+  return spans
+}
+
+export function toolDisplayName(name: string): string { return name }
+
+// ---- log items ---------------------------------------------------------------------------------------------------- //
+export interface LogContext {
+  width: number
+  thinking: 'titles' | 'full' | 'off'
+  expanded: boolean
+  palette: Palette
+}
+
+function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: Palette): RenderedLine[] {
+  const beside: Span[][] = [
+    [],
+    [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
+    [{ text: BRAND_SLOGAN, dim: true, italic: true }],
+    [],
+    [{ text: [item.model, item.effort ?? 'default', item.provider].filter(part => part.length > 0).join(' · '), dim: true }],
+    [{ text: shortPath(item.cwd), dim: true }],
+  ]
+  const drawn = width >= LOGO_WIDTH + 24
+  if (!drawn) return beside.slice(1).map(spans => wrapSpans([{ text: '  ' }, ...spans], width)[0] ?? { spans: [] })
+  const logo = logoRows(p)
+  const rows = Math.max(logo.length, beside.length)
   const out: RenderedLine[] = []
-  if (showThinking && live.reasoning.length > 0) out.push(...wrapParagraphs([{ text: `│ · ${live.reasoning}`, dim: true }], w))
-  const tools = Object.entries(live.tools).sort(([left], [right]) => Number(left) - Number(right))
-  for (const [, tool] of tools) {
-    out.push(...wrapParagraphs([{ text: `├─ ● ${tool.name || 'tool'} ${toolArgSummary(tool.name, tool.args, Math.max(24, w - 24))}`, color: 'yellow' }], w))
+  for (let i = 0; i < rows; i++) {
+    const spans: Span[] = [{ text: '  ' }]
+    const row = logo[i]
+    if (row !== undefined) for (const cell of row) spans.push({ text: cell.ch, ...(cell.color === undefined ? {} : { color: cell.color }) })
+    else spans.push({ text: ' '.repeat(LOGO_WIDTH) })
+    const text = beside[i]
+    if (text !== undefined && text.length > 0) spans.push({ text: '   ' }, ...text)
+    out.push({ spans: mergeSpans(spans) })
   }
-  if (live.text.length > 0) out.push(...wrapParagraphs([{ text: live.text }], w))
   return out
 }
 
-export interface ViewportSlice {
-  lines: RenderedLine[]
-  /** Lines hidden above the viewport. */
-  above: number
-  /** Lines hidden below the viewport. */
-  below: number
-  /** Largest valid scroll anchor (top line index of the last page). */
-  maxTop: number
+function bashArgs(call: Extract<Item, { kind: 'tool-call' }>): string {
+  const args = parseArgs(call.args)
+  const command = args?.command
+  return typeof command === 'string' ? command : call.args
 }
 
-/** Slice a viewport; `anchor === null` follows the tail. */
+function statusText(result: Extract<Item, { kind: 'tool-result' }>): string {
+  const time = result.durationMs === undefined ? '' : `${(result.durationMs / 1000).toFixed(1)}s`
+  if (result.status === 'ok') return time
+  const why = result.errorText ?? 'failed'
+  return time.length > 0 ? `${why} · ${time}` : why
+}
+
+function headerSpans(name: string, argsJson: string, width: number, meta?: Span[]): Span[] {
+  const edge = Math.min(width, 110) - 1
+  const metaWidth = meta === undefined ? 0 : cellWidth(plain(meta))
+  const room = edge - 4 - (metaWidth > 0 ? metaWidth + 2 : 0)
+  let parts: Span[]
+  if (name === 'bash') {
+    const args = parseArgs(argsJson)
+    const command = typeof args?.command === 'string' ? args.command : argsJson
+    const lines = command.trim().split('\n')
+    const notes: Span[] = []
+    if (lines.length > 1) notes.push({ text: ` +${lines.length - 1} line${lines.length > 2 ? 's' : ''}`, dim: true })
+    const textRoom = room - 2 - cellWidth(plain(notes))
+    parts = [{ text: '$ ', color: 'shell' }, { text: fitText(lines[0] ?? '', Math.max(textRoom, 12)) }, ...notes]
+  } else {
+    let argsText: string
+    const parsed = parseArgs(argsJson)
+    try { argsText = parsed === undefined ? argsJson : JSON.stringify(parsed) } catch { argsText = argsJson }
+    parts = [{ text: name, bold: true }, { text: `(${fitText(argsText, Math.max(room - name.length - 2, 12))})` }]
+  }
+  const used = cellWidth(plain(parts)) + 4
+  const spans: Span[] = [...parts]
+  if (meta !== undefined) spans.push({ text: ' '.repeat(Math.max(2, edge - used - metaWidth)) }, ...meta)
+  return spans
+}
+
+function diffViewLines(files: FileDiff[], width: number, expanded: boolean): RenderedLine[] {
+  const out: RenderedLine[] = []
+  for (const file of files) {
+    const diff = diffLines(file.oldText, file.newText)
+    const counts = diffCounts(diff)
+    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(file.path, Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }] })
+    const cap = expanded ? 400 : 24
+    for (const line of diff.slice(0, cap)) {
+      const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
+      const bg = line.type === 'add' ? 'add_bg' : line.type === 'del' ? 'del_bg' : undefined
+      const color = line.type === 'add' ? 'add' : line.type === 'del' ? 'del' : undefined
+      const text = `${sign} ${line.text}`
+      const used = cellWidth(INDENT) + cellWidth(text)
+      const spans: Span[] = [
+        { text: INDENT, color: 'rule', ...(bg === undefined ? {} : { bg }) },
+        { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
+        { text: ' ', ...(bg === undefined ? {} : { bg }) },
+        { text: line.text, ...(color === undefined ? { dim: true } : { color }), ...(bg === undefined ? {} : { bg }) },
+      ]
+      if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
+      out.push({ spans })
+    }
+    if (diff.length > cap) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: `… about ${diff.length - cap} more lines`, dim: true }] })
+  }
+  return out
+}
+
+function bashGroupLines(calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }>, ctx: LogContext): RenderedLine[] {
+  const { width, palette } = ctx
+  const commands = calls.map(entry => bashArgs(entry.call))
+  const running = calls.some(entry => entry.result === undefined)
+  const failed = calls.filter(entry => entry.result !== undefined && entry.result.status === 'error')
+  const out: RenderedLine[] = []
+  if (ctx.expanded) {
+    calls.forEach((entry, index) => {
+      if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
+      const result = entry.result
+      const meta: Span[] = result === undefined
+        ? [{ text: 'running', color: 'accent' }]
+        : [{ text: statusText(result), ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }]
+      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans('bash', entry.call.args, width, meta)] })
+      const lines = commands[index]?.trim().split('\n') ?? []
+      for (const extra of lines.slice(1)) {
+        out.push(...gutter([{ text: ' │  ', color: 'rule' }], [{ text: `  ${extra}` }], width))
+      }
+      if (result === undefined) return
+      const body = result.output.replace(/\n+$/, '')
+      const bodyLines = body.length === 0 ? ['(no output)'] : body.split('\n')
+      const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
+      for (const line of shown) out.push(...wrapSpans([{ text: ' │    ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │    ', color: 'rule' }, ...rendered.spans] }))
+    })
+    return out
+  }
+  const summary = summarySpans(commands, running)
+  if (failed.length > 0) summary.push({ text: ` · ${failed.length} failed`, color: 'err' })
+  out.push(...gutter([{ text: BRANCH, color: 'rule' }], summary, width, [{ text: ' │  ', color: 'rule' }]))
+  const FAILED_SHOWN = 3
+  for (const entry of failed.slice(0, FAILED_SHOWN)) {
+    const result = entry.result!
+    const meta: Span[] = [{ text: statusText(result), color: 'err' }]
+    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans('bash', entry.call.args, width, meta)] })
+    const tail = result.output.replace(/\n+$/, '').split('\n')
+    const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
+    for (const line of shown) {
+      out.push(...wrapSpans([{ text: ' │      ', color: 'rule' }, { text: line, dim: true }], width).map((rendered, i) => i === 0 ? rendered : { spans: [{ text: ' │      ', color: 'rule' }, ...rendered.spans] }))
+    }
+  }
+  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (ctrl+o for every command)`, dim: true }] })
+  return out
+}
+
+function nonBashToolLines(call: Extract<Item, { kind: 'tool-call' }>, result: Extract<Item, { kind: 'tool-result' }>, ctx: LogContext): RenderedLine[] {
+  const { width } = ctx
+  const meta: Span[] | undefined = result.status === 'error' ? [{ text: statusText(result), color: 'err' }] : undefined
+  const out: RenderedLine[] = []
+  out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)] })
+  const lines = result.output.replace(/\n+$/, '').split('\n')
+  const shown = result.output.length === 0 ? [] : lines.slice(0, 3)
+  for (const line of shown) {
+    const rendered = wrapSpans([{ text: INDENT, color: 'rule' }, { text: line, ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }], width)
+    rendered.forEach((row, index) => out.push(index === 0 ? row : { spans: [{ text: INDENT, color: 'rule' }, ...row.spans] }))
+  }
+  if (result.diffs !== undefined) out.push(...diffViewLines(result.diffs, width, ctx.expanded))
+  return out
+}
+
+export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette): RenderedLine[] {
+  const w = Math.max(24, width)
+  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
+  const out: RenderedLine[] = []
+  const items = state.items
+  const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
+  for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
+  const consumed = new Set<number>()
+  const st = { printed: false, inTurn: false, inReply: false }
+  const gap = (kind: string): void => {
+    if (st.printed) out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }] } : { spans: [] })
+    st.printed = true
+    if (kind !== 'reply') st.inReply = false
+  }
+  const lead = (): Span[] => st.inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item === undefined || consumed.has(item.id)) continue
+    switch (item.kind) {
+      case 'banner':
+        out.push(...bannerLines(item, w, palette))
+        st.printed = true
+        break
+      case 'user': {
+        gap('user')
+        const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
+        wrapped.forEach((line, index) => {
+          const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
+          const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
+          const used = cellWidth(plain(spans))
+          if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
+          out.push({ spans: mergeSpans(spans) })
+        })
+        st.inTurn = true
+        st.inReply = false
+        break
+      }
+      case 'command':
+        gap('command')
+        out.push(...gutter([{ text: ' › ', color: 'accent', bold: true }], [{ text: item.text }], w))
+        break
+      case 'info':
+        for (const line of item.lines) out.push({ spans: [...lead(), ...line] })
+        st.printed = true
+        break
+      case 'assistant': {
+        gap('reply')
+        const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
+        const rest = [{ text: ' │  ', color: 'rule' }]
+        markdownLines(item.text, w - 4).forEach((line, index) => {
+          out.push({ spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]) })
+        })
+        st.inReply = true
+        break
+      }
+      case 'reasoning': {
+        gap('reasoning')
+        if (state.thinking !== 'off' && item.title.length > 0) {
+          out.push({ spans: [{ text: ` ◇ ${pastTense(item.title)}` }] })
+          if (state.thinking === 'full') {
+            for (const line of item.body.split('\n')) {
+              if (line.trim().length === 0) continue
+              out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w))
+            }
+          }
+        }
+        break
+      }
+      case 'tool-call': {
+        if (item.name === 'bash') {
+          const calls: Array<{ call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }> = []
+          let j = i
+          while (j < items.length) {
+            const next = items[j]
+            if (next === undefined) break
+            if (next.kind === 'tool-call' && next.name === 'bash') {
+              const result = results.get(next.callId)
+              calls.push({ call: next, ...(result === undefined ? {} : { result }) })
+              if (result !== undefined) consumed.add(result.id)
+              j++
+              continue
+            }
+            if (next.kind === 'tool-result' && next.name === 'bash') { consumed.add(next.id); j++; continue }
+            break
+          }
+          gap('tool')
+          out.push(...bashGroupLines(calls, ctx))
+          i = j - 1
+          break
+        }
+        const result = results.get(item.callId)
+        if (result === undefined) break
+        consumed.add(result.id)
+        gap('tool')
+        out.push(...nonBashToolLines(item, result, ctx))
+        break
+      }
+      case 'tool-result':
+        // orphaned results (no call found) are not drawn
+        break
+      case 'turn-end': {
+        gap('done')
+        let receipt: Span[]
+        if (item.outcome === 'completed') {
+          receipt = [{ text: '✓ ', color: 'ok' }, { text: `Worked for ${duration((item.durationMs ?? 0) / 1000)}`, dim: true }]
+        } else if (item.outcome === 'interrupted') {
+          receipt = [{ text: 'Interrupted', color: 'err' }, { text: ' · tell the model what to do instead', dim: true }]
+        } else {
+          receipt = [{ text: `${item.outcome}${item.reason === undefined ? '' : `: ${item.reason}`}`, color: 'err' }]
+        }
+        out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt] })
+        st.inTurn = false
+        st.inReply = false
+        break
+      }
+      case 'notice': {
+        gap('notice')
+        const color = item.style === 'warn' ? 'warn' : item.style === 'err' ? 'err' : undefined
+        const text: Span = { text: item.text, ...(color === undefined ? { dim: true } : { color }) }
+        out.push(...gutter(lead(), [text], w, lead()))
+        break
+      }
+    }
+  }
+  // Streaming reply text appears immediately, as freehand prints each completed line.
+  if (state.live.text.length > 0) {
+    const mark = [{ text: BRANCH, color: 'rule' }]
+    const rest = [{ text: ' │  ', color: 'rule' }]
+    wrapParagraphs([{ text: state.live.text }], w - 4).forEach((line, index) => {
+      out.push({ spans: mergeSpans([...(index === 0 ? mark : rest), ...line.spans]) })
+    })
+  }
+  return out
+}
+
+// ---- viewport, dump, helpers ------------------------------------------------------------------------------------ //
+export interface ViewportSlice { lines: RenderedLine[]; above: number; below: number; maxTop: number }
+
 export function sliceViewport(lines: RenderedLine[], height: number, anchor: number | null): ViewportSlice {
   const h = Math.max(1, height)
   const maxTop = Math.max(0, lines.length - h)
@@ -219,12 +602,9 @@ export function sliceViewport(lines: RenderedLine[], height: number, anchor: num
   return { lines: lines.slice(start, start + h), above: start, below: Math.max(0, lines.length - (start + h)), maxTop }
 }
 
-/** Plain text for the scrollback dump written when a fullscreen session exits. */
-export function plainTranscript(state: SessionState, width: number, limit = 1000): string {
-  const lines = [...buildTranscript(state, width), ...liveLines(state.live, width, state.showThinking)]
-  return lines
-    .slice(-limit)
-    .map(line => line.spans.map(span => span.text).join('').trimEnd())
-    .join('\n')
-    .trimEnd()
+export function plainTranscript(state: SessionState, width: number, palette: Palette, limit = 1000): string {
+  const lines = buildLogLines(state, width, false, palette)
+  return lines.slice(-limit).map(line => plain(line.spans).trimEnd()).join('\n').trimEnd()
 }
+
+export { toolArgSummary }
