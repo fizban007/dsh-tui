@@ -194,8 +194,9 @@ describe('help command & status info', () => {
     expect(out).toContain('Keys')
     expect(out).toContain('these keys')
   })
-  it('prints status rows with a dim label column', () => {
-    const lines = statusInfoLines([['Model', 'local-model · high · flare']])
-    expect(lines[0]).toEqual([{ text: 'Model       ', dim: true }, { text: 'local-model · high · flare' }])
+  it('prints status rows with a dim label column and a gap before the value', () => {
+    const lines = statusInfoLines([['Model', 'local-model · high · flare'], ['Capabilities', 'stock (no extensions)']])
+    expect(lines[0]).toEqual([{ text: 'Model         ', dim: true }, { text: 'local-model · high · flare' }])
+    expect(lines[1]).toEqual([{ text: 'Capabilities  ', dim: true }, { text: 'stock (no extensions)' }])
   })
 })

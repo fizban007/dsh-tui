@@ -373,5 +373,7 @@ export function helpCommandLines(width: number): Span[][] {
 
 /** /status: a dim label column and its value, freehand's grid. */
 export function statusInfoLines(rows: Array<[string, string]>): Span[][] {
-  return rows.map(([label, value]) => [{ text: padText(label, 12), dim: true }, { text: value }])
+  const widest = Math.max(12, ...rows.map(([label]) => cellWidth(label)))
+  const labelWidth = widest + 2
+  return rows.map(([label, value]) => [{ text: padText(label, labelWidth), dim: true }, { text: value }])
 }
