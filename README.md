@@ -10,7 +10,7 @@ Requirements:
 
 - **Node.js ≥ 24** (built and tested on Node 24/26).
 - A working **`dsh`** installation on `PATH` (tested against `@deepseek-ai/dsh` 0.3.0-rc.4 and 0.3.0-rc.5), with `DSH_HOME` defaulting to `~/.dsh`.
-- A dsh **profile** to attach to. Built-in targets: `flare` (default), `dsh-tui` (base-only fallback), `freehand`.
+- A dsh **profile** to attach to. Built-in targets: `dsh-tui` (default, base-only), `flare`, `freehand`.
 
 ```sh
 npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
@@ -18,13 +18,13 @@ npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
 pnpm install && pnpm build && npm link
 ```
 
-The default target is `flare`. If `~/.dsh/profiles/flare` does not exist, `dsh-tui` reports which profile is missing; use `--target dsh-tui` (base-only) or `--profile <name>` for another existing profile.
+The default target is `dsh-tui`. If `~/.dsh/profiles/dsh-tui` does not exist, `dsh-tui` reports which profile is missing; use `--target flare` or `--profile <name>` for another existing profile.
 
 ## Use
 
 ```sh
-dsh-tui                           # TUI on the default target (flare)
-dsh-tui --target dsh-tui          # base-only profile
+dsh-tui                           # TUI on the default target (dsh-tui)
+dsh-tui --target flare            # another built-in target
 dsh-tui --target freehand         # another built-in target
 dsh-tui --profile web             # ad-hoc target for any dsh profile
 dsh-tui -c                        # continue the most recent session in this directory
@@ -64,7 +64,7 @@ Keys: `Enter` send, `Alt+Enter`/`Ctrl+J` newline, `↑↓` history, `Ctrl+O` exp
 
 ## Targets and config
 
-Built-in targets map a name to a dsh profile: `flare` (default), `dsh-tui`, `freehand`. User config at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) extends or overrides them:
+Built-in targets map a name to a dsh profile: `dsh-tui` (default), `flare`, `freehand`. User config at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) extends or overrides them:
 
 ```toml
 [targets.flare]

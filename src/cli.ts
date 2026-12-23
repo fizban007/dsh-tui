@@ -18,7 +18,7 @@ Usage:
   dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
 
 Options:
-  --target <name>     configured target (default: flare; built-in: flare, dsh-tui, freehand)
+  --target <name>     configured target (default: dsh-tui; built-in: dsh-tui, flare, freehand)
   --profile <name>    use this dsh profile directly (ad-hoc target)
   --provider <name>   override provider route
   --model <name>      override model

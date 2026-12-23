@@ -9,8 +9,8 @@ describe('targets', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
     const targets = loadTargets(env)
     expect(Object.keys(targets).sort()).toEqual(['dsh-tui', 'flare', 'freehand'])
-    expect(resolveTarget({}, env)).toMatchObject({ name: 'flare', profile: 'flare', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
-    expect(resolveTarget({ target: 'dsh-tui' }, env)).toMatchObject({ profile: 'dsh-tui' })
+    expect(resolveTarget({}, env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
+    expect(resolveTarget({ target: 'flare' }, env)).toMatchObject({ profile: 'flare' })
   })
   it('treats --profile as an ad-hoc target and applies overrides', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
