@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { once } from 'node:events'
-import { rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
 import { redactSecrets, secretValues } from '../core/redact.js'
@@ -16,6 +18,8 @@ export interface ConnectOptions {
   /** Defaults to 'bridge' when a bridge path is supplied, otherwise 'stock'. */
   mode?: ConnectionMode
   bridgePath?: string
+  /** Built progress-preset plugin; derived next to the bridge (or package dist) when omitted. */
+  progressPath?: string
 }
 
 export interface ConnectionExit {
@@ -82,9 +86,16 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const route: ModelRoute = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 
   const mode: ConnectionMode = options.mode ?? (options.bridgePath === undefined ? 'stock' : 'bridge')
-  const overlayOptions: OverlayOptions = mode === 'bridge'
-    ? { mode, ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }) }
-    : { mode }
+  const progressCandidate = options.progressPath
+    ?? (options.bridgePath !== undefined
+      ? join(dirname(options.bridgePath), 'dsh-tui-progress.mjs')
+      : fileURLToPath(new URL('../dsh-tui-progress.mjs', import.meta.url)))
+  const progressPath = existsSync(progressCandidate) ? progressCandidate : undefined
+  const overlayOptions: OverlayOptions = {
+    mode,
+    ...(mode === 'bridge' && options.bridgePath !== undefined ? { bridgePath: options.bridgePath } : {}),
+    ...(progressPath === undefined ? {} : { progressPath }),
+  }
   const overlay = writeOverlay(target, rows, overlayOptions)
   const overlaySummary = summarizeOverlay(rows, overlayOptions)
 

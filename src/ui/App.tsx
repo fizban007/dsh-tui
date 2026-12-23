@@ -289,6 +289,34 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     })
   }
 
+  const openPresetPicker = async (): Promise<void> => {
+    try {
+      const list = await controller.listPresets()
+      const rows: PickerRow[] = list.presets.map(preset => {
+        const display = preset.name !== undefined && preset.name.length > 0 && preset.name !== preset.id
+          ? `${preset.name} (${preset.id})`
+          : preset.id
+        const detail = preset.broken !== undefined
+          ? `broken: ${preset.broken}`
+          : [preset.isDefault ? 'default' : '', preset.description ?? ''].filter(part => part.length > 0).join(' · ')
+        return { label: display, ...(detail.length === 0 ? {} : { detail }), value: preset.id }
+      })
+      if (rows.length === 0) {
+        controller.addInfo([[{ text: 'No agent presets are offered here.', dim: true }]])
+        return
+      }
+      const currentId = list.current ?? state.preset
+      const current = rows.findIndex(row => row.value === currentId)
+      setPicker({
+        action: 'preset', title: 'Agent preset',
+        subtitle: 'tools and prompt for this session · fixed once the first turn starts',
+        rows, index: Math.max(0, current), filter: '', filterable: true,
+      })
+    } catch (error) {
+      controller.addNotice(`preset list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
   const openPermissionPicker = async (): Promise<void> => {
     try {
       const catalog = await controller.permissionCatalog()
@@ -440,6 +468,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       void controller.submit(command, false)
       return
     }
+    if (current.action === 'preset') {
+      setPicker(undefined)
+      try {
+        const preset = await controller.selectPreset(row.value)
+        controller.addInfo([[{ text: `Agent preset: ${preset}` }]])
+      } catch (error) {
+        controller.addNotice(`preset change failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
     setPicker(undefined)
     if (current.action === 'model') {
       let provider = state.route.provider
@@ -497,6 +535,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       case '/resume': await openResumePicker(); break
       case '/sessions': await showSessions(); break
+      case '/preset': await openPresetPicker(); break
       case '/cwd': {
         if (args.length === 0) {
           controller.addInfo([[{ text: `Working directory: ${state.cwd}` }]])

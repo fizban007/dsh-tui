@@ -23,6 +23,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/sessions', about: 'list recent sessions in this directory', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
       { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
+      { name: '/preset', about: 'agent preset for this session (tools and prompt; fixed after the first turn)', group: 'Session', kind: 'local' },
       { name: '/quit', about: 'leave (Ctrl-D also works)', group: 'Session', kind: 'local' },
     ],
   },

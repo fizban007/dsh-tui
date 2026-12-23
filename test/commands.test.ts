@@ -15,6 +15,7 @@ describe('slash commands', () => {
     expect(resolveCommand('/cd')?.name).toBe('/cwd')
     expect(resolveCommand('/resume')?.name).toBe('/resume')
     expect(resolveCommand('/sessions')?.name).toBe('/sessions')
+    expect(resolveCommand('/preset')?.name).toBe('/preset')
     expect(resolveCommand('/nope')).toBeUndefined()
     expect(isNativeCommand('/plan')).toBe(true)
     expect(isNativeCommand('/permission')).toBe(true)

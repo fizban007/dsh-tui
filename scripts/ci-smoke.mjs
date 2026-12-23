@@ -23,8 +23,8 @@ const home = mkdtempSync(join(tmpdir(), 'dsh-tui-smoke-'))
 let failed = false
 try {
   const cases = [
-    { name: 'bridge', args: ['probe', '--profile', 'headless', '--cwd', tmpdir()], expect: ['(profile headless, bridge)', 'bridge:     v1', 'inserted sdk-app-startup, dsh-tui-bridge'] },
-    { name: 'stock', args: ['probe', '--stock', '--profile', 'headless', '--cwd', tmpdir()], expect: ['(profile headless, stock)', 'bridge:     stock SDK server (no extensions)', 'inserted sdk-app-startup, sdk-jsonrpc-server'] },
+    { name: 'bridge', args: ['probe', '--profile', 'headless', '--cwd', tmpdir()], expect: ['(profile headless, bridge)', 'bridge:     v1', 'preset-dsh-tui-progress', 'sdk-app-startup, dsh-tui-bridge'] },
+    { name: 'stock', args: ['probe', '--stock', '--profile', 'headless', '--cwd', tmpdir()], expect: ['(profile headless, stock)', 'bridge:     stock SDK server (no extensions)', 'preset-dsh-tui-progress', 'sdk-app-startup, sdk-jsonrpc-server'] },
   ]
   for (const item of cases) {
     const result = spawnSync(process.execPath, [cli, ...item.args], {

@@ -61,6 +61,20 @@ export interface ModelDetails {
   defaultEffort?: string
 }
 
+export interface PresetInfo {
+  id: string
+  isDefault: boolean
+  name?: string
+  description?: string
+  broken?: string
+}
+
+export interface PresetList {
+  presets: PresetInfo[]
+  defaultId?: string
+  current?: string
+}
+
 export interface QuestionOption { label: string; description?: string }
 
 export interface QuestionItem {
@@ -98,6 +112,7 @@ export interface SessionState {
   cwd: string
   title: string
   route: ModelRoute
+  preset?: string
   status: 'idle' | 'running'
   inFlight: boolean
   items: Item[]
@@ -172,6 +187,11 @@ export class SessionController {
       this.addNotice(`bridge protocol v${bridgeVersion} (dsh-tui expects v${BRIDGE_PROTOCOL_VERSION}) — continuing with feature negotiation`, 'warn')
     }
     if (this.state.bridgeMethods.includes('llm/model')) void this.refreshContextWindow()
+    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
+  }
+
+  private async refreshPreset(): Promise<void> {
+    try { await this.listPresets() } catch { /* presets are optional */ }
   }
 
   private bridgeVersion(): number | undefined {
@@ -262,6 +282,7 @@ export class SessionController {
     const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [] }
     return [
       ['Model', route],
+      ['Preset', state.preset ?? 'default'],
       ['Target', `${state.target} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
       ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted (see /diag)`],
@@ -291,6 +312,7 @@ export class SessionController {
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
       ['Target', `${state.target} (profile ${state.profile})`],
       ['Route', `${state.route.provider}/${state.route.model}${state.route.reasoningEffort === undefined ? '' : ` · effort ${state.route.reasoningEffort}`}`],
+      ['Preset', state.preset ?? 'default'],
       ['Cwd', state.cwd],
       ['Bridge', bridge],
       ['Overlay', `disabled: ${disabled} · inserted: ${inserted}`],
@@ -357,11 +379,12 @@ export class SessionController {
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
       sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      live: emptyLive(), hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined,
+      live: emptyLive(), hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
+    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
   }
 
   async setModel(provider: string, model: string): Promise<ModelRoute> {
@@ -441,6 +464,7 @@ export class SessionController {
     let events: unknown[] = []
     let cwd = this.state.cwd
     let permissionPreset: string | undefined
+    let preset: string | undefined
     let replayError: string | undefined
     try {
       const dir = await this.connection.client.request('session/working-directory/get', { sessionId }) as { cwd?: unknown }
@@ -457,6 +481,7 @@ export class SessionController {
           events = history.events
           for (const event of events as Array<Record<string, any>>) {
             if (event?.type === 'permission/preset' && typeof event.data?.preset === 'string') permissionPreset = event.data.preset
+            if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') preset = event.data.agentPreset
           }
         }
       } catch (error) {
@@ -468,7 +493,8 @@ export class SessionController {
     this.stepStartedAt = undefined
     this.set({
       sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(),
-      usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset, stopping: false,
+      usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset,
+      ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
     })
     const items: Item[] = [this.bannerItem(cwd)]
@@ -485,7 +511,45 @@ export class SessionController {
     }
     this.set({ items })
     void this.refreshContextWindow()
+    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
+  }
+
+  async listPresets(): Promise<PresetList> {
+    const raw = await this.connection.client.request('preset/list', { sessionId: this.state.sessionId }) as {
+      presets?: Array<Record<string, unknown>>
+      defaultId?: unknown
+      current?: unknown
+    }
+    const presets: PresetInfo[] = Array.isArray(raw?.presets)
+      ? raw.presets.flatMap(entry => {
+          const id = typeof entry?.id === 'string' ? entry.id : ''
+          if (id.length === 0) return []
+          return [{
+            id,
+            isDefault: entry?.isDefault === true,
+            ...(typeof entry?.name === 'string' && entry.name.length > 0 ? { name: entry.name } : {}),
+            ...(typeof entry?.description === 'string' && entry.description.length > 0 ? { description: entry.description } : {}),
+            ...(typeof entry?.broken === 'string' && entry.broken.length > 0 ? { broken: entry.broken } : {}),
+          }]
+        })
+      : []
+    const list: PresetList = {
+      presets,
+      ...(typeof raw?.defaultId === 'string' && raw.defaultId.length > 0 ? { defaultId: raw.defaultId } : {}),
+      ...(typeof raw?.current === 'string' && raw.current.length > 0 ? { current: raw.current } : {}),
+    }
+    if (list.current !== undefined) this.set({ preset: list.current })
+    return list
+  }
+
+  async selectPreset(id: string): Promise<string> {
+    const result = await this.connection.client.request('preset/select', {
+      sessionId: this.state.sessionId, preset: id,
+    }) as { preset?: unknown }
+    const preset = typeof result?.preset === 'string' && result.preset.length > 0 ? result.preset : id
+    this.set({ preset })
+    return preset
   }
 
   async permissionCatalog(): Promise<{ options: Array<{ value: string; name: string; description?: string }>; defaultPreset?: string }> {
@@ -665,6 +729,10 @@ export class SessionController {
       }
       case 'permission/preset': {
         if (typeof data.preset === 'string' && data.preset.length > 0) this.set({ permissionPreset: data.preset })
+        break
+      }
+      case 'agent-preset/selected': {
+        if (typeof data.agentPreset === 'string' && data.agentPreset.length > 0) this.set({ preset: data.agentPreset })
         break
       }
       case 'command/done': {

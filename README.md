@@ -53,7 +53,7 @@ dsh-tui --target freehand --cwd ~/src/project --resume <session-id>
 Typed commands (also listed by `/` menu and `/help`):
 
 - **Conversation:** `/copy`, `/thinking`
-- **Session:** `/new`, `/resume`, `/sessions`, `/status`, `/cwd` (alias `/cd`), `/quit`
+- **Session:** `/new`, `/resume`, `/sessions`, `/status`, `/cwd` (alias `/cd`), `/preset`, `/quit`
 - **Model:** `/model`, `/effort`
 - **Setup:** `/mouse`, `/diag`, `/help`
 - **dsh native:** `/compact`, `/permission` (bare opens a preset picker; `/permission <preset>` switches), `/plan`, `/goal`
@@ -96,7 +96,8 @@ Environment variables:
 ## Features
 
 - target config and validation, profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
-- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list` (titles/previews/updatedAt), `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, `permission/catalog`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`); stock-server mode degrades explicitly;
+- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list` (titles/previews/updatedAt), `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, `permission/catalog`, `preset/list`, `preset/select`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`); stock-server mode degrades explicitly;
+- agent presets: `/preset` picks the preset for a blank session (fixed once the first turn starts; `/new` to choose another) and `/status` shows it. For profiles without their own presets (flare, dsh-tui, freehand) the overlay installs the custom `dsh-tui-progress` preset ("Progress updates"): freehand's progress-update prompt block mounted as a scoped `systemPrompt` section so the agent narrates what it is doing around tool calls. Profiles that already define presets (e.g. `web`) keep their own roster and default;
 - freehand's interface, ported verbatim: **fullscreen by default** (alternate screen, scrollable transcript viewport, transcript dumped to scrollback on exit) or `--inline`; its palette, dsh wordmark welcome banner with the active target, banded `›` user turns, ` ├─ ` / ` │` / `╰─ ✓ Worked for …` thread, ` ◇ Thinking...` folded reasoning, activity line, ` ❯ ` menu, paged shortcut grid, pickers, folded tool/command summaries, shaded diffs;
 - flare-code-style footer: ` DSH  / <target> ` badge, model + `· effort`, repo name, braille `Working… Ns · Esc abort`, and telemetry (`tok/s` over the active model step and held at the last step's rate during tool waits, `context pct% prompt/window` counting `inputTokens + cacheReadTokens`, cache `hit %`);
 - pi-style mouse: click to fold/expand thinking, tools and shell groups, drag selection with copy-on-release, word/line multi-click, wheel scroll, picker/menu clicks, `/mouse` toggle;
@@ -106,7 +107,7 @@ Environment variables:
 
 ## How it attaches to a profile
 
-For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the profile's app runner rows (keeping startup providers that other rows inject), disables an empty `agent-preset-registry` when the profile defines no presets, and inserts the SDK startup provider plus the bridge plugin by `file://` URL (or the stock SDK server with `--stock`). The profile itself is never modified.
+For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the profile's app runner rows (keeping startup providers that other rows inject), inserts the SDK startup provider plus the bridge plugin by `file://` URL (or the stock SDK server with `--stock`), and on profiles with no `@deepseek-ai/dsh-agent-preset` rows enables `agent-preset-registry` with default `dsh-tui-progress` and inserts the `dsh-tui-progress` preset mounting `dist/dsh-tui-progress.mjs`. The profile itself is never modified.
 
 ## Development
 
@@ -114,7 +115,7 @@ For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the prof
 pnpm install
 pnpm typecheck
 pnpm test
-pnpm build
+pnpm build                     # compiles CLI/bridge and dist/dsh-tui-progress.mjs
 node scripts/ci-smoke.mjs      # real dsh smoke: fresh DSH_HOME + shipped headless profile (bridge + stock)
 ```
 

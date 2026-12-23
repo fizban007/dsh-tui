@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select'] as const
 const NOTIFICATIONS = ['dsh-tui/stream'] as const
 const PROTOCOL_VERSION = 1
 
@@ -79,6 +79,8 @@ class BridgeServer extends BaseServer {
       case 'llm/catalog': return this.modelCatalog(params)
       case 'llm/model': return this.modelInfo(params)
       case 'permission/catalog': return this.permissionCatalog()
+      case 'preset/list': return this.presetList(params)
+      case 'preset/select': return this.presetSelect(params)
       default: return super.handleRequest(method, params)
     }
   }
@@ -283,6 +285,67 @@ class BridgeServer extends BaseServer {
         ...(typeof option.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
       })),
       ...(catalog?.defaultPreset === undefined ? {} : { defaultPreset: String(catalog.defaultPreset) }),
+    }
+  }
+
+  private async presetList(params: any): Promise<any> {
+    const presets = this.service('agentPresets')
+    if (presets === undefined) throw new Error('preset/list needs the agentPresets service in this profile')
+    const defaultId = typeof presets.defaultId === 'string' && presets.defaultId.length > 0 ? String(presets.defaultId) : undefined
+    const roster = typeof presets.remoteExportList === 'function'
+      ? await presets.remoteExportList()
+      : { presets: typeof presets.list === 'function' ? await presets.list() : [] }
+    const entries: Array<{ id: string; isDefault: boolean; name?: string; description?: string; broken?: string }> = []
+    for (const raw of Array.isArray(roster?.presets) ? roster.presets : []) {
+      const id = typeof raw?.id === 'string' ? raw.id : ''
+      if (id.length === 0) continue
+      entries.push({
+        id,
+        isDefault: raw?.isDefault === true || (typeof raw?.isDefault !== 'boolean' && defaultId === id),
+        ...(typeof raw?.name === 'string' && raw.name.length > 0 ? { name: raw.name } : {}),
+        ...(typeof raw?.description === 'string' && raw.description.length > 0 ? { description: raw.description } : {}),
+        ...(typeof raw?.broken === 'string' && raw.broken.length > 0 ? { broken: raw.broken } : {}),
+      })
+    }
+    let current: string | undefined
+    const sessionId = params?.sessionId
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      const record = this.sessionsMap().get(sessionId)
+      if (record !== undefined && typeof presets.presetForSession === 'function') {
+        try {
+          const recorded = presets.presetForSession(record.handle.agent.session)
+          if (typeof recorded === 'string' && recorded.length > 0) current = recorded
+        } catch { /* session without a preset projection */ }
+      }
+    }
+    if (current === undefined) current = defaultId
+    return {
+      presets: entries,
+      ...(defaultId === undefined ? {} : { defaultId }),
+      ...(current === undefined ? {} : { current }),
+    }
+  }
+
+  private async presetSelect(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    const preset = params?.preset
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    if (typeof preset !== 'string' || preset.length === 0) throw new TypeError('preset must be a non-empty string')
+    const presets = this.service('agentPresets')
+    if (presets === undefined || typeof presets.select !== 'function') throw new Error('preset/select needs the agentPresets service in this profile')
+    let record = this.sessionsMap().get(sessionId)
+    if (record === undefined && typeof (this as any).getOrCreateSession === 'function') record = await (this as any).getOrCreateSession(sessionId)
+    if (record === undefined) throw new Error(`unknown session ${sessionId}`)
+    try {
+      const committed = await presets.select(record.handle.agent, preset)
+      return { preset: typeof committed === 'string' && committed.length > 0 ? committed : preset }
+    } catch (error: any) {
+      const code = error?.code ?? error?.data?.code
+      const message = error instanceof Error ? error.message : String(error)
+      if (code === 'agent-preset/locked' || /already started/i.test(message)) {
+        throw new Error('session already started under its current preset — use /new to choose another')
+      }
+      throw error instanceof Error ? error : new Error(message)
     }
   }
 

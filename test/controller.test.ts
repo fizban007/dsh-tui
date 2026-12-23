@@ -252,6 +252,33 @@ describe('SessionController', () => {
     expect(last?.kind === 'notice' ? last.text : '').toContain('dsh child exited unexpectedly (code 1)')
   })
 
+  it('lists and selects agent presets and tracks recorded selections', async () => {
+    const { connection, notify } = fakeConnection({
+      'preset/list': () => ({
+        presets: [
+          { id: 'dsh-tui-progress', name: 'Progress updates', isDefault: true, description: 'progress' },
+          { id: 'plain', isDefault: false },
+        ],
+        defaultId: 'dsh-tui-progress',
+        current: 'dsh-tui-progress',
+      }),
+      'preset/select': params => ({ preset: params.preset }),
+    })
+    ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['preset/list', 'preset/select'] } }
+    const controller = new SessionController(connection)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(controller.getSnapshot().preset).toBe('dsh-tui-progress')
+    const list = await controller.listPresets()
+    expect(list.presets.map(preset => preset.id)).toEqual(['dsh-tui-progress', 'plain'])
+    expect(list.presets[0]).toMatchObject({ name: 'Progress updates', isDefault: true })
+    expect(await controller.selectPreset('plain')).toBe('plain')
+    expect(controller.getSnapshot().preset).toBe('plain')
+    expect(Object.fromEntries(controller.statusRows()).Preset).toBe('plain')
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'agent-preset/selected', data: { agentPreset: 'other' } } })
+    expect(controller.getSnapshot().preset).toBe('other')
+  })
+
   it('collects user-question answers as structured questions and answers', async () => {
     const { connection, request } = fakeConnection()
     const controller = new SessionController(connection)

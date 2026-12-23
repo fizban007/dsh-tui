@@ -244,7 +244,7 @@ export function helpGridLines(p: Palette, width: number, rows: number, page: num
 export interface PickerRow { label: string; detail?: string; value: string }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset'
   title: string
   subtitle?: string
   rows: PickerRow[]
