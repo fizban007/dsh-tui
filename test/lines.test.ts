@@ -240,14 +240,16 @@ describe('log grammar', () => {
     expect(lines.every(line => line.startsWith('  ') && line.length <= 40)).toBe(true)
     expect(lines.map(line => line.slice(2)).join('')).toBe('x'.repeat(90))
   })
-  it('draws the freehand welcome banner with the logo', () => {
+  it('draws the welcome banner with the dsh wordmark', () => {
     const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
     expect(text).toContain('dsh-tui')
     expect(text).toContain('Give the model a freehand!')
     expect(text).toContain('target flare')
     expect(text).toContain('local-model · high · flare')
-    expect(text).toContain('⢰⠋⢳')
+    expect(text).toContain('██████╗')
+    expect(text).toContain('╚══════╝')
+    expect(text).not.toContain('⢰⠋⢳')
     const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('target fast · profile flare')
   })

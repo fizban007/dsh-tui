@@ -1,4 +1,4 @@
-/** Freehand's palette, colour math, logo, and sizes — ported verbatim from freehand/style.py, meter.py, brand.py. */
+/** Freehand's palette, colour math, and sizes, with a dsh wordmark in place of freehand's braille f. */
 export type ThemeName = 'dark' | 'light'
 
 export interface Palette {
@@ -123,25 +123,16 @@ export function shimmerColors(n: number, secs: number, p: Palette): string[] {
   return out
 }
 
-/** The logo's script f drawn as braille strokes, and how far each cell sits along the ribbon. */
+/** The dsh wordmark in ANSI-shadow block strokes (replaces freehand's braille script f). */
 export const LOGO_MARK = [
-  '   ⢰⠋⢳',
-  '   ⢸ ⡼',
-  '   ⣼⠞⠁',
-  '⣠⠴⠚⣇⣠⠤⠖⠒⠂',
-  ' ⡴⢋⡇',
-  ' ⢧⡼',
-]
-export const LOGO_ALONG = [
-  '   eca',
-  '   g 7',
-  '   i55',
-  '123wwxyzz',
-  ' tvv',
-  ' ro',
+  '██████╗ ███████╗██╗  ██╗',
+  '██╔══██╗██╔════╝██║  ██║',
+  '██║  ██║███████╗███████║',
+  '██║  ██║╚════██║██╔══██║',
+  '██████╔╝███████║██║  ██║',
+  '╚═════╝ ╚══════╝╚═╝  ╚═╝',
 ]
 export const LOGO_WIDTH = Math.max(...LOGO_MARK.map(row => [...row].length))
-const LOGO_SCALE = '0123456789abcdefghijklmnopqrstuvwxyz'
 export const BRAND_NAME = 'dsh-tui'
 export const BRAND_SLOGAN = 'Give the model a freehand!'
 
@@ -149,12 +140,14 @@ export interface LogoCell { ch: string; color?: string }
 
 export function logoRows(p: Palette): LogoCell[][] {
   const stops = spectrum(p)
+  const rowSpan = Math.max(1, LOGO_MARK.length - 1)
   return LOGO_MARK.map((row, rowIndex) => {
     const cells: LogoCell[] = []
-    const along = LOGO_ALONG[rowIndex] ?? ''
     ;[...row].forEach((ch, index) => {
-      const at = LOGO_SCALE.indexOf(along[index] ?? ' ')
-      cells.push(ch === ' ' || at < 0 ? { ch } : { ch, color: ramp(stops, at / (LOGO_SCALE.length - 1)) })
+      if (ch === ' ') { cells.push({ ch }); return }
+      // Spectrum flows across the wordmark with a slight downward drift (freehand's ribbon feel).
+      const t = 0.88 * (index / Math.max(1, LOGO_WIDTH - 1)) + 0.12 * (rowIndex / rowSpan)
+      cells.push({ ch, color: ramp(stops, Math.min(1, t)) })
     })
     for (let i = [...row].length; i < LOGO_WIDTH; i++) cells.push({ ch: ' ' })
     return cells
