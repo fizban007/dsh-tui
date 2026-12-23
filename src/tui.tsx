@@ -81,7 +81,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const app = render(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
-  }), { exitOnCtrlC: false })
+  }), { exitOnCtrlC: false, kittyKeyboard: { mode: 'auto', flags: ['disambiguateEscapeCodes'] } })
   try {
     await app.waitUntilExit()
   } finally {
