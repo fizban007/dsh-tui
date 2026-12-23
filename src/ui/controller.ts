@@ -40,6 +40,17 @@ export interface PendingApproval {
   resolve: (result: { outcome: ApprovalOutcome }) => void
 }
 
+/** Live progress reported by a running flare scout/audit/modify worker. */
+export interface WorkerProgress {
+  kind: string
+  phase: string
+  round: number
+  tool?: string
+  summary?: string
+  message?: string
+  steps: string[]
+}
+
 export interface CatalogModel {
   provider: string
   id: string
@@ -117,6 +128,8 @@ export interface SessionState {
   inFlight: boolean
   items: Item[]
   live: LiveState
+  /** Parent tool-call id -> latest progress from its running flare worker. */
+  workerProgress?: Record<string, WorkerProgress>
   hint: string
   usage?: Usage
   pendingApproval?: PendingApproval
@@ -172,6 +185,7 @@ export class SessionController {
       inFlight: false,
       items: [this.bannerItem()],
       live: emptyLive(),
+      workerProgress: {},
       hint: '',
       thinking: 'titles',
       bridgeMethods: capabilities?.dshTui?.methods ?? [],
@@ -204,7 +218,7 @@ export class SessionController {
     if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
     this.stepStartedAt = undefined
     this.set({
-      status: 'idle', inFlight: false, stopping: false, live: emptyLive(),
+      status: 'idle', inFlight: false, stopping: false, live: emptyLive(), workerProgress: {},
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
     })
     const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
@@ -241,6 +255,46 @@ export class SessionController {
 
   private append(item: Item): void {
     this.set({ items: [...this.state.items, item] })
+  }
+
+  private clearWorkerProgress(callId: string): void {
+    if (callId.length === 0 || this.state.workerProgress?.[callId] === undefined) return
+    const next = { ...(this.state.workerProgress ?? {}) }
+    delete next[callId]
+    this.set({ workerProgress: next })
+  }
+
+  private onWorkerProgress(p: Record<string, any>): void {
+    const callId = typeof p.callId === 'string' ? p.callId : ''
+    if (callId.length === 0) return
+    const phase = typeof p.phase === 'string' ? p.phase : ''
+    const kind = typeof p.kind === 'string' ? p.kind : 'worker'
+    const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
+    const previous = this.state.workerProgress?.[callId]
+    const steps = previous === undefined ? [] : [...previous.steps]
+    let step: string | undefined
+    if (phase === 'tool') {
+      const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
+      const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
+      step = summary.length > 0 ? `${tool} ${summary}` : tool
+    } else if (phase === 'nudge') {
+      const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
+      step = message.length > 0 ? `nudge: ${message}` : 'nudge'
+    } else if (phase === 'round') {
+      step = `round ${round}`
+    }
+    if (step !== undefined && step.length > 0) {
+      const clipped = step.length > 120 ? `${step.slice(0, 119)}…` : step
+      if (steps[steps.length - 1] !== clipped) steps.push(clipped)
+      while (steps.length > 4) steps.shift()
+    }
+    const next: WorkerProgress = {
+      kind, phase, round, steps,
+      ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
+      ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
+      ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
+    }
+    this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
   }
 
   addNotice(text: string, style: 'dim' | 'warn' | 'err' = 'dim'): void {
@@ -379,7 +433,7 @@ export class SessionController {
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
       sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      live: emptyLive(), hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+      live: emptyLive(), workerProgress: {}, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
@@ -492,7 +546,7 @@ export class SessionController {
     const title = replayed.title ?? ''
     this.stepStartedAt = undefined
     this.set({
-      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(),
+      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), workerProgress: {},
       usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
@@ -637,6 +691,10 @@ export class SessionController {
       if (p.sessionId === this.state.sessionId) this.onStream((p.chunk ?? {}) as Record<string, any>)
       return
     }
+    if (method === 'dsh-tui/worker-progress') {
+      if (p.sessionId === this.state.sessionId) this.onWorkerProgress(p)
+      return
+    }
     if (method === 'session.event') {
       if (p.sessionId === this.state.sessionId) this.onEvent((p.event ?? {}) as Record<string, any>)
       return
@@ -651,7 +709,7 @@ export class SessionController {
       } else {
         this.stepStartedAt = undefined
         this.set({
-          status: 'idle', inFlight: false, live: emptyLive(), stopping: false,
+          status: 'idle', inFlight: false, live: emptyLive(), stopping: false, workerProgress: {},
           runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
         })
       }
@@ -807,6 +865,7 @@ export class SessionController {
         const failed = data.error !== undefined || message.isError === true || (flare !== undefined && !flare.success)
         const diffs = diffsFromMeta(data.meta)
         const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
+        this.clearWorkerProgress(callId)
         this.append({
           id: this.nextId++, kind: 'tool-result', callId, name,
           status: failed ? 'error' : 'ok',
@@ -831,6 +890,7 @@ export class SessionController {
             ...(why === undefined || why.length === 0 ? {} : { reason: why }),
             ...(durationMs === undefined ? {} : { durationMs }),
           }],
+          workerProgress: {},
         })
         break
       }

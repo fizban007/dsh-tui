@@ -375,6 +375,25 @@ describe('flare worker tools', () => {
   })
 })
 
+describe('flare worker live progress', () => {
+  it('shows the latest step on the folded summary and recent steps when expanded', () => {
+    const items: Item[] = [{ id: 1, kind: 'tool-call', callId: 'w1', name: 'modify', args: '{"task":"Fix it"}', startedAt: 0 }]
+    const state = stateWith(items, {
+      workerProgress: {
+        w1: { kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/a.ts', steps: ['round 2', 'read src/a.ts', 'edit src/a.ts'] },
+      },
+    })
+    const folded = textOf(buildLogLines(state, 100, false, p))
+    expect(folded[0]).toContain(' ├─ Modifying 1 task… · edit src/a.ts')
+    const openLines = buildLogLines(state, 100, false, p, { tools: new Map([['w1', true]]) })
+    const open = textOf(openLines)
+    expect(open.some(line => line.includes('↳ round 2'))).toBe(true)
+    expect(open.some(line => line.includes('↳ read src/a.ts'))).toBe(true)
+    expect(open.some(line => line.includes('↳ edit src/a.ts'))).toBe(true)
+    expect(openLines.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
+  })
+})
+
 describe('viewport slicing', () => {
   const lines: RenderedLine[] = Array.from({ length: 20 }, (_, i) => ({ spans: [{ text: `line ${i}` }] }))
   it('follows the tail when anchor is null', () => {

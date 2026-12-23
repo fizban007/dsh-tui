@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select'] as const
-const NOTIFICATIONS = ['dsh-tui/stream'] as const
+const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress'] as const
 const PROTOCOL_VERSION = 1
 
 function findDshRoot(): string {
@@ -87,6 +87,14 @@ class BridgeServer extends BaseServer {
 
   private sessionsMap(): Map<string, any> {
     return (this as any).sessions as Map<string, any>
+  }
+
+  /** Subscribe to the local flare provider's worker progress, when that provider is loaded. */
+  subscribeWorkerProgress(listener: (event: unknown) => void): () => void {
+    const flare = this.service('flare')
+    if (flare === undefined || typeof flare.onWorkerProgress !== 'function') return () => {}
+    const dispose = flare.onWorkerProgress(listener)
+    return typeof dispose === 'function' ? dispose : () => {}
   }
 
   /** Resolve a Cordis service without tripping its inject guard when the service is absent. */
@@ -415,6 +423,14 @@ export function apply(ctx: any, config: any = {}): void {
     })()
   }
   ctx.on('llm/stream', tap)
+
+  // Flare scout/audit/modify worker progress: relay the provider's live round/tool updates.
+  const stopWorkerProgress = server.subscribeWorkerProgress((event: any) => {
+    if (event === null || typeof event !== 'object') return
+    if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
+    try { transport.notify('dsh-tui/worker-progress', event) } catch { /* transport closed */ }
+  })
+  ctx.effect(() => stopWorkerProgress, 'dsh-tui.worker-progress')
 
   ctx.effect(() => {
     transport.start()

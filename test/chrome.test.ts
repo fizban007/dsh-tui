@@ -178,6 +178,15 @@ describe('activity (freehand activity line)', () => {
     expect(out[1]).toContain('↓ 10 tokens')
     expect(out[2]).toBe('')
   })
+  it('shows flare worker progress in the activity line', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    const state = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: { w: { kind: 'scout', phase: 'tool', round: 2, tool: 'read', summary: 'a.ts:1-2', steps: ['round 2', 'read a.ts:1-2'] } },
+    })
+    const out = text(activityLines(state, p, 100, Date.now()))
+    expect(out[1]).toContain('Scouting · read a.ts:1-2')
+  })
   it('shows the running bash command with its clock', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }]
     const out = text(activityLines(stateWith({ status: 'running', inFlight: true, items }), p, 100, Date.now()))

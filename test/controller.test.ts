@@ -84,6 +84,24 @@ describe('SessionController', () => {
     expect(edited).toMatchObject({ name: 'edit', status: 'ok', diffs: [{ path: '/tmp/a.txt', oldText: 'a', newText: 'b' }] })
   })
 
+  it('tracks flare worker progress per call and clears it when the result arrives', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'w1', name: 'scout', arguments: '{"question":"q"}' } } })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'start', round: 0 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'a.ts:1-2' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1, message: 'Redundant read' })
+    notify('dsh-tui/worker-progress', { sessionId: 'other', callId: 'w1', kind: 'scout', phase: 'tool', round: 2, tool: 'shell', summary: 'ls' })
+    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
+      kind: 'scout', phase: 'nudge', round: 1,
+      steps: ['round 1', 'read a.ts:1-2', 'nudge: Redundant read'],
+    })
+    notify('session.event', { sessionId, event: { type: 'tool/result', data: { message: { toolCallId: 'w1', content: [{ type: 'text', text: 'success: true\nSummary: ok' }] } } } })
+    expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
+  })
+
   it('shows a dim notice when the harness compacts the context', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

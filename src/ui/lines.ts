@@ -3,7 +3,7 @@ import { diffCounts, diffLines, flareWorkerResult, parseArgs, toolArgSummary, ty
 import {
   BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState } from './controller.js'
+import type { Item, SessionState, WorkerProgress } from './controller.js'
 
 export interface Span {
   text: string
@@ -740,7 +740,7 @@ function statusTextFor(result: Extract<Item, { kind: 'tool-result' }>, flare: Fl
   return statusText(result)
 }
 
-type ToolEntry = { call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }> }
+type ToolEntry = { call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }>; progress?: WorkerProgress }
 
 function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
   const { width } = ctx
@@ -773,7 +773,15 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
           out.push(...gutter([{ text: ' │  ', color: 'rule' }], [{ text: `  ${extra}` }], width))
         }
       }
-      if (result === undefined) return
+      if (result === undefined) {
+        if (!shell && entry.progress !== undefined) {
+          for (const step of entry.progress.steps.slice(-3)) {
+            const rendered = wrapSpans([{ text: ' │    ', color: 'rule' }, { text: `↳ ${step}`, dim: true }], width)
+            rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │    ', color: 'rule' }, ...row.spans] }))
+          }
+        }
+        return
+      }
       if (!shell && flare !== undefined) {
         out.push(...flareResultLines(flare, width, bad, target))
         if (result.diffs !== undefined) {
@@ -802,6 +810,9 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
     : toolSummarySpans(entries.map(entry => entry.call.name), running)
   if (failed.length > 0) summary.push({ text: ` · ${failed.length} failed`, color: 'err' })
   if (!shell) {
+    const latestProgress = [...entries].reverse().find(entry => entry.result === undefined && entry.progress !== undefined)?.progress
+    const lastStep = latestProgress?.steps[latestProgress.steps.length - 1]
+    if (lastStep !== undefined) summary.push({ text: ` · ${lastStep}`, dim: true })
     let added = 0
     let removed = 0
     for (const entry of entries) {
@@ -947,7 +958,8 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
           if (next === undefined) break
           if (next.kind === 'tool-call' && (next.name === 'bash') === shell) {
             const result = results.get(next.callId)
-            entries.push({ call: next, ...(result === undefined ? {} : { result }) })
+            const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
+            entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
             if (result !== undefined) consumed.add(result.id)
             j++
             continue

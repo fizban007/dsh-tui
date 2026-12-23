@@ -42,11 +42,16 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   const now = nowMs / 1000
   const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
   const tool = runningTool(state)
+  const worker = tool === undefined ? undefined : state.workerProgress?.[tool.callId]
   const liveTitle = state.live.reasoning.length > 0 && state.live.text.length === 0 ? reasoningTitle(state.live.reasoning).title : ''
   let doing = 'Thinking'
   if (state.stopping) doing = 'Stopping'
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
-  else if (liveTitle.length > 0) doing = liveTitle
+  else if (worker !== undefined) {
+    const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
+    const last = worker.steps[worker.steps.length - 1]
+    doing = last === undefined ? verb : `${verb} · ${last}`
+  } else if (liveTitle.length > 0) doing = liveTitle
   else if (state.live.text.length > 0) doing = 'Writing'
   const parts: string[] = []
   if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
