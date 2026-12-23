@@ -2,11 +2,13 @@
 
 A small, freehand-shaped terminal UI for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) that attaches to whichever dsh profiles you point it at.
 
-The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0 and M1 are implemented:**
+The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M2 are implemented:**
 
 - target config (`dsh-tui`, `freehand`, `flare` built in), profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
-- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list`, `session/set-config`, `session/history`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
-- an Ink conversation loop: transcript, streaming reasoning/text, tool call lines with output, approval prompt (`y`/`n`/Esc), `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, footer with route/status/tokens/session id.
+- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list`, `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
+- freehand-shaped Ink UI: scrollback transcript (`<Static>`) with thread markers, Markdown-lite replies, tool cards with output tails and line diffs, streaming reasoning/text, approval prompt (`y`/`n`/Esc);
+- slash menu and commands: `/help`, `/new`, `/status`, `/model`, `/effort` (pickers), `/copy`, `/thinking`, `/quit`, aliases, with `/compact`, `/permission`, `/plan`, `/goal` routed to dsh;
+- cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, resize handling, footer with route/effort/status/tokens/context/session.
 
 ## Use
 
