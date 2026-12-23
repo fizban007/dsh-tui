@@ -15,6 +15,8 @@ export interface TuiOptions {
   fullscreen?: boolean
   continueSession?: boolean
   resumeSessionId?: string
+  /** Open the resume picker on mount (`--resume` without an id). */
+  resumePicker?: boolean
 }
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h'
@@ -68,7 +70,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const onSignal = (): void => { leaveAltScreen(); process.exit(1) }
   process.once('SIGTERM', onSignal)
   process.once('SIGHUP', onSignal)
-  const app = render(React.createElement(App, { controller, targetName: options.target.name, fullscreen }), { exitOnCtrlC: false })
+  const app = render(React.createElement(App, {
+    controller, targetName: options.target.name, fullscreen,
+    startResumePicker: options.resumePicker === true,
+  }), { exitOnCtrlC: false })
   try {
     await app.waitUntilExit()
   } finally {

@@ -30,7 +30,7 @@ Options:
   --overlay           print the generated overlay
   --inline            use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue      continue the most recent session in this directory
-  --resume <id>       resume a session by id (or use /resume in the TUI to pick one)
+  --resume [id]       resume a session by id; with no id, open the resume picker
   --help              show this help
 `
 
@@ -52,9 +52,38 @@ function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePa
   return { mode: 'stock' }
 }
 
+/** `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes directly. */
+export function extractResume(argv: string[]): { args: string[]; resumeId?: string; resumePicker: boolean } {
+  const args: string[] = []
+  let resumeId: string | undefined
+  let resumePicker = false
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index] ?? ''
+    if (arg === '--resume') {
+      const next = argv[index + 1]
+      if (next !== undefined && !next.startsWith('-')) {
+        resumeId = next
+        index++
+      } else {
+        resumePicker = true
+      }
+      continue
+    }
+    if (arg.startsWith('--resume=')) {
+      const value = arg.slice('--resume='.length)
+      if (value.length > 0) resumeId = value
+      else resumePicker = true
+      continue
+    }
+    args.push(arg)
+  }
+  return { args, ...(resumeId === undefined ? {} : { resumeId }), resumePicker }
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const resume = extractResume(argv)
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: resume.args,
     allowPositionals: true,
     options: {
       target: { type: 'string' },
@@ -71,7 +100,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       help: { type: 'boolean', default: false },
       inline: { type: 'boolean', default: false },
       continue: { type: 'boolean', short: 'c', default: false },
-      resume: { type: 'string' },
     },
   })
   if (values.help === true) {
@@ -128,8 +156,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       yes: values.yes === true,
     })
   }
-  if (values['continue'] === true && values.resume !== undefined) {
-    console.error('choose either -c/--continue or --resume <id>')
+  if (values['continue'] === true && (resume.resumeId !== undefined || resume.resumePicker)) {
+    console.error('choose either -c/--continue or --resume [id]')
     return 2
   }
   return runTui({
@@ -138,7 +166,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     fullscreen: values.inline !== true,
     ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
     ...(values['continue'] === true ? { continueSession: true } : {}),
-    ...(values.resume === undefined ? {} : { resumeSessionId: values.resume }),
+    ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
+    ...(resume.resumePicker ? { resumePicker: true } : {}),
   })
 }
 

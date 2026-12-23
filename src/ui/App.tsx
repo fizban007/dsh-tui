@@ -126,7 +126,12 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
   }
 }
 
-export function App({ controller, targetName, fullscreen }: { controller: SessionController; targetName: string; fullscreen: boolean }): React.ReactElement {
+export function App({ controller, targetName, fullscreen, startResumePicker = false }: {
+  controller: SessionController
+  targetName: string
+  fullscreen: boolean
+  startResumePicker?: boolean
+}): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   const [, setTick] = useState(0)
   const [dims, setDims] = useState({ cols: 100, rows: 30 })
@@ -329,6 +334,11 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
     }
   }
+
+  useEffect(() => {
+    if (startResumePicker) void openResumePicker()
+    // only on mount: the CLI asked for the picker before any session is active
+  }, [])
 
   const showSessions = async (): Promise<void> => {
     try {

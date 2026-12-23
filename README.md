@@ -8,7 +8,7 @@ The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M3 ar
 - bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list` (titles/previews/updatedAt), `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, `permission/catalog`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
 - freehand's own interface, ported verbatim: **fullscreen by default** (alternate screen, scrollable transcript viewport with `PgUp`/`PgDn` and `Home`/`End`, transcript dumped to scrollback on exit) or `--inline` (`<Static>`); its palette, braille-f banner (with the active target), banded `›` user turns, ` ├─ ` / ` │` / `╰─ ✓ Worked for …` thread, ` ◇ ` reasoning titles, ` ● Doing…` shimmer activity line, ` ┆` and `─` rules, `› ` input with its placeholders, ` ❯ ` menu, paged shortcut grid, picker body, bash run summaries, shaded diffs and `context ━━… %` footer;
 - slash menu and commands: `/help`, `/new`, `/resume` (session picker), `/sessions`, `/status`, `/cwd` (alias `/cd`), `/model`, `/effort`, `/permission` (preset picker), `/copy`, `/thinking`, `/quit`, aliases; `/compact`, `/permission <preset>`, `/plan`, `/goal` route natively through dsh and their `command/done` results appear in the transcript;
-- sessions: `-c/--continue` and `--resume <id>` startup flags, session switching in one connection, titles from `session/title` or the first prompt, and replay of the last 40 turns on resume (injected system reminders filtered; hidden earlier turns noted);
+- sessions: `-c/--continue` and `--resume [id]` startup flags (`--resume` without an id opens the picker), session switching in one connection, titles from `session/title` or the first prompt, and replay of the last 40 turns on resume (injected system reminders filtered; hidden earlier turns noted);
 - modals: tool approvals and `ask_user_question` (single-select, multi-select, typed answers; sequential multiple questions; Esc dismisses) with structured answers sent back to dsh;
 - cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, `Ctrl+K` kill-to-end-of-line, resize handling;
 - flare-code-style footer: ` DSH  / <target> ` badge naming the active target, model + `· effort`, repo name, braille `Working… Ns · Esc abort`, and telemetry (`tok/s` measured over the active model step and held at the last step's rate during tool waits, `context pct% prompt/window` counting `inputTokens + cacheReadTokens`, cache `hit %`) — no progress bar;
@@ -26,10 +26,11 @@ node dist/cli.js raw --target flare "hi"  # one prompt, raw notifications
 node dist/cli.js --profile web            # ad-hoc target for any dsh profile
 node dist/cli.js -c                       # continue the most recent session in this directory
 node dist/cli.js --resume <session-id>    # resume a specific session (replays its history)
+node dist/cli.js --resume                 # open the resume picker on startup
 pnpm test
 ```
 
-Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume <id>`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
+Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume [id]` (no id opens the picker), `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
 
 Targets live in `~/.config/dsh-tui/config.toml`:
 
