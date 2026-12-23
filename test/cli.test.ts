@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest'
-import { extractResume } from '../src/cli.js'
+import { describe, expect, it, vi } from 'vitest'
+import { extractResume, main } from '../src/cli.js'
 
 describe('--resume argument parsing', () => {
   it('treats a bare --resume as a picker request', () => {
     expect(extractResume(['--resume'])).toEqual({ args: [], resumePicker: true })
-    expect(extractResume(['--resume', '--target', 'flare'])).toEqual({ args: ['--target', 'flare'], resumePicker: true })
+    expect(extractResume(['--resume', '--profile', 'flare'])).toEqual({ args: ['--profile', 'flare'], resumePicker: true })
     expect(extractResume(['--resume='])).toEqual({ args: [], resumePicker: true })
   })
   it('keeps --resume <id> and --resume=<id> as direct session ids', () => {
@@ -12,6 +12,20 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume=abc123'])).toEqual({ args: [], resumeId: 'abc123', resumePicker: false })
   })
   it('leaves other arguments untouched', () => {
-    expect(extractResume(['-c', '--target', 'flare'])).toEqual({ args: ['-c', '--target', 'flare'], resumePicker: false })
+    expect(extractResume(['-c', '--profile', 'flare'])).toEqual({ args: ['-c', '--profile', 'flare'], resumePicker: false })
+  })
+})
+
+describe('CLI help', () => {
+  it('advertises -p/--profile and not --target', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(await main(['--help'])).toBe(0)
+      const help = log.mock.calls.flat().join('\n')
+      expect(help).toContain('-p, --profile <name>')
+      expect(help).not.toContain('--target')
+    } finally {
+      log.mockRestore()
+    }
   })
 })

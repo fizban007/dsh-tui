@@ -18,22 +18,21 @@ Usage:
   dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
 
 Options:
-  --target <name>     configured target (default: dsh-tui; built-in: dsh-tui, flare, freehand)
-  --profile <name>    use this dsh profile directly (ad-hoc target)
-  --provider <name>   override provider route
-  --model <name>      override model
-  --effort <name>     override reasoning effort
-  --cwd <dir>         workspace directory (default: current directory)
-  --dsh-home <dir>    DSH_HOME for the child (default: $DSH_HOME or ~/.dsh)
-  --stock             use the stock sdk-jsonrpc-server instead of the dsh-tui bridge
-  --json              machine-readable output
-  --yes               answer approval requests with allowed-once in raw mode
-  --overlay           print the generated overlay
-  --inline            use the inline scrollback UI instead of the fullscreen TUI
-  -c, --continue      continue the most recent session in this directory
-  --resume [id]       resume a session by id; with no id, open the resume picker
-  -V, --version       print the version
-  --help              show this help
+  -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare, freehand)
+  --provider <name>     override provider route
+  --model <name>        override model
+  --effort <name>       override reasoning effort
+  --cwd <dir>           workspace directory (default: current directory)
+  --dsh-home <dir>      DSH_HOME for the child (default: $DSH_HOME or ~/.dsh)
+  --stock               use the stock sdk-jsonrpc-server instead of the dsh-tui bridge
+  --json                machine-readable output
+  --yes                 answer approval requests with allowed-once in raw mode
+  --overlay             print the generated overlay
+  --inline              use the inline scrollback UI instead of the fullscreen TUI
+  -c, --continue        continue the most recent session in this directory
+  --resume [id]         resume a session by id; with no id, open the resume picker
+  -V, --version         print the version
+  --help                show this help
 `
 
 function packageRoot(): string {
@@ -90,8 +89,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     args: resume.args,
     allowPositionals: true,
     options: {
-      target: { type: 'string' },
-      profile: { type: 'string' },
+      profile: { type: 'string', short: 'p' },
       provider: { type: 'string' },
       model: { type: 'string' },
       effort: { type: 'string' },
@@ -127,7 +125,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   let target
   try {
     target = resolveTarget({
-      ...(values.target === undefined ? {} : { target: values.target }),
       ...(values.profile === undefined ? {} : { profile: values.profile }),
       ...(values.provider === undefined ? {} : { provider: values.provider }),
       ...(values.model === undefined ? {} : { model: values.model }),

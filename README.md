@@ -18,32 +18,32 @@ npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
 pnpm install && pnpm build && npm link
 ```
 
-The default target is `dsh-tui`. If `~/.dsh/profiles/dsh-tui` does not exist, `dsh-tui` reports which profile is missing; use `--target flare` or `--profile <name>` for another existing profile.
+The default target is `dsh-tui`. If `~/.dsh/profiles/dsh-tui` does not exist, `dsh-tui` reports which profile is missing; pick another with `-p flare` / `--profile <name>`. `--profile` (short `-p`) selects a configured target when its name matches one, otherwise it is an ad-hoc target for that dsh profile.
 
 ## Use
 
 ```sh
 dsh-tui                           # TUI on the default target (dsh-tui)
-dsh-tui --target flare            # another built-in target
-dsh-tui --target freehand         # another built-in target
-dsh-tui --profile web             # ad-hoc target for any dsh profile
+dsh-tui --profile flare           # another built-in target
+dsh-tui -p freehand               # short form
+dsh-tui -p web                    # ad-hoc target for any dsh profile
 dsh-tui -c                        # continue the most recent session in this directory
 dsh-tui --resume <session-id>     # resume a specific session (replays its history)
 dsh-tui --resume                  # open the resume picker on startup
-dsh-tui probe [--target ...]      # connect, report route/capabilities/overlay/diagnostics
+dsh-tui probe [-p <name>]         # connect, report route/capabilities/overlay/diagnostics
 dsh-tui raw [--yes] "hi"          # one prompt, print raw notifications
 dsh-tui --version                 # print the version
 ```
 
-Flags: `--target <name>`, `--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>`, `--dsh-home <dir>`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>`, `--dsh-home <dir>`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
 ### Sessions and cross-target resume
 
 All targets share the dsh session store under `$DSH_HOME/sessions`, so a session can be left and continued from another target:
 
 ```sh
-dsh-tui --target flare --cwd ~/src/project     # work, then /quit
-dsh-tui --target freehand --cwd ~/src/project --resume <session-id>
+dsh-tui -p flare --cwd ~/src/project           # work, then /quit
+dsh-tui -p freehand --cwd ~/src/project --resume <session-id>
 ```
 
 `--resume <id>` (or `--resume=<id>`) replays the last 40 turns and continues the same agent session; `-c` continues the most recent session in the current directory; bare `--resume` or `/resume` opens the picker (titles, ids, ages, type to filter). `/sessions` lists recent sessions in the directory. A session held live by another process fails to resume with an explicit error.
@@ -64,7 +64,7 @@ Keys: `Enter` send, `Alt+Enter`/`Ctrl+J` newline, `↑↓` history, `Ctrl+O` exp
 
 ## Targets and config
 
-Built-in targets map a name to a dsh profile: `dsh-tui` (default), `flare`, `freehand`. User config at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) extends or overrides them:
+Built-in targets map a name to a dsh profile: `dsh-tui` (default), `flare`, `freehand`. User config at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) extends or overrides them. `-p`/`--profile <name>` picks a configured target by name; an unconfigured name is treated as an ad-hoc target for that dsh profile:
 
 ```toml
 [targets.flare]

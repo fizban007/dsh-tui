@@ -10,7 +10,7 @@ describe('targets', () => {
     const targets = loadTargets(env)
     expect(Object.keys(targets).sort()).toEqual(['dsh-tui', 'flare', 'freehand'])
     expect(resolveTarget({}, env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
-    expect(resolveTarget({ target: 'flare' }, env)).toMatchObject({ profile: 'flare' })
+    expect(resolveTarget({ profile: 'flare' }, env)).toMatchObject({ name: 'flare', profile: 'flare' })
   })
   it('treats --profile as an ad-hoc target and applies overrides', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
@@ -28,12 +28,20 @@ describe('targets', () => {
     const targets = loadTargets(env)
     expect(targets.flare).toMatchObject({ profile: 'flare', model: 'other' })
     expect(targets.extra).toMatchObject({ profile: 'web' })
-    expect(resolveTarget({ target: 'flare' }, env)).toMatchObject({ model: 'other', cwd: join(home, 'work') })
-    expect(resolveTarget({ target: 'flare', model: 'flag-model', cwd: '/tmp' }, env)).toMatchObject({ model: 'flag-model', cwd: '/tmp' })
+    expect(resolveTarget({ profile: 'flare' }, env)).toMatchObject({ model: 'other', cwd: join(home, 'work') })
+    expect(resolveTarget({ profile: 'flare', model: 'flag-model', cwd: '/tmp' }, env)).toMatchObject({ model: 'flag-model', cwd: '/tmp' })
   })
-  it('rejects unknown target names', () => {
+  it('falls back to an ad-hoc profile when no configured target has that name', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
-    expect(() => resolveTarget({ target: 'nope' }, env)).toThrow(/unknown target/)
+    expect(resolveTarget({ profile: 'nope' }, env)).toMatchObject({ name: 'nope', profile: 'nope' })
+  })
+  it('prefers a configured target and its profile alias over an ad-hoc profile', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-alias-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'config.toml'), '[targets.quick]\nprofile = "freehand"\nmodel = "fast"\n')
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
+    expect(resolveTarget({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', profile: 'freehand', model: 'fast' })
   })
   it('validates target entries and paths with actionable errors', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-bad-'))
@@ -54,6 +62,6 @@ describe('targets', () => {
     write('[targets.extra]\nprofile = "web"\n')
     expect(() => resolveTarget({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
     write(`[targets.extra]\nprofile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
-    expect(() => resolveTarget({ target: 'extra' }, env)).toThrow(/patch .* does not exist/)
+    expect(() => resolveTarget({ profile: 'extra' }, env)).toThrow(/patch .* does not exist/)
   })
 })

@@ -81,7 +81,7 @@ export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string
 }
 
 export interface TargetArgs {
-  target?: string
+  /** Configured target name or ad-hoc dsh profile, from the single -p/--profile flag. */
   profile?: string
   provider?: string
   model?: string
@@ -90,24 +90,15 @@ export interface TargetArgs {
   dshHome?: string
 }
 
-/** Resolve a target name (or an ad-hoc --profile) plus CLI overrides into one concrete target. */
+/**
+ * Resolve `-p/--profile` plus CLI overrides into one concrete target.
+ * A configured target of that name wins; otherwise the value names a dsh profile directly.
+ */
 export function resolveTarget(args: TargetArgs, env: NodeJS.ProcessEnv = process.env): ResolvedTarget {
   const targets = loadTargets(env)
-  let name: string
-  let spec: TargetSpec
-  if (args.profile !== undefined) {
-    // --profile names a dsh profile directly; a same-named target contributes its extra settings.
-    name = args.profile
-    spec = { ...(targets[args.profile] ?? {}), profile: args.profile }
-  } else {
-    name = args.target ?? 'dsh-tui'
-    const found = targets[name]
-    if (found === undefined) {
-      const known = Object.keys(targets).sort().join(', ')
-      throw new Error(`unknown target "${name}" (known targets: ${known})`)
-    }
-    spec = found
-  }
+  const name = args.profile ?? 'dsh-tui'
+  const found = targets[name]
+  const spec: TargetSpec = found !== undefined ? found : { profile: name }
   const profile = spec.profile ?? name
   const cwd = resolve(expandHome(args.cwd ?? spec.cwd ?? process.cwd(), env))
   const dshHome = resolve(expandHome(args.dshHome ?? spec.dshHome ?? env.DSH_HOME ?? join(envHome(env), '.dsh'), env))
