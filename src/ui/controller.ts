@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import type { Connection } from '../dsh/connection.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
+import { REPLAY_TURNS, replayEvents } from '../core/replay.js'
 import { reasoningTitle, type Span } from './lines.js'
-import type { ModelRoute } from '../types.js'
+import type { ModelRoute, SessionSummary } from '../types.js'
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
 export type ThinkingMode = 'titles' | 'full' | 'off'
@@ -57,6 +58,36 @@ export interface ModelDetails {
   defaultEffort?: string
 }
 
+export interface QuestionOption { label: string; description?: string }
+
+export interface QuestionItem {
+  id: string
+  question: string
+  detail?: string
+  header?: string
+  options?: QuestionOption[]
+  multiSelect?: boolean
+  intent?: Record<string, unknown>
+}
+
+export interface QuestionAnswer { id: string; selected: string[]; custom?: string }
+
+export type QuestionResult = { answers: QuestionAnswer[] } | { cancelled: true }
+
+export interface PendingQuestion {
+  requestId?: string
+  questions: QuestionItem[]
+  resolve: (result: QuestionResult) => void
+}
+
+export interface ResumeInfo {
+  sessionId: string
+  title: string
+  turns: number
+  hiddenTurns: number
+  replayed: boolean
+}
+
 export interface SessionState {
   sessionId: string
   target: string
@@ -71,6 +102,8 @@ export interface SessionState {
   hint: string
   usage?: Usage
   pendingApproval?: PendingApproval
+  pendingQuestion?: PendingQuestion
+  permissionPreset?: string
   thinking: ThinkingMode
   bridgeMethods: string[]
   contextWindow?: number
@@ -133,11 +166,11 @@ export class SessionController {
     if (this.state.bridgeMethods.includes('llm/model')) void this.refreshContextWindow()
   }
 
-  private bannerItem(): Item {
+  private bannerItem(cwd: string = this.state?.cwd ?? this.connection.target.cwd): Item {
     const route = this.state?.route ?? this.connection.route
     return {
       id: this.nextId++, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
-      model: route.model, provider: route.provider, cwd: this.connection.target.cwd, version: VERSION,
+      model: route.model, provider: route.provider, cwd, version: VERSION,
       ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
     }
   }
@@ -207,6 +240,7 @@ export class SessionController {
       ['Tokens', tokens],
       ['Session', `${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`],
       ['Cwd', state.cwd],
+      ['Permission', state.permissionPreset ?? 'default'],
       ['Capabilities', state.bridgeMethods.length > 0 ? state.bridgeMethods.join(', ') : 'stock (no extensions)'],
       ['Diagnostics', diagnostics.length > 0 ? diagnostics.slice(0, 2).join(' | ') : 'none'],
     ]
@@ -232,6 +266,7 @@ export class SessionController {
       return
     }
     if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
+    if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
     this.set({ inFlight: true, hint: '', live: emptyLive(), pendingApproval: undefined })
     try {
       await this.connection.client.request('session/query', {
@@ -262,9 +297,9 @@ export class SessionController {
     const previous = this.state.sessionId
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     this.set({
-      sessionId: randomUUID(), title: '', status: 'idle', inFlight: false, items: [], live: emptyLive(),
-      hint: '', usage: undefined, pendingApproval: undefined, runStartedAt: undefined, streamStartedAt: undefined,
-      stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
+      sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
+      live: emptyLive(), hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined,
+      runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
@@ -310,6 +345,117 @@ export class SessionController {
     pending.resolve({ outcome })
   }
 
+  answerQuestion(answers: QuestionAnswer[]): void {
+    const pending = this.state.pendingQuestion
+    if (pending === undefined) return
+    pending.resolve({ answers })
+  }
+
+  cancelQuestion(): void {
+    const pending = this.state.pendingQuestion
+    if (pending === undefined) return
+    pending.resolve({ cancelled: true })
+  }
+
+  async listSessions(options: { cwd?: string | null; limit?: number } = {}): Promise<SessionSummary[]> {
+    const result = await this.connection.client.request('session/list', {
+      ...(options.cwd !== undefined && options.cwd !== null ? { cwd: options.cwd } : {}),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+    }) as { sessions?: SessionSummary[] }
+    return Array.isArray(result?.sessions) ? result.sessions : []
+  }
+
+  async resumeSession(sessionId: string): Promise<ResumeInfo> {
+    if (this.state.inFlight || this.state.status === 'running') {
+      this.set({ hint: 'still running' })
+      throw new Error('session is still running')
+    }
+    const previous = this.state.sessionId
+    if (previous === sessionId) {
+      return { sessionId, title: this.state.title, turns: 0, hiddenTurns: 0, replayed: false }
+    }
+    if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
+    await this.connection.client.request('session/resume', { sessionId })
+    if (this.state.bridgeMethods.includes('session/close')) {
+      try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* nothing to close */ }
+    }
+    let events: unknown[] = []
+    let cwd = this.state.cwd
+    let permissionPreset: string | undefined
+    let replayError: string | undefined
+    try {
+      const dir = await this.connection.client.request('session/working-directory/get', { sessionId }) as { cwd?: unknown }
+      if (typeof dir?.cwd === 'string' && dir.cwd.length > 0) cwd = dir.cwd
+    } catch { /* working-directory service may be absent */ }
+    if (this.state.bridgeMethods.includes('session/history')) {
+      try {
+        const history = await this.connection.client.request('session/history', { sessionId, limit: 2000 }) as {
+          header?: { cwd?: unknown }
+          events?: unknown[]
+        }
+        if (typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) cwd = history.header.cwd
+        if (Array.isArray(history?.events)) {
+          events = history.events
+          for (const event of events as Array<Record<string, any>>) {
+            if (event?.type === 'permission/preset' && typeof event.data?.preset === 'string') permissionPreset = event.data.preset
+          }
+        }
+      } catch (error) {
+        replayError = error instanceof Error ? error.message : String(error)
+      }
+    }
+    const replayed = replayEvents(events, () => this.nextId++)
+    const title = replayed.title ?? ''
+    this.stepStartedAt = undefined
+    this.set({
+      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(),
+      usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset, stopping: false,
+      hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
+    })
+    const items: Item[] = [this.bannerItem(cwd)]
+    if (replayed.hiddenTurns > 0) {
+      items.push({
+        id: this.nextId++, kind: 'notice',
+        text: `… ${replayed.hiddenTurns} earlier turn${replayed.hiddenTurns === 1 ? '' : 's'} not replayed (last ${REPLAY_TURNS} kept)`,
+        style: 'dim',
+      })
+    }
+    items.push(...replayed.items)
+    if (replayError !== undefined) {
+      items.push({ id: this.nextId++, kind: 'notice', text: `replay unavailable: ${replayError}`, style: 'dim' })
+    }
+    this.set({ items })
+    void this.refreshContextWindow()
+    return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
+  }
+
+  async permissionCatalog(): Promise<{ options: Array<{ value: string; name: string; description?: string }>; defaultPreset?: string }> {
+    const result = await this.connection.client.request('permission/catalog', {}) as {
+      options?: Array<{ value?: unknown; name?: unknown; description?: unknown }>
+      defaultPreset?: unknown
+    }
+    const options = Array.isArray(result?.options)
+      ? result.options.map(option => ({
+          value: String(option?.value ?? ''),
+          name: String(option?.name ?? option?.value ?? ''),
+          ...(typeof option?.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
+        })).filter(option => option.value.length > 0)
+      : []
+    return {
+      options,
+      ...(typeof result?.defaultPreset === 'string' ? { defaultPreset: result.defaultPreset } : {}),
+    }
+  }
+
+  async setWorkingDirectory(path: string): Promise<string> {
+    const result = await this.connection.client.request('session/working-directory/set', {
+      sessionId: this.state.sessionId, path,
+    }) as { cwd?: unknown }
+    const cwd = typeof result?.cwd === 'string' && result.cwd.length > 0 ? result.cwd : this.state.cwd
+    this.set({ cwd })
+    return cwd
+  }
+
   private onRequest(method: string, params: unknown): Promise<unknown> {
     const p = (params ?? {}) as Record<string, any>
     if (method === 'approval/request') {
@@ -326,8 +472,38 @@ export class SessionController {
       })
     }
     if (method === 'user-question/ask') {
-      this.addNotice('a question was asked (interactive answers arrive in M3) — dismissed', 'dim')
-      return Promise.resolve({ cancelled: true })
+      if (typeof p.sessionId === 'string' && p.sessionId !== this.state.sessionId) return Promise.resolve({ cancelled: true })
+      const questions: QuestionItem[] = (Array.isArray(p.questions) ? p.questions : []).map((raw: any): QuestionItem => {
+        const options: QuestionOption[] = Array.isArray(raw?.options)
+          ? raw.options
+              .map((option: any): QuestionOption => ({
+                label: String(option?.label ?? ''),
+                ...(typeof option?.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
+              }))
+              .filter((option: QuestionOption) => option.label.length > 0)
+          : []
+        return {
+          id: String(raw?.id ?? ''),
+          question: String(raw?.question ?? ''),
+          ...(typeof raw?.detail === 'string' && raw.detail.length > 0 ? { detail: raw.detail } : {}),
+          ...(typeof raw?.header === 'string' && raw.header.length > 0 ? { header: raw.header } : {}),
+          ...(options.length > 0 ? { options } : {}),
+          ...(raw?.multiSelect === true ? { multiSelect: true } : {}),
+          ...(raw?.intent !== null && typeof raw?.intent === 'object' ? { intent: raw.intent as Record<string, unknown> } : {}),
+        }
+      })
+      if (questions.length === 0) return Promise.resolve({ cancelled: true })
+      return new Promise(resolve => {
+        const pending: PendingQuestion = {
+          ...(typeof p.requestId === 'string' ? { requestId: p.requestId } : {}),
+          questions,
+          resolve: (result) => {
+            this.set({ pendingQuestion: undefined })
+            resolve(result)
+          },
+        }
+        this.set({ pendingQuestion: pending })
+      })
     }
     throw new Error(`unhandled server request ${method}`)
   }
@@ -355,6 +531,13 @@ export class SessionController {
           status: 'idle', inFlight: false, live: emptyLive(), stopping: false,
           runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
         })
+      }
+      return
+    }
+    if (method === 'user-question.cancelled') {
+      const pending = this.state.pendingQuestion
+      if (pending !== undefined && (typeof p.requestId !== 'string' || pending.requestId === undefined || p.requestId === pending.requestId)) {
+        pending.resolve({ cancelled: true })
       }
       return
     }
@@ -419,6 +602,21 @@ export class SessionController {
     switch (event.type) {
       case 'step/start': {
         this.stepStartedAt = time
+        break
+      }
+      case 'permission/preset': {
+        if (typeof data.preset === 'string' && data.preset.length > 0) this.set({ permissionPreset: data.preset })
+        break
+      }
+      case 'command/done': {
+        const text = typeof data.text === 'string' ? data.text.trim() : ''
+        const kind = typeof data.kind === 'string' ? data.kind : 'success'
+        if (text.length > 0) {
+          if (kind === 'success' || kind === 'ok') this.addInfo(text.split('\n').map(line => [{ text: line }]))
+          else this.addNotice(text, kind === 'error' || kind === 'failure' ? 'err' : 'dim')
+        } else if (kind !== 'success' && kind !== 'ok') {
+          this.addNotice(`command ${kind}`, 'err')
+        }
         break
       }
       case 'session/title': {

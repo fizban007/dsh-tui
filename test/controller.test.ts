@@ -2,19 +2,29 @@ import { describe, expect, it } from 'vitest'
 import { SessionController } from '../src/ui/controller.js'
 import type { Connection } from '../src/dsh/connection.js'
 
-function fakeConnection(): { connection: Connection; notify: (method: string, params: unknown) => void; request: (method: string, params: unknown) => Promise<unknown>; answer: (params: unknown) => Promise<unknown> } {
+function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
+  connection: Connection
+  notify: (method: string, params: unknown) => void
+  request: (method: string, params: unknown) => Promise<unknown>
+  answer: (params: unknown) => Promise<unknown>
+  calls: Array<[string, unknown]>
+} {
   let onNotification: (method: string, params: unknown) => void = () => {}
   let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
-  const requests: Array<[string, unknown]> = []
+  const calls: Array<[string, unknown]> = []
   const connection = {
     target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
     route: { provider: 'flare', model: 'local-model' },
-    capabilities: {},
+    capabilities: { dshTui: { methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model'] } },
     diagnostics: () => [],
     client: {
       onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
       onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
-      request(method: string, params: unknown) { requests.push([method, params]); return Promise.resolve({}) },
+      request(method: string, params: unknown) {
+        calls.push([method, params])
+        const handler = handlers[method]
+        return Promise.resolve(handler === undefined ? {} : handler(params))
+      },
     },
   } as unknown as Connection
   return {
@@ -22,6 +32,7 @@ function fakeConnection(): { connection: Connection; notify: (method: string, pa
     notify: (method, params) => onNotification(method, params),
     request: (method, params) => onRequest(method, params),
     answer: params => onRequest(params),
+    calls,
   }
 }
 
@@ -133,5 +144,98 @@ describe('SessionController', () => {
     controller.answerApproval('allowed-once')
     await expect(pending).resolves.toEqual({ outcome: 'allowed-once' })
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+  })
+
+  it('lists sessions and resumes one with working directory and replayed history', async () => {
+    const events = [
+      { type: 'session/title', time: 1, data: { title: 'Earlier work' } },
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hello there' }] } },
+      { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'hi back' }] } } },
+      { type: 'tool/call', time: 2100, data: { callId: 'c1', name: 'bash', arguments: '{"command":"ls"}' } },
+      { type: 'tool/result', time: 2200, data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'file.txt' }] } } },
+      { type: 'turn/end', time: 2500, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, calls } = fakeConnection({
+      'session/list': () => ({ sessions: [{ sessionId: 'old-session', cwd: '/work', createdAt: 10, title: 'Earlier work', preview: 'hello there' }], total: 1 }),
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: events.length, events }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+    })
+    const controller = new SessionController(connection)
+    const sessions = await controller.listSessions({ cwd: '/work', limit: 5 })
+    expect(sessions[0]).toMatchObject({ sessionId: 'old-session', title: 'Earlier work' })
+    expect(calls.find(call => call[0] === 'session/list')).toEqual(['session/list', { cwd: '/work', limit: 5 }])
+    const info = await controller.resumeSession('old-session')
+    expect(info).toMatchObject({ sessionId: 'old-session', title: 'Earlier work', turns: 1 })
+    const state = controller.getSnapshot()
+    expect(state.sessionId).toBe('old-session')
+    expect(state.cwd).toBe('/work')
+    expect(state.title).toBe('Earlier work')
+    expect(state.items.map(item => item.kind)).toEqual(['banner', 'user', 'assistant', 'tool-call', 'tool-result', 'turn-end'])
+    expect(state.items.find(item => item.kind === 'banner')).toMatchObject({ cwd: '/work' })
+    expect(state.items.find(item => item.kind === 'tool-result')).toMatchObject({ name: 'bash', status: 'ok', output: 'file.txt', durationMs: 100 })
+    expect(state.items.find(item => item.kind === 'turn-end')).toMatchObject({ outcome: 'completed', durationMs: 1500 })
+    const methods = calls.map(call => call[0])
+    expect(methods).toContain('session/resume')
+    expect(methods).toContain('session/close')
+  })
+
+  it('changes the working directory through session/working-directory/set', async () => {
+    const { connection, calls } = fakeConnection({ 'session/working-directory/set': () => ({ cwd: '/tmp/next' }) })
+    const controller = new SessionController(connection)
+    const cwd = await controller.setWorkingDirectory('/tmp/next')
+    expect(cwd).toBe('/tmp/next')
+    expect(controller.getSnapshot().cwd).toBe('/tmp/next')
+    expect(calls.at(-1)).toEqual(['session/working-directory/set', { sessionId: expect.any(String), path: '/tmp/next' }])
+  })
+
+  it('renders native command results and tracks permission presets and catalog', async () => {
+    const { connection, notify } = fakeConnection({
+      'permission/catalog': () => ({
+        options: [
+          { value: 'workspace-write', name: 'workspace-write', description: 'writes allowed in the workspace' },
+          { value: 'read-only', name: 'read-only' },
+        ],
+        defaultPreset: 'workspace-write',
+      }),
+    })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'permission/preset', data: { preset: 'read-only' } } })
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    expect(Object.fromEntries(controller.statusRows()).Permission).toBe('read-only')
+    notify('session.event', { sessionId, event: { type: 'command/done', data: { commandId: 'cmd-1', kind: 'success', text: 'Plan mode on.\nUse /plan off to leave.' } } })
+    const info = controller.getSnapshot().items.filter(item => item.kind === 'info')
+    const lastInfo = info.at(-1)
+    expect(lastInfo?.kind === 'info' ? lastInfo.lines.map(line => line.map(span => span.text).join('')) : []).toEqual(['Plan mode on.', 'Use /plan off to leave.'])
+    const catalog = await controller.permissionCatalog()
+    expect(catalog.options.map(option => option.value)).toEqual(['workspace-write', 'read-only'])
+    expect(catalog.options[0]?.description).toBe('writes allowed in the workspace')
+  })
+
+  it('collects user-question answers as structured questions and answers', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const pending = request('user-question/ask', {
+      requestId: 'r1', sessionId,
+      questions: [
+        { id: 'q1', question: 'Pick one', detail: 'be careful', options: [{ label: 'A', description: 'first' }, { label: 'B' }] },
+        { id: 'q2', question: 'Why?', multiSelect: true, options: [{ label: 'x' }, { label: 'y' }] },
+      ],
+    })
+    const shown = controller.getSnapshot().pendingQuestion
+    expect(shown?.questions).toHaveLength(2)
+    expect(shown?.questions[0]).toEqual({ id: 'q1', question: 'Pick one', detail: 'be careful', options: [{ label: 'A', description: 'first' }, { label: 'B' }] })
+    expect(shown?.questions[1]?.multiSelect).toBe(true)
+    controller.answerQuestion([{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['x', 'y'] }])
+    await expect(pending).resolves.toEqual({ answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['x', 'y'] }] })
+    expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
+    const cancelled = request('user-question/ask', { requestId: 'r2', sessionId, questions: [{ id: 'q', question: '?' }] })
+    controller.cancelQuestion()
+    await expect(cancelled).resolves.toEqual({ cancelled: true })
+    await expect(request('user-question/ask', { sessionId: 'other', questions: [{ id: 'q', question: '?' }] })).resolves.toEqual({ cancelled: true })
+    expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
   })
 })

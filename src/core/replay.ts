@@ -1,0 +1,144 @@
+/** Convert persisted dsh session events into transcript items for resume replay. */
+import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
+import { reasoningTitle } from '../ui/lines.js'
+import type { Item } from '../ui/controller.js'
+
+/** Freehand's resume depth: replay the last 40 turns, note how many earlier ones were left out. */
+export const REPLAY_TURNS = 40
+
+export interface ReplayResult {
+  items: Item[]
+  title?: string
+  turns: number
+  hiddenTurns: number
+}
+
+function record(value: unknown): Record<string, any> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
+}
+
+interface TurnDraft { items: Item[]; startTime?: number }
+
+export function replayEvents(events: unknown[], nextId: () => number, maxTurns: number = REPLAY_TURNS): ReplayResult {
+  const turns: TurnDraft[] = []
+  let current: TurnDraft | undefined
+  let explicitTitle: string | undefined
+  let firstPrompt: string | undefined
+  const ensureTurn = (time?: number): TurnDraft => {
+    if (current === undefined) {
+      current = { items: [], ...(time === undefined ? {} : { startTime: time }) }
+      turns.push(current)
+    }
+    return current
+  }
+  for (const raw of events) {
+    const event = record(raw)
+    if (event === undefined) continue
+    const type = typeof event.type === 'string' ? event.type : ''
+    const data = record(event.data) ?? {}
+    const time = typeof event.time === 'number' ? event.time : undefined
+    switch (type) {
+      case 'session/title': {
+        const title = typeof data.title === 'string' ? data.title.trim() : ''
+        if (explicitTitle === undefined && title.length > 0) explicitTitle = title
+        break
+      }
+      case 'turn/start': {
+        current = { items: [], ...(time === undefined ? {} : { startTime: time }) }
+        turns.push(current)
+        break
+      }
+      case 'turn/end': {
+        const turn = ensureTurn(time)
+        const rawReason = data.reason
+        const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
+        const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined
+          ? String(typeof rawReason.reason === 'string' ? rawReason.reason : rawReason.reason?.kind ?? '')
+          : undefined
+        const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
+        const durationMs = time !== undefined && turn.startTime !== undefined ? Math.max(0, time - turn.startTime) : undefined
+        turn.items.push({
+          id: nextId(), kind: 'turn-end', outcome,
+          ...(why === undefined || why.length === 0 ? {} : { reason: why }),
+          ...(durationMs === undefined ? {} : { durationMs }),
+        })
+        current = undefined
+        break
+      }
+      case 'user/message': {
+        const source = record(data.source)
+        const sourceKind = typeof source?.kind === 'string' ? source.kind : 'user'
+        if (sourceKind !== 'user') break
+        const text = textFromBlocks(data.content).trim()
+        if (text.length > 0) {
+          if (firstPrompt === undefined) firstPrompt = text.replace(/\s+/g, ' ').slice(0, 80)
+          ensureTurn(time).items.push({ id: nextId(), kind: 'user', text })
+        }
+        break
+      }
+      case 'assistant/message': {
+        const message = record(data.message) ?? {}
+        const blocks = Array.isArray(message.content)
+          ? message.content.map(block => record(block)).filter((block): block is Record<string, any> => block !== undefined)
+          : []
+        const reasoning = blocks.filter(block => block.type === 'reasoning').map(block => String(block.text ?? block.thinking ?? '')).join('')
+        const text = blocks.filter(block => block.type === 'text').map(block => String(block.text ?? '')).join('')
+        if (reasoning.trim().length === 0 && text.trim().length === 0) break
+        const turn = ensureTurn(time)
+        if (reasoning.trim().length > 0) {
+          const { title, body } = reasoningTitle(reasoning)
+          turn.items.push({ id: nextId(), kind: 'reasoning', title, body, text: reasoning })
+        }
+        if (text.trim().length > 0) turn.items.push({ id: nextId(), kind: 'assistant', text })
+        break
+      }
+      case 'tool/call': {
+        ensureTurn(time).items.push({
+          id: nextId(), kind: 'tool-call',
+          callId: String(data.callId ?? ''), name: String(data.name ?? 'tool'), args: String(data.arguments ?? ''),
+          startedAt: time ?? 0,
+        })
+        break
+      }
+      case 'tool/result': {
+        const message = record(data.message) ?? {}
+        const callId = String(message.toolCallId ?? data.callId ?? '')
+        const turn = ensureTurn(time)
+        let name = 'tool'
+        let startedAt: number | undefined
+        for (let index = turn.items.length - 1; index >= 0; index--) {
+          const item = turn.items[index]
+          if (item?.kind === 'tool-call' && (callId === '' || item.callId === callId)) {
+            name = item.name
+            startedAt = item.startedAt
+            break
+          }
+        }
+        const failed = data.error !== undefined || message.isError === true
+        const diffs = diffsFromMeta(data.meta)
+        const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
+        turn.items.push({
+          id: nextId(), kind: 'tool-result', callId, name,
+          status: failed ? 'error' : 'ok',
+          output: cleanToolOutput(textFromBlocks(message.content)),
+          ...(diffs === undefined ? {} : { diffs }),
+          ...(startedAt === undefined || time === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
+          ...(errorText === undefined ? {} : { errorText }),
+        })
+        break
+      }
+      default:
+        break
+    }
+  }
+  const meaningful = turns.filter(turn => turn.items.some(item => item.kind !== 'turn-end'))
+  const hiddenTurns = Math.max(0, meaningful.length - maxTurns)
+  const kept = meaningful.slice(hiddenTurns)
+  const title = explicitTitle ?? firstPrompt
+  return {
+    items: kept.flatMap(turn => turn.items),
+    ...(title === undefined ? {} : { title }),
+    turns: kept.length,
+    hiddenTurns,
+  }
+}

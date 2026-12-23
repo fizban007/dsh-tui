@@ -12,8 +12,12 @@ describe('slash commands', () => {
   it('resolves aliases and native commands', () => {
     expect(resolveCommand('/exit')?.name).toBe('/quit')
     expect(resolveCommand('/clear')?.name).toBe('/new')
+    expect(resolveCommand('/cd')?.name).toBe('/cwd')
+    expect(resolveCommand('/resume')?.name).toBe('/resume')
+    expect(resolveCommand('/sessions')?.name).toBe('/sessions')
     expect(resolveCommand('/nope')).toBeUndefined()
     expect(isNativeCommand('/plan')).toBe(true)
+    expect(isNativeCommand('/permission')).toBe(true)
     expect(isNativeCommand('/model')).toBe(false)
   })
   it('offers slash-menu matches for an unfinished token only', () => {

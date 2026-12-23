@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog'] as const
 const NOTIFICATIONS = ['dsh-tui/stream'] as const
 const PROTOCOL_VERSION = 1
 
@@ -78,6 +78,7 @@ class BridgeServer extends BaseServer {
       case 'session/history': return this.sessionHistory(params)
       case 'llm/catalog': return this.modelCatalog(params)
       case 'llm/model': return this.modelInfo(params)
+      case 'permission/catalog': return this.permissionCatalog()
       default: return super.handleRequest(method, params)
     }
   }
@@ -121,7 +122,8 @@ class BridgeServer extends BaseServer {
     const listed = await persistence.list({})
     const live = this.sessionsMap()
     const cwdFilter = typeof params?.cwd === 'string' ? resolve(params.cwd) : undefined
-    const sessions: Array<{ sessionId: string; cwd: string; createdAt: number; live: boolean }> = []
+    const limit = typeof params?.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : 25
+    const sessions: Array<{ sessionId: string; cwd: string; createdAt: number; updatedAt?: number; live: boolean; title?: string; preview?: string }> = []
     for (const snapshot of listed) {
       const header = snapshot?.header
       if (header === undefined || header.origin === 'subagent') continue
@@ -130,7 +132,43 @@ class BridgeServer extends BaseServer {
       sessions.push({ sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt ?? 0, live: live.has(header.id) })
     }
     sessions.sort((left, right) => right.createdAt - left.createdAt)
-    return { sessions }
+    const page = sessions.slice(0, limit)
+    if (params?.titles === false) return { sessions: page, total: sessions.length }
+    for (const session of page) {
+      try {
+        const handle = await persistence.open(session.sessionId, 'read')
+        try {
+          const result = await handle.read()
+          const events = Array.isArray(result?.events) ? result.events : []
+          let title: string | undefined
+          let preview: string | undefined
+          let updatedAt = session.createdAt
+          for (const event of events) {
+            if (typeof event?.time === 'number' && event.time > updatedAt) updatedAt = event.time
+            if (title === undefined && event?.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim().length > 0) {
+              title = event.data.title.trim()
+            }
+            if (preview === undefined && event?.type === 'user/message' && Array.isArray(event.data?.content)) {
+              const sourceKind = event.data?.source?.kind
+              if (sourceKind !== undefined && sourceKind !== 'user') continue
+              const text = event.data.content
+                .filter((block: any) => block?.type === 'text')
+                .map((block: any) => String(block.text ?? ''))
+                .join(' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+              if (text.length > 0) preview = text.slice(0, 120)
+            }
+          }
+          if (title !== undefined) session.title = title
+          if (preview !== undefined) session.preview = preview
+          session.updatedAt = updatedAt
+        } finally {
+          try { await handle.close() } catch { /* already closed */ }
+        }
+      } catch { /* unreadable sessions remain listed by header only */ }
+    }
+    return { sessions: page, total: sessions.length }
   }
 
   private async setSessionConfig(params: any): Promise<any> {
@@ -216,6 +254,22 @@ class BridgeServer extends BaseServer {
         ...(effort.description === undefined ? {} : { description: String(effort.description) }),
       })),
       ...(info?.reasoning?.defaultEffort === undefined ? {} : { defaultEffort: String(info.reasoning.defaultEffort) }),
+    }
+  }
+
+  private async permissionCatalog(): Promise<any> {
+    const presets = this.ctxRef.get?.('permissionPresets') ?? this.ctxRef.permissionPresets
+    if (presets === undefined || typeof presets.catalog !== 'function') {
+      throw new Error('permission/catalog needs the permissionPresets service in this profile')
+    }
+    const catalog = presets.catalog()
+    return {
+      options: (catalog?.options ?? []).map((option: any) => ({
+        value: String(option.value),
+        name: String(option.name ?? option.value),
+        ...(typeof option.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
+      })),
+      ...(catalog?.defaultPreset === undefined ? {} : { defaultPreset: String(catalog.defaultPreset) }),
     }
   }
 

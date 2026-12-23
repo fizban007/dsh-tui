@@ -18,7 +18,7 @@ import {
 } from './selection.js'
 import { PALETTES, detectTheme, type Palette } from './theme.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
-import type { ApprovalOutcome, SessionController, ThinkingMode } from './controller.js'
+import type { ApprovalOutcome, PendingQuestion, QuestionAnswer, QuestionItem, SessionController, ThinkingMode } from './controller.js'
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -74,6 +74,58 @@ const THINKING_ABOUT: Record<ThinkingMode, string> = {
   off: 'nothing anywhere',
 }
 
+const QUESTION_DONE = 'question:done'
+
+function whenLabel(ms: number): string {
+  const diff = Date.now() - ms
+  if (!Number.isFinite(diff) || diff < 45_000) return 'just now'
+  const minutes = Math.floor(diff / 60_000)
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h ago`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return `${days}d ago`
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function questionRows(question: QuestionItem, checked: string[]): PickerRow[] {
+  const multi = question.multiSelect === true
+  const rows: PickerRow[] = (question.options ?? []).map(option => ({
+    label: multi ? `${checked.includes(option.label) ? '✓' : ' '} ${option.label}` : option.label,
+    ...(option.description === undefined ? {} : { detail: option.description }),
+    value: option.label,
+  }))
+  if (multi) {
+    rows.push({
+      label: 'Done',
+      detail: checked.length === 0 ? 'nothing selected' : `${checked.length} selected`,
+      value: QUESTION_DONE,
+    })
+  }
+  return rows
+}
+
+function questionPicker(question: QuestionItem, index: number, total: number, checked: string[]): Picker {
+  const multi = question.multiSelect === true
+  const options = question.options ?? []
+  const subtitle: string[] = []
+  if (question.question.length > 0) subtitle.push(question.question)
+  if (question.detail !== undefined) subtitle.push(question.detail)
+  if (multi) subtitle.push('select all that apply · space or enter toggles · Done confirms')
+  else if (options.length === 0) subtitle.push('type your answer, then enter')
+  else subtitle.push('type to filter or write another answer')
+  return {
+    action: 'question',
+    title: question.header ?? (total > 1 ? `Question ${index + 1} of ${total}` : 'Question'),
+    subtitle: subtitle.join('\n'),
+    rows: questionRows(question, checked),
+    index: 0,
+    filter: '',
+    filterable: !multi,
+    allowTyped: !multi,
+  }
+}
+
 export function App({ controller, targetName, fullscreen }: { controller: SessionController; targetName: string; fullscreen: boolean }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   const [, setTick] = useState(0)
@@ -86,6 +138,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   const draft = useRef('')
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
+  const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
   const [approvalIndex, setApprovalIndex] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpPage, setHelpPage] = useState(0)
@@ -144,6 +197,19 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     }, Math.max(0, flash.until - Date.now()))
     return () => { clearTimeout(timer) }
   }, [flash])
+
+  useEffect(() => {
+    const pending = state.pendingQuestion
+    if (pending === undefined) {
+      setQuestionFlow(undefined)
+      setPicker(current => current?.action === 'question' ? undefined : current)
+      return
+    }
+    const first = pending.questions[0]
+    if (first === undefined) { controller.cancelQuestion(); return }
+    setQuestionFlow({ pending, index: 0, answers: [], checked: [] })
+    setPicker(questionPicker(first, 0, pending.questions.length, []))
+  }, [state.pendingQuestion])
 
   const width = dims.cols
   const rows = dims.rows
@@ -217,9 +283,150 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     })
   }
 
+  const openPermissionPicker = async (): Promise<void> => {
+    try {
+      const catalog = await controller.permissionCatalog()
+      const rows: PickerRow[] = catalog.options.map(option => ({
+        label: option.name.length > 0 ? option.name : option.value,
+        ...(option.description === undefined ? {} : { detail: option.description }),
+        value: option.value,
+      }))
+      if (rows.length === 0) {
+        controller.addInfo([[{ text: 'No permission presets are offered here.', dim: true }]])
+        return
+      }
+      const current = catalog.options.findIndex(option => option.value === state.permissionPreset)
+      setPicker({
+        action: 'permission', title: 'Permission preset',
+        subtitle: 'used for this session',
+        rows, index: Math.max(0, current), filter: '', filterable: true,
+      })
+    } catch (error) {
+      controller.addNotice(`permission list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
+  const openResumePicker = async (): Promise<void> => {
+    try {
+      const sessions = await controller.listSessions({ cwd: state.cwd, limit: 25 })
+      const rows: PickerRow[] = sessions
+        .filter(session => session.sessionId !== state.sessionId)
+        .map(session => ({
+          label: session.title ?? session.preview ?? '(untitled)',
+          detail: `${session.live ? 'live · ' : ''}${session.sessionId.slice(0, 8)} · ${whenLabel(session.updatedAt ?? session.createdAt)}`,
+          value: session.sessionId,
+        }))
+      if (rows.length === 0) {
+        controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
+        return
+      }
+      setPicker({
+        action: 'session', title: 'Resume a session',
+        subtitle: `${state.cwd} · newest first`,
+        rows, index: 0, filter: '', filterable: true,
+      })
+    } catch (error) {
+      controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
+  const showSessions = async (): Promise<void> => {
+    try {
+      const sessions = await controller.listSessions({ cwd: state.cwd, limit: 15 })
+      const lines: Span[][] = [[
+        { text: 'Current  ' },
+        { text: state.sessionId.slice(0, 8), bold: true },
+        ...(state.title.length > 0 ? [{ text: `  ${state.title}` }] : []),
+      ]]
+      if (sessions.length === 0) lines.push([{ text: `No stored sessions in ${state.cwd}.`, dim: true }])
+      for (const session of sessions.slice(0, 15)) {
+        const current = session.sessionId === state.sessionId
+        lines.push([
+          { text: current ? '› ' : '  ', ...(current ? { color: 'accent' } : {}) },
+          { text: session.sessionId.slice(0, 8) },
+          { text: `  ${whenLabel(session.updatedAt ?? session.createdAt).padEnd(9)}`, dim: true },
+          { text: session.title ?? session.preview ?? '(untitled)', ...(current ? { bold: true } : {}) },
+        ])
+      }
+      lines.push([{ text: 'Switch with /resume', dim: true }])
+      controller.addInfo(lines)
+    } catch (error) {
+      controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
+  const finishQuestionRow = (row: PickerRow): void => {
+    if (questionFlow === undefined) return
+    const pending = questionFlow.pending
+    const question = pending.questions[questionFlow.index]
+    if (question === undefined) return
+    let answer: QuestionAnswer
+    if (question.multiSelect === true) {
+      if (row.value !== QUESTION_DONE) return
+      answer = { id: question.id, selected: [...questionFlow.checked] }
+    } else if (row.value.startsWith('typed:')) {
+      const custom = row.value.slice(6).trim()
+      if (custom.length === 0) return
+      answer = { id: question.id, selected: [], custom }
+    } else if (row.value === QUESTION_DONE) {
+      return
+    } else {
+      answer = { id: question.id, selected: [row.value] }
+    }
+    const answers = [...questionFlow.answers, answer]
+    const next = questionFlow.index + 1
+    const nextQuestion = pending.questions[next]
+    if (nextQuestion !== undefined) {
+      setQuestionFlow({ pending, index: next, answers, checked: [] })
+      setPicker(questionPicker(nextQuestion, next, pending.questions.length, []))
+      return
+    }
+    setQuestionFlow(undefined)
+    setPicker(undefined)
+    controller.answerQuestion(answers)
+  }
+
+  const toggleQuestionRow = (row: PickerRow): void => {
+    if (questionFlow === undefined) return
+    const question = questionFlow.pending.questions[questionFlow.index]
+    if (question === undefined) return
+    if (row.value === QUESTION_DONE) { finishQuestionRow(row); return }
+    const checked = questionFlow.checked.includes(row.value)
+      ? questionFlow.checked.filter(value => value !== row.value)
+      : [...questionFlow.checked, row.value]
+    setQuestionFlow({ ...questionFlow, checked })
+    setPicker(current => current === undefined || current.action !== 'question'
+      ? current
+      : { ...current, rows: questionRows(question, checked) })
+  }
+
   const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
     if (current.action === 'approval') {
       controller.answerApproval(row.value as ApprovalOutcome)
+      return
+    }
+    if (current.action === 'question') {
+      const question = questionFlow?.pending.questions[questionFlow.index]
+      if (question?.multiSelect === true) toggleQuestionRow(row)
+      else finishQuestionRow(row)
+      return
+    }
+    if (current.action === 'session') {
+      setPicker(undefined)
+      try {
+        const info = await controller.resumeSession(row.value)
+        showFlash(info.title.length > 0 ? `Resumed ${info.title}` : `Resumed ${info.sessionId.slice(0, 8)}`, 3)
+      } catch (error) {
+        controller.addNotice(`resume failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
+    if (current.action === 'permission') {
+      setPicker(undefined)
+      const command = `/permission ${row.value}`
+      controller.addCommand(command)
+      remember(command)
+      void controller.submit(command, false)
       return
     }
     setPicker(undefined)
@@ -253,7 +460,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
     controller.addInfo([[{ text: `Reasoning summaries: ${row.value}` }]])
   }
 
-  const runLocalCommand = async (name: string, raw: string, _args: string): Promise<void> => {
+  const runLocalCommand = async (name: string, raw: string, args: string): Promise<void> => {
     if (name === '/quit') { if (raw.length > 0) controller.addCommand(raw); quit(); return }
     if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
     controller.addCommand(raw)
@@ -269,6 +476,21 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
         showFlash(next
           ? 'Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the terminal does). /mouse turns it off.'
           : 'Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.')
+        break
+      }
+      case '/resume': await openResumePicker(); break
+      case '/sessions': await showSessions(); break
+      case '/cwd': {
+        if (args.length === 0) {
+          controller.addInfo([[{ text: `Working directory: ${state.cwd}` }]])
+          break
+        }
+        try {
+          const cwd = await controller.setWorkingDirectory(args)
+          controller.addInfo([[{ text: `Working directory: ${cwd}` }]])
+        } catch (error) {
+          controller.addNotice(`cwd failed: ${typeError(error)}`, 'err')
+        }
         break
       }
       case '/thinking': openThinkingPicker(); break
@@ -297,6 +519,10 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
         if (isNativeCommand(parsed.name)) {
           controller.addCommand(trimmed)
           remember(trimmed)
+          if (parsed.name === '/permission' && parsed.args.length === 0) {
+            void openPermissionPicker()
+            return
+          }
           void controller.submit(trimmed, false)
           return
         }
@@ -586,11 +812,22 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
       }
       if (key.escape) {
         if (activePicker.action === 'approval') controller.answerApproval('cancelled')
-        else setPicker(undefined)
+        else if (activePicker.action === 'question') {
+          setPicker(undefined)
+          setQuestionFlow(undefined)
+          controller.cancelQuestion()
+        } else setPicker(undefined)
         return
       }
       if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { move(1); return }
+      if (activePicker.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
+        if (key.return || chunk === ' ') {
+          const row = pickerRows[pickerView.index]
+          if (row !== undefined) void choosePicker(activePicker, row)
+          return
+        }
+      }
       if (key.return) {
         const row = pickerRows[pickerView.index]
         if (row !== undefined) void choosePicker(activePicker, row)

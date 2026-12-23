@@ -29,6 +29,8 @@ Options:
   --yes               answer approval requests with allowed-once in raw mode
   --overlay           print the generated overlay
   --inline            use the inline scrollback UI instead of the fullscreen TUI
+  -c, --continue      continue the most recent session in this directory
+  --resume <id>       resume a session by id (or use /resume in the TUI to pick one)
   --help              show this help
 `
 
@@ -68,6 +70,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       overlay: { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
       inline: { type: 'boolean', default: false },
+      continue: { type: 'boolean', short: 'c', default: false },
+      resume: { type: 'string' },
     },
   })
   if (values.help === true) {
@@ -124,11 +128,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       yes: values.yes === true,
     })
   }
+  if (values['continue'] === true && values.resume !== undefined) {
+    console.error('choose either -c/--continue or --resume <id>')
+    return 2
+  }
   return runTui({
     target,
     mode,
     fullscreen: values.inline !== true,
     ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+    ...(values['continue'] === true ? { continueSession: true } : {}),
+    ...(values.resume === undefined ? {} : { resumeSessionId: values.resume }),
   })
 }
 

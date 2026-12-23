@@ -13,6 +13,8 @@ export interface TuiOptions {
   mode: ConnectionMode
   bridgePath?: string
   fullscreen?: boolean
+  continueSession?: boolean
+  resumeSessionId?: string
 }
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h'
@@ -35,6 +37,22 @@ export async function runTui(options: TuiOptions): Promise<number> {
     return 1
   }
   const controller = new SessionController(connection)
+  if (options.resumeSessionId !== undefined) {
+    try {
+      await controller.resumeSession(options.resumeSessionId)
+    } catch (error) {
+      controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+    }
+  } else if (options.continueSession === true) {
+    try {
+      const sessions = await controller.listSessions({ cwd: options.target.cwd, limit: 1 })
+      const latest = sessions[0]
+      if (latest === undefined) controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
+      else await controller.resumeSession(latest.sessionId)
+    } catch (error) {
+      controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+    }
+  }
   const fullscreen = options.fullscreen === true
   let inAltScreen = false
   const leaveAltScreen = (): void => {

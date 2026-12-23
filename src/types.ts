@@ -48,3 +48,13 @@ export interface BridgeCapabilities {
   version?: number
   methods?: string[]
 }
+
+export interface SessionSummary {
+  sessionId: string
+  cwd: string
+  createdAt: number
+  updatedAt?: number
+  live: boolean
+  title?: string
+  preview?: string
+}

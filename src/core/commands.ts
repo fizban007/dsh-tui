@@ -19,7 +19,10 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     group: 'Session',
     commands: [
       { name: '/new', about: 'start a new session in this directory', group: 'Session', kind: 'local' },
+      { name: '/resume', about: 'resume an earlier session in this directory', group: 'Session', kind: 'local' },
+      { name: '/sessions', about: 'list recent sessions in this directory', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
+      { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
       { name: '/quit', about: 'leave (Ctrl-D also works)', group: 'Session', kind: 'local' },
     ],
   },
@@ -53,6 +56,7 @@ export const COMMANDS: CommandSpec[] = COMMAND_GROUPS.flatMap(group => group.com
 export const ALIASES: Record<string, string> = {
   '/exit': '/quit',
   '/clear': '/new',
+  '/cd': '/cwd',
 }
 
 export const NATIVE_COMMANDS = new Set(COMMANDS.filter(command => command.kind === 'native').map(command => command.name))
