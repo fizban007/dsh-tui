@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model'] as const
 const NOTIFICATIONS = ['dsh-tui/stream'] as const
 const PROTOCOL_VERSION = 1
 
@@ -76,6 +76,8 @@ class BridgeServer extends BaseServer {
       case 'session/list': return this.listSessions(params)
       case 'session/set-config': return this.setSessionConfig(params)
       case 'session/history': return this.sessionHistory(params)
+      case 'llm/catalog': return this.modelCatalog(params)
+      case 'llm/model': return this.modelInfo(params)
       default: return super.handleRequest(method, params)
     }
   }
@@ -132,7 +134,15 @@ class BridgeServer extends BaseServer {
   }
 
   private async setSessionConfig(params: any): Promise<any> {
-    const record = this.record(params?.sessionId)
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    let record = this.sessionsMap().get(sessionId)
+    if (record === undefined && typeof (this as any).getOrCreateSession === 'function') {
+      // A route change before the first prompt still works: create the session under the
+      // initialized route, then record the selection for the next model step.
+      record = await (this as any).getOrCreateSession(sessionId)
+    }
+    if (record === undefined) throw new Error(`unknown session ${sessionId}`)
     const agent = record.handle.agent
     const modelControl = agent?.model
     if (modelControl === undefined || typeof modelControl.select !== 'function') {
@@ -162,6 +172,51 @@ class BridgeServer extends BaseServer {
     modelControl.select({ provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
     const selection = typeof modelControl.current === 'function' ? modelControl.current() : { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
     return { selection }
+  }
+
+  private async modelCatalog(params: any): Promise<any> {
+    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    if (llm === undefined || typeof llm.listModels !== 'function') throw new Error('llm/catalog needs the llm service in this profile')
+    const filter = typeof params?.provider === 'string' ? params.provider : undefined
+    const providers = (typeof llm.listProviders === 'function' ? llm.listProviders() : [])
+      .map((provider: any) => ({ id: String(provider.id), name: String(provider.name ?? provider.id) }))
+    const models: Array<Record<string, unknown>> = []
+    for (const provider of providers) {
+      if (filter !== undefined && provider.id !== filter) continue
+      try {
+        for (const model of await llm.listModels(provider.id)) {
+          models.push({
+            provider: String(model.provider ?? provider.id),
+            id: String(model.id),
+            name: String(model.name ?? model.id),
+            ...(model.description === undefined ? {} : { description: String(model.description) }),
+            ...(Array.isArray(model.inputModalities) ? { inputModalities: model.inputModalities.map(String) } : {}),
+          })
+        }
+      } catch { /* a route whose catalog cannot be listed is skipped */ }
+    }
+    return { providers, models }
+  }
+
+  private async modelInfo(params: any): Promise<any> {
+    const provider = params?.provider
+    const model = params?.model
+    if (typeof provider !== 'string' || typeof model !== 'string') throw new TypeError('llm/model needs provider and model strings')
+    const llm = this.ctxRef.get?.('llm') ?? this.ctxRef.llm
+    if (llm === undefined || typeof llm.resolveModelInfo !== 'function') throw new Error('llm/model needs the llm service in this profile')
+    const info = await llm.resolveModelInfo(provider, model)
+    return {
+      provider,
+      id: String(info?.id ?? model),
+      name: String(info?.name ?? model),
+      ...(info?.context?.contextWindow === undefined ? {} : { contextWindow: info.context.contextWindow }),
+      reasoningEfforts: (info?.reasoning?.efforts ?? []).map((effort: any) => ({
+        id: String(effort.id),
+        name: String(effort.name ?? effort.id),
+        ...(effort.description === undefined ? {} : { description: String(effort.description) }),
+      })),
+      ...(info?.reasoning?.defaultEffort === undefined ? {} : { defaultEffort: String(info.reasoning.defaultEffort) }),
+    }
   }
 
   private async sessionHistory(params: any): Promise<any> {
