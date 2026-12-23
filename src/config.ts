@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -26,14 +26,55 @@ export function expandHome(path: string, env: NodeJS.ProcessEnv = process.env): 
   return path
 }
 
+const TARGET_KEYS = ['profile', 'cwd', 'dshHome', 'provider', 'model', 'effort', 'patches', 'env'] as const
+const STRING_KEYS = ['profile', 'cwd', 'dshHome', 'provider', 'model', 'effort'] as const
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validateTargetSpec(name: string, raw: Record<string, unknown>, file: string): TargetSpec {
+  const where = `config ${file}: targets.${name}`
+  for (const key of Object.keys(raw)) {
+    if (!(TARGET_KEYS as readonly string[]).includes(key)) {
+      throw new Error(`${where}: unknown key "${key}" (allowed: ${TARGET_KEYS.join(', ')})`)
+    }
+  }
+  for (const key of STRING_KEYS) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'string') throw new Error(`${where}.${key} must be a string`)
+  }
+  if (raw.patches !== undefined && (!Array.isArray(raw.patches) || !raw.patches.every(entry => typeof entry === 'string'))) {
+    throw new Error(`${where}.patches must be an array of strings`)
+  }
+  if (raw.env !== undefined) {
+    if (!isRecord(raw.env) || !Object.values(raw.env).every(value => typeof value === 'string')) {
+      throw new Error(`${where}.env must be a table of string values`)
+    }
+  }
+  return raw as unknown as TargetSpec
+}
+
 export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string, TargetSpec> {
   const targets: Record<string, TargetSpec> = {}
   for (const [name, spec] of Object.entries(BUILTIN_TARGETS)) targets[name] = { ...spec }
   const file = configPath(env)
   if (existsSync(file)) {
-    const doc = parseToml(readFileSync(file, 'utf8')) as { targets?: Record<string, TargetSpec> }
-    for (const [name, spec] of Object.entries(doc.targets ?? {})) {
-      targets[name] = { ...(targets[name] ?? {}), ...spec }
+    let doc: unknown
+    try {
+      doc = parseToml(readFileSync(file, 'utf8'))
+    } catch (error) {
+      throw new Error(`config ${file}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!isRecord(doc)) throw new Error(`config ${file}: expected a TOML table`)
+    const rawTargets = doc.targets
+    if (rawTargets !== undefined) {
+      if (!isRecord(rawTargets)) throw new Error(`config ${file}: "targets" must be a table`)
+      for (const [name, rawSpec] of Object.entries(rawTargets)) {
+        if (name.trim().length === 0) throw new Error(`config ${file}: target names must be non-empty`)
+        if (!isRecord(rawSpec)) throw new Error(`config ${file}: targets.${name} must be a table`)
+        const spec = validateTargetSpec(name, rawSpec, file)
+        targets[name] = { ...(targets[name] ?? {}), ...spec }
+      }
     }
   }
   return targets
@@ -71,6 +112,14 @@ export function resolveTarget(args: TargetArgs, env: NodeJS.ProcessEnv = process
   const cwd = resolve(expandHome(args.cwd ?? spec.cwd ?? process.cwd(), env))
   const dshHome = resolve(expandHome(args.dshHome ?? spec.dshHome ?? env.DSH_HOME ?? join(envHome(env), '.dsh'), env))
   const patches = (spec.patches ?? []).map(p => resolve(expandHome(p, env))).filter(p => isAbsolute(p))
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    throw new Error(`target "${name}": cwd ${JSON.stringify(cwd)} does not exist or is not a directory (create it or pass --cwd)`)
+  }
+  for (const patch of patches) {
+    if (!existsSync(patch) || !statSync(patch).isFile()) {
+      throw new Error(`target "${name}": patch ${JSON.stringify(patch)} does not exist (check patches in config or pass a valid path)`)
+    }
+  }
   return {
     name,
     profile,

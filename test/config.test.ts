@@ -21,6 +21,7 @@ describe('targets', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-'))
     const dir = join(home, '.config', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
+    mkdirSync(join(home, 'work'), { recursive: true })
     writeFileSync(join(dir, 'config.toml'), '[targets.flare]\nmodel = "other"\ncwd = "~/work"\n[targets.extra]\nprofile = "web"\n')
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
     expect(configPath(env)).toBe(join(dir, 'config.toml'))
@@ -32,5 +33,26 @@ describe('targets', () => {
   it('rejects unknown target names', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
     expect(() => resolveTarget({ target: 'nope' }, env)).toThrow(/unknown target/)
+  })
+  it('validates target entries and paths with actionable errors', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-bad-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
+    const write = (body: string): void => { writeFileSync(join(dir, 'config.toml'), body) }
+    write('[targets.flare]\nmodel = "x"\nbogus = 1\n')
+    expect(() => loadTargets(env)).toThrow(/targets\.flare: unknown key "bogus"/)
+    write('[targets.flare]\npatches = "one.yml"\n')
+    expect(() => loadTargets(env)).toThrow(/patches must be an array of strings/)
+    write('[targets.flare]\nenv = { KEY = 1 }\n')
+    expect(() => loadTargets(env)).toThrow(/env must be a table of string values/)
+    write('[targets.flare]\ncwd = 42\n')
+    expect(() => loadTargets(env)).toThrow(/cwd must be a string/)
+    write('not = [valid')
+    expect(() => loadTargets(env)).toThrow(new RegExp(`config .*config\.toml`))
+    write('[targets.extra]\nprofile = "web"\n')
+    expect(() => resolveTarget({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
+    write(`[targets.extra]\nprofile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
+    expect(() => resolveTarget({ target: 'extra' }, env)).toThrow(/patch .* does not exist/)
   })
 })

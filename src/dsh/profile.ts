@@ -64,7 +64,11 @@ export function readProfileDump(target: ResolvedTarget): ProfileDump {
   if (result.error !== undefined) throw new Error(`dsh --dump-config failed: ${result.error.message}`)
   const stderr = result.stderr ?? ''
   if (result.status !== 0) {
-    throw new Error(`dsh --profile ${target.profile} --dump-config exited ${result.status ?? 'signal'}\n${stderr.trim()}`)
+    const detail = stderr.trim()
+    if (/does not exist/i.test(detail)) {
+      throw new Error(`target "${target.name}" needs the dsh profile "${target.profile}", which does not exist in ${target.dshHome}/profiles (create it or choose another target)\n${detail}`)
+    }
+    throw new Error(`dsh --profile ${target.profile} --dump-config exited ${result.status ?? 'signal'}\n${detail}`)
   }
   return { rows: parseDump(result.stdout ?? ''), raw: result.stdout ?? '', stderr }
 }
