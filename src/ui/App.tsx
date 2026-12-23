@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { writeFileSync } from 'node:fs'
-import { Box, Static, Text, useApp, useInput, useStdin, useStdout } from 'ink'
+import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { killToEndOfLine } from '../core/input.js'
+import { insertText, killToEndOfLine, normalizePaste } from '../core/input.js'
 import {
   buildLogLines, cellWidth, sliceViewport, wrapParagraphs,
   type ClickTarget, type RenderedLine, type Span,
@@ -1063,14 +1063,18 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && /[\r\n]/.test(chunk)) {
-      if (chunk.includes('\r')) {
+      // A leading CR is an Enter (possibly followed by buffered text); keep submitting it.
+      if (chunk.startsWith('\r')) {
         const [head, ...rest] = chunk.split('\r')
         submitText(`${input.slice(0, cursor)}${head ?? ''}${input.slice(cursor)}`)
         const remainder = rest.join('\r').replace(/^\n/, '')
         if (remainder.length > 0) { setInput(remainder); setCursor(remainder.length) }
         return
       }
-      edit((value, position) => ({ value: value.slice(0, position) + chunk + value.slice(position), position: position + chunk.length }))
+      // Text containing CR/LF without a leading Enter is a paste (e.g. a terminal without bracketed paste):
+      // insert it whole rather than treating its first newline as submit.
+      const pasted = normalizePaste(chunk)
+      edit((value, position) => insertText(value, position, pasted))
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && !key.return && !key.backspace && !key.delete
@@ -1078,6 +1082,21 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       edit((value, position) => ({ value: value.slice(0, position) + chunk + value.slice(position), position: position + chunk.length }))
     }
   }, { isActive: true })
+
+  // Bracketed paste: Ink enables it for this hook and delivers the whole pasted string here, including
+  // newlines, so it can never be mistaken for Enter/useInput chunks.
+  usePaste((text) => {
+    const pasted = normalizePaste(text)
+    if (pasted.length === 0 || helpOpen) return
+    if (activePicker !== undefined && pickerView !== undefined) {
+      if (activePicker.filterable) {
+        const filterText = pasted.replace(/\s+/g, ' ')
+        setPicker({ ...activePicker, filter: activePicker.filter + filterText, index: 0 })
+      }
+      return
+    }
+    edit((value, position) => insertText(value, position, pasted))
+  })
 
   const displayedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
 
