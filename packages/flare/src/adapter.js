@@ -1,0 +1,569 @@
+/** DSH model adapter backed by Flare's continuation-gRPC service. */
+import { createHash, randomUUID } from 'node:crypto';
+import { BlockAssembler, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm';
+import { FlareClient } from './client.js';
+import {
+  MAIN_ALLOWED_TOOLS,
+  allowedToolChoice,
+  buildFlareWireTools,
+  strictToolsEnabled,
+} from './catalog.js';
+import { LoopGuard } from './loop-guard.js';
+import { recordPromptTokens } from './state.js';
+
+const MAX_LOOP_BREAKS_PER_TURN = 2;
+
+class LoopDetectedError extends Error {
+  constructor(detection) {
+    super(detection.reason);
+    this.name = 'LoopDetectedError';
+    this.loopDetected = true;
+    this.detection = detection;
+  }
+}
+
+const ROLE = {
+  system: 'ROLE_SYSTEM',
+  developer: 'ROLE_DEVELOPER',
+  user: 'ROLE_USER',
+  assistant: 'ROLE_ASSISTANT',
+  tool: 'ROLE_TOOL',
+};
+
+/** Deterministic JSON used only for local fingerprints. */
+function stable(value) {
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+  const keys = Object.keys(value).filter(key => value[key] !== undefined).sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
+}
+
+function fingerprint(value) {
+  return createHash('sha256').update(stable(value)).digest('hex');
+}
+
+function canonicalBlock(block) {
+  switch (block.type) {
+    case 'text':
+      return { type: 'text', text: block.text };
+    case 'reasoning':
+      return { type: 'reasoning', text: block.text };
+    case 'tool-call':
+      return { type: 'tool-call', id: block.id, name: block.name, arguments: block.arguments };
+    case 'image':
+      return {
+        type: 'image',
+        attachmentId: block.attachment?.attachmentId,
+        mediaType: block.attachment?.mediaType,
+        bytes: block.attachment?.bytes,
+        width: block.attachment?.width,
+        height: block.attachment?.height,
+      };
+    case 'file':
+      return {
+        type: 'file',
+        attachmentId: block.attachment?.attachmentId,
+        mediaType: block.attachment?.mediaType,
+        bytes: block.attachment?.bytes,
+      };
+    case 'tool-addition':
+    case 'tool-removal':
+      return { type: block.type, toolName: block.toolName };
+    default:
+      return { type: block.type };
+  }
+}
+
+function hashBlocks(blocks) {
+  return fingerprint(blocks.map(canonicalBlock));
+}
+
+function positiveInteger(value) {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+function modelIds(capabilities) {
+  const ids = [];
+  for (const name of capabilities.served_names ?? []) {
+    if (typeof name === 'string' && name.length > 0 && !ids.includes(name)) ids.push(name);
+  }
+  if (typeof capabilities.model_id === 'string'
+    && capabilities.model_id.length > 0
+    && !ids.includes(capabilities.model_id)) {
+    ids.push(capabilities.model_id);
+  }
+  return ids.length > 0 ? ids : ['local-model'];
+}
+
+function mapTools(tools, capabilities) {
+  const strict = Boolean(capabilities.strict_tools && capabilities.speculative_grammar_delivery);
+  return (tools ?? []).map(tool => ({
+    name: tool.name,
+    description: tool.description ?? '',
+    parameters_json: JSON.stringify(tool.parameters ?? { type: 'object', properties: {} }),
+    strict,
+  }));
+}
+
+function splitHistory(messages) {
+  let lastAssistant = -1;
+  let lastSystem = -1;
+  messages.forEach((message, index) => {
+    if (message.role === 'assistant') lastAssistant = index;
+    if (message.role === 'system') lastSystem = index;
+  });
+  const cut = lastAssistant >= 0 ? lastAssistant + 1 : lastSystem >= 0 ? lastSystem + 1 : 0;
+  return { prefix: messages.slice(0, cut), delta: messages.slice(cut) };
+}
+
+function hasToolCalls(message) {
+  return message.content.some(block => block.type === 'tool-call');
+}
+
+function finishReason(raw, hasToolCallsValue) {
+  if (raw === 'tool_calls') return { kind: 'tool-calls' };
+  if (raw === 'length' || raw === 'max_tokens') return { kind: 'max-tokens' };
+  if (hasToolCallsValue) return { kind: 'tool-calls' };
+  return { kind: 'stop' };
+}
+
+function requestInput(options) {
+  if (options.system === undefined) return [...options.messages];
+  return [
+    { role: 'system', content: [{ type: 'text', text: options.system }], source: { kind: 'system-prompt' } },
+    ...options.messages,
+  ];
+}
+
+export class FlareAdapter extends LlmAdapter {
+  constructor(ctx, config) {
+    super();
+    this.ctx = ctx;
+    this.config = config;
+    this.fixedCatalog = config.catalog === 'flare';
+    this.capabilitiesCache = undefined;
+    this.client = new FlareClient({
+      baseURL: config.baseURL,
+      apiKey: config.apiKey,
+      apiKeyEnv: config.apiKeyEnv,
+      timeoutMs: config.timeoutMs,
+    });
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: 'Flare' };
+  }
+
+  async listModels(provider, signal) {
+    const capabilities = await this.capabilities(signal);
+    return modelIds(capabilities).map(id => ({
+      provider,
+      id,
+      name: id,
+      description: 'Local Flare model served through the continuation protocol',
+      inputModalities: capabilities.supports_vision ? ['text', 'image'] : ['text'],
+    }));
+  }
+
+  async resolveModel(provider, model, signal) {
+    return this.modelInfo(provider, model, await this.capabilities(signal));
+  }
+
+  stream(options) {
+    return this.generate(options);
+  }
+
+  async capabilities(signal) {
+    const now = Date.now();
+    if (this.capabilitiesCache !== undefined && now - this.capabilitiesCache.at < 30_000) {
+      return this.capabilitiesCache.value;
+    }
+    const value = await this.client.getCapabilities(signal);
+    this.capabilitiesCache = { at: Date.now(), value };
+    return value;
+  }
+
+  modelInfo(provider, model, capabilities) {
+    const info = {
+      provider,
+      id: model,
+      name: model,
+      description: `Flare model ${capabilities.model_id ?? model}`,
+      inputModalities: capabilities.supports_vision ? ['text', 'image'] : ['text'],
+      systemPromptUpdate: 'in-history',
+    };
+    const contextWindow = positiveInteger(capabilities.max_model_len);
+    if (contextWindow !== undefined) info.context = { contextWindow };
+    const efforts = [...new Set((capabilities.reasoning_efforts ?? []).filter(Boolean))];
+    if (efforts.length > 0) {
+      info.reasoning = {
+        efforts: efforts.map(effort => ({ id: effort, name: effort })),
+        ...(efforts.includes(capabilities.default_reasoning_effort)
+          ? { defaultEffort: capabilities.default_reasoning_effort }
+          : {}),
+      };
+    }
+    return info;
+  }
+
+  async *generate(options) {
+    const input = requestInput(options);
+    const capabilities = await this.capabilities(options.signal);
+    const mappedTools = this.fixedCatalog
+      ? buildFlareWireTools(capabilities)
+      : mapTools(options.tools, capabilities);
+    const toolsHash = fingerprint(mappedTools);
+    const inputHash = fingerprint(await this.mapMessages(input, false, new Map()));
+    const persistent = options.sessionId !== undefined && options.purpose === undefined;
+    const cacheSalt = options.sessionId !== undefined
+      ? `${options.sessionId}${options.purpose === undefined ? '' : `:${options.purpose}`}`
+      : `flare-${randomUUID()}`;
+    const anchor = persistent
+      ? await this.reusableAnchor(input, options, toolsHash)
+      : undefined;
+    let turn;
+    if (anchor !== undefined) {
+      turn = {
+        parentId: anchor.state.continuationId,
+        delta: await this.mapMessages(input.slice(anchor.index + 1), true, new Map()),
+        requireExactPrefix: hasToolCalls(anchor.message),
+      };
+    } else {
+      turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
+    }
+    let attempts = 0;
+    let loopBreaks = 0;
+    const baseTurn = turn;
+    while (true) {
+      let contentEmitted = false;
+      try {
+        for await (const chunk of this.turnChunks({
+          turn,
+          options,
+          capabilities,
+          mappedTools,
+          toolsHash,
+          inputHash,
+          persistent,
+        })) {
+          if (chunk.type !== 'usage' && chunk.type !== 'finish') contentEmitted = true;
+          yield chunk;
+        }
+        return;
+      } catch (error) {
+        if (error?.loopDetected === true) {
+          if (loopBreaks >= MAX_LOOP_BREAKS_PER_TURN) {
+            throw new LlmError(
+              `Flare entered a repetition loop after ${MAX_LOOP_BREAKS_PER_TURN} breaks (${error.detection.reason})`,
+              'INVALID_RESPONSE',
+            );
+          }
+          loopBreaks += 1;
+          turn = {
+            ...baseTurn,
+            delta: [
+              ...baseTurn.delta,
+              {
+                role: ROLE.user,
+                parts: [{ text: 'You entered a repetition loop. Stop repeating and give a concise direct action or final answer.' }],
+              },
+            ],
+            requireExactPrefix: false,
+          };
+          continue;
+        }
+        const rebuildable = error?.rebuildable === true
+          && contentEmitted === false
+          && attempts === 0;
+        if (!rebuildable) throw error;
+        attempts += 1;
+        turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
+      }
+    }
+  }
+
+  async createFromHistory(input, mappedTools, cacheSalt, options) {
+    const { prefix, delta } = splitHistory(input);
+    const request = {
+      messages: await this.mapMessages(prefix, true, new Map()),
+      tools: mappedTools,
+      cache_salt: cacheSalt,
+      prefill: true,
+    };
+    if (options.reasoningEffort !== undefined) request.reasoning_effort = String(options.reasoningEffort);
+    const info = await this.client.createContinuation(request, options.signal);
+    return {
+      continuation: info,
+      turn: {
+        parentId: info.continuation_id,
+        delta: await this.mapMessages(delta, true, new Map()),
+        requireExactPrefix: false,
+      },
+    };
+  }
+
+  async reusableAnchor(input, options, toolsHash) {
+    let index = -1;
+    for (let at = input.length - 1; at >= 0; at -= 1) {
+      if (input[at].role === 'assistant') {
+        index = at;
+        break;
+      }
+    }
+    if (index < 0) return undefined;
+    const message = input[index];
+    const source = message.source;
+    const envelope = source?.kind === 'model' ? source.replayState : undefined;
+    const state = envelope !== null && typeof envelope === 'object' ? envelope.response : undefined;
+    if (state === null || typeof state !== 'object'
+      || state.v !== 1
+      || state.provider !== options.provider
+      || state.model !== options.model
+      || typeof state.continuationId !== 'string'
+      || state.continuationId.length === 0
+      || state.toolsHash !== toolsHash
+      || (state.reasoningEffort ?? null) !== (options.reasoningEffort ?? null)) {
+      return undefined;
+    }
+    const prefix = await this.mapMessages(input.slice(0, index), false, new Map());
+    if (fingerprint(prefix) !== state.inputHash) return undefined;
+    if (hashBlocks(message.content) !== state.assistantHash) return undefined;
+    return { index, message, state };
+  }
+
+  async *turnChunks({
+    turn, options, capabilities, mappedTools, toolsHash, inputHash, persistent,
+  }) {
+    const start = {
+      parent_continuation_id: turn.parentId,
+      delta_messages: turn.delta,
+      parallel_tool_calls: true,
+      require_exact_prefix: turn.requireExactPrefix,
+    };
+    if (this.fixedCatalog) {
+      const catalogNames = new Set(mappedTools.map(tool => tool.name));
+      const offered = options.tools === undefined
+        ? MAIN_ALLOWED_TOOLS
+        : options.tools.map(tool => tool.name).filter(name => catalogNames.has(name));
+      const allowed = offered.filter(name => catalogNames.has(name));
+      if (strictToolsEnabled(capabilities) && allowed.length > 0) {
+        start.tool_choice = allowedToolChoice(allowed, false);
+      }
+    }
+    if (options.reasoningEffort !== undefined) start.reasoning_effort = String(options.reasoningEffort);
+    if (options.maxTokens !== undefined) start.max_output_tokens = options.maxTokens;
+    if (typeof options.temperature === 'number') start.sampling = { temperature: options.temperature };
+
+    const assembler = new BlockAssembler();
+    const out = [];
+    const emit = (chunk) => {
+      assembler.push(chunk);
+      out.push(chunk);
+      return chunk;
+    };
+    const loopGuard = new LoopGuard();
+    let nextIndex = 0;
+    let text;
+    let reasoning;
+    const calls = new Map();
+    let completed;
+    for await (const event of this.client.sessionTurn(start, options.signal)) {
+      if (event.reasoning_delta) {
+        if (reasoning === undefined) {
+          const index = nextIndex++;
+          reasoning = { index, text: '' };
+          emit({ type: 'block-start', index, blockType: 'reasoning' });
+        }
+        reasoning.text += event.reasoning_delta.text;
+        const detection = loopGuard.pushReasoning(event.reasoning_delta.text);
+        if (detection !== undefined) throw new LoopDetectedError(detection);
+        emit({ type: 'reasoning-delta', index: reasoning.index, text: event.reasoning_delta.text });
+      } else if (event.text_delta) {
+        if (text === undefined) {
+          const index = nextIndex++;
+          text = { index, text: '' };
+          emit({ type: 'block-start', index, blockType: 'text' });
+        }
+        text.text += event.text_delta.text;
+        const detection = loopGuard.pushText(event.text_delta.text);
+        if (detection !== undefined) throw new LoopDetectedError(detection);
+        emit({ type: 'text-delta', index: text.index, text: event.text_delta.text });
+      } else if (event.tool_call_delta) {
+        const delta = event.tool_call_delta;
+        const callIndex = Number(delta.call_index ?? 0);
+        const entry = calls.get(callIndex) ?? { id: '', name: '', arguments: '', argumentsJson: '' };
+        if (typeof delta.id === 'string' && delta.id.length > 0) entry.id = delta.id;
+        if (typeof delta.name === 'string' && delta.name.length > 0) entry.name = delta.name;
+        if (typeof delta.arguments_delta === 'string') entry.arguments += delta.arguments_delta;
+        if (delta.completed && typeof delta.arguments_json === 'string' && delta.arguments_json.length > 0) {
+          entry.argumentsJson = delta.arguments_json;
+        }
+        if (typeof delta.arguments_delta === 'string' && delta.arguments_delta.length > 0) {
+          const detection = loopGuard.pushToolArgs(callIndex, entry.name || delta.name || '', delta.arguments_delta);
+          if (detection !== undefined) throw new LoopDetectedError(detection);
+        }
+        calls.set(callIndex, entry);
+      } else if (event.error) {
+        const failure = new LlmError(
+          `Flare turn failed (${event.error.code}): ${event.error.message}`,
+          'SERVER',
+        );
+        failure.rebuildable = event.error.code === 'failed_precondition' || event.error.code === 'not_found';
+        throw failure;
+      } else if (event.completed) {
+        completed = event.completed;
+        break;
+      }
+    }
+    if (completed === undefined) throw new LlmError('Flare turn ended without completion', 'STREAM_CLOSED');
+    if (reasoning !== undefined) {
+      emit({
+        type: 'block-end',
+        index: reasoning.index,
+        block: { type: 'reasoning', text: reasoning.text },
+      });
+    }
+    if (text !== undefined) {
+      emit({ type: 'block-end', index: text.index, block: { type: 'text', text: text.text } });
+    }
+    const orderedCalls = [...calls.entries()].sort((left, right) => left[0] - right[0]);
+    for (const [callIndex, entry] of orderedCalls) {
+      const name = entry.name;
+      if (name.length === 0) continue;
+      const id = entry.id.length > 0 ? entry.id : `call-${callIndex}`;
+      const parameters = entry.argumentsJson.length > 0 ? entry.argumentsJson : entry.arguments;
+      const args = parameters.length > 0 ? parameters : '{}';
+      const index = nextIndex++;
+      emit({ type: 'block-start', index, blockType: 'tool-call' });
+      emit({ type: 'tool-call-delta', index, id, name, argumentsDelta: args });
+      emit({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } });
+    }
+    const blocks = assembler.blocks();
+    if (blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
+    const promptTokens = Number(completed.prompt_tokens ?? 0);
+    const reusedTokens = Number(completed.reused_tokens ?? 0);
+    const outputTokens = Number(completed.output_tokens ?? 0);
+    const usage = {
+      inputTokens: Math.max(0, promptTokens - reusedTokens),
+      outputTokens,
+      cacheReadTokens: reusedTokens,
+      totalTokens: promptTokens + outputTokens,
+    };
+    const continuationId = completed.continuation?.continuation_id ?? '';
+    const replay = persistent && continuationId.length > 0
+      ? {
+          response: {
+            v: 1,
+            provider: options.provider,
+            model: options.model,
+            continuationId,
+            toolsHash,
+            inputHash,
+            reasoningEffort: options.reasoningEffort ?? null,
+            assistantHash: hashBlocks(blocks),
+            promptTokens,
+          },
+        }
+      : undefined;
+    const reason = finishReason(completed.finish_reason, blocks.some(block => block.type === 'tool-call'));
+    if (persistent) recordPromptTokens(options.sessionId, promptTokens, capabilities.max_model_len);
+    emit({ type: 'usage', usage });
+    emit(replay === undefined ? { type: 'finish', reason } : { type: 'finish', reason, replayState: replay });
+    for (const chunk of out) yield chunk;
+  }
+
+  async mapMessages(messages, wire, imageCache) {
+    const toolNames = new Map();
+    for (const message of messages) {
+      for (const block of message.content) {
+        if (block.type === 'tool-call' && typeof block.id === 'string') {
+          toolNames.set(block.id, block.name);
+        }
+      }
+    }
+    const mapped = [];
+    for (const message of messages) {
+      if (message.role === 'tool') {
+        const callId = message.toolCallId ?? message.source?.callId ?? '';
+        const texts = [];
+        const images = [];
+        for (const block of message.content) {
+          if (block.type === 'text') texts.push(block.text);
+          else if (block.type === 'image') images.push(await this.imageUrl(block.attachment, wire, imageCache));
+          else if (block.type === 'file') texts.push(`[file: ${block.attachment?.name ?? 'attachment'}]`);
+        }
+        mapped.push({
+          role: ROLE.tool,
+          parts: [{
+            tool_result: {
+              id: callId,
+              name: toolNames.get(callId) ?? '',
+              content: texts.join('\n'),
+              is_error: message.isError === true,
+              image_urls: images,
+            },
+          }],
+        });
+        continue;
+      }
+      const parts = [];
+      for (const block of message.content) {
+        switch (block.type) {
+          case 'text':
+            parts.push({ text: block.text });
+            break;
+          case 'reasoning':
+            parts.push({ reasoning: block.text });
+            break;
+          case 'image':
+            parts.push({ image_url: await this.imageUrl(block.attachment, wire, imageCache) });
+            break;
+          case 'tool-call':
+            parts.push({
+              tool_call: {
+                id: block.id,
+                name: block.name,
+                arguments_json: typeof block.arguments === 'string' ? block.arguments : '{}',
+              },
+            });
+            break;
+          case 'tool-addition':
+            parts.push({ text: `[tool added: ${block.toolName}]` });
+            break;
+          case 'tool-removal':
+            parts.push({ text: `[tool removed: ${block.toolName}]` });
+            break;
+          case 'file':
+            parts.push({ text: `[file: ${block.attachment?.name ?? 'attachment'}]` });
+            break;
+          default:
+            throw new LlmError(`llm-flare: unsupported content block "${block.type}"`, 'UNSUPPORTED_CONTENT');
+        }
+      }
+      if (parts.length === 0) parts.push({ text: '' });
+      mapped.push({ role: ROLE[message.role], parts });
+    }
+    return mapped;
+  }
+
+  async imageUrl(attachment, wire, imageCache) {
+    if (!wire) {
+      return `flare-image:${attachment.attachmentId}:${attachment.mediaType}:${attachment.width}x${attachment.height}`;
+    }
+    if (imageCache.has(attachment.attachmentId)) return imageCache.get(attachment.attachmentId);
+    const attachments = this.ctx.get('attachments');
+    if (attachments === undefined) {
+      throw new LlmError('llm-flare: image input requires the attachment service', 'UNSUPPORTED_CONTENT');
+    }
+    const stored = await attachments.readImage(attachment);
+    const url = `data:${stored.ref.mediaType};base64,${Buffer.from(stored.data).toString('base64')}`;
+    imageCache.set(attachment.attachmentId, url);
+    return url;
+  }
+
+  close() {
+    this.client.close();
+  }
+}

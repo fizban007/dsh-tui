@@ -1,0 +1,228 @@
+/** Flare Code agent profile plugin: system prompt and scout/audit/modify workers. */
+import z from '@deepseek-ai/schemastery';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  DEFAULT_MAIN_SYSTEM_PROMPT,
+  composeSystemPrompt,
+  withProgressUpdates,
+} from './src/system-prompt.js';
+import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
+import { runWorker } from './src/worker.js';
+import { mergeModifyWorkspaces } from './src/merge.js';
+import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
+import { addTouchedFiles, clearSessionState } from './src/state.js';
+
+export const name = 'flare-agent';
+export const inject = ['flare', 'tools', 'systemPrompt'];
+
+export const Config = z.object({
+  /** Override for flare-code's DEFAULT_MAIN_SYSTEM_PROMPT. */
+  systemPrompt: z.string().default(''),
+  /** Append repository AGENTS.md guidance from the session working directory and its ancestors. */
+  loadAgentsMd: z.boolean().default(true),
+  /** Insert Freehand's "Progress updates" block into the trunk system prompt. */
+  progressUpdates: z.boolean().default(true),
+  /** Screen worker shell/external-file actions through /v1/systemone before execution. */
+  safetyEnabled: z.boolean().default(true),
+  /** Auto-approve flagged actions (flare-code --allow-unsafe). */
+  allowUnsafe: z.boolean().default(false),
+  /** Automatic execution threshold for SystemOne safety probability. */
+  safetyThreshold: z.number().default(DEFAULT_SAFE_THRESHOLD),
+});
+
+const TEXT_OUTPUT = {
+  schema: { type: 'string' },
+  render: (_args, value) => [{ type: 'text', text: value }],
+};
+
+function currentRepoRoot(ctx, session) {
+  const workingDirectory = ctx.get('workingDirectory');
+  if (workingDirectory !== undefined) {
+    try {
+      return workingDirectory.get(session);
+    } catch {
+      /* fall through */
+    }
+  }
+  return session?.header?.cwd ?? process.cwd();
+}
+
+function lastAssistantContinuation(session) {
+  const messages = session.deriveMessages();
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role !== 'assistant') continue;
+    const response = message.source?.replayState?.response;
+    if (response === null || typeof response !== 'object' || typeof response.continuationId !== 'string') {
+      return undefined;
+    }
+    const calls = message.content
+      .filter(block => block.type === 'tool-call')
+      .map(block => ({
+        id: block.id,
+        name: block.name,
+        arguments: block.arguments,
+        continuationId: response.continuationId,
+      }));
+    return { continuationId: response.continuationId, calls };
+  }
+  return undefined;
+}
+
+function parseAssignment(kind, args) {
+  const key = kind === 'modify' ? 'task' : 'question';
+  const value = typeof args?.[key] === 'string' ? args[key].trim() : '';
+  if (value.length === 0) throw new Error(`${kind} ${key} must not be empty`);
+  if (value.length > MAX_FORK_PROMPT_CHARS) {
+    throw new Error(`${kind} ${key} exceeds the ${MAX_FORK_PROMPT_CHARS}-character fork prompt limit`);
+  }
+  return value;
+}
+
+export function apply(ctx, config) {
+  const workingDirectory = ctx.get('workingDirectory');
+  const modifyBatches = new Map();
+  const screener = new SafetyScreener({
+    baseURL: ctx.get('flare')?.client?.baseURL ?? '',
+    apiKey: ctx.get('flare')?.client?.apiKey,
+    threshold: config.safetyThreshold,
+  });
+
+  const joinModifyBatch = (key, expected, repoRoot, sessionId, workspace, success) => {
+    let batch = modifyBatches.get(key);
+    if (batch === undefined) {
+      batch = { expected, workspaces: [], waiters: [], started: false };
+      modifyBatches.set(key, batch);
+    }
+    return new Promise((resolve, reject) => {
+      if (success) batch.workspaces.push(workspace);
+      batch.waiters.push({ resolve, reject });
+      if (!batch.started && batch.waiters.length >= batch.expected) {
+        batch.started = true;
+        Promise.resolve().then(async () => {
+          if (batch.workspaces.length === 1) {
+            const applied = await batch.workspaces[0].applyToRepo();
+            addTouchedFiles(sessionId, applied.modified_paths ?? []);
+          } else if (batch.workspaces.length > 1) {
+            const merged = await mergeModifyWorkspaces(repoRoot, batch.workspaces);
+            addTouchedFiles(sessionId, merged.modified_paths ?? []);
+          }
+        }).then(
+          () => {
+            modifyBatches.delete(key);
+            for (const waiter of batch.waiters) waiter.resolve();
+          },
+          (error) => {
+            modifyBatches.delete(key);
+            for (const waiter of batch.waiters) waiter.reject(error);
+          },
+        );
+      }
+    });
+  };
+  ctx.systemPrompt.section({
+    name: 'flare:system-prompt',
+    order: 0,
+    complete: true,
+    interpolate: false,
+    text: ({ session }) => {
+      const base = config.systemPrompt.trim().length > 0
+        ? config.systemPrompt
+        : DEFAULT_MAIN_SYSTEM_PROMPT;
+      const prompt = config.progressUpdates === false ? base : withProgressUpdates(base);
+      const repoRoot = session !== undefined && workingDirectory !== undefined
+        ? workingDirectory.get(session)
+        : (session?.header?.cwd ?? process.cwd());
+      return composeSystemPrompt(prompt, repoRoot, config.loadAgentsMd);
+    },
+  });
+
+  const registerWorkerTool = (kind, parameterName, description) => {
+    ctx.tools.register(defineTool({
+      name: kind,
+      description,
+      parameters: {
+        [parameterName]: {
+          type: 'string',
+          required: true,
+          description: `Concise 1-2 sentence mission (max ${MAX_FORK_PROMPT_CHARS} chars).`,
+        },
+      },
+      output: TEXT_OUTPUT,
+      isConcurrencySafe: () => true,
+      execute: async (args, exec) => {
+        const agent = exec.agent;
+        if (agent === undefined) throw new Error(`flare ${kind} requires a live agent session`);
+        const session = agent.session;
+        const anchor = lastAssistantContinuation(session);
+        if (anchor === undefined) {
+          throw new Error(`flare ${kind} requires a Flare assistant continuation in the session transcript`);
+        }
+        const assignment = parseAssignment(kind, args);
+        const repoRoot = currentRepoRoot(ctx, session);
+        const model = agent.model.current();
+        const flare = ctx.get('flare');
+        const capabilities = await flare.adapter.capabilities(exec.signal);
+        const authorizer = createWorkerAuthorizer({
+          ctx,
+          agent,
+          sessionId: session.id,
+          capabilities,
+          screener,
+          config,
+          callId: exec.callId,
+        });
+        const expectedModify = kind === 'modify'
+          ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
+          : 1;
+        const batchKey = `${session.id}:${anchor.continuationId}`;
+        const result = await runWorker({
+          service: ctx.get('flare'),
+          kind,
+          assignment,
+          allTurnCalls: anchor.calls.length > 0
+            ? anchor.calls
+            : [{ id: exec.callId, name: kind, arguments: JSON.stringify(args), continuationId: anchor.continuationId }],
+          activeCallId: exec.callId,
+          repoRoot,
+          signal: exec.signal,
+          reasoningEffort: model?.reasoningEffort,
+          sessionId: session.id,
+          authorizer,
+          onModifyResult: kind === 'modify' && expectedModify > 1
+            ? (workspace, _diff, success) => joinModifyBatch(batchKey, expectedModify, repoRoot, session.id, workspace, success)
+            : undefined,
+          onProgress: (event) => {
+            flare?.emitWorkerProgress?.({
+              ...event,
+              sessionId: session.id,
+              callId: exec.callId,
+              kind,
+            });
+          },
+        });
+        return result;
+      },
+    }));
+  };
+
+  registerWorkerTool(
+    'scout',
+    'question',
+    'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).',
+  );
+  registerWorkerTool(
+    'audit',
+    'question',
+    'Dispatch a targeted read-only code review or invariant audit (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.',
+  );
+  registerWorkerTool(
+    'modify',
+    'task',
+    'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.',
+  );
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    clearSessionState(agent.session.id);
+  });
+}

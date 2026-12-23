@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Flare provider",
+    "description": "Routes model requests to a local Flare server through its continuation gRPC service, keeping turn-boundary prefix reuse instead of resending the whole prompt over HTTP."
+  }
+}

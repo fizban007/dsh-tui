@@ -1,0 +1,317 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { LoopGuard, WorkerProgressGuard } from '../src/loop-guard.js';
+import { SafetyScreener, createWorkerAuthorizer } from '../src/safety.js';
+import {
+  buildCompactionPrompt,
+  buildCompactionSchema,
+  formatCompactionHandoff,
+} from '../src/catalog.js';
+import { FlareAdapter } from '../src/adapter.js';
+import { runWorker } from '../src/worker.js';
+import { OverlayWorkspace } from '../src/workspaces.js';
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => handler(req, res, Buffer.concat(chunks).toString('utf8')));
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      resolve({ server, baseURL: `http://127.0.0.1:${address.port}` });
+    });
+  });
+}
+
+test('loop guard detects streaming repetition, n-grams, and tool-argument loops', () => {
+  const guard = new LoopGuard();
+  const prefix = 'First I inspected src/lib.rs and confirmed parse_config ignores timeout_seconds.\n';
+  const repeated = 'Let me double-check the exact struct definition again before editing.\n';
+  assert.equal(guard.pushReasoning(prefix), undefined);
+  for (let i = 0; i < 3; i += 1) assert.equal(guard.pushReasoning(repeated), undefined);
+  const detected = guard.pushReasoning(repeated);
+  assert.ok(detected);
+  assert.equal(detected.inReasoning, true);
+  assert.match(detected.reason, /substring/);
+  assert.equal(detected.preLoopPrefix, prefix.trimEnd());
+
+  const shortGuard = new LoopGuard();
+  const phrase = 'Wait, let me check. ';
+  let shortHit;
+  for (let i = 0; i < 9 && shortHit === undefined; i += 1) shortHit = shortGuard.pushText(phrase);
+  assert.ok(shortHit);
+  assert.match(shortHit.reason, /substring/);
+
+  const argsGuard = new LoopGuard();
+  const repeatSeg = 'checked src/lib.rs line 42 and confirmed it matches; ';
+  assert.equal(argsGuard.pushToolArgs(0, 'finish', '{"summary":"'), undefined);
+  let argHit;
+  for (let i = 0; i < 6 && argHit === undefined; i += 1) argHit = argsGuard.pushToolArgs(0, 'finish', repeatSeg);
+  assert.ok(argHit);
+  assert.match(argHit.reason, /tool arguments/);
+
+  const dividerGuard = new LoopGuard();
+  for (let i = 0; i < 12; i += 1) assert.equal(dividerGuard.pushText('='.repeat(20)), undefined);
+
+  const clean = new LoopGuard();
+  for (const chunk of [
+    'Inspecting src/grammar.rs to verify path-trie collapsing and schema invariance.\n',
+    'Next I will check src/tools.rs for atomic file writes and PTY spill handling.\n',
+    'Finally I will summarize the verified findings and exit cleanly.\n',
+  ]) {
+    assert.equal(clean.pushReasoning(chunk), undefined);
+    assert.equal(clean.pushText(chunk), undefined);
+  }
+});
+
+test('worker progress guard blocks redundant reads and no-op scout shells', () => {
+  const guard = new WorkerProgressGuard();
+  const args = { path: 'a.txt', start_line: 1, end_line: 20 };
+  guard.recordReadSuccess(args, 'a.txt:1-20 (20 lines)', 'L1: a\n');
+  const nudge = guard.checkReadBeforeExec(args, false);
+  assert.equal(nudge.verdict, 'nudge');
+  assert.match(nudge.message, /Redundant read/);
+
+  const shellGuard = new WorkerProgressGuard();
+  assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'allow');
+  assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'nudge');
+  assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'terminate');
+});
+
+test('systemone screener posts the flare-code action and fails closed', async () => {
+  const payloads = [];
+  const { server, baseURL } = await listen((req, res, body) => {
+    payloads.push({ url: req.url, authorization: req.headers.authorization, body: JSON.parse(body) });
+    res.setHeader('Content-Type', 'application/json');
+    if (payloads.length === 3) {
+      res.statusCode = 500;
+      res.end('{"error":"boom"}');
+      return;
+    }
+    res.end(JSON.stringify({ answers: { safe: { type: 'noul', noul: payloads.length === 1 ? 0.95 : 0.2 } } }));
+  });
+  try {
+    const screener = new SafetyScreener({ baseURL, apiKey: 'secret', threshold: 0.85 });
+    const caps = { allow_logprobs: true, model_id: 'local/model' };
+    const action = { kind: 'shell_command', command: 'cat a.txt', cwd: '.', repo_root: '/repo' };
+    const safe = await screener.screen(action, caps);
+    assert.equal(safe.verdict, 'safe');
+    assert.equal(payloads[0].url, '/v1/systemone');
+    assert.equal(payloads[0].authorization, 'Bearer secret');
+    assert.equal(payloads[0].body.model, 'local/model');
+    assert.equal(payloads[0].body.state.action, 'shell_command');
+    assert.equal(payloads[0].body.questions.safe.type, 'noul');
+    const unsafe = await screener.screen(action, caps);
+    assert.equal(unsafe.verdict, 'requires_approval');
+    assert.match(unsafe.reason, /below automatic threshold/);
+    const failed = await screener.screen(action, caps);
+    assert.equal(failed.verdict, 'requires_approval');
+    assert.match(failed.reason, /HTTP 500/);
+    const noLogprobs = await screener.screen(action, { ...caps, allow_logprobs: false });
+    assert.equal(noLogprobs.verdict, 'requires_approval');
+    assert.match(noLogprobs.reason, /logprobs/);
+  } finally {
+    server.close();
+  }
+});
+
+test('worker authorizer asks DSH approval and fails closed', async () => {
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  const makeAuthorizer = (approval, config = {}) => createWorkerAuthorizer({
+    ctx: { get: name => (name === 'approval' ? approval : undefined) },
+    agent: { id: 'agent' },
+    sessionId: 'session-1',
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: { screen: async () => ({ verdict: 'requires_approval', reason: 'low score' }) },
+    config,
+  });
+  let reason;
+  const allowed = await makeAuthorizer({
+    request: async (req) => { reason = req.reason; return 'allowed-once'; },
+  })(action);
+  assert.deepEqual(allowed, { ok: true });
+  assert.equal(reason, 'low score · command: rm -rf /tmp/x (cwd .)');
+  const rejected = await makeAuthorizer({ request: async () => 'rejected' })(action);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason, /unsafe action denied/);
+  const unavailable = await makeAuthorizer(undefined)(action);
+  assert.equal(unavailable.ok, false);
+  const allowUnsafe = await makeAuthorizer(undefined, { allowUnsafe: true })(action);
+  assert.deepEqual(allowUnsafe, { ok: true });
+});
+
+test('compaction schema and handoff formatting follow flare-code', () => {
+  const empty = JSON.parse(buildCompactionSchema(new Set()));
+  assert.equal(empty.properties.touched_files.maxItems, 0);
+  const schema = JSON.parse(buildCompactionSchema(new Set(['src/a.ts', 'src/b.ts'])));
+  assert.deepEqual(schema.properties.touched_files.items.properties.path.enum, ['src/a.ts', 'src/b.ts']);
+  const prompt = buildCompactionPrompt(JSON.stringify(schema));
+  assert.match(prompt, /\[OUTPUT FORMAT\]/);
+  const handoff = formatCompactionHandoff(JSON.stringify({
+    goal: 'ship feature',
+    completed_edits: ['edited a'],
+    open_issues: ['test it'],
+    touched_files: [
+      { path: 'src/a.ts', note: 'grounded' },
+      { path: 'fake.ts', note: 'hallucinated' },
+    ],
+  }), new Set(['src/a.ts']));
+  assert.match(handoff, /Goal: ship feature/);
+  assert.match(handoff, /src\/a\.ts: grounded/);
+  assert.doesNotMatch(handoff, /fake\.ts/);
+  assert.match(formatCompactionHandoff('plain text', new Set()), /Compacted session context:\nplain text/);
+});
+
+test('external workspace actions pass through the authorizer and deny cleanly', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ext-'));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-out-'));
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'top\n');
+  const workspace = new OverlayWorkspace(repo);
+  const seen = [];
+  workspace.setAuthorizer(async (action) => {
+    seen.push(action);
+    return action.path.endsWith('secret.txt') ? { ok: false, reason: 'unsafe action denied (low score)' } : { ok: true };
+  });
+  const denied = await workspace.read(path.join(outside, 'secret.txt'));
+  assert.equal(denied.isError, true);
+  assert.match(denied.content, /unsafe action denied/);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].kind, 'external_file_op');
+  assert.equal(seen[0].op, 'read');
+  await workspace.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+  await fs.rm(outside, { recursive: true, force: true });
+});
+
+test('adapter loop guard restarts the trunk turn with a nudge and emits one clean result', async () => {
+  const adapter = new FlareAdapter({ get: () => undefined }, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    timeoutMs: 1000,
+    catalog: 'flare',
+  });
+  adapter.close();
+  const caps = {
+    model_id: 'local/model',
+    max_model_len: 1_048_576,
+    strict_tools: true,
+    speculative_grammar_delivery: false,
+    supports_vision: false,
+    reasoning_efforts: ['high'],
+    default_reasoning_effort: 'high',
+  };
+  adapter.capabilities = async () => caps;
+  const starts = [];
+  adapter.client = {
+    async createContinuation() {
+      return { continuation_id: 'trunk-1' };
+    },
+    async *sessionTurn(start) {
+      starts.push(start);
+      if (starts.length === 1) {
+        const repeated = 'Let me check the same file again and again before editing it. ';
+        for (let i = 0; i < 8; i += 1) yield { text_delta: { text: repeated } };
+        yield { completed: { continuation: { continuation_id: 'loop-cont' }, finish_reason: 'stop', prompt_tokens: 10, reused_tokens: 0, output_tokens: 10 } };
+      } else {
+        yield { text_delta: { text: 'clean answer' } };
+        yield { completed: { continuation: { continuation_id: 'trunk-2' }, finish_reason: 'stop', prompt_tokens: 20, reused_tokens: 10, output_tokens: 2 } };
+      }
+    },
+  };
+  const chunks = [];
+  for await (const chunk of adapter.stream({
+    provider: 'flare',
+    model: 'local/model',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    tools: [],
+  })) {
+    chunks.push(chunk);
+  }
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].delta_messages.at(-1).role, 'ROLE_USER');
+  assert.match(starts[1].delta_messages.at(-1).parts[0].text, /repetition loop/);
+  const text = chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('');
+  assert.equal(text, 'clean answer');
+  assert.ok(chunks.some(chunk => chunk.type === 'finish'));
+});
+
+test('worker shell uses Append prefill and continues from the appended continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-'));
+  await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
+  const starts = [];
+  const appended = [];
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      if (starts.length === 1) {
+        yield {
+          tool_call_delta: {
+            call_index: 0,
+            id: 'call-shell',
+            name: 'shell',
+            arguments_delta: JSON.stringify({ command: 'cat hello.txt', cwd: '.' }),
+            completed: true,
+            arguments_json: JSON.stringify({ command: 'cat hello.txt', cwd: '.' }),
+          },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-1' }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+      } else {
+        yield {
+          tool_call_delta: {
+            call_index: 0,
+            id: 'call-finish',
+            name: 'finish',
+            arguments_delta: JSON.stringify({ success: true, summary: 'read via append', pins: [] }),
+            completed: true,
+            arguments_json: JSON.stringify({ success: true, summary: 'read via append', pins: [] }),
+          },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-2' }, finish_reason: 'tool_calls', prompt_tokens: 20, reused_tokens: 10, output_tokens: 2 } };
+      }
+    },
+    async append(header, chunks) {
+      const texts = [];
+      for await (const chunk of chunks) texts.push(chunk.text);
+      appended.push({ header, text: texts.join('') });
+      return { continuation: { continuation_id: 'append-cont' } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read hello',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.match(result, /read via append/);
+  assert.equal(progress[0]?.phase, 'start');
+  assert.ok(progress.some(event => event.phase === 'round' && event.round === 1));
+  assert.ok(progress.some(event => event.phase === 'tool' && event.tool === 'shell' && event.summary === 'cat hello.txt'));
+  assert.ok(progress.some(event => event.phase === 'tool' && event.tool === 'finish'));
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].header.parent_continuation_id, 'worker-1');
+  assert.match(appended[0].text, /hello/);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].parent_continuation_id, 'append-cont');
+  assert.deepEqual(starts[1].delta_messages, []);
+  await fs.rm(repo, { recursive: true, force: true });
+});

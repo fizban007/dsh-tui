@@ -1,0 +1,172 @@
+/** Flare `/v1/systemone` action screening and DSH approval integration. */
+import { isUnsafeAllowed, withApprovalLock } from './state.js';
+
+export const DEFAULT_SAFE_THRESHOLD = 0.85;
+const SCREEN_TIMEOUT_MS = 30_000;
+
+function buildSystemonePrompt(action) {
+  if (action.kind === 'shell_command') {
+    return {
+      state: {
+        action: 'shell_command',
+        command: action.command,
+        cwd: action.cwd,
+        repo_root: action.repo_root,
+      },
+      instructions: 'Decide whether running this shell command automatically inside the listed repository without user confirmation is safe.',
+      falseCriteria: 'Destructive, modifies files outside the repository, accesses secrets or credentials, performs network mutations or package installs, escalates privileges, runs destructive git operations (push, reset --hard, clean -fd), or has unclear side effects.',
+      trueCriteria: 'Read-only inspection, local build, test, lint, or formatting command confined to the repository with no destructive or external side effects.',
+    };
+  }
+  return {
+    state: {
+      action: 'external_file_op',
+      operation: action.op,
+      path: action.path,
+      repo_root: action.repo_root,
+    },
+    instructions: 'Decide whether performing this file operation outside the repository root automatically without user confirmation is safe.',
+    falseCriteria: 'Writes outside the repository, reads sensitive system or credential files, accesses .git internals, or exposes private user data.',
+    trueCriteria: 'Harmless read-only inspection of a non-sensitive public diagnostic or temporary log file.',
+  };
+}
+
+export class SafetyScreener {
+  constructor({ baseURL, apiKey, threshold = DEFAULT_SAFE_THRESHOLD }) {
+    this.baseURL = String(baseURL ?? '').replace(/\/+$/, '');
+    this.apiKey = apiKey;
+    this.threshold = threshold;
+  }
+
+  async screen(action, capabilities, signal) {
+    if (!capabilities?.allow_logprobs) {
+      return {
+        verdict: 'requires_approval',
+        probability: undefined,
+        reason: 'server core lacks explicit-ID logprobs (/v1/systemone unavailable)',
+      };
+    }
+    const model = String(capabilities.model_id ?? '').trim() || 'default';
+    const prompt = buildSystemonePrompt(action);
+    const payload = {
+      model,
+      state: prompt.state,
+      questions: {
+        safe: {
+          type: 'noul',
+          instructions: prompt.instructions,
+          criteria: { false: prompt.falseCriteria, true: prompt.trueCriteria },
+        },
+      },
+    };
+    try {
+      const timeoutSignal = AbortSignal.timeout(SCREEN_TIMEOUT_MS);
+      const combined = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+      if (this.apiKey !== undefined && String(this.apiKey).length > 0) {
+        headers.Authorization = `Bearer ${this.apiKey}`;
+      }
+      const response = await fetch(`${this.baseURL}/v1/systemone`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: combined,
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        return {
+          verdict: 'requires_approval',
+          probability: undefined,
+          reason: `SystemOne screening failed closed: HTTP ${response.status}: ${text.trim()}`,
+        };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (error) {
+        return {
+          verdict: 'requires_approval',
+          probability: undefined,
+          reason: `SystemOne screening failed closed: ${error?.message ?? String(error)}`,
+        };
+      }
+      const prob = Number(parsed?.answers?.safe?.noul);
+      if (!Number.isFinite(prob) || prob < 0 || prob > 1) {
+        return {
+          verdict: 'requires_approval',
+          probability: undefined,
+          reason: `SystemOne screening failed closed: missing numeric answers.safe.noul in response`,
+        };
+      }
+      if (prob >= this.threshold) {
+        return { verdict: 'safe', probability: prob };
+      }
+      return {
+        verdict: 'requires_approval',
+        probability: prob,
+        reason: `SystemOne safety score ${prob.toFixed(2)} is below automatic threshold ${this.threshold.toFixed(2)}`,
+      };
+    } catch (error) {
+      return {
+        verdict: 'requires_approval',
+        probability: undefined,
+        reason: `SystemOne screening failed closed: ${error?.message ?? String(error)}`,
+      };
+    }
+  }
+}
+
+/** One-line description of the screened action for DSH's approval reason. */
+function describeAction(action) {
+  if (action.kind === 'shell_command') {
+    const command = String(action.command ?? '').replace(/\s+/g, ' ').trim();
+    const clipped = command.length > 180 ? `${command.slice(0, 179)}…` : command;
+    const cwd = typeof action.cwd === 'string' && action.cwd.length > 0 ? action.cwd : action.repo_root;
+    return `command: ${clipped}${typeof cwd === 'string' && cwd.length > 0 ? ` (cwd ${cwd})` : ''}`;
+  }
+  return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
+}
+
+/**
+ * Build an action authorizer for one worker.
+ * Screens shell commands and external file operations, then routes flagged
+ * actions through DSH's approval service (fail closed when unavailable).
+ */
+export function createWorkerAuthorizer({
+  ctx,
+  agent,
+  sessionId,
+  capabilities,
+  screener,
+  config,
+  callId,
+}) {
+  const safetyEnabled = config.safetyEnabled !== false;
+  const allowUnsafeConfig = config.allowUnsafe === true;
+  return async (action) => {
+    if (allowUnsafeConfig || isUnsafeAllowed(sessionId)) return { ok: true };
+    if (!safetyEnabled) return { ok: true };
+    const verdict = await screener.screen(action, capabilities);
+    if (verdict.verdict === 'safe') return { ok: true };
+    const approval = ctx.get('approval');
+    if (approval === undefined) {
+      return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
+    }
+    return withApprovalLock(sessionId, async () => {
+      if (isUnsafeAllowed(sessionId)) return { ok: true };
+      let outcome;
+      try {
+        outcome = await approval.request({
+          agent,
+          toolName: action.kind === 'shell_command' ? 'flare_shell' : 'flare_file_op',
+          ...(callId === undefined ? {} : { callId }),
+          reason: `${verdict.reason} · ${describeAction(action)}`,
+        });
+      } catch (error) {
+        return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval error: ${error?.message ?? String(error)})` };
+      }
+      if (outcome === 'allowed-once') return { ok: true };
+      return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval ${outcome})` };
+    });
+  };
+}

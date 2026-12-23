@@ -1,0 +1,844 @@
+/** Flare Code scout/audit/modify forked worker loop. */
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import {
+  MAX_FORK_PROMPT_CHARS,
+  allowedToolChoice,
+  modifyAllowedTools,
+  parseWorkerReturnJson,
+  scoutAllowedTools,
+  strictToolsEnabled,
+} from './catalog.js';
+import { OverlayWorkspace } from './workspaces.js';
+import { LoopGuard, WorkerProgressGuard } from './loop-guard.js';
+import { addTouchedFiles } from './state.js';
+
+const ROLE = {
+  system: 'ROLE_SYSTEM',
+  developer: 'ROLE_DEVELOPER',
+  user: 'ROLE_USER',
+  assistant: 'ROLE_ASSISTANT',
+  tool: 'ROLE_TOOL',
+};
+
+const MAX_ROUNDS = 64;
+const MAX_PREMATURE_FINISH_RETRIES = 2;
+const MAX_LOOP_BREAKS_PER_WORKER = 2;
+const MAX_INLINE_DIFF_LINES = 160;
+const MAX_INLINE_DIFF_BYTES = 12 * 1024;
+
+class WorkerLoopDetected extends Error {
+  constructor(detection) {
+    super(detection.reason);
+    this.name = 'WorkerLoopDetected';
+    this.detection = detection;
+  }
+}
+
+function createAppendQueue() {
+  const items = [];
+  let waiter;
+  let ended = false;
+  return {
+    push(text, flush) {
+      if (ended || typeof text !== 'string' || text.length === 0) return;
+      items.push({ text, flush_prefill: flush === true });
+      if (waiter !== undefined) {
+        const resolve = waiter;
+        waiter = undefined;
+        resolve();
+      }
+    },
+    end() {
+      ended = true;
+      if (waiter !== undefined) {
+        const resolve = waiter;
+        waiter = undefined;
+        resolve();
+      }
+    },
+    async *iterator() {
+      while (true) {
+        if (items.length > 0) {
+          yield items.shift();
+        } else if (ended) {
+          return;
+        } else {
+          await new Promise((resolve) => { waiter = resolve; });
+        }
+      }
+    },
+  };
+}
+
+function textMessage(role, text) {
+  return { role: ROLE[role], parts: [{ text }] };
+}
+
+function toolResultMessage(callId, name, content, isError = false, imageUrls = []) {
+  return {
+    role: ROLE.tool,
+    parts: [{
+      tool_result: {
+        id: callId,
+        name,
+        content,
+        is_error: isError,
+        image_urls: imageUrls,
+      },
+    }],
+  };
+}
+
+function clampSummary(text, maxChars) {
+  const first = String(text ?? '').split('\n')[0].trim();
+  if (first.length <= maxChars) return first;
+  return `${first.slice(0, maxChars)}…`;
+}
+
+function progressText(value, maxChars) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+}
+
+/** A compact one-line description of a workspace tool call for progress updates. */
+function summarizeToolCall(name, args) {
+  if (name === 'shell') return progressText(args?.command, 100);
+  if (name === 'read') {
+    const file = progressText(args?.path, 80);
+    if (file.length === 0) return '';
+    const start = Number(args?.start_line);
+    const end = Number(args?.end_line);
+    if (Number.isFinite(start) && args?.start_line !== undefined && args?.start_line !== null) {
+      return `${file}:${start}${Number.isFinite(end) && args?.end_line !== undefined && args?.end_line !== null && end !== start ? `-${end}` : ''}`;
+    }
+    return file;
+  }
+  if (name === 'edit' || name === 'write' || name === 'view_image') return progressText(args?.path, 100);
+  if (name === 'finish') return '';
+  return '';
+}
+
+function parseArgs(raw) {
+  if (raw === undefined || raw === null || raw === '') return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(String(raw));
+  } catch {
+    return {};
+  }
+}
+
+function formatPinsBlock(pins, dropped) {
+  if (pins.length === 0 && dropped === 0) return '';
+  let out = '';
+  if (pins.length > 0) {
+    out += '\n\nPins (verbatim from disk):';
+    for (const pin of pins) {
+      const header = pin.note.length > 0
+        ? `\n--- ${pin.path}:${pin.start_line}-${pin.end_line} (${pin.note}) ---\n`
+        : `\n--- ${pin.path}:${pin.start_line}-${pin.end_line} ---\n`;
+      out += header + pin.snippet;
+    }
+  }
+  if (dropped > 0) out += `\n[dropped ${dropped} invalid/out-of-repo pin reference(s)]`;
+  return out;
+}
+
+function formatImagePinsBlock(pins, dropped) {
+  if (pins.length === 0 && dropped === 0) return '';
+  let out = '';
+  if (pins.length > 0) {
+    out += '\n\nImage pins (attached visually in order from disk):';
+    for (let index = 0; index < pins.length; index += 1) {
+      const pin = pins[index];
+      const dims = pin.width !== undefined && pin.height !== undefined ? `${pin.width}x${pin.height}, ` : '';
+      const size = pin.byteLen < 1024 ? `${pin.byteLen} B` : `${(pin.byteLen / 1024).toFixed(1)} KiB`;
+      const note = pin.note.length > 0 ? ` — ${pin.note}` : '';
+      out += `\n[image ${index + 1}] ${pin.path} (${pin.mimeType}, ${dims}${size})${note}`;
+    }
+  }
+  if (dropped > 0) out += `\n[dropped ${dropped} invalid/out-of-repo/oversized image pin reference(s)]`;
+  return out;
+}
+
+function formatScoutOutput(success, summary, pins, droppedPins, imagePins = [], droppedImagePins = 0) {
+  let out = `success: ${success}\nSummary: ${String(summary ?? '').trim()}`;
+  out += formatPinsBlock(pins, droppedPins);
+  out += formatImagePinsBlock(imagePins, droppedImagePins);
+  return out;
+}
+
+function formatDiffSection(diff) {
+  if (diff.files.length === 0) return '\n\nDiff: (no repository changes)';
+  const fileList = diff.files.map(file => `${file.rel_path} (+${file.added_lines} -${file.removed_lines})`);
+  const header = `\n\nChanged files (${diff.files.length}, +${diff.total_added} -${diff.total_removed}): ${fileList.join(', ')}`;
+  const totalLines = diff.combined_diff.split('\n').length;
+  if (totalLines <= MAX_INLINE_DIFF_LINES && Buffer.byteLength(diff.combined_diff, 'utf8') <= MAX_INLINE_DIFF_BYTES) {
+    return `${header}\n\`\`\`diff\n${diff.combined_diff}\`\`\``;
+  }
+  let preview = '';
+  let keptLines = 0;
+  for (const line of diff.combined_diff.split('\n')) {
+    if (keptLines >= MAX_INLINE_DIFF_LINES
+      || (preview.length > 0 && Buffer.byteLength(preview + line + '\n', 'utf8') > MAX_INLINE_DIFF_BYTES)) break;
+    preview += `${line}\n`;
+    keptLines += 1;
+  }
+  const omitted = Math.max(0, totalLines - keptLines);
+  return `${header}\n\`\`\`diff\n${preview}... [truncated ${omitted} remaining diff line(s); full files are on disk]\n\`\`\``;
+}
+
+async function hydratePins(repoRoot, requested) {
+  const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
+  const pins = [];
+  let dropped = 0;
+  for (const pin of requested) {
+    const raw = String(pin.path ?? '').trim();
+    if (raw.length === 0) {
+      dropped += 1;
+      continue;
+    }
+    const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalRoot, raw);
+    const rel = path.relative(canonicalRoot, absolute);
+    if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split('/').includes('.git')) {
+      dropped += 1;
+      continue;
+    }
+    try {
+      const resolved = await fsp.realpath(absolute);
+      if (!resolved.startsWith(`${canonicalRoot}${path.sep}`) && resolved !== canonicalRoot) {
+        dropped += 1;
+        continue;
+      }
+      const text = await fsp.readFile(resolved, 'utf8');
+      const lines = text.split(/\r?\n/);
+      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+      const start = Math.max(1, Number(pin.start_line));
+      const end = Math.min(lines.length, Number(pin.end_line));
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+        dropped += 1;
+        continue;
+      }
+      let snippet = '';
+      for (let lineNo = start; lineNo <= end; lineNo += 1) {
+        snippet += `L${lineNo}: ${lines[lineNo - 1]}\n`;
+      }
+      pins.push({ ...pin, path: raw, snippet });
+    } catch {
+      dropped += 1;
+    }
+  }
+  return { pins, dropped };
+}
+
+async function hydrateImagePins(repoRoot, requested, maxBytes) {
+  const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
+  const pins = [];
+  let dropped = 0;
+  const mimeByExt = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+  };
+  for (const pin of requested) {
+    const raw = String(pin.path ?? '').trim();
+    if (raw.length === 0) {
+      dropped += 1;
+      continue;
+    }
+    const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalRoot, raw);
+    const rel = path.relative(canonicalRoot, absolute);
+    if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split('/').includes('.git')) {
+      dropped += 1;
+      continue;
+    }
+    const mimeType = mimeByExt[path.extname(absolute).toLowerCase()];
+    if (mimeType === undefined) {
+      dropped += 1;
+      continue;
+    }
+    try {
+      const resolved = await fsp.realpath(absolute);
+      if (!resolved.startsWith(`${canonicalRoot}${path.sep}`)) {
+        dropped += 1;
+        continue;
+      }
+      const bytes = await fsp.readFile(resolved);
+      if (bytes.length > maxBytes) {
+        dropped += 1;
+        continue;
+      }
+      pins.push({
+        path: raw,
+        note: pin.note ?? '',
+        mimeType,
+        byteLen: bytes.length,
+        dataUrl: `data:${mimeType};base64,${bytes.toString('base64')}`,
+      });
+    } catch {
+      dropped += 1;
+    }
+  }
+  return { pins, dropped };
+}
+
+function buildForkActivationDeltas(allTurnCalls, activeCallId, activeAssignment, statusLabel, userDirective) {
+  const total = allTurnCalls.length;
+  const activeIndex = allTurnCalls.findIndex(call => call.id === activeCallId);
+  const activePos = activeIndex >= 0 ? activeIndex + 1 : 1;
+  const preview = clampSummary(activeAssignment, MAX_FORK_PROMPT_CHARS);
+  const deltas = allTurnCalls.map((call, index) => {
+    const callNum = index + 1;
+    const content = call.id === activeCallId
+      ? (total > 1
+        ? `${statusLabel} — ACTIVE CALL ${activePos} OF ${total}: ${preview}`
+        : `${statusLabel} — ACTIVE TRANSACTION SCOPE: ${preview}`)
+      : `[PARALLEL SIBLING — call ${callNum} of ${total} is running independently in its own separate worker (no collision); ignore it here and focus only on your active assignment, call ${activePos} of ${total} (${preview}).]`;
+    return toolResultMessage(call.id, call.name, content, false);
+  });
+  deltas.push(textMessage('user', userDirective));
+  return deltas;
+}
+
+function workerUserPrompt(kind, question, capabilities) {
+  const vision = Boolean(capabilities?.supports_vision);
+  const callable = vision ? '`read`, `view_image`, `shell`, `finish`' : '`read`, `shell`, `finish`';
+  const finishCall = vision ? '`finish(success: true, summary, pins, image_pins)`' : '`finish(success: true, summary, pins)`';
+  const imageClause = vision ? ' and optional `image_pins` (only for images the coordinator must see directly)' : '';
+  if (kind === 'modify') {
+    return vision
+      ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
+      : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
+  }
+  if (kind === 'audit') {
+    return `[AUDIT — READ-ONLY REVIEW SUB-MISSION] You have ENTERED an isolated read-only audit workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—do NOT edit files, prototype fixes, or write scratch scripts here. You are executing ONE targeted read-only AUDIT SUB-MISSION for the coordinator: inspect the named files, symbols, or stages against the stated invariants or expected behavior and report concrete violations, root causes, and edge cases with exact \`file:line\` evidence plus targeted \`pins\`${imageClause}—never dump whole files verbatim. Run diagnostics or tests only when this audit sub-mission explicitly asks or strictly requires them to confirm a violation. As soon as your audit findings are complete, call ${finishCall} immediately so the coordinator can act directly.\n\n[YOUR AUDIT SUB-MISSION]\n${question}`;
+  }
+  return `[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call ${finishCall} immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted \`pins\`${imageClause} so the coordinator can move on.\n\n[YOUR SCOUT SUB-MISSION]\n${question}`;
+}
+
+async function streamWorkerTurn(client, start, signal, loopGuard) {
+  let text = '';
+  let reasoning = '';
+  let parentPrefixTokens = 0;
+  let completed;
+  const callMap = new Map();
+  for await (const event of client.sessionTurn(start, signal)) {
+    if (event.started) {
+      parentPrefixTokens = Number(event.started.parent_prefix_tokens ?? 0);
+    } else if (event.reasoning_delta) {
+      reasoning += event.reasoning_delta.text ?? '';
+      const detection = loopGuard.pushReasoning(event.reasoning_delta.text ?? '');
+      if (detection !== undefined) throw new WorkerLoopDetected(detection);
+    } else if (event.text_delta) {
+      text += event.text_delta.text ?? '';
+      const detection = loopGuard.pushText(event.text_delta.text ?? '');
+      if (detection !== undefined) throw new WorkerLoopDetected(detection);
+    } else if (event.tool_call_delta) {
+      const delta = event.tool_call_delta;
+      const index = Number(delta.call_index ?? 0);
+      const entry = callMap.get(index) ?? { id: '', name: '', arguments: '', argumentsJson: '' };
+      if (typeof delta.id === 'string' && delta.id.length > 0) entry.id = delta.id;
+      if (typeof delta.name === 'string' && delta.name.length > 0) entry.name = delta.name;
+      if (typeof delta.arguments_delta === 'string') entry.arguments += delta.arguments_delta;
+      if (delta.completed && typeof delta.arguments_json === 'string' && delta.arguments_json.length > 0) {
+        entry.argumentsJson = delta.arguments_json;
+      }
+      if (typeof delta.arguments_delta === 'string' && delta.arguments_delta.length > 0) {
+        const detection = loopGuard.pushToolArgs(index, entry.name || delta.name || '', delta.arguments_delta);
+        if (detection !== undefined) throw new WorkerLoopDetected(detection);
+      }
+      callMap.set(index, entry);
+    } else if (event.error) {
+      const error = new Error(`Flare worker turn failed (${event.error.code}): ${event.error.message}`);
+      error.code = event.error.code;
+      throw error;
+    } else if (event.completed) {
+      completed = event.completed;
+      break;
+    }
+  }
+  if (completed === undefined) throw new Error('Flare worker turn ended without completion');
+  const toolCalls = [...callMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([index, entry]) => ({
+      id: entry.id.length > 0 ? entry.id : `call-${index}`,
+      name: entry.name,
+      arguments: entry.argumentsJson.length > 0 ? entry.argumentsJson : entry.arguments,
+    }));
+  return {
+    continuationId: completed.continuation?.continuation_id ?? '',
+    finishReason: completed.finish_reason ?? '',
+    promptTokens: Number(completed.prompt_tokens ?? 0),
+    reusedTokens: Number(completed.reused_tokens ?? 0),
+    outputTokens: Number(completed.output_tokens ?? 0),
+    parentPrefixTokens,
+    text,
+    reasoning,
+    toolCalls,
+  };
+}
+
+async function executeWorkspaceTool(workspace, capabilities, call, signal, onOutput) {
+  const args = parseArgs(call.arguments);
+  switch (call.name) {
+    case 'read':
+      return workspace.read(args.path, args.start_line, args.end_line);
+    case 'edit':
+      if (workspace.readOnly) return { content: 'Error: edit is not callable in a read-only workspace', summary: 'Edit', isError: true };
+      return workspace.edit(args.path, args.target, args.replacement);
+    case 'write':
+      if (workspace.readOnly) return { content: 'Error: write is not callable in a read-only workspace', summary: 'Write', isError: true };
+      return workspace.write(args.path, args.content);
+    case 'shell':
+      return workspace.shell(args.command, args.cwd, args.timeout_seconds, signal, onOutput);
+    case 'view_image': {
+      const raw = String(args.path ?? '').trim();
+      if (raw.length === 0) return { content: 'Error: View: path must not be empty', summary: 'View', isError: true };
+      if (raw.split(/[\\/]+/).includes('.git')) {
+        return { content: 'Error: refusing to read image files inside .git/ internals', summary: `View ${raw} (rejected)`, isError: true };
+      }
+      const maxBytes = capabilities.max_image_bytes ? Number(capabilities.max_image_bytes) : 16 * 1024 * 1024;
+      const hydrated = await hydrateImagePins(workspace.repoRoot, [{ path: raw, note: '' }], maxBytes);
+      if (hydrated.pins.length === 0) {
+        return { content: `Error: failed to read image ${raw}`, summary: `View ${raw}`, isError: true };
+      }
+      const pin = hydrated.pins[0];
+      return {
+        content: `[image ${raw}: ${pin.mimeType}, ${pin.byteLen} B]`,
+        summary: `${raw} (${pin.mimeType})`,
+        isError: false,
+        imageUrls: [pin.dataUrl],
+      };
+    }
+    default:
+      return { content: `Error: tool ${call.name} is not callable in this transaction`, summary: call.name, isError: true };
+  }
+}
+
+export async function runWorker({
+  service,
+  kind,
+  assignment,
+  allTurnCalls,
+  activeCallId,
+  repoRoot,
+  signal,
+  reasoningEffort,
+  onModifyResult,
+  sessionId,
+  authorizer,
+  onProgress,
+}) {
+  const capabilities = await service.adapter.capabilities(signal);
+  const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
+  if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
+  const allowedTools = kind === 'modify' ? modifyAllowedTools(capabilities) : scoutAllowedTools(capabilities);
+  const statusLabel = kind === 'audit'
+    ? 'ACTIVE READ-ONLY AUDIT TRANSACTION'
+    : kind === 'scout'
+      ? 'ACTIVE READ-ONLY TRANSACTION'
+      : 'ACTIVE EDIT TRANSACTION';
+  const prompt = workerUserPrompt(kind, assignment, capabilities);
+  let deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
+  let currentContinuationId = allTurnCalls[0]?.continuationId ?? '';
+  if (currentContinuationId.length === 0) {
+    if (kind === 'modify' && onModifyResult !== undefined) {
+      await onModifyResult(workspace, undefined, false).catch(() => {});
+    }
+    await workspace.dispose();
+    throw new Error('Flare worker requires the parent continuation id from the last assistant replayState');
+  }
+  let workerContinuation;
+  const trunkContinuationId = currentContinuationId;
+  let workspaceToolsExecuted = 0;
+  let disallowedToolHits = 0;
+  let prematureFinishRetries = 0;
+  let emptyToolRetries = 0;
+  let isFirstRound = true;
+  let loopBreaksUsed = 0;
+  let loopBreakBaseLen;
+  let currentContIsAppend = false;
+  const progressGuard = new WorkerProgressGuard();
+  let workerReturn;
+  const deleted = new Set();
+  const client = service.client;
+  const emitProgress = (event) => {
+    if (typeof onProgress !== 'function') return;
+    try {
+      onProgress(event);
+    } catch {
+      /* progress observers never interrupt a worker */
+    }
+  };
+  const deleteWorkerContinuation = async (id) => {
+    if (!id || id === trunkContinuationId) return;
+    if (deleted.has(id)) return;
+    deleted.add(id);
+    try {
+      await client.deleteContinuation(id);
+    } catch {
+      /* best-effort eviction */
+    }
+  };
+
+  try {
+    emitProgress({ phase: 'start', round: 0 });
+    for (let round = 0; round < MAX_ROUNDS; round += 1) {
+      if (signal?.aborted) {
+        workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
+        break;
+      }
+      emitProgress({ phase: 'round', round: round + 1 });
+      const requireExactPrefix = loopBreaksUsed === 0
+        && emptyToolRetries === 0
+        && (!currentContIsAppend || deltaMessages.length === 0)
+        && (!isFirstRound || allTurnCalls.length > 0);
+      const start = {
+        parent_continuation_id: currentContinuationId,
+        delta_messages: deltaMessages,
+        tools: [],
+        parallel_tool_calls: true,
+        require_exact_prefix: requireExactPrefix,
+        ephemeral_prefix_cache: true,
+      };
+      if (reasoningEffort !== undefined && reasoningEffort !== null && String(reasoningEffort).length > 0) {
+        start.reasoning_effort = String(reasoningEffort);
+      }
+      if (strictToolsEnabled(capabilities)) {
+        start.tool_choice = allowedToolChoice(allowedTools, true);
+      }
+      const loopGuard = new LoopGuard();
+      let done;
+      try {
+        done = await streamWorkerTurn(client, start, signal, loopGuard);
+      } catch (error) {
+        if (error instanceof WorkerLoopDetected) {
+          if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
+            loopBreaksUsed += 1;
+            emitProgress({ phase: 'nudge', round: round + 1, message: 'repetition loop — restarting worker' });
+            if (loopBreakBaseLen === undefined) loopBreakBaseLen = deltaMessages.length;
+            else deltaMessages = deltaMessages.slice(0, loopBreakBaseLen);
+            deltaMessages.push(textMessage(
+              'user',
+              'You entered a repetition loop. Stop repeating and invoke the next workspace tool or call `finish(success, summary, pins)`.',
+            ));
+            continue;
+          }
+          workerReturn = {
+            success: false,
+            summary: 'worker entered a repetition loop',
+            pins: [],
+            image_pins: [],
+          };
+          break;
+        }
+        throw error;
+      }
+      isFirstRound = false;
+      loopBreakBaseLen = undefined;
+      if (done.continuationId.length > 0) {
+        if (workerContinuation !== undefined && workerContinuation !== done.continuationId) {
+          await deleteWorkerContinuation(workerContinuation);
+        }
+        if (done.continuationId !== currentContinuationId) workerContinuation = done.continuationId;
+        currentContinuationId = done.continuationId;
+        currentContIsAppend = false;
+      }
+      if (done.toolCalls.length === 0) {
+        const parsed = parseWorkerReturnJson(done.text);
+        if (parsed !== undefined) {
+          workerReturn = parsed;
+          break;
+        }
+        if (done.finishReason === 'length' || done.finishReason === 'max_tokens') {
+          workerReturn = {
+            success: false,
+            summary: 'worker reached output token limit before calling finish',
+            pins: [],
+            image_pins: [],
+          };
+          break;
+        }
+        if (emptyToolRetries < 1) {
+          emptyToolRetries += 1;
+          emitProgress({ phase: 'nudge', round: round + 1, message: 'no tool call — retrying' });
+          deltaMessages = [textMessage('user', 'Call a workspace tool to continue, or call `finish(success, summary, pins)` to return your result.')];
+          continue;
+        }
+        workerReturn = {
+          success: false,
+          summary: done.text.trim().length > 0 ? done.text.trim() : 'worker stopped without calling finish',
+          pins: [],
+          image_pins: [],
+        };
+        break;
+      }
+      const workspaceCalls = done.toolCalls.filter(call => call.name !== 'finish');
+      const finishCalls = done.toolCalls.filter(call => call.name === 'finish');
+      if (workspaceCalls.length === 0 && finishCalls.length > 0) {
+        const parsed = parseWorkerReturnJson(finishCalls[0].arguments);
+        if (parsed === undefined) {
+          deltaMessages = finishCalls.map(call => toolResultMessage(
+            call.id,
+            call.name,
+            'invalid finish arguments; provide {"success": bool, "summary": string, "pins": [...]}',
+            true,
+          ));
+          continue;
+        }
+        const prematureClose = workspaceToolsExecuted === 0
+          && (!parsed.success || disallowedToolHits > 0 || kind === 'modify' || parsed.summary.trim().length === 0);
+        if (prematureClose && prematureFinishRetries < MAX_PREMATURE_FINISH_RETRIES) {
+          prematureFinishRetries += 1;
+          emitProgress({ phase: 'nudge', round: round + 1, message: 'premature finish — retrying' });
+          const nudge = kind === 'modify'
+            ? `You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (\`read\`, \`shell\`, \`edit\`, \`write\`) yet for: ${clampSummary(assignment, 200)}. Use workspace tools to perform the requested work now, then call \`finish(success, summary, pins)\` with your actual results.`
+            : kind === 'audit'
+              ? `You are NOW INSIDE the freshly opened read-only audit workspace (not on the main thread). You have not called \`read\` or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\` or \`shell\` now to inspect the target code against the stated invariants, then call \`finish(success: true, summary, pins)\` with your structured file:line findings.`
+              : `You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called \`read\` or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\` or \`shell\` now to gather actionable intelligence quickly, then call \`finish(success: true, summary, pins)\` with your synthesis.`;
+          deltaMessages = finishCalls.map(call => toolResultMessage(call.id, call.name, nudge, true));
+          continue;
+        }
+        emitProgress({ phase: 'tool', round: round + 1, tool: 'finish', summary: parsed.success ? 'success' : 'failed' });
+        workerReturn = parsed;
+        break;
+      }
+      const roundSignature = done.toolCalls.map(call => [call.name, call.arguments]);
+      const roundVerdict = progressGuard.checkRoundSignature(roundSignature);
+      if (roundVerdict.verdict === 'terminate') {
+        emitProgress({ phase: 'nudge', round: round + 1, message: roundVerdict.reason });
+        workerReturn = { success: false, summary: roundVerdict.reason, pins: [], image_pins: [] };
+        break;
+      }
+      if (roundVerdict.verdict === 'nudge') {
+        emitProgress({ phase: 'nudge', round: round + 1, message: roundVerdict.message });
+        deltaMessages = done.toolCalls.map(call => toolResultMessage(call.id, call.name, roundVerdict.message, true));
+        continue;
+      }
+      const nextDeltas = [];
+      let terminated;
+      let roundHadRedundantRead = false;
+      let roundHadFreshProgress = false;
+      let usedAppended = false;
+      const singleShell = done.toolCalls.length === 1
+        && done.toolCalls[0].name === 'shell'
+        && allowedTools.includes('shell');
+      let appendQueue;
+      let appendPromise;
+      if (singleShell) {
+        const call = done.toolCalls[0];
+        appendQueue = createAppendQueue();
+        appendPromise = client.append({
+          parent_continuation_id: currentContinuationId,
+          role: ROLE.tool,
+          tool_call_id: call.id,
+          tool_name: 'shell',
+          is_error: false,
+          tools: [],
+          core_parameters: {},
+          cache_salt: '',
+          ephemeral_prefix_cache: true,
+        }, appendQueue.iterator(), signal).catch(error => ({ __error: error }));
+      }
+      for (const call of done.toolCalls) {
+        if (signal?.aborted) break;
+        if (call.name === 'finish') {
+          emitProgress({ phase: 'tool', round: round + 1, tool: 'finish', summary: '' });
+          nextDeltas.push(toolResultMessage(
+            call.id,
+            call.name,
+            'Call `finish` alone after inspecting the other tool results.',
+            true,
+          ));
+          continue;
+        }
+        if (!allowedTools.includes(call.name)) {
+          disallowedToolHits += 1;
+          emitProgress({ phase: 'nudge', round: round + 1, message: `disallowed tool ${call.name}` });
+          let msg;
+          if (['scout', 'audit', 'modify'].includes(call.name)) {
+            if (workspaceToolsExecuted === 0) {
+              const label = kind === 'modify' ? 'edit workspace' : (kind === 'audit' ? 'read-only `audit` workspace' : 'read-only `scout` workspace');
+              msg = `Tool \`${call.name}\` is only callable on the main thread — you are ALREADY inside the freshly opened ${label} for: ${clampSummary(assignment, 200)}. Use \`${allowedTools.join('`, `')}\` now, then call \`finish(success, summary, pins)\`.`;
+            } else {
+              msg = `Tool \`${call.name}\` is NOT available inside an active workspace (only callable on the main thread). Continue with your workspace tools (${allowedTools.join(', ')}) or call \`finish(success, summary, pins)\` alone once your mission is complete.`;
+            }
+          } else if (['edit', 'write'].includes(call.name) && kind !== 'modify') {
+            msg = `Tool \`${call.name}\` is not callable inside a read-only \`${kind}\` transaction (callable tools here: \`read\`, \`shell\`, \`finish\`). Call \`finish(success, summary, pins)\` alone to return to the main thread, where \`modify\` is callable.`;
+          } else {
+            msg = `Tool \`${call.name}\` is not callable in this transaction (callable tools: ${allowedTools.join(', ')}).`;
+          }
+          nextDeltas.push(toolResultMessage(call.id, call.name, msg, true));
+          continue;
+        }
+        const parsedArgs = parseArgs(call.arguments);
+        emitProgress({ phase: 'tool', round: round + 1, tool: call.name, summary: summarizeToolCall(call.name, parsedArgs) });
+        if (call.name === 'read') {
+          const verdict = progressGuard.checkReadBeforeExec(parsedArgs, roundHadRedundantRead);
+          if (verdict.verdict === 'terminate') {
+            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.reason });
+            terminated = verdict.reason;
+            break;
+          }
+          if (verdict.verdict === 'nudge') {
+            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.message });
+            roundHadRedundantRead = true;
+            nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
+            continue;
+          }
+          progressGuard.resetNoopShells();
+        }
+        if (kind !== 'modify' && call.name === 'shell') {
+          const verdict = progressGuard.checkScoutShellBeforeExec(parsedArgs);
+          if (verdict.verdict === 'terminate') {
+            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.reason });
+            terminated = verdict.reason;
+            break;
+          }
+          if (verdict.verdict === 'nudge') {
+            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.message });
+            nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
+            continue;
+          }
+        }
+        workspaceToolsExecuted += 1;
+        const outcome = await executeWorkspaceTool(
+          workspace,
+          capabilities,
+          call,
+          signal,
+          appendQueue === undefined ? undefined : (chunk) => appendQueue.push(chunk, false),
+        );
+        let outcomeIsError = outcome.isError === true;
+        if (!outcomeIsError) {
+          roundHadFreshProgress = true;
+          if (call.name === 'read') progressGuard.recordReadSuccess(parsedArgs, outcome.summary, outcome.content);
+          else if (call.name === 'edit' || call.name === 'write') progressGuard.onWorkspaceMutation();
+          else if (call.name === 'shell' && kind === 'modify') progressGuard.onWorkspaceMutation();
+        }
+        let readOnlyTrailer = '';
+        if (kind !== 'modify') {
+          const role = kind === 'audit' ? 'audit' : 'scout';
+          const finishSig = capabilities?.supports_vision
+            ? 'finish(success, summary, pins, image_pins)'
+            : 'finish(success, summary, pins)';
+          readOnlyTrailer = `\n\n[${role} — read-only (\`${allowedTools.join('`, `')}\`) — mission: ${clampSummary(assignment, 200)}. Stay on-mission and return your findings via \`${finishSig}\` once the requested review/information is gathered.]`;
+        }
+        let readonlyTerminate;
+        if (kind !== 'modify' && call.name === 'shell'
+          && outcome.content.toLowerCase().includes('read-only file system')) {
+          const verdict = progressGuard.onScoutReadonlyWriteError();
+          if (verdict.verdict === 'terminate') readonlyTerminate = verdict.reason;
+          else if (verdict.verdict === 'nudge') {
+            outcome.content += verdict.message;
+            outcomeIsError = true;
+          }
+        }
+        if (appendQueue !== undefined) {
+          if (!outcomeIsError && readOnlyTrailer.length > 0) appendQueue.push(readOnlyTrailer, true);
+          appendQueue.end();
+          const appendResponse = await appendPromise;
+          appendQueue = undefined;
+          const appendedId = appendResponse?.continuation?.continuation_id;
+          if (appendedId !== undefined && appendedId.length > 0
+            && !outcomeIsError && !signal?.aborted && appendedId !== currentContinuationId) {
+            if (workerContinuation !== undefined && workerContinuation !== appendedId) {
+              await deleteWorkerContinuation(workerContinuation);
+            }
+            workerContinuation = appendedId;
+            currentContinuationId = appendedId;
+            currentContIsAppend = true;
+            usedAppended = true;
+          } else if (appendedId !== undefined && appendedId.length > 0
+            && appendedId !== currentContinuationId) {
+            await deleteWorkerContinuation(appendedId);
+          }
+        }
+        let content = outcome.content;
+        if (readOnlyTrailer.length > 0) content += readOnlyTrailer;
+        if (readonlyTerminate !== undefined) terminated = readonlyTerminate;
+        if (!usedAppended) {
+          nextDeltas.push(toolResultMessage(
+            call.id,
+            call.name,
+            content,
+            outcomeIsError,
+            outcome.imageUrls ?? [],
+          ));
+        }
+        if (readonlyTerminate !== undefined) break;
+      }
+      if (appendQueue !== undefined) {
+        appendQueue.end();
+        await appendPromise;
+        appendQueue = undefined;
+      }
+      if (signal?.aborted) {
+        workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
+        break;
+      }
+      if (terminated !== undefined) {
+        workerReturn = { success: false, summary: terminated, pins: [], image_pins: [] };
+        break;
+      }
+      if (!roundHadRedundantRead && roundHadFreshProgress) progressGuard.resetRedundantReadStrikes();
+      deltaMessages = usedAppended ? [] : nextDeltas;
+    }
+    if (workerReturn === undefined) {
+      workerReturn = {
+        success: false,
+        summary: 'worker entered a repetition loop',
+        pins: [],
+        image_pins: [],
+      };
+    }
+    if (kind === 'modify') {
+      if (workerReturn.success) {
+        const diff = await workspace.diff();
+        if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
+        if (onModifyResult !== undefined) await onModifyResult(workspace, diff, true);
+        else await workspace.applyToRepo();
+        const hydrated = await hydratePins(repoRoot, workerReturn.pins);
+        const imagePins = capabilities?.supports_vision
+          ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
+          : { pins: [], dropped: 0 };
+        let content = `success: true\nSummary: ${workerReturn.summary.trim()}`;
+        content += formatPinsBlock(hydrated.pins, hydrated.dropped);
+        content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
+        content += formatDiffSection(diff);
+        return content;
+      }
+      if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false);
+      const hydrated = await hydratePins(repoRoot, workerReturn.pins);
+      let content = `success: false\nSummary: ${workerReturn.summary.trim()}`;
+      content += formatPinsBlock(hydrated.pins, hydrated.dropped);
+      content += '\n\n[worker reported failure; 0 file changes were applied to the repository]';
+      return content;
+    }
+    const hydrated = await hydratePins(repoRoot, workerReturn.pins);
+    const imagePins = capabilities?.supports_vision
+      ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
+      : { pins: [], dropped: 0 };
+    return formatScoutOutput(
+      workerReturn.success,
+      workerReturn.summary,
+      hydrated.pins,
+      hydrated.dropped,
+      imagePins.pins,
+      imagePins.dropped,
+    );
+  } catch (error) {
+    if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
+    if (kind === 'modify') {
+      if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false).catch(() => {});
+      return `success: false\nSummary: worker error: ${error?.message ?? String(error)}\n\n[worker reported failure; 0 file changes were applied to the repository]`;
+    }
+    return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
+  } finally {
+    if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
+    await workspace.dispose();
+  }
+}

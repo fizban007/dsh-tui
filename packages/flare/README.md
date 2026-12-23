@@ -1,0 +1,191 @@
+# dsh-flare
+
+A DSH Host provider and agent profile plugin for a local Flare server over its
+`flare.continuations.v1.ContinuationService` instead of the OpenAI-compatible
+HTTP routes. One DSH session keeps one server-side continuation; tool-result
+turns and `scout`/`audit`/`modify` worker forks extend the exact served prefix,
+and the DSH session log remains the authoritative transcript.
+
+The bundle has two rows:
+
+- `llm-flare` (`dsh-flare`) registers the `flare` provider route and
+  provides the shared `flare` service.
+- `flare-agent` (`dsh-flare/agent`) is the optional Flare Code agent
+  migration: flare-code's trunk system prompt plus `AGENTS.md` composition and
+  the `scout`/`audit`/`modify` forked worker system. It starts disabled; a
+  profile enables it and disables the DSH tools/prompt contributors it replaces.
+
+## Install and configure
+
+```sh
+dsh plugin --profile flare add link:/home/user/src/dsh-tui/packages/flare
+```
+
+Point the adapter at the server and select flare-code's fixed catalog:
+
+```yaml
+- id: llm-flare
+  config:
+    baseURL: http://192.0.2.10:8001
+    catalog: flare   # 'dsh' (default) maps request tools; 'flare' declares flare-code's full worker catalog
+- id: flare-agent
+  disabled: false
+```
+
+Config fields for `llm-flare`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `provider` | `flare` | DSH provider route id |
+| `baseURL` | `http://127.0.0.1:8001` | Flare listener; `https://` selects TLS |
+| `apiKey` | — | literal bearer token, if the server requires one |
+| `apiKeyEnv` | `FLARE_API_KEY` | environment fallback for the bearer token |
+| `timeoutMs` | `120000` | deadline for unary capability/continuation RPCs |
+| `catalog` | `dsh` | `dsh` sends the request's DSH tool schemas; `flare` declares flare-code's full immutable catalog once at token 0 and restricts main-thread turns to the visible DSH tools |
+
+Config fields for `flare-agent`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `systemPrompt` | `''` | Override for flare-code's `DEFAULT_MAIN_SYSTEM_PROMPT` |
+| `loadAgentsMd` | `true` | Append repository `AGENTS.md` guidance composed from the session working directory and ancestors |
+
+Models are discovered from `GetCapabilities` (`served_names`, then the canonical
+`model_id`). The loaded model, reasoning-effort ladder, context length, vision
+support, and strict-tool capability all come from the server.
+
+To make Flare the default in a profile without changing other profiles, disable
+the base `agent-default-model` row and mount a profile-local one:
+
+```yaml
+- id: agent-default-model
+  disabled: true
+- insert:
+    - id: flare-agent-default-model
+      name: '@deepseek-ai/dsh-agent-default-model'
+      config:
+        provider: flare
+        model: local-model
+```
+
+## Flare Code system prompt and workers
+
+`flare-agent` installs a `complete: true` system-prompt section containing
+flare-code's exact `DEFAULT_MAIN_SYSTEM_PROMPT` (4,196 characters) plus the
+repository `AGENTS.md` composition from
+`flare-code/src/agents_md.rs` (root plus up to 8 ancestors, ordered outermost
+first, 32 KiB shared byte budget). The profile should suppress other DSH prompt
+and tool contributors so message 0 is stable; the `flare` profile patch does
+this with `includeHarnessIdentity: false`, `includeRuntimeContext: false`, and
+disabled `agent-instructions`, `working-directory-context`, skill, plan, and
+built-in tool rows.
+
+By default it also inserts Freehand's verbatim `## Progress updates` block
+between the core operating rules and the `Specialists:` section, matching the
+block `dsh-tui` mounts as its `dsh-tui-progress` preset (`progressUpdates:
+false` on `flare-agent` disables it).
+
+With `catalog: flare`, the adapter declares flare-code's immutable 8-tool
+(9-tool on vision cores) catalog once on continuation creation and mirrors
+flare-code's grammar-only `TOOL_CHOICE_ALLOWED` subsetting when both
+`strict_tools` and `speculative_grammar_delivery` are advertised. The main
+thread registers only `scout`, `audit`, and `modify`:
+
+- `scout(question)` and `audit(question)` fork the live trunk continuation
+  read-only. Workers can call `read`, `view_image`, `shell`, and `finish`.
+- `modify(task)` forks the live trunk continuation in an isolated
+  overlayfs copy-on-write workspace. Workers can call `read`, `view_image`,
+  `edit`, `write`, `shell`, and `finish`. A successful worker applies its
+  upper layer to the repository; parallel modify workers in one assistant turn
+  three-way merge overlapping text edits and write conflict markers through
+  `git merge-file`; failed or cancelled workers roll back without touching the
+  repository.
+- Worker tool calls (up to 64 rounds) stay on their forked continuation,
+  passing tool results back as `ROLE_TOOL` deltas. The fork uses
+  `require_exact_prefix` on the first round when anchored to a parent
+  transcript, matching flare-code. Temporary worker continuations are deleted
+  after the worker completes.
+- `read` / `edit` / `write` map directly to the overlay upper layer; `shell`
+  runs inside an unprivileged user-namespace mount namespace with the source
+  tree bind-mounted read-only and the merged overlay as its working directory.
+- Worker `finish` payloads are hydrated from disk: line `pins` become numbered
+  `L<n>:` blocks, vision `image_pins` become image attachments, and modify
+  results include a bounded unified diff.
+- Single-shell worker calls stream their output through `ContinuationService/Append`
+  (`ephemeral_prefix_cache: true`) and continue from the appended continuation,
+  matching flare-code's zero-decode background prefill path; other tools fall
+  back to ordinary tool-result deltas.
+- `/v1/systemone` safety screening ports `safety.rs`: every worker shell command
+  and out-of-repo file operation is screened (threshold 0.85). Flagged actions
+  route through DSH's `ctx.approval.request` service and fail closed when no
+  answerer exists; `allowUnsafe` behaves like flare-code's `--allow-unsafe`.
+- Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
+  streaming substring, n-gram, low-novelty, and tool-argument repetition
+  detection with up to two restarts/nudges per turn, plus repeated-call,
+  redundant-read, micro-read, no-op-shell, and read-only-write guards in
+  workers. Trunk responses are buffered per attempt so a loop-broken attempt
+  can restart cleanly without emitting duplicate chunks.
+- 85% context-anchor compaction uses a `dsh-flare/compaction` backend
+  (subclass of `dsh-compaction-basic`): when the last Flare `prompt_tokens /
+  max_model_len` reaches `thresholdRatio` (configured 0.85), it asks the live
+  continuation for flare-code's schema-constrained compaction handoff
+  (`goal`, `completed_edits`, `open_issues`, grounded `touched_files`),
+  replaces the history span with the DSH checkpoint, and lets the adapter
+  rebuild a fresh anchored continuation. `/compact` and context-overflow
+  recovery share the same DSH transaction/lock.
+
+Verification of the migration:
+
+- Unit tests cover the system prompt/composition, catalog, worker fork loop,
+  overlay workspace, and parallel merge (`node --test tests/*.test.mjs`).
+- A live headless `dsh --profile flare` scout run used the exact 4,196-char
+  system prompt (no DSH harness identity/runtime/tool guidance), exposed only
+  `scout`/`audit`/`modify` as DSH tools, executed a read through the forked
+  worker, and returned hydrated pins.
+- A live `modify` run created and verified a file in the repository through an
+  isolated overlay workspace and returned its diff after safety/Append changes.
+- A live scout shell run passed SystemOne screening on `wc -l`/`grep`/`awk`.
+- A live two-turn run with a forced low threshold executed
+  `compaction/start → compaction/summary → compaction/end`, produced a grounded
+  flare-code handoff checkpoint, and answered the follow-up question from the
+  compacted session (`cacheReadTokens: 0` on the rebuilt continuation).
+
+## What the adapter itself does
+
+- Maps DSH messages, tool calls, tool results, reasoning, and images to Flare's
+  continuation messages.
+- Sends only the delta after the continuation's anchor. `require_exact_prefix`
+  is used for tool-result continuations (matching flare-code); a new user turn
+  uses normal prefix-cache reuse because the chat template can introduce a
+  one-token boundary difference.
+- Persists the continuation id and fingerprints of the input, assistant
+  content, tools, model, and reasoning effort in the assistant message's
+  `replayState`. A resumed session reuses the continuation when the prefix and
+  tools still match; otherwise it rebuilds from the DSH transcript.
+- Deletes nothing implicitly on the trunk. A rebuild creates a new continuation;
+  a server restart or LRU eviction is handled by the same rebuild path.
+
+## Requirements and limits
+
+- Flare must advertise `continuations-grpc` and be reachable from the DSH
+  process. The wire contract is vendored at
+  `proto/continuations.proto` from NVIDIA/hyperflare-inference.
+- The `flare-agent` worker path requires Linux with unprivileged user
+  namespaces and overlayfs (`unshare -Ur -m`); without them `modify` fails
+  closed instead of mutating the repository.
+- A Flare server serves one loaded model; switching DSH to another server model
+  uses the same loaded model unless the server is reconfigured/restarted.
+- The continuation's tool catalog is immutable. A DSH tool-set change triggers
+  a rebuild.
+- `speculative_grammar_delivery` must also be true before the adapter enables
+  strict tools/ToolChoice allowlists, matching flare-code's speculative-decoding
+  tradeoff. Without it, workers see the full catalog in the prompt and the
+  worker loop rejects disallowed calls.
+- The adapter needs the `attachments` service to send images.
+- Runtime dependencies: `@grpc/grpc-js` and `@grpc/proto-loader`.
+
+Remaining differences: worker internal transcripts are summarized into the
+parent DSH tool result rather than persisted as child DSH sessions; DSH approval
+exposes one-shot grants only (flare-code's interactive "allow session" grant is
+not available through `ctx.approval`); and the compaction checkpoint is framed
+by DSH's `<compacted-summary>` wrapper around flare-code's handoff text.

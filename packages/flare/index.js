@@ -1,0 +1,60 @@
+/** Host plugin for the Flare continuation-gRPC LLM provider. */
+import z from '@deepseek-ai/schemastery';
+import { FlareAdapter } from './src/adapter.js';
+
+export const name = 'llm-flare';
+export const inject = ['llm'];
+
+export const Config = z.object({
+  /** Provider route selected by DSH model requests. */
+  provider: z.string().default('flare'),
+  /** Flare server base URL; HTTP is the in-process/gRPC listener, not an OpenAI route. */
+  baseURL: z.string().default('http://127.0.0.1:8001'),
+  /** Literal bearer token, if the server is configured with one. */
+  apiKey: z.string().role('secret'),
+  /** Environment variable used when no literal token is configured. */
+  apiKeyEnv: z.string().default('FLARE_API_KEY'),
+  /** Deadline for unary continuation/capability calls. Streaming turns use cancellation, not a deadline. */
+  timeoutMs: z.number().step(1).min(1000).max(600000).default(120000),
+  /** Tool catalog declared at token 0: 'dsh' maps request tools, 'flare' declares flare-code's full worker catalog. */
+  catalog: z.string().default('dsh'),
+});
+
+/**
+ * Register one Flare-backed provider route for this profile.
+ * @param ctx plugin context with the LLM registry.
+ * @param config validated plugin configuration.
+ */
+export function apply(ctx, config) {
+  const adapter = new FlareAdapter(ctx, config);
+  const progressListeners = new Set();
+  ctx.provide('flare', {
+    adapter,
+    client: adapter.client,
+    provider: config.provider,
+    catalog: config.catalog,
+    /** Subscribe to live worker progress events (scout/audit/modify rounds and tools). */
+    onWorkerProgress(listener) {
+      if (typeof listener !== 'function') return () => {};
+      progressListeners.add(listener);
+      return () => { progressListeners.delete(listener); };
+    },
+    /** Publish one JSON-serializable worker progress event to local listeners. */
+    emitWorkerProgress(event) {
+      for (const listener of [...progressListeners]) {
+        try {
+          listener(event);
+        } catch {
+          /* a broken observer never interrupts a worker */
+        }
+      }
+    },
+  });
+  ctx.effect(() => {
+    const dispose = ctx.llm.registerAdapter([config.provider], adapter);
+    return () => {
+      dispose();
+      adapter.close();
+    };
+  }, 'llm-flare');
+}

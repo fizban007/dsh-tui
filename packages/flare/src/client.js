@@ -1,0 +1,262 @@
+/** gRPC transport for Flare's turn-boundary continuation service. */
+import grpc from '@grpc/grpc-js';
+import protoLoader from '@grpc/proto-loader';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { LlmError, attributionHeaders } from '@deepseek-ai/dsh-llm';
+
+const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'proto', 'continuations.proto');
+
+let service = undefined;
+function continuationService() {
+  if (service === undefined) {
+    const definition = protoLoader.loadSync(PROTO_PATH, {
+      keepCase: true,
+      longs: String,
+      enums: String,
+      defaults: true,
+      oneofs: true,
+    });
+    service = grpc.loadPackageDefinition(definition).flare.continuations.v1.ContinuationService;
+  }
+  return service;
+}
+
+/** Wrap a gRPC failure in the LLM error vocabulary without losing the transport status. */
+function transportError(error, where) {
+  if (error instanceof LlmError) return error;
+  if (error?.code === grpc.status.CANCELLED || error?.code === grpc.status.ABORTED) {
+    return new LlmError(`${where} was aborted`, 'ABORTED', { cause: error });
+  }
+  if (error?.code === grpc.status.DEADLINE_EXCEEDED) {
+    return new LlmError(`${where} timed out`, 'TIMEOUT', { cause: error });
+  }
+  const failed = new LlmError(
+    `${where} failed: ${error?.details ?? error?.message ?? String(error)}`,
+    'TRANSPORT',
+    { cause: error },
+  );
+  failed.rebuildable = error?.code === grpc.status.NOT_FOUND || error?.code === grpc.status.FAILED_PRECONDITION;
+  return failed;
+}
+
+export class FlareClient {
+  /**
+   * @param options connection configuration.
+   * @param options.baseURL Flare host URL, with or without a scheme.
+   * @param options.apiKey literal bearer token.
+   * @param options.apiKeyEnv environment variable holding the bearer token.
+   * @param options.timeoutMs unary RPC deadline.
+   */
+  constructor({ baseURL, apiKey, apiKeyEnv, timeoutMs }) {
+    const raw = /^[a-z][a-z0-9+.-]*:\/\//i.test(baseURL) ? baseURL : `http://${baseURL}`;
+    let url;
+    try {
+      url = new URL(raw);
+    } catch (error) {
+      throw new LlmError(`llm-flare: invalid Flare baseURL "${baseURL}"`, 'INVALID_CONFIG', { cause: error });
+    }
+    const secure = url.protocol === 'https:' || url.protocol === 'grpcs:';
+    const port = url.port || (secure ? '443' : '80');
+    const target = `${url.hostname}:${port}`;
+    this.target = target;
+    this.baseURL = `${secure ? 'https' : 'http'}://${target}`;
+    this.secure = secure;
+    this.timeoutMs = timeoutMs;
+    this.apiKey = (typeof apiKey === 'string' && apiKey.length > 0
+      ? apiKey
+      : (typeof apiKeyEnv === 'string' ? process.env[apiKeyEnv] : undefined)) || undefined;
+    this.client = new (continuationService())(
+      target,
+      secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
+    );
+  }
+
+  /** Build fresh metadata for one request. */
+  metadata() {
+    const metadata = new grpc.Metadata();
+    for (const [key, value] of Object.entries(attributionHeaders())) metadata.add(key, value);
+    if (this.apiKey !== undefined) metadata.add('authorization', `Bearer ${this.apiKey}`);
+    return metadata;
+  }
+
+  /** One unary RPC with cancellation and a bounded deadline. */
+  unary(method, request, signal) {
+    if (signal?.aborted) return Promise.reject(new LlmError('Flare request was aborted', 'ABORTED'));
+    return new Promise((resolve, reject) => {
+      let call;
+      const onAbort = () => {
+        try { call?.cancel(); } catch {}
+      };
+      const done = (error, result) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (error) reject(transportError(error, `Flare ${method}`));
+        else resolve(result);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        call = this.client[method](request, this.metadata(), { deadline: Date.now() + this.timeoutMs }, done);
+      } catch (error) {
+        signal?.removeEventListener('abort', onAbort);
+        reject(transportError(error, `Flare ${method}`));
+      }
+    });
+  }
+
+  getCapabilities(signal) {
+    return this.unary('getCapabilities', {}, signal);
+  }
+
+  createContinuation(request, signal) {
+    return this.unary('createContinuation', request, signal);
+  }
+
+  deleteContinuation(continuationId, signal, options = {}) {
+    const request = { continuation_id: continuationId };
+    if (options.evictPrefixCache === true) request.evict_prefix_cache = true;
+    if (typeof options.evictStopContinuationId === 'string' && options.evictStopContinuationId.length > 0) {
+      request.evict_stop_continuation_id = options.evictStopContinuationId;
+    }
+    return this.unary('deleteContinuation', request, signal);
+  }
+
+  /**
+   * Stream incremental Append chunks for one zero-decode background prefill.
+   * @param header AppendHeader payload.
+   * @param chunks async iterable yielding AppendChunk payloads.
+   * @param signal cancellation signal.
+   * @returns the single AppendResponse.
+   */
+  async append(header, chunks, signal) {
+    if (signal?.aborted) throw new LlmError('Flare append was aborted', 'ABORTED');
+    const call = this.client.append(this.metadata());
+    let response;
+    let failure;
+    const done = new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (failure !== undefined) return;
+        failure = new LlmError('Flare append was aborted', 'ABORTED');
+        try { call.cancel(); } catch {}
+        reject(failure);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      call.on('data', (value) => { response = value; });
+      call.on('error', (error) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(transportError(error, 'Flare append'));
+      });
+      call.on('end', () => {
+        signal?.removeEventListener('abort', onAbort);
+        if (response === undefined) reject(new LlmError('Flare append ended without a response', 'STREAM_CLOSED'));
+        else resolve(response);
+      });
+    });
+    // Keep an error listener attached after settlement/cancel.
+    call.on('error', () => {});
+    try {
+      await new Promise((resolve, reject) => {
+        call.write({ header }, (error) => {
+          if (error) reject(transportError(error, 'Flare append'));
+          else resolve();
+        });
+      });
+      for await (const chunk of chunks) {
+        if (failure !== undefined) break;
+        await new Promise((resolve, reject) => {
+          call.write({ chunk }, (error) => {
+            if (error) reject(transportError(error, 'Flare append'));
+            else resolve();
+          });
+        });
+      }
+      call.end();
+      return await done;
+    } catch (error) {
+      try { call.cancel(); } catch {}
+      throw error;
+    }
+  }
+
+  /**
+   * Start one turn on a new bidirectional stream. The stream stays open after
+   * `TurnCompleted`, so the consumer must stop at the terminal event; this
+   * generator cancels the RPC on exit.
+   */
+  async *sessionTurn(start, signal) {
+    if (signal?.aborted) throw new LlmError('Flare turn was aborted', 'ABORTED');
+    const call = this.client.session(this.metadata());
+    const queue = [];
+    const waiters = [];
+    let settled = false;
+    let failure;
+    const offer = (event) => {
+      if (settled) return;
+      if (waiters.length > 0) waiters.shift().resolve({ value: event, done: false });
+      else queue.push(event);
+    };
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error !== undefined) failure = error;
+      while (waiters.length > 0) waiters.shift().resolve({ done: true });
+    };
+    const onData = (event) => {
+      if (event.completed || event.error) {
+        offer(event);
+        finish();
+      } else {
+        offer(event);
+      }
+    };
+    const onError = (error) => {
+      if (!settled) finish(transportError(error, 'Flare session'));
+    };
+    const onEnd = () => finish();
+    const onAbort = () => {
+      if (settled) return;
+      finish(new LlmError('Flare turn was aborted', 'ABORTED'));
+      try { call.cancel(); } catch {}
+    };
+    call.on('data', onData);
+    call.on('error', onError);
+    call.on('end', onEnd);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const next = () => {
+      if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+      if (settled) return failure === undefined ? Promise.resolve({ done: true }) : Promise.reject(failure);
+      return new Promise((resolve) => waiters.push({ resolve }));
+    };
+    try {
+      await new Promise((resolve, reject) => {
+        call.write({ start }, (error) => {
+          if (error) reject(transportError(error, 'Flare StartTurn'));
+          else resolve();
+        });
+      });
+      while (true) {
+        const item = await next();
+        if (item.done) {
+          if (failure !== undefined) throw failure;
+          return;
+        }
+        const event = item.value;
+        yield event;
+        if (event.completed || event.error) return;
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      call.removeListener('data', onData);
+      call.removeListener('error', onError);
+      call.removeListener('end', onEnd);
+      // grpc-js emits its cancellation error asynchronously after cancel().
+      // Keep a listener attached until the call is discarded so the terminal
+      // error cannot become an uncaught EventEmitter 'error'.
+      call.on('error', () => {});
+      try { call.cancel(); } catch {}
+    }
+  }
+
+  close() {
+    this.client.close();
+  }
+}
