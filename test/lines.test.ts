@@ -40,6 +40,7 @@ describe('text helpers (freehand)', () => {
     expect(duration(65)).toBe('1m 05s')
     expect(reasoningTitle('**Planning the fix**\n\nLook at the file')).toEqual({ title: 'Planning the fix', body: 'Look at the file' })
     expect(reasoningTitle('Plain first line\nrest')).toEqual({ title: 'Plain first line', body: 'rest' })
+    expect(reasoningTitle('One line only')).toEqual({ title: 'One line only', body: 'One line only' })
   })
   it('summarizes bash commands by kind', () => {
     expect(commandKind('grep -r foo .')).toBe('search')
@@ -90,7 +91,8 @@ describe('log grammar', () => {
     ]
     const lines = textOf(buildLogLines(stateWith(items), 80, false, p))
     expect(lines[0]).toContain(' ├─ read({"file_path":"/tmp/a.txt"})')
-    expect(lines.slice(1).map(line => line.slice(0, 7))).toEqual([' │    l', ' │    l', ' │    l'])
+    expect(lines.slice(1, 4).map(line => line.slice(0, 7))).toEqual([' │    l', ' │    l', ' │    l'])
+    expect(lines[4]).toContain('… +1 more lines (click to expand)')
     expect(lines.some(line => line.includes('line4'))).toBe(false)
     const failed = buildLogLines(stateWith([
       items[0]!,
@@ -125,6 +127,37 @@ describe('log grammar', () => {
     expect(add?.spans.map(span => span.text).join('').length).toBe(50)
     const del = lines.find(line => textOf([line])[0]?.includes('- old') === true)
     expect(del?.spans.every(span => span.bg === 'del_bg')).toBe(true)
+  })
+  it('tags lines with click targets and expands reasoning and tool blocks through fold overrides', () => {
+    const reasoning: Item[] = [{ id: 7, kind: 'reasoning', title: 'Checking logs', body: 'detail here' }]
+    const folded = buildLogLines(stateWith(reasoning), 60, false, p)
+    expect(folded).toHaveLength(1)
+    expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 7, expanded: false })
+    const opened = buildLogLines(stateWith(reasoning), 60, false, p, { reasoning: new Map([[7, true]]) })
+    expect(textOf(opened)).toEqual([' ◇ Checked logs', ' │ detail here'])
+    expect(opened.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
+
+    const tool: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"a"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: 'one\ntwo\nthree\nfour\nfive' },
+    ]
+    const foldedTool = buildLogLines(stateWith(tool), 80, false, p)
+    expect(foldedTool.every(line => line.click?.kind === 'tool' && line.click.key === 'c1' && line.click.expanded === false)).toBe(true)
+    expect(textOf(foldedTool).some(line => line.includes('… +2 more lines (click to expand)'))).toBe(true)
+    const openTool = buildLogLines(stateWith(tool), 80, false, p, { tools: new Map([['c1', true]]) })
+    expect(textOf(openTool).some(line => line.includes('five'))).toBe(true)
+    expect(openTool.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
+  })
+  it('shows a click hint on folded bash summaries and expands them through the same override', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'b1', name: 'bash', args: '{"command":"echo hi"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'b1', name: 'bash', status: 'ok', output: 'hi' },
+    ]
+    const folded = buildLogLines(stateWith(items), 80, false, p)
+    expect(folded[0]?.click).toEqual({ kind: 'tool', key: 'b1', expanded: false })
+    const open = buildLogLines(stateWith(items), 80, false, p, { tools: new Map([['b1', true]]) })
+    expect(textOf(open).join('\n')).toContain('$ echo hi')
+    expect(textOf(open).join('\n')).toContain(' │    hi')
   })
   it('draws the freehand welcome banner with the logo', () => {
     const items: Item[] = [{ id: 1, kind: 'banner', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]

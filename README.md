@@ -8,7 +8,8 @@ The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M2.5 
 - bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list`, `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
 - freehand's own interface, ported verbatim: **fullscreen by default** (alternate screen, scrollable transcript viewport with `PgUp`/`PgDn` and `Home`/`End`, transcript dumped to scrollback on exit) or `--inline` (`<Static>`); its palette, braille-f banner, banded `›` user turns, ` ├─ ` / ` │` / `╰─ ✓ Worked for …` thread, ` ◇ ` reasoning titles, ` ● Doing…` shimmer activity line, ` ┆` and `─` rules, `› ` input with its placeholders, ` ❯ ` menu, paged shortcut grid, picker body, bash run summaries, shaded diffs and `context ━━… %` footer;
 - slash menu and commands: `/help`, `/new`, `/status`, `/model`, `/effort` (pickers), `/copy`, `/thinking`, `/quit`, aliases, with `/compact`, `/permission`, `/plan`, `/goal` routed to dsh;
-- cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, resize handling, footer with route/effort/status/tokens/context/session.
+- cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, resize handling, footer with route/effort/status/tokens/context/session;
+- pi-style mouse in fullscreen: click a `◇` thinking block or a tool/bash block to fold or expand it, wheel to scroll (Alt×5), click the `↓ newer lines` indicator to return to the tail, click a block's rows anywhere to toggle it.
 
 ## Use
 
