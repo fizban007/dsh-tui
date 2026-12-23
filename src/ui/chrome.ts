@@ -1,0 +1,328 @@
+/** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
+import { COMMAND_GROUPS, menuMatches } from '../core/commands.js'
+import {
+  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, wrapParagraphs,
+  type RenderedLine, type Span,
+} from './lines.js'
+import { BREATH, DOT, PIPE, shimmerColors, tint, type Palette } from './theme.js'
+import type { Item, SessionState } from './controller.js'
+
+export const SHORTCUTS: Array<[string, string]> = [
+  ['/', 'commands'], ['@', 'mention a file'], ['!', 'shell command'],
+  ['enter', 'send'], ['alt+enter', 'new line'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
+  ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
+  ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
+  ['ctrl+v', 'paste an image'], ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
+  ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'], ['ctrl+d', 'quit'],
+]
+
+export const PICKER_ROWS = 10
+export const PICKER_SHORT = 6
+export const PICKER_LABEL = 36
+export const MENU_ROWS = 8
+
+export interface FooterHint { text: string; flash: boolean }
+
+function busyState(state: SessionState): boolean {
+  return state.inFlight || state.status === 'running'
+}
+
+function runningTool(state: SessionState): Extract<Item, { kind: 'tool-call' }> | undefined {
+  const results = new Set(state.items.filter(item => item.kind === 'tool-result').map(item => item.callId))
+  let running: Extract<Item, { kind: 'tool-call' }> | undefined
+  for (const item of state.items) {
+    if (item.kind === 'tool-call' && !results.has(item.callId)) running = item
+  }
+  return running
+}
+
+/** "While the model works": the blinking dot, shimmering what-it-is-doing, the clock/tokens/esc tail, running $ line. */
+export function activityLines(state: SessionState, p: Palette, width: number, nowMs: number): RenderedLine[] {
+  if (!busyState(state)) return []
+  const now = nowMs / 1000
+  const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
+  const tool = runningTool(state)
+  const liveTitle = state.live.reasoning.length > 0 && state.live.text.length === 0 ? reasoningTitle(state.live.reasoning).title : ''
+  let doing = 'Thinking'
+  if (state.stopping) doing = 'Stopping'
+  else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
+  else if (liveTitle.length > 0) doing = liveTitle
+  else if (state.live.text.length > 0) doing = 'Writing'
+  const parts: string[] = []
+  if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
+  const tokens = Math.round(state.streamChars / 4)
+  if (tokens > 0) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
+  if (!state.stopping) parts.push('esc to interrupt')
+  while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
+  const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''
+  doing = fitText(doing, Math.max(width - cellWidth(tail) - 6, 12))
+  const text = doing.endsWith('…') ? doing : `${doing}…`
+  const pulse = 0.5 + 0.5 * Math.sin(now * 2 * Math.PI / BREATH)
+  const dot: Span = { text: ` ${DOT} `, color: tint(p.dim, p.accent, 0.35 + 0.65 * pulse) }
+  const colors = shimmerColors([...text].length, now, p)
+  const shimmer: Span[] = [...text].map((ch, index) => ({ text: ch, color: colors[index] }))
+  const spans: Span[] = [dot, ...shimmer]
+  if (tail.length > 0) spans.push({ text: tail, dim: true })
+  out.push({ spans })
+  if (tool !== undefined && tool.name === 'bash') {
+    const command = (() => {
+      try {
+        const parsed = JSON.parse(tool.args) as { command?: unknown }
+        return typeof parsed.command === 'string' ? parsed.command : tool.args
+      } catch { return tool.args }
+    })()
+    const clock = ` · ${duration(Math.max(0, (nowMs - tool.startedAt) / 1000))}`
+    const first = command.trim().split('\n')[0] ?? ''
+    out.push({ spans: [
+      { text: `${PIPE}  `, color: 'rule' },
+      { text: '$ ', color: 'shell' },
+      { text: fitText(first, Math.max(width - 8 - cellWidth(clock), 12)) },
+      { text: clock, dim: true },
+    ] })
+  }
+  out.push({ spans: [] })
+  return out
+}
+
+function barCells(level: number, n: number, p: Palette): Span[] {
+  const ke = level * n
+  const ek = Math.min(n - 1, Math.floor(ke))
+  const fr = ke - Math.floor(ke)
+  const last = Math.max(fr >= 0.5 || ke >= n ? ek : ek - 1, level * 100 >= 0.5 ? 0 : -1)
+  const cells: Span[] = []
+  for (let k = 0; k < n; k++) cells.push({ text: '━', color: k <= last ? 'accent' : 'rule' })
+  return cells
+}
+
+export function footerBarWidth(columns: number): number {
+  if (columns < 72) return 0
+  if (columns < 90) return 16
+  if (columns < 100) return 24
+  if (columns < 140) return 40
+  return 48
+}
+
+/** Model · effort + hint on the left, "context ▁▁▁ NNN%" on the right; degrades as freehand's _footer does. */
+export function footerLine(state: SessionState, p: Palette, width: number, hint: FooterHint): RenderedLine {
+  const model = `${state.route.model} · ${state.route.reasoningEffort ?? 'default'}`
+  const level = state.contextWindow !== undefined && state.usage?.inputTokens !== undefined && state.contextWindow > 0
+    ? Math.min(1, state.usage.inputTokens / state.contextWindow)
+    : undefined
+  const nominal = level === undefined ? 0 : footerBarWidth(width)
+  const hintSpans: Span[] = hint.flash ? [{ text: hint.text, color: 'warn' }] : [{ text: hint.text, dim: true }]
+  const build = (n: number, withHint: boolean): { left: Span[]; right: Span[]; label: string } => {
+    const label = n > 0 ? 'context ' : level !== undefined ? `${Math.round(level * 100)}% context` : ''
+    const right: Span[] = label.length > 0 ? [{ text: label, dim: true }] : []
+    if (n > 0 && level !== undefined) {
+      right.push(...barCells(level, n, p))
+      right.push({ text: ` ${Math.round(level * 100)}%`, dim: true })
+    }
+    right.push({ text: '  ' })
+    const left: Span[] = [{ text: `  ${model}`, dim: true }]
+    if (withHint) left.push({ text: '   ' }, ...hintSpans)
+    return { left, right, label }
+  }
+  const size = (spans: Span[]): number => cellWidth(spans.map(span => span.text).join(''))
+  const attempts: Array<[boolean, boolean]> = [[true, true], [false, true], [false, hint.flash]]
+  let chosen: { left: Span[]; right: Span[] } | undefined
+  for (const [bar, withHint] of attempts) {
+    let built = build(bar ? nominal : 0, withHint)
+    let over = size(built.left) + size(built.right) + 2 - width
+    const n = bar ? nominal : 0
+    if (over > 0 && n > 0 && n - over >= 8) {
+      built = build(n - over, withHint)
+      over = 0
+    }
+    if (over <= 0) { chosen = built; break }
+  }
+  if (chosen === undefined) {
+    chosen = hint.flash
+      ? { left: [{ text: '  ' }, ...hintSpans], right: [] }
+      : { left: [{ text: `  ${fitText(model, Math.max(width - 4, 1))}`, dim: true }], right: [] }
+  }
+  const gap = Math.max(0, width - size(chosen.left) - size(chosen.right))
+  return { spans: [...chosen.left, { text: ' '.repeat(gap) }, ...chosen.right].map(span => span).filter(span => span.text.length > 0) }
+}
+
+/** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */
+export function menuLines(input: string, p: Palette, width: number, index: number): RenderedLine[] {
+  const matches = menuMatches(input)
+  if (matches.length === 0) return []
+  const start = Math.max(0, Math.min(index - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
+  const rows = matches.slice(start, start + MENU_ROWS)
+  const labelW = Math.min(Math.max(...matches.map(command => cellWidth(command.name))) + 3, 40, Math.max(width - 4, 10))
+  const out: RenderedLine[] = []
+  rows.forEach((command, offset) => {
+    const at = start + offset
+    const selected = at === index
+    const spans: Span[] = selected
+      ? [{ text: ' ❯ ', color: 'accent' }, { text: padText(fitText(command.name, labelW - 1), labelW), color: 'accent', bold: true }]
+      : [{ text: '   ' }, { text: padText(fitText(command.name, labelW - 1), labelW) }]
+    if (command.about.length > 0 && width - labelW - 4 >= 12) {
+      spans.push({ text: fitText(command.about, width - labelW - 4), ...(selected ? { color: 'accent' } : { dim: true }) })
+    }
+    out.push({ spans })
+  })
+  if (matches.length > MENU_ROWS) out.push({ spans: [{ text: `   ${index + 1} of ${matches.length} · ↑↓ for more`, dim: true }] })
+  return out
+}
+
+/** The `?` overlay: shortcuts in as many columns as fit, paged when taller than the footer allows. */
+export function helpGridLines(p: Palette, width: number, rows: number, page: number, busy: boolean): { lines: RenderedLine[]; page: number; pages: number } {
+  const keyW = Math.max(...SHORTCUTS.map(([key]) => cellWidth(key))) + 1
+  const whatW = Math.max(...SHORTCUTS.map(([, what]) => cellWidth(what))) + 1
+  const cols = Math.max(1, Math.min(3, Math.floor((width - 1) / (2 + keyW + whatW))))
+  const rowCount = Math.ceil(SHORTCUTS.length / cols)
+  const grid: Span[][] = []
+  for (let r = 0; r < rowCount; r++) {
+    const spans: Span[] = []
+    for (let c = 0; c < cols; c++) {
+      const entry = SHORTCUTS[c * rowCount + r]
+      if (entry === undefined) continue
+      spans.push({ text: `  ${padText(entry[0], keyW)}`, color: 'accent' })
+      spans.push({ text: padText(entry[1], whatW), dim: true })
+    }
+    grid.push(spans)
+  }
+  const available = Math.max(2, rows - 5 - (busy ? 2 : 0))
+  const paged = grid.length > available
+  const count = paged ? available - 1 : available
+  const pages = Math.max(1, Math.ceil(grid.length / count))
+  const current = Math.min(Math.max(0, page), pages - 1)
+  const shown = grid.slice(current * count, (current + 1) * count)
+  const out: RenderedLine[] = shown.map(spans => ({ spans }))
+  if (paged) out.push({ spans: [{ text: ` ${current + 1}/${pages} · ↑↓ more · esc close`, dim: true }] })
+  return { lines: out, page: current, pages }
+}
+
+export interface PickerRow { label: string; detail?: string; value: string }
+
+export interface Picker {
+  action: 'model' | 'effort' | 'thinking' | 'approval'
+  title: string
+  subtitle?: string
+  rows: PickerRow[]
+  index: number
+  filter: string
+  filterable: boolean
+  allowTyped?: boolean
+}
+
+export function effectiveRows(picker: Picker): PickerRow[] {
+  const rows = [...picker.rows]
+  const query = picker.filter.trim()
+  if (picker.allowTyped === true && query.length > 0 && !rows.some(row => row.label === query)) {
+    rows.push({ label: `Use “${query}”`, detail: 'a name the service did not list', value: `typed:${query}` })
+  }
+  return rows
+}
+
+export function pickerShown(picker: Picker): number[] {
+  const rows = effectiveRows(picker)
+  const query = picker.filter.trim().toLowerCase()
+  const found: number[] = []
+  rows.forEach((row, index) => {
+    if (picker.allowTyped === true && index === picker.rows.length) { found.push(index); return }
+    if (query.length === 0 || row.label.toLowerCase().includes(query) || (row.detail ?? '').toLowerCase().includes(query)) found.push(index)
+  })
+  return found
+}
+
+function wrapWords(text: string, width: number): string[] {
+  const lines: string[] = []
+  let line = ''
+  for (const word of text.split(' ')) {
+    if (line.length > 0 && cellWidth(line) + 1 + cellWidth(word) > width) { lines.push(line); line = word }
+    else line = line.length > 0 ? `${line} ${word}` : word
+  }
+  if (line.length > 0 || lines.length === 0) lines.push(line)
+  return lines
+}
+
+/** The picker body: title, subtitle, rows with the selected one on the band, "N of M" and the key hint. */
+export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number } {
+  const rows = effectiveRows(picker)
+  const shown = pickerShown(picker)
+  const pos = Math.max(0, shown.indexOf(picker.index))
+  const index = shown[pos] ?? 0
+  const out: RenderedLine[] = [{ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }] }]
+  if (picker.subtitle !== undefined) {
+    for (const line of picker.subtitle.split('\n')) {
+      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) out.push({ spans: [{ text: ` ${wrapped}`, dim: true }] })
+    }
+  }
+  out.push({ spans: [] })
+  if (shown.length === 0) out.push({ spans: [{ text: '   nothing matches', dim: true }] })
+  const start = Math.max(0, Math.min(pos - Math.floor(PICKER_ROWS / 2), shown.length - PICKER_ROWS))
+  const room = Math.max(width - 4, 12)
+  const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
+  const details = shown.map(i => cellWidth(rows[i]?.detail ?? ''))
+  const labelMax = Math.max(0, ...labels)
+  const detailMax = Math.max(0, ...details)
+  const short = rows.length <= PICKER_SHORT
+  const stacked = detailMax > 0 && short && (labelMax + 2 + detailMax > room || labelMax > PICKER_LABEL)
+  const labelW = Math.min(labelMax, stacked || detailMax === 0 ? room : Math.max(room - 14, 10))
+  const detailW = stacked ? 0 : Math.max(Math.min(detailMax, room - labelW - 2), 0)
+  for (const i of shown.slice(start, start + PICKER_ROWS)) {
+    const row = rows[i]
+    if (row === undefined) continue
+    const selected = i === index
+    const band = selected ? 'band' : undefined
+    const spans: Span[] = selected
+      ? [{ text: ' ❯ ', color: 'accent', ...(band === undefined ? {} : { bg: band }) },
+         { text: padText(fitText(row.label, labelW), labelW), color: 'accent', bold: true, bg: band }]
+      : [{ text: '   ' }, { text: padText(fitText(row.label, labelW), labelW) }]
+    if (detailW > 0 && row.detail !== undefined && row.detail.length > 0) {
+      spans.push({ text: '  ' + padText(fitText(row.detail, detailW), detailW), ...(selected ? { color: 'accent' } : { dim: true }), ...(band === undefined ? {} : { bg: band }) })
+    }
+    if (selected) {
+      const used = cellWidth(spans.map(span => span.text).join(''))
+      if (used < width) spans.push({ text: ' '.repeat(width - used), bg: band })
+    }
+    out.push({ spans })
+    if (stacked && row.detail !== undefined && row.detail.length > 0) {
+      for (const extra of wrapWords(row.detail, room - 2)) {
+        out.push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }] })
+      }
+    }
+  }
+  if (shown.length > PICKER_ROWS) out.push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }] })
+  let hint = '↑↓ move · enter select · esc cancel'
+  if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
+  out.push({ spans: [] })
+  out.push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }] })
+  return { lines: out, index }
+}
+
+/** /help: the commands by what they are for, then the keys in as many columns as the width takes. */
+export function helpCommandLines(width: number): Span[][] {
+  const room = width - 4
+  const out: Span[][] = []
+  COMMAND_GROUPS.forEach((group, groupIndex) => {
+    if (groupIndex > 0) out.push([])
+    out.push([{ text: group.group, bold: true }])
+    for (const command of group.commands) out.push([{ text: `  ${command.name}`, color: 'accent' }, { text: '  ' }, { text: command.about, dim: true }])
+  })
+  const keys: Array<[string, string]> = [...SHORTCUTS, ['\\ enter', 'new line'], ['?', 'these keys']]
+  const keyW = Math.max(...keys.map(([key]) => cellWidth(key)))
+  const whatW = Math.max(...keys.map(([, what]) => cellWidth(what)))
+  const cols = Math.max(1, Math.min(3, Math.floor((room + 2) / (keyW + whatW + 4))))
+  const rowCount = Math.ceil(keys.length / cols)
+  out.push([])
+  out.push([{ text: 'Keys', bold: true }])
+  for (let r = 0; r < rowCount; r++) {
+    const spans: Span[] = [{ text: '  ' }]
+    for (let c = 0; c < cols; c++) {
+      const entry = keys[c * rowCount + r]
+      if (entry === undefined) continue
+      spans.push({ text: padText(entry[0], keyW), color: 'accent' }, { text: '  ' }, { text: padText(entry[1], whatW), dim: true }, { text: '  ' })
+    }
+    out.push(spans)
+  }
+  return out
+}
+
+/** /status: a dim label column and its value, freehand's grid. */
+export function statusInfoLines(rows: Array<[string, string]>): Span[][] {
+  return rows.map(([label, value]) => [{ text: padText(label, 12), dim: true }, { text: value }])
+}
