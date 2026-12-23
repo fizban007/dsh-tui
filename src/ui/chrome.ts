@@ -4,7 +4,7 @@ import {
   cellWidth, duration, fitText, kfmt, padText, reasoningTitle, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
-import { BREATH, DOT, PIPE, shimmerColors, tint, type Palette } from './theme.js'
+import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
 import type { Item, SessionState } from './controller.js'
 
 export const SHORTCUTS: Array<[string, string]> = [
@@ -95,53 +95,21 @@ function barCells(level: number, n: number, p: Palette): Span[] {
 }
 
 export function footerBarWidth(columns: number): number {
-  if (columns < 72) return 0
-  if (columns < 90) return 16
-  if (columns < 100) return 24
-  if (columns < 140) return 40
-  return 48
+  if (columns < 60) return 0
+  if (columns < 90) return 8
+  if (columns < 110) return 12
+  if (columns < 140) return 20
+  return 28
 }
 
-/** Model · effort + hint on the left, "context ▁▁▁ NNN%" on the right; degrades as freehand's _footer does. */
-export function footerLine(state: SessionState, p: Palette, width: number, hint: FooterHint): RenderedLine {
-  const model = `${state.route.model} · ${state.route.reasoningEffort ?? 'default'}`
-  const level = state.contextWindow !== undefined && state.usage?.inputTokens !== undefined && state.contextWindow > 0
-    ? Math.min(1, state.usage.inputTokens / state.contextWindow)
-    : undefined
-  const nominal = level === undefined ? 0 : footerBarWidth(width)
-  const hintSpans: Span[] = hint.flash ? [{ text: hint.text, color: 'warn' }] : [{ text: hint.text, dim: true }]
-  const build = (n: number, withHint: boolean): { left: Span[]; right: Span[]; label: string } => {
-    const label = n > 0 ? 'context ' : level !== undefined ? `${Math.round(level * 100)}% context` : ''
-    const right: Span[] = label.length > 0 ? [{ text: label, dim: true }] : []
-    if (n > 0 && level !== undefined) {
-      right.push(...barCells(level, n, p))
-      right.push({ text: ` ${Math.round(level * 100)}%`, dim: true })
-    }
-    right.push({ text: '  ' })
-    const left: Span[] = [{ text: `  ${model}`, dim: true }]
-    if (withHint) left.push({ text: '   ' }, ...hintSpans)
-    return { left, right, label }
-  }
-  const size = (spans: Span[]): number => cellWidth(spans.map(span => span.text).join(''))
-  const attempts: Array<[boolean, boolean]> = [[true, true], [false, true], [false, hint.flash]]
-  let chosen: { left: Span[]; right: Span[] } | undefined
-  for (const [bar, withHint] of attempts) {
-    let built = build(bar ? nominal : 0, withHint)
-    let over = size(built.left) + size(built.right) + 2 - width
-    const n = bar ? nominal : 0
-    if (over > 0 && n > 0 && n - over >= 8) {
-      built = build(n - over, withHint)
-      over = 0
-    }
-    if (over <= 0) { chosen = built; break }
-  }
-  if (chosen === undefined) {
-    chosen = hint.flash
-      ? { left: [{ text: '  ' }, ...hintSpans], right: [] }
-      : { left: [{ text: `  ${fitText(model, Math.max(width - 4, 1))}`, dim: true }], right: [] }
-  }
-  const gap = Math.max(0, width - size(chosen.left) - size(chosen.right))
-  const spans = [...chosen.left, { text: ' '.repeat(gap) }, ...chosen.right].filter(span => span.text.length > 0)
+/** flare-code's footer spinner frames (braille). */
+export const FOOTER_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+function flattenSpans(spans: Span[]): string {
+  return spans.map(span => span.text).join('')
+}
+
+function clipSpans(spans: Span[], width: number): Span[] {
   const clipped: Span[] = []
   let used = 0
   for (const span of spans) {
@@ -154,7 +122,92 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
     }
     if (text.length > 0) clipped.push({ ...span, text })
   }
-  return { spans: clipped }
+  return clipped
+}
+
+function pathBase(path: string): string {
+  const trimmed = path.replace(/\/+$/, '')
+  const parts = trimmed.split('/')
+  return parts[parts.length - 1] ?? ''
+}
+
+/**
+ * The footer, following flare-code's render_footer: a badge, the model and effort, the repo, a working spinner
+ * with the Esc hint, and a muted telemetry block (tokens/s, context use, cache hit), degrading by width the way
+ * flare's does. Freehand's flash and `? for shortcuts` hint are kept.
+ */
+export function footerLine(state: SessionState, p: Palette, width: number, hint: FooterHint, nowMs: number = Date.now()): RenderedLine {
+  const busy = busyState(state)
+  const badgeFg = isDark(p) ? '#0B0B0C' : '#F5F5F2'
+  const left: Span[] = [
+    { text: ' DSH ', bg: 'code', color: badgeFg, bold: true },
+    { text: ' / TUI ', color: 'code' },
+    { text: fitText(state.route.model, 26), color: 'text' },
+  ]
+  const effort = state.route.reasoningEffort
+  if (effort !== undefined && effort.length > 0) left.push({ text: ` · effort ${effort}`, color: 'code' })
+  if (width >= 100) {
+    const repo = pathBase(state.cwd)
+    if (repo.length > 0) left.push({ text: ` · ${fitText(repo, 18)}`, dim: true })
+  }
+
+  const right: Span[] = []
+  if (busy) {
+    const frame = FOOTER_SPINNER[Math.floor(nowMs / 100) % FOOTER_SPINNER.length] ?? '⠋'
+    const secs = state.runStartedAt === undefined ? 0 : Math.max(0, Math.floor((nowMs - state.runStartedAt) / 1000))
+    right.push({ text: `${frame} ${state.stopping ? 'Stopping' : 'Working'}… ${secs}s`, color: 'code', bold: true })
+    if (width >= 96) right.push({ text: ` · ${state.stopping ? 'Esc again' : 'Esc abort'}`, dim: true })
+  }
+  if (hint.flash) {
+    if (right.length > 0) right.push({ text: '   ' })
+    right.push({ text: hint.text, color: 'warn' })
+  } else if (!busy) {
+    if (right.length > 0) right.push({ text: '   ' })
+    right.push({ text: hint.text, dim: true })
+  }
+
+  const telemetry: Span[][] = []
+  const elapsed = state.runStartedAt === undefined ? 0 : (nowMs - state.runStartedAt) / 1000
+  const liveRate = busy && state.streamChars > 0 && elapsed > 0.05 ? (state.streamChars / 4) / elapsed : undefined
+  const rate = liveRate ?? state.tokensPerSec
+  if (rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
+  const used = state.usage?.inputTokens
+  if (used !== undefined) {
+    const window = state.contextWindow
+    if (window !== undefined && window > 0) {
+      const level = Math.min(1, used / window)
+      const n = footerBarWidth(width)
+      const part: Span[] = []
+      if (n > 0) part.push({ text: 'context ' }, ...barCells(level, n, p), { text: ` ${Math.round(level * 100)}% ${kfmt(used)}/${kfmt(window)}` })
+      else part.push({ text: `context ${Math.round(level * 100)}% ${kfmt(used)}/${kfmt(window)}` })
+      telemetry.push(part)
+    } else {
+      telemetry.push([{ text: `ctx ${kfmt(used)}` }])
+    }
+    const cache = state.usage?.cacheReadTokens
+    if (cache !== undefined && used > 0) telemetry.push([{ text: `hit ${Math.min(100, Math.round(100 * cache / used))}%` }])
+  }
+  if (telemetry.length > 0) {
+    if (right.length > 0) right.push({ text: '  │  ', color: 'rule' })
+    telemetry.forEach((part, index) => {
+      if (index > 0) right.push({ text: ' · ', dim: true })
+      for (const span of part) {
+        right.push(span.color === undefined && span.bg === undefined && span.dim !== true ? { ...span, dim: true } : span)
+      }
+    })
+  }
+
+  const leftWidth = cellWidth(flattenSpans(left))
+  const rightWidth = cellWidth(flattenSpans(right))
+  if (right.length === 0) return { spans: clipSpans(left, width) }
+  if (leftWidth + rightWidth + 2 <= width) {
+    return { spans: [...left, { text: ' '.repeat(width - leftWidth - rightWidth) }, ...right] }
+  }
+  if (leftWidth + 2 < width) {
+    const room = width - leftWidth - 1
+    return { spans: clipSpans([...left, { text: ' ' }, { text: fitText(flattenSpans(right), room), dim: true }], width) }
+  }
+  return { spans: clipSpans(left, width) }
 }
 
 /** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */

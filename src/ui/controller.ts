@@ -76,6 +76,8 @@ export interface SessionState {
   runStartedAt?: number
   streamChars: number
   stopping: boolean
+  /** Output tokens per second of the last completed model step. */
+  tokensPerSec?: number
 }
 
 function emptyLive(): LiveState {
@@ -98,6 +100,7 @@ export class SessionController {
   private readonly listeners = new Set<() => void>()
   private nextId = 1
   private closing = false
+  private stepStartedAt: number | undefined
 
   constructor(private readonly connection: Connection) {
     const capabilities = connection.capabilities as { dshTui?: { methods?: string[] } } | undefined
@@ -250,6 +253,7 @@ export class SessionController {
     this.set({
       sessionId: randomUUID(), title: '', status: 'idle', inFlight: false, items: [], live: emptyLive(),
       hint: '', usage: undefined, pendingApproval: undefined, runStartedAt: undefined, streamChars: 0, stopping: false,
+      tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
@@ -335,6 +339,7 @@ export class SessionController {
           ...(this.state.runStartedAt === undefined ? { runStartedAt: Date.now() } : {}),
         })
       } else {
+        this.stepStartedAt = undefined
         this.set({
           status: 'idle', inFlight: false, live: emptyLive(), stopping: false,
           runStartedAt: undefined, streamChars: 0,
@@ -386,6 +391,10 @@ export class SessionController {
     const data = (event.data ?? {}) as Record<string, any>
     const time = typeof event.time === 'number' ? event.time : Date.now()
     switch (event.type) {
+      case 'step/start': {
+        this.stepStartedAt = time
+        break
+      }
       case 'session/title': {
         const title = data.title ?? data.name ?? data.text
         if (typeof title === 'string') this.set({ title })
@@ -402,7 +411,18 @@ export class SessionController {
         }
         if (text.trim().length > 0) items.push({ id: this.nextId++, kind: 'assistant', text })
         const usage = data.usage === undefined ? this.state.usage : (normalizeUsage(data.usage) ?? this.state.usage)
-        this.set({ items, live: emptyLive(), ...(usage === undefined ? {} : { usage }) })
+        let tokensPerSec = this.state.tokensPerSec
+        const outputTokens = typeof data.usage?.outputTokens === 'number' ? data.usage.outputTokens : undefined
+        if (outputTokens !== undefined && outputTokens > 0 && this.stepStartedAt !== undefined) {
+          const seconds = (time - this.stepStartedAt) / 1000
+          if (seconds > 0.05) tokensPerSec = outputTokens / seconds
+        }
+        this.stepStartedAt = undefined
+        this.set({
+          items, live: emptyLive(),
+          ...(usage === undefined ? {} : { usage }),
+          ...(tokensPerSec === undefined ? {} : { tokensPerSec }),
+        })
         break
       }
       case 'tool/call': {

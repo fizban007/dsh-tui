@@ -20,25 +20,46 @@ function text(lines: Array<{ spans: Array<{ text: string }> }>): string[] {
   return lines.map(line => line.spans.map(span => span.text).join(''))
 }
 
-describe('footer (freehand _footer)', () => {
-  it('shows the model and "? for shortcuts" on the left, nothing on the right before usage', () => {
-    const line = text([footerLine(stateWith(), p, 100, { text: '? for shortcuts', flash: false })])[0] ?? ''
-    expect(line.startsWith('  local-model · default   ? for shortcuts')).toBe(true)
-    expect(line.length).toBe(100)
+describe('footer (flare-code structure, freehand palette/flash)', () => {
+  it('shows the badge, model, repo and hint when idle', () => {
+    const line = footerLine(stateWith(), p, 100, { text: '? for shortcuts', flash: false })
+    const text = line.spans.map(span => span.text).join('')
+    expect(line.spans[0]).toMatchObject({ text: ' DSH ', bg: 'code', bold: true })
+    expect(text.startsWith(' DSH  / TUI local-model · tmp')).toBe(true)
+    expect(text).toContain('? for shortcuts')
+    expect(text.length).toBe(100)
   })
-  it('draws the context bar and percentage when usage is known', () => {
-    const state = stateWith({ usage: { inputTokens: 50_000 }, contextWindow: 200_000 })
-    const line = text([footerLine(state, p, 100, { text: '? for shortcuts', flash: false })])[0] ?? ''
-    expect(line).toContain('context ')
-    expect(line).toContain('━')
-    expect(line).toContain('25%')
-    expect(line.endsWith('  ')).toBe(true)
+  it('adds the effort and hides the repo on narrower widths', () => {
+    const state = stateWith({ route: { provider: 'flare', model: 'local-model', reasoningEffort: 'high' } })
+    const wide = footerLine(state, p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(wide).toContain(' · effort high')
+    expect(wide).toContain(' · tmp')
+    const narrow = footerLine(state, p, 80, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(narrow).toContain(' · effort high')
+    expect(narrow).not.toContain(' · tmp')
   })
-  it('uses the busy hint and lets a flash take its place in warn colour', () => {
-    const busyLine = text([footerLine(stateWith({ status: 'running', inFlight: true }), p, 100, { text: 'enter queues a message', flash: false })])[0] ?? ''
-    expect(busyLine).toContain('enter queues a message')
-    const flashLine = footerLine(stateWith(), p, 100, { text: 'Copied 12 characters', flash: true })
-    expect(flashLine.spans.some(span => span.text.includes('Copied 12 characters') && span.color === 'warn')).toBe(true)
+  it('draws the context bar with used/window, cache hit and tokens per second', () => {
+    const state = stateWith({ usage: { inputTokens: 50_000, outputTokens: 300, cacheReadTokens: 20_000 }, contextWindow: 200_000, tokensPerSec: 12.34 })
+    const text = footerLine(state, p, 120, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(text).toContain('12.3 tok/s')
+    expect(text).toContain('context ')
+    expect(text).toContain('━')
+    expect(text).toContain('25% 50.0K/200.0K')
+    expect(text).toContain('hit 40%')
+    expect(text).toContain('  │  ')
+    expect(text.length).toBe(120)
+  })
+  it('shows the braille working spinner, elapsed seconds and the Esc hint while busy', () => {
+    const state = stateWith({ status: 'running', inFlight: true, runStartedAt: Date.now() - 5000 })
+    const text = footerLine(state, p, 100, { text: '? for shortcuts', flash: false }, Date.now()).spans.map(span => span.text).join('')
+    expect(text).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working… 5s · Esc abort/)
+    expect(text).not.toContain('? for shortcuts')
+  })
+  it('lets a flash take the hint spot in warn colour and clips it', () => {
+    const line = footerLine(stateWith(), p, 100, { text: 'Copied 12 characters', flash: true })
+    expect(line.spans.some(span => span.text.includes('Copied 12 characters') && span.color === 'warn')).toBe(true)
+    const longText = footerLine(stateWith(), p, 40, { text: 'x'.repeat(200), flash: true }).spans.map(span => span.text).join('')
+    expect(longText.length).toBeLessThanOrEqual(40)
   })
 })
 

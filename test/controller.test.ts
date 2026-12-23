@@ -78,6 +78,15 @@ describe('SessionController', () => {
     expect(fresh.items.map(item => item.kind)).toEqual(['banner', 'info'])
   })
 
+  it('computes tokens per second from a step timing and usage', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'step/start', time: 1000, data: { turn: 1, step: 1 } } })
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 3000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 10, outputTokens: 100 } } } })
+    expect(controller.getSnapshot().tokensPerSec).toBeCloseTo(50)
+  })
+
   it('asks for approval and resolves with the chosen outcome', async () => {
     const { connection, request } = fakeConnection()
     const controller = new SessionController(connection)

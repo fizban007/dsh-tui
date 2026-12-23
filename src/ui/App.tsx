@@ -333,7 +333,7 @@ export function App({ controller, targetName, fullscreen }: { controller: Sessio
   const helpGrid = helpGridLines(palette, width, rows, helpPage, busy)
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
-    : { text: busy ? 'enter queues a message' : '? for shortcuts', flash: false }
+    : { text: '? for shortcuts', flash: false }
   const footerView = [footerLine(state, palette, width, hint)]
 
   const inputView: RenderedLine[] = (() => {
