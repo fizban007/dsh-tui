@@ -41,28 +41,16 @@ describe('buildOverlayText', () => {
       inserted: ['sdk-jsonrpc-server'],
     })
   })
-  it('installs the progress preset and registry default on preset-less profiles', () => {
-    const rows = parseDump(ROWS)
-    const options = { mode: 'bridge' as const, bridgePath: '/opt/dsh-tui/dist/dsh-tui-bridge.mjs', progressPath: '/opt/dsh-tui/dist/dsh-tui-progress.mjs' }
-    const text = buildOverlayText(target, rows, options)
-    expect(text).toContain("- id: 'agent-preset-registry'\n  disabled: false\n  config:\n    default: 'dsh-tui-progress'")
-    expect(text).toContain('- id: preset-dsh-tui-progress')
-    expect(text).toContain("name: '@deepseek-ai/dsh-agent-preset'")
-    expect(text).toContain('id: \'dsh-tui-progress\'')
-    expect(text).toContain("name: 'file:///opt/dsh-tui/dist/dsh-tui-progress.mjs'")
-    expect(text).not.toContain("- id: 'agent-preset-registry'\n  disabled: true")
-    const summary = summarizeOverlay(rows, options)
-    expect(summary.disabled).toEqual(['headless-runner (@deepseek-ai/dsh-headless)'])
-    expect(summary.inserted).toContain('preset-dsh-tui-progress (dsh-tui-progress, default)')
-  })
-  it('leaves a profile that already has presets untouched', () => {
+  it('keeps the registry enabled when the profile defines its own presets', () => {
     const rows = parseDump(ROWS + "- id: preset-standard\n  name: '@deepseek-ai/dsh-agent-preset'\n")
-    const options = { mode: 'bridge' as const, bridgePath: '/opt/dsh-tui/dist/dsh-tui-bridge.mjs', progressPath: '/opt/dsh-tui/dist/dsh-tui-progress.mjs' }
+    const options = { mode: 'bridge' as const, bridgePath: '/opt/dsh-tui/dist/dsh-tui-bridge.mjs' }
     const text = buildOverlayText(target, rows, options)
-    expect(text).not.toContain('preset-dsh-tui-progress')
-    expect(text).not.toContain("default: 'dsh-tui-progress'")
-    const summary = summarizeOverlay(rows, options)
-    expect(summary.inserted).not.toContain('preset-dsh-tui-progress (dsh-tui-progress, default)')
+    expect(text).not.toContain('agent-preset-registry')
+    expect(text).not.toContain('dsh-agent-preset')
+    expect(summarizeOverlay(rows, options)).toEqual({
+      disabled: ['headless-runner (@deepseek-ai/dsh-headless)'],
+      inserted: ['sdk-app-startup', 'dsh-tui-bridge'],
+    })
   })
   it('omits the startup row when the profile already has one', () => {
     const withStartup = ROWS + "- id: sdk-app-startup\n  name: '@deepseek-ai/dsh-sdk-app'\n"

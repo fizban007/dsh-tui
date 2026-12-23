@@ -46,13 +46,11 @@ function packageRoot(): string {
   return dirname(fileURLToPath(import.meta.url))
 }
 
-function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePath?: string; progressPath?: string } {
-  const progressPath = join(packageRoot(), 'dist', 'dsh-tui-progress.mjs')
-  const progress = existsSync(progressPath) ? progressPath : undefined
-  if (stock) return { mode: 'stock', ...(progress === undefined ? {} : { progressPath: progress }) }
+function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePath?: string } {
+  if (stock) return { mode: 'stock' }
   const bridgePath = join(packageRoot(), 'dist', 'dsh-tui-bridge.mjs')
-  if (existsSync(bridgePath)) return { mode: 'bridge', bridgePath, ...(progress === undefined ? {} : { progressPath: progress }) }
-  return { mode: 'stock', ...(progress === undefined ? {} : { progressPath: progress }) }
+  if (existsSync(bridgePath)) return { mode: 'bridge', bridgePath }
+  return { mode: 'stock' }
 }
 
 /** `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes directly. */
@@ -143,7 +141,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       target,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
-      ...(bridge.progressPath === undefined ? {} : { progressPath: bridge.progressPath }),
       json: values.json === true,
       showOverlay: values.overlay === true,
     })
@@ -158,7 +155,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       target,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
-      ...(bridge.progressPath === undefined ? {} : { progressPath: bridge.progressPath }),
       prompt,
       json: values.json === true,
       yes: values.yes === true,
@@ -173,7 +169,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     mode,
     fullscreen: values.inline !== true,
     ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
-    ...(bridge.progressPath === undefined ? {} : { progressPath: bridge.progressPath }),
     ...(values['continue'] === true ? { continueSession: true } : {}),
     ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
     ...(resume.resumePicker ? { resumePicker: true } : {}),

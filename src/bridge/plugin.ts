@@ -298,7 +298,7 @@ class BridgeServer extends BaseServer {
 
   private async presetList(params: any): Promise<any> {
     const presets = this.service('agentPresets')
-    if (presets === undefined) throw new Error('preset/list needs the agentPresets service in this profile')
+    if (presets === undefined) return { presets: [] }
     const defaultId = typeof presets.defaultId === 'string' && presets.defaultId.length > 0 ? String(presets.defaultId) : undefined
     const roster = typeof presets.remoteExportList === 'function'
       ? await presets.remoteExportList()
@@ -340,7 +340,7 @@ class BridgeServer extends BaseServer {
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
     if (typeof preset !== 'string' || preset.length === 0) throw new TypeError('preset must be a non-empty string')
     const presets = this.service('agentPresets')
-    if (presets === undefined || typeof presets.select !== 'function') throw new Error('preset/select needs the agentPresets service in this profile')
+    if (presets === undefined || typeof presets.select !== 'function') throw new Error('this profile has no agent presets')
     let record = this.sessionsMap().get(sessionId)
     if (record === undefined && typeof (this as any).getOrCreateSession === 'function') record = await (this as any).getOrCreateSession(sessionId)
     if (record === undefined) throw new Error(`unknown session ${sessionId}`)

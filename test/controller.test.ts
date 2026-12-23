@@ -293,21 +293,21 @@ describe('SessionController', () => {
     const { connection, notify } = fakeConnection({
       'preset/list': () => ({
         presets: [
-          { id: 'dsh-tui-progress', name: 'Progress updates', isDefault: true, description: 'progress' },
+          { id: 'standard', name: 'Standard', isDefault: true, description: 'default' },
           { id: 'plain', isDefault: false },
         ],
-        defaultId: 'dsh-tui-progress',
-        current: 'dsh-tui-progress',
+        defaultId: 'standard',
+        current: 'standard',
       }),
       'preset/select': params => ({ preset: params.preset }),
     })
     ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['preset/list', 'preset/select'] } }
     const controller = new SessionController(connection)
     await new Promise(resolve => setTimeout(resolve, 0))
-    expect(controller.getSnapshot().preset).toBe('dsh-tui-progress')
+    expect(controller.getSnapshot().preset).toBe('standard')
     const list = await controller.listPresets()
-    expect(list.presets.map(preset => preset.id)).toEqual(['dsh-tui-progress', 'plain'])
-    expect(list.presets[0]).toMatchObject({ name: 'Progress updates', isDefault: true })
+    expect(list.presets.map(preset => preset.id)).toEqual(['standard', 'plain'])
+    expect(list.presets[0]).toMatchObject({ name: 'Standard', isDefault: true })
     expect(await controller.selectPreset('plain')).toBe('plain')
     expect(controller.getSnapshot().preset).toBe('plain')
     expect(Object.fromEntries(controller.statusRows()).Preset).toBe('plain')

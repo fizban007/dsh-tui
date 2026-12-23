@@ -6,7 +6,6 @@ export interface ProbeOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
-  progressPath?: string
   json: boolean
   showOverlay: boolean
 }
@@ -18,7 +17,6 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
       target: options.target,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
-      ...(options.progressPath === undefined ? {} : { progressPath: options.progressPath }),
     })
   } catch (error) {
     console.error(`probe failed: ${error instanceof Error ? error.message : String(error)}`)

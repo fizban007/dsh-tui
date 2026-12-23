@@ -12,7 +12,6 @@ export interface TuiOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
-  progressPath?: string
   fullscreen?: boolean
   continueSession?: boolean
   resumeSessionId?: string
@@ -34,7 +33,6 @@ export async function runTui(options: TuiOptions): Promise<number> {
       target: options.target,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
-      ...(options.progressPath === undefined ? {} : { progressPath: options.progressPath }),
     })
   } catch (error) {
     console.error(`could not connect to ${options.target.name}: ${error instanceof Error ? error.message : String(error)}`)
