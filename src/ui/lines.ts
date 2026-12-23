@@ -154,13 +154,203 @@ export function inlineSpans(line: string): Span[] {
   return spans
 }
 
-/** Markdown-lite to styled lines: fences, headings, quotes, "- " / "1." lists, inline styles, links. */
+type TableAlign = 'left' | 'center' | 'right'
+
+/** Split a Markdown table row on unescaped pipes outside inline code; outer border pipes are dropped. */
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim()
+  const cells: string[] = []
+  let current = ''
+  let inCode = false
+  for (let index = 0; index < trimmed.length; index++) {
+    const ch = trimmed[index] ?? ''
+    if (ch === '\\' && trimmed[index + 1] === '|') { current += '|'; index++; continue }
+    if (ch === '`') { inCode = !inCode; current += ch; continue }
+    if (ch === '|' && !inCode) { cells.push(current.trim()); current = ''; continue }
+    current += ch
+  }
+  cells.push(current.trim())
+  if (trimmed.startsWith('|')) cells.shift()
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) cells.pop()
+  return cells
+}
+
+function isTableRow(line: string): boolean {
+  return line.includes('|') && !/^\s*(```|~~~)/.test(line)
+}
+
+function tableAlignments(cells: string[]): TableAlign[] | undefined {
+  const aligns: TableAlign[] = []
+  for (const cell of cells) {
+    const value = cell.trim()
+    if (!/^:?-+:?$/.test(value)) return undefined
+    const left = value.startsWith(':')
+    const right = value.endsWith(':')
+    aligns.push(left && right ? 'center' : right ? 'right' : 'left')
+  }
+  return aligns.length > 0 ? aligns : undefined
+}
+
+function padTableSpans(spans: Span[], width: number, align: TableAlign): Span[] {
+  const pad = Math.max(0, width - cellWidth(plain(spans)))
+  if (pad === 0) return spans
+  if (align === 'right') return [{ text: ' '.repeat(pad) }, ...spans]
+  if (align === 'center') {
+    const left = Math.floor(pad / 2)
+    const right = pad - left
+    return [{ text: ' '.repeat(left) }, ...spans, ...(right > 0 ? [{ text: ' '.repeat(right) }] : [])]
+  }
+  return [...spans, { text: ' '.repeat(pad) }]
+}
+
+function tableColumnWidths(header: string[], aligns: TableAlign[], rows: string[][], width: number): number[] | undefined {
+  const columns = header.length
+  const gap = 3 // " │ "
+  const available = width - (columns - 1) * gap
+  if (available < columns * 4) return undefined
+  const natural = new Array<number>(columns).fill(4)
+  const consider = (cells: string[]): void => {
+    for (let column = 0; column < columns; column++) {
+      const cell = cells[column] ?? ''
+      natural[column] = Math.max(natural[column] ?? 4, cellWidth(plain(inlineSpans(cell))))
+    }
+  }
+  consider(header)
+  for (const row of rows) consider(row)
+  const totalNatural = natural.reduce((sum, value) => sum + value, 0)
+  if (totalNatural <= available) return natural
+  // Prefer a readable floor for each column (enough for short words/headers), then share the rest
+  // in proportion to natural widths; fall back to a flat proportional floor for very narrow tables.
+  const preferred = natural.map(value => Math.min(value, 14))
+  const preferredTotal = preferred.reduce((sum, value) => sum + value, 0)
+  let widths: number[]
+  if (preferredTotal <= available) {
+    widths = [...preferred]
+    let remaining = available - preferredTotal
+    const extra = natural.map((value, column) => Math.max(0, value - (widths[column] ?? 0)))
+    const totalExtra = extra.reduce((sum, value) => sum + value, 0)
+    if (totalExtra > 0) {
+      for (let column = 0; column < columns; column++) {
+        const add = Math.floor((extra[column] ?? 0) / totalExtra * remaining)
+        widths[column] = (widths[column] ?? 0) + add
+        remaining -= add
+      }
+      while (remaining > 0) {
+        let pick = -1
+        let best = 0
+        for (let column = 0; column < columns; column++) {
+          const capacity = (natural[column] ?? 0) - (widths[column] ?? 0)
+          if (capacity > best) { best = capacity; pick = column }
+        }
+        if (pick < 0) break
+        widths[pick] = (widths[pick] ?? 0) + 1
+        remaining--
+      }
+    }
+  } else {
+    widths = natural.map(value => Math.max(4, Math.floor(value / totalNatural * available)))
+  }
+  let total = widths.reduce((sum, value) => sum + value, 0)
+  while (total > available) {
+    let widest = -1
+    let size = 4
+    for (let column = 0; column < columns; column++) {
+      if ((widths[column] ?? 0) > size) { size = widths[column] ?? 0; widest = column }
+    }
+    if (widest < 0) break
+    widths[widest] = (widths[widest] ?? 4) - 1
+    total--
+  }
+  return total <= available ? widths : undefined
+}
+
+/** Word-aware wrapping for table cells; only over-long single words break by character. */
+function wrapTableSpans(spans: Span[], width: number): RenderedLine[] {
+  const words: Span[][] = []
+  let word: Span[] = []
+  for (const span of spans) {
+    for (const ch of span.text) {
+      if (/\s/.test(ch)) {
+        if (word.length > 0) { words.push(mergeSpans(word)); word = [] }
+      } else {
+        word.push({ ...span, text: ch })
+      }
+    }
+  }
+  if (word.length > 0) words.push(mergeSpans(word))
+  if (words.length === 0) return [{ spans: [] }]
+  const lines: Span[][] = []
+  let line: Span[] = []
+  let used = 0
+  const flush = (): void => { if (used > 0 || line.length > 0) { lines.push(mergeSpans(line)); line = []; used = 0 } }
+  for (const current of words) {
+    const length = cellWidth(plain(current))
+    if (length > width) {
+      flush()
+      const pieces = wrapSpans(current, width).map(rendered => rendered.spans)
+      for (let index = 0; index < pieces.length - 1; index++) lines.push(mergeSpans(pieces[index] ?? []))
+      const last = pieces[pieces.length - 1] ?? []
+      line = [...last]
+      used = cellWidth(plain(last))
+    } else if (used === 0) {
+      line.push(...current)
+      used = length
+    } else if (used + 1 + length <= width) {
+      line.push({ text: ' ' }, ...current)
+      used += 1 + length
+    } else {
+      flush()
+      line.push(...current)
+      used = length
+    }
+  }
+  flush()
+  return (lines.length === 0 ? [[]] : lines).map(spans => ({ spans }))
+}
+
+function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: string[][], width: number): RenderedLine[] | undefined {
+  const columns = header.length
+  const rows = bodyRows.map(row => Array.from({ length: columns }, (_, column) => row[column] ?? ''))
+  const widths = tableColumnWidths(header, aligns, rows, width)
+  if (widths === undefined) return undefined
+  const out: RenderedLine[] = []
+  const emitRow = (cells: string[], bold: boolean): void => {
+    const wrapped = cells.map((cell, column) => {
+      const spans = inlineSpans(cell)
+      const styled = bold ? spans.map(span => ({ ...span, bold: true })) : spans
+      const lines = wrapTableSpans(styled, widths[column] ?? 4)
+      return lines.length === 0 ? [{ spans: [] }] : lines
+    })
+    const height = Math.max(1, ...wrapped.map(lines => lines.length))
+    for (let line = 0; line < height; line++) {
+      const spans: Span[] = []
+      for (let column = 0; column < columns; column++) {
+        if (column > 0) spans.push({ text: ' │ ', color: 'rule' })
+        const cellLine = wrapped[column]?.[line]
+        spans.push(...padTableSpans(cellLine?.spans ?? [], widths[column] ?? 4, aligns[column] ?? 'left'))
+      }
+      out.push({ spans: mergeSpans(spans) })
+    }
+  }
+  emitRow(header, true)
+  const rule: string[] = []
+  for (let column = 0; column < columns; column++) {
+    if (column > 0) rule.push('─┼─')
+    rule.push('─'.repeat(widths[column] ?? 4))
+  }
+  out.push({ spans: [{ text: rule.join(''), color: 'rule' }] })
+  for (const row of rows) emitRow(row, false)
+  return out
+}
+
+/** Markdown-lite to styled lines: fences, headings, quotes, "- " / "1." lists, tables, inline styles, links. */
 export function markdownLines(text: string, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   const lines = text.split('\n')
   let inFence = false
   let fenceLang = ''
-  for (const raw of lines) {
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index] ?? ''
     if (/^\s*```/.test(raw) || /^\s*~~~/.test(raw)) {
       if (!inFence) fenceLang = raw.replace(/^\s*(```|~~~)/, '').trim()
       inFence = !inFence
@@ -170,6 +360,28 @@ export function markdownLines(text: string, width: number): RenderedLine[] {
       const plainCode = ['', 'text', 'default', 'plaintext'].includes(fenceLang.toLowerCase())
       out.push(...wrapParagraphs([{ text: raw.length === 0 ? ' ' : raw, ...(plainCode ? { color: 'code' } : {}) }], width))
       continue
+    }
+    if (isTableRow(raw)) {
+      const header = splitTableRow(raw)
+      const delimiterRaw = lines[index + 1]
+      const delimiter = delimiterRaw !== undefined && isTableRow(delimiterRaw) ? splitTableRow(delimiterRaw) : undefined
+      const aligns = delimiter !== undefined && delimiter.length === header.length && header.length > 0 ? tableAlignments(delimiter) : undefined
+      if (header.length > 0 && aligns !== undefined) {
+        const body: string[][] = []
+        let next = index + 2
+        while (next < lines.length) {
+          const line = lines[next] ?? ''
+          if (line.trim().length === 0 || !isTableRow(line)) break
+          body.push(splitTableRow(line))
+          next++
+        }
+        const rendered = markdownTableLines(header, aligns, body, width)
+        if (rendered !== undefined) {
+          out.push(...rendered)
+          index = next - 1
+          continue
+        }
+      }
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
     if (heading !== null) {

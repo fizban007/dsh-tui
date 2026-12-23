@@ -62,6 +62,49 @@ describe('markdown', () => {
     const lines = textOf(markdownLines('# Title\n- item one\n```\ncode line\n```', 40))
     expect(lines).toEqual(['Title', '- item one', 'code line'])
   })
+  it('renders GFM tables with aligned columns, bold headers and right alignment', () => {
+    const table = ['| Name | Count |', '| :--- | ---: |', '| alpha | 1 |', '| beta | 22 |'].join('\n')
+    const rendered = markdownLines(table, 50)
+    const lines = textOf(rendered)
+    expect(lines).toHaveLength(4)
+    expect(lines[0]).toContain('Name')
+    expect(lines[0]).toContain('Count')
+    expect(lines[0]).toContain(' │ ')
+    const headerSpans = rendered[0]?.spans.filter(span => span.text.includes('Name') || span.text.includes('Count')) ?? []
+    expect(headerSpans.length).toBeGreaterThan(0)
+    expect(headerSpans.every(span => span.bold === true)).toBe(true)
+    expect(lines[1]).toMatch(/^─+┼─+$/)
+    expect(lines[2]).toContain('alpha')
+    expect(lines[2]?.endsWith('1')).toBe(true)
+    expect(lines[3]?.endsWith('22')).toBe(true)
+    expect(lines[2]?.length).toBe(lines[3]?.length)
+  })
+  it('wraps table cells to the terminal width without breaking the column layout', () => {
+    const table = [
+      '| Feature | Details |',
+      '| --- | --- |',
+      `| ${'alpha beta gamma delta epsilon zeta eta theta'.replace(/ /g, ' ')} | ${'word '.repeat(18).trim()} |`,
+      '| short | tail |',
+    ].join('\n')
+    const lines = markdownLines(table, 44).map(line => line.spans.map(span => span.text).join(''))
+    expect(lines.length).toBeGreaterThan(4)
+    expect(lines.every(line => cellWidth(line) <= 44)).toBe(true)
+    expect(lines.filter(line => line.includes('│')).every(line => (line.match(/│/g) ?? []).length === 1)).toBe(true)
+    expect(lines.some(line => line.includes('short'))).toBe(true)
+    expect(lines.some(line => line.includes('tail'))).toBe(true)
+  })
+  it('keeps escaped pipes and pipes inside inline code in one cell', () => {
+    const table = ['| Left | Right |', '| --- | :---: |', '| a \\| b | `x | y` |'].join('\n')
+    const lines = textOf(markdownLines(table, 60))
+    expect(lines).toHaveLength(3)
+    expect(lines[2]).toContain('a | b')
+    expect(lines[2]).toContain('x | y')
+    expect((lines[2]?.match(/│/g) ?? []).length).toBe(1)
+  })
+  it('leaves piped lines without a delimiter row as ordinary text', () => {
+    const lines = textOf(markdownLines('one | two\nthree | four', 60))
+    expect(lines).toEqual(['one | two', 'three | four'])
+  })
 })
 
 describe('log grammar', () => {
