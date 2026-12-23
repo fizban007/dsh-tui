@@ -19,8 +19,8 @@ The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M3 ar
 ```sh
 pnpm install
 pnpm build
-node dist/cli.js                          # TUI on the default target (dsh-tui)
-node dist/cli.js --target flare           # TUI on another target
+node dist/cli.js                          # TUI on the default target (flare)
+node dist/cli.js --target dsh-tui         # TUI on another target (built-ins: flare, dsh-tui, freehand)
 node dist/cli.js probe --target flare     # connect, report route/capabilities/diagnostics
 node dist/cli.js raw --target flare "hi"  # one prompt, raw notifications
 node dist/cli.js --profile web            # ad-hoc target for any dsh profile

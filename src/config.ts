@@ -59,7 +59,7 @@ export function resolveTarget(args: TargetArgs, env: NodeJS.ProcessEnv = process
     name = args.profile
     spec = { ...(targets[args.profile] ?? {}), profile: args.profile }
   } else {
-    name = args.target ?? 'dsh-tui'
+    name = args.target ?? 'flare'
     const found = targets[name]
     if (found === undefined) {
       const known = Object.keys(targets).sort().join(', ')
