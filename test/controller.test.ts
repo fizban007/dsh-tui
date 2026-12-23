@@ -11,12 +11,18 @@ function fakeConnection(handlers: Record<string, (params: any) => unknown> = {})
 } {
   let onNotification: (method: string, params: unknown) => void = () => {}
   let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
+  let exitHandler: ((exit: { code: number | null; signal: NodeJS.Signals | null }) => void) | undefined
   const calls: Array<[string, unknown]> = []
+  const stderrLines: string[] = []
   const connection = {
-    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
+    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: { API_KEY: 'sk-secret-12345678' } },
     route: { provider: 'flare', model: 'local-model' },
-    capabilities: { dshTui: { methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model'] } },
-    diagnostics: () => [],
+    capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog'] } },
+    serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
+    overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'] },
+    stderrLines,
+    diagnostics: () => stderrLines,
+    onExit(handler: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void) { exitHandler = handler },
     client: {
       onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
       onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
@@ -33,6 +39,8 @@ function fakeConnection(handlers: Record<string, (params: any) => unknown> = {})
     request: (method, params) => onRequest(method, params),
     answer: params => onRequest(params),
     calls,
+    stderrLines,
+    exit: (info: { code: number | null; signal: NodeJS.Signals | null }) => exitHandler?.(info),
   }
 }
 
@@ -212,6 +220,36 @@ describe('SessionController', () => {
     const catalog = await controller.permissionCatalog()
     expect(catalog.options.map(option => option.value)).toEqual(['workspace-write', 'read-only'])
     expect(catalog.options[0]?.description).toBe('writes allowed in the workspace')
+  })
+
+  it('reports version, overlay, and redacted stderr diagnostics', () => {
+    const { connection, stderrLines } = fakeConnection()
+    const controller = new SessionController(connection)
+    stderrLines.push('warning: request failed with sk-secret-12345678')
+    const rows = Object.fromEntries(controller.statusRows())
+    expect(rows.Version).toBe('deepseek-harness-sdk-runtime 9.9.9')
+    expect(rows.Overlay).toContain('1 disabled · 2 inserted')
+    expect(rows.Diagnostics).toContain('1 warning')
+    const diag = Object.fromEntries(controller.diagnosticsRows())
+    expect(diag.Overlay).toContain('headless-runner')
+    expect(diag.Bridge).toContain('v1')
+    expect(diag.Stderr).toContain('1 line')
+    expect(controller.stderrTail(5)).toEqual(['warning: request failed with [redacted]'])
+  })
+
+  it('warns on a bridge protocol mismatch and notices an unexpected child exit', () => {
+    const { connection, exit } = fakeConnection()
+    ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 2, methods: [] } }
+    const controller = new SessionController(connection)
+    const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+    expect(notices[0]).toMatchObject({ style: 'warn' })
+    expect(notices[0]?.kind === 'notice' ? notices[0].text : '').toContain('bridge protocol v2')
+    exit({ code: 1, signal: null })
+    const state = controller.getSnapshot()
+    expect(state.status).toBe('idle')
+    const last = state.items.at(-1)
+    expect(last).toMatchObject({ kind: 'notice', style: 'err' })
+    expect(last?.kind === 'notice' ? last.text : '').toContain('dsh child exited unexpectedly (code 1)')
   })
 
   it('collects user-question answers as structured questions and answers', async () => {

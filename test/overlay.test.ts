@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildOverlayText } from '../src/launch/overlay.js'
+import { buildOverlayText, summarizeOverlay } from '../src/launch/overlay.js'
 import { parseDump } from '../src/dsh/profile.js'
 import type { ResolvedTarget } from '../src/types.js'
 
@@ -28,6 +28,18 @@ describe('buildOverlayText', () => {
     const text = buildOverlayText(target, parseDump(ROWS), { mode: 'stock' })
     expect(text).toContain("name: '@deepseek-ai/dsh-sdk-jsonrpc-server'")
     expect(text).not.toContain('dsh-tui-bridge')
+  })
+  it('summarizes disabled and inserted rows for diagnostics', () => {
+    const rows = parseDump(ROWS)
+    expect(summarizeOverlay(rows, { mode: 'bridge', bridgePath: '/x' })).toEqual({
+      disabled: ['headless-runner (@deepseek-ai/dsh-headless)', 'agent-preset-registry (@deepseek-ai/dsh-agent-preset-registry)'],
+      inserted: ['sdk-app-startup', 'dsh-tui-bridge'],
+    })
+    const withStartup = parseDump(ROWS + "- id: sdk-app-startup\n  name: '@deepseek-ai/dsh-sdk-app'\n")
+    expect(summarizeOverlay(withStartup, { mode: 'stock' })).toEqual({
+      disabled: ['headless-runner (@deepseek-ai/dsh-headless)', 'agent-preset-registry (@deepseek-ai/dsh-agent-preset-registry)'],
+      inserted: ['sdk-jsonrpc-server'],
+    })
   })
   it('omits the startup row when the profile already has one', () => {
     const withStartup = ROWS + "- id: sdk-app-startup\n  name: '@deepseek-ai/dsh-sdk-app'\n"

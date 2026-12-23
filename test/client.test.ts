@@ -40,6 +40,16 @@ describe('JsonRpcClient', () => {
     await expect(pending).rejects.toMatchObject({ code: -32603, message: 'boom' })
   })
 
+  it('reports malformed protocol lines to the protocol error handler', async () => {
+    const { client, fromServer } = connected()
+    const bad: string[] = []
+    client.onProtocolError(line => { bad.push(line) })
+    fromServer.write('not json\n')
+    fromServer.write('42\n')
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(bad).toEqual(['not json', '42'])
+  })
+
   it('answers server requests and reports handler failures', async () => {
     const { client, fromServer, toServer } = connected()
     client.onRequest(async (method) => {

@@ -551,10 +551,17 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         gap('command')
         out.push(...gutter([{ text: ' › ', color: 'accent', bold: true }], [{ text: item.text }], w))
         break
-      case 'info':
-        for (const line of item.lines) out.push({ spans: [...lead(), ...line] })
+      case 'info': {
+        const mark = lead()
+        const room = Math.max(10, w - cellWidth(plain(mark)))
+        for (const line of item.lines) {
+          for (const row of wrapSpans(line, room)) {
+            out.push({ spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]) })
+          }
+        }
         st.printed = true
         break
+      }
       case 'assistant': {
         gap('reply')
         const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]

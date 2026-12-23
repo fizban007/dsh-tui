@@ -3,7 +3,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { once } from 'node:events'
 import { rmSync } from 'node:fs'
 import { JsonRpcClient } from '../protocol/client.js'
-import { writeOverlay } from '../launch/overlay.js'
+import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
+import { redactSecrets, secretValues } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDump } from './profile.js'
 import { dshBin, dshProcessEnv } from './spawn.js'
 import type { ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
@@ -17,6 +18,11 @@ export interface ConnectOptions {
   bridgePath?: string
 }
 
+export interface ConnectionExit {
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
 export interface Connection {
   target: ResolvedTarget
   mode: ConnectionMode
@@ -27,12 +33,16 @@ export interface Connection {
   capabilities: unknown
   overlayPath: string
   overlayText: string
+  overlaySummary: OverlaySummary
   stderrLines: string[]
+  protocolWarnings: string[]
+  /** Registers a callback for an unexpected child exit (not our own close/shutdown). */
+  onExit(handler: (exit: ConnectionExit) => void): void
   diagnostics(): string[]
   close(): Promise<void>
 }
 
-const DIAGNOSTIC_PATTERN = /pending|failed to import|did not activate|error|warn/i
+const DIAGNOSTIC_PATTERN = /pending|failed to import|did not activate|error|warn|protocol|malformed|crash|exited/i
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => { setTimeout(resolve, ms) })
@@ -72,7 +82,11 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const route: ModelRoute = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 
   const mode: ConnectionMode = options.mode ?? (options.bridgePath === undefined ? 'stock' : 'bridge')
-  const overlay = writeOverlay(target, rows, mode === 'bridge' ? { mode, ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }) } : { mode })
+  const overlayOptions: OverlayOptions = mode === 'bridge'
+    ? { mode, ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }) }
+    : { mode }
+  const overlay = writeOverlay(target, rows, overlayOptions)
+  const overlaySummary = summarizeOverlay(rows, overlayOptions)
 
   const args = ['--profile', target.profile, '--patch', overlay.path]
   for (const patch of target.patches) args.push('--patch', patch)
@@ -97,12 +111,36 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   let spawnError: Error | undefined
   child.on('error', (error: Error) => { spawnError = error })
 
+  const protocolWarnings: string[] = []
+  let expectedExit = false
+  let lastExit: ConnectionExit | undefined
+  const exitHandlers: Array<(exit: ConnectionExit) => void> = []
+  child.on('exit', (code, signal) => {
+    lastExit = { code, signal }
+    if (expectedExit) return
+    for (const handler of [...exitHandlers]) {
+      try { handler(lastExit) } catch { /* a consumer bug must not break exit handling */ }
+    }
+  })
+  const onExit = (handler: (exit: ConnectionExit) => void): void => {
+    if (lastExit !== undefined && !expectedExit) { handler(lastExit); return }
+    exitHandlers.push(handler)
+  }
+
   const client = new JsonRpcClient(child.stdout, child.stdin)
   client.start()
+  const secrets = secretValues(target.env ?? {})
+  client.onProtocolError((line) => {
+    if (protocolWarnings.length < 50) {
+      protocolWarnings.push(redactSecrets(line, secrets).slice(0, 200))
+      if (stderrLines.length < 500) stderrLines.push(`protocol warning: ignored malformed JSON-RPC line (${line.length} bytes)`)
+    }
+  })
 
   const diagnostics = (): string[] => stderrLines.filter(line => DIAGNOSTIC_PATTERN.test(line))
 
   const fail = async (error: unknown): Promise<never> => {
+    expectedExit = true
     await stopChild(child)
     rmSync(overlay.dir, { recursive: true, force: true })
     const detail = diagnostics().slice(0, 8).join('\n')
@@ -134,6 +172,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
+    expectedExit = true
     // Fire the graceful shutdown, then wait for the child to leave; signals are the fallback.
     client.request('shutdown', {}, { signal: AbortSignal.timeout(2000) }).catch(() => { /* exit below */ })
     if (!await waitForExit(child, 2500)) await stopChild(child)
@@ -142,6 +181,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   return {
     target, mode, route, child, client, serverInfo, capabilities,
-    overlayPath: overlay.path, overlayText: overlay.text, stderrLines, diagnostics, close,
+    overlayPath: overlay.path, overlayText: overlay.text, overlaySummary,
+    stderrLines, protocolWarnings, onExit, diagnostics, close,
   }
 }

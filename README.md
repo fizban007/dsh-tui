@@ -2,44 +2,120 @@
 
 A small, freehand-shaped terminal UI for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) that attaches to whichever dsh profiles you point it at.
 
-The foundation plan is in [docs/foundation.md](docs/foundation.md). **M0–M3 are implemented (M4 pending):**
+The foundation plan and milestone record are in [docs/foundation.md](docs/foundation.md). **M0–M4 are implemented.**
 
-- target config (`dsh-tui`, `freehand`, `flare` built in), profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
-- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list` (titles/previews/updatedAt), `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, `permission/catalog`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`);
-- freehand's own interface, ported verbatim: **fullscreen by default** (alternate screen, scrollable transcript viewport with `PgUp`/`PgDn` and `Home`/`End`, transcript dumped to scrollback on exit) or `--inline` (`<Static>`); its palette, braille-f banner (with the active target), banded `›` user turns, ` ├─ ` / ` │` / `╰─ ✓ Worked for …` thread, ` ◇ ` reasoning titles, ` ● Doing…` shimmer activity line, ` ┆` and `─` rules, `› ` input with its placeholders, ` ❯ ` menu, paged shortcut grid, picker body, bash run summaries, shaded diffs and `context ━━… %` footer;
-- slash menu and commands: `/help`, `/new`, `/resume` (session picker), `/sessions`, `/status`, `/cwd` (alias `/cd`), `/model`, `/effort`, `/permission` (preset picker), `/copy`, `/thinking`, `/quit`, aliases; `/compact`, `/permission <preset>`, `/plan`, `/goal` route natively through dsh and their `command/done` results appear in the transcript;
-- sessions: `-c/--continue` and `--resume [id]` startup flags (`--resume` without an id opens the picker), session switching in one connection, titles from `session/title` or the first prompt, and replay of the last 40 turns on resume (injected system reminders filtered; hidden earlier turns noted);
-- modals: tool approvals and `ask_user_question` (single-select, multi-select, typed answers; sequential multiple questions; Esc dismisses) with structured answers sent back to dsh;
-- cursor editing, input history, `Ctrl+O` expand, `Ctrl+C` cancel, `Ctrl+D` quit, `Ctrl+J` newline, `Ctrl+K` kill-to-end-of-line, resize handling;
-- flare-code-style footer: ` DSH  / <target> ` badge naming the active target, model + `· effort`, repo name, braille `Working… Ns · Esc abort`, and telemetry (`tok/s` measured over the active model step and held at the last step's rate during tool waits, `context pct% prompt/window` counting `inputTokens + cacheReadTokens`, cache `hit %`) — no progress bar;
-- pi-style mouse in fullscreen: thinking blocks collapse to a muted ` ◇ Thinking...` label (click to reveal the whole reasoning, click again to fold); click a tool/bash block to fold or expand it; drag to select text (copy on release via OSC 52); double-click selects a word, triple-click the line; wheel scrolls (Alt×5); click the `↓ newer lines` indicator to return to the tail; pickers and the `/` menu take click selection and activation; `/mouse` toggles capture off for the terminal's own selection.
+## Install
+
+Requirements:
+
+- **Node.js ≥ 24** (built and tested on Node 24/26).
+- A working **`dsh`** installation on `PATH` (tested against `@deepseek-ai/dsh` 0.3.0-rc.4 and 0.3.0-rc.5), with `DSH_HOME` defaulting to `~/.dsh`.
+- A dsh **profile** to attach to. Built-in targets: `flare` (default), `dsh-tui` (base-only fallback), `freehand`.
+
+```sh
+npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
+# from a checkout:
+pnpm install && pnpm build && npm link
+```
+
+The default target is `flare`. If `~/.dsh/profiles/flare` does not exist, `dsh-tui` reports which profile is missing; use `--target dsh-tui` (base-only) or `--profile <name>` for another existing profile.
 
 ## Use
 
 ```sh
-pnpm install
-pnpm build
-node dist/cli.js                          # TUI on the default target (flare)
-node dist/cli.js --target dsh-tui         # TUI on another target (built-ins: flare, dsh-tui, freehand)
-node dist/cli.js probe --target flare     # connect, report route/capabilities/diagnostics
-node dist/cli.js raw --target flare "hi"  # one prompt, raw notifications
-node dist/cli.js --profile web            # ad-hoc target for any dsh profile
-node dist/cli.js -c                       # continue the most recent session in this directory
-node dist/cli.js --resume <session-id>    # resume a specific session (replays its history)
-node dist/cli.js --resume                 # open the resume picker on startup
-pnpm test
+dsh-tui                           # TUI on the default target (flare)
+dsh-tui --target dsh-tui          # base-only profile
+dsh-tui --target freehand         # another built-in target
+dsh-tui --profile web             # ad-hoc target for any dsh profile
+dsh-tui -c                        # continue the most recent session in this directory
+dsh-tui --resume <session-id>     # resume a specific session (replays its history)
+dsh-tui --resume                  # open the resume picker on startup
+dsh-tui probe [--target ...]      # connect, report route/capabilities/overlay/diagnostics
+dsh-tui raw [--yes] "hi"          # one prompt, print raw notifications
+dsh-tui --version                 # print the version
 ```
 
-Flags: `--target`, `--profile`, `--provider`, `--model`, `--effort`, `--cwd`, `--dsh-home`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume [id]` (no id opens the picker), `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`.
+Flags: `--target <name>`, `--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>`, `--dsh-home <dir>`, `--inline` (scrollback UI instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
-Targets live in `~/.config/dsh-tui/config.toml`:
+### Sessions and cross-target resume
+
+All targets share the dsh session store under `$DSH_HOME/sessions`, so a session can be left and continued from another target:
+
+```sh
+dsh-tui --target flare --cwd ~/src/project     # work, then /quit
+dsh-tui --target freehand --cwd ~/src/project --resume <session-id>
+```
+
+`--resume <id>` (or `--resume=<id>`) replays the last 40 turns and continues the same agent session; `-c` continues the most recent session in the current directory; bare `--resume` or `/resume` opens the picker (titles, ids, ages, type to filter). `/sessions` lists recent sessions in the directory. A session held live by another process fails to resume with an explicit error.
+
+### Commands and keys
+
+Typed commands (also listed by `/` menu and `/help`):
+
+- **Conversation:** `/copy`, `/thinking`
+- **Session:** `/new`, `/resume`, `/sessions`, `/status`, `/cwd` (alias `/cd`), `/quit`
+- **Model:** `/model`, `/effort`
+- **Setup:** `/mouse`, `/diag`, `/help`
+- **dsh native:** `/compact`, `/permission` (bare opens a preset picker; `/permission <preset>` switches), `/plan`, `/goal`
+
+Keys: `Enter` send, `Alt+Enter`/`Ctrl+J` newline, `↑↓` history, `Ctrl+O` expand/collapse all tool output, `Alt+P` model picker, `Esc` cancel/clear, `Ctrl+C` cancel/clear/quit, `Ctrl+D` quit (when input is empty), `Ctrl+K` kill to end of line, `PgUp`/`PgDn`/`Home`/`End` scroll, `?` help on empty input. Mouse: click thinking/tool blocks to fold or expand, drag to select and copy (OSC 52), double/triple-click word/line, wheel scroll; `/mouse` releases the mouse to the terminal.
+
+`/status` shows the model, target/profile, version, context/tokens, session, cwd, permission preset, capabilities and warnings; `/diag` prints the full diagnostics block (server version, target, route, overlay disabled/inserted rows, bridge methods, recent child stderr with credentials redacted).
+
+## Targets and config
+
+Built-in targets map a name to a dsh profile: `flare` (default), `dsh-tui`, `freehand`. User config at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) extends or overrides them:
 
 ```toml
 [targets.flare]
-cwd = "~/src/somewhere"
-# provider / model / effort default to the profile's agent-default-model row
+profile = "flare"            # dsh profile under $DSH_HOME/profiles (defaults to target name)
+dshHome = "~/.dsh"           # optional; default $DSH_HOME or ~/.dsh
+cwd = "~/src/project"        # optional; must exist
+provider = "flare"           # optional; overrides the profile's agent-default-model row
+model = "local-model"
+effort = "high"
+patches = ["~/patches/extra.yml"]   # optional extra --patch overlays; files must exist
+
+[targets.flare.env]          # optional extra child environment
+SOME_FLAG = "1"
+
+[targets.work]
+profile = "freehand"
+cwd = "~/work"
 ```
+
+Precedence: CLI flags > `[targets.<name>]` > the profile's `agent-default-model` > built-in defaults. Unknown target keys, wrong value types, non-existent `cwd`/`patches`, and missing profiles produce actionable errors; profiles are never modified on disk.
+
+Environment variables:
+
+- `DSH_HOME` — dsh home / session store (default `~/.dsh`)
+- `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
+- `DSH_TUI_DSH_ROOT` — override the dsh installation the bridge bundle resolves from (normally derived from the running `dsh`)
+- `DSH_TUI_DEBUG_LAYOUT` — dev/test: write the rendered fullscreen layout as JSON after each render
+
+## Features
+
+- target config and validation, profile inspection via `--dump-config`, launch-time overlay generation (no profile edits), the bridge plugin, and a JSON-RPC client;
+- bridge extensions beyond the stock SDK server: `session/cancel`, `session/close`, `session/list` (titles/previews/updatedAt), `session/set-config`, `session/history`, `llm/catalog`, `llm/model`, `permission/catalog`, plus live token deltas (`dsh-tui/stream`, tapped from `llm/stream`); stock-server mode degrades explicitly;
+- freehand's interface, ported verbatim: **fullscreen by default** (alternate screen, scrollable transcript viewport, transcript dumped to scrollback on exit) or `--inline`; its palette, braille-f welcome banner with the active target, banded `›` user turns, ` ├─ ` / ` │` / `╰─ ✓ Worked for …` thread, ` ◇ Thinking...` folded reasoning, activity line, ` ❯ ` menu, paged shortcut grid, pickers, folded tool/command summaries, shaded diffs;
+- flare-code-style footer: ` DSH  / <target> ` badge, model + `· effort`, repo name, braille `Working… Ns · Esc abort`, and telemetry (`tok/s` over the active model step and held at the last step's rate during tool waits, `context pct% prompt/window` counting `inputTokens + cacheReadTokens`, cache `hit %`);
+- pi-style mouse: click to fold/expand thinking, tools and shell groups, drag selection with copy-on-release, word/line multi-click, wheel scroll, picker/menu clicks, `/mouse` toggle;
+- sessions: replay on resume (last 40 turns, injected reminders filtered), titles, `/cwd`, `/resume` picker, `/sessions`, `-c`, `--resume [id]`, cross-target continuation via the shared session store;
+- modals: tool approvals and `ask_user_question` (single/multi-select, typed answers, sequential questions, Esc dismiss); native `/permission` preset picker and `/plan`/`/goal`/`/compact` result rendering;
+- diagnostics and hardening: `/status` + `/diag`, child-exit and protocol-warning notices, bridge protocol-version check, bounded shutdown, temp overlay cleanup, terminal/signal cleanup, credential redaction.
 
 ## How it attaches to a profile
 
-For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the profile's app runner rows (keeping startup providers that other rows inject), disables an empty `agent-preset-registry` when the profile defines no presets, and inserts the SDK startup provider plus the bridge plugin by `file://` URL. The profile itself is never modified.
+For a run, `dsh-tui` writes a temporary `--patch` overlay that disables the profile's app runner rows (keeping startup providers that other rows inject), disables an empty `agent-preset-registry` when the profile defines no presets, and inserts the SDK startup provider plus the bridge plugin by `file://` URL (or the stock SDK server with `--stock`). The profile itself is never modified.
+
+## Development
+
+```sh
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm build
+node scripts/ci-smoke.mjs      # real dsh smoke: fresh DSH_HOME + shipped headless profile (bridge + stock)
+```
+
+CI runs typecheck, tests, build, the real-dsh smoke and an `npm pack --dry-run` on `@deepseek-ai/dsh` 0.3.0-rc.4 and 0.3.0-rc.5.

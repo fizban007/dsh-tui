@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import type { Connection } from '../dsh/connection.js'
+import type { Connection, ConnectionExit } from '../dsh/connection.js'
+import { redactSecrets, secretValues } from '../core/redact.js'
+import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { REPLAY_TURNS, replayEvents } from '../core/replay.js'
 import { reasoningTitle, type Span } from './lines.js'
@@ -7,7 +9,8 @@ import type { ModelRoute, SessionSummary } from '../types.js'
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
 export type ThinkingMode = 'titles' | 'full' | 'off'
-export const VERSION = '0.0.0'
+export const BRIDGE_PROTOCOL_VERSION = 1
+export { VERSION }
 
 export type Item =
   | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
@@ -141,7 +144,7 @@ export class SessionController {
   private stepStartedAt: number | undefined
 
   constructor(private readonly connection: Connection) {
-    const capabilities = connection.capabilities as { dshTui?: { methods?: string[] } } | undefined
+    const capabilities = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
     const route = connection.route
     this.state = {
       sessionId: randomUUID(),
@@ -163,7 +166,29 @@ export class SessionController {
     }
     connection.client.onNotification((method, params) => { this.onNotification(method, params) })
     connection.client.onRequest((method, params) => this.onRequest(method, params))
+    connection.onExit?.((exit) => { this.onChildExit(exit) })
+    const bridgeVersion = capabilities?.dshTui?.version
+    if (bridgeVersion !== undefined && bridgeVersion !== BRIDGE_PROTOCOL_VERSION) {
+      this.addNotice(`bridge protocol v${bridgeVersion} (dsh-tui expects v${BRIDGE_PROTOCOL_VERSION}) — continuing with feature negotiation`, 'warn')
+    }
     if (this.state.bridgeMethods.includes('llm/model')) void this.refreshContextWindow()
+  }
+
+  private bridgeVersion(): number | undefined {
+    const capabilities = this.connection.capabilities as { dshTui?: { version?: number } } | undefined
+    return capabilities?.dshTui?.version
+  }
+
+  private onChildExit(exit: ConnectionExit): void {
+    if (this.state.pendingApproval !== undefined) this.answerApproval('cancelled')
+    if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
+    this.stepStartedAt = undefined
+    this.set({
+      status: 'idle', inFlight: false, stopping: false, live: emptyLive(),
+      runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
+    })
+    const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
+    this.addNotice(`dsh child exited unexpectedly (${how}) — restart dsh-tui to continue`, 'err')
   }
 
   private bannerItem(cwd: string = this.state?.cwd ?? this.connection.target.cwd): Item {
@@ -232,18 +257,52 @@ export class SessionController {
     const tokens = usage === undefined
       ? 'no tokens reported yet'
       : `in ${promptTokens.toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
-    const diagnostics = this.connection.diagnostics()
+    const diagnostics = this.connection.diagnostics?.() ?? []
+    const info = this.connection.serverInfo ?? {}
+    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [] }
     return [
       ['Model', route],
-      ['Target', `${this.connection.target.name} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
+      ['Target', `${state.target} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
+      ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
+      ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted (see /diag)`],
       ['Context', context],
       ['Tokens', tokens],
       ['Session', `${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`],
       ['Cwd', state.cwd],
       ['Permission', state.permissionPreset ?? 'default'],
       ['Capabilities', state.bridgeMethods.length > 0 ? state.bridgeMethods.join(', ') : 'stock (no extensions)'],
-      ['Diagnostics', diagnostics.length > 0 ? diagnostics.slice(0, 2).join(' | ') : 'none'],
+      ['Diagnostics', diagnostics.length > 0 ? `${diagnostics.length} warning${diagnostics.length === 1 ? '' : 's'} — see /diag` : 'none'],
     ]
+  }
+
+  diagnosticsRows(): Array<[string, string]> {
+    const state = this.state
+    const info = this.connection.serverInfo ?? {}
+    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [] }
+    const stderr = this.connection.stderrLines ?? []
+    const warnings = this.connection.diagnostics?.() ?? []
+    const bridgeVersion = this.bridgeVersion()
+    const bridge = state.bridgeMethods.length > 0
+      ? `v${bridgeVersion ?? '?'} — ${state.bridgeMethods.join(', ')}`
+      : 'stock SDK server (no extensions)'
+    const disabled = overlay.disabled.length > 0 ? overlay.disabled.join(', ') : 'none'
+    const inserted = overlay.inserted.length > 0 ? overlay.inserted.join(', ') : 'none'
+    return [
+      ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
+      ['Target', `${state.target} (profile ${state.profile})`],
+      ['Route', `${state.route.provider}/${state.route.model}${state.route.reasoningEffort === undefined ? '' : ` · effort ${state.route.reasoningEffort}`}`],
+      ['Cwd', state.cwd],
+      ['Bridge', bridge],
+      ['Overlay', `disabled: ${disabled} · inserted: ${inserted}`],
+      ['Stderr', stderr.length === 0 ? 'none' : `${stderr.length} line${stderr.length === 1 ? '' : 's'}${warnings.length > 0 ? ` · ${warnings.length} warning${warnings.length === 1 ? '' : 's'}` : ''}`],
+    ]
+  }
+
+  /** Last child stderr lines with secret values redacted (for /diag and error reports). */
+  stderrTail(count = 20): string[] {
+    const lines = this.connection.stderrLines ?? []
+    const secrets = secretValues(this.connection.target.env ?? {})
+    return lines.slice(-count).map(line => redactSecrets(line, secrets))
   }
 
   lastAssistantText(): string | undefined {

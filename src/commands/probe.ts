@@ -31,6 +31,7 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
     route: connection.route,
     serverInfo: connection.serverInfo,
     bridge: caps?.dshTui ?? null,
+    overlay: connection.overlaySummary,
     diagnostics: connection.diagnostics(),
   }
   if (options.json) {
@@ -41,6 +42,7 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
     console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
     console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())
     console.log(`bridge:     ${report.bridge === null ? 'stock SDK server (no extensions)' : `v${report.bridge.version ?? '?'} — ${(report.bridge.methods ?? []).join(', ')}`}`)
+    console.log(`overlay:    disabled ${report.overlay.disabled.length > 0 ? report.overlay.disabled.join(', ') : 'none'} · inserted ${report.overlay.inserted.length > 0 ? report.overlay.inserted.join(', ') : 'none'}`)
     if (report.diagnostics.length === 0) {
       console.log('diagnostics: none')
     } else {

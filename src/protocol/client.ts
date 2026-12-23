@@ -13,6 +13,7 @@ export class RpcError extends Error {
 
 type RequestHandler = (method: string, params: unknown) => unknown | Promise<unknown>
 type NotificationHandler = (method: string, params: unknown) => void
+type ProtocolErrorHandler = (line: string) => void
 
 interface Pending {
   method: string
@@ -28,6 +29,7 @@ export class JsonRpcClient {
   private readonly pending = new Map<number, Pending>()
   private requestHandler: RequestHandler | undefined
   private notificationHandler: NotificationHandler | undefined
+  private protocolErrorHandler: ProtocolErrorHandler | undefined
   private started = false
   private failure: Error | undefined
   private readonly decoder = new TextDecoder()
@@ -44,6 +46,7 @@ export class JsonRpcClient {
 
   onRequest(handler: RequestHandler): void { this.requestHandler = handler }
   onNotification(handler: NotificationHandler): void { this.notificationHandler = handler }
+  onProtocolError(handler: ProtocolErrorHandler): void { this.protocolErrorHandler = handler }
 
   private onData(chunk: Buffer | string): void {
     this.buffer += typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true })
@@ -58,8 +61,14 @@ export class JsonRpcClient {
 
   private onLine(line: string): void {
     let message: unknown
-    try { message = JSON.parse(line) } catch { return }
-    if (message === null || typeof message !== 'object') return
+    try { message = JSON.parse(line) } catch {
+      try { this.protocolErrorHandler?.(line) } catch { /* diagnostics must not kill the reader */ }
+      return
+    }
+    if (message === null || typeof message !== 'object') {
+      try { this.protocolErrorHandler?.(line) } catch { /* diagnostics must not kill the reader */ }
+      return
+    }
     const msg = message as { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id')
     const hasMethod = typeof msg.method === 'string'

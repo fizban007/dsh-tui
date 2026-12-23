@@ -29,6 +29,7 @@ describe('targets', () => {
     expect(targets.flare).toMatchObject({ profile: 'flare', model: 'other' })
     expect(targets.extra).toMatchObject({ profile: 'web' })
     expect(resolveTarget({ target: 'flare' }, env)).toMatchObject({ model: 'other', cwd: join(home, 'work') })
+    expect(resolveTarget({ target: 'flare', model: 'flag-model', cwd: '/tmp' }, env)).toMatchObject({ model: 'flag-model', cwd: '/tmp' })
   })
   it('rejects unknown target names', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv

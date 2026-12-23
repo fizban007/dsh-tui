@@ -16,6 +16,28 @@ export interface OverlayOptions {
   bridgePath?: string
 }
 
+export interface OverlaySummary {
+  disabled: string[]
+  inserted: string[]
+}
+
+/** The rows an overlay disables and inserts, for diagnostics (`/status`, `/diag`, `probe`). */
+export function summarizeOverlay(rows: DshRow[], options: OverlayOptions): OverlaySummary {
+  const disabled: DshRow[] = [...appRunnerRows(rows), ...presetRegistryRowsWithoutPresets(rows)]
+  if (options.mode === 'bridge') disabled.push(...sdkServerRows(rows))
+  const inserted: string[] = []
+  if (!hasSdkStartup(rows)) inserted.push('sdk-app-startup')
+  if (options.mode === 'bridge') {
+    if (!hasBridgeRow(rows)) inserted.push('dsh-tui-bridge')
+  } else {
+    inserted.push('sdk-jsonrpc-server')
+  }
+  return {
+    disabled: disabled.map(row => row.name.length > 0 ? `${row.id} (${row.name})` : row.id),
+    inserted,
+  }
+}
+
 /** The generated patch: disable app runners, add the SDK startup provider and our server/bridge row. */
 export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options: OverlayOptions): string {
   const lines: string[] = ['# dsh-tui overlay — generated per launch, do not edit.']

@@ -1,7 +1,6 @@
 {
   "name": "dsh-tui",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "description": "A small, freehand-shaped terminal UI for the DeepSeek Harness (dsh)",
   "bin": {
@@ -11,10 +10,12 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-bridge.mjs",
+    "build": "npm run clean && tsc -p tsconfig.json && node scripts/build-bridge.mjs",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepack": "npm run build",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
     "ink": "^8.0.0",
@@ -28,5 +29,10 @@
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
-  }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "docs/foundation.md"
+  ]
 }

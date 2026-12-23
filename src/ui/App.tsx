@@ -477,6 +477,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     switch (name) {
       case '/help': controller.addInfo(helpCommandLines(width)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
+      case '/diag': {
+        controller.addInfo(statusInfoLines(controller.diagnosticsRows()))
+        const stderr = controller.stderrTail(20)
+        if (stderr.length > 0) controller.addInfo(stderr.map(line => [{ text: `  ${line}`, dim: true }]))
+        break
+      }
       case '/copy': copyLast(); break
       case '/mouse': {
         const next = !mouseCapture

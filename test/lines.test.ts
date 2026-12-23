@@ -189,6 +189,13 @@ describe('log grammar', () => {
     expect(textOf(open).join('\n')).toContain('$ echo hi')
     expect(textOf(open).join('\n')).toContain(' │    hi')
   })
+  it('wraps long info lines under the thread lead', () => {
+    const items: Item[] = [{ id: 1, kind: 'info', lines: [[{ text: 'x'.repeat(90) }]] }]
+    const lines = textOf(buildLogLines(stateWith(items), 40, false, p))
+    expect(lines.length).toBeGreaterThan(1)
+    expect(lines.every(line => line.startsWith('  ') && line.length <= 40)).toBe(true)
+    expect(lines.map(line => line.slice(2)).join('')).toBe('x'.repeat(90))
+  })
   it('draws the freehand welcome banner with the logo', () => {
     const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveTarget } from './config.js'
+import { VERSION } from './version.js'
 import { runProbe } from './commands/probe.js'
 import { runRaw } from './commands/raw.js'
 import { runTui } from './tui.js'
@@ -31,6 +32,7 @@ Options:
   --inline            use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue      continue the most recent session in this directory
   --resume [id]       resume a session by id; with no id, open the resume picker
+  -V, --version       print the version
   --help              show this help
 `
 
@@ -98,10 +100,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       yes: { type: 'boolean', default: false },
       overlay: { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
+      version: { type: 'boolean', short: 'V', default: false },
       inline: { type: 'boolean', default: false },
       continue: { type: 'boolean', short: 'c', default: false },
     },
   })
+  if (values.version === true) {
+    console.log(VERSION)
+    return 0
+  }
   if (values.help === true) {
     console.log(USAGE)
     return 0

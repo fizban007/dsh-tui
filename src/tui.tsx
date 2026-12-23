@@ -67,7 +67,15 @@ export async function runTui(options: TuiOptions): Promise<number> {
     inAltScreen = true
     process.once('exit', leaveAltScreen)
   }
-  const onSignal = (): void => { leaveAltScreen(); process.exit(1) }
+  let exiting = false
+  const onSignal = (): void => {
+    if (exiting) { process.exit(1); return }
+    exiting = true
+    leaveAltScreen()
+    const timer = setTimeout(() => { process.exit(1) }, 5000)
+    timer.unref?.()
+    void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
+  }
   process.once('SIGTERM', onSignal)
   process.once('SIGHUP', onSignal)
   const app = render(React.createElement(App, {
