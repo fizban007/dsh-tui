@@ -623,7 +623,13 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const inputView: RenderedLine[] = (() => {
     const placeholder = busy ? 'Write to the model; it reads this before its next step' : 'Ask anything · / commands · @ files'
-    if (input.length === 0) return [{ spans: [{ text: '› ', color: 'accent', bold: true }, { text: placeholder, dim: true }] }]
+    if (input.length === 0) {
+      return [{ spans: [
+        { text: '› ', color: 'accent', bold: true },
+        { text: ' ', inverse: true },
+        { text: ` ${placeholder}`, dim: true },
+      ] }]
+    }
     const before = input.slice(0, cursor)
     const at = input[cursor]
     const after = input.slice(cursor + 1)
