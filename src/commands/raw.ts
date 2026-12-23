@@ -1,0 +1,149 @@
+import { randomUUID } from 'node:crypto'
+import { connect } from '../dsh/connection.js'
+import type { ConnectionMode } from '../dsh/connection.js'
+import type { ResolvedTarget } from '../types.js'
+
+export interface RawOptions {
+  target: ResolvedTarget
+  mode: ConnectionMode
+  bridgePath?: string
+  prompt: string
+  json: boolean
+  yes: boolean
+}
+
+function preview(value: string, limit = 140): string {
+  const flat = value.replace(/\s+/g, ' ').trim()
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat
+}
+
+function describeEvent(event: Record<string, any>): string {
+  const data = (event.data ?? {}) as Record<string, any>
+  switch (event.type) {
+    case 'assistant/message': {
+      const blocks = (data.message?.content ?? []) as Array<Record<string, any>>
+      const parts = blocks.map(block => {
+        if (block.type === 'text') return `text(${String(block.text ?? '').length})`
+        if (block.type === 'reasoning') return `reasoning(${String(block.thinking ?? block.text ?? '').length})`
+        if (block.type === 'tool-call') return `tool-call(${String(block.name)})`
+        return String(block.type)
+      })
+      const usage = data.usage === undefined ? '' : ` usage=${JSON.stringify(data.usage)}`
+      return ` ${parts.join(', ')}${usage}${data.interrupted === true ? ' interrupted' : ''}`
+    }
+    case 'tool/call':
+      return ` ${String(data.name)} ${preview(String(data.arguments ?? ''), 100)}`
+    case 'tool/result':
+      return ` ${data.error !== undefined ? `ERROR ${String(data.error.reason ?? data.error.code)}` : 'ok'} ${preview(JSON.stringify(data.message?.content ?? ''), 100)}`
+    case 'turn/start':
+      return ` turn=${String(data.turn)}`
+    case 'turn/end':
+      return ` turn=${String(data.turn)} reason=${String(typeof data.reason === 'string' ? data.reason : data.reason?.kind)}`
+    case 'user/message':
+      return ` ${preview(JSON.stringify(data.content ?? ''), 100)}`
+    default:
+      return ''
+  }
+}
+
+function summarize(method: string, params: Record<string, any>): string {
+  if (method === 'session.event') {
+    const event = (params.event ?? {}) as Record<string, any>
+    return `[event ${String(event.seq ?? '').padStart(4)}] ${String(event.type)}${describeEvent(event)}`
+  }
+  if (method === 'session.status') return `[status] ${String(params.sessionId).slice(0, 8)} ${String(params.status)}`
+  if (method === 'session.query.completed') {
+    return `[query.completed] finish=${String(params.finishReason)} ${preview(String(params.finalResponse ?? ''), 160)}`
+  }
+  return `[${method}] ${preview(JSON.stringify(params), 160)}`
+}
+
+export async function runRaw(options: RawOptions): Promise<number> {
+  let connection
+  try {
+    connection = await connect({
+      target: options.target,
+      mode: options.mode,
+      ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+    })
+  } catch (error) {
+    console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)
+    return 1
+  }
+  const sessionId = randomUUID()
+  const done = Promise.withResolvers<{ finishReason?: string; finalResponse?: string }>()
+  let sawRunning = false
+  let lastText = ''
+  let lastReason: string | undefined
+
+  connection.client.onNotification((method, params) => {
+    const p = (params ?? {}) as Record<string, any>
+    if (options.json) console.log(JSON.stringify({ method, params: p }))
+    else console.log(summarize(method, p))
+    if (method === 'session.event' && p.sessionId === sessionId) {
+      const event = (p.event ?? {}) as Record<string, any>
+      const data = (event.data ?? {}) as Record<string, any>
+      if (event.type === 'assistant/message') {
+        const blocks = (data.message?.content ?? []) as Array<Record<string, any>>
+        const text = blocks.filter(block => block.type === 'text').map(block => String(block.text ?? '')).join('')
+        if (text.length > 0) lastText = text
+      }
+      if (event.type === 'turn/end') {
+        lastReason = typeof data.reason === 'string' ? data.reason : data.reason?.kind
+      }
+    }
+    if (method === 'session.query.completed' && p.sessionId === sessionId) {
+      done.resolve({ ...p, finalResponse: p.finalResponse ?? lastText, finishReason: p.finishReason ?? lastReason })
+    }
+    if (method === 'session.status' && p.sessionId === sessionId) {
+      if (p.status === 'running') sawRunning = true
+      if (p.status === 'idle' && sawRunning) done.resolve({ finalResponse: lastText, finishReason: lastReason })
+    }
+  })
+
+  connection.client.onRequest(async (method, params) => {
+    const p = (params ?? {}) as Record<string, any>
+    if (method === 'approval/request') {
+      if (!options.json) console.log(`[approval] ${String(p.toolName ?? '?')} ${p.reason === undefined ? '' : `— ${String(p.reason)}`}`)
+      return { outcome: options.yes ? 'allowed-once' : 'rejected' }
+    }
+    if (method === 'user-question/ask') {
+      if (!options.json) console.log(`[question] ${preview(JSON.stringify(p.questions ?? []), 300)}`)
+      return { cancelled: true }
+    }
+    throw new Error(`unhandled server request ${method}`)
+  })
+
+  let interrupted = false
+  const onSigint = (): void => {
+    interrupted = true
+    void connection.client.request('session/cancel', { sessionId }, { signal: AbortSignal.timeout(1500) })
+      .catch(() => { connection.child.kill('SIGTERM') })
+  }
+  process.once('SIGINT', onSigint)
+
+  try {
+    const receipt = await connection.client.request('session/query', {
+      sessionId,
+      contentBlocks: [{ type: 'text', text: options.prompt }],
+    })
+    if (!options.json) console.log(`[query] ${preview(JSON.stringify(receipt), 200)}`)
+    const completed = await done.promise
+    if (!options.json) {
+      console.log(`[completed] finish=${String(completed.finishReason ?? 'unknown')}`)
+      if (typeof completed.finalResponse === 'string' && completed.finalResponse.length > 0) {
+        console.log(completed.finalResponse)
+      }
+    }
+    process.off('SIGINT', onSigint)
+    await connection.close()
+    return interrupted || completed.finishReason === 'error' ? 1 : 0
+  } catch (error) {
+    process.off('SIGINT', onSigint)
+    if (error instanceof Error && error.message === 'aborted') return 130
+    console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`diagnostics:\n${connection.diagnostics().slice(0, 8).join('\n')}`)
+    await connection.close()
+    return 1
+  }
+}

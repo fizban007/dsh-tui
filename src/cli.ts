@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { resolveTarget } from './config.js'
+import { runProbe } from './commands/probe.js'
+import { runRaw } from './commands/raw.js'
+import { runTui } from './tui.js'
+import type { ConnectionMode } from './dsh/connection.js'
+
+const USAGE = `dsh-tui — a small, freehand-shaped TUI for the DeepSeek Harness
+
+Usage:
+  dsh-tui [tui] [options]             interactive UI
+  dsh-tui probe [options]             connect, report route/capabilities/diagnostics, exit
+  dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
+
+Options:
+  --target <name>     configured target (default: dsh-tui; built-in: dsh-tui, freehand, flare)
+  --profile <name>    use this dsh profile directly (ad-hoc target)
+  --provider <name>   override provider route
+  --model <name>      override model
+  --effort <name>     override reasoning effort
+  --cwd <dir>         workspace directory (default: current directory)
+  --dsh-home <dir>    DSH_HOME for the child (default: $DSH_HOME or ~/.dsh)
+  --stock             use the stock sdk-jsonrpc-server instead of the dsh-tui bridge
+  --json              machine-readable output
+  --yes               answer approval requests with allowed-once in raw mode
+  --overlay           print the generated overlay
+  --help              show this help
+`
+
+function packageRoot(): string {
+  let dir = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 8; depth++) {
+    if (existsSync(join(dir, 'package.json'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return dirname(fileURLToPath(import.meta.url))
+}
+
+function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePath?: string } {
+  if (stock) return { mode: 'stock' }
+  const bridgePath = join(packageRoot(), 'dist', 'dsh-tui-bridge.mjs')
+  if (existsSync(bridgePath)) return { mode: 'bridge', bridgePath }
+  return { mode: 'stock' }
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      target: { type: 'string' },
+      profile: { type: 'string' },
+      provider: { type: 'string' },
+      model: { type: 'string' },
+      effort: { type: 'string' },
+      cwd: { type: 'string' },
+      'dsh-home': { type: 'string' },
+      stock: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+      yes: { type: 'boolean', default: false },
+      overlay: { type: 'boolean', default: false },
+      help: { type: 'boolean', default: false },
+    },
+  })
+  if (values.help === true) {
+    console.log(USAGE)
+    return 0
+  }
+  const command = positionals[0] ?? 'tui'
+  if (command === 'help') {
+    console.log(USAGE)
+    return 0
+  }
+  if (command !== 'probe' && command !== 'raw' && command !== 'tui') {
+    console.error(`unknown command "${command}"\n\n${USAGE}`)
+    return 2
+  }
+  let target
+  try {
+    target = resolveTarget({
+      ...(values.target === undefined ? {} : { target: values.target }),
+      ...(values.profile === undefined ? {} : { profile: values.profile }),
+      ...(values.provider === undefined ? {} : { provider: values.provider }),
+      ...(values.model === undefined ? {} : { model: values.model }),
+      ...(values.effort === undefined ? {} : { effort: values.effort }),
+      ...(values.cwd === undefined ? {} : { cwd: values.cwd }),
+      ...(values['dsh-home'] === undefined ? {} : { dshHome: values['dsh-home'] }),
+    })
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 2
+  }
+  const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
+
+  if (command === 'probe') {
+    return runProbe({
+      target,
+      mode,
+      ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      json: values.json === true,
+      showOverlay: values.overlay === true,
+    })
+  }
+  if (command === 'raw') {
+    const prompt = positionals.slice(1).join(' ').trim()
+    if (prompt.length === 0) {
+      console.error('raw needs a prompt: dsh-tui raw [options] <prompt...>')
+      return 2
+    }
+    return runRaw({
+      target,
+      mode,
+      ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      prompt,
+      json: values.json === true,
+      yes: values.yes === true,
+    })
+  }
+  return runTui({
+    target,
+    mode,
+    ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+  })
+}
+
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === (await import('node:fs')).realpathSync(process.argv[1])) {
+  const code = await main()
+  process.exitCode = code
+}

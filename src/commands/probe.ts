@@ -1,0 +1,54 @@
+import { connect } from '../dsh/connection.js'
+import type { ConnectionMode } from '../dsh/connection.js'
+import type { ResolvedTarget } from '../types.js'
+
+export interface ProbeOptions {
+  target: ResolvedTarget
+  mode: ConnectionMode
+  bridgePath?: string
+  json: boolean
+  showOverlay: boolean
+}
+
+export async function runProbe(options: ProbeOptions): Promise<number> {
+  let connection
+  try {
+    connection = await connect({
+      target: options.target,
+      mode: options.mode,
+      ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+    })
+  } catch (error) {
+    console.error(`probe failed: ${error instanceof Error ? error.message : String(error)}`)
+    return 1
+  }
+  const caps = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
+  const report = {
+    target: options.target.name,
+    profile: options.target.profile,
+    mode: options.mode,
+    cwd: options.target.cwd,
+    route: connection.route,
+    serverInfo: connection.serverInfo,
+    bridge: caps?.dshTui ?? null,
+    diagnostics: connection.diagnostics(),
+  }
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2))
+  } else {
+    console.log(`target:     ${report.target} (profile ${report.profile}, ${report.mode})`)
+    console.log(`cwd:        ${report.cwd}`)
+    console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
+    console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())
+    console.log(`bridge:     ${report.bridge === null ? 'stock SDK server (no extensions)' : `v${report.bridge.version ?? '?'} — ${(report.bridge.methods ?? []).join(', ')}`}`)
+    if (report.diagnostics.length === 0) {
+      console.log('diagnostics: none')
+    } else {
+      console.log('diagnostics:')
+      for (const line of report.diagnostics.slice(0, 12)) console.log(`  ${line}`)
+    }
+  }
+  if (options.showOverlay) console.log(`\n--- overlay (${connection.overlayPath}) ---\n${connection.overlayText}`)
+  await connection.close()
+  return 0
+}
