@@ -19,6 +19,24 @@ export interface ReplayResult {
   hiddenTurns: number
 }
 
+/**
+ * How many turns a session log has completed: the number of `turn/end` events.
+ *
+ * This is the one turn counter `/rewind` uses — the live count increments on every
+ * `turn/end`, and the log walk that finds a turn's fork point counts the same
+ * events. `replayEvents`' `turns` is a different thing (turns with visible content,
+ * for the transcript), so a log with an empty aborted turn replays as fewer turns
+ * than it has `turn/end`s; seeding the count from the replay would make turn N
+ * name two different boundaries.
+ */
+export function countTurnEnds(events: readonly unknown[]): number {
+  let count = 0
+  for (const event of events) {
+    if (record(event)?.type === 'turn/end') count += 1
+  }
+  return count
+}
+
 function record(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
 }

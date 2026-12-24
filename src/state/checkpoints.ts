@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
@@ -215,10 +215,60 @@ export interface SnapshotResult {
 }
 
 /**
+ * Copy the repository's own index into our temporary one, so `git add -A` keeps
+ * every path git knows to be tracked.
+ *
+ * `git add -A` decides "ignored" from the index it has: starting from an empty
+ * index, a file that is tracked yet matches `.gitignore` (force-added, or ignored
+ * only later) is skipped and never reaches the snapshot tree — so an agent's edit
+ * to it would survive a rewind. The repository's index already lists those paths
+ * (staged additions included), so it is copied verbatim and left untouched; a
+ * repository with no index file yet (or an unborn HEAD) falls back to
+ * `read-tree HEAD`, and a repository with nothing committed simply seeds nothing.
+ */
+async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, gitEnv(undefined))
+  const repoIndex = gitPath === undefined ? undefined : resolve(root, gitPath.trim())
+  if (repoIndex !== undefined && existsSync(repoIndex)) {
+    try {
+      copyFileSync(repoIndex, indexPath)
+      // The copied index carries the repository's stat cache, and `git add -A`
+      // trusts it: an edit that keeps the file size (or lands within the same
+      // timestamp tick the index recorded) is taken as unchanged and the snapshot
+      // keeps the old blob. Re-enter every entry with no stat data so the add
+      // re-hashes each tracked path.
+      await clearStatCache(root, env)
+      return
+    } catch { /* fall back to HEAD below */ }
+  }
+  // `read-tree HEAD` fails on an unborn branch (nothing to seed), which is fine.
+  await gitChecked(['read-tree', 'HEAD'], root, env)
+}
+
+/**
+ * Re-enter the temporary index's entries without any stat cache
+ * (`ls-files -s -z` → `update-index -z --index-info`), which keeps the set of
+ * tracked paths — including files that match `.gitignore` — while forcing the next
+ * `git add -A` to hash their content instead of trusting size and mtime.
+ */
+async function clearStatCache(root: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const listed = await gitChecked(['ls-files', '-s', '-z'], root, env)
+  if (!listed.ok || listed.stdout.length === 0) return
+  await runGitWithInput(
+    [...await gitNeutralisers(root, env), 'update-index', '-z', '--index-info'],
+    root,
+    env,
+    listed.stdout,
+  )
+}
+
+/**
  * Snapshot the working tree at `cwd` and report why it failed.
  *
  * The snapshot runs through a temporary index, so the repository's real index —
- * whatever the user has staged — is left exactly as it was.
+ * whatever the user has staged — is left exactly as it was; the temporary one is
+ * seeded from it (or from HEAD) so tracked files matching `.gitignore` are still
+ * part of the snapshot.
  */
 export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
@@ -233,7 +283,9 @@ export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> 
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
   try {
-    const env = gitEnv(join(dir, 'index'))
+    const indexPath = join(dir, 'index')
+    const env = gitEnv(indexPath)
+    await seedTemporaryIndex(root, indexPath, env)
     const added = await gitChecked(['add', '-A'], root, env)
     if (!added.ok) return { ok: false, error: `git add -A: ${added.stderr.trim() || 'failed'}` }
     const wrote = await gitChecked(['write-tree'], root, env)

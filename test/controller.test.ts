@@ -1384,6 +1384,74 @@ describe('SessionController', () => {
     }
   })
 
+  it('counts every turn/end, so an empty aborted turn cannot shift a rewind boundary (audit B13)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-counter-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-counter-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      // Two turns with content plus an empty aborted one: three `turn/end` events,
+      // which `replayEvents` reports as two turns (it counts only visible ones).
+      const log = [
+        { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } },
+        { type: 'user/message', seq: 1, time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 2, time: 1500, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', seq: 3, time: 2000, data: { turn: 2 } },
+        { type: 'turn/end', seq: 4, time: 2200, data: { reason: { kind: 'aborted' } } },
+        { type: 'turn/start', seq: 5, time: 3000, data: { turn: 3 } },
+        { type: 'user/message', seq: 6, time: 3001, data: { content: [{ type: 'text', text: 'third' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 7, time: 3500, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection, notify, calls } = fakeConnection({
+        'session/fork': (params: any) => ({ sessionId: 'child-counter', at: params.at }),
+        'session/history': (params: any) => ({
+          sessionId: params?.sessionId, header: { cwd: repo }, total: log.length, events: log, nextCursor: null,
+        }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const info = await controller.resumeSession('aborted-session')
+      // The replay shows two turns with content; the counter has three completed ones.
+      expect(info.turns).toBe(2)
+      expect(loadCheckpoints('aborted-session').map(entry => entry.turn)).toEqual([3])
+
+      // One more turn runs and ends: turn 4.
+      writeFileSync(join(repo, 'a.txt'), 'after turn 4\n', 'utf8')
+      writeFileSync(join(repo, 'b.txt'), 'made in turn 4\n', 'utf8')
+      notify('session.event', { sessionId: 'aborted-session', event: { type: 'turn/end', seq: 12, data: { reason: { kind: 'completed' } } } })
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline && loadCheckpoints('aborted-session').length < 2) {
+        await new Promise(resolve => { setTimeout(resolve, 25) })
+      }
+      expect(loadCheckpoints('aborted-session').map(entry => entry.turn)).toEqual([3, 4])
+
+      const rewound = await controller.rewindSession(1)
+      // Turn 3's `turn/end` is the one at seq 7 (the third `turn/end`). Seeding the
+      // count from the replay's two visible turns would have cut at seq 4 instead —
+      // dropping the third turn from the conversation while keeping its files.
+      expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: 'aborted-session', at: 7, origin: 'rewind' }])
+      expect(rewound).toMatchObject({ sessionId: 'child-counter', turn: 3, at: 7, treeRestored: true })
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+      expect(existsSync(join(repo, 'b.txt'))).toBe(false)
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
   it('derives the fork point from the session log when the checkpoint has no seq', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-seq-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-seq-state-'))

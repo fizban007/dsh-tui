@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -85,6 +85,67 @@ describe('git tree snapshots', () => {
     const dir = tempDir('dsh-tui-checkpoint-nogit-')
     expect(await gitTreeSnapshot(dir)).toBeUndefined()
     expect(await gitTreeSnapshot('')).toBeUndefined()
+  })
+
+  it('checkpoints a tracked file that matches .gitignore, so a rewind reverts it (audit B14)', async () => {
+    const repo = tempDir('dsh-tui-checkpoint-tracked-ignored-')
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    git(repo, 'config', 'user.name', 'Test')
+    writeFileSync(join(repo, '.gitignore'), 'dist/\n', 'utf8')
+    mkdirSync(join(repo, 'dist'), { recursive: true })
+    writeFileSync(join(repo, 'dist', 'bundle.js'), 'v1\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    // Force-added: tracked even though `dist/` is ignored.
+    git(repo, 'add', '-f', '.gitignore', 'dist/bundle.js', 'a.txt')
+    git(repo, 'commit', '-qm', 'init')
+
+    const before = await snapshotWorkingTree(repo)
+    expect(before.ok).toBe(true)
+    expect(git(repo, 'show', `${before.tree}:dist/bundle.js`).trim()).toBe('v1')
+
+    // A later turn edits the ignored-but-tracked file; an untracked, never-ignored
+    // file is added as well.
+    writeFileSync(join(repo, 'dist', 'bundle.js'), 'v2\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    writeFileSync(join(repo, 'later.txt'), 'made later\n', 'utf8')
+    const after = await snapshotWorkingTree(repo)
+    expect(after.ok).toBe(true)
+    expect(git(repo, 'show', `${after.tree}:dist/bundle.js`).trim()).toBe('v2')
+
+    // Rewinding to the first snapshot puts the tracked-but-ignored file back: before
+    // the fix it was missing from every snapshot, so its edit survived the rewind.
+    const restored = await restoreGitTree(repo, before.tree as string, { currentTree: after.tree })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'dist', 'bundle.js'), 'utf8')).toBe('v1\n')
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(existsSync(join(repo, 'later.txt'))).toBe(false)
+    // An ignored path git never tracked is still left out of the snapshot.
+    writeFileSync(join(repo, 'dist', 'cache.tmp'), 'cache\n', 'utf8')
+    const fresh = await snapshotWorkingTree(repo)
+    expect(git(repo, 'ls-tree', '-r', '--name-only', fresh.tree as string).split('\n')).not.toContain('dist/cache.tmp')
+  })
+
+  it('re-hashes a tracked file whose size and mtime still match the index (audit B14)', async () => {
+    const repo = gitRepo()
+    // Seeding the temporary index from the repository's index copies its stat cache
+    // too, and `git add -A` trusts that cache: with the file size unchanged and the
+    // recorded mtime still matching — ctime ignored — git takes the file as
+    // unchanged and the snapshot keeps the old blob unless the seed clears the stat
+    // data. The file is back-dated first so its index entry is never "racily clean"
+    // (a fresh copy of the index is always newer), which makes the case deterministic
+    // instead of depending on how fast the test runs.
+    git(repo, 'config', 'core.trustctime', 'false')
+    const past = new Date(Date.now() - 5000)
+    utimesSync(join(repo, 'a.txt'), past, past)
+    git(repo, 'add', '-A')
+    const before = statSync(join(repo, 'a.txt'))
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8') // same 4 bytes as "one\n"
+    utimesSync(join(repo, 'a.txt'), before.atime, before.mtime)
+
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(true)
+    expect(git(repo, 'show', `${snap.tree}:a.txt`).trim()).toBe('two')
   })
 })
 

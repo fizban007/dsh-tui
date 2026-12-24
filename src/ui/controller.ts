@@ -6,7 +6,7 @@ import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
-import { COMPACTION_NOTICE, replayEvents } from '../core/replay.js'
+import { COMPACTION_NOTICE, countTurnEnds, replayEvents } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
 import {
   captureBaselineCheckpoint,
@@ -1109,8 +1109,12 @@ export class SessionController {
     const replayed = replayEvents(events, () => this.nextId++)
     const title = replayed.title ?? ''
     // Checkpoints are keyed by turn: a resumed session continues the count the log
-    // already has, so turn N always names the same boundary for `/rewind`.
-    this.turnCount = replayed.turns
+    // already has, so turn N always names the same boundary for `/rewind`. The count
+    // is every `turn/end` in the log — the same thing the live count increments on
+    // and the same thing `turnEndLogIndex` walks — not `replayed.turns`, which counts
+    // only turns with visible content (an empty aborted turn would shift every
+    // boundary after it).
+    this.turnCount = countTurnEnds(events)
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
