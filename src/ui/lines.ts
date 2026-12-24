@@ -6,6 +6,7 @@ import {
 import type { Item, SessionState, WorkerProgress } from './controller.js'
 import type { ProfileExtension, ToolEntry } from '../profiles/types.js'
 import { resolveProfile } from '../profiles/resolve.js'
+import { markdownLines, streamingMarkdownLines } from './markdown.js'
 
 /**
  * A profile's argument-summary hook, as `headerSpans` consumes it: given a tool name
@@ -32,6 +33,7 @@ export interface Span {
   italic?: boolean
   underline?: boolean
   inverse?: boolean
+  strikethrough?: boolean
 }
 
 export type ClickTarget =
@@ -104,7 +106,8 @@ export function padText(text: string, width: number): string {
 }
 
 function sameStyle(a: Span, b: Span): boolean {
-  return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic && a.underline === b.underline && a.inverse === b.inverse
+  return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic
+    && a.underline === b.underline && a.inverse === b.inverse && a.strikethrough === b.strikethrough
 }
 
 export function mergeSpans(spans: Span[]): Span[] {
@@ -184,363 +187,12 @@ export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[])
   }))
 }
 
-// ---- Markdown-lite, following freehand's Md styles -------------------------------------------------------------- //
-export interface InlineSegment { text: string; bold?: boolean; code?: boolean }
-
-export function inlineSpans(line: string): Span[] {
-  const spans: Span[] = []
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/
-  const push = (span: Span): void => { if (span.text.length > 0) spans.push(span) }
-  for (const part of line.split(pattern)) {
-    if (part.length === 0) continue
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) push({ text: part.slice(2, -2), bold: true })
-    else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) push({ text: part.slice(1, -1), color: 'code' })
-    else if (part.startsWith('[') && part.includes('](')) {
-      const match = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part)
-      if (match !== null) {
-        push({ text: match[1] ?? '', color: 'accent', underline: true })
-        push({ text: ` (${match[2] ?? ''})`, dim: true })
-      } else push({ text: part })
-    } else push({ text: part })
-  }
-  return spans
-}
-
-type TableAlign = 'left' | 'center' | 'right'
-
-/** Split a Markdown table row on unescaped pipes outside inline code; outer border pipes are dropped. */
-function splitTableRow(line: string): string[] {
-  const trimmed = line.trim()
-  const cells: string[] = []
-  let current = ''
-  let inCode = false
-  for (let index = 0; index < trimmed.length; index++) {
-    const ch = trimmed[index] ?? ''
-    if (ch === '\\' && trimmed[index + 1] === '|') { current += '|'; index++; continue }
-    if (ch === '`') { inCode = !inCode; current += ch; continue }
-    if (ch === '|' && !inCode) { cells.push(current.trim()); current = ''; continue }
-    current += ch
-  }
-  cells.push(current.trim())
-  if (trimmed.startsWith('|')) cells.shift()
-  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) cells.pop()
-  return cells
-}
-
-function isTableRow(line: string): boolean {
-  return line.includes('|') && !/^\s*(```|~~~)/.test(line)
-}
-
-function tableAlignments(cells: string[]): TableAlign[] | undefined {
-  const aligns: TableAlign[] = []
-  for (const cell of cells) {
-    const value = cell.trim()
-    if (!/^:?-+:?$/.test(value)) return undefined
-    const left = value.startsWith(':')
-    const right = value.endsWith(':')
-    aligns.push(left && right ? 'center' : right ? 'right' : 'left')
-  }
-  return aligns.length > 0 ? aligns : undefined
-}
-
-function padTableSpans(spans: Span[], width: number, align: TableAlign): Span[] {
-  const pad = Math.max(0, width - cellWidth(plain(spans)))
-  if (pad === 0) return spans
-  if (align === 'right') return [{ text: ' '.repeat(pad) }, ...spans]
-  if (align === 'center') {
-    const left = Math.floor(pad / 2)
-    const right = pad - left
-    return [{ text: ' '.repeat(left) }, ...spans, ...(right > 0 ? [{ text: ' '.repeat(right) }] : [])]
-  }
-  return [...spans, { text: ' '.repeat(pad) }]
-}
-
-function tableColumnWidths(header: string[], aligns: TableAlign[], rows: string[][], width: number): number[] | undefined {
-  const columns = header.length
-  const gap = 3 // " │ "
-  const available = width - (columns - 1) * gap
-  if (available < columns * 4) return undefined
-  const natural = new Array<number>(columns).fill(4)
-  const consider = (cells: string[]): void => {
-    for (let column = 0; column < columns; column++) {
-      const cell = cells[column] ?? ''
-      natural[column] = Math.max(natural[column] ?? 4, cellWidth(plain(inlineSpans(cell))))
-    }
-  }
-  consider(header)
-  for (const row of rows) consider(row)
-  const totalNatural = natural.reduce((sum, value) => sum + value, 0)
-  if (totalNatural <= available) return natural
-  // Prefer a readable floor for each column (enough for short words/headers), then share the rest
-  // in proportion to natural widths; fall back to a flat proportional floor for very narrow tables.
-  const preferred = natural.map(value => Math.min(value, 14))
-  const preferredTotal = preferred.reduce((sum, value) => sum + value, 0)
-  let widths: number[]
-  if (preferredTotal <= available) {
-    widths = [...preferred]
-    let remaining = available - preferredTotal
-    const extra = natural.map((value, column) => Math.max(0, value - (widths[column] ?? 0)))
-    const totalExtra = extra.reduce((sum, value) => sum + value, 0)
-    if (totalExtra > 0) {
-      for (let column = 0; column < columns; column++) {
-        const add = Math.floor((extra[column] ?? 0) / totalExtra * remaining)
-        widths[column] = (widths[column] ?? 0) + add
-        remaining -= add
-      }
-      while (remaining > 0) {
-        let pick = -1
-        let best = 0
-        for (let column = 0; column < columns; column++) {
-          const capacity = (natural[column] ?? 0) - (widths[column] ?? 0)
-          if (capacity > best) { best = capacity; pick = column }
-        }
-        if (pick < 0) break
-        widths[pick] = (widths[pick] ?? 0) + 1
-        remaining--
-      }
-    }
-  } else {
-    widths = natural.map(value => Math.max(4, Math.floor(value / totalNatural * available)))
-  }
-  let total = widths.reduce((sum, value) => sum + value, 0)
-  while (total > available) {
-    let widest = -1
-    let size = 4
-    for (let column = 0; column < columns; column++) {
-      if ((widths[column] ?? 0) > size) { size = widths[column] ?? 0; widest = column }
-    }
-    if (widest < 0) break
-    widths[widest] = (widths[widest] ?? 4) - 1
-    total--
-  }
-  return total <= available ? widths : undefined
-}
-
-/** Word-aware wrapping for table cells; only over-long single words break by character. */
-function wrapTableSpans(spans: Span[], width: number): RenderedLine[] {
-  const words: Span[][] = []
-  let word: Span[] = []
-  for (const span of spans) {
-    for (const ch of span.text) {
-      if (/\s/.test(ch)) {
-        if (word.length > 0) { words.push(mergeSpans(word)); word = [] }
-      } else {
-        word.push({ ...span, text: ch })
-      }
-    }
-  }
-  if (word.length > 0) words.push(mergeSpans(word))
-  if (words.length === 0) return [{ spans: [] }]
-  const lines: Span[][] = []
-  let line: Span[] = []
-  let used = 0
-  const flush = (): void => { if (used > 0 || line.length > 0) { lines.push(mergeSpans(line)); line = []; used = 0 } }
-  for (const current of words) {
-    const length = cellWidth(plain(current))
-    if (length > width) {
-      flush()
-      const pieces = wrapSpans(current, width).map(rendered => rendered.spans)
-      for (let index = 0; index < pieces.length - 1; index++) lines.push(mergeSpans(pieces[index] ?? []))
-      const last = pieces[pieces.length - 1] ?? []
-      line = [...last]
-      used = cellWidth(plain(last))
-    } else if (used === 0) {
-      line.push(...current)
-      used = length
-    } else if (used + 1 + length <= width) {
-      line.push({ text: ' ' }, ...current)
-      used += 1 + length
-    } else {
-      flush()
-      line.push(...current)
-      used = length
-    }
-  }
-  flush()
-  return (lines.length === 0 ? [[]] : lines).map(spans => ({ spans }))
-}
-
-function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: string[][], width: number): RenderedLine[] | undefined {
-  const columns = header.length
-  const rows = bodyRows.map(row => Array.from({ length: columns }, (_, column) => row[column] ?? ''))
-  const widths = tableColumnWidths(header, aligns, rows, width)
-  if (widths === undefined) return undefined
-  const out: RenderedLine[] = []
-  const emitRow = (cells: string[], bold: boolean): void => {
-    const wrapped = cells.map((cell, column) => {
-      const spans = inlineSpans(cell)
-      const styled = bold ? spans.map(span => ({ ...span, bold: true })) : spans
-      const lines = wrapTableSpans(styled, widths[column] ?? 4)
-      return lines.length === 0 ? [{ spans: [] }] : lines
-    })
-    const height = Math.max(1, ...wrapped.map(lines => lines.length))
-    for (let line = 0; line < height; line++) {
-      const spans: Span[] = []
-      for (let column = 0; column < columns; column++) {
-        if (column > 0) spans.push({ text: ' │ ', color: 'rule' })
-        const cellLine = wrapped[column]?.[line]
-        spans.push(...padTableSpans(cellLine?.spans ?? [], widths[column] ?? 4, aligns[column] ?? 'left'))
-      }
-      out.push({ spans: mergeSpans(spans) })
-    }
-  }
-  emitRow(header, true)
-  const rule: string[] = []
-  for (let column = 0; column < columns; column++) {
-    if (column > 0) rule.push('─┼─')
-    rule.push('─'.repeat(widths[column] ?? 4))
-  }
-  out.push({ spans: [{ text: rule.join(''), color: 'rule' }] })
-  for (const row of rows) emitRow(row, false)
-  return out
-}
-
-/** Narrowest terminal that still fits a `┌─ lang ──` code frame with a readable arm. */
-const CODE_FRAME_MIN_WIDTH = 16
-/** The frame's rule stops here on a wide terminal instead of running the whole way across. */
-const CODE_FRAME_MAX_WIDTH = 64
-
-/**
- * A code block's open-right frame: `┌─ lang ──────` in the rule colour, filled to the
- * narrower of the terminal and 64 cells. The whole row is decoration (`decor` = its
- * width), so copying a block yields the code alone.
- */
-function codeFrameHeader(lang: string, width: number): RenderedLine[] {
-  const label = lang.trim().length > 0 ? lang.trim() : 'code'
-  const span = Math.max(4, Math.min(width, CODE_FRAME_MAX_WIDTH))
-  const head = fitText(`┌─ ${label} `, span)
-  const text = head + '─'.repeat(Math.max(0, span - cellWidth(head)))
-  return [{ spans: [{ text, color: 'rule', dim: true }], decor: cellWidth(text) }]
-}
-
-/**
- * A table too wide for its columns rendered vertically instead of as a table: each body
- * row becomes `Header: value` pairs, the value wrapped with a hanging indent, separated
- * by a short rule. Every row is word-wrapped inside `width`, so nothing overflows or
- * carries an embedded newline.
- */
-function verticalTableLines(header: string[], bodyRows: string[][], width: number): RenderedLine[] {
-  const columns = header.length
-  const out: RenderedLine[] = []
-  const rule = '─'.repeat(Math.max(1, Math.min(width, 32)))
-  const labelCap = Math.max(4, Math.min(16, Math.floor(width / 3)))
-  bodyRows.forEach((raw, rowIndex) => {
-    if (rowIndex > 0) out.push({ spans: [{ text: rule, color: 'rule', dim: true }], decor: cellWidth(rule) })
-    for (let column = 0; column < columns; column++) {
-      const name = (header[column] ?? '').trim() || `Column ${column + 1}`
-      const label = fitText(`${name}: `, labelCap)
-      const labelWidth = cellWidth(label)
-      const valueWidth = Math.max(4, width - labelWidth)
-      const wrapped = wrapTableSpans(inlineSpans(raw[column] ?? ''), valueWidth)
-      wrapped.forEach((line, lineIndex) => {
-        if (lineIndex === 0) {
-          out.push({ spans: mergeSpans([{ text: label, bold: true }, ...line.spans]) })
-        } else {
-          // The hanging indent is decoration, so a copy over the row reads as one value.
-          out.push({
-            spans: mergeSpans([{ text: ' '.repeat(labelWidth) }, ...line.spans]),
-            decor: labelWidth,
-            softWrap: true,
-          })
-        }
-      })
-    }
-  })
-  return out
-}
-
-/** Markdown-lite to styled lines: fences, headings, quotes, "- " / "1." lists, tables, inline styles, links. */
-export function markdownLines(text: string, width: number): RenderedLine[] {
-  const out: RenderedLine[] = []
-  const lines = text.split('\n')
-  let inFence = false
-  let fenceLang = ''
-  // A wide terminal gets the framed block (`┌─ lang` / `│ code`); a narrow one keeps the
-  // plain wrapped code, where a frame would leave no room for the code itself.
-  let fenceFramed = false
-  for (let index = 0; index < lines.length; index++) {
-    const raw = lines[index] ?? ''
-    if (/^\s*```/.test(raw) || /^\s*~~~/.test(raw)) {
-      if (!inFence) {
-        fenceLang = raw.replace(/^\s*(```|~~~)/, '').trim()
-        fenceFramed = width >= CODE_FRAME_MIN_WIDTH
-        if (fenceFramed) out.push(...codeFrameHeader(fenceLang, width))
-      }
-      inFence = !inFence
-      continue
-    }
-    if (inFence) {
-      const plainCode = ['', 'text', 'default', 'plaintext'].includes(fenceLang.toLowerCase())
-      const code: Span = { text: raw, ...(plainCode ? { color: 'code' } : {}) }
-      if (!fenceFramed) {
-        out.push(...wrapParagraphs([{ ...code, text: raw.length === 0 ? ' ' : raw }], width))
-        continue
-      }
-      // The `│ ` rail is decoration (decor 2): a drag-copy over the block yields pure code,
-      // and an empty line inside the fence still shows the rail.
-      const wrapped = raw.length === 0 ? [{ spans: [] as Span[] }] : wrapParagraphs([code], Math.max(4, width - 2))
-      for (const row of wrapped) {
-        out.push({
-          spans: mergeSpans([{ text: '│ ', color: 'rule' }, ...row.spans]),
-          decor: 2,
-          ...(row.softWrap === true ? { softWrap: true } : {}),
-        })
-      }
-      continue
-    }
-    if (isTableRow(raw)) {
-      const header = splitTableRow(raw)
-      const delimiterRaw = lines[index + 1]
-      const delimiter = delimiterRaw !== undefined && isTableRow(delimiterRaw) ? splitTableRow(delimiterRaw) : undefined
-      const aligns = delimiter !== undefined && delimiter.length === header.length && header.length > 0 ? tableAlignments(delimiter) : undefined
-      if (header.length > 0 && aligns !== undefined) {
-        const body: string[][] = []
-        let next = index + 2
-        while (next < lines.length) {
-          const line = lines[next] ?? ''
-          if (line.trim().length === 0 || !isTableRow(line)) break
-          body.push(splitTableRow(line))
-          next++
-        }
-        const rendered = markdownTableLines(header, aligns, body, width)
-        // Too narrow for the columns: fall back to a vertical key/value list rather than
-        // spilling raw `| a | b |` rows across the transcript.
-        out.push(...(rendered ?? verticalTableLines(header, body, width)))
-        index = next - 1
-        continue
-      }
-    }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
-    if (heading !== null) {
-      const level = (heading[1] ?? '#').length
-      out.push(...wrapParagraphs([{ text: heading[2] ?? '', bold: true, ...(level === 1 ? { italic: true, underline: true } : {}) }], width))
-      continue
-    }
-    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(raw)) {
-      out.push({ spans: [{ text: '---', color: 'rule' }] })
-      continue
-    }
-    if (/^\s*>/.test(raw)) {
-      out.push(...wrapParagraphs([{ text: raw.replace(/^\s*>\s?/, ''), dim: true, italic: true }], width))
-      continue
-    }
-    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(raw)
-    if (bullet !== null) {
-      const prefix = `${bullet[1] ?? ''}- `
-      out.push(...gutter([{ text: prefix }], inlineSpans(bullet[2] ?? ''), width, [{ text: ' '.repeat(cellWidth(prefix)) }]))
-      continue
-    }
-    const numbered = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(raw)
-    if (numbered !== null) {
-      const prefix = `${numbered[1] ?? ''}${numbered[2] ?? '1'}. `
-      out.push(...gutter([{ text: prefix }], inlineSpans(numbered[3] ?? ''), width, [{ text: ' '.repeat(cellWidth(prefix)) }]))
-      continue
-    }
-    if (raw.trim().length === 0) { out.push({ spans: [] }); continue }
-    out.push(...wrapParagraphs(inlineSpans(raw), width))
-  }
-  return out
-}
+// ---- Markdown (CommonMark/GFM, see markdown.ts) ---------------------------------------------------------------- //
+//
+// The renderer lives in `markdown.ts` so the row grammar (this file) and the markdown
+// grammar (marked plus our gutters, code frames and tables) stay separate concerns. These
+// re-exports keep every existing importer working.
+export { inlineSpans, markdownLines } from './markdown.js'
 
 // ---- freehand's text helpers ------------------------------------------------------------------------------------ //
 const IRREGULAR: Record<string, string> = {
@@ -1629,11 +1281,16 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
   const mark = [{ text: BRANCH, color: 'rule' }]
   const rest = [{ text: ' │  ', color: 'rule' }]
   const out: RenderedLine[] = []
-  wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
+  // The provisional tail is markdown, like the reply it will become — so a heading, bold run
+  // or unclosed code fence already looks the way it will when it commits. `streamingMarkdownLines`
+  // renders the settled prefix from the lexer cache and only re-parses the growing tail.
+  streamingMarkdownLines(liveText, w - 4).forEach((line, index) => {
     const lead = index === 0 ? mark : rest
     out.push({
       spans: mergeSpans([...lead, ...line.spans]),
-      decor: decorOf(lead),
+      // Markdown rows carry their own decoration too (a code block's `│ ` rail, a frame
+      // header); it adds to the branch gutter so a copy skips both.
+      decor: decorOf(lead) + (line.decor ?? 0),
       ...(line.softWrap === true ? { softWrap: true } : {}),
     })
   })

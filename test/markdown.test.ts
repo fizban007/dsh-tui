@@ -1,0 +1,550 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import { inlineSpans, markdownLines, splitStreamingMarkdown, streamingMarkdownLines } from '../src/ui/markdown.js'
+import {
+  cellWidth, inlineSpans as linesInlineSpans, markdownLines as linesMarkdownLines, mergeSpans, plain,
+  streamingLines, wrapSpans, type RenderedLine, type Span,
+} from '../src/ui/lines.js'
+import { BRANCH } from '../src/ui/theme.js'
+import { selectionText } from '../src/ui/selection.js'
+import type { SessionState } from '../src/ui/controller.js'
+
+function textOf(rows: RenderedLine[]): string[] {
+  return rows.map(row => plain(row.spans))
+}
+
+function joined(spans: Span[]): string {
+  return spans.map(span => span.text).join('')
+}
+
+/** The first span whose text contains `needle`, for style assertions. */
+function spanWith(spans: Span[], needle: string): Span | undefined {
+  return spans.find(span => span.text.includes(needle))
+}
+
+/** Every rendered row is one screen row: no embedded newline, never wider than the terminal. */
+function expectRowsFit(rows: RenderedLine[], width: number): void {
+  for (const row of rows) {
+    const text = plain(row.spans)
+    expect(text.includes('\n'), `row carries a newline: ${JSON.stringify(text)}`).toBe(false)
+    expect(cellWidth(text), `row is wider than ${width}: ${JSON.stringify(text)}`).toBeLessThanOrEqual(width)
+    if (row.decor !== undefined) expect(row.decor).toBeLessThanOrEqual(cellWidth(text))
+  }
+}
+
+/** Select one whole row (as a drag would) and return what lands on the clipboard. */
+function copyRow(rows: RenderedLine[], index: number): string | undefined {
+  const text = plain(rows[index]?.spans ?? [])
+  return selectionText(rows, {
+    start: { row: index, col: 0 },
+    end: { row: index, col: cellWidth(text) - 1 },
+    endBoundary: false,
+  })
+}
+
+describe('inline markdown (marked-powered)', () => {
+  it('styles strong, emphasis, strikethrough and code in both delimiter forms', () => {
+    expect(inlineSpans('**bold**')).toEqual([{ text: 'bold', bold: true }])
+    expect(inlineSpans('__bold__')).toEqual([{ text: 'bold', bold: true }])
+    expect(inlineSpans('*italic*')).toEqual([{ text: 'italic', italic: true }])
+    expect(inlineSpans('_italic_')).toEqual([{ text: 'italic', italic: true }])
+    expect(inlineSpans('***both***')).toEqual([{ text: 'both', bold: true, italic: true }])
+    expect(inlineSpans('`code`')).toEqual([{ text: 'code', color: 'code' }])
+    expect(inlineSpans('``code with ` backtick``')).toEqual([{ text: 'code with ` backtick', color: 'code' }])
+    expect(inlineSpans('~~gone~~')).toEqual([{ text: 'gone', strikethrough: true }])
+  })
+
+  it('leaves single tildes, escaped delimiters and flanking rules literal', () => {
+    // marked's `del` pairs only double tildes: `~100` is approximate, not struck through.
+    expect(inlineSpans('~100 and ~200')).toEqual([{ text: '~100 and ~200' }])
+    const escaped = inlineSpans('\\*not italic\\*')
+    expect(joined(escaped)).toBe('*not italic*')
+    expect(escaped.some(span => span.italic === true)).toBe(false)
+    // CommonMark flanking rules: intraword underscores and spaced asterisks are text.
+    for (const source of ['foo_bar_baz', '2 * 3 * 4']) {
+      const spans = inlineSpans(source)
+      expect(joined(spans)).toBe(source)
+      expect(spans.some(span => span.italic === true || span.bold === true)).toBe(false)
+    }
+  })
+
+  it('composes nested inline styles and link labels', () => {
+    const boldCode = inlineSpans('**`bold code`**')
+    expect(boldCode).toEqual([{ text: 'bold code', bold: true, color: 'code' }])
+
+    const nested = inlineSpans('**bold *and italic***')
+    expect(spanWith(nested, 'bold ')).toMatchObject({ bold: true })
+    expect(spanWith(nested, 'and italic')).toMatchObject({ bold: true, italic: true })
+
+    const codeLink = inlineSpans('[`code link`](https://example.com)')
+    expect(codeLink[0]).toMatchObject({ text: 'code link', color: 'code', underline: true })
+    expect(codeLink[codeLink.length - 1]).toEqual({ text: ' (https://example.com)', dim: true })
+  })
+
+  it('renders links with a dim target suffix unless the label already is the target', () => {
+    const named = inlineSpans('[docs](https://x)')
+    expect(named[0]).toEqual({ text: 'docs', color: 'accent', underline: true })
+    expect(named[1]).toEqual({ text: ' (https://x)', dim: true })
+
+    // A bare URL and an angle-bracket autolink both already are their own target: no suffix.
+    for (const source of ['https://example.com/path', '<https://example.com>']) {
+      const autolink = inlineSpans(source)
+      expect(joined(autolink)).toBe(source.replace(/^<|>$/g, ''))
+      expect(joined(autolink)).not.toMatch(/\(https?:/)
+      expect(autolink[0]).toMatchObject({ color: 'accent', underline: true })
+    }
+  })
+
+  it('renders images as a dim placeholder', () => {
+    expect(inlineSpans('![alt](img.png)')).toEqual([{ text: '[image: alt]', dim: true }])
+  })
+
+  it('closes CJK-adjacent strong emphasis but keeps ASCII unspaced labels literal', () => {
+    const cjk = inlineSpans('**标签：**中文')
+    expect(cjk[0]).toEqual({ text: '标签：', bold: true })
+    expect(joined(cjk)).toBe('标签：中文')
+    // GitHub leaves `**note:**see` literal (no space after the punctuation): so do we.
+    const ascii = inlineSpans('**note:**see')
+    expect(joined(ascii)).toBe('**note:**see')
+    expect(ascii.some(span => span.bold === true)).toBe(false)
+  })
+
+  it('keeps raw inline HTML visible instead of dropping it', () => {
+    expect(joined(inlineSpans('use <T> generic'))).toBe('use <T> generic')
+  })
+
+  it('keeps strikethrough separate from its neighbours when merged', () => {
+    const merged = mergeSpans([{ text: 'a', strikethrough: true }, { text: 'b', strikethrough: true }, { text: 'c' }])
+    expect(merged).toEqual([{ text: 'ab', strikethrough: true }, { text: 'c' }])
+    expect(mergeSpans([{ text: 'a', strikethrough: true }, { text: 'b' }])).toHaveLength(2)
+  })
+})
+
+describe('HTML entities', () => {
+  it('never leaks marked-escaped entities into terminal text', () => {
+    expect(joined(inlineSpans('a < b && c > d'))).toBe('a < b && c > d')
+    const rows = markdownLines('"quoted" & `x < y && z > 0`', 60)
+    const text = textOf(rows).join('\n')
+    expect(text).toContain('"quoted" &')
+    expect(text).toContain('x < y && z > 0')
+    expect(text).not.toContain('&lt;')
+    expect(text).not.toContain('&gt;')
+    expect(text).not.toContain('&amp;')
+    expect(text).not.toContain('&quot;')
+    // The code span keeps its styling after decoding.
+    expect(spanWith(rows.flatMap(row => row.spans), 'x < y && z > 0')).toMatchObject({ color: 'code' })
+  })
+
+  it('decodes character references the model wrote literally, named and numeric', () => {
+    expect(joined(inlineSpans('a &lt; b &amp;&amp; c &gt; d &quot;q&quot; &apos;s&apos;'))).toBe('a < b && c > d "q" \'s\'')
+    expect(joined(inlineSpans('&#65;&#x42;&#67;'))).toBe('ABC')
+    // An unknown name is left alone rather than mangled.
+    expect(joined(inlineSpans('&notanentity;'))).toBe('&notanentity;')
+  })
+})
+
+describe('headings', () => {
+  it('renders heading text with its inline styles, level one in bold italic underline', () => {
+    const rows = markdownLines('# Heading `code` *it*', 40)
+    expect(textOf(rows)).toEqual(['Heading code it'])
+    const spans = rows[0]?.spans ?? []
+    expect(spans.every(span => span.bold === true)).toBe(true)
+    expect(spans.every(span => span.italic === true && span.underline === true)).toBe(true)
+    expect(spanWith(spans, 'code')).toMatchObject({ color: 'code' })
+    expect(spanWith(spans, 'it')?.italic).toBe(true)
+  })
+
+  it('keeps deeper headings bold only and wraps long ones', () => {
+    const rows = markdownLines('### Sub `x`', 40)
+    expect(textOf(rows)).toEqual(['Sub x'])
+    expect(rows[0]?.spans.every(span => span.bold === true)).toBe(true)
+    expect(rows[0]?.spans.some(span => span.italic === true || span.underline === true)).toBe(false)
+    const long = markdownLines(`# ${'word '.repeat(12).trim()}`, 20)
+    expect(long.length).toBeGreaterThan(1)
+    expectRowsFit(long, 20)
+  })
+})
+
+describe('blockquotes', () => {
+  it('rails quoted prose with a ▎ bar, italic text and inline styles kept', () => {
+    const rows = markdownLines('> quoted **bold** and `code`', 60)
+    expect(textOf(rows)).toEqual(['▎ quoted bold and code'])
+    expect(rows[0]?.decor).toBe(2)
+    expect(rows[0]?.spans[0]).toEqual({ text: '▎ ', color: 'rule' })
+    const spans = rows[0]?.spans ?? []
+    expect(spanWith(spans, 'quoted')).toMatchObject({ italic: true })
+    expect(spanWith(spans, 'bold')).toMatchObject({ bold: true, italic: true })
+    expect(spanWith(spans, 'code')).toMatchObject({ color: 'code' })
+    expect(spanWith(spans, 'code')?.italic).toBe(true)
+  })
+
+  it('nests quote bars and dims the deeper level', () => {
+    const rows = markdownLines('> outer\n>> inner', 60)
+    expect(textOf(rows)).toEqual(['▎ outer', '▎ ▎ inner'])
+    expect(rows[0]?.decor).toBe(2)
+    expect(rows[1]?.decor).toBe(4)
+    expect(rows[1]?.spans[0]).toEqual({ text: '▎ ', color: 'rule' })
+    expect(rows[1]?.spans[1]).toMatchObject({ text: '▎ ', color: 'rule', dim: true })
+  })
+
+  it('keeps the quote bar out of a drag-copy', () => {
+    const rows = markdownLines('> quoted **bold** and `code`', 60)
+    expect(copyRow(rows, 0)).toBe('quoted bold and code')
+  })
+})
+
+describe('lists', () => {
+  it('bullets nested unordered lists with a hanging indent that stays decoration', () => {
+    const rows = markdownLines('- one\n- two\n  - nested\n    - deeper', 40)
+    expect(textOf(rows)).toEqual(['- one', '- two', '  - nested', '    - deeper'])
+    expect(rows.map(row => row.decor)).toEqual([2, 2, 4, 6])
+    expect(copyRow(rows, 0)).toBe('one')
+    expectRowsFit(rows, 40)
+  })
+
+  it('numbers ordered lists from the list start', () => {
+    expect(textOf(markdownLines('3. three\n4. four', 40))).toEqual(['3. three', '4. four'])
+    expect(textOf(markdownLines('1. one\n2. two', 40))).toEqual(['1. one', '2. two'])
+  })
+
+  it('renders GFM task lists with ☐ / ☑ and colours the checked mark', () => {
+    const rows = markdownLines('- [ ] todo\n- [x] done', 40)
+    expect(textOf(rows)).toEqual(['☐ todo', '☑ done'])
+    const todo = rows[0]?.spans ?? []
+    const done = rows[1]?.spans ?? []
+    expect(todo.some(span => span.color === 'ok')).toBe(false)
+    expect(done.find(span => span.text.includes('☑'))?.color).toBe('ok')
+    expect(rows.map(row => row.decor)).toEqual([2, 2])
+  })
+
+  it('hangs wrapped item text off the marker with softWrap on the continuations', () => {
+    const rows = markdownLines(`- ${'supercalifragilistic '.repeat(3).trim()}`, 20)
+    expect(rows.length).toBeGreaterThan(1)
+    expect(textOf(rows)[0]?.startsWith('- ')).toBe(true)
+    for (const row of rows.slice(1)) {
+      expect(plain(row.spans).startsWith('  ')).toBe(true)
+      expect(row.decor).toBe(2)
+      expect(row.softWrap).toBe(true)
+    }
+    expectRowsFit(rows, 20)
+  })
+
+  it('keeps inline styles inside a list item and marks the bullet decoration', () => {
+    const rows = markdownLines('- a **bold** `code`', 40)
+    expect(textOf(rows)).toEqual(['- a bold code'])
+    expect(rows[0]?.decor).toBe(2)
+    expect(spanWith(rows[0]?.spans ?? [], 'bold')).toMatchObject({ bold: true })
+    expect(spanWith(rows[0]?.spans ?? [], 'code')).toMatchObject({ color: 'code' })
+  })
+})
+
+describe('tables', () => {
+  it('keeps the aligned column layout and renders inline styles inside cells', () => {
+    const table = [
+      '| Name | Count | Note |',
+      '| :--- | ---: | --- |',
+      '| `x | y` | **1** | *one* |',
+    ].join('\n')
+    const rows = markdownLines(table, 60)
+    expectRowsFit(rows, 60)
+    const lines = textOf(rows)
+    expect(lines[0]).toContain(' │ ')
+    expect(spanWith(rows[0]?.spans ?? [], 'Name')?.bold).toBe(true)
+    expect(lines[1]).toMatch(/^─+┼─+┼─+$/)
+    // A pipe inside inline code stays in its cell (GFM's tokenizer would split it there).
+    expect(spanWith(rows[2]?.spans ?? [], 'x')).toMatchObject({ color: 'code' })
+    expect(lines[2]).toContain('x | y')
+    expect(spanWith(rows[2]?.spans ?? [], '1')).toMatchObject({ bold: true })
+    expect(spanWith(rows[2]?.spans ?? [], 'one')).toMatchObject({ italic: true })
+    expect((lines[2]?.match(/│/g) ?? []).length).toBe(2)
+  })
+
+  it('falls back to a vertical Header: value list when the columns do not fit', () => {
+    const table = [
+      '| Name | Count | Note | Owner |',
+      '| --- | --- | --- | --- |',
+      '| alpha | 1 | first note | ada |',
+      '| beta | 22 | a fairly long note that has to wrap cleanly | bob |',
+    ].join('\n')
+    const rows = markdownLines(table, 22)
+    const lines = textOf(rows)
+    expectRowsFit(rows, 22)
+    expect(lines.some(line => line.includes('|'))).toBe(false)
+    expect(lines.some(line => line.startsWith('Name: '))).toBe(true)
+    const label = rows.find(row => plain(row.spans).startsWith('Note: '))
+    expect(label?.spans[0]).toMatchObject({ text: 'Note: ', bold: true })
+    const rule = rows.find(row => plain(row.spans).startsWith('─'))
+    expect(rule?.spans.every(span => span.color === 'rule' && span.dim === true)).toBe(true)
+  })
+})
+
+describe('code blocks, rules, raw HTML and spacing', () => {
+  it('keeps the open-right code frame, the │ rail and the plaintext colour', () => {
+    const typed = markdownLines('```ts\nlet a = 1\n\nlet b = 2\n```', 40)
+    expect(textOf(typed)[0]?.startsWith('┌─ ts ')).toBe(true)
+    expect(typed[0]?.decor).toBe(40)
+    expect(textOf(typed).slice(1)).toEqual(['│ let a = 1', '│ ', '│ let b = 2'])
+    expect(typed.slice(1).every(row => row.decor === 2)).toBe(true)
+    expect(typed.slice(1).some(span => (span.spans ?? []).some(part => part.color === 'code'))).toBe(false)
+    expectRowsFit(typed, 40)
+
+    const plainFence = markdownLines('```\nplain text\n```', 30)
+    expect(textOf(plainFence)[0]?.startsWith('┌─ code ')).toBe(true)
+    expect(spanWith(plainFence[1]?.spans ?? [], 'plain')).toMatchObject({ color: 'code' })
+
+    const narrow = markdownLines('```ts\nconst x = 1\n```', 12)
+    expect(textOf(narrow).some(line => line.includes('┌─') || line.startsWith('│ '))).toBe(false)
+    expect(textOf(narrow).join(' ')).toContain('const')
+    expectRowsFit(narrow, 12)
+  })
+
+  it('keeps the code rail out of a drag-copy', () => {
+    const rows = markdownLines('```ts\nconst x = 1\n```', 60)
+    expect(copyRow(rows, 1)).toBe('const x = 1')
+  })
+
+  it('draws a horizontal rule in the rule colour, capped at 24 cells', () => {
+    const rows = markdownLines('before\n\n---\n\nafter', 60)
+    expect(textOf(rows)).toEqual(['before', '', '─'.repeat(24), '', 'after'])
+    const rule = rows[2]
+    expect(rule?.spans).toEqual([{ text: '─'.repeat(24), color: 'rule' }])
+    expect(rule?.decor).toBe(24)
+    const narrow = markdownLines('---', 8)
+    expect(textOf(narrow)).toEqual(['────────'])
+    expectRowsFit(narrow, 8)
+  })
+
+  it('shows raw HTML blocks as text and drops link reference definitions', () => {
+    const html = markdownLines('<div class="x">\nhello\n</div>', 40)
+    expect(textOf(html)).toEqual(['<div class="x">', 'hello', '</div>'])
+    const defs = markdownLines('[ref]: https://example.com\n\nsee [ref]', 60)
+    expect(textOf(defs).some(line => line.includes('[ref]:'))).toBe(false)
+    expect(textOf(defs).join(' ')).toContain('see ref')
+  })
+
+  it('honours hard breaks, trims edge blank rows and returns [] for empty text', () => {
+    expect(textOf(markdownLines('line one  \nline two', 40))).toEqual(['line one', 'line two'])
+    expect(textOf(markdownLines('\n\nfoo\n\n', 40))).toEqual(['foo'])
+    expect(markdownLines('', 40)).toEqual([])
+    expect(markdownLines('   \n  ', 40)).toEqual([])
+  })
+})
+
+describe('plain fast path and the bounded lexer cache', () => {
+  it('renders plain prose without touching the parser and wraps it the same way', () => {
+    const rows = markdownLines('just a plain sentence', 40)
+    expect(textOf(rows)).toEqual(['just a plain sentence'])
+    expect(rows[0]?.softWrap).toBeUndefined()
+    // The same call twice is stable (second one is a cache hit or the fast path again).
+    expect(markdownLines('just a plain sentence', 40)).toEqual(rows)
+  })
+
+  it('still renders a source larger than the cache ceiling', () => {
+    const big = 'x'.repeat(21_000)
+    const rows = markdownLines(big, 40)
+    expect(rows.length).toBeGreaterThan(1)
+    expectRowsFit(rows, 40)
+    expect(joined(rows.flatMap(row => row.spans))).toBe(big)
+  })
+})
+
+describe('row invariants on complex markdown', () => {
+  const document = [
+    '# Heading `code` *italic* **bold** ~~strike~~ 标签：**粗体：**中文',
+    '',
+    'A paragraph with a [link](https://example.com), an autolink https://auto.example.com/path,',
+    'a hard break  ',
+    'and an entity: a < b && c > d &amp; "quoted".',
+    '',
+    '> quoted **bold** with `code`',
+    '> second quoted line',
+    '>> nested quote',
+    '',
+    '- first item with a rather long sentence that must wrap across several rows cleanly',
+    '  - nested item',
+    '    - deeper `code` item',
+    '  - a second nested item that is also long enough to wrap at narrow widths',
+    '- [ ] open task',
+    '- [x] done task',
+    '',
+    '7. seven',
+    '8. eight',
+    '',
+    '```ts',
+    'const value = someFunction(alpha, beta, gamma, delta, epsilon, zeta)',
+    '',
+    'let tail = 1',
+    '```',
+    '',
+    '| Name | Count | Note | Owner |',
+    '| :--- | ---: | --- | --- |',
+    '| `x | y` | 1 | a fairly long note that has to wrap cleanly | ada |',
+    '| beta | 22 | *italic* **bold** | bob |',
+    '',
+    '---',
+    '',
+    '<div class="x">',
+    'raw html block',
+    '</div>',
+    '',
+    '![alt](img.png) and ``code with ` tick`` and ~~struck~~ text.',
+  ].join('\n')
+
+  for (const width of [20, 40, 80]) {
+    it(`keeps every row one screen row at width ${width}`, () => {
+      const rows = markdownLines(document, width)
+      expect(rows.length).toBeGreaterThan(10)
+      expectRowsFit(rows, width)
+      // No span anywhere carries an embedded newline (the fullscreen invariant).
+      for (const row of rows) {
+        for (const span of row.spans) expect(span.text.includes('\n')).toBe(false)
+      }
+    })
+  }
+
+  it('survives pathological nesting without overflowing the viewport', () => {
+    const deep = `${'>'.repeat(30)} deep quote text`
+    const rows = markdownLines(deep, 20)
+    expectRowsFit(rows, 20)
+    const long = markdownLines('```ts\n' + 'x'.repeat(200) + '\n```', 24)
+    expectRowsFit(long, 24)
+  })
+})
+
+describe('streaming markdown (Part 1 B)', () => {
+  function streamState(text: string): SessionState {
+    return {
+      sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '',
+      route: { provider: 'flare', model: 'local-model' }, status: 'running', inFlight: true, items: [],
+      live: { reasoning: '', text, tools: {} }, hint: '', thinking: 'titles', bridgeMethods: [],
+      streamChars: 0, stopping: false,
+    }
+  }
+
+  it('renders inline styles while the answer is still streaming', () => {
+    const rows = streamingLines(streamState('**bold** and *italic* and `code`'), 60)
+    const text = plain(rows[0]?.spans ?? [])
+    expect(text).toContain('bold and italic and code')
+    expect(text).not.toContain('*')
+    expect(text).not.toContain('`')
+    const spans = rows[0]?.spans ?? []
+    expect(spanWith(spans, 'bold')).toMatchObject({ bold: true })
+    expect(spanWith(spans, 'italic')).toMatchObject({ italic: true })
+    expect(spanWith(spans, 'code')).toMatchObject({ color: 'code' })
+    // The branch gutter is our own lead, not part of the markdown.
+    expect(rows[0]?.decor).toBe(cellWidth(BRANCH))
+  })
+
+  it('renders a heading with its styles while streaming', () => {
+    const rows = streamingLines(streamState('# Streaming title'), 60)
+    expect(plain(rows[0]?.spans ?? '')).toContain('Streaming title')
+    expect(plain(rows[0]?.spans ?? '')).not.toContain('#')
+    expect(spanWith(rows[0]?.spans ?? [], 'Streaming title')).toMatchObject({ bold: true, italic: true, underline: true })
+  })
+
+  it('frames an unclosed code fence while streaming and keeps the rail out of a copy', () => {
+    const rows = streamingLines(streamState('```ts\nconst x = 1'), 60)
+    const texts = textOf(rows)
+    expect(texts.some(line => line.includes('┌─ ts'))).toBe(true)
+    const codeRow = rows.find(row => plain(row.spans).includes('const x = 1'))
+    expect(codeRow).toBeDefined()
+    expect(plain(codeRow?.spans ?? '')).toContain('│ const x = 1')
+    // Gutter + `│ ` rail are decoration: a drag over the row copies the code alone.
+    expect(codeRow?.decor).toBe(cellWidth(BRANCH) + 2)
+    const index = rows.indexOf(codeRow as RenderedLine)
+    expect(copyRow(rows, index)).toBe('const x = 1')
+  })
+
+  it('does not split a fence at an internal blank line', () => {
+    const source = '```\nline one\n\nline two'
+    expect(splitStreamingMarkdown(source)).toEqual({ prefix: '', tail: source })
+    const texts = textOf(streamingLines(streamState(source), 60))
+    // Every body row still carries the rail — the blank line inside the fence is code, not a split.
+    expect(texts.some(line => line.includes('│ line one'))).toBe(true)
+    expect(texts.some(line => line.includes('│ line two'))).toBe(true)
+    expect(texts.some(line => /^ ├─ *$/.test(line) || /^ │  *$/.test(line))).toBe(false)
+  })
+
+  it('splits a settled prefix from the growing tail at a blank line outside a fence', () => {
+    expect(splitStreamingMarkdown('first paragraph\n\nsecond paragraph')).toEqual({
+      prefix: 'first paragraph',
+      tail: 'second paragraph',
+    })
+    // Indented continuations and quote chains stay whole.
+    expect(splitStreamingMarkdown('- item\n\n  continued')).toEqual({ prefix: '', tail: '- item\n\n  continued' })
+    expect(splitStreamingMarkdown('> one\n\n> two')).toEqual({ prefix: '', tail: '> one\n\n> two' })
+    // A closed fence ends the block: the next blank line is a safe boundary again.
+    expect(splitStreamingMarkdown('```\ncode\n```\n\n**after**')).toEqual({
+      prefix: '```\ncode\n```',
+      tail: '**after**',
+    })
+  })
+
+  it('keeps the blank row a one-shot render would have between the prefix and the tail', () => {
+    const rows = streamingLines(streamState('**first** paragraph\n\n*second* paragraph'), 60)
+    expect(rows.length).toBe(3)
+    expect(plain(rows[1]?.spans ?? '').trim()).toBe('│')
+    expect(spanWith(rows[0]?.spans ?? [], 'first')).toMatchObject({ bold: true })
+    expect(spanWith(rows[2]?.spans ?? [], 'second')).toMatchObject({ italic: true })
+    expect(rows[2]?.decor).toBe(cellWidth(' │  '))
+  })
+
+  it('matches the committed render of the completed part of an answer', () => {
+    const document = [
+      '# Heading',
+      '',
+      'A **bold** paragraph with `code`.',
+      '',
+      '- item a',
+      '- item b ',
+      '',
+      'trailing paragraph being written',
+    ].join('\n')
+    // What the transcript will show once this text commits.
+    const committed = textOf(markdownLines(document, 60))
+    const streamed = textOf(streamingMarkdownLines(document, 60))
+    expect(streamed).toEqual(committed)
+  })
+
+  it('keeps the fullscreen row invariant while streaming at every width', () => {
+    const partial = [
+      '# Title with `code` and *emphasis* in it',
+      '',
+      'A paragraph with a [link](https://example.com/very/long/target) that wraps hard.',
+      '',
+      '> quoted **bold** text',
+      '',
+      '| Name | Value |',
+      '| --- | --- |',
+      '| `a | b` | 1 |',
+      '',
+      '```ts',
+      'const value = someFunction(alpha, beta, gamma, delta, epsilon, zeta)',
+    ].join('\n')
+    for (const width of [20, 40, 80]) {
+      // `streamingLines` widens anything under 24 columns, so check the body renderer directly
+      // at the narrow size and the wired-up gutter rows at the column counts the terminal gives.
+      expectRowsFit(streamingMarkdownLines(partial, width), width)
+      const rows = streamingLines(streamState(partial), Math.max(24, width))
+      expectRowsFit(rows, Math.max(24, width))
+      for (const row of rows) for (const span of row.spans) expect(span.text.includes('\n')).toBe(false)
+      // Still a growing tail: nothing was dropped by the split (the code line wraps to `width`).
+      expect(textOf(rows).join('\n')).toContain('const value = some')
+    }
+  })
+})
+
+describe('module wiring', () => {
+  it('re-exports the renderer from lines.ts so existing importers are unchanged', () => {
+    expect(linesMarkdownLines).toBe(markdownLines)
+    expect(linesInlineSpans).toBe(inlineSpans)
+  })
+
+  it('carries strikethrough through the span helpers and into SpanLine', () => {
+    const wrapped = wrapSpans([{ text: 'ab', strikethrough: true }], 4)
+    expect(wrapped[0]?.spans[0]).toMatchObject({ strikethrough: true })
+    const app = readFileSync(fileURLToPath(new URL('../src/ui/App.tsx', import.meta.url)), 'utf8')
+    expect(app).toContain('strikethrough={span.strikethrough === true}')
+  })
+})

@@ -1,0 +1,895 @@
+/**
+ * CommonMark / GFM markdown to styled rows, powered by `marked`'s token stream.
+ *
+ * The renderer is profile-agnostic and pure (no terminal, no Ink, no theme object): it turns
+ * a markdown string into `RenderedLine[]` of `Span`s whose colour names are the palette's
+ * keys. Everything the transcript needs is rendered here — inline emphasis, code spans and
+ * links, headings, blockquotes, nested/task lists, fenced code blocks (with our open-right
+ * frame), GFM tables (with the narrow-terminal vertical fallback), rules and raw HTML.
+ *
+ * Two invariants hold for every emitted row:
+ * - no span ever contains a `\n` (fullscreen renders exactly `viewportHeight` rows);
+ * - `cellWidth(plain(row.spans)) <= width`, so a row can never wrap into a second one.
+ *
+ * `marked`'s lexer is the only markdown parser left; the row grammar (gutters, alignment,
+ * code frames, table padding) is ours, which is why tables are re-split from the raw source
+ * (GFM requires escaping pipes inside code spans, models rarely do, and a pipe inside
+ * `` `x | y` `` must stay in its cell).
+ */
+import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
+import {
+  cellWidth, fitText, mergeSpans, plain, wrapParagraphs, type RenderedLine, type Span,
+} from './lines.js'
+
+// ---- marked: one configured instance, plus the CJK-adjacent strong emphasis fix ------------- //
+
+/**
+ * Scripts whose prose does not space after punctuation. CJK punctuation itself is excluded: a
+ * closer followed by punctuation is already right-flanking per CommonMark, so the built-in
+ * tokenizer closes it.
+ */
+const CJK_AFTER_CLOSER = '[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF]'
+
+/**
+ * `**body<punct>**` glued to the scripts above. The body excludes `*` (triple runs stay with
+ * the built-in tokenizer), line breaks and backticks (code-span straddling).
+ */
+const CJK_STRONG = new RegExp('^\\*\\*([^*\\n`]+?\\p{P})\\*\\*(?=' + CJK_AFTER_CLOSER + ')', 'u')
+
+/**
+ * CommonMark cannot close `**label：**text` in CJK prose: the closing delimiter run must be
+ * right-flanking, and a run preceded by a punctuation mark only qualifies when whitespace or
+ * more punctuation follows. Chinese does not space after punctuation, so the shape models
+ * write for emphasis labels stays literal. This takes over exactly that shape and declines
+ * everything else (so the ASCII `**note:**see` stays literal, as on GitHub).
+ */
+const CJK_EMPHASIS_EXTENSIONS: readonly TokenizerExtension[] = [
+  {
+    name: 'cjkStrong',
+    level: 'inline',
+    start: (source: string): number | undefined => {
+      const index = source.indexOf('**')
+      return index >= 0 ? index : undefined
+    },
+    tokenizer(src: string): Tokens.Strong | undefined {
+      const match = CJK_STRONG.exec(src)
+      if (match === null) return undefined
+      const text = match[1] ?? ''
+      return { type: 'strong', raw: match[0], text, tokens: this.lexer.inlineTokens(text, []) }
+    },
+  },
+]
+
+/**
+ * The shared lexer. `gfm` turns on tables, task lists and `~~strikethrough~~` (marked's `del`
+ * pairs only double tildes, so `~100` stays literal); `breaks: false` keeps a soft line break
+ * a space, the way CommonMark specifies.
+ */
+const marked = new Marked({ gfm: true, breaks: false })
+marked.use({ extensions: [...CJK_EMPHASIS_EXTENSIONS] })
+
+// ---- lexer cache + plain-text fast path ------------------------------------------------------ //
+
+/** Bound on the block-token LRU: entry count and total source characters held. */
+const LEX_CACHE_MAX_ENTRIES = 200
+const LEX_CACHE_MAX_CHARS = 200 * 1024
+/** Sources longer than this are lexed but never cached (a streaming answer would thrash it). */
+const LEX_CACHE_MAX_SOURCE = 20 * 1024
+
+const lexCache = new Map<string, readonly Token[]>()
+let lexCacheChars = 0
+
+/** `marked.lexer` behind a bounded LRU, keyed by source (block tokens do not depend on width). */
+function lexBlocks(source: string): readonly Token[] {
+  if (source.length > LEX_CACHE_MAX_SOURCE) return marked.lexer(source)
+  const hit = lexCache.get(source)
+  if (hit !== undefined) {
+    // Refresh recency: re-insert so the LRU's first key is the oldest.
+    lexCache.delete(source)
+    lexCache.set(source, hit)
+    return hit
+  }
+  const tokens = marked.lexer(source)
+  lexCache.set(source, tokens)
+  lexCacheChars += source.length
+  while (lexCache.size > 1 && (lexCache.size > LEX_CACHE_MAX_ENTRIES || lexCacheChars > LEX_CACHE_MAX_CHARS)) {
+    const oldest = lexCache.keys().next().value
+    if (oldest === undefined) break
+    lexCache.delete(oldest)
+    lexCacheChars -= oldest.length
+  }
+  return tokens
+}
+
+/** Characters that can start a markdown construct; anything else is a plain paragraph. */
+const MARKDOWN_TRIGGER = /[#*`|[>\-_~$\\&]/
+
+/**
+ * Whether a source cannot contain markdown: no syntax characters, no blank line, no numbered
+ * list and no indented code. Plain prose (the common case for a one-line summary) skips
+ * `marked.lexer` entirely.
+ */
+function looksPlain(source: string): boolean {
+  if (MARKDOWN_TRIGGER.test(source)) return false
+  if (source.includes('\n\n')) return false
+  if (/(^|\n)[ \t]*\d+[.)]\s/.test(source)) return false
+  if (/(^|\n)[ \t]{4}\S/.test(source)) return false
+  return true
+}
+
+// ---- HTML entities --------------------------------------------------------------------------- //
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'",
+}
+
+/**
+ * Decode the character references `marked` (or a model writing literal HTML) leaves in text:
+ * `&amp; &lt; &gt; &quot; &#39;` and the numeric forms. Terminal text must never show
+ * `&lt;` where the model wrote `<`, or `&amp;&amp;` where it wrote `&&`. Unknown names are
+ * left alone rather than mangled.
+ */
+function decodeEntities(text: string): string {
+  if (!text.includes('&')) return text
+  return text.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]{1,31});/g, (whole, body: string) => {
+    if (body.startsWith('#')) {
+      const hex = body[1] === 'x' || body[1] === 'X'
+      const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10)
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return whole
+      try {
+        return String.fromCodePoint(code)
+      } catch {
+        return whole
+      }
+    }
+    return NAMED_ENTITIES[body] ?? whole
+  })
+}
+
+// ---- inline rendering ------------------------------------------------------------------------ //
+
+/** The inherited inline style a nested token composes on top of. */
+interface InlineStyle {
+  color?: string
+  bold?: boolean
+  italic?: boolean
+  strikethrough?: boolean
+  underline?: boolean
+}
+
+function inlineToken(src: string): readonly Token[] {
+  if (src.length === 0) return []
+  try {
+    // `Lexer.lexInline` honours the instance's extensions (the CJK strong pass) because it is
+    // handed the instance's own defaults, and it never parses blocks, so a cell or heading
+    // fragment that starts with `- ` or `#` stays inline text.
+    return Lexer.lexInline(src, marked.defaults)
+  } catch {
+    return [{ type: 'text', raw: src, text: src }]
+  }
+}
+
+/** Render a fragment of inline markdown to styled spans. */
+export function inlineSpans(line: string): Span[] {
+  return tokensToSpans(inlineToken(line))
+}
+
+/**
+ * Inline tokens to spans, composing the inherited style down the tree: `**bold**`,
+ * `*italic*`, `~~strike~~`, `` `code` ``, links (accent + underline, with the target in a dim
+ * suffix unless the label already is it), images, escapes, hard breaks and raw HTML.
+ */
+function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle = {}): Span[] {
+  if (tokens === undefined || tokens.length === 0) return []
+  const out: Span[] = []
+  for (const token of tokens) {
+    switch (token.type) {
+      case 'strong':
+      case 'em':
+      case 'del': {
+        const patch: InlineStyle = token.type === 'strong'
+          ? { bold: true }
+          : token.type === 'em' ? { italic: true } : { strikethrough: true }
+        const inner = styleWith(style, patch)
+        const children = (token as Tokens.Strong).tokens
+        if (Array.isArray(children) && children.length > 0) out.push(...tokensToSpans(children, inner))
+        else out.push({ text: decodeEntities((token as Tokens.Strong).text ?? ''), ...inner })
+        break
+      }
+      case 'codespan': {
+        out.push({ text: decodeEntities((token as Tokens.Codespan).text ?? ''), ...styleWith(style, { color: 'code' }) })
+        break
+      }
+      case 'link': {
+        const link = token as Tokens.Link
+        const linkStyle = styleWith(style, { color: 'accent', underline: true })
+        const label: Span[] = Array.isArray(link.tokens) && link.tokens.length > 0
+          ? tokensToSpans(link.tokens, linkStyle)
+          : [{ text: decodeEntities(link.text ?? ''), ...linkStyle }]
+        out.push(...label)
+        const href = link.href ?? ''
+        // An autolink (`<https://x>`, `https://x`, `www.x`) already is its own target, and a
+        // named link whose label is the URL does not need it twice either.
+        if (link.autolink !== true && href.length > 0 && href !== plain(label)) {
+          out.push({ text: ` (${href})`, dim: true })
+        }
+        break
+      }
+      case 'image': {
+        const image = token as Tokens.Image
+        const alt = decodeEntities((image.text ?? '').trim())
+        const label = alt.length > 0 ? alt : (image.href ?? '')
+        out.push({ text: `[image: ${label}]`, ...style, dim: true })
+        break
+      }
+      case 'escape': {
+        out.push({ text: decodeEntities((token as Tokens.Escape).text ?? ''), ...style })
+        break
+      }
+      case 'br': {
+        // A hard break: the newline splits the row inside `wrapParagraphs`. The two trailing
+        // spaces (or backslash) that mark it are markup, not text.
+        const last = out[out.length - 1]
+        if (last !== undefined) last.text = last.text.replace(/[ \t]+$/, '')
+        out.push({ text: '\n' })
+        break
+      }
+      case 'html': {
+        // Raw HTML the model wrote (`<T>`, `<br>`, a stray tag): keep it visible, never drop it.
+        const html = token as Tokens.Tag
+        out.push({ text: html.text ?? token.raw ?? '', ...style })
+        break
+      }
+      case 'checkbox': {
+        const checked = (token as Tokens.Checkbox).checked === true
+        out.push({ text: checked ? '☑ ' : '☐ ', ...style, ...(checked ? { color: 'ok' } : {}) })
+        break
+      }
+      case 'text': {
+        const text = token as Tokens.Text
+        if (Array.isArray(text.tokens) && text.tokens.length > 0) out.push(...tokensToSpans(text.tokens, style))
+        else out.push({ text: decodeEntities(text.text ?? ''), ...style })
+        break
+      }
+      default: {
+        const generic = token as Token & { text?: string; tokens?: Token[] }
+        if (Array.isArray(generic.tokens) && generic.tokens.length > 0) out.push(...tokensToSpans(generic.tokens, style))
+        else if (typeof generic.text === 'string') out.push({ text: decodeEntities(generic.text), ...style })
+        else if (typeof token.raw === 'string' && token.raw.length > 0) out.push({ text: decodeEntities(token.raw), ...style })
+      }
+    }
+  }
+  return mergeSpans(out)
+}
+
+function styleWith(style: InlineStyle, patch: InlineStyle): InlineStyle {
+  return { ...style, ...patch }
+}
+
+/** Drop trailing (and leading) hard breaks so a paragraph never emits an empty last row. */
+function trimEdgeNewlines(spans: Span[]): Span[] {
+  const out = spans.map(span => ({ ...span }))
+  while (out.length > 0) {
+    const last = out[out.length - 1]!
+    const trimmed = last.text.replace(/\n+$/, '')
+    if (trimmed.length === 0) { out.pop(); continue }
+    last.text = trimmed
+    break
+  }
+  while (out.length > 0) {
+    const first = out[0]!
+    const trimmed = first.text.replace(/^\n+/, '')
+    if (trimmed.length === 0) { out.shift(); continue }
+    first.text = trimmed
+    break
+  }
+  return out
+}
+
+/** Inline tokens wrapped to `width`, with hard breaks honoured. */
+function inlineRows(tokens: readonly Token[] | undefined, width: number, style: InlineStyle = {}): RenderedLine[] {
+  const spans = trimEdgeNewlines(tokensToSpans(tokens, style))
+  if (spans.length === 0) return []
+  return wrapParagraphs(spans, width)
+}
+
+// ---- tables ---------------------------------------------------------------------------------- //
+
+type TableAlign = 'left' | 'center' | 'right'
+
+/** Split a Markdown table row on unescaped pipes outside inline code; outer border pipes are dropped. */
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim()
+  const cells: string[] = []
+  let current = ''
+  let inCode = false
+  for (let index = 0; index < trimmed.length; index++) {
+    const ch = trimmed[index] ?? ''
+    if (ch === '\\' && trimmed[index + 1] === '|') { current += '|'; index++; continue }
+    if (ch === '`') { inCode = !inCode; current += ch; continue }
+    if (ch === '|' && !inCode) { cells.push(current.trim()); current = ''; continue }
+    current += ch
+  }
+  cells.push(current.trim())
+  if (trimmed.startsWith('|')) cells.shift()
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) cells.pop()
+  return cells
+}
+
+function tableAlignments(cells: string[]): TableAlign[] | undefined {
+  const aligns: TableAlign[] = []
+  for (const cell of cells) {
+    const value = cell.trim()
+    if (!/^:?-+:?$/.test(value)) return undefined
+    const left = value.startsWith(':')
+    const right = value.endsWith(':')
+    aligns.push(left && right ? 'center' : right ? 'right' : 'left')
+  }
+  return aligns.length > 0 ? aligns : undefined
+}
+
+function padTableSpans(spans: Span[], width: number, align: TableAlign): Span[] {
+  const pad = Math.max(0, width - cellWidth(plain(spans)))
+  if (pad === 0) return spans
+  if (align === 'right') return [{ text: ' '.repeat(pad) }, ...spans]
+  if (align === 'center') {
+    const left = Math.floor(pad / 2)
+    const right = pad - left
+    return [{ text: ' '.repeat(left) }, ...spans, ...(right > 0 ? [{ text: ' '.repeat(right) }] : [])]
+  }
+  return [...spans, { text: ' '.repeat(pad) }]
+}
+
+function tableColumnWidths(header: string[], aligns: TableAlign[], rows: string[][], width: number): number[] | undefined {
+  const columns = header.length
+  const gap = 3 // " │ "
+  const available = width - (columns - 1) * gap
+  if (available < columns * 4) return undefined
+  const natural = new Array<number>(columns).fill(4)
+  const consider = (cells: string[]): void => {
+    for (let column = 0; column < columns; column++) {
+      const cell = cells[column] ?? ''
+      natural[column] = Math.max(natural[column] ?? 4, cellWidth(plain(inlineSpans(cell))))
+    }
+  }
+  consider(header)
+  for (const row of rows) consider(row)
+  const totalNatural = natural.reduce((sum, value) => sum + value, 0)
+  if (totalNatural <= available) return natural
+  // Prefer a readable floor for each column (enough for short words/headers), then share the rest
+  // in proportion to natural widths; fall back to a flat proportional floor for very narrow tables.
+  const preferred = natural.map(value => Math.min(value, 14))
+  const preferredTotal = preferred.reduce((sum, value) => sum + value, 0)
+  let widths: number[]
+  if (preferredTotal <= available) {
+    widths = [...preferred]
+    let remaining = available - preferredTotal
+    const extra = natural.map((value, column) => Math.max(0, value - (widths[column] ?? 0)))
+    const totalExtra = extra.reduce((sum, value) => sum + value, 0)
+    if (totalExtra > 0) {
+      for (let column = 0; column < columns; column++) {
+        const add = Math.floor((extra[column] ?? 0) / totalExtra * remaining)
+        widths[column] = (widths[column] ?? 0) + add
+        remaining -= add
+      }
+      while (remaining > 0) {
+        let pick = -1
+        let best = 0
+        for (let column = 0; column < columns; column++) {
+          const capacity = (natural[column] ?? 0) - (widths[column] ?? 0)
+          if (capacity > best) { best = capacity; pick = column }
+        }
+        if (pick < 0) break
+        widths[pick] = (widths[pick] ?? 0) + 1
+        remaining--
+      }
+    }
+  } else {
+    widths = natural.map(value => Math.max(4, Math.floor(value / totalNatural * available)))
+  }
+  let total = widths.reduce((sum, value) => sum + value, 0)
+  while (total > available) {
+    let widest = -1
+    let size = 4
+    for (let column = 0; column < columns; column++) {
+      if ((widths[column] ?? 0) > size) { size = widths[column] ?? 0; widest = column }
+    }
+    if (widest < 0) break
+    widths[widest] = (widths[widest] ?? 4) - 1
+    total--
+  }
+  return total <= available ? widths : undefined
+}
+
+/** Word-aware wrapping for table cells; only over-long single words break by character. */
+function wrapTableSpans(spans: Span[], width: number): RenderedLine[] {
+  const words: Span[][] = []
+  let word: Span[] = []
+  for (const span of spans) {
+    for (const ch of span.text) {
+      if (/\s/.test(ch)) {
+        if (word.length > 0) { words.push(mergeSpans(word)); word = [] }
+      } else {
+        word.push({ ...span, text: ch })
+      }
+    }
+  }
+  if (word.length > 0) words.push(mergeSpans(word))
+  if (words.length === 0) return [{ spans: [] }]
+  const lines: Span[][] = []
+  let line: Span[] = []
+  let used = 0
+  const flush = (): void => { if (used > 0 || line.length > 0) { lines.push(mergeSpans(line)); line = []; used = 0 } }
+  for (const current of words) {
+    const length = cellWidth(plain(current))
+    if (length > width) {
+      flush()
+      const pieces = wrapParagraphs(current, width).map(rendered => rendered.spans)
+      for (let index = 0; index < pieces.length - 1; index++) lines.push(mergeSpans(pieces[index] ?? []))
+      const last = pieces[pieces.length - 1] ?? []
+      line = [...last]
+      used = cellWidth(plain(last))
+    } else if (used === 0) {
+      line.push(...current)
+      used = length
+    } else if (used + 1 + length <= width) {
+      line.push({ text: ' ' }, ...current)
+      used += 1 + length
+    } else {
+      flush()
+      line.push(...current)
+      used = length
+    }
+  }
+  flush()
+  return (lines.length === 0 ? [[]] : lines).map(spans => ({ spans }))
+}
+
+function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: string[][], width: number): RenderedLine[] | undefined {
+  const columns = header.length
+  const rows = bodyRows.map(row => Array.from({ length: columns }, (_, column) => row[column] ?? ''))
+  const widths = tableColumnWidths(header, aligns, rows, width)
+  if (widths === undefined) return undefined
+  const out: RenderedLine[] = []
+  const emitRow = (cells: string[], bold: boolean): void => {
+    const wrapped = cells.map((cell, column) => {
+      const spans = inlineSpans(cell)
+      const styled = bold ? spans.map(span => ({ ...span, bold: true })) : spans
+      const lines = wrapTableSpans(styled, widths[column] ?? 4)
+      return lines.length === 0 ? [{ spans: [] }] : lines
+    })
+    const height = Math.max(1, ...wrapped.map(lines => lines.length))
+    for (let line = 0; line < height; line++) {
+      const spans: Span[] = []
+      for (let column = 0; column < columns; column++) {
+        if (column > 0) spans.push({ text: ' │ ', color: 'rule' })
+        const cellLine = wrapped[column]?.[line]
+        spans.push(...padTableSpans(cellLine?.spans ?? [], widths[column] ?? 4, aligns[column] ?? 'left'))
+      }
+      out.push({ spans: mergeSpans(spans) })
+    }
+  }
+  emitRow(header, true)
+  const rule: string[] = []
+  for (let column = 0; column < columns; column++) {
+    if (column > 0) rule.push('─┼─')
+    rule.push('─'.repeat(widths[column] ?? 4))
+  }
+  out.push({ spans: [{ text: rule.join(''), color: 'rule' }] })
+  for (const row of rows) emitRow(row, false)
+  return out
+}
+
+/**
+ * A table too wide for its columns rendered vertically instead of as a table: each body
+ * row becomes `Header: value` pairs, the value wrapped with a hanging indent, separated
+ * by a short rule. Every row is word-wrapped inside `width`, so nothing overflows or
+ * carries an embedded newline.
+ */
+function verticalTableLines(header: string[], bodyRows: string[][], width: number): RenderedLine[] {
+  const columns = header.length
+  const out: RenderedLine[] = []
+  const rule = '─'.repeat(Math.max(1, Math.min(width, 32)))
+  const labelCap = Math.max(4, Math.min(16, Math.floor(width / 3)))
+  bodyRows.forEach((raw, rowIndex) => {
+    if (rowIndex > 0) out.push({ spans: [{ text: rule, color: 'rule', dim: true }], decor: cellWidth(rule) })
+    for (let column = 0; column < columns; column++) {
+      const name = (header[column] ?? '').trim() || `Column ${column + 1}`
+      const label = fitText(`${name}: `, labelCap)
+      const labelWidth = cellWidth(label)
+      const valueWidth = Math.max(4, width - labelWidth)
+      const wrapped = wrapTableSpans(inlineSpans(raw[column] ?? ''), valueWidth)
+      wrapped.forEach((line, lineIndex) => {
+        if (lineIndex === 0) {
+          out.push({ spans: mergeSpans([{ text: label, bold: true }, ...line.spans]) })
+        } else {
+          // The hanging indent is decoration, so a copy over the row reads as one value.
+          out.push({
+            spans: mergeSpans([{ text: ' '.repeat(labelWidth) }, ...line.spans]),
+            decor: labelWidth,
+            softWrap: true,
+          })
+        }
+      })
+    }
+  })
+  return out
+}
+
+/**
+ * A table as (header, alignments, body rows) of raw cell source. The raw source is re-split
+ * with our own splitter so a pipe inside `` `inline code` `` stays inside its cell (GFM's
+ * tokenizer splits there); when the raw text no longer looks like a table, marked's own
+ * cells are the fallback.
+ */
+function tableFromToken(token: Tokens.Table): { header: string[]; aligns: TableAlign[]; rows: string[][] } {
+  const lines = token.raw.replace(/\n$/, '').split('\n')
+  const headerRaw = lines[0]
+  const delimiterRaw = lines[1]
+  if (headerRaw !== undefined && delimiterRaw !== undefined) {
+    const header = splitTableRow(headerRaw)
+    const delimiter = splitTableRow(delimiterRaw)
+    const aligns = header.length > 0 && delimiter.length === header.length ? tableAlignments(delimiter) : undefined
+    if (aligns !== undefined) {
+      const rows: string[][] = []
+      for (let index = 2; index < lines.length; index++) {
+        const line = lines[index] ?? ''
+        if (line.trim().length === 0) continue
+        rows.push(splitTableRow(line))
+      }
+      return { header, aligns, rows }
+    }
+  }
+  return {
+    header: token.header.map(cell => cell.text),
+    aligns: token.align.map(align => align ?? 'left'),
+    rows: token.rows.map(row => row.map(cell => cell.text)),
+  }
+}
+
+// ---- code blocks ----------------------------------------------------------------------------- //
+
+/** Narrowest terminal that still fits a `┌─ lang ──` code frame with a readable arm. */
+const CODE_FRAME_MIN_WIDTH = 16
+/** The frame's rule stops here on a wide terminal instead of running the whole way across. */
+const CODE_FRAME_MAX_WIDTH = 64
+
+/**
+ * A code block's open-right frame: `┌─ lang ──────` in the rule colour, filled to the
+ * narrower of the terminal and 64 cells. The whole row is decoration (`decor` = its
+ * width), so copying a block yields the code alone.
+ */
+function codeFrameHeader(lang: string, width: number): RenderedLine[] {
+  const label = lang.trim().length > 0 ? lang.trim() : 'code'
+  const span = Math.max(4, Math.min(width, CODE_FRAME_MAX_WIDTH))
+  const head = fitText(`┌─ ${label} `, span)
+  const text = head + '─'.repeat(Math.max(0, span - cellWidth(head)))
+  return [{ spans: [{ text, color: 'rule', dim: true }], decor: cellWidth(text) }]
+}
+
+/** Fence languages whose body is plain text (coloured `code`) rather than a typed language. */
+const PLAIN_FENCE_LANGS = new Set(['', 'text', 'default', 'plaintext'])
+
+/**
+ * The spans of one code-block line: the seam a syntax highlighter plugs into (a typed fence
+ * keeps the terminal's default colour; a plaintext one is painted `code`). Nothing here
+ * touches the frame or the rail.
+ */
+function codeLineSpans(line: string, plainCode: boolean): Span[] {
+  return [{ text: line, ...(plainCode ? { color: 'code' } : {}) }]
+}
+
+/** Fenced and indented code blocks behind the open-right frame (plain wrap below 16 cells). */
+function renderCodeBlock(token: Tokens.Code, width: number): RenderedLine[] {
+  const lang = (token.lang ?? '').trim()
+  const framed = width >= CODE_FRAME_MIN_WIDTH
+  const plainCode = PLAIN_FENCE_LANGS.has(lang.toLowerCase())
+  const out: RenderedLine[] = []
+  if (framed) out.push(...codeFrameHeader(lang, width))
+  const body = token.text.length > 0 ? token.text.split('\n') : []
+  for (const raw of body) {
+    if (!framed) {
+      // Below the frame's minimum width the rail would leave no room for the code itself.
+      out.push(...wrapParagraphs([{ text: raw.length === 0 ? ' ' : raw, ...(plainCode ? { color: 'code' } : {}) }], width))
+      continue
+    }
+    // The `│ ` rail is decoration (decor 2): a drag-copy over the block yields pure code,
+    // and an empty line inside the fence still shows the rail.
+    const wrapped = raw.length === 0
+      ? [{ spans: [] as Span[] }]
+      : wrapParagraphs(codeLineSpans(raw, plainCode), Math.max(4, width - 2))
+    for (const row of wrapped) {
+      out.push({
+        spans: mergeSpans([{ text: '│ ', color: 'rule' }, ...row.spans]),
+        decor: 2,
+        ...(row.softWrap === true ? { softWrap: true } : {}),
+      })
+    }
+  }
+  return out
+}
+
+// ---- block prefixes (list indents, quote bars) ----------------------------------------------- //
+
+/** What is printed before every row of a block: its span text and width (all decoration). */
+interface Prefix {
+  spans: Span[]
+  width: number
+}
+
+/** The blockquote rail: two cells of left-quarter block, decoration for a drag-copy. */
+const QUOTE_BAR = '▎ '
+const QUOTE_BAR_WIDTH = 2
+
+/** Print `prefix` before every row, folding its width into the row's `decor`. */
+function applyPrefix(rows: RenderedLine[], prefix: Prefix): RenderedLine[] {
+  if (prefix.width === 0) return rows
+  return rows.map(row => ({
+    spans: mergeSpans([...prefix.spans.map(span => ({ ...span })), ...row.spans]),
+    decor: prefix.width + (row.decor ?? 0),
+    ...(row.softWrap === true ? { softWrap: true } : {}),
+  }))
+}
+
+// ---- block rendering ------------------------------------------------------------------------- //
+
+/** Render each block in `tokens` at `width` and append its rows to `out`. */
+function renderBlocks(tokens: readonly Token[], width: number, quoteDepth: number, out: RenderedLine[]): void {
+  for (const token of tokens) {
+    for (const row of renderBlock(token, width, quoteDepth)) out.push(row)
+  }
+}
+
+function listMarker(list: Tokens.List, item: Tokens.ListItem, ordinal: number): { spans: Span[]; width: number } {
+  if (item.task === true) {
+    const checked = item.checked === true
+    const text = checked ? '☑ ' : '☐ '
+    return { spans: [{ text, ...(checked ? { color: 'ok' } : {}) }], width: cellWidth(text) }
+  }
+  const text = list.ordered ? `${ordinal}. ` : '- '
+  return { spans: [{ text }], width: cellWidth(text) }
+}
+
+/**
+ * A list: bullets (`- `), ordered numbers (honouring the list's start), and GFM task-list
+ * checkboxes (`☐ ` / `☑ `). Each item's body hangs off its marker — the marker's width is
+ * decoration, so a copy over the list yields its text alone — and nested blocks (a sublist,
+ * a paragraph, a code fence, a quote) indent under it.
+ */
+function renderList(token: Tokens.List, width: number): RenderedLine[] {
+  const out: RenderedLine[] = []
+  const start = typeof token.start === 'number' && Number.isFinite(token.start) ? token.start : 1
+  token.items.forEach((item, index) => {
+    const marker = listMarker(token, item, start + index)
+    // marked puts a `checkbox` token first inside a task item; the marker above replaces it.
+    const children = item.tokens.filter(child => child.type !== 'checkbox')
+    const rows: RenderedLine[] = []
+    renderBlocks(children, Math.max(4, width - marker.width), 0, rows)
+    const kept = trimBlankRows(rows)
+    if (kept.length === 0) {
+      out.push({ spans: mergeSpans(marker.spans.map(span => ({ ...span }))) })
+      return
+    }
+    kept.forEach((row, rowIndex) => {
+      const lead = rowIndex === 0 ? marker.spans : [{ text: ' '.repeat(marker.width) }]
+      out.push({
+        spans: mergeSpans([...lead.map(span => ({ ...span })), ...row.spans]),
+        decor: marker.width + (row.decor ?? 0),
+        ...(row.softWrap === true ? { softWrap: true } : {}),
+      })
+    })
+  })
+  return out
+}
+
+function renderBlockquote(token: Tokens.Blockquote, width: number, quoteDepth: number): RenderedLine[] {
+  const depth = quoteDepth + 1
+  const inner: RenderedLine[] = []
+  renderBlocks(token.tokens, Math.max(4, width - QUOTE_BAR_WIDTH), depth, inner)
+  // Quoted prose reads as quoted prose: italic throughout, dimmed only in deeper nesting, so
+  // inline code and bold inside the quote keep their own styling.
+  const styled = inner.map(row => ({
+    ...row,
+    spans: row.spans.map(span => ({ ...span, italic: true, ...(depth > 1 ? { dim: true } : {}) })),
+  }))
+  return applyPrefix(styled, {
+    spans: [{ text: QUOTE_BAR, color: 'rule', ...(depth > 1 ? { dim: true } : {}) }],
+    width: QUOTE_BAR_WIDTH,
+  })
+}
+
+function renderBlock(token: Token, width: number, quoteDepth: number): RenderedLine[] {
+  switch (token.type) {
+    case 'space':
+      return [{ spans: [] }]
+    case 'paragraph':
+      return inlineRows((token as Tokens.Paragraph).tokens, width)
+    case 'heading': {
+      const heading = token as Tokens.Heading
+      const style: InlineStyle = { bold: true, ...(heading.depth === 1 ? { italic: true, underline: true } : {}) }
+      return inlineRows(heading.tokens, width, style)
+    }
+    case 'blockquote':
+      return renderBlockquote(token as Tokens.Blockquote, width, quoteDepth)
+    case 'list':
+      return renderList(token as Tokens.List, width)
+    case 'code':
+      return renderCodeBlock(token as Tokens.Code, width)
+    case 'table': {
+      const table = tableFromToken(token as Tokens.Table)
+      // Too narrow for the columns: fall back to a vertical key/value list rather than
+      // spilling raw `| a | b |` rows across the transcript.
+      return markdownTableLines(table.header, table.aligns, table.rows, width)
+        ?? verticalTableLines(table.header, table.rows, width)
+    }
+    case 'hr': {
+      const rule = '─'.repeat(Math.max(3, Math.min(width, 24)))
+      return [{ spans: [{ text: rule, color: 'rule' }], decor: cellWidth(rule) }]
+    }
+    case 'html': {
+      // A raw HTML block the model wrote: show it as text rather than silently dropping it.
+      const raw = ((token as Tokens.HTML).text ?? token.raw ?? '').replace(/\n$/, '')
+      return raw.length === 0 ? [] : wrapParagraphs([{ text: raw }], width)
+    }
+    case 'def':
+      return []
+    case 'checkbox':
+      return []
+    case 'text': {
+      // A block-level text token (a tight list item, a task-list line): its `tokens` hold the
+      // inline run, and an older/flatter one only carries `text`.
+      const text = token as Tokens.Text
+      if (Array.isArray(text.tokens) && text.tokens.length > 0) return inlineRows(text.tokens, width)
+      const raw = text.text ?? ''
+      return raw.trim().length === 0 ? [] : wrapParagraphs([{ text: decodeEntities(raw) }], width)
+    }
+    default: {
+      const generic = token as Token & { text?: string; tokens?: Token[] }
+      if (Array.isArray(generic.tokens) && generic.tokens.length > 0) return inlineRows(generic.tokens, width)
+      const raw = (typeof generic.text === 'string' ? generic.text : undefined) ?? token.raw ?? ''
+      return raw.trim().length === 0 ? [] : wrapParagraphs([{ text: decodeEntities(raw) }], width)
+    }
+  }
+}
+
+/**
+ * Last line of defence for the fullscreen row invariant: a row still wider than the terminal
+ * (a deeply nested quote whose bars outgrow the width, an unbreakable run of wide chars) is
+ * cut to the cell width instead of being allowed to wrap into a second screen row. The cut is
+ * span-aware, so the surviving text keeps its styling.
+ */
+function fitRow(row: RenderedLine, width: number): RenderedLine {
+  const spans: Span[] = []
+  let used = 0
+  for (const span of row.spans) {
+    let text = ''
+    for (const ch of span.text) {
+      const chWidth = cellWidth(ch)
+      if (used + chWidth > width) break
+      text += ch
+      used += chWidth
+    }
+    if (text.length > 0) spans.push({ ...span, text })
+    if (used >= width) break
+  }
+  const kept = mergeSpans(spans)
+  return {
+    ...row,
+    spans: kept,
+    ...(row.decor === undefined ? {} : { decor: Math.min(row.decor, used) }),
+  }
+}
+
+/** Drop leading and trailing blank rows (blocks emit spacing, the transcript does not need its edges). */
+function trimBlankRows(rows: RenderedLine[]): RenderedLine[] {
+  let start = 0
+  let end = rows.length
+  const blank = (row: RenderedLine | undefined): boolean => row === undefined || plain(row.spans).trim().length === 0
+  while (start < end && blank(rows[start])) start++
+  while (end > start && blank(rows[end - 1])) end--
+  return rows.slice(start, end)
+}
+
+/** Options for {@link markdownLines}. */
+export interface MarkdownOptions {
+  /** Set false while streaming: a growing tail would only churn the lexer cache. Default true. */
+  cache?: boolean
+}
+
+/**
+ * Markdown to styled rows, each strictly one terminal row (`!text.includes('\n')`,
+ * `cellWidth <= width`). Plain prose takes a fast path that skips the parser entirely.
+ */
+export function markdownLines(text: string, width: number, options: MarkdownOptions = {}): RenderedLine[] {
+  const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
+  const source = text.replace(/\r\n?/g, '\n')
+  if (source.trim().length === 0) return []
+  if (looksPlain(source)) {
+    // Plain prose still honours a hard break's two trailing spaces: they are markup, not text
+    // (there is no fenced code here, so trimming them cannot alter code).
+    const plainText = source.replace(/[ \t]+\n/g, '\n').replace(/[ \t]+$/, '')
+    return trimBlankRows(wrapParagraphs([{ text: plainText }], w))
+  }
+  const tokens = options.cache === false ? marked.lexer(source) : lexBlocks(source)
+  const out: RenderedLine[] = []
+  renderBlocks(tokens, w, 0, out)
+  return trimBlankRows(out).map(row => (cellWidth(plain(row.spans)) <= w ? row : fitRow(row, w)))
+}
+
+// ---- streaming ------------------------------------------------------------------------------ //
+
+/** A fence opener/closer: up to three leading spaces, then three or more backticks or tildes. */
+const FENCE_MARK = /^ {0,3}(`{3,}|~{3,})/
+
+/** Why a blank line is not a safe streaming boundary: the next block continues the current one. */
+const INDENTED_LINE = /^[ \t]/
+const QUOTE_LINE = /^ {0,3}>/
+
+/**
+ * Where a still-streaming answer can be cut in two without changing how either half renders:
+ * `prefix` is everything before the last blank line that sits outside a fenced code block,
+ * `tail` is what is still growing. The prefix is stable from token to token, so its lexer
+ * cache entry hits and only the tail is re-lexed; the tail is never cached (it would thrash).
+ *
+ * Only blank lines are candidates, because those are where a block token really ends: a cut
+ * mid-paragraph, mid-fence, mid-table or before an indented continuation would change the
+ * parse. A blank line inside a quote chain stays with the quote (both sides carry `>`), and a
+ * blank line followed by indented text (a nested list paragraph, an indented code block) is
+ * left to the tail.
+ */
+export function splitStreamingMarkdown(source: string): { prefix: string; tail: string } {
+  const lines = source.split('\n')
+  let fence: string | undefined
+  let splitAt = -1
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const mark = FENCE_MARK.exec(line)
+    if (mark !== null) {
+      const marker = mark[1] ?? ''
+      if (fence === undefined) {
+        fence = marker
+      } else if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+        fence = undefined
+      }
+      continue
+    }
+    if (fence !== undefined || line.trim().length > 0) continue
+    // A blank line outside a fence. Find the block that follows it.
+    let next = index + 1
+    while (next < lines.length && (lines[next] ?? '').trim().length === 0) next += 1
+    if (next >= lines.length) continue
+    const following = lines[next] ?? ''
+    if (INDENTED_LINE.test(following)) continue
+    let previous = index - 1
+    while (previous >= 0 && (lines[previous] ?? '').trim().length === 0) previous -= 1
+    if (previous >= 0 && QUOTE_LINE.test(lines[previous] ?? '') && QUOTE_LINE.test(following)) continue
+    splitAt = next
+  }
+  if (splitAt <= 0) return { prefix: '', tail: source }
+  // The blank line that marks the boundary belongs to neither side: each render trims its own
+  // edge blanks, and the join puts one blank row back.
+  return {
+    prefix: lines.slice(0, splitAt).join('\n').replace(/\n+$/, ''),
+    tail: lines.slice(splitAt).join('\n').replace(/^\n+/, ''),
+  }
+}
+
+/**
+ * Markdown for an answer that is still being written. The completed prefix renders through the
+ * ordinary cached path and the growing tail re-lexes uncached, with the blank row that a
+ * single-shot render would have put between the two blocks put back in.
+ */
+export function streamingMarkdownLines(text: string, width: number): RenderedLine[] {
+  const source = text.replace(/\r\n?/g, '\n')
+  if (source.trim().length === 0) return []
+  const { prefix, tail } = splitStreamingMarkdown(source)
+  const rows: RenderedLine[] = []
+  if (prefix.trim().length > 0) rows.push(...markdownLines(prefix, width))
+  if (tail.trim().length > 0) {
+    const tailRows = markdownLines(tail, width, { cache: false })
+    // The split was taken at a blank line, so a one-shot render would have a blank row there.
+    if (rows.length > 0 && tailRows.length > 0) rows.push({ spans: [] })
+    rows.push(...tailRows)
+  }
+  return rows
+}

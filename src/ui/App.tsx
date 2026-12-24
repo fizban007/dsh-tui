@@ -48,6 +48,7 @@ function SpanLine({ line, palette }: { line: RenderedLine; palette: Palette }): 
           italic={span.italic === true}
           underline={span.underline === true}
           inverse={span.inverse === true}
+          strikethrough={span.strikethrough === true}
         >
           {span.text}
         </Text>
