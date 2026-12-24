@@ -148,6 +148,15 @@ thread registers only `scout`, `audit`, and `modify`:
   `dsh-tui` shows the approval modal with **Allow once**, **Allow for session**
   (via the bridge's `flare/allow-session` method, which grants the session in
   the flare service), and **Reject**.
+  DSH's approval service throws `approval.request() outside an open turn` — its
+  `approval/asked` + `approval/decided` audit pair must sit inside a turn — so a
+  flagged `/btw` action (which runs with no turn open) used to fail closed. The
+  authorizer now reads `ctx.get('agents').turnBoundaryOf(session)`; when
+  `openTurnStartSeq === null` the screened action is allowed instead of prompted
+  (screening still runs), and a profile without an `agents` service keeps
+  failing closed. The authorizer's `signal` is also passed into
+  `approval.request`, so a pending modal is withdrawn on Esc or a `/btw` cancel
+  rather than leaving the worker blocked.
 - Worker progress events (`onProgress` → `dsh-tui/worker-progress`) are `start`,
   `round`, `tool` (name + argument summary), `output` (throttled shell stdout),
   `nudge`, and — new — `reasoning` / `text`: the worker's own streaming prose,

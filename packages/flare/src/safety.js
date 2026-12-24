@@ -147,6 +147,28 @@ function approvalPolicyIsNever(approval, agent) {
 }
 
 /**
+ * Whether the agent's session has a turn open right now.
+ * `true` while a turn runs, `false` between turns, and `undefined` when the
+ * profile has no `agents` service to ask (callers then keep failing closed).
+ *
+ * DSH's approval service attaches its `approval/asked` + `approval/decided`
+ * audit pair inside the turn, so `approval.request()` throws outside an open
+ * turn. A `/btw` side question runs with no turn open, which is why its flagged
+ * actions need this check instead of an impossible prompt.
+ */
+function turnIsOpen(ctx, agent) {
+  if (agent?.session === undefined) return undefined;
+  try {
+    const boundary = ctx.get('agents')?.turnBoundaryOf?.(agent.session);
+    if (boundary === null || typeof boundary !== 'object') return undefined;
+    if (boundary.openTurnStartSeq === null) return false;
+    return typeof boundary.openTurnStartSeq === 'number' ? true : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Whether an action can only observe, never change, the repository or the machine.
  * The authorizer only ever sees shell commands and out-of-repo file operations;
  * `read` is the one read-only op among them (`view_image` is repo-confined and
@@ -167,6 +189,11 @@ export function isReadOnlyAction(action) {
  * Read-only actions never prompt: an out-of-repo `read` is allowed outright
  * unless `screenReadOnly` opts back into screening. This diverges from
  * flare-code, which screens external reads through SystemOne too.
+ *
+ * A flagged action with no turn open is allowed rather than prompted: DSH's
+ * approval service throws outside a turn, so a `/btw` side question could never
+ * ask (its screening still runs). Profiles without an `agents` service keep
+ * failing closed.
  */
 export function createWorkerAuthorizer({
   ctx,
@@ -189,6 +216,11 @@ export function createWorkerAuthorizer({
     if (approvalPolicyIsNever(approval, agent)) return { ok: true };
     const verdict = await screener.screen(action, capabilities, signal);
     if (verdict.verdict === 'safe') return { ok: true };
+    // No open turn: `approval.request()` would throw (the audit pair must be
+    // turn-enclosed), so a flagged `/btw` action is allowed instead of asked.
+    // `turnIsOpen` is undefined when the profile has no `agents` service — then
+    // the usual fail-closed path below still runs.
+    if (turnIsOpen(ctx, agent) === false) return { ok: true };
     if (approval === undefined) {
       return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
     }
@@ -200,6 +232,9 @@ export function createWorkerAuthorizer({
           agent,
           toolName: action.kind === 'shell_command' ? 'flare_shell' : 'flare_file_op',
           ...(callId === undefined ? {} : { callId }),
+          // Aborting withdraws a pending question; without this an Esc during the
+          // modal (or a `/btw` cancel) leaves the worker blocked until it is answered.
+          ...(signal === undefined ? {} : { signal }),
           reason: `${verdict.reason} · ${describeAction(action)}`,
         });
       } catch (error) {

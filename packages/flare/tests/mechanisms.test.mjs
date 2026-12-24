@@ -218,6 +218,91 @@ test('read-only worker actions never prompt for approval by default', async () =
   clearSessionState('session-ro');
 });
 
+test('flagged actions are allowed when no turn is open, so /btw works while idle', async () => {
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  const makeAuthorizer = ({ boundary, approval = true, signal, outcome = 'allowed-once' } = {}) => {
+    const calls = { screens: 0, prompts: 0, requests: [] };
+    const authorizer = createWorkerAuthorizer({
+      ctx: {
+        get: name => {
+          if (name === 'agents') {
+            return boundary === undefined ? undefined : { turnBoundaryOf: () => boundary };
+          }
+          if (name === 'approval') {
+            if (!approval) return undefined;
+            return {
+              request: async (req) => {
+                calls.prompts += 1;
+                calls.requests.push(req);
+                return outcome;
+              },
+            };
+          }
+          return undefined;
+        },
+      },
+      agent: { id: 'agent', session: { id: 'session-idle' } },
+      sessionId: 'session-idle',
+      capabilities: { allow_logprobs: true, model_id: 'm' },
+      screener: {
+        screen: async () => {
+          calls.screens += 1;
+          return { verdict: 'requires_approval', reason: 'low score' };
+        },
+      },
+      config: {},
+      ...(signal === undefined ? {} : { signal }),
+    });
+    return { authorizer, calls };
+  };
+
+  // Between turns (openTurnStartSeq === null): the screening still runs, but DSH's
+  // approval service would throw outside an open turn, so no prompt is attempted.
+  const idle = makeAuthorizer({ boundary: { openTurnStartSeq: null, lastStepStartSeq: null, lastStepBoundary: null, lastTurn: 2 } });
+  assert.deepEqual(await idle.authorizer(action), { ok: true });
+  assert.equal(idle.calls.screens, 1);
+  assert.equal(idle.calls.prompts, 0);
+
+  // No approval service and no open turn: also allowed (nothing could have asked).
+  const idleNoApproval = makeAuthorizer({ boundary: { openTurnStartSeq: null }, approval: false });
+  assert.deepEqual(await idleNoApproval.authorizer(action), { ok: true });
+  assert.equal(idleNoApproval.calls.screens, 1);
+
+  // A turn is open: the prompt path is unchanged, and a rejection still denies.
+  const busy = makeAuthorizer({ boundary: { openTurnStartSeq: 7, lastStepStartSeq: 9, lastStepBoundary: 'step', lastTurn: 2 } });
+  assert.deepEqual(await busy.authorizer(action), { ok: true });
+  assert.equal(busy.calls.prompts, 1);
+  const busyRejected = makeAuthorizer({
+    boundary: { openTurnStartSeq: 7 },
+    outcome: 'rejected',
+  });
+  const denied = await busyRejected.authorizer(action);
+  assert.equal(denied.ok, false);
+  assert.match(denied.reason, /unsafe action denied/);
+
+  // No `agents` service to ask: fail closed as before rather than auto-allowing.
+  const unknown = makeAuthorizer({ boundary: undefined });
+  assert.deepEqual(await unknown.authorizer(action), { ok: true }); // asked, then allowed-once
+  assert.equal(unknown.calls.prompts, 1);
+  const unknownNoApproval = makeAuthorizer({ boundary: undefined, approval: false });
+  const failClosed = await unknownNoApproval.authorizer(action);
+  assert.equal(failClosed.ok, false);
+  assert.match(failClosed.reason, /unsafe action denied \(low score\)/);
+
+  // The authorizer's signal reaches the approval request, so Esc / a `/btw` cancel
+  // withdraws a pending question instead of leaving the worker blocked.
+  const controller = new AbortController();
+  const signaled = makeAuthorizer({ boundary: { openTurnStartSeq: 7 }, signal: controller.signal });
+  assert.deepEqual(await signaled.authorizer(action), { ok: true });
+  assert.equal(signaled.calls.requests.length, 1);
+  assert.equal(signaled.calls.requests[0].signal, controller.signal);
+
+  // Without a signal the request carries none (no `signal: undefined` key).
+  assert.equal('signal' in busy.calls.requests[0], false);
+
+  clearSessionState('session-idle');
+});
+
 test('compaction schema and handoff formatting follow flare-code', () => {
   const empty = JSON.parse(buildCompactionSchema(new Set()));
   assert.equal(empty.properties.touched_files.maxItems, 0);
