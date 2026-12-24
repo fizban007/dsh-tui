@@ -1069,35 +1069,145 @@ function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): Rendered
   return out
 }
 
-export function buildLogLines(state: SessionState, width: number, expanded: boolean, palette: Palette, folds: FoldOverrides = {}): RenderedLine[] {
-  const w = Math.max(24, width)
-  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
-  const out: RenderedLine[] = []
-  const items = state.items
-  const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
-  for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
-  const consumed = new Set<number>()
-  const st = { printed: false, inTurn: false, inReply: false }
+/** The cursor state a render threads from one item to the next. */
+interface RenderState {
+  printed: boolean
+  inTurn: boolean
+  inReply: boolean
+  silentTurn: boolean
+}
+
+/** Where a rendered `turn-end` falls in the output, so the prefix it closes can be cached. */
+interface RenderBoundary {
+  index: number
+  /** Line count at the boundary; filled in when the render reaches that item. */
+  lineCount: number | undefined
+  printed: boolean
+  consumed: Set<number>
+}
+
+/** One finalized run of transcript items: everything up to and including a `turn-end`. */
+interface LogPrefixBlock {
+  items: Item[]
+  lines: RenderedLine[]
+  consumed: Set<number>
+  printed: boolean
+}
+
+/**
+ * Memo for {@link buildLogLines}. `App` keeps one per mount and hands it in on every
+ * frame, which is what keeps a long transcript interactive: the 50 ms activity tick
+ * changes nothing but the clock, so the whole render is reused on an identity check,
+ * and an item that arrives only re-renders from the last completed `turn-end` on.
+ * Every entry is invalidated when the width, the folding or the palette changes.
+ */
+export interface LogRenderCache {
+  /** Width the cached lines were wrapped to (NaN before the first render). */
+  width: number
+  expanded: boolean
+  thinking: SessionState['thinking']
+  /** Live worker progress feeds the running lanes, so it is part of the key too. */
+  workerProgress: SessionState['workerProgress']
+  palette: Palette | undefined
+  reasoning: ReadonlyMap<number, boolean> | undefined
+  tools: ReadonlyMap<string, boolean> | undefined
+  turns: ReadonlyMap<number, boolean> | undefined
+  /** The transcript the cached lines were rendered from (identity check). */
+  items: Item[] | undefined
+  lines: RenderedLine[] | undefined
+  /** The finalized prefix: items up to the last `turn-end` and the rows they produced. */
+  prefix: LogPrefixBlock | undefined
+}
+
+/** A fresh, cold cache for {@link buildLogLines}. */
+export function createLogRenderCache(): LogRenderCache {
+  return {
+    width: Number.NaN,
+    expanded: false,
+    thinking: 'titles',
+    workerProgress: undefined,
+    palette: undefined,
+    reasoning: undefined,
+    tools: undefined,
+    turns: undefined,
+    items: undefined,
+    lines: undefined,
+    prefix: undefined,
+  }
+}
+
+/** Whether the cache was built for this width, folding and palette. */
+function renderKeyMatches(
+  cache: LogRenderCache,
+  width: number,
+  expanded: boolean,
+  state: SessionState,
+  palette: Palette,
+  folds: FoldOverrides,
+): boolean {
+  return cache.width === width
+    && cache.expanded === expanded
+    && cache.thinking === state.thinking
+    && cache.workerProgress === state.workerProgress
+    && cache.palette === palette
+    && cache.reasoning === folds.reasoning
+    && cache.tools === folds.tools
+    && cache.turns === folds.turns
+}
+
+/** Index of the last completed turn, or -1 when the transcript has no receipt yet. */
+function lastTurnEndIndex(items: Item[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index]?.kind === 'turn-end') return index
+  }
+  return -1
+}
+
+/**
+ * Render `items[start..]` into `out`, continuing the cursor `st` and the consumed-id
+ * set — the same grammar as before, split out so a cached prefix can stop and the
+ * render resume at the next item.
+ */
+function renderLogItems(
+  items: Item[],
+  results: Map<string, Extract<Item, { kind: 'tool-result' }>>,
+  state: SessionState,
+  ctx: LogContext,
+  folds: FoldOverrides,
+  out: RenderedLine[],
+  st: RenderState,
+  consumed: Set<number>,
+  start: number,
+  boundary: RenderBoundary | undefined,
+): void {
+  const w = ctx.width
+  const palette = ctx.palette
   const turns = folds.turns
-  let silentTurn = false
+  const markBoundary = (index: number): void => {
+    if (boundary === undefined || index !== boundary.index) return
+    boundary.lineCount = out.length
+    boundary.printed = st.printed
+    boundary.consumed = new Set(consumed)
+  }
   const gap = (kind: string): void => {
     if (st.printed) out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }] } : { spans: [] })
     st.printed = true
     if (kind !== 'reply') st.inReply = false
   }
   const lead = (): Span[] => st.inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
-  for (let i = 0; i < items.length; i++) {
+  for (let i = start; i < items.length; i++) {
     const item = items[i]
     if (item === undefined || consumed.has(item.id)) continue
-    if (silentTurn) {
+    if (st.silentTurn) {
       if (item.kind === 'turn-end') {
-        silentTurn = false
+        st.silentTurn = false
         st.inTurn = false
         st.inReply = false
+        markBoundary(i)
         continue
       }
       if (item.kind !== 'user') continue
-      silentTurn = false
+      st.silentTurn = false
     }
     switch (item.kind) {
       case 'banner':
@@ -1123,7 +1233,7 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         })
         st.inTurn = true
         st.inReply = false
-        if (!open) silentTurn = true
+        if (!open) st.silentTurn = true
         break
       }
       case 'command':
@@ -1153,8 +1263,8 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
       }
       case 'reasoning': {
         gap('reasoning')
-        if (state.thinking !== 'off' && item.text.trim().length > 0) {
-          const open = folds.reasoning?.get(item.id) ?? state.thinking === 'full'
+        if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
+          const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
           // pi's hidden thinking label: the block folds to one muted label and expands to the whole text.
           out.push({ spans: [{ text: ' ◇ Thinking...', dim: true, italic: true }], click: target })
@@ -1248,6 +1358,77 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         out.push(...gutter(lead(), [text], w, lead()))
         break
       }
+    }
+    markBoundary(i)
+  }
+}
+
+export function buildLogLines(
+  state: SessionState,
+  width: number,
+  expanded: boolean,
+  palette: Palette,
+  folds: FoldOverrides = {},
+  cache?: LogRenderCache,
+): RenderedLine[] {
+  const w = Math.max(24, width)
+  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
+  const items = state.items
+  const cacheable = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds)
+  // Nothing about the transcript or its presentation changed — only the clock moved
+  // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
+  if (cacheable && cache.items === items && cache.lines !== undefined) return cache.lines
+
+  const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
+  for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
+
+  const out: RenderedLine[] = []
+  const consumed = new Set<number>()
+  const st: RenderState = { printed: false, inTurn: false, inReply: false, silentTurn: false }
+
+  // Everything up to the last completed turn is final, so a render that already did
+  // that work can start from there instead of re-wrapping the whole transcript.
+  let start = 0
+  const prefix = cacheable ? cache.prefix : undefined
+  if (prefix !== undefined && prefix.items.length > 0 && prefix.items.length <= items.length) {
+    let reusable = true
+    for (let index = 0; index < prefix.items.length; index += 1) {
+      if (prefix.items[index] !== items[index]) { reusable = false; break }
+    }
+    if (reusable) {
+      for (const line of prefix.lines) out.push(line)
+      st.printed = prefix.printed
+      for (const id of prefix.consumed) consumed.add(id)
+      start = prefix.items.length
+    }
+  }
+
+  const cut = lastTurnEndIndex(items)
+  const boundary: RenderBoundary | undefined = cache !== undefined && cut >= 0
+    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>() }
+    : undefined
+  renderLogItems(items, results, state, ctx, folds, out, st, consumed, start, boundary)
+
+  if (cache !== undefined) {
+    cache.width = w
+    cache.expanded = expanded
+    cache.thinking = state.thinking
+    cache.workerProgress = state.workerProgress
+    cache.palette = palette
+    cache.reasoning = folds.reasoning
+    cache.tools = folds.tools
+    cache.turns = folds.turns
+    cache.items = items
+    cache.lines = out
+    if (boundary !== undefined && boundary.lineCount !== undefined) {
+      cache.prefix = {
+        items: items.slice(0, cut + 1),
+        lines: out.slice(0, boundary.lineCount),
+        consumed: boundary.consumed,
+        printed: boundary.printed,
+      }
+    } else if (cut < 0) {
+      cache.prefix = undefined
     }
   }
   return out

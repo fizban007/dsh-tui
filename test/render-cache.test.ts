@@ -1,0 +1,197 @@
+import { describe, expect, it } from 'vitest'
+import { buildLogLines, createLogRenderCache, type RenderedLine } from '../src/ui/lines.js'
+import { PALETTES } from '../src/ui/theme.js'
+import type { Item, SessionState } from '../src/ui/controller.js'
+
+const p = PALETTES.dark
+
+function stateWith(items: Item[], extra: Partial<SessionState> = {}): SessionState {
+  return {
+    sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    status: 'idle', inFlight: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
+    thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, ...extra,
+  }
+}
+
+function textOf(lines: RenderedLine[]): string[] {
+  return lines.map(line => line.spans.map(span => span.text).join(''))
+}
+
+/** A turn the way the session records one: prompt, thinking, a shell call, the reply, the receipt. */
+function turnItems(turn: number, firstId: number): Item[] {
+  return [
+    { id: firstId, kind: 'user', text: `Turn ${turn}: look at src/parser.ts and fix the retry helper so the tests pass` },
+    { id: firstId + 1, kind: 'reasoning', title: 'Planning', body: 'body', text: '**Planning the fix**\n\nLook at the file.\nThen check the tests.' },
+    { id: firstId + 2, kind: 'tool-call', callId: `c${turn}`, name: 'bash', args: JSON.stringify({ command: 'grep -rn retry src | head -20' }), startedAt: 0 },
+    { id: firstId + 3, kind: 'tool-result', callId: `c${turn}`, name: 'bash', status: 'ok', output: 'src/a.ts:12: retry()\nsrc/b.ts:7: retry()\n' },
+    { id: firstId + 4, kind: 'assistant', text: 'Fixed the retry helper. **Changes**: one line.\n\n- item a\n- item b\n\n```ts\nconst x = 1\n```' },
+    { id: firstId + 5, kind: 'turn-end', outcome: 'completed', durationMs: 4200 },
+  ]
+}
+
+function transcript(turns: number, id = 2): { items: Item[]; nextId: number } {
+  const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
+  let next = id
+  for (let turn = 0; turn < turns; turn += 1) {
+    items.push(...turnItems(turn, next))
+    next += 6
+  }
+  return { items, nextId: next }
+}
+
+describe('log render cache', () => {
+  it('reuses the whole render when only the clock moved (the 50 ms activity tick)', () => {
+    const cache = createLogRenderCache()
+    const { items } = transcript(3)
+    const first = buildLogLines(stateWith(items), 100, false, p, {}, cache)
+    // Every tick builds a fresh state object, but `items` is the same array.
+    const tick = buildLogLines(stateWith(items), 100, false, p, {}, cache)
+    expect(tick).toBe(first)
+    expect(tick.every((line, index) => line === first[index])).toBe(true)
+  })
+
+  it('produces exactly the uncached rows, before and after items arrive', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(3)
+    const uncached = (state: SessionState, extra: Parameters<typeof buildLogLines> extends never ? never : Partial<SessionState> = {}): string[] =>
+      textOf(buildLogLines(stateWith(state.items, extra), 100, false, p))
+
+    expect(textOf(buildLogLines(stateWith(items), 100, false, p, {}, cache))).toEqual(uncached(stateWith(items)))
+
+    // a new turn, appended the way the session appends one (same objects, plus new ones)
+    const appended = [...items, ...turnItems(3, nextId)]
+    expect(textOf(buildLogLines(stateWith(appended), 100, false, p, {}, cache))).toEqual(uncached(stateWith(appended)))
+    expect(textOf(buildLogLines(stateWith(appended), 100, false, p, {}, cache))).toEqual(uncached(stateWith(appended)))
+
+    // and a turn in progress: its items change while the prefix stays put
+    const streaming = [...appended, { id: nextId + 6, kind: 'user', text: 'and now?' }, { id: nextId + 7, kind: 'assistant', text: 'Working on it.' }] as Item[]
+    expect(textOf(buildLogLines(stateWith(streaming), 100, false, p, {}, cache))).toEqual(uncached(stateWith(streaming)))
+  })
+
+  it('caches only up to the last completed turn', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(2)
+    buildLogLines(stateWith(items), 100, false, p, {}, cache)
+    expect(cache.prefix?.items.length).toBe(items.length)
+
+    // A turn that has not produced its receipt yet is not part of the prefix, so the
+    // prefix does not grow while the turn streams.
+    const open = [...items, { id: nextId, kind: 'user', text: 'next' } as Item, { id: nextId + 1, kind: 'tool-call', callId: 'x', name: 'bash', args: '{"command":"ls"}', startedAt: 0 } as Item]
+    buildLogLines(stateWith(open), 100, false, p, {}, cache)
+    expect(cache.prefix?.items.length).toBe(items.length)
+
+    // Its receipt extends the prefix to the whole transcript.
+    const closed = [...open, { id: nextId + 2, kind: 'turn-end', outcome: 'completed', durationMs: 10 } as Item]
+    buildLogLines(stateWith(closed), 100, false, p, {}, cache)
+    expect(cache.prefix?.items.length).toBe(closed.length)
+  })
+
+  it('re-renders a prefix item that changed, and ignores a different transcript', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(1)
+    const btw: Item = { id: nextId, kind: 'btw', btwId: 'b1', question: 'what does the retry helper do?', status: 'running', steps: ['read src/parser.ts'], startedAt: 0 }
+    const withBtw: Item[] = [...items.slice(0, -1), btw, { id: nextId + 1, kind: 'turn-end', outcome: 'completed', durationMs: 10 }]
+    const before = textOf(buildLogLines(stateWith(withBtw), 100, false, p, {}, cache))
+    expect(before.some(line => line.includes('read src/parser.ts'))).toBe(true)
+
+    // The card is replaced by a new object as its steps arrive — a prefix mutation.
+    const updated: Item = { ...btw, steps: ['read src/parser.ts', 'shell pnpm test'] } as Item
+    const changed: Item[] = [...items.slice(0, -1), updated, { id: nextId + 1, kind: 'turn-end', outcome: 'completed', durationMs: 10 }]
+    const after = textOf(buildLogLines(stateWith(changed), 100, false, p, {}, cache))
+    expect(after.join('\n')).toContain('shell pnpm test')
+    expect(after).toEqual(textOf(buildLogLines(stateWith(changed), 100, false, p)))
+
+    // A transcript that shares nothing with the cached one (a resumed session) is rendered whole.
+    const other = transcript(2, 500).items
+    expect(textOf(buildLogLines(stateWith(other), 100, false, p, {}, cache))).toEqual(textOf(buildLogLines(stateWith(other), 100, false, p)))
+  })
+
+  it('re-renders a running worker lane when its live progress changes', () => {
+    const cache = createLogRenderCache()
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'audit the parser' },
+      { id: 2, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+    ]
+    const first = textOf(buildLogLines(stateWith(items, {
+      workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 1, steps: ['read src/parser.ts'], roll: [{ kind: 'step', text: 'read src/parser.ts', tool: 'read', args: 'src/parser.ts' }] } },
+    }), 100, false, p, {}, cache))
+    expect(first.join('\n')).toContain('read(src/parser.ts)')
+
+    // The controller replaces `workerProgress` (a new object, same `items` array) as
+    // each progress event lands — that has to invalidate the memo.
+    const next = textOf(buildLogLines(stateWith(items, {
+      workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 2, steps: ['read src/parser.ts', 'shell pnpm test'], roll: [
+        { kind: 'step', text: 'read src/parser.ts', tool: 'read', args: 'src/parser.ts' },
+        { kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test' },
+      ] } },
+    }), 100, false, p, {}, cache))
+    expect(next.join('\n')).toContain('pnpm test')
+
+    // A worker that has started its reasoning shows it on the activity line only.
+    const thinking = textOf(buildLogLines(stateWith(items, {
+      workerProgress: { w1: { kind: 'scout', phase: 'reasoning', round: 2, steps: ['read src/parser.ts'], reasoning: 'Checking the retry helper.' } },
+    }), 100, false, p, {}, cache))
+    expect(thinking).toEqual(textOf(buildLogLines(stateWith(items, {
+      workerProgress: { w1: { kind: 'scout', phase: 'reasoning', round: 2, steps: ['read src/parser.ts'], reasoning: 'Checking the retry helper.' } },
+    }), 100, false, p)))
+  })
+
+  it('invalidates the whole cache when the width, folding, thinking or palette changes', () => {
+    const cache = createLogRenderCache()
+    const { items } = transcript(3)
+    buildLogLines(stateWith(items), 100, false, p, {}, cache)
+
+    const cases: Array<[string, () => string[], () => string[]]> = [
+      ['width', () => textOf(buildLogLines(stateWith(items), 60, false, p, {}, cache)), () => textOf(buildLogLines(stateWith(items), 60, false, p))],
+      ['expanded', () => textOf(buildLogLines(stateWith(items), 100, true, p, {}, cache)), () => textOf(buildLogLines(stateWith(items), 100, true, p))],
+      ['thinking', () => textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 100, false, p, {}, cache)), () => textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 100, false, p))],
+      ['palette', () => textOf(buildLogLines(stateWith(items), 100, false, PALETTES.light, {}, cache)), () => textOf(buildLogLines(stateWith(items), 100, false, PALETTES.light))],
+      ['turns fold', () => textOf(buildLogLines(stateWith(items), 100, false, p, { turns: new Map([[2, false]]) }, cache)), () => textOf(buildLogLines(stateWith(items), 100, false, p, { turns: new Map([[2, false]]) }))],
+      ['reasoning fold', () => textOf(buildLogLines(stateWith(items), 100, false, p, { reasoning: new Map([[3, true]]) }, cache)), () => textOf(buildLogLines(stateWith(items), 100, false, p, { reasoning: new Map([[3, true]]) }))],
+    ]
+    for (const [name, cached, fresh] of cases) {
+      expect({ name, lines: cached() }).toEqual({ name, lines: fresh() })
+    }
+  })
+
+  it('keeps a 2 000-turn transcript far below the tick budget once cached', () => {
+    const { items, nextId } = transcript(2000)
+    const best = (run: () => void): number => {
+      let fastest = Number.POSITIVE_INFINITY
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const started = performance.now()
+        run()
+        fastest = Math.min(fastest, performance.now() - started)
+      }
+      return fastest
+    }
+    const cold = best(() => { buildLogLines(stateWith(items), 100, false, p) })
+    expect(cold).toBeGreaterThan(0)
+
+    const cache = createLogRenderCache()
+    buildLogLines(stateWith(items), 100, false, p, {}, cache)
+    const tick = best(() => { buildLogLines(stateWith(items), 100, false, p, {}, cache) })
+    // Only the clock changed: the memo answers on an identity check.
+    expect(tick).toBeLessThan(1)
+
+    // Each attempt appends one more finished turn, so every one really rebuilds a
+    // tail (the prefix keeps the previous turns by identity).
+    let current = items
+    let turn = 2000
+    const append = best(() => {
+      current = [...current, ...turnItems(turn, nextId + (turn - 2000) * 6)]
+      turn += 1
+      buildLogLines(stateWith(current), 100, false, p, {}, cache)
+    })
+    // Re-rendering the tail (and the prefix check) is a fraction of the full render.
+    expect(append).toBeLessThan(Math.max(4, cold / 2))
+    // And well inside the 50 ms tick that drives the activity line.
+    expect(append).toBeLessThan(40)
+    // The cached path still returns the right rows: the whole grown transcript, matching
+    // an uncached render of the same items.
+    expect(textOf(buildLogLines(stateWith(current), 100, false, p, {}, cache)))
+      .toEqual(textOf(buildLogLines(stateWith(current), 100, false, p)))
+    expect(textOf(buildLogLines(stateWith(current), 100, false, p, {}, cache)).length)
+      .toBeGreaterThan(textOf(buildLogLines(stateWith(items), 100, false, p)).length)
+  })
+})

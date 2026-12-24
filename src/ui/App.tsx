@@ -5,8 +5,8 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { appendHistory, loadHistory } from '../state/history.js'
 import { insertText, killToEndOfLine, normalizePaste } from '../core/input.js'
 import {
-  buildLogLines, cellWidth, sliceViewport, streamingLines, wrapParagraphs,
-  type ClickTarget, type RenderedLine, type Span,
+  buildLogLines, cellWidth, createLogRenderCache, sliceViewport, streamingLines, wrapParagraphs,
+  type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
   activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
@@ -164,6 +164,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const pickerPress = useRef<{ x: number; y: number; row: number } | undefined>(undefined)
   const menuPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
+  // One transcript memo for this mount: the 50 ms activity tick reuses the whole
+  // render, and a new item only re-renders from the last completed turn on.
+  const renderCache = useRef<LogRenderCache | undefined>(undefined)
+  renderCache.current ??= createLogRenderCache()
   const { exit } = useApp()
   const { stdout } = useStdout()
   const { stdin } = useStdin()
@@ -629,9 +633,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   // actually recorded — inline mode feeds it to `<Static>`, which prints each row once and
   // can never take it back), and `streaming` is the provisional reply text still being
   // streamed, which belongs in the live region so it can grow or be replaced.
-  const committedLines = buildLogLines(state, width, expanded, palette, folds)
+  const committedLines = buildLogLines(state, width, expanded, palette, folds, renderCache.current)
   const streaming = streamingLines(state, width, folds)
-  const logLines = [...committedLines, ...streaming]
+  // No copy when nothing is streaming: the cached committed array is used as-is, so a
+  // frame that only moved the clock touches no transcript rows at all.
+  const logLines = streaming.length === 0 ? committedLines : [...committedLines, ...streaming]
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
