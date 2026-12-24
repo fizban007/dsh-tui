@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
 import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { redactSecrets, secretValues } from '../core/redact.js'
 import { VERSION } from '../version.js'
@@ -25,6 +26,22 @@ const WORKER_ROLL_LIMIT = 24
  * head, so the tail can be dropped.
  */
 const WORKER_REASONING_LIMIT = 400
+
+/**
+ * Opt-in diagnostic: append one raw `dsh-tui/worker-progress` notification verbatim
+ * (every field, nothing filtered or reshaped) as an NDJSON line to the file named by
+ * `DSH_TUI_WORKER_TRACE`. Off unless that variable is set, and a trace failure never
+ * disturbs the session.
+ */
+function traceWorkerProgress(payload: unknown): void {
+  const path = process.env.DSH_TUI_WORKER_TRACE
+  if (path === undefined || path.trim().length === 0) return
+  try {
+    appendFileSync(path.trim(), `${JSON.stringify(payload)}\n`, 'utf8')
+  } catch {
+    /* a trace failure never interrupts a turn */
+  }
+}
 
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
@@ -957,6 +974,7 @@ export class SessionController {
       return
     }
     if (method === 'dsh-tui/worker-progress') {
+      traceWorkerProgress(p)
       if (p.sessionId === this.state.sessionId) this.onWorkerProgress(p)
       return
     }

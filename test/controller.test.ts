@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import type { Connection } from '../src/dsh/connection.js'
 
@@ -133,6 +136,38 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toBe('reading it')
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 2 })
     expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toBeUndefined()
+  })
+
+  it('traces raw worker-progress notifications only when DSH_TUI_WORKER_TRACE is set', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-worker-trace-'))
+    const file = join(dir, 'worker.ndjson')
+    const previous = process.env.DSH_TUI_WORKER_TRACE
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const reasoning = { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 2, text: 'src/a.ts:1:x\nFAIL src/a.test.ts' }
+    const shellOutput = { sessionId: 'other', callId: 'w2', kind: 'modify', phase: 'output', round: 3, tool: 'shell', text: 'FAIL src/a.test.ts' }
+    try {
+      delete process.env.DSH_TUI_WORKER_TRACE
+      notify('dsh-tui/worker-progress', reasoning)
+      expect(existsSync(file)).toBe(false)
+
+      process.env.DSH_TUI_WORKER_TRACE = file
+      notify('dsh-tui/worker-progress', reasoning)
+      notify('dsh-tui/worker-progress', shellOutput)
+      const lines = readFileSync(file, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+      // verbatim: every field kept, nothing filtered — other sessions' events included
+      expect(lines).toEqual([reasoning, shellOutput])
+
+      // an unwritable path never disturbs the session
+      process.env.DSH_TUI_WORKER_TRACE = join(dir, 'missing', 'nested', 'trace.ndjson')
+      notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 2, text: 'still parsed' })
+      expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toContain('still parsed')
+    } finally {
+      if (previous === undefined) delete process.env.DSH_TUI_WORKER_TRACE
+      else process.env.DSH_TUI_WORKER_TRACE = previous
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('maps completed, aborted, blocked and failed turn ends to program status outcomes', async () => {

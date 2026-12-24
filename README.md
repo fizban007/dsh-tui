@@ -129,6 +129,7 @@ Environment variables:
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the dsh installation the bridge bundle resolves from (normally derived from the running `dsh`)
 - `DSH_TUI_DEBUG_LAYOUT` — dev/test: write the rendered fullscreen layout as JSON after each render
+- `DSH_TUI_WORKER_TRACE` — dev/test: append every raw `dsh-tui/worker-progress` notification verbatim (phase, round, tool, text, callId, kind — nothing filtered) as NDJSON to this file path; off unless set
 - `DSH_TUI_PROGRAM_STATUS` — set to `0` to disable OSC 7501 status reports to the terminal
 
 ## Features
