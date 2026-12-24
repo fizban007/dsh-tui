@@ -16,7 +16,7 @@ import {
   withProgressUpdates,
 } from '../src/system-prompt.js';
 import { OverlayWorkspace } from '../src/workspaces.js';
-import { runWorker } from '../src/worker.js';
+import { formatConflictsBlock, runWorker } from '../src/worker.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 
 test('flare system prompt matches flare-code default and composes AGENTS.md', async () => {
@@ -366,11 +366,145 @@ test('parallel modify workspaces merge disjoint edits and mark conflicts', async
   await fourth.edit('lines.txt', 'two', 'TWO-b');
   const conflicted = await mergeModifyWorkspaces(repo, [third, fourth]);
   assert.equal(conflicted.conflicts.length, 1);
+  assert.equal(conflicted.conflicts[0].rel, 'lines.txt');
+  assert.equal(conflicted.conflicts[0].kind, 'text');
+  assert.deepEqual(conflicted.conflicts[0].candidates, []);
   const text = await fs.readFile(path.join(repo, 'lines.txt'), 'utf8');
-  assert.match(text, /<<<<<<< ours/);
+  assert.match(text, /^<<<<<<< ours\nTWO-a\n=======\nTWO-b\n>>>>>>> theirs\n/m);
   await first.dispose();
   await second.dispose();
   await third.dispose();
   await fourth.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('binary merge conflicts keep both candidates and never write markers into the bytes', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-binary-'));
+  const base = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+  const ours = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0a, 0x0b, 0x0c]);
+  const theirs = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0e, 0x0f]);
+  await fs.writeFile(path.join(repo, 'logo.png'), base);
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await fs.writeFile(path.join(first.upper, 'logo.png'), ours);
+  await fs.writeFile(path.join(second.upper, 'logo.png'), theirs);
+
+  const merged = await mergeModifyWorkspaces(repo, [first, second]);
+  assert.equal(merged.conflicts.length, 1);
+  const conflict = merged.conflicts[0];
+  assert.equal(conflict.rel, 'logo.png');
+  assert.equal(conflict.kind, 'binary');
+  assert.deepEqual(conflict.candidates, ['logo.png.base', 'logo.png.theirs']);
+  // Bytes are exact everywhere: ours stays in place, base and theirs are preserved.
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png')), ours);
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png.base')), base);
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png.theirs')), theirs);
+  const onDisk = await fs.readFile(path.join(repo, 'logo.png'));
+  assert.equal(onDisk.includes(Buffer.from('<<<<<<<')), false, 'no UTF-8 markers in a binary file');
+  assert.deepEqual(merged.modified_paths, ['logo.png', 'logo.png.base', 'logo.png.theirs']);
+
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('identical binary changes from two siblings merge cleanly', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-binary-same-'));
+  const base = Buffer.from([0x00, 0x01, 0x02]);
+  const shared = Buffer.from([0x00, 0x09, 0x09]);
+  await fs.writeFile(path.join(repo, 'logo.png'), base);
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await fs.writeFile(path.join(first.upper, 'logo.png'), shared);
+  await fs.writeFile(path.join(second.upper, 'logo.png'), shared);
+
+  const merged = await mergeModifyWorkspaces(repo, [first, second]);
+  assert.deepEqual(merged.conflicts, []);
+  assert.deepEqual(merged.modified_paths, ['logo.png']);
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png')), shared);
+  await assert.rejects(fs.stat(path.join(repo, 'logo.png.base')));
+  await assert.rejects(fs.stat(path.join(repo, 'logo.png.theirs')));
+
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('formatConflictsBlock lists each conflict with its preserved candidates', () => {
+  assert.equal(formatConflictsBlock([]), '');
+  assert.equal(formatConflictsBlock(undefined), '');
+  const block = formatConflictsBlock([
+    { rel: 'logo.png', kind: 'binary', reason: 'binary conflict — kept ours in place, no markers written', candidates: ['logo.png.base', 'logo.png.theirs'] },
+    { rel: 'lines.txt', kind: 'text', reason: '1 merge conflict(s) — conflict markers written', candidates: [] },
+  ]);
+  assert.match(block, /^\n\nConflicts \(2\)/);
+  assert.match(block, /- logo\.png — binary conflict — kept ours in place, no markers written; candidates: logo\.png\.base, logo\.png\.theirs/);
+  assert.match(block, /- lines\.txt — 1 merge conflict\(s\) — conflict markers written$/m);
+});
+
+test('a modify worker reports merge conflicts instead of clean success', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-modify-conflict-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+  const writeArgs = JSON.stringify({ path: 'a.txt', content: 'two\n' });
+  const finishArgs = JSON.stringify({ success: true, summary: 'updated a.txt', pins: [], image_pins: [] });
+  let round = 0;
+  const fakeClient = {
+    async *sessionTurn() {
+      round += 1;
+      if (round === 1) {
+        yield {
+          tool_call_delta: { call_index: 0, id: 'call-write', name: 'write', arguments_delta: writeArgs, completed: true, arguments_json: writeArgs },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-cont-1' }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 5, output_tokens: 2 } };
+      } else {
+        yield {
+          tool_call_delta: { call_index: 0, id: 'call-finish', name: 'finish', arguments_delta: finishArgs, completed: true, arguments_json: finishArgs },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-cont-2' }, finish_reason: 'tool_calls', prompt_tokens: 12, reused_tokens: 8, output_tokens: 2 } };
+      }
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client: fakeClient,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, max_model_len: 1000000 };
+      },
+    },
+  };
+  const merged = {
+    modified_paths: ['a.txt'],
+    conflicts: [{ rel: 'a.txt', kind: 'text', reason: '1 merge conflict(s) — conflict markers written', candidates: [] }],
+  };
+  const result = await runWorker({
+    service,
+    kind: 'modify',
+    assignment: 'Change a.txt',
+    allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-modify',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onModifyResult: async () => merged,
+  });
+  assert.match(result, /^success: false\nSummary: updated a\.txt/);
+  assert.match(result, /Conflicts \(1\)/);
+  assert.match(result, /- a\.txt — 1 merge conflict\(s\) — conflict markers written/);
+
+  // A clean merge still reports plain success with no conflicts section.
+  round = 0;
+  const clean = await runWorker({
+    service,
+    kind: 'modify',
+    assignment: 'Change a.txt',
+    allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-modify',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onModifyResult: async () => ({ modified_paths: ['a.txt'], conflicts: [] }),
+  });
+  assert.match(clean, /^success: true\nSummary: updated a\.txt/);
+  assert.equal(clean.includes('Conflicts ('), false);
+
   await fs.rm(repo, { recursive: true, force: true });
 });

@@ -385,6 +385,32 @@ describe('flare worker tools', () => {
     expect(failed[0]).toContain('worker failed')
     expect(failed.some(line => line.includes('worker error: boom'))).toBe(true)
   })
+  it('surfaces merge conflicts instead of a clean success', () => {
+    const conflicted: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'm3', name: 'modify', args: '{"task":"Edit the asset"}', startedAt: 0 },
+      {
+        id: 2, kind: 'tool-result', callId: 'm3', name: 'modify', status: 'ok',
+        output: [
+          'success: false',
+          'Summary: Edited the asset.',
+          '',
+          'Changed files (1, +1 -1): logo.png (+1 -1)',
+          '',
+          "Conflicts (1) — this worker's change was merged with sibling modify workers and did not apply cleanly:",
+          '- logo.png — binary conflict — kept ours in place, no markers written; candidates: logo.png.base, logo.png.theirs',
+        ].join('\n'),
+      },
+    ]
+    const folded = textOf(buildLogLines(stateWith(conflicted), 100, false, p))
+    expect(folded[0]).toContain('merge conflicts')
+    const open = buildLogLines(stateWith(conflicted), 100, false, p, { tools: new Map([['m3', true]]) })
+    const openText = textOf(open)
+    expect(openText.some(line => line.includes('Conflicts (1): logo.png'))).toBe(true)
+    expect(openText.some(line => line.includes('logo.png — binary conflict'))).toBe(true)
+    expect(openText.some(line => line.includes('candidates: logo.png.base, logo.png.theirs'))).toBe(true)
+    const row = open.find(line => textOf([line])[0]?.includes('Conflicts (1): logo.png') === true)
+    expect(row?.spans.some(span => span.color === 'err')).toBe(true)
+  })
 })
 
 describe('flare worker live progress', () => {

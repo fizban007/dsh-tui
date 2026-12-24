@@ -125,6 +125,13 @@ export interface FlarePin {
   snippet: string
 }
 
+export interface FlareConflict {
+  path: string
+  reason: string
+  /** Candidate files the merge preserved beside the conflicted path (binary conflicts). */
+  candidates: string[]
+}
+
 export interface FlareWorkerResult {
   success: boolean
   summary: string
@@ -134,13 +141,15 @@ export interface FlareWorkerResult {
   files: Array<{ path: string; added: number; removed: number }>
   added: number
   removed: number
+  /** Files the parallel-modify merge could not apply cleanly. */
+  conflicts: FlareConflict[]
   diff?: string
   diffTruncated: boolean
   noChanges: boolean
 }
 
 const FLARE_WORKER_TOOLS = new Set(['scout', 'audit', 'modify'])
-const FLARE_SECTION = /\n\n(?:Pins \(verbatim from disk\):|Image pins \(attached visually in order from disk\):|Diff: \(no repository changes\)|Changed files \(|\[worker reported failure;)/
+const FLARE_SECTION = /\n\n(?:Pins \(verbatim from disk\):|Image pins \(attached visually in order from disk\):|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|\[worker reported failure;)/
 
 /** Parse the text envelope returned by flare's scout/audit/modify worker tools. */
 export function flareWorkerResult(name: string, raw: string): FlareWorkerResult | undefined {
@@ -155,7 +164,7 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
 
   const pins: FlarePin[] = []
   let droppedPins = 0
-  const pinsBlock = /\n\nPins \(verbatim from disk\):([\s\S]*?)(?=\n\n(?:Image pins \(attached visually|Diff: \(no repository changes\)|Changed files \(|\[worker reported failure;)|$)/.exec(rest)?.[1] ?? ''
+  const pinsBlock = /\n\nPins \(verbatim from disk\):([\s\S]*?)(?=\n\n(?:Image pins \(attached visually|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|\[worker reported failure;)|$)/.exec(rest)?.[1] ?? ''
   if (pinsBlock.length > 0) {
     const headerRe = /(?:^|\n)--- (.+?):(\d+)-(\d+)(?: \((.*)\))? ---\n/g
     const headers: Array<{ index: number; end: number; pin: FlarePin }> = []
@@ -192,6 +201,18 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
       if (file !== null) files.push({ path: file[1] ?? '', added: Number(file[2]), removed: Number(file[3]) })
     }
   }
+  // Parallel-modify merge conflicts: `- <path> — <reason>[; candidates: a, b]`.
+  const conflicts: FlareConflict[] = []
+  const conflictBlock = /\n\nConflicts \((\d+)\)[^\n]*:\n([\s\S]*)$/.exec(rest)?.[2] ?? ''
+  for (const line of conflictBlock.split('\n')) {
+    if (line.length === 0 && conflicts.length === 0) continue
+    const parsed = /^- (.+?) — (.*)$/.exec(line)
+    if (parsed === null) break
+    const details = parsed[2] ?? ''
+    const candidates = /; candidates: (.*)$/.exec(details)?.[1]?.split(', ').map(name => name.trim()).filter(name => name.length > 0) ?? []
+    const reason = details.replace(/; candidates: .*$/, '').trim()
+    conflicts.push({ path: parsed[1] ?? '', reason, candidates })
+  }
   const fence = /```diff\r?\n([\s\S]*?)\r?\n?```/.exec(rest)
   const diff = fence?.[1]
   let added = changed === null ? 0 : Number(changed[2] ?? 0)
@@ -211,6 +232,7 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
     files,
     added,
     removed,
+    conflicts,
     ...(diff === undefined ? {} : { diff }),
     diffTruncated: diff !== undefined && /\.\.\. \[truncated \d+ remaining diff line/.test(diff),
     noChanges: /\n\nDiff: \(no repository changes\)/.test(rest),

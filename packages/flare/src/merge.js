@@ -28,11 +28,28 @@ function looksBinary(buffer) {
   return buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0);
 }
 
-function conflictMarkers(base, ours, theirs) {
-  const baseText = base?.toString('utf8') ?? '';
+function lineEnding(text) {
+  return text.length === 0 || text.endsWith('\n') ? '' : '\n';
+}
+
+/** Git's two-sided conflict markers (ours / theirs) for a text file. */
+function conflictMarkers(_base, ours, theirs) {
   const oursText = ours?.toString('utf8') ?? '';
   const theirsText = theirs?.toString('utf8') ?? '';
-  return `<<<<<<< ours\n${oursText}=======\n${baseText}>>>>>>> base\n${theirsText}>>>>>>> theirs\n`;
+  return `<<<<<<< ours\n${oursText}${lineEnding(oursText)}=======\n${theirsText}${lineEnding(theirsText)}>>>>>>> theirs\n`;
+}
+
+/**
+ * Write one merge candidate beside the conflicted path (`<rel>.base`, `<rel>.theirs`)
+ * so binary bytes survive the merge untouched. Returns the candidate's relative path.
+ */
+async function writeCandidate(repoRoot, rel, suffix, bytes) {
+  if (bytes === undefined) return undefined;
+  const candidateRel = `${rel}.${suffix}`;
+  const dest = path.join(repoRoot, candidateRel);
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  await fs.writeFile(dest, bytes);
+  return candidateRel;
 }
 
 async function gitMergeFile(base, ours, theirs) {
@@ -73,6 +90,13 @@ async function writeRepoFile(dest, content, mode) {
 /**
  * Merge several successful modify workspaces in call order. The first sibling
  * applies cleanly; later siblings three-way merge against the pre-batch base.
+ *
+ * Returns `{ modified_paths, conflicts }`. `conflicts` entries are
+ * `{ rel, kind: 'text' | 'binary', reason, candidates }`. Text conflicts keep the
+ * merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
+ * conflicts never touch the bytes in the repository — `ours` stays in place and
+ * the base plus the incoming candidate are written beside it as `<rel>.base` and
+ * `<rel>.theirs`, listed in `candidates` and in `modified_paths`.
  */
 export async function mergeModifyWorkspaces(repoRoot, workspaces) {
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
@@ -126,10 +150,27 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
         // An earlier sibling already applied the same result or this worker kept the current state.
         continue;
       }
-      if (looksBinary(ours ?? Buffer.alloc(0)) || looksBinary(baseBytes ?? Buffer.alloc(0)) || looksBinary(theirs ?? Buffer.alloc(0))) {
-        const merged = conflictMarkers(baseBytes, ours, theirs);
-        await writeRepoFile(dest, Buffer.from(merged), theirsStat?.mode);
-        conflicts.push({ rel: change.rel, reason: 'binary conflict' });
+      if (bytesEqual(ours, theirs)) {
+        // Two siblings reached identical bytes (a text or binary edit both made the
+        // same way): the first already wrote them, so this is not a conflict.
+        continue;
+      }
+      if (looksBinary(ours) || looksBinary(baseBytes) || looksBinary(theirs)) {
+        // Never write UTF-8 markers into a binary file. Keep the sibling that is
+        // already in place (ours) and preserve the original bytes and the incoming
+        // candidate beside it, so nothing is destroyed.
+        const candidates = [];
+        for (const [suffix, bytes] of [['base', baseBytes], ['theirs', theirs]]) {
+          const written = await writeCandidate(canonicalRoot, change.rel, suffix, bytes);
+          if (written !== undefined) candidates.push(written);
+        }
+        conflicts.push({
+          rel: change.rel,
+          kind: 'binary',
+          reason: 'binary conflict — kept ours in place, no markers written',
+          candidates,
+        });
+        for (const candidate of candidates) modifiedPaths.add(candidate);
         modifiedPaths.add(change.rel);
         continue;
       }
@@ -141,10 +182,22 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
       if (result === undefined) {
         const merged = conflictMarkers(baseBytes, ours, theirs);
         await writeRepoFile(dest, Buffer.from(merged), theirsStat?.mode);
-        conflicts.push({ rel: change.rel, reason: 'merge tool unavailable' });
+        conflicts.push({
+          rel: change.rel,
+          kind: 'text',
+          reason: 'merge tool unavailable — conflict markers written',
+          candidates: [],
+        });
       } else {
         await writeRepoFile(dest, result.content, theirsStat?.mode);
-        if (result.conflicts > 0) conflicts.push({ rel: change.rel, reason: `${result.conflicts} merge conflict(s)` });
+        if (result.conflicts > 0) {
+          conflicts.push({
+            rel: change.rel,
+            kind: 'text',
+            reason: `${result.conflicts} merge conflict(s) — conflict markers written`,
+            candidates: [],
+          });
+        }
       }
       modifiedPaths.add(change.rel);
     }

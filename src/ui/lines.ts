@@ -737,6 +737,16 @@ function flareResultLines(flare: FlareWorkerResult, width: number, failed: boole
     const names = flare.files.map(file => file.path).join(', ')
     push([{ text: indent, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, ...quiet }])
   }
+  if (flare.conflicts.length > 0) {
+    const names = flare.conflicts.map(conflict => conflict.path).join(', ')
+    push([{ text: indent, color: 'rule' }, { text: `Conflicts (${flare.conflicts.length}): ${names}`, bold: true, color: 'err' }])
+    for (const conflict of flare.conflicts) {
+      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}`, color: 'err' }])
+      if (conflict.candidates.length > 0) {
+        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
+      }
+    }
+  }
   if (flare.diff !== undefined) {
     out.push(...unifiedDiffLines(flare.diff, width, target))
   } else if (flare.noChanges) {
@@ -746,7 +756,9 @@ function flareResultLines(flare: FlareWorkerResult, width: number, failed: boole
 }
 
 function statusTextFor(result: Extract<Item, { kind: 'tool-result' }>, flare: FlareWorkerResult | undefined): string {
-  if (result.status === 'ok' && flare?.success === false) return 'worker failed'
+  if (result.status === 'ok' && flare?.success === false) {
+    return flare.conflicts.length > 0 ? 'merge conflicts' : 'worker failed'
+  }
   return statusText(result)
 }
 

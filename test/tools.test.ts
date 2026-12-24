@@ -108,6 +108,32 @@ describe('flare worker results', () => {
     expect(diff?.diffTruncated).toBe(false)
     expect(diff?.noChanges).toBe(false)
   })
+  it('parses merge conflicts with their preserved candidate files', () => {
+    const result = flareWorkerResult('modify', [
+      'success: false',
+      'Summary: Edited the asset.',
+      '',
+      'Changed files (1, +1 -1): logo.png (+1 -1)',
+      '```diff',
+      '--- a/logo.png',
+      '+++ b/logo.png',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      '```',
+      '',
+      "Conflicts (2) — this worker's change was merged with sibling modify workers and did not apply cleanly:",
+      '- logo.png — binary conflict — kept ours in place, no markers written; candidates: logo.png.base, logo.png.theirs',
+      '- lines.txt — 1 merge conflict(s) — conflict markers written',
+    ].join('\n'))
+    expect(result?.success).toBe(false)
+    expect(result?.summary).toBe('Edited the asset.')
+    expect(result?.conflicts).toEqual([
+      { path: 'logo.png', reason: 'binary conflict — kept ours in place, no markers written', candidates: ['logo.png.base', 'logo.png.theirs'] },
+      { path: 'lines.txt', reason: '1 merge conflict(s) — conflict markers written', candidates: [] },
+    ])
+    expect(result?.files).toEqual([{ path: 'logo.png', added: 1, removed: 1 }])
+  })
   it('ignores other tools and unrecognized output', () => {
     expect(flareWorkerResult('read', 'success: true\nSummary: x')).toBeUndefined()
     expect(flareWorkerResult('scout', 'plain output')).toBeUndefined()

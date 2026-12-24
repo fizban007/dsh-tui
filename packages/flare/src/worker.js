@@ -211,6 +211,22 @@ function formatDiffSection(diff) {
   return `${header}\n\`\`\`diff\n${preview}... [truncated ${omitted} remaining diff line(s); full files are on disk]\n\`\`\``;
 }
 
+/**
+ * The conflict section of a modify worker's result: one line per file the batch
+ * merge could not apply cleanly, with any candidate files preserved beside it.
+ * Empty when the merge was clean (or the worker was not batched).
+ */
+export function formatConflictsBlock(conflicts) {
+  if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
+  const lines = conflicts.map((conflict) => {
+    const candidates = Array.isArray(conflict?.candidates) && conflict.candidates.length > 0
+      ? `; candidates: ${conflict.candidates.join(', ')}`
+      : '';
+    return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates}`;
+  });
+  return `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:\n${lines.join('\n')}`;
+}
+
 async function hydratePins(repoRoot, requested) {
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const pins = [];
@@ -906,16 +922,21 @@ export async function runWorker({
       if (workerReturn.success) {
         const diff = await workspace.diff();
         if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
-        if (onModifyResult !== undefined) await onModifyResult(workspace, diff, true);
-        else await workspace.applyToRepo();
+        // The batch merge reports its conflicts back through the join; only the last
+        // joiner awaits it, so only that sibling sees them.
+        const applied = onModifyResult !== undefined
+          ? await onModifyResult(workspace, diff, true)
+          : await workspace.applyToRepo();
+        const conflicts = Array.isArray(applied?.conflicts) ? applied.conflicts : [];
         const hydrated = await hydratePins(repoRoot, workerReturn.pins);
         const imagePins = capabilities?.supports_vision
           ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
           : { pins: [], dropped: 0 };
-        let content = `success: true\nSummary: ${workerReturn.summary.trim()}`;
+        let content = `success: ${conflicts.length === 0 ? 'true' : 'false'}\nSummary: ${workerReturn.summary.trim()}`;
         content += formatPinsBlock(hydrated.pins, hydrated.dropped);
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
         content += formatDiffSection(diff);
+        content += formatConflictsBlock(conflicts);
         return content;
       }
       if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false);

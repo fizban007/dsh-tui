@@ -115,6 +115,18 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- Merge conflicts are reported, never hidden. A **text** conflict keeps the
+  merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; a
+  **binary** conflict (any side contains a NUL byte) never gets UTF-8 markers
+  written into it — the sibling already in place (`ours`) stays untouched and the
+  original bytes and the incoming candidate are preserved beside it as
+  `<path>.base` and `<path>.theirs`. Sibling edits that reach identical bytes are
+  not conflicts at all. `mergeModifyWorkspaces` returns structured
+  `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates }`), the last
+  joiner's `modify` tool result carries a `Conflicts (N):` section and reports
+  `success: false`, and the TUI lane labels the header `merge conflicts` with
+  red conflict rows (candidate paths included). Preserved candidate files are
+  part of `modified_paths`, so they reach touched-file tracking too.
 - Parallel `modify` workers settle as one batch (`src/batch.js`), keyed by the
   session and trunk continuation: a single accepted worktree is applied, several
   are merged, and **only the last joiner waits** for the apply/merge — earlier
