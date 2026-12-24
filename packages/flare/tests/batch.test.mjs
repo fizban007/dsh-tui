@@ -355,6 +355,145 @@ test('a second join for the same call id is not counted again', async () => {
   assert.equal(await batcher.join({ key: 's20:c', expected: 2, success: false, context, callId: 'b' }), undefined);
 });
 
+test('parallel siblings that run past the deadline still settle together through the merge', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const applied = [];
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => { applied.push(workspace); return { modified_paths: [workspace] }; },
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+    onLateSettled: outcome => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's30' };
+  batcher.arm({ key: 's30:c', expected: 2, context, callId: 'call-1' });
+  batcher.arm({ key: 's30:c', expected: 2, context, callId: 'call-2' });
+
+  // Both workers are running: the deadline never starts while either is active.
+  t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS * 2);
+  await tick();
+  assert.equal(batcher.pending(), 1, 'the batch is still waiting for its workers');
+  assert.deepEqual(late, [], 'nothing timed out under a running worker');
+  assert.deepEqual(merges, []);
+
+  // One sibling finishes; the other is still running past another deadline.
+  assert.equal(await batcher.join({ key: 's30:c', expected: 2, workspace: 'w1', context, callId: 'call-1' }), undefined);
+  t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS * 3);
+  await tick();
+  assert.deepEqual(late, [], 'the still-running sibling pauses the deadline');
+  assert.equal(merges.length, 0);
+
+  // The second sibling finally reports well past 30 s: both worktrees merge.
+  const merged = await batcher.join({ key: 's30:c', expected: 2, workspace: 'w2', context, callId: 'call-2' });
+  assert.deepEqual(merged.modified_paths, ['w1', 'w2']);
+  assert.deepEqual(merges, [['w1', 'w2']]);
+  assert.deepEqual(applied, [], 'neither worktree was applied outside the merge');
+  assert.equal(late.length, 0);
+  assert.equal(batcher.pending(), 0);
+});
+
+test('a concurrency-limited sibling pauses the deadline when it finally starts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => ({ modified_paths: [workspace] }),
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+    onLateSettled: outcome => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's31' };
+  batcher.arm({ key: 's31:c', expected: 3, context, callId: 'a' });
+  batcher.arm({ key: 's31:c', expected: 3, context, callId: 'b' });
+  assert.equal(await batcher.join({ key: 's31:c', expected: 3, workspace: 'w1', context, callId: 'a' }), undefined);
+  assert.equal(await batcher.join({ key: 's31:c', expected: 3, workspace: 'w2', context, callId: 'b' }), undefined);
+
+  // Both slots are free and the third sibling has not started yet: the backstop
+  // deadline runs — but it is cleared the moment the third sibling is dispatched.
+  t.mock.timers.tick(10_000);
+  await tick();
+  assert.equal(batcher.pending(), 1);
+  assert.deepEqual(late, []);
+  batcher.arm({ key: 's31:c', expected: 3, context, callId: 'c' });
+  t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS * 2);
+  await tick();
+  assert.deepEqual(late, [], 'the timer was cleared when the third sibling started');
+
+  const merged = await batcher.join({ key: 's31:c', expected: 3, workspace: 'w3', context, callId: 'c' });
+  assert.deepEqual(merged.modified_paths, ['w1', 'w2', 'w3']);
+  assert.deepEqual(merges, [['w1', 'w2', 'w3']]);
+  assert.equal(late.length, 0);
+});
+
+test('with every active sibling done, a sibling that never dispatches settles at the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => ({ modified_paths: [workspace] }),
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+    onLateSettled: (outcome) => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's32' };
+  batcher.arm({ key: 's32:c', expected: 3, context, callId: 'a' });
+  batcher.arm({ key: 's32:c', expected: 3, context, callId: 'b' });
+  await batcher.join({ key: 's32:c', expected: 3, workspace: 'w1', context, callId: 'a' });
+  await batcher.join({ key: 's32:c', expected: 3, workspace: 'w2', context, callId: 'b' });
+
+  // Nobody is executing, yet the third sibling never arrives: the deadline is the backstop.
+  t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS - 1);
+  await tick();
+  assert.equal(batcher.pending(), 1, 'the backstop has not fired yet');
+  assert.deepEqual(late, []);
+  t.mock.timers.tick(1);
+  await tick();
+  assert.equal(batcher.pending(), 0);
+  assert.deepEqual(merges, [['w1', 'w2']]);
+  assert.equal(late.length, 1);
+  assert.equal(late[0].missing, 1);
+});
+
+test('a straggler after a settled parallel batch is merged, never applied raw', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const applied = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => { applied.push(workspace); return { modified_paths: [workspace] }; },
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's33' };
+  batcher.arm({ key: 's33:c', expected: 2, context, callId: 'a' });
+  await batcher.join({ key: 's33:c', expected: 2, workspace: 'w1', context, callId: 'a' });
+  // The turn ended before the second sibling reported: the batch settled late.
+  batcher.flushPrefix('s33:');
+  await tick();
+  assert.deepEqual(applied, ['w1']);
+
+  // The straggler belongs to a two-sibling batch, so it goes through the merge — an
+  // apply would overwrite whole files (and `.git/`) the sibling already landed.
+  const straggler = await batcher.join({ key: 's33:c', expected: 2, workspace: 'w2', context, callId: 'b' });
+  assert.deepEqual(straggler.modified_paths, ['w2']);
+  assert.deepEqual(merges, [['w2']]);
+  assert.deepEqual(applied, ['w1'], 'the straggler never bypassed the merge');
+});
+
+test('a straggler of a single-sibling batch still applies on its own', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const applied = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => { applied.push(workspace); return { modified_paths: [workspace] }; },
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's34' };
+  batcher.arm({ key: 's34:c', expected: 1, context, callId: 'a' });
+  batcher.flushPrefix('s34:');
+  await tick();
+  const straggler = await batcher.join({ key: 's34:c', expected: 1, workspace: 'w1', context, callId: 'a' });
+  assert.deepEqual(straggler.modified_paths, ['w1']);
+  assert.deepEqual(applied, ['w1']);
+  assert.deepEqual(merges, []);
+});
+
 test('whenSettled waits for a batch that nobody awaits, and never rejects', async () => {
   const merger = deferred();
   const batcher = createModifyBatcher({

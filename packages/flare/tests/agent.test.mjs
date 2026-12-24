@@ -20,9 +20,20 @@ import { formatConflictsBlock, formatSiblingConflictsBlock, runWorker } from '..
 import { mergeModifyWorkspaces } from '../src/merge.js';
 
 test('flare system prompt matches flare-code default and composes AGENTS.md', async () => {
-  assert.equal(DEFAULT_MAIN_SYSTEM_PROMPT.length, 4196);
   assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /^You are Flare Code,/);
   assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /Call `finish\(success, summary, pins\)` alone to complete a workspace mission\.$/);
+  // Routing asks for light, self-contained modify units instead of one deep pass.
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /light self-contained `modify` units/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /Keep each `modify` call light and self-contained—one cohesive feature, fix, or small cluster of files/);
+  assert.doesNotMatch(DEFAULT_MAIN_SYSTEM_PROMPT, /one deep pass in `modify`/);
+  // …and states when modify calls run sequentially vs. in parallel, with the caveats
+  // that come from the copy-on-write apply and the source-files-only 3-way merge.
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /Sequential by default, parallel only when disjoint/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /only a single accepted `modify` applies its full CoW worktree as-is/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /strictly file-disjoint and interface-independent/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /never ask parallel `modify` workers to `git commit`/);
+  // The `\n\nSpecialists:` anchor `withProgressUpdates` inserts before is intact.
+  assert.ok(DEFAULT_MAIN_SYSTEM_PROMPT.includes('\n\nSpecialists:'));
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-agents-'));
   const repo = path.join(root, 'nested', 'repo');
   await fs.mkdir(repo, { recursive: true });

@@ -12,6 +12,12 @@
  * waiting for a sibling that has not been scheduled yet — which is what deadlocked
  * whenever the tool-call concurrency budget was smaller than the number of
  * `modify` calls in the turn.
+ *
+ * The deadline is a backstop for a sibling that never reports, never a runtime
+ * budget for the batch: it only runs while NO dispatched sibling is executing.
+ * Real `modify` workers routinely run for minutes, so a timer armed while they
+ * run would fire under them, flush an empty batch, and let each late worker
+ * apply its own worktree outside the 3-way merge — clobbering the others.
  */
 
 /** How long a batch waits for expected siblings that have not joined yet. */
@@ -30,25 +36,52 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
 export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = {}) {
   const batches = new Map();
   /**
-   * Keys whose batch already settled, each with the call ids it counted: a sibling
-   * that reports again is ignored, and a straggler that never joined applies alone.
+   * Keys whose batch already settled, each with the call ids it counted and how
+   * many siblings it expected: a sibling that reports again is ignored, and a
+   * straggler that never joined is merged (never applied raw) when its batch was
+   * a parallel one — so it cannot bypass the 3-way merge and clobber the files
+   * and `.git/` of the siblings that already landed.
    */
   const settled = new Map();
   /** Apply/merge promises still running, by key — what {@link whenSettled} waits on. */
   const inflight = new Map();
 
   /** Apply one accepted worktree or merge several; `undefined` when none was accepted. */
-  const settle = async (workspaces, context, lastJoiner, batch) => {
+  const settle = async (workspaces, context, lastJoiner, batch, forceMerge = false) => {
     if (workspaces.length === 0) return undefined;
     // `meta` tells the apply/merge who owns which worktree and which owner is
     // awaiting this result: only that sibling reports its own conflicts in its
     // tool result, everything else goes to the notice channel.
     const meta = { owners: batch.owners, lastJoiner };
-    const applied = workspaces.length === 1
-      ? await apply(workspaces[0], context, meta)
-      : await merge(workspaces, context, meta);
+    const applied = forceMerge || workspaces.length !== 1
+      ? await merge(workspaces, context, meta)
+      : await apply(workspaces[0], context, meta);
     if (typeof onApplied === 'function') onApplied(applied, context);
     return applied;
+  };
+
+  /**
+   * The deadline only runs while nothing is executing: a batch whose dispatched
+   * siblings are still running (or that is waiting for a scheduler slot to free)
+   * must never time out, so the timer is cleared the moment a sibling starts and
+   * armed again only once every known sibling has reported and the batch is still
+   * waiting on one that never arrived.
+   */
+  const syncTimer = (key, batch) => {
+    if (batch.flushed) return;
+    if (batch.pending > 0 && batch.active.size === 0) {
+      if (batch.timer !== undefined) return;
+      batch.timer = setTimeout(() => {
+        batch.timer = undefined;
+        void flush(key, batch, true);
+      }, deadlineMs);
+      if (typeof batch.timer?.unref === 'function') batch.timer.unref();
+      return;
+    }
+    if (batch.timer !== undefined) {
+      clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
   };
 
   const flush = (key, batch, late = false, lastJoiner = undefined) => {
@@ -59,16 +92,20 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
       batch.timer = undefined;
     }
     batches.delete(key);
-    // A straggler's own one-sibling batch reuses the key: keep every id counted so far.
+    // A straggler's own one-sibling batch reuses the key: keep every id counted
+    // so far, and the expected count of the parallel batch it arrived late for.
     const counted = settled.get(key);
-    settled.set(key, counted === undefined ? batch.joined : new Set([...counted, ...batch.joined]));
+    settled.set(key, {
+      joined: counted === undefined ? batch.joined : new Set([...counted.joined, ...batch.joined]),
+      expected: Math.max(counted?.expected ?? 1, batch.expected),
+    });
     // Bounded memory: a long session settles many keys.
     if (settled.size > 256) settled.delete(settled.keys().next().value);
     const missing = Math.max(0, batch.pending);
     batch.done = (async () => {
       const { workspaces, context } = batch;
       try {
-        return await settle(workspaces, context, lastJoiner, batch);
+        return await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true);
       } finally {
         // The batch owns every worktree handed to it (a worker that returned early
         // must not dispose its upper layer before the merge reads it): release them
@@ -93,25 +130,29 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     return batch.done;
   };
 
-  /** The batch for `key`, armed with the number of modify calls dispatched in the turn. */
+  /** The batch for `key`, counted with the number of modify calls dispatched in the turn. */
   const ensure = (key, expected, context) => {
     let batch = batches.get(key);
     if (batch === undefined) {
+      const count = Math.max(1, Number(expected) || 1);
       batch = {
-        pending: Math.max(1, Number(expected) || 1),
+        expected: count,
+        pending: count,
         workspaces: [],
         /** worktree -> owner ({ callId, task }) for the siblings that reported one. */
         owners: new Map(),
         /** Call ids already counted, so a sibling is never counted twice. */
         joined: new Set(),
+        /** Call ids of siblings dispatched and still executing: they pause the deadline. */
+        active: new Set(),
         context,
         timer: undefined,
         flushed: false,
+        /** A straggler of a parallel batch merges alone instead of applying raw. */
+        forceMerge: false,
         done: undefined,
       };
       batches.set(key, batch);
-      batch.timer = setTimeout(() => { void flush(key, batch, true); }, deadlineMs);
-      if (typeof batch.timer?.unref === 'function') batch.timer.unref();
     }
     return batch;
   };
@@ -121,9 +162,20 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    * deadline) exists before any sibling reports. A sibling DSH refuses to dispatch,
    * or a turn cancelled before dispatch, then no longer starts the clock late — the
    * turn-end flush settles what was accepted.
+   *
+   * @param {object} armOptions
+   * @param {string} armOptions.key batch identity (session + trunk continuation)
+   * @param {number} armOptions.expected `modify` calls dispatched in the turn
+   * @param {object} [armOptions.context]
+   * @param {string} [armOptions.callId] the dispatched sibling's tool call id: while
+   *   it is known to be executing the batch deadline is paused. Without it the
+   *   deadline is armed immediately (a caller that cannot name its siblings).
    */
-  const arm = ({ key, expected, context = {} }) => {
-    ensure(key, expected, context);
+  const arm = ({ key, expected, context = {}, callId }) => {
+    const batch = ensure(key, expected, context);
+    const id = typeof callId === 'string' && callId.length > 0 ? callId : undefined;
+    if (id !== undefined && !batch.joined.has(id)) batch.active.add(id);
+    syncTimer(key, batch);
   };
 
   /**
@@ -143,20 +195,31 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    */
   const join = ({ key, expected, workspace, success = true, context = {}, owner, callId = owner?.callId }) => {
     const id = typeof callId === 'string' && callId.length > 0 ? callId : undefined;
-    if (id !== undefined && (batches.get(key)?.joined.has(id) || settled.get(key)?.has(id))) {
+    const previous = settled.get(key);
+    if (id !== undefined && (batches.get(key)?.joined.has(id) || previous?.joined.has(id) === true)) {
       return Promise.resolve(undefined);
     }
     // A sibling that reports after the batch already settled (turn end, dispose) has
-    // nothing left to wait for: its worktree is applied on its own, reported as late.
-    const straggler = settled.has(key) && !batches.has(key);
+    // nothing left to wait for. Its worktree is merged on its own — never applied
+    // raw — when the batch it missed was a parallel one, so it cannot overwrite what
+    // its siblings already landed.
+    const straggler = previous !== undefined && !batches.has(key);
     const batch = ensure(key, straggler ? 1 : expected, context);
-    if (id !== undefined) batch.joined.add(id);
+    if (straggler && previous.expected > 1) batch.forceMerge = true;
+    if (id !== undefined) {
+      batch.joined.add(id);
+      // The sibling has reported: it no longer pauses the deadline.
+      batch.active.delete(id);
+    }
     if (success && workspace !== undefined) {
       batch.workspaces.push(workspace);
       if (owner !== undefined && owner !== null) batch.owners.set(workspace, owner);
     }
     batch.pending -= 1;
-    if (batch.pending > 0) return Promise.resolve(undefined);
+    if (batch.pending > 0) {
+      syncTimer(key, batch);
+      return Promise.resolve(undefined);
+    }
     // `owner` is the awaiting caller: it receives the merge result (and so its own
     // conflicts). A late flush has nobody awaiting it.
     return flush(key, batch, straggler, owner);

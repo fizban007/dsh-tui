@@ -86,7 +86,9 @@ the base `agent-default-model` row and mount a profile-local one:
 ## Flare Code system prompt and workers
 
 `flare-agent` installs a `complete: true` system-prompt section containing
-flare-code's exact `DEFAULT_MAIN_SYSTEM_PROMPT` (4,196 characters) plus the
+flare-code's `DEFAULT_MAIN_SYSTEM_PROMPT` — edited so routing asks for light,
+self-contained `modify` units and states when `modify` calls run sequentially
+versus in parallel — plus the
 repository `AGENTS.md` composition from
 `flare-code/src/agents_md.rs` (root plus up to 8 ancestors, ordered outermost
 first, 32 KiB shared byte budget). The profile should suppress other DSH prompt
@@ -152,8 +154,13 @@ thread registers only `scout`, `audit`, and `modify`:
   `onModifyResult` threw), and a batch that never sees all its expected siblings
   still completes at a deadline (`MODIFY_BATCH_DEADLINE_MS`, 30 s) or when the
   session disposes, applying whatever was accepted.
-  The batch is **armed at dispatch** (`arm()`), so the deadline starts when the
-  calls are dispatched rather than at the first report. A sibling DSH never
+  The deadline is a **backstop for a sibling that never reports, never a runtime
+  budget for the batch**: it only runs while no dispatched sibling is executing.
+  The batch is **counted at dispatch** (`arm()`), which names the dispatched
+  `callId` and so pauses the timer while that sibling runs; a sibling that starts
+  later (a concurrency slot freeing up) clears a pending timer again. Two `modify`
+  workers running for minutes therefore settle together through the 3-way merge
+  instead of timing out under themselves and landing one worktree each. A sibling DSH never
   dispatches (a denied approval, a policy refusal, an abort before dispatch) is
   counted from the `tool/result` DSH records for it: `agent.js` joins every
   `modify` call of the step from its `tool/result`, and joins are idempotent per
@@ -165,8 +172,10 @@ thread registers only `scout`, `audit`, and `modify`:
   `onLateSettled({ applied, error, missing })` instead of being discarded;
   `agent.js` turns that into a `phase: 'notice'` worker-progress event that the TUI
   renders as a transcript notice (`missing` is how many expected siblings never
-  reported). A straggler that reports *after* the batch settled has its worktree
-  applied on its own (also reported as late). An early joiner's result carries
+  reported). A straggler that reports *after* a settled parallel batch has its
+  worktree merged on its own instead of applied raw (also reported as late), so it
+  can never overwrite what its siblings already landed; a straggler of a
+  single-sibling batch is still applied on its own. An early joiner's result carries
   `BATCH_QUEUED_NOTE`: its change is merged with its siblings' before the next
   step, and a conflict it causes is listed on the sibling that finished last.
   A worker that joins a batch hands its worktree to it: the batch disposes every

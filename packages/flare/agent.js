@@ -268,11 +268,13 @@ export function apply(ctx, config) {
           context: batchContext,
           ...(owner === undefined ? {} : { owner }),
         });
-        // Arm the batch at dispatch, not at the first report: the deadline then starts
-        // when the modify calls are actually dispatched. A sibling DSH refuses to
-        // dispatch is counted from its `tool/result` (see the session/event listener).
+        // Count this sibling at dispatch, not at the first report, and name its call id:
+        // a batch whose sibling is known to be executing never starts its deadline (a
+        // long-running modify worker must not time out under itself and land outside
+        // the 3-way merge). A sibling DSH refuses to dispatch is counted from its
+        // `tool/result` (see the session/event listener).
         if (kind === 'modify' && expectedModify > 1) {
-          modifyBatches.arm({ key: batchKey, expected: expectedModify, context: batchContext });
+          modifyBatches.arm({ key: batchKey, expected: expectedModify, context: batchContext, callId: exec.callId });
         }
         // One compact `plugin:flare/worker` record per call, whatever happens to it. The
         // worker reports its own summary through `onSummary` (awaited in `runWorker`'s
@@ -371,7 +373,7 @@ export function apply(ctx, config) {
   registerWorkerTool(
     'modify',
     'task',
-    'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.',
+    'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Keep each `modify` call a light, self-contained unit—one cohesive feature, fix, or small cluster of files—not a monolithic pass; run `modify` calls sequentially when their units share files, depend on each other\'s types, APIs, or outputs, or need `git commit` or build outputs preserved, and in parallel only when their edits are strictly file-disjoint and interface-independent. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers; never have parallel `modify` workers `git commit`). Failed or cancelled workers roll back atomically with 0 bytes written.',
   );
 
   const flareService = ctx.get('flare');
