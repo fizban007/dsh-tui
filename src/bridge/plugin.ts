@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
-import { listSessionsFrom } from './sessions.js'
+import { createSessionDetailCache, listSessionsFrom } from './sessions.js'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
@@ -19,6 +19,12 @@ const PROTOCOL_VERSION = 1
  * older page slices this cache instead of reading the file again.
  */
 const historyLogCache = createHistoryLogCache()
+/**
+ * Per-session listing detail keyed by the snapshot's `revision` / `sizeBytes`: a
+ * `session/list` ranks every candidate by its newest event, so without this every
+ * log was re-read on every listing even when nothing had changed.
+ */
+const sessionDetailCache = createSessionDetailCache()
 
 function findDshRoot(): string {
   const override = process.env.DSH_TUI_DSH_ROOT
@@ -220,8 +226,10 @@ class BridgeServer extends BaseServer {
       throw new Error('session/list needs the sessionPersistence service in this profile')
     }
     // The listing itself lives in ./sessions.ts (pure, tested with a fake persistence):
-    // every candidate is read and ranked by last activity *before* the limit is applied.
-    return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, resolve)
+    // every candidate is ranked by last activity *before* the limit is applied, and a
+    // log whose snapshot revision/size has not changed is served from the detail cache
+    // instead of being read again.
+    return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, resolve, sessionDetailCache)
   }
 
   private async setSessionConfig(params: any): Promise<any> {

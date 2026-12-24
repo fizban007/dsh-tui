@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  createSessionDetailCache,
   listSessionsFrom,
   rankSessionsByActivity,
   selectSessionPage,
@@ -116,5 +117,148 @@ describe('session/list (audit B6)', () => {
   it('keeps the activity ranking when the caller does not want titles', async () => {
     const result = await listSessionsFrom(persistence, live, { cwd: '/work', limit: 1, titles: false })
     expect(result.sessions).toEqual([{ sessionId: 'old', cwd: '/work', createdAt: 100, live: true }])
+  })
+})
+
+describe('session detail cache (audit B6 performance note)', () => {
+  /** A persistence whose snapshots carry the revision/sizeBytes the jsonl store reports. */
+  const stamped = () => {
+    const logs: Record<string, { events: any[]; revision: string; sizeBytes: number }> = {
+      old: {
+        events: [
+          { type: 'session/title', time: 900, data: { title: 'Picked up again' } },
+          { type: 'user/message', time: 905, data: { content: [{ type: 'text', text: 'continue this' }], source: { kind: 'user' } } },
+        ],
+        revision: 'dev:1:ino:1:size:300:mtime:900',
+        sizeBytes: 300,
+      },
+      new: {
+        events: [{ type: 'user/message', time: 500, data: { content: [{ type: 'text', text: 'fresh one' }], source: { kind: 'user' } } }],
+        revision: 'dev:1:ino:2:size:200:mtime:500',
+        sizeBytes: 200,
+      },
+    }
+    const opened: string[] = []
+    const persistence: SessionPersistenceLike = {
+      list: async () => [
+        { header: { id: 'new', cwd: '/work', createdAt: 500 }, revision: logs.new.revision, sizeBytes: logs.new.sizeBytes },
+        { header: { id: 'old', cwd: '/work', createdAt: 100 }, revision: logs.old.revision, sizeBytes: logs.old.sizeBytes },
+      ],
+      open: async (id) => {
+        opened.push(id)
+        const log = logs[id]
+        if (log === undefined) throw new Error('unreadable')
+        return { read: async () => ({ events: log.events }), close: async () => {} }
+      },
+    }
+    return { persistence, opened, logs }
+  }
+
+  it('reuses a cached detail when the snapshot stamp is unchanged', async () => {
+    const { persistence, opened } = stamped()
+    const cache = createSessionDetailCache()
+    const noLive = { has: () => false }
+
+    const first = await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(opened).toEqual(['new', 'old'])
+    expect(first.sessions.map(entry => entry.sessionId)).toEqual(['old', 'new'])
+    expect(first.sessions[0]).toMatchObject({ title: 'Picked up again', preview: 'continue this', updatedAt: 905, live: false })
+    expect(cache.size).toBe(2)
+
+    // Nothing about the logs changed (same revision, same size): no log is opened again,
+    // and the listing is identical — ranking, title, preview and activity included.
+    opened.length = 0
+    const second = await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(opened).toEqual([])
+    expect(second).toEqual(first)
+  })
+
+  it('reads a log again when it grew, and only that one', async () => {
+    const { persistence, opened, logs } = stamped()
+    const cache = createSessionDetailCache()
+    const noLive = { has: () => false }
+    await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    opened.length = 0
+
+    // `new` gets used: a newer event, a bigger file, a new revision.
+    logs.new.events.push(
+      { type: 'session/title', time: 1500, data: { title: 'Second wind' } },
+      { type: 'user/message', time: 1600, data: { content: [{ type: 'text', text: 'keep going' }], source: { kind: 'user' } } },
+    )
+    logs.new.revision = 'dev:1:ino:2:size:420:mtime:1600'
+    logs.new.sizeBytes = 420
+
+    const after = await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(opened).toEqual(['new'])
+    // The grown session now leads the ranking with its new title and activity (the
+    // preview is still the session's first user message).
+    expect(after.sessions.map(entry => entry.sessionId)).toEqual(['new', 'old'])
+    expect(after.sessions[0]).toMatchObject({ title: 'Second wind', preview: 'fresh one', updatedAt: 1600 })
+    expect(after.sessions[1]).toMatchObject({ title: 'Picked up again', updatedAt: 905 })
+  })
+
+  it('reads every listing when the backend reports no revision or size', async () => {
+    // A backend with no stamp cannot tell us a log stayed the same, so nothing is
+    // cached for it — a stale activity time would rank the wrong session.
+    const opened: string[] = []
+    const stampFree: SessionPersistenceLike = {
+      list: async () => [{ header: { id: 'old', cwd: '/work', createdAt: 100 } }],
+      open: async (id) => {
+        opened.push(id)
+        return { read: async () => ({ events: [{ type: 'turn/start', time: 700 }] }), close: async () => {} }
+      },
+    }
+    const cache = createSessionDetailCache()
+    const noLive = { has: () => false }
+    await listSessionsFrom(stampFree, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    await listSessionsFrom(stampFree, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(opened).toEqual(['old', 'old'])
+    expect(cache.size).toBe(0)
+  })
+
+  it('does not cache a log it could not read', async () => {
+    const attempts: string[] = []
+    let readable = false
+    const flaky: SessionPersistenceLike = {
+      list: async () => [{ header: { id: 's', cwd: '/work', createdAt: 100 }, revision: 'r1', sizeBytes: 10 }],
+      open: async (id) => {
+        attempts.push(id)
+        if (!readable) throw new Error('unreadable')
+        return { read: async () => ({ events: [{ type: 'turn/start', time: 800 }] }), close: async () => {} }
+      },
+    }
+    const cache = createSessionDetailCache()
+    const noLive = { has: () => false }
+    const broken = await listSessionsFrom(flaky, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(broken.sessions[0]?.updatedAt).toBeUndefined()
+    expect(cache.size).toBe(0)
+
+    readable = true
+    const fixed = await listSessionsFrom(flaky, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(attempts).toEqual(['s', 's'])
+    expect(fixed.sessions[0]?.updatedAt).toBe(800)
+    expect(cache.size).toBe(1)
+
+    // Now cached: a third listing reads nothing.
+    attempts.length = 0
+    await listSessionsFrom(flaky, noLive, { cwd: '/work', limit: 5 }, value => value, cache)
+    expect(attempts).toEqual([])
+  })
+
+  it('bounds the cache and evicts the least recently used session', () => {
+    const cache = createSessionDetailCache(2)
+    const detail = { updatedAt: 1 }
+    cache.set('a', { stamp: 'a1', detail })
+    cache.set('b', { stamp: 'b1', detail })
+    // Touching `a` makes `b` the least recently used entry.
+    expect(cache.get('a')?.stamp).toBe('a1')
+    cache.set('c', { stamp: 'c1', detail })
+    expect(cache.size).toBe(2)
+    expect(cache.get('b')).toBeUndefined()
+    expect(cache.get('a')?.stamp).toBe('a1')
+    expect(cache.get('c')?.stamp).toBe('c1')
+    cache.delete('a')
+    expect(cache.get('a')).toBeUndefined()
+    expect(cache.size).toBe(1)
   })
 })

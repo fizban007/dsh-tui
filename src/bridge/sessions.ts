@@ -7,6 +7,11 @@
  * newest persisted event, not the time it was created. Ranking by `createdAt`
  * first handed back the newest *created* session even when an older one had been
  * used more recently.
+ *
+ * Ranking needs every candidate's activity, so every log would be read on every
+ * listing. A `SessionDetailCache` keyed by the snapshot's `revision` / `sizeBytes`
+ * avoids re-reading a log the listing already knows is unchanged; the bridge keeps
+ * one such cache per process.
  */
 
 /** A listed session with the activity time its log reports. */
@@ -19,6 +24,83 @@ export interface ListedSession {
   live: boolean
   title?: string
   preview?: string
+}
+
+/** What the listing derives from a session's log: its last activity, title and preview. */
+export interface SessionDetail {
+  updatedAt: number
+  title?: string
+  preview?: string
+}
+
+/** One cached detail plus the snapshot stamp it was read at. */
+export interface CachedSessionDetail {
+  /** The `revision` / `sizeBytes` the listing reported when the log was read. */
+  stamp: string
+  detail: SessionDetail
+}
+
+/**
+ * A bounded, per-session cache of the detail a listing derived from a log.
+ *
+ * Every candidate in a `session/list` has to be read for its activity time, so a
+ * listing with many sessions (or `-c`, which needs the oldest one too) re-reads
+ * every log each time. The snapshot the listing already carries names the log's
+ * revision and size, so an entry read at that same stamp is reused and only a
+ * log that actually changed is read again.
+ */
+export interface SessionDetailCache {
+  get(sessionId: string): CachedSessionDetail | undefined
+  set(sessionId: string, entry: CachedSessionDetail): void
+  delete(sessionId: string): void
+  readonly size: number
+}
+
+/** Sessions kept in a {@link SessionDetailCache}. */
+const DEFAULT_CACHE_ENTRIES = 64
+
+/** A fresh detail cache for {@link listSessionsFrom}; least recently used is evicted. */
+export function createSessionDetailCache(maxEntries: number = DEFAULT_CACHE_ENTRIES): SessionDetailCache {
+  const entries = new Map<string, CachedSessionDetail>()
+  const limit = Math.max(1, Math.floor(maxEntries))
+  return {
+    get(sessionId) {
+      const hit = entries.get(sessionId)
+      if (hit === undefined) return undefined
+      // Re-insert so a session that is listed every time stays the most recently used.
+      entries.delete(sessionId)
+      entries.set(sessionId, hit)
+      return hit
+    },
+    set(sessionId, entry) {
+      entries.delete(sessionId)
+      entries.set(sessionId, entry)
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value
+        if (oldest === undefined) break
+        entries.delete(oldest)
+      }
+    },
+    delete(sessionId) {
+      entries.delete(sessionId)
+    },
+    get size() {
+      return entries.size
+    },
+  }
+}
+
+/**
+ * The identity of a stored log as the listing reports it: the backend's `revision`
+ * (which the jsonl store builds from dev/ino/size/mtime/ctime) and `sizeBytes`.
+ * `undefined` when the backend reports neither, so nothing is cached for it and the
+ * log is read every time — a stale detail would be worse than a re-read.
+ */
+function snapshotStamp(snapshot: any): string | undefined {
+  const revision = typeof snapshot?.revision === 'string' && snapshot.revision.length > 0 ? snapshot.revision : undefined
+  const size = typeof snapshot?.sizeBytes === 'number' && Number.isFinite(snapshot.sizeBytes) ? `size:${snapshot.sizeBytes}` : undefined
+  if (revision === undefined && size === undefined) return undefined
+  return `${revision ?? ''}|${size ?? ''}`
 }
 
 function finite(value: number | undefined): number {
@@ -75,40 +157,59 @@ export interface SessionPersistenceLike {
 
 const DEFAULT_LIMIT = 25
 
+/** Apply a session's log detail to its listing entry. */
+function applyDetail(session: ListedSession, detail: SessionDetail): void {
+  session.updatedAt = detail.updatedAt
+  if (detail.title !== undefined) session.title = detail.title
+  if (detail.preview !== undefined) session.preview = detail.preview
+}
+
 /**
  * `session/list`: the `limit` most recently active sessions whose header matches the
  * working-directory filter, with titles and previews from their logs.
  *
- * Every candidate is read before the page is taken — the activity ranking needs the
- * newest event time — so a `limit: 1` request (`-c`) continues the session that was
- * used last rather than the one created last.
+ * Every candidate would otherwise be read before the page is taken — the activity
+ * ranking needs the newest event time — so a `limit: 1` request (`-c`) continues the
+ * session that was used last rather than the one created last. With a `cache`, a log
+ * whose snapshot stamp (`revision` / `sizeBytes`) has not changed since it was read is
+ * served from the cache instead of being read again; a log that grew has a new stamp
+ * and is read.
  */
 export async function listSessionsFrom(
   persistence: SessionPersistenceLike,
   live: { has(id: string): boolean },
   params: SessionQuery = {},
   resolvePath: (value: string) => string = value => value,
+  cache?: SessionDetailCache,
 ): Promise<{ sessions: ListedSession[]; total: number }> {
   const listed = await persistence.list({})
   const cwdFilter = typeof params.cwd === 'string' ? resolvePath(params.cwd) : undefined
   const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : DEFAULT_LIMIT
   const sessions: ListedSession[] = []
+  const stamps = new Map<string, string | undefined>()
   for (const snapshot of listed) {
     const header = snapshot?.header
     if (header === undefined || header.origin === 'subagent') continue
     if (typeof header.cwd !== 'string' || !header.cwd.startsWith('/')) continue
     if (cwdFilter !== undefined && resolvePath(header.cwd) !== cwdFilter) continue
     sessions.push({ sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt ?? 0, live: live.has(header.id) })
+    stamps.set(header.id, snapshotStamp(snapshot))
   }
   for (const session of sessions) {
+    const stamp = stamps.get(session.sessionId)
+    const cached = stamp === undefined || cache === undefined ? undefined : cache.get(session.sessionId)
+    if (cached !== undefined && cached.stamp === stamp) {
+      // Same revision and size as when it was read: the log cannot have changed.
+      applyDetail(session, cached.detail)
+      continue
+    }
     try {
       const handle = await persistence.open(session.sessionId, 'read')
       try {
         const result = await handle.read()
         const detail = summarizeSessionEvents(Array.isArray(result?.events) ? result.events : [], session.createdAt)
-        session.updatedAt = detail.updatedAt
-        if (detail.title !== undefined) session.title = detail.title
-        if (detail.preview !== undefined) session.preview = detail.preview
+        applyDetail(session, detail)
+        if (stamp !== undefined && cache !== undefined) cache.set(session.sessionId, { stamp, detail })
       } finally {
         try { await handle.close() } catch { /* already closed */ }
       }
