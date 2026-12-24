@@ -42,6 +42,8 @@ Config fields for `llm-flare`:
 | `apiKeyEnv` | `FLARE_API_KEY` | environment fallback for the bearer token |
 | `timeoutMs` | `120000` | deadline for unary capability/continuation RPCs |
 | `catalog` | `dsh` | `dsh` sends the request's DSH tool schemas; `flare` declares flare-code's full immutable catalog once at token 0 and restricts main-thread turns to the visible DSH tools |
+| `followMaxConcurrency` | `true` | Size the host agent loop's parallel tool-call budget from the server's `max_concurrency` |
+| `retireTrunkOnSessionClose` | `true` | Delete the session's residual trunk continuation when the agent is disposed; the first turn of a resumed session then rebuilds from the transcript (one full re-prefill) |
 
 Config fields for `flare-agent`:
 
@@ -49,10 +51,23 @@ Config fields for `flare-agent`:
 | --- | --- | --- |
 | `systemPrompt` | `''` | Override for flare-code's `DEFAULT_MAIN_SYSTEM_PROMPT` |
 | `loadAgentsMd` | `true` | Append repository `AGENTS.md` guidance composed from the session working directory and ancestors |
+| `screenReadOnly` | `false` | Screen read-only worker actions (an out-of-repo `read`) through SystemOne too. Off by default: a read-only action never prompts for approval. **Divergence from flare-code**, which screens external reads |
 
 Models are discovered from `GetCapabilities` (`served_names`, then the canonical
 `model_id`). The loaded model, reasoning-effort ladder, context length, vision
 support, and strict-tool capability all come from the server.
+
+Concurrency does too. With `followMaxConcurrency` on (the default), every fresh
+`GetCapabilities` read — including the cache warm-up at plugin start — writes
+the server's `max_concurrency` into the agent loop's volatile
+`maxParallelToolCalls` config (`packages/flare/src/budget.js`), so a batch of
+`scout`/`audit`/`modify` forks fans out to the server's own ceiling the way
+flare-code does, with no hardcoded `agent-loop` row in the profile patch. The
+loop reads that field once per tool batch, so the update is live-only: no
+profile-patch rewrite and no loader reconcile. A profile with no agent loop, a
+server that is offline, or a non-positive `max_concurrency` all leave the
+profile's own budget untouched; set `followMaxConcurrency: false` to keep a
+fixed budget of your own.
 
 To make Flare the default in a profile without changing other profiles, disable
 the base `agent-default-model` row and mount a profile-local one:
@@ -116,15 +131,34 @@ thread registers only `scout`, `audit`, and `modify`:
   matching flare-code's zero-decode background prefill path; other tools fall
   back to ordinary tool-result deltas.
 - `/v1/systemone` safety screening ports `safety.rs`: every worker shell command
-  and out-of-repo file operation is screened (threshold 0.85). Flagged actions
+  and out-of-repo write is screened (threshold 0.85). Flagged actions
   route through DSH's `ctx.approval.request` service and fail closed when no
   answerer exists; `allowUnsafe` behaves like flare-code's `--allow-unsafe`.
+  Read-only actions are exempt by default: an out-of-repo `read` is allowed
+  outright without screening or approval (`isReadOnlyAction` in
+  `src/safety.js`). `view_image` is repo-confined before it reaches the
+  authorizer, and `shell` is screened as a whole command because read-only-ness
+  is a property of the command, not the tool. This **diverges from flare-code**,
+  which screens external reads too, and it gives up the credential-read check in
+  the `external_file_op` false criteria: `flare-agent.screenReadOnly: true` opts
+  back into flare-code's behaviour.
   DSH's `danger-full-access` preset sets the approval policy to `never` (DSH
   itself rejects requests before dispatch), so the authorizer treats `never` as
   full access and auto-allows flagged worker actions. Under the `ask` policy,
   `dsh-tui` shows the approval modal with **Allow once**, **Allow for session**
   (via the bridge's `flare/allow-session` method, which grants the session in
   the flare service), and **Reject**.
+- Worker progress events (`onProgress` → `dsh-tui/worker-progress`) are `start`,
+  `round`, `tool` (name + argument summary), `output` (throttled shell stdout),
+  `nudge`, and — new — `reasoning` / `text`: the worker's own streaming prose,
+  coalesced in `worker.js` (120 ms or 512 chars, always flushed before the next
+  non-delta event of the round) so a host can show a live streaming preview
+  without one notification per token. A host should prefer `reasoning`: a
+  worker's answer text narrates shell output and ends in the finish JSON, so
+  `dsh-tui` renders reasoning only — and only its prose lines, since a worker
+  continues from the appended shell output and so quotes that output in its
+  reasoning (a host showing a label should skip fenced/quoted blocks and lines
+  echoing the lane's retained `output` lines rather than display them).
 - Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
   streaming substring, n-gram, low-novelty, and tool-argument repetition
   detection with up to two restarts/nudges per turn, plus repeated-call,
@@ -168,8 +202,20 @@ Verification of the migration:
   content, tools, model, and reasoning effort in the assistant message's
   `replayState`. A resumed session reuses the continuation when the prefix and
   tools still match; otherwise it rebuilds from the DSH transcript.
-- Deletes nothing implicitly on the trunk. A rebuild creates a new continuation;
-  a server restart or LRU eviction is handled by the same rebuild path.
+- Retires superseded trunk continuations, matching flare-code's trunk policy:
+  the persisted per-turn leaves are kept (only the *replaced* ones go), the
+  delete is a plain record delete with no prefix-cache eviction (flare-code
+  evicts KV only for worker branches, because the shared trunk prefix is what
+  every fork reuses), and it happens only after the replacement continuation
+  exists. Three sites: a rejected anchor's id once the fresh continuation is
+  minted, the parent orphaned by a rebuild retry once the rebuilt one exists,
+  and the session's residual leaf on `agent/disposed`
+  (`retireTrunkOnSessionClose: false` keeps it, which saves the re-prefill a
+  resumed session would otherwise pay on its first turn). A missing record
+  (`not_found`) is swallowed, and a fork still naming an id — a worker's first
+  round, `/btw`, or compaction — pins it, so the delete waits for the fork's
+  last round to finish instead of aborting it. A server restart or LRU eviction
+  is still handled by the same rebuild path.
 
 ## Requirements and limits
 
