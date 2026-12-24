@@ -697,40 +697,50 @@ function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): Re
   return out
 }
 
-function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget): RenderedLine[] {
+interface FlareResultStyle {
+  /** Gutter printed on every row (worker lanes indent by a branch, `/btw` cards by a pipe). */
+  indent?: string
+  /** Dim the body (worker lanes) or print it in the terminal's normal color (`/btw` cards). */
+  dim?: boolean
+}
+
+function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget, style: FlareResultStyle = {}): RenderedLine[] {
+  const indent = style.indent ?? INDENT
+  const dim = style.dim ?? true
+  const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
   const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), ...(target === undefined ? {} : { click: target }) }) }
-  const bodyWidth = Math.max(10, width - cellWidth(INDENT))
+  const bodyWidth = Math.max(10, width - cellWidth(indent))
   for (const line of markdownLines(flare.summary, bodyWidth)) {
-    const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, dim: true })
-    push([{ text: INDENT, color: 'rule' }, ...styled])
+    const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
+    push([{ text: indent, color: 'rule' }, ...styled])
   }
   if (flare.pins.length > 0 || flare.droppedPins > 0) {
     const dropped = flare.droppedPins > 0 ? `, ${flare.droppedPins} dropped` : ''
-    push([{ text: INDENT, color: 'rule' }, { text: `Pins (${flare.pins.length}${dropped})`, bold: true, dim: true }])
+    push([{ text: indent, color: 'rule' }, { text: `Pins (${flare.pins.length}${dropped})`, bold: true, ...quiet }])
     for (const pin of flare.pins) {
-      push([{ text: INDENT, color: 'rule' }, { text: '  ' }, { text: pin.header, color: 'accent', dim: true }])
-      for (const row of wrapSpans([{ text: pin.snippet, dim: true }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: INDENT, color: 'rule' }, { text: '  ' }, ...row.spans])
+      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: pin.header, color: 'accent', ...quiet }])
+      for (const row of wrapSpans([{ text: pin.snippet, ...quiet }], Math.max(8, bodyWidth - 2))) {
+        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
       }
     }
   }
   if (flare.imagePins.length > 0) {
-    push([{ text: INDENT, color: 'rule' }, { text: `Image pins (${flare.imagePins.length})`, bold: true, dim: true }])
+    push([{ text: indent, color: 'rule' }, { text: `Image pins (${flare.imagePins.length})`, bold: true, ...quiet }])
     for (const image of flare.imagePins) {
-      for (const row of wrapSpans([{ text: image, dim: true }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: INDENT, color: 'rule' }, { text: '  ' }, ...row.spans])
+      for (const row of wrapSpans([{ text: image, ...quiet }], Math.max(8, bodyWidth - 2))) {
+        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
       }
     }
   }
   if (flare.files.length > 0) {
     const names = flare.files.map(file => file.path).join(', ')
-    push([{ text: INDENT, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, dim: true }])
+    push([{ text: indent, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, ...quiet }])
   }
   if (flare.diff !== undefined) {
     out.push(...unifiedDiffLines(flare.diff, width, target))
   } else if (flare.noChanges) {
-    push([{ text: INDENT, color: 'rule' }, { text: 'No repository changes', dim: true }])
+    push([{ text: indent, color: 'rule' }, { text: 'No repository changes', ...quiet }])
   }
   return out
 }
@@ -1055,6 +1065,9 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
   return out
 }
 
+/** The `/btw` card's body gutter: a pipe on every row, so the indented block reads as one column. */
+const BTW_GUTTER = ' │ '
+
 function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   const failed = item.status === 'error'
@@ -1066,22 +1079,25 @@ function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): Rendered
     { text: item.question, bold: true },
     { text: `  ${meta}`, ...(failed ? { color: 'err' as const } : { dim: true }) },
   ], width, [{ text: '   ' }]))
+  // The body is the answer the user asked for, so it prints in the normal color —
+  // dim is what made the whole card read like a thinking trace.
+  const bodyMark: Span[] = [{ text: BTW_GUTTER, color: 'rule' }]
   if (item.status === 'running') {
     for (const step of item.steps.slice(-3)) {
-      out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: `↳ ${step}`, dim: true }], width, [{ text: '   ' }]))
+      out.push(...gutter(bodyMark, [{ text: `↳ ${step}` }], width, bodyMark))
     }
     for (const line of (item.shellOutput ?? []).slice(-3)) {
-      out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: `$ ${line}`, color: 'code', dim: true }], width, [{ text: '   ' }]))
+      out.push(...gutter(bodyMark, [{ text: `$ ${line}`, color: 'code' }], width, bodyMark))
     }
     return out
   }
   if (item.output !== undefined && item.output.length > 0) {
     const flare = flareWorkerResult('scout', item.output)
     if (flare !== undefined) {
-      out.push(...flareResultLines(flare, width, failed || flare.success === false))
+      out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, { indent: BTW_GUTTER, dim: false }))
     } else {
-      for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : { dim: true }) }], Math.max(8, width - 4))) {
-        out.push({ spans: mergeSpans([{ text: '   ' }, ...line.spans]) })
+      for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : {}) }], Math.max(8, width - cellWidth(BTW_GUTTER)))) {
+        out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...line.spans]) })
       }
     }
   }

@@ -736,6 +736,32 @@ describe('btw cards', () => {
     expect(finished).not.toContain('success: true')
   })
 
+  it('prints the body in normal color behind a pipe gutter', () => {
+    const long = `success: true\nSummary: ${'the parser lives in src/parser.ts and reads the token stream, '.repeat(4)}end.`
+    const done = stateWith([
+      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, output: long },
+    ])
+    const rows = buildLogLines(done, 80, false, p)
+    const text = textOf(rows)
+    const body = rows.slice(1)
+    expect(body.length).toBeGreaterThan(1)
+    // Every body row (wrapped continuations included) carries the card's pipe gutter.
+    for (const line of text.slice(1)) expect(line.startsWith(' │ ')).toBe(true)
+    // The answer prints in the normal color: nothing in the body is dim.
+    expect(spansOf(body).some(span => span.dim === true)).toBe(false)
+    expect(text.join('\n')).toContain('the parser lives in src/parser.ts')
+
+    // The live steps read the same way: pipe gutter, normal color.
+    const running = stateWith([
+      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'running', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
+    ])
+    const liveRows = buildLogLines(running, 80, false, p)
+    const liveBody = liveRows.slice(1)
+    for (const line of textOf(liveBody)) expect(line.startsWith(' │ ')).toBe(true)
+    expect(spansOf(liveBody).some(span => span.dim === true)).toBe(false)
+    expect(textOf(liveBody).join('\n')).toContain('↳ read src/parser.ts:1-40')
+  })
+
   it('marks a cancelled side question without a failure summary', () => {
     const cancelled = stateWith([
       { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'cancelled', steps: [], startedAt: 0, durationMs: 1200 },
