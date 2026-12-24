@@ -5,3 +5,6 @@ dist/
 
 # dsh profile runtime state
 profiles/*/.plugin-manager/
+
+# local research scratch (probe scripts, spikes) — never tracked
+research/
