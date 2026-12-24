@@ -73,7 +73,14 @@ export async function runRaw(options: RawOptions): Promise<number> {
     return 1
   }
   const sessionId = randomUUID()
-  const done = Promise.withResolvers<{ finishReason?: string; finalResponse?: string }>()
+  const done = Promise.withResolvers<{ finishReason?: string; finalResponse?: string; exited?: string }>()
+  let settled = false
+  /** Resolve the completion exactly once, whichever signal gets there first. */
+  const settle = (value: { finishReason?: string; finalResponse?: string; exited?: string }): void => {
+    if (settled) return
+    settled = true
+    done.resolve(value)
+  }
   let sawRunning = false
   let lastText = ''
   let lastReason: string | undefined
@@ -95,12 +102,21 @@ export async function runRaw(options: RawOptions): Promise<number> {
       }
     }
     if (method === 'session.query.completed' && p.sessionId === sessionId) {
-      done.resolve({ ...p, finalResponse: p.finalResponse ?? lastText, finishReason: p.finishReason ?? lastReason })
+      settle({ ...p, finalResponse: p.finalResponse ?? lastText, finishReason: p.finishReason ?? lastReason })
     }
     if (method === 'session.status' && p.sessionId === sessionId) {
       if (p.status === 'running') sawRunning = true
-      if (p.status === 'idle' && sawRunning) done.resolve({ finalResponse: lastText, finishReason: lastReason })
+      if (p.status === 'idle' && sawRunning) settle({ finalResponse: lastText, finishReason: lastReason })
     }
+  })
+
+  // A child that dies after acknowledging the query (or before any completion
+  // notification) would otherwise leave `done.promise` unsettled forever: the
+  // top-level await never settles, node exits 13 and the overlay is left behind.
+  // Settle on exit so the turn always resolves and the close below always runs.
+  connection.onExit((exit) => {
+    const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
+    settle({ finalResponse: lastText, finishReason: 'error', exited: how })
   })
 
   connection.client.onRequest(async (method, params) => {
@@ -131,21 +147,26 @@ export async function runRaw(options: RawOptions): Promise<number> {
     })
     if (!options.json) console.log(`[query] ${preview(JSON.stringify(receipt), 200)}`)
     const completed = await done.promise
+    if (completed.exited !== undefined && !options.json) {
+      console.error(`raw failed: dsh child exited (${completed.exited}) before the turn completed`)
+    }
     if (!options.json) {
       console.log(`[completed] finish=${String(completed.finishReason ?? 'unknown')}`)
       if (typeof completed.finalResponse === 'string' && completed.finalResponse.length > 0) {
         console.log(completed.finalResponse)
       }
     }
-    process.off('SIGINT', onSigint)
-    await connection.close()
-    return interrupted || completed.finishReason === 'error' ? 1 : 0
+    return interrupted || completed.finishReason === 'error' || completed.exited !== undefined ? 1 : 0
   } catch (error) {
-    process.off('SIGINT', onSigint)
     if (error instanceof Error && error.message === 'aborted') return 130
     console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)
     console.error(`diagnostics:\n${connection.diagnostics().slice(0, 8).join('\n')}`)
-    await connection.close()
     return 1
+  } finally {
+    // Always: drop the SIGINT listener and shut the connection down, so the
+    // overlay temp dir is removed however the turn ended (completion, error,
+    // interrupt, or a child that died mid-query).
+    process.off('SIGINT', onSigint)
+    await connection.close().catch(() => { /* already gone */ })
   }
 }

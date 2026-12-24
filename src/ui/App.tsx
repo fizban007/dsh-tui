@@ -143,6 +143,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [menuDismissed, setMenuDismissed] = useState(false)
   const [historyIndex, setHistoryIndex] = useState<number | null>(null)
   const draft = useRef('')
+  const historyWarned = useRef(false)
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
   const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
@@ -238,7 +239,13 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const remember = (text: string): void => {
     setHistory(current => current[current.length - 1] === text ? current : [...current, text].slice(-200))
-    appendHistory(text, targetName)
+    // History is a convenience: a state dir that cannot be written must never
+    // stop the prompt from being sent. Warn once, then keep it in memory only.
+    const written = appendHistory(text, targetName)
+    if (!written.ok && !historyWarned.current) {
+      historyWarned.current = true
+      controller.addNotice(`prompt history is not writable (${written.error ?? 'unknown error'}) — this session keeps it in memory only`, 'warn')
+    }
   }
 
   const copyLast = (): void => {

@@ -39,6 +39,8 @@ Flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir
 
 Flare profile overrides: `--allow-unsafe` (auto-approve flagged actions, `flare-agent.allowUnsafe`), `--no-agents-md` (skip repository `AGENTS.md` in the prompt, `flare-agent.loadAgentsMd: false`), `--progress-updates` (keep flare-agent's `## Progress updates` block, which the `flare` profile turns off for exact flare-code prompt parity), `--url <url>` (flare server endpoint, `llm-flare.baseURL`). Each one is written into the temporary overlay patch as a per-row config override, so it wins over the profile and over your own `patches`; on a target whose profile has no such row the override is dropped and reported as ignored in `/status`, `/diag` and `probe` instead of writing a stray row.
 
+Prompt history lives in `$XDG_STATE_HOME/dsh-tui/history-<target>.jsonl` with a private `0700` directory and `0600` file (an existing world-readable file is tightened on the next write). It is a convenience, never a requirement: a state dir that cannot be written leaves the session running with history in memory only — the prompt still goes out, with a single warn-once notice in the transcript. `dsh-tui raw` settles on child exit too, so a `dsh` that dies after acknowledging the query reports `dsh child exited`, closes the connection and exits 1 instead of hanging with the overlay temp dir left on disk.
+
 ### Sessions and cross-target resume
 
 All targets share the dsh session store under `$DSH_HOME/sessions`, so a session can be left and continued from another target:
