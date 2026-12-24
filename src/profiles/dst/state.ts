@@ -24,12 +24,19 @@ export interface DstTodo {
 
 /** The session's current goal (`goal/change`), as the footer badge and `/goal` see it. */
 export interface DstGoal {
+  /** Stable goal identity across its durable revisions, when the event carried one. */
+  id?: string
   objective: string
-  /** The runner's status string (`active`, `paused`, `blocked`, `completed`, ...). */
+  /**
+   * The goal's durable phase (`active`, `paused`, `blocked`, `complete`), or a legacy
+   * status string (`completed`, `cleared`, …) for older logs.
+   */
   status: string
   /** Model steps the goal has used so far. */
   roundsStarted: number
   maxRounds?: number
+  /** Why the goal was blocked (`phase: 'blocked'`), when the runner named a reason. */
+  blockedReason?: string
 }
 
 /** One child tool call on a running subagent's lane. */
@@ -93,10 +100,12 @@ export function dstState(state: { profileState?: unknown } | undefined): DstStat
 function sameGoal(left: DstGoal | undefined, right: DstGoal | undefined): boolean {
   if (left === right) return true
   if (left === undefined || right === undefined) return false
-  return left.objective === right.objective
+  return left.id === right.id
+    && left.objective === right.objective
     && left.status === right.status
     && left.roundsStarted === right.roundsStarted
     && left.maxRounds === right.maxRounds
+    && left.blockedReason === right.blockedReason
 }
 
 function sameTodos(left: readonly DstTodo[], right: readonly DstTodo[]): boolean {
@@ -115,17 +124,30 @@ function sameSubagent(left: DstSubagentProgress | undefined, right: DstSubagentP
   })
 }
 
-/** A status a goal's `operation` names, when the event's own `goal.status` does not. */
+/**
+ * A status a goal's `operation` names, when the event's own snapshot does not.
+ *
+ * The real `@deepseek-ai/dsh-goal` snapshot carries `phase` on every mutation, so the
+ * reported value wins whenever it is there; the operation is the fallback for a legacy
+ * log that only sent `{ operation, roundsStarted }`. A completion is spelled `complete`
+ * the way the current runner words it; a log that wrote `completed` stays that too, and
+ * both are treated as finished.
+ */
 function goalStatusFor(operation: string, reported: string | undefined, previous: string | undefined): string {
   switch (operation) {
     case 'resume': return 'active'
     case 'pause': return 'paused'
     case 'block': return 'blocked'
-    case 'complete': return 'completed'
+    case 'complete': return reported ?? 'complete'
     case 'create':
     case 'edit': return reported ?? previous ?? 'active'
     default: return reported ?? previous ?? 'active'
   }
+}
+
+/** A goal phase that is over: neither of these belongs in the footer any more. */
+export function goalIsFinished(status: string): boolean {
+  return status === 'complete' || status === 'completed' || status === 'cleared'
 }
 
 /** The validated todo list from a `todo/write` payload (a whole-list snapshot). */
@@ -160,10 +182,28 @@ export function applyDstSessionEvent(
 ): void {
   const type = typeof event?.type === 'string' ? event.type : ''
   // Every session event reaches this hook, and most of them (`step/start`, `tool/call`,
-  // stream chunks, messages) say nothing about the profile's projections: reject them
-  // before touching the state at all.
-  if (type !== 'plan/mode' && type !== 'goal/change' && type !== 'todo/write' && type !== 'turn/end') return
+  // stream chunks, ordinary messages) say nothing about the profile's projections: reject
+  // them before touching the state at all.
+  if (type !== 'plan/mode' && type !== 'goal/change' && type !== 'todo/write' && type !== 'turn/end' && type !== 'user/message') return
   const data = isRecord(event?.data) ? event.data : {}
+  if (type === 'user/message') {
+    // The runner advances a goal's round counter by admitting one goal-sourced user
+    // message per round (`data.source = { kind: 'goal', goalId, revision, round }`).
+    // Every other message is rejected on the source alone, before any state is built.
+    const source = isRecord(data.source) ? data.source : undefined
+    if (source?.kind !== 'goal') return
+    if (typeof source.round !== 'number' || !Number.isFinite(source.round)) return
+    const current = dstState(host.state)
+    const goal = current.goal
+    if (goal === undefined) return
+    // A message for a goal this session is not showing (a stale or foreign round) must
+    // not touch the badge; when either side carries no id there is nothing to compare.
+    if (goal.id !== undefined && typeof source.goalId === 'string' && source.goalId.length > 0 && source.goalId !== goal.id) return
+    const round = Math.max(0, Math.trunc(source.round))
+    if (round <= goal.roundsStarted) return
+    host.set({ profileState: { ...current, goal: { ...goal, roundsStarted: round } } })
+    return
+  }
   const current = dstState(host.state)
   switch (type) {
     case 'plan/mode': {
@@ -187,22 +227,40 @@ export function applyDstSessionEvent(
       // Nothing to show without an objective (a change event for a goal this session
       // never created).
       if (objective === undefined) return
-      const reportedStatus = typeof raw.status === 'string' && raw.status.length > 0 ? raw.status : undefined
+      // The real runner writes `phase`; older logs wrote `status`. Either names where the
+      // goal is, and the operation's own word is only the fallback.
+      const reportedStatus = typeof raw.phase === 'string' && raw.phase.length > 0
+        ? raw.phase
+        : typeof raw.status === 'string' && raw.status.length > 0 ? raw.status : undefined
       const status = goalStatusFor(operation, reportedStatus, current.goal?.status)
       const roundsStarted = typeof data.roundsStarted === 'number' && Number.isFinite(data.roundsStarted)
         ? Math.max(0, Math.trunc(data.roundsStarted))
         : typeof raw.roundsStarted === 'number' && Number.isFinite(raw.roundsStarted)
           ? Math.max(0, Math.trunc(raw.roundsStarted))
           : current.goal?.roundsStarted ?? 0
-      // An edit that does not restate the round budget keeps the one already set.
-      const maxRounds = typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)
-        ? Math.max(0, Math.trunc(raw.maxRounds))
-        : current.goal?.maxRounds
+      // An edit that does not restate the round budget keeps the one already set. The
+      // runner calls the budget `maxGoalRounds`; older logs called it `maxRounds`.
+      const reportedRounds = typeof raw.maxGoalRounds === 'number' && Number.isFinite(raw.maxGoalRounds)
+        ? raw.maxGoalRounds
+        : typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds) ? raw.maxRounds : undefined
+      const maxRounds = reportedRounds === undefined ? current.goal?.maxRounds : Math.max(0, Math.trunc(reportedRounds))
+      const id = typeof raw.id === 'string' && raw.id.length > 0
+        ? raw.id
+        : current.goal?.id
+      // A block carries `{ code, message }`; some logs wrote the reason as a plain string.
+      const blocked = raw.blockedReason
+      const blockedReason = typeof blocked === 'string' && blocked.trim().length > 0
+        ? blocked.trim()
+        : isRecord(blocked) && typeof blocked.message === 'string' && blocked.message.trim().length > 0
+          ? blocked.message.trim()
+          : status === 'blocked' ? current.goal?.blockedReason : undefined
       const goal: DstGoal = {
+        ...(id === undefined ? {} : { id }),
         objective: objective.replace(/\s+/g, ' ').trim(),
         status,
         roundsStarted,
         ...(maxRounds === undefined ? {} : { maxRounds }),
+        ...(blockedReason === undefined ? {} : { blockedReason }),
       }
       if (sameGoal(current.goal, goal)) return
       host.set({ profileState: { ...current, goal } })

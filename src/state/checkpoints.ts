@@ -530,21 +530,65 @@ export async function isGitWorkTree(cwd: string, signal?: AbortSignal): Promise<
   return inside === 'true'
 }
 
+/** What `git rev-parse --show-toplevel` actually said about a directory. */
+export type GitRepoInspection =
+  | { kind: 'repo'; root: string }
+  /** The directory is genuinely outside any git work tree (or inside a bare repository). */
+  | { kind: 'not-repo' }
+  | { kind: 'aborted' }
+  /** Something went wrong that is not "not a repository": no git, a timeout, a broken `.git`, … */
+  | { kind: 'error'; error: string }
+
 /**
- * The repository root of `cwd` (`git rev-parse --show-toplevel`), or `undefined`
- * when `cwd` is not inside a git work tree.
+ * Git's own wording when a directory really holds no work tree: outside any repository,
+ * or inside a bare one (git refuses `--show-toplevel` there). Anything else on a failing
+ * `rev-parse` — a missing binary, a timeout, `detected dubious ownership`, a `.git` file
+ * pointing nowhere — is a real error and must not be mistaken for "no repository here".
+ */
+const NOT_A_REPO_MESSAGES = [
+  /not a git repository/i,
+  /must be run in a work tree/i,
+  /bare repository/i,
+]
+
+/**
+ * Classify `cwd` for the checkpoint capture: a work tree with its root, a directory that
+ * is not one, a cancelled probe, or a real failure.
  *
- * Snapshots and restores run here rather than in `cwd`, so a session whose working
- * directory is a subdirectory still snapshots and restores the **whole** repository:
- * `git ls-tree -r` and `git checkout-index -a` are relative to the current directory
- * unless they are run at the top level.
+ * Snapshots and restores run at the repository root rather than in `cwd`, so a session
+ * whose working directory is a subdirectory still snapshots and restores the **whole**
+ * repository: `git ls-tree -r` and `git checkout-index -a` are relative to the current
+ * directory unless they are run at the top level.
+ *
+ * Only the "not a work tree" verdict may be skipped silently (`notGitWorkTree`): that is
+ * a directory with nothing to snapshot, not a capture that went wrong. A failing git has
+ * to be reported as the failure it is, or a timeout or a missing binary would look like a
+ * plain directory and the turn's checkpoint would vanish without a word.
+ */
+export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Promise<GitRepoInspection> {
+  if (typeof cwd !== 'string' || cwd.length === 0) return { kind: 'not-repo' }
+  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined), signal === undefined ? {} : { signal })
+  if (result.aborted === true || isAborted(signal)) return { kind: 'aborted' }
+  if (result.ok) {
+    const root = result.stdout.trim()
+    return root.length > 0
+      ? { kind: 'repo', root: resolve(root) }
+      : { kind: 'error', error: 'git rev-parse --show-toplevel: returned no repository root' }
+  }
+  if (result.code === 128 && NOT_A_REPO_MESSAGES.some(pattern => pattern.test(result.stderr))) return { kind: 'not-repo' }
+  return { kind: 'error', error: `git rev-parse --show-toplevel: ${gitDetail(result.stderr, 'failed')}` }
+}
+
+/**
+ * The repository root of `cwd` (`git rev-parse --show-toplevel`), or `undefined` when
+ * `cwd` is not inside a git work tree — or when the probe could not answer at all.
+ *
+ * Callers that must tell those two apart (a capture deciding whether to skip in silence)
+ * use {@link inspectGitRepoRoot} instead.
  */
 export async function gitRepoRoot(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
-  if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined), signal === undefined ? {} : { signal })
-  if (!result.ok) return undefined
-  const root = result.stdout.trim()
-  return root.length > 0 ? resolve(root) : undefined
+  const inspected = await inspectGitRepoRoot(cwd, signal)
+  return inspected.kind === 'repo' ? inspected.root : undefined
 }
 
 export interface SnapshotResult {
@@ -555,8 +599,9 @@ export interface SnapshotResult {
   /** The caller's signal aborted the snapshot before it finished (audit S13). */
   aborted?: boolean
   /**
-   * `cwd` is not inside a git work tree (or git is unavailable there): there is nothing
-   * to snapshot, which is a directory to leave alone rather than a capture error.
+   * `cwd` is genuinely outside any git work tree: there is nothing to snapshot, which is
+   * a directory to leave alone rather than a capture error. A failing git (missing
+   * binary, a timeout, a corrupt `.git`) is an `error` instead, never this.
    */
   notGitWorkTree?: boolean
 }
@@ -576,13 +621,13 @@ function abortedSnapshot(): SnapshotResult {
  * The failure a capture records for a snapshot that did not abort.
  *
  * The long-standing wording stays for the common case (the directory is simply not a
- * repository); anything else — a failing `git add`, a missing temp directory — reports
- * what actually happened.
+ * repository); anything else — a failing `git add`, a probe that could not answer, a
+ * missing temp directory — reports what actually happened.
  */
 function snapshotFailure(cwd: string, snapshot: SnapshotResult): string {
   const detail = snapshot.error ?? 'the snapshot failed'
   return detail.endsWith('is not a git work tree')
-    ? `${cwd} is not a git work tree (or git is unavailable): no snapshot taken`
+    ? `${cwd} is not a git work tree: no snapshot taken`
     : detail
 }
 
@@ -647,10 +692,14 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
   const signal = options.signal
   if (isAborted(signal)) return abortedSnapshot()
   // Run at the repository root, so a session started in a subdirectory still
-  // snapshots the whole repository.
-  const root = await gitRepoRoot(cwd, signal)
-  if (isAborted(signal)) return abortedSnapshot()
-  if (root === undefined) return { ok: false, notGitWorkTree: true, error: `${cwd} is not a git work tree` }
+  // snapshots the whole repository. The probe's verdict is kept apart: only a directory
+  // that really has no work tree is `notGitWorkTree`; a git that could not answer is a
+  // failure the caller has to see.
+  const inspected = await inspectGitRepoRoot(cwd, signal)
+  if (inspected.kind === 'aborted' || isAborted(signal)) return abortedSnapshot()
+  if (inspected.kind === 'not-repo') return { ok: false, notGitWorkTree: true, error: `${cwd} is not a git work tree` }
+  if (inspected.kind === 'error') return { ok: false, error: inspected.error }
+  const root = inspected.root
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
@@ -981,11 +1030,11 @@ export function saveRewindState(
  * with a reason when the directory is not a git work tree, `git` is unavailable,
  * or the store cannot be written — a turn never fails over this.
  *
- * A directory that is not a git work tree (or where git is unavailable) is skipped
- * silently: the result is `{ ok: false, skipped: true }` and **nothing is recorded**,
- * because nothing about that capture went wrong — `/rewind` there rewinds the
- * conversation alone. Any other failure (a failing git, a corrupt index, an unwritable
- * store) is recorded in memory and, when the store is writable, in the sidecar, so a
+ * A directory that is not a git work tree is skipped silently: the result is
+ * `{ ok: false, skipped: true }` and **nothing is recorded**, because nothing about that
+ * capture went wrong — `/rewind` there rewinds the conversation alone. Any other failure
+ * (a missing or timed-out git, a corrupt `.git` or index, an unwritable store) is
+ * recorded in memory and, when the store is writable, in the sidecar, so a
  * later `/rewind` aimed at this turn can name the reason instead of blaming the day the
  * TUI session started (audit B15). A successful capture clears that record.
  *

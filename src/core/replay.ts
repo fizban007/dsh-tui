@@ -79,7 +79,10 @@ export function replayEvents(
     switch (type) {
       case 'session/title': {
         const title = typeof data.title === 'string' ? data.title.trim() : ''
-        if (explicitTitle === undefined && title.length > 0) explicitTitle = title
+        // The LATEST non-empty title wins, not the first: a session can be renamed, and
+        // `/fork [name]` appends its title to the forked log — keeping the first title
+        // would resurrect the old name after a rename or a named fork.
+        if (title.length > 0) explicitTitle = title
         break
       }
       case 'turn/start': {

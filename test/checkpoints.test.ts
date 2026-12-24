@@ -15,6 +15,7 @@ import {
   gitTreePaths,
   gitTreePathsResult,
   gitTreeSnapshot,
+  inspectGitRepoRoot,
   isGitWorkTree,
   loadCheckpoints,
   MAX_CHECKPOINTS_PER_SESSION,
@@ -228,6 +229,60 @@ describe('rewind checkpoints', () => {
     expect(existsSync(checkpointMetaPath('session-plain', env))).toBe(false)
     expect(captureFailureFor('session-plain', 1, env)).toBeUndefined()
     expect(checkpointMissReason('session-plain', 1, env)).toEqual({ reason: 'not-recorded' })
+  })
+
+  it('tells a broken git apart from a plain directory (Wave C1)', async () => {
+    // Only a directory that really holds no work tree may be skipped in silence: a git
+    // that cannot answer (a `.git` file pointing nowhere, no git binary at all) is a
+    // capture failure that must reach the sidecar and the notice, not vanish.
+    const broken = tempDir('dsh-tui-checkpoint-broken-')
+    writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent/repository\n', 'utf8')
+    const inspected = await inspectGitRepoRoot(broken)
+    expect(inspected.kind).toBe('error')
+    expect(inspected.kind === 'error' ? inspected.error : '').toContain('git rev-parse --show-toplevel')
+
+    const snapshot = await snapshotWorkingTree(broken)
+    expect(snapshot.ok).toBe(false)
+    expect(snapshot.notGitWorkTree).toBeUndefined()
+    expect(snapshot.aborted).toBeUndefined()
+    expect(snapshot.error).toContain('git rev-parse --show-toplevel')
+
+    const { env } = stateEnv()
+    const failed = await captureTurnCheckpoint({ sessionId: 'session-broken', turn: 1, cwd: broken, env })
+    expect(failed.ok).toBe(false)
+    expect(failed.skipped).toBeUndefined()
+    expect(failed.aborted).toBeUndefined()
+    expect(failed.error).toContain('git rev-parse --show-toplevel')
+    expect(captureFailureFor('session-broken', 1, env)?.error).toContain('git rev-parse --show-toplevel')
+    expect(checkpointMissReason('session-broken', 1, env)).toMatchObject({ reason: 'capture-failed' })
+
+    // The classifications the rest of the capture path relies on.
+    const repo = gitRepo()
+    expect(await inspectGitRepoRoot(repo)).toMatchObject({ kind: 'repo' })
+    const plain = tempDir('dsh-tui-checkpoint-plain-probe-')
+    expect(await inspectGitRepoRoot(plain)).toEqual({ kind: 'not-repo' })
+    // A bare repository has no work tree to snapshot: still skipped, not an error.
+    const bare = tempDir('dsh-tui-checkpoint-bare-')
+    git(bare, 'init', '-q', '--bare')
+    expect(await inspectGitRepoRoot(bare)).toEqual({ kind: 'not-repo' })
+    // An already-aborted signal is a cancellation, not a verdict about the directory.
+    const controller = new AbortController()
+    controller.abort()
+    expect(await inspectGitRepoRoot(repo, controller.signal)).toEqual({ kind: 'aborted' })
+    expect((await snapshotWorkingTree(repo, { signal: controller.signal })).aborted).toBe(true)
+
+    // A host without git on PATH is a real error rather than "not a work tree".
+    const savedPath = process.env.PATH
+    const emptyBin = tempDir('dsh-tui-checkpoint-nogit-')
+    try {
+      process.env.PATH = emptyBin
+      const missing = await snapshotWorkingTree(repo)
+      expect(missing.ok).toBe(false)
+      expect(missing.notGitWorkTree).toBeUndefined()
+      expect(missing.error).toMatch(/spawn|git/i)
+    } finally {
+      process.env.PATH = savedPath
+    }
   })
 
   it('omits seq when the event carried none and rejects bad input', async () => {

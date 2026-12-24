@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  canonicalPath,
   createSessionDetailCache,
   listSessionsFrom,
   rankSessionsByActivity,
@@ -278,5 +282,58 @@ describe('session detail cache (audit B6 performance note)', () => {
     await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 1 }, value => value, cache)
     expect(cache.size).toBe(199)
     expect(cache.get('s7')).toBeUndefined()
+  })
+})
+
+describe('latest session title and canonical cwd matching (Wave C1)', () => {
+  it('keeps the latest non-empty session/title, not the first', () => {
+    const events = [
+      { type: 'session/title', time: 110, data: { title: 'First name' } },
+      { type: 'user/message', time: 120, data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } },
+      { type: 'session/title', time: 130, data: { title: 'Renamed' } },
+      // A blank title never erases the name the session already has.
+      { type: 'session/title', time: 140, data: { title: '   ' } },
+      // `/fork [name]` appends its own title to the forked log: the newest name wins.
+      { type: 'session/title', time: 150, data: { title: 'Fork branch' } },
+    ]
+    expect(summarizeSessionEvents(events, 100)).toEqual({ updatedAt: 150, title: 'Fork branch', preview: 'hi' })
+  })
+
+  it('compares working directories canonically across a symlinked checkout', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-sessions-cwd-'))
+    try {
+      const real = join(root, 'real')
+      mkdirSync(real)
+      const link = join(root, 'link')
+      symlinkSync(real, link)
+      // dsh stores the real path in a session header; the TUI may have been started through
+      // the symlink (or the other way round), so both sides resolve to the same directory.
+      expect(canonicalPath(link)).toBe(realpathSync(real))
+      expect(canonicalPath(real)).toBe(realpathSync(real))
+
+      const persistence: SessionPersistenceLike = {
+        list: async () => [{ header: { id: 'stored-under-real', cwd: real, createdAt: 100 } }],
+        open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+      }
+      const noLive = { has: () => false }
+      const fromLink = await listSessionsFrom(persistence, noLive, { cwd: link, limit: 5 }, canonicalPath)
+      expect(fromLink.sessions.map(entry => entry.sessionId)).toEqual(['stored-under-real'])
+
+      // A header recorded under the symlink still matches a query for the real path.
+      const viaReal: SessionPersistenceLike = {
+        list: async () => [{ header: { id: 'stored-under-link', cwd: link, createdAt: 100 } }],
+        open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+      }
+      const fromReal = await listSessionsFrom(viaReal, noLive, { cwd: real, limit: 5 }, canonicalPath)
+      expect(fromReal.sessions.map(entry => entry.sessionId)).toEqual(['stored-under-link'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back to the resolved path when the directory does not exist', () => {
+    expect(canonicalPath('/definitely/not/here/dsh-tui-c1')).toBe('/definitely/not/here/dsh-tui-c1')
+    // A relative path is resolved against the process cwd before it is canonicalized.
+    expect(canonicalPath('./missing-dir/../dsh-tui-c1-missing')).toBe(join(process.cwd(), 'dsh-tui-c1-missing'))
   })
 })

@@ -15,7 +15,7 @@ import {
 import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { SessionState } from '../../ui/controller.js'
 import type { ActivityStatus, ToolCallItem, ToolEntry } from '../types.js'
-import { dstState, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
+import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
 
 /** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
 const LANE_GUTTER = ' │'
@@ -292,9 +292,13 @@ function permissionTone(preset: string): 'warn' | 'dim' {
   return /(default|read|plan|safe|restrict|manual|ask|none)/i.test(preset) ? 'dim' : 'warn'
 }
 
-/** The goal part of the footer: round counter while active, the state when paused/blocked. */
+/**
+ * The goal part of the footer: round counter while active, the state when paused/blocked.
+ * A finished goal (`complete` from the current runner, `completed` or `cleared` from an
+ * older log) drops the badge entirely — there is nothing left to watch.
+ */
 function goalBadge(goal: DstGoal): Span | undefined {
-  if (goal.status === 'completed' || goal.status === 'cleared') return undefined
+  if (goalIsFinished(goal.status)) return undefined
   if (goal.status === 'paused' || goal.status === 'blocked') {
     return { text: ` · goal (${goal.status})`, color: 'warn' }
   }

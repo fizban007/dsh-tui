@@ -260,9 +260,10 @@ describe('dst state folding', () => {
         goal: { id: 'g1', objective: 'ship the retry fix', status: 'active', maxRounds: 8 },
       },
     }])
-    expect(created.state.goal).toEqual({ objective: 'ship the retry fix', status: 'active', roundsStarted: 2, maxRounds: 8 })
+    expect(created.state.goal).toEqual({ id: 'g1', objective: 'ship the retry fix', status: 'active', roundsStarted: 2, maxRounds: 8 })
 
-    // Each operation moves the status the way the runner does.
+    // Each operation moves the status the way the runner does when the legacy payload
+    // carries no `phase` of its own.
     expect(foldEvents([
       { type: 'goal/change', data: { operation: 'create', goal: { objective: 'g', status: 'active' }, roundsStarted: 0 } },
       { type: 'goal/change', data: { operation: 'pause', roundsStarted: 1 } },
@@ -275,7 +276,7 @@ describe('dst state folding', () => {
     expect(foldEvents([
       { type: 'goal/change', data: { operation: 'create', goal: { objective: 'g', status: 'active' }, roundsStarted: 0 } },
       { type: 'goal/change', data: { operation: 'complete', roundsStarted: 3 } },
-    ]).state.goal).toMatchObject({ status: 'completed', roundsStarted: 3 })
+    ]).state.goal).toMatchObject({ status: 'complete', roundsStarted: 3 })
     // An edit keeps the goal, a clear drops it entirely (and leaves the rest alone).
     const edited = foldEvents([
       { type: 'plan/mode', data: { active: true } },
@@ -312,6 +313,87 @@ describe('dst state folding', () => {
 
     // Unrelated events leave the state alone.
     expect(foldEvents([{ type: 'assistant/message', data: {} }, { type: 'user/message', data: {} }]).patchCount).toBe(0)
+  })
+
+  it('folds the real @deepseek-ai/dsh-goal payloads (phase, maxGoalRounds, blockedReason, goal rounds)', () => {
+    const snapshot = (over: Record<string, any>) => ({
+      id: 'goal-1', revision: 1, objective: 'ship the retry fix', phase: 'active', maxGoalRounds: 12, ...over,
+    })
+    const created = foldEvents([{
+      type: 'goal/change',
+      data: { kind: 'goal/change', version: 1, operation: 'create', roundsStarted: 0, goal: snapshot({}) },
+    }])
+    // `phase` and `maxGoalRounds` are the runner's names; the profile keeps its own.
+    expect(created.state.goal).toEqual({
+      id: 'goal-1', objective: 'ship the retry fix', status: 'active', roundsStarted: 0, maxRounds: 12,
+    })
+
+    // An admitted goal message advances the round counter, one round per message.
+    const withRound = foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      { type: 'user/message', data: { content: [{ type: 'text', text: 'continue' }], source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } } },
+    ])
+    expect(withRound.state.goal?.roundsStarted).toBe(1)
+    expect(withRound.patchCount).toBe(2)
+    // A round never moves the counter backwards, and a round for another goal is ignored.
+    expect(foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 3, goal: snapshot({}) } },
+      { type: 'user/message', data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 } } },
+    ]).state.goal?.roundsStarted).toBe(3)
+    const foreign = foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      { type: 'user/message', data: { source: { kind: 'goal', goalId: 'goal-2', revision: 1, round: 1 } } },
+    ])
+    expect(foreign.state.goal?.roundsStarted).toBe(0)
+    expect(foreign.patchCount).toBe(1)
+    // Every other message is rejected on its source before any state is read.
+    expect(foldEvents([{ type: 'user/message', data: { content: [], source: { kind: 'user' } } }]).patchCount).toBe(0)
+    expect(foldEvents([{ type: 'user/message', data: {} }]).patchCount).toBe(0)
+    expect(foldEvents([
+      { type: 'user/message', data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } } },
+    ]).patchCount).toBe(0)
+
+    // pause / blocked (with the runner's `{ code, message }`) / complete carry their own phase.
+    const blocked = foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'block',
+          roundsStarted: 2,
+          goal: snapshot({
+            revision: 2, phase: 'blocked',
+            blockedReason: { code: 'needs-input', message: 'waiting on the API key' },
+          }),
+        },
+      },
+    ])
+    expect(blocked.state.goal).toMatchObject({
+      status: 'blocked', roundsStarted: 2, maxRounds: 12, blockedReason: 'waiting on the API key',
+    })
+    const resumed = foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      { type: 'goal/change', data: { operation: 'pause', roundsStarted: 1, goal: snapshot({ revision: 2, phase: 'paused' }) } },
+      { type: 'goal/change', data: { operation: 'resume', roundsStarted: 2, goal: snapshot({ revision: 3, phase: 'active' }) } },
+    ])
+    expect(resumed.state.goal).toMatchObject({ status: 'active', roundsStarted: 2 })
+    expect(resumed.state.goal?.blockedReason).toBeUndefined()
+    const completed = foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      { type: 'goal/change', data: { operation: 'complete', roundsStarted: 4, goal: snapshot({ revision: 3, phase: 'complete' }) } },
+    ])
+    expect(completed.state.goal).toMatchObject({ status: 'complete', roundsStarted: 4 })
+    // An edit that restates nothing (a new revision of the same snapshot) is not a change.
+    expect(foldEvents([
+      { type: 'goal/change', data: { operation: 'create', roundsStarted: 0, goal: snapshot({}) } },
+      { type: 'goal/change', data: { operation: 'edit', roundsStarted: 0, goal: snapshot({ revision: 2 }) } },
+    ]).patchCount).toBe(1)
+    // A legacy log that only knew `status` / `maxRounds` still folds exactly as before.
+    const legacy = foldEvents([{
+      type: 'goal/change',
+      data: { operation: 'create', roundsStarted: 1, goal: { objective: 'legacy', status: 'paused', maxRounds: 5 } },
+    }])
+    expect(legacy.state.goal).toEqual({ objective: 'legacy', status: 'paused', roundsStarted: 1, maxRounds: 5 })
   })
 
   it('replays a log into exactly the state the live session had', () => {
@@ -634,6 +716,12 @@ describe('dst footer badges', () => {
       permissionPreset: 'default',
     })
     expect(badgeText(finished, 130)).toBe('')
+    // The current runner's phase for a finished goal is `complete`; it drops the badge
+    // just the same (a resumed session reads either spelling out of its log).
+    const finishedPhase = stateWith({
+      profileState: { planActive: false, goal: { id: 'goal-1', objective: 'g', status: 'complete', roundsStarted: 4 }, todos: [], subagents: {} } satisfies DstState,
+    })
+    expect(badgeText(finishedPhase, 130)).toBe('')
     // Todos that are done but still have nothing in flight also stay hidden.
     const allDone = stateWith({
       profileState: { planActive: false, todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'completed' }], subagents: {} } satisfies DstState,

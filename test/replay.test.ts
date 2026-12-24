@@ -110,6 +110,27 @@ describe('session replay', () => {
     expect(replayed.title).toBe('q1')
   })
 
+  it('keeps the latest non-empty session/title, not the first (rename and named fork)', () => {
+    const events = [
+      { type: 'session/title', seq: 1, time: 1, data: { title: 'First name' } },
+      { type: 'turn/start', seq: 2, time: 1000, data: { turn: 1 } },
+      { type: 'user/message', seq: 3, time: 1001, data: { content: [{ type: 'text', text: 'do the work' }], source: { kind: 'user' } } },
+      { type: 'turn/end', seq: 4, time: 1200, data: { reason: { kind: 'completed' } } },
+      // A rename mid-session …
+      { type: 'session/title', seq: 5, time: 2000, data: { title: 'Renamed' } },
+      // … a blank title (never erases the name) …
+      { type: 'session/title', seq: 6, time: 2100, data: { title: '   ' } },
+      // … and the title `/fork [name]` appends to the forked log.
+      { type: 'session/title', seq: 7, time: 2200, data: { title: 'Fork branch' } },
+    ]
+    expect(replayEvents(events, counter()).title).toBe('Fork branch')
+    expect(replayEvents(events.slice(0, 5), counter()).title).toBe('Renamed')
+    expect(replayEvents(events.slice(0, 6), counter()).title).toBe('Renamed')
+    // With no title at all the first prompt still names the session.
+    const untitled = replayEvents(events.slice(1).filter(event => event.type !== 'session/title'), counter())
+    expect(untitled.title).toBe('do the work')
+  })
+
   it('records failed tool results and tolerates malformed events', () => {
     const replayed = replayEvents([
       null,

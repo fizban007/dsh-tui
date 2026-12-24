@@ -13,6 +13,8 @@
  * avoids re-reading a log the listing already knows is unchanged; the bridge keeps
  * one such cache per process.
  */
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 /** A listed session with the activity time its log reports. */
 export interface ListedSession {
@@ -154,6 +156,24 @@ export interface SessionPersistenceLike {
 
 const DEFAULT_LIMIT = 25
 
+/**
+ * The path `session/list` compares a working directory by: the resolved path, canonicalized
+ * through `realpathSync` when it exists.
+ *
+ * dsh stores `realpathSync(cwd)` in a session header, so a TUI started through a symlinked
+ * checkout (`~/s/dsh-tui` -> `/home/user/src/dsh-tui`) sends the symlink while every stored
+ * header carries the target and `-c` / `/sessions` matched nothing. A path that no longer
+ * exists (or cannot be resolved) falls back to the plain resolved form.
+ */
+export function canonicalPath(value: string): string {
+  const resolved = resolve(value)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 /** Apply a session's log detail to its listing entry. */
 function applyDetail(session: ListedSession, detail: SessionDetail): void {
   session.updatedAt = detail.updatedAt
@@ -234,8 +254,12 @@ export async function listSessionsFrom(
 
 /**
  * What `session/list` derives from a session's persisted events: its last activity
- * (the newest event time, never earlier than creation), the first `session/title`
- * and the first user-message preview.
+ * (the newest event time, never earlier than creation), the **latest** non-empty
+ * `session/title` and the first user-message preview.
+ *
+ * The latest title wins, not the first: a session can be renamed, and `/fork [name]`
+ * appends its title to the forked log, so keeping the first title would list a renamed
+ * session under its original name.
  */
 export function summarizeSessionEvents(
   events: readonly any[],
@@ -247,7 +271,7 @@ export function summarizeSessionEvents(
   for (const event of events) {
     const time = event?.time
     if (typeof time === 'number' && Number.isFinite(time) && time > updatedAt) updatedAt = time
-    if (title === undefined && event?.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim().length > 0) {
+    if (event?.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim().length > 0) {
       title = event.data.title.trim()
     }
     if (preview === undefined && event?.type === 'user/message' && Array.isArray(event.data?.content)) {

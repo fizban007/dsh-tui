@@ -5,19 +5,21 @@
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
  * `agentPresets`, and the whole `flare/*` surface needs the Flare provider).
- * The Flare verbs and progress subscriptions live in `./flare.ts`.
+ * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
+ * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
+ * this plugin is still subscribed.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
-import { subscribeSubagentProgress } from './dst.js'
-import { flareRequest, isFlareMethod, subscribeTrunkProgress, subscribeWorkerProgress, type FlareBridgeHost } from './flare.js'
+import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
-import { createSessionDetailCache, listSessionsFrom } from './sessions.js'
+import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
+import { createOptionalStreams } from './streams.js'
 /**
  * Logs read whole from a persistence backend without an event count (the jsonl
  * store): the newest `session/history` page of a resume reads the log, and every
@@ -226,8 +228,10 @@ class BridgeServer extends BaseServer {
     // The listing itself lives in ./sessions.ts (pure, tested with a fake persistence):
     // every candidate is ranked by last activity *before* the limit is applied, and a
     // log whose snapshot revision/size has not changed is served from the detail cache
-    // instead of being read again.
-    return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, resolve, sessionDetailCache)
+    // instead of being read again. Paths are compared canonically: dsh stores
+    // `realpathSync(cwd)` in a session header, so a TUI started through a symlinked
+    // checkout (`~/s/dsh-tui` -> `/home/user/src/dsh-tui`) would otherwise match nothing.
+    return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, canonicalPath, sessionDetailCache)
   }
 
   private async setSessionConfig(params: any): Promise<any> {
@@ -455,10 +459,42 @@ export function apply(ctx: any, config: any = {}): void {
     return exitTask
   }
 
+  // The optional progress streams (the Flare provider's and the subagent runner's) are
+  // wired through one idempotent helper so a service that mounts *after* this plugin is
+  // still subscribed — see `./streams.ts`.
+  const optionalStreams = createOptionalStreams({
+    ctx,
+    serviceOf,
+    notify: (method, payload) => {
+      try { transport.notify(method, payload) } catch { /* transport closed */ }
+    },
+  })
+  const wireOptionalStreams = (): void => { optionalStreams.wire() }
+  wireOptionalStreams()
+  let detachServiceListener: (() => void) | undefined
+  if (typeof ctx.on === 'function') {
+    const onService = (): void => { wireOptionalStreams() }
+    try {
+      const dispose = ctx.on('internal/service', onService)
+      detachServiceListener = typeof dispose === 'function'
+        ? () => { try { dispose() } catch { /* already detached */ } }
+        : () => { try { ctx.off?.('internal/service', onService) } catch { /* already detached */ } }
+    } catch { /* this Cordis build has no internal/service event */ }
+  }
+  ctx.effect(() => () => {
+    detachServiceListener?.()
+    detachServiceListener = undefined
+    optionalStreams.dispose()
+  }, 'dsh-tui.optional-streams')
+
   transport.onRequest(async (method: string, params: any) => {
     if (method === 'initialize') {
       const loader = ctx.get?.('loader')
       if (loader !== undefined && typeof loader.await === 'function') await loader.await()
+      // The loader has settled the whole composition by now: every optional service is
+      // mounted, so subscribe to whatever the synchronous pass at apply time missed
+      // (before `handleRequest` reads the same services for the capability advertisement).
+      wireOptionalStreams()
     }
     const result = await server.handleRequest(method, params)
     if (method === 'shutdown') setImmediate(() => { void disposeAndExit() })
@@ -478,38 +514,9 @@ export function apply(ctx: any, config: any = {}): void {
   }
   ctx.on('llm/stream', tap)
 
-  // The Flare provider's progress streams exist only when the profile mounts that
-  // provider (`plugins/flare/index.js`): a plain DSH profile gets no subscription, and
-  // `./capabilities.ts` advertises neither stream for it either.
-  const flare = serviceOf(ctx, 'flare')
-  if (flare !== undefined) {
-    // Flare scout/audit/modify worker progress: relay the provider's live round/tool updates.
-    const stopWorkerProgress = subscribeWorkerProgress(flare, (event: any) => {
-      if (event === null || typeof event !== 'object') return
-      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
-      try { transport.notify('dsh-tui/worker-progress', event) } catch { /* transport closed */ }
-    })
-    ctx.effect(() => stopWorkerProgress, 'dsh-tui.worker-progress')
-
-    // Live main-thread draft deltas before the official buffered chunks arrive.
-    const stopTrunkProgress = subscribeTrunkProgress(flare, (event: any) => {
-      if (event === null || typeof event !== 'object') return
-      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
-      try { transport.notify('dsh-tui/trunk-progress', event) } catch { /* transport closed */ }
-    })
-    ctx.effect(() => stopTrunkProgress, 'dsh-tui.trunk-progress')
-  }
-
-  // The subagent runner exists only on a profile that mounts it (`@deepseek-ai/dsh-subagent`):
-  // its child lifecycle and child-session activity are relayed for the DST lane view, and
-  // `./capabilities.ts` advertises the channel only for such a profile.
-  if (serviceOf(ctx, 'subagents') !== undefined) {
-    const stopSubagentProgress = subscribeSubagentProgress(ctx, (event) => {
-      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
-      try { transport.notify('dsh-tui/subagent-progress', event) } catch { /* transport closed */ }
-    })
-    ctx.effect(() => stopSubagentProgress, 'dsh-tui.subagent-progress')
-  }
+  // The optional progress streams above are attached by `optionalStreams` (one teardown
+  // covers them): the Flare provider's `dsh-tui/worker-progress` / `dsh-tui/trunk-progress`
+  // when `flare` is mounted, and `dsh-tui/subagent-progress` when `subagents` is.
 
   ctx.effect(() => {
     transport.start()
