@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildLogLines, createLogRenderCache, type RenderedLine } from '../src/ui/lines.js'
+import { buildLogLines, buildLogLinesSplit, createLogRenderCache, mutableTailStart, type RenderedLine } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 
@@ -193,5 +193,83 @@ describe('log render cache', () => {
       .toEqual(textOf(buildLogLines(stateWith(current), 100, false, p)))
     expect(textOf(buildLogLines(stateWith(current), 100, false, p, {}, cache)).length)
       .toBeGreaterThan(textOf(buildLogLines(stateWith(items), 100, false, p)).length)
+  })
+})
+
+describe('live-tail split (audit B8)', () => {
+  it('commits everything once the transcript is final', () => {
+    const { items } = transcript(2)
+    const state = stateWith(items)
+    expect(mutableTailStart(state)).toBe(items.length)
+    const split = buildLogLinesSplit(state, 100, false, p)
+    expect(split.liveStart).toBe(split.lines.length)
+  })
+
+  it('holds a running tool call and its whole group back from the committed prefix', () => {
+    const { items, nextId } = transcript(1)
+    const running: Item[] = [
+      { id: nextId, kind: 'user', text: 'run the tests' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'c2', name: 'bash', args: JSON.stringify({ command: 'pnpm test' }), startedAt: 0 },
+      { id: nextId + 2, kind: 'tool-call', callId: 'c3', name: 'bash', args: JSON.stringify({ command: 'ls' }), startedAt: 0 },
+    ]
+    const state = stateWith([...items, ...running])
+    const split = buildLogLinesSplit(state, 100, false, p)
+    const committed = textOf(split.lines.slice(0, split.liveStart))
+    // The committed rows are exactly what the transcript before the running group renders to.
+    expect(committed).toEqual(textOf(buildLogLines(stateWith([...items, running[0]!]), 100, false, p)))
+    // Both calls of the group are live — the group renders as one block.
+    expect(mutableTailStart(state)).toBe(items.length + 1)
+    expect(textOf(split.lines.slice(split.liveStart)).join('\n')).toContain('running 1 shell command')
+  })
+
+  it('holds back a trailing group even after its result lands, until something closes it', () => {
+    const { items, nextId } = transcript(1)
+    const closed: Item[] = [
+      { id: nextId, kind: 'user', text: 'run the tests' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'c2', name: 'bash', args: JSON.stringify({ command: 'pnpm test' }), startedAt: 0 },
+      { id: nextId + 2, kind: 'tool-result', callId: 'c2', name: 'bash', status: 'ok', output: 'ok' },
+    ]
+    const trailing = stateWith([...items, ...closed])
+    expect(mutableTailStart(trailing)).toBe(items.length + 1)
+    // The reply closes the group, so the whole turn is final.
+    const settled = stateWith([...items, ...closed, { id: nextId + 3, kind: 'assistant', text: 'all green' }])
+    expect(mutableTailStart(settled)).toBe(settled.items.length)
+    const split = buildLogLinesSplit(settled, 100, false, p)
+    expect(split.liveStart).toBe(split.lines.length)
+  })
+
+  it('keeps a running /btw card live, and commits it once it settles', () => {
+    const { items, nextId } = transcript(1)
+    const running = stateWith([...items, { id: nextId, kind: 'btw', btwId: 'btw-1', question: 'where?', status: 'running', steps: ['read a.ts'], startedAt: 0 }])
+    expect(mutableTailStart(running)).toBe(items.length)
+    const liveSplit = buildLogLinesSplit(running, 100, false, p)
+    expect(liveSplit.liveStart).toBeLessThan(liveSplit.lines.length)
+    expect(textOf(liveSplit.lines.slice(liveSplit.liveStart)).join('\n')).toContain('◇ btw · where?')
+
+    const settled = stateWith([...items, { id: nextId, kind: 'btw', btwId: 'btw-1', question: 'where?', status: 'done', steps: [], startedAt: 0, output: 'success: true\nSummary: in a.ts' }])
+    expect(mutableTailStart(settled)).toBe(settled.items.length)
+    expect(buildLogLinesSplit(settled, 100, false, p).liveStart).toBe(buildLogLines(settled, 100, false, p).length)
+  })
+
+  it('reports the same split with a cache, including when the split sits inside the reused prefix', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(1)
+    // A /btw card starts between turns and is still running when the next turn closes.
+    const withBtw: Item[] = [
+      ...items,
+      { id: nextId, kind: 'btw', btwId: 'btw-1', question: 'where?', status: 'running', steps: ['read a.ts'], startedAt: 0 },
+      ...turnItems(9, nextId + 1),
+    ]
+    const cached = buildLogLinesSplit(stateWith(withBtw), 100, false, p, {}, cache)
+    const uncached = buildLogLinesSplit(stateWith(withBtw), 100, false, p)
+    expect(cached.liveStart).toBe(uncached.liveStart)
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines)).toEqual(textOf(uncached.lines))
+
+    // Once the card settles, the split moves to the end — still matching the uncached render.
+    const settled: Item[] = withBtw.map(item => item.kind === 'btw' ? { ...item, status: 'done' as const, steps: [], output: 'success: true\nSummary: in a.ts' } : item)
+    const after = buildLogLinesSplit(stateWith(settled), 100, false, p, {}, cache)
+    expect(after.liveStart).toBe(buildLogLinesSplit(stateWith(settled), 100, false, p).liveStart)
+    expect(after.liveStart).toBe(after.lines.length)
   })
 })

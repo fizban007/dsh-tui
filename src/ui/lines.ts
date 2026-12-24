@@ -1100,12 +1100,24 @@ interface RenderBoundary {
   consumed: Set<number>
 }
 
+/** Line-offset bookkeeping for one render: where each item starts and where the live tail does. */
+interface RenderTrack {
+  /** Item index whose first row marks the still-mutable tail. */
+  splitItem: number
+  /** Filled in with the line offset where `splitItem` begins (its leading gap included). */
+  splitLine: number | undefined
+  /** Line offset per item index (only filled for the items this render walked). */
+  itemLines?: number[]
+}
+
 /** One finalized run of transcript items: everything up to and including a `turn-end`. */
 interface LogPrefixBlock {
   items: Item[]
   lines: RenderedLine[]
   consumed: Set<number>
   printed: boolean
+  /** Line offset of each prefix item, so a live-tail split inside the prefix is answerable. */
+  itemLines: number[]
 }
 
 /**
@@ -1129,6 +1141,10 @@ export interface LogRenderCache {
   /** The transcript the cached lines were rendered from (identity check). */
   items: Item[] | undefined
   lines: RenderedLine[] | undefined
+  /** Line offset where the still-mutable tail of the last render began. */
+  liveLine: number | undefined
+  /** The item index that tail began at (identity check for the cached offset). */
+  liveItem: number | undefined
   /** The finalized prefix: items up to the last `turn-end` and the rows they produced. */
   prefix: LogPrefixBlock | undefined
 }
@@ -1146,6 +1162,8 @@ export function createLogRenderCache(): LogRenderCache {
     turns: undefined,
     items: undefined,
     lines: undefined,
+    liveLine: undefined,
+    liveItem: undefined,
     prefix: undefined,
   }
 }
@@ -1177,6 +1195,63 @@ function lastTurnEndIndex(items: Item[]): number {
   return -1
 }
 
+/** The tool-group class an item belongs to, or undefined when it is not a tool item at all. */
+function toolGroupClass(item: Item | undefined): string | undefined {
+  if (item === undefined) return undefined
+  if (item.kind !== 'tool-call' && item.kind !== 'tool-result') return undefined
+  if (FLARE_WORKER_TOOLS.has(item.name)) return 'worker'
+  return item.name === 'bash' ? 'bash' : 'tool'
+}
+
+/** The first item of the contiguous run of `index`'s tool-group class. */
+function toolGroupStart(items: Item[], index: number): number {
+  const cls = toolGroupClass(items[index])
+  let start = index
+  while (start > 0 && toolGroupClass(items[start - 1]) === cls) start -= 1
+  return start
+}
+
+/**
+ * The item index where the part of the transcript that can still change begins
+ * (`items.length` when every item is final).
+ *
+ * Inline mode feeds `<Static>`, which prints each row once and never takes it back, so
+ * only rows that cannot change may reach it. Three things are still live:
+ *
+ * - a `tool-call` with no `tool-result` yet (its group renders `running`), plus the
+ *   rest of its group — the surrounding calls and results share one rendered group, so
+ *   a group is only final once its own rows stop depending on the transcript;
+ * - a trailing tool group that is not closed by a following item: another call of the
+ *   same class could still join it and change the group's summary;
+ * - a `/btw` card that is still `running` (or `cancelling`): its steps, shell output
+ *   and meta keep changing until it settles.
+ */
+export function mutableTailStart(state: SessionState): number {
+  const items = state.items
+  const answered = new Set<string>()
+  for (const item of items) if (item.kind === 'tool-result') answered.add(item.callId)
+  let live = items.length
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    if (item === undefined) continue
+    if (item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling')) {
+      live = Math.min(live, index)
+      break
+    }
+    if (item.kind === 'tool-call' && !answered.has(item.callId)) {
+      live = Math.min(live, toolGroupStart(items, index))
+      break
+    }
+  }
+  // A group that reaches the end of the transcript has not been closed off yet: a later
+  // call of the same class would join it, changing the group's combined rows.
+  const last = items.length - 1
+  if (last >= 0 && toolGroupClass(items[last]) !== undefined) {
+    live = Math.min(live, toolGroupStart(items, last))
+  }
+  return live
+}
+
 /**
  * Render `items[start..]` into `out`, continuing the cursor `st` and the consumed-id
  * set — the same grammar as before, split out so a cached prefix can stop and the
@@ -1193,6 +1268,7 @@ function renderLogItems(
   consumed: Set<number>,
   start: number,
   boundary: RenderBoundary | undefined,
+  track?: RenderTrack,
 ): void {
   const w = ctx.width
   const palette = ctx.palette
@@ -1212,6 +1288,12 @@ function renderLogItems(
   for (let i = start; i < items.length; i++) {
     const item = items[i]
     if (item === undefined || consumed.has(item.id)) continue
+    // Recorded before anything is emitted for this item, so the gap row leading into the
+    // live tail belongs to the live tail too (it is what `<Static>` must not print yet).
+    if (track !== undefined) {
+      if (track.itemLines !== undefined) track.itemLines[i] = out.length
+      if (track.splitLine === undefined && i === track.splitItem) track.splitLine = out.length
+    }
     if (st.silentTurn) {
       if (item.kind === 'turn-end') {
         st.silentTurn = false
@@ -1377,21 +1459,40 @@ function renderLogItems(
   }
 }
 
-export function buildLogLines(
+/** The rendered transcript plus where its still-mutable tail begins. */
+export interface LogRender {
+  lines: RenderedLine[]
+  /**
+   * Line index where rows that can still change begin — `lines.length` when every row is
+   * final. Inline mode feeds `<Static>` `lines.slice(0, liveStart)` and paints the rest
+   * (plus the provisional streaming rows) in the live region.
+   */
+  liveStart: number
+}
+
+/**
+ * Render the transcript and report the split between final rows and the live tail.
+ * Everything before `liveStart` cannot change any more, so it is safe to hand to a
+ * once-only writer like Ink's `<Static>`.
+ */
+export function buildLogLinesSplit(
   state: SessionState,
   width: number,
   expanded: boolean,
   palette: Palette,
   folds: FoldOverrides = {},
   cache?: LogRenderCache,
-): RenderedLine[] {
+): LogRender {
   const w = Math.max(24, width)
   const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
   const items = state.items
+  const liveItem = mutableTailStart(state)
   const cacheable = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds)
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
-  if (cacheable && cache.items === items && cache.lines !== undefined) return cache.lines
+  if (cacheable && cache.items === items && cache.lines !== undefined) {
+    return { lines: cache.lines, liveStart: cache.liveLine ?? cache.lines.length }
+  }
 
   const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
   for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
@@ -1403,17 +1504,23 @@ export function buildLogLines(
   // Everything up to the last completed turn is final, so a render that already did
   // that work can start from there instead of re-wrapping the whole transcript.
   let start = 0
-  const prefix = cacheable ? cache.prefix : undefined
-  if (prefix !== undefined && prefix.items.length > 0 && prefix.items.length <= items.length) {
+  let prefix: LogPrefixBlock | undefined
+  const itemLines: number[] | undefined = cache === undefined ? undefined : []
+  const candidate = cacheable ? cache.prefix : undefined
+  if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
     let reusable = true
-    for (let index = 0; index < prefix.items.length; index += 1) {
-      if (prefix.items[index] !== items[index]) { reusable = false; break }
+    for (let index = 0; index < candidate.items.length; index += 1) {
+      if (candidate.items[index] !== items[index]) { reusable = false; break }
     }
     if (reusable) {
-      for (const line of prefix.lines) out.push(line)
-      st.printed = prefix.printed
-      for (const id of prefix.consumed) consumed.add(id)
-      start = prefix.items.length
+      for (const line of candidate.lines) out.push(line)
+      st.printed = candidate.printed
+      for (const id of candidate.consumed) consumed.add(id)
+      start = candidate.items.length
+      prefix = candidate
+      for (let index = 0; index < candidate.itemLines.length; index += 1) {
+        itemLines![index] = candidate.itemLines[index]!
+      }
     }
   }
 
@@ -1421,7 +1528,18 @@ export function buildLogLines(
   const boundary: RenderBoundary | undefined = cache !== undefined && cut >= 0
     ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>() }
     : undefined
-  renderLogItems(items, results, state, ctx, folds, out, st, consumed, start, boundary)
+  const track: RenderTrack = {
+    splitItem: liveItem,
+    splitLine: undefined,
+    ...(itemLines === undefined ? {} : { itemLines }),
+  }
+  renderLogItems(items, results, state, ctx, folds, out, st, consumed, start, boundary, track)
+
+  // Where the live tail starts: the offset recorded for the live item in this render, or
+  // one cached inside the reused prefix, else the end of the transcript (all final).
+  const liveStart = track.splitLine
+    ?? (prefix !== undefined && liveItem < start ? prefix.itemLines[liveItem] : undefined)
+    ?? out.length
 
   if (cache !== undefined) {
     cache.width = w
@@ -1434,18 +1552,33 @@ export function buildLogLines(
     cache.turns = folds.turns
     cache.items = items
     cache.lines = out
+    cache.liveLine = liveStart
+    cache.liveItem = liveItem
     if (boundary !== undefined && boundary.lineCount !== undefined) {
       cache.prefix = {
         items: items.slice(0, cut + 1),
         lines: out.slice(0, boundary.lineCount),
         consumed: boundary.consumed,
         printed: boundary.printed,
+        itemLines: (itemLines ?? []).slice(0, cut + 1),
       }
     } else if (cut < 0) {
       cache.prefix = undefined
     }
   }
-  return out
+  return { lines: out, liveStart }
+}
+
+/** The rendered transcript (see {@link buildLogLinesSplit}). */
+export function buildLogLines(
+  state: SessionState,
+  width: number,
+  expanded: boolean,
+  palette: Palette,
+  folds: FoldOverrides = {},
+  cache?: LogRenderCache,
+): RenderedLine[] {
+  return buildLogLinesSplit(state, width, expanded, palette, folds, cache).lines
 }
 
 /**

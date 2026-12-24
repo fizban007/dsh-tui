@@ -134,6 +134,88 @@ describe('inline mode (audit B8)', () => {
     expect(output.split('second attempt').length - 1).toBe(1)
   })
 
+  it('commits a running tool call only once it has settled', async () => {
+    const { controller, set } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: '{"command":"echo hi"}', startedAt: 0 },
+    ]))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+
+    // While the call runs its group is live content: <Static> has the prompt alone, so the
+    // "Running 1 command…" row can still become the settled one.
+    expect(stdout.text()).toContain(' › q')
+    expect(stdout.text()).not.toContain('Running 1 shell command')
+
+    set(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: '{"command":"echo hi"}', startedAt: 0 },
+      { id: 3, kind: 'tool-result', callId: 'c1', name: 'bash', status: 'ok', output: 'hi\n' },
+      { id: 4, kind: 'assistant', text: 'done' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    app.unmount()
+    await tick()
+
+    const output = stdout.text()
+    // The settled group reached the scrollback exactly once, and the running marker never did.
+    expect(output).toContain('Ran 1 shell command')
+    expect(output).not.toContain('Running 1 shell command')
+    expect(output.split('Ran 1 shell command').length - 1).toBe(1)
+  })
+
+  it('commits a worker lane only once it has settled', async () => {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"where"}', startedAt: 0 },
+    ]
+    const { controller, set } = fakeController(baseState(items, {
+      workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 2, steps: ['round 2', 'read a.ts'], roll: [{ kind: 'step', text: 'read a.ts', tool: 'read', args: 'a.ts' }] } },
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    expect(stdout.text()).not.toContain('running · r2')
+
+    set(baseState([
+      ...items,
+      { id: 3, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: 'success: true\nSummary: it lives in src/a.ts' },
+      { id: 4, kind: 'assistant', text: 'done' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    app.unmount()
+    await tick()
+
+    const output = stdout.text()
+    // The lane's rolling "running · r2" rows were live content; the settled header is committed.
+    expect(output).not.toContain('running · r2')
+    expect(output.split('scout(where)').length - 1).toBe(1)
+  })
+
+  it('commits a /btw card only once it has settled', async () => {
+    const { controller, set } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'btw', btwId: 'btw-1', question: 'where is it?', status: 'running', steps: ['read src/a.ts:1-2'], startedAt: 0 },
+    ]))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    // Nothing of the running card has been committed to the scrollback yet.
+    expect(stdout.text()).not.toContain('urgent-answer-7f3a')
+    expect(stdout.text()).not.toContain('btw · where is it?')
+
+    set(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'btw', btwId: 'btw-1', question: 'where is it?', status: 'done', steps: [], startedAt: 0, output: 'success: true\nSummary: urgent-answer-7f3a' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    app.unmount()
+    await tick()
+
+    const output = stdout.text()
+    expect(output).not.toContain('  running')
+    expect(output.split('urgent-answer-7f3a').length - 1).toBe(1)
+    expect(output.split('btw · where is it?').length - 1).toBe(1)
+  })
+
   it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
     const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
       live: { reasoning: '', text: 'still writing', tools: {} }, streamChars: 13,

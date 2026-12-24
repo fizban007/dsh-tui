@@ -5,7 +5,7 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { appendHistory, loadHistory } from '../state/history.js'
 import { insertText, killToEndOfLine, normalizePaste } from '../core/input.js'
 import {
-  buildLogLines, cellWidth, createLogRenderCache, sliceViewport, streamingLines, wrapParagraphs,
+  buildLogLinesSplit, cellWidth, createLogRenderCache, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
@@ -629,15 +629,20 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     : picker
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
-  // Two halves on purpose: `committedLines` is the transcript (only items the session has
-  // actually recorded — inline mode feeds it to `<Static>`, which prints each row once and
-  // can never take it back), and `streaming` is the provisional reply text still being
-  // streamed, which belongs in the live region so it can grow or be replaced.
-  const committedLines = buildLogLines(state, width, expanded, palette, folds, renderCache.current)
+  // Two halves on purpose: `committedLines` is the part of the transcript that can no
+  // longer change — inline mode feeds it to `<Static>`, which prints each row once and can
+  // never take it back — and `liveLines` + `streaming` are the rows that are still moving
+  // (a running tool call, a worker lane, a `/btw` card that has not settled, the reply
+  // text still being streamed), which belong in the live region.
+  const transcript = buildLogLinesSplit(state, width, expanded, palette, folds, renderCache.current)
+  const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
+  const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
+  const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
   const streaming = streamingLines(state, width, folds)
-  // No copy when nothing is streaming: the cached committed array is used as-is, so a
-  // frame that only moved the clock touches no transcript rows at all.
-  const logLines = streaming.length === 0 ? committedLines : [...committedLines, ...streaming]
+  const liveTail = liveLines.length === 0 ? streaming : streaming.length === 0 ? liveLines : [...liveLines, ...streaming]
+  // No copy when nothing is live: the cached transcript array is used as-is, so a frame
+  // that only moved the clock touches no transcript rows at all.
+  const logLines = liveLines.length === 0 && streaming.length === 0 ? transcript.lines : [...committedLines, ...liveTail]
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
@@ -1141,13 +1146,15 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
             {(line, index) => <SpanLine key={index} line={line} palette={palette} />}
           </Static>
         )}
-      {!fullscreen && streaming.length > 0
+      {!fullscreen && liveTail.length > 0
         ? (
           // Inline mode only: the fullscreen viewport already paints `logLines`, which is
-          // committed + streaming. Here `<Static>` owns the committed rows, so the
-          // provisional tail has to be its own live block above the activity line.
+          // committed + live. Here `<Static>` owns the final rows only, so everything that
+          // can still change — a running tool call, a worker lane, a `/btw` card that has
+          // not settled, the streaming reply text — is its own live block above the
+          // activity line, re-painted every frame instead of printed once.
           <Box flexDirection="column">
-            {streaming.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
+            {liveTail.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
           </Box>
         )
         : null}
