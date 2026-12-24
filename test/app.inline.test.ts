@@ -2543,3 +2543,173 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(restored).toContain('\x1b[?1000h')
   }, 20_000)
 })
+
+describe('smart paste folding (Wave 2C)', () => {
+  let previousStateHome: string | undefined
+  let stateHome = ''
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-paste-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  function mountPaste(
+    controller: SessionController,
+    editExternal?: typeof editInExternalEditor,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(editExternal === undefined ? {} : { editExternal }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const tenLines = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join('\n')
+
+  /** Paste through the bracketed-paste protocol: Ink hands the whole text to `usePaste`. */
+  async function paste(stdin: PassThrough, text: string): Promise<void> {
+    stdin.write(`\x1b[200~${text}\x1b[201~`)
+    await tick()
+  }
+
+  it('folds a 10-line paste into one pill and shows the fold hint instead of the text', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('[Pasted #1 · 10 lines]')
+    expect(out).toContain('Folded 10 pasted lines (Ctrl+G to edit)')
+    // The pasted lines themselves never reached the prompt: only the pill did.
+    expect(out).not.toContain('line 10')
+  }, 20_000)
+
+  it('submits the full verbatim 10-line paste when the pill is sent', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([tenLines])
+    // The pill went out expanded: the literal placeholder never reached the model.
+    expect(sent[0]).not.toContain('[Pasted')
+  }, 20_000)
+
+  it('folds an unbracketed multi-line paste the same way', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountPaste(controller)
+    await tick()
+    stdin.write(tenLines)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([tenLines])
+    expect(sent[0]).not.toContain('[Pasted')
+  }, 20_000)
+
+  it('keeps the pill whole and styled when the cursor sits inside it', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    // Ctrl+A puts the cursor at the start of the pill: the token must stay one styled run
+    // instead of splitting into an unstyled fragment around the cursor cell.
+    stdin.write('\x01')
+    await tick()
+    app.unmount()
+    await tick()
+    const stripped = stdout.text().replace(/\x1b\[[0-9;]*m/g, '')
+    expect(stripped).toContain('[Pasted #1 · 10 lines]')
+  }, 20_000)
+
+  it('leaves a short 3-line paste inline in the prompt', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    const short = 'one\ntwo\nthree'
+    await paste(stdin, short)
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([short])
+    expect(stdout.text()).not.toContain('[Pasted #')
+  }, 20_000)
+
+  it('hands the expanded paste to Ctrl+G and replaces the draft with the edited text', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: string[] = []
+    const editExternal: typeof editInExternalEditor = (initialText) => {
+      seen.push(initialText)
+      return { ok: true, text: 'rewritten draft', changed: true, editor: 'vim' }
+    }
+    const { app, stdin } = mountPaste(controller, editExternal)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write('\x07')
+    await tick()
+    expect(seen).toEqual([tenLines])
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['rewritten draft'])
+  }, 20_000)
+
+  it('removes the whole pill on Backspace right after it', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write('\x7f')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    // The pill is gone whole: no fragment of the token is left in the draft.
+    expect(stdout.text()).not.toContain('[Pasted #1')
+  }, 20_000)
+
+  it('keeps the pill and its stored text when the submission is refused during a session switch', async () => {
+    const { controller, set, sent } = fakeController(baseState([], { status: 'idle', inFlight: false, switching: true }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write('\r')
+    await tick()
+    expect(sent).toEqual([])
+    // The switch finishes: the same pill still expands to the verbatim text.
+    set(baseState([], { status: 'idle', inFlight: false, switching: false }))
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([tenLines])
+    // The refused Enter flashed the reason and left the pill in the prompt.
+    expect(stdout.text()).toContain('Switching session…')
+  }, 20_000)
+})

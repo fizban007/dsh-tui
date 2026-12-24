@@ -5,11 +5,15 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
+import {
+  countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
+  formatPastePill, pruneUnusedPills, segmentTextWithPills, shouldFoldPaste,
+} from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
-  deleteBackward, deleteForward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
+  deleteBackward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
   nextCodePoint, normalizePaste, prevCodePoint,
 } from '../core/input.js'
 import {
@@ -289,6 +293,14 @@ export function App({
   const runningShells = useRef(new Map<number, AbortController>())
   /** True while the external editor (Ctrl+G) owns the terminal: Ctrl+G is ignored meanwhile. */
   const editorOpen = useRef(false)
+  /**
+   * Folded pastes: pill id -> the verbatim text the pill stands for. The draft only ever
+   * carries `[Pasted #N · M lines]`, so the store is what submit and Ctrl+G expand from.
+   */
+  const pasteStore = useRef(new Map<number, string>())
+  const nextPasteId = useRef(1)
+  /** Drop every folded paste (session switch, a submission that went through, an editor edit). */
+  const clearPasteStore = (): void => { pasteStore.current.clear() }
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
@@ -340,6 +352,8 @@ export function App({
     press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined; mentionPress.current = undefined
     setRewindChoice(undefined); lastEsc.current = undefined
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
+    // Folded pastes belong to the session they were typed in.
+    clearPasteStore()
   }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])
@@ -428,7 +442,10 @@ export function App({
       setTick(value => value + 1)
     }
     try {
-      const result = editExternal(input, { cwd: state.cwd, suspend, resume })
+      // A folded paste is handed over verbatim: the editor edits the pasted text itself,
+      // not the one-line pill that stands for it in the prompt.
+      const draft = expandPastePills(input, pasteStore.current)
+      const result = editExternal(draft, { cwd: state.cwd, suspend, resume })
       if (!result.ok) {
         // The draft stays exactly as it was: a failed editor must never eat what was typed.
         controller.addNotice(`Editor failed (${result.editor ?? 'editor'}): ${result.error}`, 'err')
@@ -438,6 +455,8 @@ export function App({
         showFlash(`Unchanged (${result.editor})`, 2)
         return
       }
+      // What came back is plain text: any pill it replaced is now dead weight.
+      clearPasteStore()
       setInput(result.text)
       setCursor(result.text.length)
       setMenuDismissed(false)
@@ -1148,7 +1167,10 @@ export function App({
   }
 
   const submitText = (text: string): void => {
-    const trimmed = text.trim()
+    // A folded paste submits its verbatim text: the pill is only what the prompt shows.
+    // Expanding first means `/`, `!`, history and the model all see the real text.
+    const expanded = expandPastePills(text, pasteStore.current)
+    const trimmed = expanded.trim()
     if (trimmed.length === 0) return
     // A leading slash command, resolved once: `/quit` (and its `/exit` alias) is always
     // honoured below, even while a session switch is in flight — a switch that hangs must
@@ -1158,10 +1180,12 @@ export function App({
     if (state.switching && command?.name !== '/quit') {
       // A session switch is still in flight: a turn sent now would land on a session that
       // is being closed, forked or rewinded. Keep what the user typed so it can go out
-      // once the switch is over.
+      // once the switch is over — and keep the folded pastes it still names.
       showFlash('Switching session…', 2)
       return
     }
+    // The submission goes through: the pills it just expanded are done with.
+    clearPasteStore()
     clearHint()
     setInput('')
     setCursor(0)
@@ -1208,6 +1232,9 @@ export function App({
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
     clearHint()
     const result = transform(input, cursor)
+    // A pill the edit removed (or rewrote) leaves its verbatim text behind: drop what the
+    // draft no longer names.
+    pruneUnusedPills(result.value, pasteStore.current)
     setInput(result.value)
     setCursor(Math.max(0, Math.min(result.value.length, result.position)))
     setMenuDismissed(false)
@@ -1215,6 +1242,23 @@ export function App({
     setHistoryIndex(null)
     // Typing between two Esc presses means the second one is not a double-Esc rewind.
     lastEsc.current = undefined
+  }
+
+  /**
+   * Insert pasted text into the prompt. A big multi-line paste collapses into a
+   * `[Pasted #N · M lines]` pill whose verbatim text lives in `pasteStore` until the
+   * prompt is submitted or handed to `$EDITOR`; anything smaller lands inline.
+   */
+  const insertPastedText = (pasted: string): void => {
+    if (shouldFoldPaste(pasted)) {
+      const id = nextPasteId.current++
+      pasteStore.current.set(id, pasted)
+      const lines = countPasteLines(pasted)
+      edit((value, position) => insertText(value, position, formatPastePill(id, lines)))
+      showFlash(`Folded ${lines} pasted lines (Ctrl+G to edit)`, 3)
+      return
+    }
+    edit((value, position) => insertText(value, position, pasted))
   }
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
@@ -1325,12 +1369,27 @@ export function App({
         { text: ` ${placeholder}`, dim: true },
       ] }]
     }
-    const before = input.slice(0, cursor)
+    // Segment the whole draft (not the two slices around the cursor) so a pill stays one
+    // styled run even when the cursor sits inside it or at either edge.
     const at = input[cursor]
-    const after = input.slice(cursor + 1)
-    const spans: Span[] = [{ text: before }]
-    spans.push(at === undefined ? { text: ' ', inverse: true } : { text: at, inverse: true })
-    if (after.length > 0) spans.push({ text: after })
+    const spans: Span[] = []
+    let offset = 0
+    for (const segment of segmentTextWithPills(input, pasteStore.current)) {
+      const start = offset
+      const end = offset + segment.text.length
+      offset = end
+      const pill: Partial<Span> = segment.isPill ? { color: 'accent', bg: 'band' } : {}
+      if (at === undefined || cursor < start || cursor >= end) {
+        spans.push({ text: segment.text, ...pill })
+        continue
+      }
+      const beforeLen = cursor - start
+      if (beforeLen > 0) spans.push({ text: segment.text.slice(0, beforeLen), ...pill })
+      spans.push({ text: at, inverse: true, ...pill })
+      const afterText = segment.text.slice(beforeLen + 1)
+      if (afterText.length > 0) spans.push({ text: afterText, ...pill })
+    }
+    if (at === undefined) spans.push({ text: ' ', inverse: true })
     return wrapParagraphs(spans, Math.max(4, width - 2)).map((line, index) => ({
       spans: [{ text: index === 0 ? '› ' : '  ', ...(index === 0 ? { color: 'accent', bold: true } : {}) }, ...line.spans],
     }))
@@ -1798,7 +1857,11 @@ export function App({
         if (busy) { lastEsc.current = undefined; void controller.cancel(); return }
         if (input.length > 0) {
           lastEsc.current = undefined
-          remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
+          // History keeps what the draft really said: a folded paste expands before it is
+          // saved, and the cleared draft takes its folded pastes with it.
+          remember(expandPastePills(input, pasteStore.current))
+          clearPasteStore()
+          setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
           return
         }
         // Idle with an empty prompt: a second Esc inside the window opens the rewind
@@ -1827,7 +1890,12 @@ export function App({
           return
         }
         if (busy) { void controller.cancel(); return }
-        if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
+        if (input.length > 0) {
+          remember(expandPastePills(input, pasteStore.current))
+          clearPasteStore()
+          setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
+          return
+        }
         quit()
       })()
       return
@@ -1836,7 +1904,8 @@ export function App({
       if (input.length > 0) {
         // `deleteForward` removes one whole code point and snaps off a surrogate boundary,
         // so Ctrl+D on `😀b` deletes the emoji instead of leaving a lone surrogate behind.
-        edit((value, position) => deleteForward(value, position))
+        // A folded paste is one unit here too.
+        edit((value, position) => deleteForwardWithPills(value, position, pasteStore.current))
         return
       }
       quit()
@@ -1945,11 +2014,13 @@ export function App({
       return
     }
     if (key.backspace) {
-      edit((value, position) => deleteBackward(value, position))
+      // A folded paste is deleted as one unit: backspace anywhere in or after the pill
+      // takes the whole `[Pasted #N · M lines]` token, never half of it.
+      edit((value, position) => deleteBackwardWithPills(value, position, pasteStore.current))
       return
     }
     if (key.delete) {
-      edit((value, position) => deleteForward(value, position))
+      edit((value, position) => deleteForwardWithPills(value, position, pasteStore.current))
       return
     }
     if (key.return) {
@@ -1974,9 +2045,9 @@ export function App({
         return
       }
       // Text containing CR/LF without a leading Enter is a paste (e.g. a terminal without bracketed paste):
-      // insert it whole rather than treating its first newline as submit.
-      const pasted = normalizePaste(chunk)
-      edit((value, position) => insertText(value, position, pasted))
+      // insert it whole rather than treating its first newline as submit — and fold it the
+      // same way a bracketed paste is folded.
+      insertPastedText(normalizePaste(chunk))
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && !key.return && !key.backspace && !key.delete
@@ -2002,7 +2073,7 @@ export function App({
       updateSearch(searchQuery + pasted.replace(/\s+/g, ' '))
       return
     }
-    edit((value, position) => insertText(value, position, pasted))
+    insertPastedText(pasted)
   })
 
   // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
