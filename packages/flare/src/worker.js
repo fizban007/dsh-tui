@@ -12,6 +12,7 @@ import {
 import { OverlayWorkspace } from './workspaces.js';
 import { LoopGuard, WorkerProgressGuard } from './loop-guard.js';
 import { addTouchedFiles } from './state.js';
+import { ownerLabel, partitionConflicts } from './conflicts.js';
 
 const ROLE = {
   system: 'ROLE_SYSTEM',
@@ -214,6 +215,7 @@ function formatDiffSection(diff) {
 /**
  * The conflict section of a modify worker's result: one line per file the batch
  * merge could not apply cleanly, with any candidate files preserved beside it.
+ * Only this worker's *own* conflicts belong here — they are what fails the change.
  * Empty when the merge was clean (or the worker was not batched).
  */
 export function formatConflictsBlock(conflicts) {
@@ -225,6 +227,22 @@ export function formatConflictsBlock(conflicts) {
     return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates}`;
   });
   return `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:\n${lines.join('\n')}`;
+}
+
+/**
+ * The sibling-conflict section: files another modify worker in the batch could not
+ * merge cleanly. This worker's own change applied, so the result stays
+ * `success: true` — the owning worker is named instead of blaming this one.
+ */
+export function formatSiblingConflictsBlock(conflicts) {
+  if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
+  const lines = conflicts.map((conflict) => {
+    const candidates = Array.isArray(conflict?.candidates) && conflict.candidates.length > 0
+      ? `; candidates: ${conflict.candidates.join(', ')}`
+      : '';
+    return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates} (owner: ${ownerLabel(conflict?.owner)})`;
+  });
+  return `\n\nSibling conflicts (${conflicts.length}) — other modify workers in this batch did not merge cleanly (this worker's own change applied):\n${lines.join('\n')}`;
 }
 
 /**
@@ -938,7 +956,10 @@ export async function runWorker({
         // and applied only when the last sibling reports, so its result must not imply
         // the repository already holds the change.
         const queued = onModifyResult !== undefined && applied === undefined;
-        const conflicts = Array.isArray(applied?.conflicts) ? applied.conflicts : [];
+        // Conflicts carry the sibling that owns them. Only this worker's own conflicts
+        // fail it; a sibling's conflict (its worker has already reported `success: true`)
+        // is named here and reported again through the batch notice.
+        const { own: conflicts, siblings: siblingConflicts } = partitionConflicts(applied?.conflicts, activeCallId);
         const hydrated = await hydratePins(repoRoot, workerReturn.pins);
         const imagePins = capabilities?.supports_vision
           ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
@@ -948,6 +969,7 @@ export async function runWorker({
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
         content += formatDiffSection(diff);
         content += formatConflictsBlock(conflicts);
+        content += formatSiblingConflictsBlock(siblingConflicts);
         if (queued) content += BATCH_QUEUED_NOTE;
         return content;
       }

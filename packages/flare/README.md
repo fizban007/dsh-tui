@@ -125,11 +125,21 @@ thread registers only `scout`, `audit`, and `modify`:
   created with an exclusive open) and `candidates` lists the names actually
   written. Sibling edits that reach identical bytes are
   not conflicts at all. `mergeModifyWorkspaces` returns structured
-  `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates }`), the last
-  joiner's `modify` tool result carries a `Conflicts (N):` section and reports
-  `success: false`, and the TUI lane labels the header `merge conflicts` with
-  red conflict rows (candidate paths included). Preserved candidate files are
-  part of `modified_paths`, so they reach touched-file tracking too.
+  `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates }`) plus `owner`
+  when the caller supplied owners — a worktree → owner map, which is what the
+  batch passes; a conflict belongs to the incoming sibling whose change could not
+  be applied.
+- Conflicts are reported on the worker that owns them (`src/conflicts.js`). Only
+  the last sibling to join awaits the merge, so its `modify` tool result carries a
+  `Conflicts (N):` section for **its own** conflicts and reports `success: false`
+  — and a lone `Sibling conflicts (N):` section, each line `(owner: modify(<task>))`,
+  for files other workers in the batch could not merge, which does *not* fail it
+  (its own change applied). Conflicts owned by a sibling that already reported
+  `success: true`, and any conflict settled with no awaiting caller (turn end,
+  deadline, dispose), are reported through the session notice channel naming the
+  owner. The TUI lane shows the own block in red (`merge conflicts` status) and
+  the sibling block in warn colour with the owning worker; preserved candidate
+  files are part of `modified_paths`, so they reach touched-file tracking too.
 - Parallel `modify` workers settle as one batch (`src/batch.js`), keyed by the
   session and trunk continuation: a single accepted worktree is applied, several
   are merged, and **only the last joiner waits** for the apply/merge — earlier

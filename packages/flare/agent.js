@@ -10,6 +10,7 @@ import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin } from './src/batch.js';
+import { conflictNotice } from './src/conflicts.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
 import {
   addTouchedFiles,
@@ -112,7 +113,18 @@ export function apply(ctx, config) {
   // batch never holds a scheduler slot for a sibling that cannot start yet.
   const modifyBatches = createModifyBatcher({
     apply: workspace => workspace.applyToRepo(),
-    merge: (workspaces, context) => mergeModifyWorkspaces(context.repoRoot, workspaces),
+    merge: async (workspaces, context, meta) => {
+      const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, { owners: meta?.owners });
+      // Conflicts are attributed to the sibling whose change could not be applied.
+      // The awaiting last joiner reports its own in its tool result; every other
+      // conflict belongs to a sibling that already returned `success: true`, so it
+      // is surfaced here instead of being lost.
+      const notice = conflictNotice(merged?.conflicts, meta?.lastJoiner);
+      if (notice !== undefined && typeof context?.sessionId === 'string' && context.sessionId.length > 0) {
+        emitBatchNotice(context.sessionId, notice.message, notice.level);
+      }
+      return merged;
+    },
     onApplied: (applied, context) => {
       addTouchedFiles(context.sessionId, applied?.modified_paths ?? []);
     },
@@ -210,6 +222,11 @@ export function apply(ctx, config) {
           : 1;
         const batchKey = `${session.id}:${anchor.continuationId}`;
         const batchContext = { repoRoot: currentRepoRoot(ctx, session), sessionId: session.id };
+        // The sibling's identity: a batch merge attributes every conflict to the worker
+        // whose change caused it, and names it by the task the model asked for.
+        const owner = kind === 'modify'
+          ? { callId: exec.callId, task: typeof args?.task === 'string' ? args.task.trim() : '' }
+          : undefined;
         // Every dispatched modify worker is counted exactly once, however it ends —
         // see the catch below for the paths that fail before the worker reports.
         const joinModifyBatch = createModifyJoin({
@@ -217,6 +234,7 @@ export function apply(ctx, config) {
           key: batchKey,
           expected: expectedModify,
           context: batchContext,
+          ...(owner === undefined ? {} : { owner }),
         });
         // Arm the batch at dispatch, not at the first report: the deadline then starts
         // when the modify calls are actually dispatched, and a sibling DSH refused to

@@ -289,3 +289,48 @@ test('one dispatched worker is counted once however many times it reports', asyn
   const single = await joinD('w3', true);
   assert.deepEqual(single.modified_paths, ['w3']);
 });
+
+test('worktree owners reach the merge and the awaiting joiner is named', async () => {
+  const seen = [];
+  const batcher = createModifyBatcher({
+    apply: async () => ({}),
+    merge: async (workspaces, context, meta) => {
+      seen.push({ workspaces, meta });
+      return { modified_paths: workspaces, conflicts: [] };
+    },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's14' };
+  const first = { callId: 'call-1', task: 'First edit' };
+  const second = { callId: 'call-2', task: 'Second edit' };
+
+  await batcher.join({ key: 's14:c', expected: 2, workspace: 'w1', context, owner: first });
+  await batcher.join({ key: 's14:c', expected: 2, workspace: 'w2', context, owner: second });
+  assert.equal(seen.length, 1);
+  assert.deepEqual([...seen[0].meta.owners.entries()], [['w1', first], ['w2', second]]);
+  assert.deepEqual(seen[0].meta.lastJoiner, second, 'the joiner that triggered the merge awaits it');
+});
+
+test('a late flush has no awaiting joiner and still carries the owners', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const seen = [];
+  const batcher = createModifyBatcher({
+    apply: async () => ({}),
+    merge: async (workspaces, context, meta) => {
+      seen.push(meta);
+      return { modified_paths: workspaces, conflicts: [] };
+    },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's15' };
+  const first = { callId: 'call-1', task: 'First edit' };
+  const second = { callId: 'call-2', task: 'Second edit' };
+
+  batcher.arm({ key: 's15:c', expected: 3, context });
+  await batcher.join({ key: 's15:c', expected: 3, workspace: 'w1', context, owner: first });
+  await batcher.join({ key: 's15:c', expected: 3, workspace: 'w2', context, owner: second });
+  // The turn ends before the third sibling reports: nobody is awaiting this merge.
+  batcher.flushPrefix('s15:');
+  await tick();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].lastJoiner, undefined);
+  assert.deepEqual([...seen[0].owners.entries()], [['w1', first], ['w2', second]]);
+});

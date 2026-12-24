@@ -19,8 +19,8 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
 
 /**
  * @param {object} options
- * @param {(workspace: any, context: any) => Promise<any>} options.apply apply one accepted worktree
- * @param {(workspaces: any[], context: any) => Promise<any>} options.merge 3-way merge several
+ * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any }) => Promise<any>} options.apply apply one accepted worktree
+ * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any }) => Promise<any>} options.merge 3-way merge several
  * @param {(applied: any, context: any) => void} [options.onApplied] notified once per batch
  * @param {(outcome: { applied?: any, error?: any, missing: number }, context: any) => void} [options.onLateSettled]
  *   called when a batch settles with no awaiting caller (deadline, turn end, session
@@ -32,7 +32,7 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
   /** Keys whose batch already settled: a straggler that reports afterwards applies alone. */
   const settled = new Set();
 
-  const flush = (key, batch, late = false) => {
+  const flush = (key, batch, late = false, lastJoiner = undefined) => {
     if (batch.flushed) return batch.done;
     batch.flushed = true;
     if (batch.timer !== undefined) {
@@ -47,9 +47,13 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     batch.done = (async () => {
       const { workspaces, context } = batch;
       if (workspaces.length === 0) return undefined;
+      // `meta` tells the apply/merge who owns which worktree and which owner is
+      // awaiting this result: only that sibling reports its own conflicts in its
+      // tool result, everything else goes to the notice channel.
+      const meta = { owners: batch.owners, lastJoiner };
       const applied = workspaces.length === 1
-        ? await apply(workspaces[0], context)
-        : await merge(workspaces, context);
+        ? await apply(workspaces[0], context, meta)
+        : await merge(workspaces, context, meta);
       if (typeof onApplied === 'function') onApplied(applied, context);
       return applied;
     })();
@@ -73,6 +77,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
       batch = {
         pending: Math.max(1, Number(expected) || 1),
         workspaces: [],
+        /** worktree -> owner ({ callId, task }) for the siblings that reported one. */
+        owners: new Map(),
         context,
         timer: undefined,
         flushed: false,
@@ -104,17 +110,24 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    * @param {any} [join.workspace] the worker's accepted worktree (`undefined` when it failed)
    * @param {boolean} [join.success] whether the worker's worktree is part of the batch
    * @param {object} [join.context] `{ repoRoot, sessionId }` for the apply/merge
+   * @param {{ callId?: string, task?: string }} [join.owner] the reporting sibling, so
+   *   merge conflicts can be attributed to the worker whose change caused them
    * @returns {Promise<any>} resolves immediately for every joiner except the last
    */
-  const join = ({ key, expected, workspace, success = true, context = {} }) => {
+  const join = ({ key, expected, workspace, success = true, context = {}, owner }) => {
     // A sibling that reports after the batch already settled (turn end, dispose) has
     // nothing left to wait for: its worktree is applied on its own, reported as late.
     const straggler = settled.has(key) && !batches.has(key);
     const batch = ensure(key, straggler ? 1 : expected, context);
-    if (success && workspace !== undefined) batch.workspaces.push(workspace);
+    if (success && workspace !== undefined) {
+      batch.workspaces.push(workspace);
+      if (owner !== undefined && owner !== null) batch.owners.set(workspace, owner);
+    }
     batch.pending -= 1;
     if (batch.pending > 0) return Promise.resolve(undefined);
-    return flush(key, batch, straggler);
+    // `owner` is the awaiting caller: it receives the merge result (and so its own
+    // conflicts). A late flush has nobody awaiting it.
+    return flush(key, batch, straggler, owner);
   };
 
   /** Batches still waiting for siblings (diagnostics/tests). */
@@ -145,13 +158,13 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
  * function counts the first call toward the batch and ignores the rest, so
  * callers can call it unconditionally on every exit path.
  *
- * @param {{ batcher: ReturnType<typeof createModifyBatcher>, key: string, expected: number, context?: object }} options
+ * @param {{ batcher: ReturnType<typeof createModifyBatcher>, key: string, expected: number, context?: object, owner?: { callId?: string, task?: string } }} options
  */
-export function createModifyJoin({ batcher, key, expected, context = {} }) {
+export function createModifyJoin({ batcher, key, expected, context = {}, owner }) {
   let joined = false;
   return (workspace, success = true) => {
     if (joined) return Promise.resolve(undefined);
     joined = true;
-    return batcher.join({ key, expected, workspace, success, context });
+    return batcher.join({ key, expected, workspace, success, context, owner });
   };
 }

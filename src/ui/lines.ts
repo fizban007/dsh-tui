@@ -747,6 +747,20 @@ function flareResultLines(flare: FlareWorkerResult, width: number, failed: boole
       }
     }
   }
+  // Conflicts owned by another modify worker in the batch: this worker's own change
+  // applied, so the lane is not failed — but the conflicted file and its owner are
+  // named here (the batch notice carries the same attribution in the transcript).
+  if (flare.siblingConflicts.length > 0) {
+    const names = flare.siblingConflicts.map(conflict => conflict.path).join(', ')
+    push([{ text: indent, color: 'rule' }, { text: `Sibling conflicts (${flare.siblingConflicts.length}): ${names}`, bold: true, color: 'warn' }])
+    for (const conflict of flare.siblingConflicts) {
+      const owner = conflict.owner === undefined ? '' : ` (owner: ${conflict.owner})`
+      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}${owner}`, color: 'warn' }])
+      if (conflict.candidates.length > 0) {
+        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
+      }
+    }
+  }
   if (flare.diff !== undefined) {
     out.push(...unifiedDiffLines(flare.diff, width, target))
   } else if (flare.noChanges) {

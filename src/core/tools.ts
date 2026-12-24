@@ -130,6 +130,8 @@ export interface FlareConflict {
   reason: string
   /** Candidate files the merge preserved beside the conflicted path (binary conflicts). */
   candidates: string[]
+  /** The modify worker that owns the conflicted change (sibling conflicts only). */
+  owner?: string
 }
 
 export interface FlareWorkerResult {
@@ -141,15 +143,40 @@ export interface FlareWorkerResult {
   files: Array<{ path: string; added: number; removed: number }>
   added: number
   removed: number
-  /** Files the parallel-modify merge could not apply cleanly. */
+  /** Files the parallel-modify merge could not apply cleanly (this worker's own changes). */
   conflicts: FlareConflict[]
+  /** Files another modify worker in the batch could not merge cleanly, with their owner. */
+  siblingConflicts: FlareConflict[]
   diff?: string
   diffTruncated: boolean
   noChanges: boolean
 }
 
 const FLARE_WORKER_TOOLS = new Set(['scout', 'audit', 'modify'])
-const FLARE_SECTION = /\n\n(?:Pins \(verbatim from disk\):|Image pins \(attached visually in order from disk\):|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|\[worker reported failure;)/
+const FLARE_SECTION = /\n\n(?:Pins \(verbatim from disk\):|Image pins \(attached visually in order from disk\):|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|Sibling conflicts \(|\[worker reported failure;)/
+
+/** Parse the `- <path> — <reason>[; candidates: a, b][ (owner: …)]` lines of a conflicts block. */
+function parseConflictLines(lines: string[], withOwner: boolean): FlareConflict[] {
+  const out: FlareConflict[] = []
+  for (const line of lines) {
+    if (line.length === 0 && out.length === 0) continue
+    const parsed = /^- (.+?) — (.*)$/.exec(line)
+    if (parsed === null) break
+    let details = parsed[2] ?? ''
+    let owner: string | undefined
+    if (withOwner) {
+      const match = / \(owner: (.*)\)$/.exec(details)
+      if (match !== null) {
+        owner = match[1]
+        details = details.slice(0, match.index)
+      }
+    }
+    const candidates = /; candidates: (.*)$/.exec(details)?.[1]?.split(', ').map(name => name.trim()).filter(name => name.length > 0) ?? []
+    const reason = details.replace(/; candidates: .*$/, '').trim()
+    out.push({ path: parsed[1] ?? '', reason, candidates, ...(owner === undefined ? {} : { owner }) })
+  }
+  return out
+}
 
 /** Parse the text envelope returned by flare's scout/audit/modify worker tools. */
 export function flareWorkerResult(name: string, raw: string): FlareWorkerResult | undefined {
@@ -164,7 +191,7 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
 
   const pins: FlarePin[] = []
   let droppedPins = 0
-  const pinsBlock = /\n\nPins \(verbatim from disk\):([\s\S]*?)(?=\n\n(?:Image pins \(attached visually|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|\[worker reported failure;)|$)/.exec(rest)?.[1] ?? ''
+  const pinsBlock = /\n\nPins \(verbatim from disk\):([\s\S]*?)(?=\n\n(?:Image pins \(attached visually|Diff: \(no repository changes\)|Changed files \(|Conflicts \(|Sibling conflicts \(|\[worker reported failure;)|$)/.exec(rest)?.[1] ?? ''
   if (pinsBlock.length > 0) {
     const headerRe = /(?:^|\n)--- (.+?):(\d+)-(\d+)(?: \((.*)\))? ---\n/g
     const headers: Array<{ index: number; end: number; pin: FlarePin }> = []
@@ -201,18 +228,13 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
       if (file !== null) files.push({ path: file[1] ?? '', added: Number(file[2]), removed: Number(file[3]) })
     }
   }
-  // Parallel-modify merge conflicts: `- <path> — <reason>[; candidates: a, b]`.
-  const conflicts: FlareConflict[] = []
-  const conflictBlock = /\n\nConflicts \((\d+)\)[^\n]*:\n([\s\S]*)$/.exec(rest)?.[2] ?? ''
-  for (const line of conflictBlock.split('\n')) {
-    if (line.length === 0 && conflicts.length === 0) continue
-    const parsed = /^- (.+?) — (.*)$/.exec(line)
-    if (parsed === null) break
-    const details = parsed[2] ?? ''
-    const candidates = /; candidates: (.*)$/.exec(details)?.[1]?.split(', ').map(name => name.trim()).filter(name => name.length > 0) ?? []
-    const reason = details.replace(/; candidates: .*$/, '').trim()
-    conflicts.push({ path: parsed[1] ?? '', reason, candidates })
-  }
+  // Parallel-modify merge conflicts: `- <path> — <reason>[; candidates: a, b]`. The
+  // `Conflicts (N)` block is this worker's own change; `Sibling conflicts (N)` names
+  // files other modify workers in the batch could not merge, each with its owner.
+  const conflictBlock = /\n\nConflicts \((\d+)\)[^\n]*:\n([\s\S]*?)(?=\n\nSibling conflicts \(|$)/.exec(rest)?.[2] ?? ''
+  const conflicts = parseConflictLines(conflictBlock.split('\n'), false)
+  const siblingBlock = /\n\nSibling conflicts \((\d+)\)[^\n]*:\n([\s\S]*)$/.exec(rest)?.[2] ?? ''
+  const siblingConflicts = parseConflictLines(siblingBlock.split('\n'), true)
   const fence = /```diff\r?\n([\s\S]*?)\r?\n?```/.exec(rest)
   const diff = fence?.[1]
   let added = changed === null ? 0 : Number(changed[2] ?? 0)
@@ -233,6 +255,7 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
     added,
     removed,
     conflicts,
+    siblingConflicts,
     ...(diff === undefined ? {} : { diff }),
     diffTruncated: diff !== undefined && /\.\.\. \[truncated \d+ remaining diff line/.test(diff),
     noChanges: /\n\nDiff: \(no repository changes\)/.test(rest),

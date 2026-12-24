@@ -109,18 +109,31 @@ async function writeRepoFile(dest, content, mode) {
  * applies cleanly; later siblings three-way merge against the pre-batch base.
  *
  * Returns `{ modified_paths, conflicts }`. `conflicts` entries are
- * `{ rel, kind: 'text' | 'binary', reason, candidates }`. Text conflicts keep the
- * merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
+ * `{ rel, kind: 'text' | 'binary', reason, candidates }` plus `owner` when the
+ * caller supplied owners — see {@link mergeModifyWorkspaces}. Text conflicts keep
+ * the merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
  * conflicts never touch the bytes in the repository — `ours` stays in place and
  * the base plus the incoming candidate are written beside it as `<rel>.base` and
  * `<rel>.theirs`, listed in `candidates` and in `modified_paths`. Candidate names
  * never overwrite an existing file: a taken name gets a numbered suffix
  * (`<rel>.base.1`), and `candidates` carries the names actually written.
+ *
+ * `options.owners` attributes every conflict to the sibling whose change could not
+ * be applied cleanly (the incoming side of the merge, i.e. `workspaces[index]`):
+ * a `Map` keyed by workspace, or an array parallel to `workspaces`. Without it no
+ * conflict carries an owner, which reads as "the reporting worker's own".
  */
-export async function mergeModifyWorkspaces(repoRoot, workspaces) {
+export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) {
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const base = new Map();
   const changedByWorkspace = [];
+  const ownerAt = (index) => {
+    const owners = options?.owners;
+    if (owners === undefined || owners === null) return undefined;
+    if (owners instanceof Map) return owners.get(workspaces[index]);
+    if (Array.isArray(owners)) return owners[index];
+    return undefined;
+  };
   for (const workspace of workspaces) {
     const changes = await workspace.changedFiles();
     changedByWorkspace.push(changes);
@@ -133,6 +146,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
   const conflicts = [];
   for (let index = 0; index < workspaces.length; index += 1) {
     const workspace = workspaces[index];
+    // The incoming sibling owns any conflict its change causes: the first sibling
+    // applies cleanly, later ones merge against the accumulated state.
+    const owner = ownerAt(index);
+    const owned = owner === undefined || owner === null ? {} : { owner };
     for (const change of changedByWorkspace[index]) {
       const dest = path.join(canonicalRoot, change.rel);
       const baseBytes = base.get(change.rel);
@@ -188,6 +205,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
           kind: 'binary',
           reason: 'binary conflict — kept ours in place, no markers written',
           candidates,
+          ...owned,
         });
         for (const candidate of candidates) modifiedPaths.add(candidate);
         modifiedPaths.add(change.rel);
@@ -206,6 +224,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
           kind: 'text',
           reason: 'merge tool unavailable — conflict markers written',
           candidates: [],
+          ...owned,
         });
       } else {
         await writeRepoFile(dest, result.content, theirsStat?.mode);
@@ -215,6 +234,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces) {
             kind: 'text',
             reason: `${result.conflicts} merge conflict(s) — conflict markers written`,
             candidates: [],
+            ...owned,
           });
         }
       }

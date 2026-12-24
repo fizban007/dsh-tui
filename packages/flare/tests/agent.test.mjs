@@ -16,7 +16,7 @@ import {
   withProgressUpdates,
 } from '../src/system-prompt.js';
 import { OverlayWorkspace } from '../src/workspaces.js';
-import { formatConflictsBlock, runWorker } from '../src/worker.js';
+import { formatConflictsBlock, formatSiblingConflictsBlock, runWorker } from '../src/worker.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 
 test('flare system prompt matches flare-code default and composes AGENTS.md', async () => {
@@ -443,6 +443,47 @@ test('merge candidates never overwrite an existing file', async () => {
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('merge conflicts are attributed to the sibling whose change conflicted', async () => {
+  const build = async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-owner-'));
+    await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
+    const first = new OverlayWorkspace(repo);
+    const second = new OverlayWorkspace(repo);
+    await first.edit('lines.txt', 'two', 'TWO-a');
+    await second.edit('lines.txt', 'two', 'TWO-b');
+    return { repo, first, second };
+  };
+  const firstOwner = { callId: 'call-1', task: 'First edit' };
+  const secondOwner = { callId: 'call-2', task: 'Second edit' };
+
+  // Owners as an array parallel to the worktrees: the incoming sibling (index 1)
+  // owns the conflict its change caused — the first sibling applied cleanly.
+  const arrayCase = await build();
+  const owned = await mergeModifyWorkspaces(arrayCase.repo, [arrayCase.first, arrayCase.second], { owners: [firstOwner, secondOwner] });
+  assert.equal(owned.conflicts.length, 1);
+  assert.equal(owned.conflicts[0].kind, 'text');
+  assert.deepEqual(owned.conflicts[0].owner, secondOwner);
+
+  // Owners as a Map keyed by worktree — what the batch coordinator passes.
+  const mapCase = await build();
+  const owners = new Map([[mapCase.first, firstOwner], [mapCase.second, secondOwner]]);
+  const mapped = await mergeModifyWorkspaces(mapCase.repo, [mapCase.first, mapCase.second], { owners });
+  assert.equal(mapped.conflicts.length, 1);
+  assert.deepEqual(mapped.conflicts[0].owner, secondOwner);
+
+  // Without owners the conflict carries none: it reads as the reporter's own.
+  const plainCase = await build();
+  const plain = await mergeModifyWorkspaces(plainCase.repo, [plainCase.first, plainCase.second]);
+  assert.equal(plain.conflicts.length, 1);
+  assert.equal('owner' in plain.conflicts[0], false);
+
+  for (const scenario of [arrayCase, mapCase, plainCase]) {
+    await scenario.first.dispose();
+    await scenario.second.dispose();
+    await fs.rm(scenario.repo, { recursive: true, force: true });
+  }
+});
+
 test('identical binary changes from two siblings merge cleanly', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-binary-same-'));
   const base = Buffer.from([0x00, 0x01, 0x02]);
@@ -475,6 +516,30 @@ test('formatConflictsBlock lists each conflict with its preserved candidates', (
   assert.match(block, /^\n\nConflicts \(2\)/);
   assert.match(block, /- logo\.png — binary conflict — kept ours in place, no markers written; candidates: logo\.png\.base, logo\.png\.theirs/);
   assert.match(block, /- lines\.txt — 1 merge conflict\(s\) — conflict markers written$/m);
+});
+
+test('formatSiblingConflictsBlock names the owning worker for each conflict', () => {
+  assert.equal(formatSiblingConflictsBlock([]), '');
+  assert.equal(formatSiblingConflictsBlock(undefined), '');
+  const block = formatSiblingConflictsBlock([
+    {
+      rel: 'lines.txt',
+      kind: 'text',
+      reason: '1 merge conflict(s) — conflict markers written',
+      candidates: [],
+      owner: { callId: 'call-1', task: 'First edit' },
+    },
+    {
+      rel: 'logo.png',
+      kind: 'binary',
+      reason: 'binary conflict — kept ours in place, no markers written',
+      candidates: ['logo.png.base', 'logo.png.theirs'],
+      owner: { callId: 'call-2', task: '' },
+    },
+  ]);
+  assert.match(block, /^\n\nSibling conflicts \(2\) — other modify workers in this batch did not merge cleanly \(this worker's own change applied\):/);
+  assert.match(block, /- lines\.txt — 1 merge conflict\(s\) — conflict markers written \(owner: modify\(First edit\)\)$/m);
+  assert.match(block, /- logo\.png — binary conflict — kept ours in place, no markers written; candidates: logo\.png\.base, logo\.png\.theirs \(owner: modify call-2\)$/m);
 });
 
 test('a modify worker reports merge conflicts instead of clean success', async () => {
@@ -556,6 +621,74 @@ test('a modify worker reports merge conflicts instead of clean success', async (
   });
   assert.match(queuedResult, /^success: true\nSummary: updated a\.txt/);
   assert.match(queuedResult, /Batch: this change is queued with the sibling modify workers/);
+
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('a last joiner reports a sibling\'s conflict without failing itself', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-modify-sibling-conflict-'));
+  await fs.writeFile(path.join(repo, 'b.txt'), 'one\n');
+  const writeArgs = JSON.stringify({ path: 'b.txt', content: 'two\n' });
+  const finishArgs = JSON.stringify({ success: true, summary: 'updated b.txt', pins: [], image_pins: [] });
+  let round = 0;
+  const fakeClient = {
+    async *sessionTurn() {
+      round += 1;
+      if (round === 1) {
+        yield {
+          tool_call_delta: { call_index: 0, id: 'call-write', name: 'write', arguments_delta: writeArgs, completed: true, arguments_json: writeArgs },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-cont-1' }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 5, output_tokens: 2 } };
+      } else {
+        yield {
+          tool_call_delta: { call_index: 0, id: 'call-finish', name: 'finish', arguments_delta: finishArgs, completed: true, arguments_json: finishArgs },
+        };
+        yield { completed: { continuation: { continuation_id: 'worker-cont-2' }, finish_reason: 'tool_calls', prompt_tokens: 12, reused_tokens: 8, output_tokens: 2 } };
+      }
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client: fakeClient,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, max_model_len: 1000000 };
+      },
+    },
+  };
+  const own = { callId: 'call-second', task: 'Second edit' };
+  const sibling = { callId: 'call-first', task: 'First edit' };
+  const run = (conflicts) => runWorker({
+    service,
+    kind: 'modify',
+    assignment: 'Edit b.txt',
+    allTurnCalls: [{ id: 'call-second', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-second',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onModifyResult: async () => ({ modified_paths: ['b.txt'], conflicts }),
+  });
+
+  // The only conflict belongs to the sibling that already reported success: this
+  // worker's own change applied, so its result stays successful and names the owner.
+  round = 0;
+  const siblingOnly = await run([
+    { rel: 'lines.txt', kind: 'text', reason: '1 merge conflict(s) — conflict markers written', candidates: [], owner: sibling },
+  ]);
+  assert.match(siblingOnly, /^success: true\nSummary: updated b\.txt/);
+  assert.equal(siblingOnly.includes('\n\nConflicts ('), false, 'no own-conflict block');
+  assert.match(siblingOnly, /Sibling conflicts \(1\) — other modify workers in this batch did not merge cleanly/);
+  assert.match(siblingOnly, /- lines\.txt — 1 merge conflict\(s\) — conflict markers written \(owner: modify\(First edit\)\)/);
+
+  // Its own conflict still fails it — and only its own lines are in `Conflicts`.
+  round = 0;
+  const ownConflict = await run([
+    { rel: 'lines.txt', kind: 'text', reason: '1 merge conflict(s) — conflict markers written', candidates: [], owner: sibling },
+    { rel: 'b.txt', kind: 'text', reason: '2 merge conflict(s) — conflict markers written', candidates: [], owner: own },
+  ]);
+  assert.match(ownConflict, /^success: false\nSummary: updated b\.txt/);
+  assert.match(ownConflict, /Conflicts \(1\) — this worker's change was merged with sibling modify workers and did not apply cleanly:\n- b\.txt — 2 merge conflict\(s\) — conflict markers written/);
+  assert.match(ownConflict, /Sibling conflicts \(1\)[\s\S]*- lines\.txt — 1 merge conflict\(s\) — conflict markers written \(owner: modify\(First edit\)\)/);
 
   await fs.rm(repo, { recursive: true, force: true });
 });

@@ -453,6 +453,35 @@ describe('flare worker tools', () => {
     const row = open.find(line => textOf([line])[0]?.includes('Conflicts (1): logo.png') === true)
     expect(row?.spans.some(span => span.color === 'err')).toBe(true)
   })
+  it('names a sibling worker\'s conflict without failing the lane', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'm4', name: 'modify', args: '{"task":"Edit the second file"}', startedAt: 0 },
+      {
+        id: 2, kind: 'tool-result', callId: 'm4', name: 'modify', status: 'ok',
+        output: [
+          'success: true',
+          'Summary: Edited the second file.',
+          '',
+          'Changed files (1, +1 -0): b.txt (+1 -0)',
+          '',
+          "Sibling conflicts (1) — other modify workers in this batch did not merge cleanly (this worker's own change applied):",
+          '- lines.txt — 1 merge conflict(s) — conflict markers written (owner: modify(First edit))',
+        ].join('\n'),
+      },
+    ]
+    // Its own change applied, so the lane is not marked as conflicted.
+    const folded = textOf(buildLogLines(stateWith(items), 100, false, p))
+    expect(folded[0]).toContain('modify(Edit the second file)')
+    expect(folded[0]).not.toContain('merge conflicts')
+
+    const open = buildLogLines(stateWith(items), 100, false, p, { tools: new Map([['m4', true]]) })
+    const openText = textOf(open)
+    expect(openText.some(line => line.includes('Sibling conflicts (1): lines.txt'))).toBe(true)
+    expect(openText.some(line => line.includes('lines.txt — 1 merge conflict(s) — conflict markers written (owner: modify(First edit))'))).toBe(true)
+    const row = open.find(line => textOf([line])[0]?.includes('Sibling conflicts (1): lines.txt') === true)
+    expect(row?.spans.some(span => span.color === 'warn')).toBe(true)
+    expect(row?.spans.some(span => span.color === 'err')).toBe(false)
+  })
 })
 
 describe('flare worker live progress', () => {

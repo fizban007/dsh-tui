@@ -134,6 +134,47 @@ describe('flare worker results', () => {
     ])
     expect(result?.files).toEqual([{ path: 'logo.png', added: 1, removed: 1 }])
   })
+  it('parses sibling conflicts with their owning worker and keeps own conflicts apart', () => {
+    const siblingOnly = flareWorkerResult('modify', [
+      'success: true',
+      'Summary: Edited the second file.',
+      '',
+      'Changed files (1, +1 -0): b.txt (+1 -0)',
+      '',
+      "Sibling conflicts (1) — other modify workers in this batch did not merge cleanly (this worker's own change applied):",
+      '- lines.txt — 1 merge conflict(s) — conflict markers written (owner: modify(First edit))',
+    ].join('\n'))
+    expect(siblingOnly?.success).toBe(true)
+    expect(siblingOnly?.summary).toBe('Edited the second file.')
+    expect(siblingOnly?.conflicts).toEqual([])
+    expect(siblingOnly?.siblingConflicts).toEqual([
+      { path: 'lines.txt', reason: '1 merge conflict(s) — conflict markers written', candidates: [], owner: 'modify(First edit)' },
+    ])
+
+    // Both blocks: the own block stops at the sibling block instead of swallowing it.
+    const both = flareWorkerResult('modify', [
+      'success: false',
+      'Summary: Edited both files.',
+      '',
+      "Conflicts (1) — this worker's change was merged with sibling modify workers and did not apply cleanly:",
+      '- a.txt — 1 merge conflict(s) — conflict markers written',
+      '',
+      "Sibling conflicts (1) — other modify workers in this batch did not merge cleanly (this worker's own change applied):",
+      '- logo.png — binary conflict — kept ours in place, no markers written; candidates: logo.png.base, logo.png.theirs (owner: modify(Second edit))',
+    ].join('\n'))
+    expect(both?.success).toBe(false)
+    expect(both?.conflicts).toEqual([
+      { path: 'a.txt', reason: '1 merge conflict(s) — conflict markers written', candidates: [] },
+    ])
+    expect(both?.siblingConflicts).toEqual([
+      {
+        path: 'logo.png',
+        reason: 'binary conflict — kept ours in place, no markers written',
+        candidates: ['logo.png.base', 'logo.png.theirs'],
+        owner: 'modify(Second edit)',
+      },
+    ])
+  })
   it('ignores other tools and unrecognized output', () => {
     expect(flareWorkerResult('read', 'success: true\nSummary: x')).toBeUndefined()
     expect(flareWorkerResult('scout', 'plain output')).toBeUndefined()
