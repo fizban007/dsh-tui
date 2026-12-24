@@ -917,24 +917,26 @@ test('worker round-limit exhaustion is reported as a round limit, not a repetiti
   assert.equal(starts.length, 2);
   assert.match(result, /^success: false\nSummary: worker reached 2-round limit without calling finish/);
   assert.doesNotMatch(result, /repetition loop/);
+  // With one round left the worker was told once to wrap up, and the request that
+  // followed carried that instruction.
+  const nudges = progress.filter(event => event.phase === 'nudge');
+  assert.equal(nudges.length, 1);
+  assert.equal(nudges[0]?.message, 'round limit — 1 round left, call finish now');
+  const roundLimitNudge = JSON.stringify(starts[1]?.delta_messages ?? []);
+  assert.match(roundLimitNudge, /1 round remain before this worker's round limit \(2 rounds\)/);
+  assert.match(roundLimitNudge, /finish\(success, summary, pins\)/);
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-test('a worker with no maxRounds runs past the old 128-round cap until it calls finish', async () => {
-  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-uncapped-'));
-  // One distinct file per round, so every read is fresh progress: the progress guard's
-  // repeated-call and redundant-read rules never fire, and only a round cap could stop
-  // the worker before it calls `finish`.
-  const files = Array.from({ length: 130 }, (_, index) => `f${index}.txt`);
-  for (const name of files) {
-    await fs.writeFile(path.join(repo, name), `${name} line one\n${name} line two\n`);
-  }
+/** A fake client that reads a fresh file every round (and calls finish once past the list). */
+function freshReadsClient(repo, count, { finishAfter = count } = {}) {
+  const files = Array.from({ length: count }, (_, index) => `f${index}.txt`);
   const starts = [];
   const client = {
     async *sessionTurn(start) {
       const index = starts.length;
       starts.push(start);
-      const call = index < files.length
+      const call = index < finishAfter
         ? { name: 'read', arguments: JSON.stringify({ path: files[index] }) }
         : { name: 'finish', arguments: JSON.stringify({ success: true, summary: 'read every file', pins: [] }) };
       yield {
@@ -951,7 +953,11 @@ test('a worker with no maxRounds runs past the old 128-round cap until it calls 
     },
     async deleteContinuation() {},
   };
-  const service = {
+  return { client, starts, files };
+}
+
+function scoutService(client) {
+  return {
     client,
     adapter: {
       async capabilities() {
@@ -959,10 +965,20 @@ test('a worker with no maxRounds runs past the old 128-round cap until it calls 
       },
     },
   };
+}
+
+test('the default round budget stops a worker that never calls finish at 128 rounds', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-default-cap-'));
+  // One distinct file per round, so every read is fresh progress: the progress guard's
+  // repeated-call and redundant-read rules never fire, and only the default round cap
+  // can stop a worker that never calls `finish`.
+  const { client, starts, files } = freshReadsClient(repo, 130, { finishAfter: 130 });
+  for (const name of files) {
+    await fs.writeFile(path.join(repo, name), `${name} line one\n${name} line two\n`);
+  }
   const progress = [];
-  // No `maxRounds`: the worker is uncapped, so round 131 (the `finish` call) is the end.
   const result = await runWorker({
-    service,
+    service: scoutService(client),
     kind: 'scout',
     assignment: 'read every file',
     allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
@@ -971,14 +987,226 @@ test('a worker with no maxRounds runs past the old 128-round cap until it calls 
     signal: new AbortController().signal,
     onProgress: (event) => { progress.push(event); },
   });
+  assert.equal(starts.length, 128);
+  assert.match(result, /^success: false\nSummary: worker reached 128-round limit without calling finish/);
+  assert.doesNotMatch(result, /repetition loop/);
+  const rounds = progress.filter(event => event.phase === 'round');
+  assert.equal(rounds.length, 128);
+  assert.equal(rounds[rounds.length - 1]?.round, 128);
+  // One wrap-up nudge, two rounds before the cap.
+  const nudges = progress.filter(event => event.phase === 'nudge');
+  assert.equal(nudges.length, 1);
+  assert.equal(nudges[0]?.message, 'round limit — 2 rounds left, call finish now');
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('maxRounds: Infinity removes the round cap', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-uncapped-'));
+  const { client, starts, files } = freshReadsClient(repo, 130, { finishAfter: 130 });
+  for (const name of files) {
+    await fs.writeFile(path.join(repo, name), `${name} line one\n${name} line two\n`);
+  }
+  const progress = [];
+  const result = await runWorker({
+    service: scoutService(client),
+    kind: 'scout',
+    assignment: 'read every file',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    maxRounds: Number.POSITIVE_INFINITY,
+    onProgress: (event) => { progress.push(event); },
+  });
   assert.equal(starts.length, files.length + 1);
   assert.match(result, /^success: true\nSummary: read every file/);
   assert.doesNotMatch(result, /round limit/);
   assert.doesNotMatch(result, /repetition loop/);
   assert.equal(progress.filter(event => event.phase === 'nudge').length, 0);
-  const rounds = progress.filter(event => event.phase === 'round');
-  assert.equal(rounds.length, files.length + 1);
-  assert.equal(rounds[rounds.length - 1]?.round, files.length + 1);
+  assert.equal(progress.filter(event => event.phase === 'round').length, files.length + 1);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('a worker is nudged to call finish two rounds before its round limit', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-round-nudge-'));
+  for (const name of ['f0.txt', 'f1.txt', 'f2.txt']) {
+    await fs.writeFile(path.join(repo, name), `${name} line one\n${name} line two\n`);
+  }
+  const finishArgs = JSON.stringify({ success: true, summary: 'wrapped up in time', pins: [] });
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      const index = starts.length;
+      starts.push(start);
+      // The nudge rides in the delta messages of the next request: a worker that reads
+      // it calls finish instead of spending the last two rounds on more tool calls.
+      const nudged = JSON.stringify(start.delta_messages ?? []).includes('round limit');
+      const call = index === 0 || !nudged
+        ? { name: 'read', arguments: JSON.stringify({ path: `f${index}.txt` }) }
+        : { name: 'finish', arguments: finishArgs };
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-${index}`,
+          name: call.name,
+          arguments_delta: call.arguments,
+          completed: true,
+          arguments_json: call.arguments,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const progress = [];
+  const result = await runWorker({
+    service: scoutService(client),
+    kind: 'scout',
+    assignment: 'read the files',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    maxRounds: 3,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.equal(starts.length, 2);
+  assert.match(result, /^success: true\nSummary: wrapped up in time/);
+  const nudges = progress.filter(event => event.phase === 'nudge');
+  assert.equal(nudges.length, 1);
+  assert.equal(nudges[0]?.message, 'round limit — 2 rounds left, call finish now');
+  const carried = JSON.stringify(starts[1]?.delta_messages ?? []);
+  assert.match(carried, /2 rounds remain before this worker's round limit \(3 rounds\)/);
+  assert.match(carried, /Call `finish\(success, summary, pins\)` now with what you have/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('a modify worker stopped at its round limit keeps its work instead of rolling it back', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-modify-partial-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+  await fs.writeFile(path.join(repo, 'b.txt'), 'first\nsecond\n');
+  const writeArgs = JSON.stringify({ path: 'a.txt', content: 'two\n' });
+  const readArgs = JSON.stringify({ path: 'b.txt' });
+  const makeClient = () => {
+    const starts = [];
+    return {
+      starts,
+      client: {
+        async *sessionTurn(request) {
+          const index = starts.length;
+          starts.push(request);
+          const call = index === 0
+            ? { name: 'write', arguments: writeArgs }
+            : { name: 'read', arguments: readArgs };
+          yield {
+            tool_call_delta: {
+              call_index: 0,
+              id: `call-${index}`,
+              name: call.name,
+              arguments_delta: call.arguments,
+              completed: true,
+              arguments_json: call.arguments,
+            },
+          };
+          yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+        },
+        async deleteContinuation() {},
+      },
+    };
+  };
+  const run = async (extra) => {
+    const { client, starts } = makeClient();
+    const result = await runWorker({
+      service: {
+        client,
+        adapter: {
+          async capabilities() {
+            return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, max_model_len: 1000000 };
+          },
+        },
+      },
+      kind: 'modify',
+      assignment: 'Change a.txt',
+      allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-modify',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+      maxRounds: 2,
+      ...extra,
+    });
+    return { result, starts };
+  };
+
+  // The worker wrote a.txt and then ran out of rounds without calling finish: the write
+  // is applied to the repository and reported like an accepted change, while the result
+  // still opens with `success: false` so the trunk knows the worker never finished.
+  const { result, starts } = await run({});
+  assert.equal(starts.length, 2);
+  assert.match(
+    result,
+    /^success: false\nSummary: worker reached 2-round limit without calling finish — the work it had already completed was applied to the repository \(see Changed files below\); continue from it instead of repeating it/,
+  );
+  assert.match(result, /Changed files \(1, \+1 -1\): a\.txt \(\+1 -1\)/);
+  assert.match(result, /```diff\n--- a\/a\.txt\n\+\+\+ b\/a\.txt[\s\S]*\+two/);
+  assert.equal(result.includes('0 file changes were applied'), false);
+  assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'two\n');
+
+  // In a parallel modify batch the capped worker still hands its worktree to the batch
+  // (`success: true` for the join, `success: false` in the result) so the partial work
+  // is merged with its siblings instead of being dropped.
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+  const joins = [];
+  const batched = await run({
+    onModifyResult: async (workspace, diff, success) => {
+      joins.push({ files: diff.files.map(file => file.rel_path), success });
+      return undefined;
+    },
+  });
+  assert.deepEqual(joins, [{ files: ['a.txt'], success: true }]);
+  assert.match(batched.result, /^success: false\nSummary: worker reached 2-round limit/);
+  assert.match(batched.result, /Batch: this change is merged with the sibling modify workers/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('a modify worker that calls finish(success: false) still rolls back with nothing written', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-modify-rollback-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+  const writeArgs = JSON.stringify({ path: 'a.txt', content: 'two\n' });
+  const finishArgs = JSON.stringify({ success: false, summary: 'could not finish the edit', pins: [] });
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      const index = starts.length;
+      starts.push(start);
+      const call = index === 0
+        ? { name: 'write', arguments: writeArgs }
+        : { name: 'finish', arguments: finishArgs };
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-${index}`,
+          name: call.name,
+          arguments_delta: call.arguments,
+          completed: true,
+          arguments_json: call.arguments,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const result = await runWorker({
+    service: scoutService(client),
+    kind: 'modify',
+    assignment: 'Change a.txt',
+    allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-modify',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+  });
+  assert.match(result, /^success: false\nSummary: could not finish the edit/);
+  assert.match(result, /\[worker reported failure; 0 file changes were applied to the repository\]/);
+  assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'one\n');
   await fs.rm(repo, { recursive: true, force: true });
 });
 

@@ -193,13 +193,21 @@ thread registers only `scout`, `audit`, and `modify`:
   written (`EACCES`/`EPERM`/`EEXIST`/`EROFS`) is skipped instead of failing the
   accepted change. A working-tree file that cannot be copied still throws.
 - Worker tool calls stay on their forked continuation, passing tool results
-  back as `ROLE_TOOL` deltas. There is no round cap: a worker runs until it
-  calls `finish`, the loop guard ends a repetition or no-progress loop, the
-  output token limit trips, or the user aborts (a test-only `maxRounds`
-  option supplies a finite budget). The fork uses
-  `require_exact_prefix` on the first round when anchored to a parent
-  transcript, matching flare-code. Temporary worker continuations are deleted
-  after the worker completes.
+  back as `ROLE_TOOL` deltas. A worker runs until it calls `finish`, the loop
+  guard ends a repetition or no-progress loop, the output token limit trips,
+  the user aborts, or it reaches the **128-round cap** — a deliberate backstop
+  (flare-code's loop is unbounded) for a worker making endlessly *different*
+  calls, which no guard ever catches; `maxRounds: Infinity` removes it and
+  tests pass a small finite budget. Two rounds before the cap the worker is
+  nudged once to call `finish` itself. Hitting the cap is not a rollback: a
+  `modify` worker's completed work is applied and reported through the normal
+  accepted-change path (diff, `Changed files`, conflicts, batch join) while
+  the result still opens with `success: false` and a summary saying the
+  partial work is in the repository, so the trunk continues from it instead
+  of redoing it; `read`/`write`/`shell` failures and cancellation still roll
+  back with nothing written. The fork uses `require_exact_prefix` on the
+  first round when anchored to a parent transcript, matching flare-code.
+  Temporary worker continuations are deleted after the worker completes.
 - `read` / `edit` / `write` map directly to the overlay upper layer; `shell`
   runs inside an unprivileged user-namespace mount namespace with the source
   tree bind-mounted read-only and the merged overlay as its working directory.

@@ -22,6 +22,13 @@ const ROLE = {
   tool: 'ROLE_TOOL',
 };
 
+/** The default worker round budget: the backstop for a worker doing endlessly *different* calls. */
+const MAX_ROUNDS = 128;
+/**
+ * How many rounds before the limit the worker is told to wrap up, so it can call
+ * `finish` itself (summary, pins, honest success flag) instead of being cut off.
+ */
+const ROUND_LIMIT_NUDGE_ROUNDS = 2;
 const MAX_PREMATURE_FINISH_RETRIES = 2;
 const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
@@ -209,6 +216,18 @@ function formatDiffSection(diff) {
   }
   const omitted = Math.max(0, totalLines - keptLines);
   return `${header}\n\`\`\`diff\n${preview}... [truncated ${omitted} remaining diff line(s); full files are on disk]\n\`\`\``;
+}
+
+/**
+ * The summary of a modify worker stopped at its round limit. It has to say plainly that
+ * the work it had already completed is in the repository: the trunk prompt says a failed
+ * call writes nothing, and a capped worker is the exception — re-running the whole task
+ * would throw away edits that are already on disk.
+ */
+function partialRoundLimitSummary(summary, diff) {
+  const base = String(summary ?? '').trim();
+  if (diff.files.length === 0) return `${base} — no repository changes had been made yet`;
+  return `${base} — the work it had already completed was applied to the repository (see Changed files below); continue from it instead of repeating it`;
 }
 
 /**
@@ -503,16 +522,20 @@ export async function runWorker({
   sessionId,
   authorizer,
   onProgress,
-  maxRounds,
+  maxRounds = MAX_ROUNDS,
 }) {
-  // No round cap by default: a worker runs for as long as its mission takes, and what
-  // stops a runaway is the loop guard (a repetition loop breaks twice then terminates,
+  // 128 rounds by default. The loop guard (a repetition loop breaks twice then terminates,
   // and the progress guard terminates identical calls and redundant reads), the output
-  // token limit, a model stop, or a user abort. Tests pass a small finite `maxRounds` to
-  // exercise the round-limit path without mocking hundreds of continuation rounds.
-  const roundLimit = Number.isFinite(maxRounds) && Number(maxRounds) >= 1
-    ? Math.trunc(Number(maxRounds))
-    : Number.POSITIVE_INFINITY;
+  // token limit, a model stop and a user abort all end a worker earlier; the round limit
+  // is the last backstop for one making endlessly *different* calls. Hitting it is not a
+  // rollback: a modify worker's partial work is applied and reported (see the `partial`
+  // flag below). `maxRounds: Infinity` removes the cap outright, and tests pass a small
+  // finite budget to exercise the limit path without mocking hundreds of rounds.
+  const roundLimit = maxRounds === Number.POSITIVE_INFINITY
+    ? Number.POSITIVE_INFINITY
+    : Number.isFinite(maxRounds) && Number(maxRounds) >= 1
+      ? Math.trunc(Number(maxRounds))
+      : MAX_ROUNDS;
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
   if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
@@ -560,6 +583,7 @@ export async function runWorker({
   let emptyToolRetries = 0;
   let isFirstRound = true;
   let loopBreaksUsed = 0;
+  let roundLimitNudgeSent = false;
   let loopBreakBaseLen;
   let currentContIsAppend = false;
   const progressGuard = new WorkerProgressGuard();
@@ -620,8 +644,9 @@ export async function runWorker({
 
   try {
     emitProgress({ phase: 'start', round: 0 });
-    // `roundLimit` is `Infinity` unless a caller passed a finite budget, so the loop runs
-    // until the worker returns (every exit below is a `break` that sets `workerReturn`).
+    // The loop runs at most `roundLimit` rounds; every exit below is a `break` (or a
+    // `return` from the reporting tail) that sets `workerReturn`, so falling out of the
+    // bottom means the worker never called `finish`.
     for (let round = 0; round < roundLimit; round += 1) {
       if (signal?.aborted) {
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
@@ -959,21 +984,48 @@ export async function runWorker({
       }
       if (!roundHadRedundantRead && roundHadFreshProgress) progressGuard.resetRedundantReadStrikes();
       deltaMessages = usedAppended ? [] : nextDeltas;
+      // The budget is nearly spent: say so once, so the worker can call `finish` itself
+      // (its own summary, pins and success flag) instead of being stopped at the limit.
+      const remainingRounds = roundLimit - (round + 1);
+      if (!roundLimitNudgeSent
+        && Number.isFinite(roundLimit)
+        && remainingRounds > 0
+        && remainingRounds <= ROUND_LIMIT_NUDGE_ROUNDS) {
+        roundLimitNudgeSent = true;
+        const roundsLeft = remainingRounds === 1 ? '1 round' : `${remainingRounds} rounds`;
+        emitProgress({
+          phase: 'nudge',
+          round: round + 1,
+          message: nudgeText(`round limit — ${roundsLeft} left, call finish now`),
+        });
+        deltaMessages.push(textMessage(
+          'user',
+          `${roundsLeft} remain before this worker's round limit (${roundLimit} rounds). Call \`finish(success, summary, pins)\` now with what you have: a worker stopped at the limit cannot report again${kind === 'modify' ? ', and its unfinished edits are applied as a partial result' : ''}.`,
+        ));
+      }
     }
     if (workerReturn === undefined) {
-      // Only an explicit finite `maxRounds` reaches this: with the default unbounded budget
-      // the loop leaves through a `break` that sets `workerReturn`. Running out of rounds is
-      // not a repetition loop — the loop guard (which reports its own `WorkerLoopDetected`
+      // The loop ran out of rounds: the worker never called `finish`. That is not a
+      // repetition loop — the loop guard (which reports its own `WorkerLoopDetected`
       // above) never fired — so the summary names the limit that was actually hit.
+      // `partial` marks it for the reporting tail: a modify worker keeps the work it
+      // already did instead of rolling it back, and says so in the result.
       workerReturn = {
         success: false,
         summary: `worker reached ${roundLimit}-round limit without calling finish`,
         pins: [],
         image_pins: [],
+        partial: true,
       };
     }
     if (kind === 'modify') {
-      if (workerReturn.success) {
+      // A worker that ran out of rounds keeps the work it already completed: the overlay
+      // is applied and reported through the accepted-change path below (diff, changed
+      // files, conflicts, batch join), while the result still opens with
+      // `success: false` so the trunk knows the worker never reported completion — but
+      // does not lose, or redo, the edits already on disk.
+      const partial = workerReturn.partial === true;
+      if (workerReturn.success || partial) {
         const diff = await workspace.diff();
         if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         // The batch merge reports its conflicts back through the join; only the last
@@ -997,7 +1049,14 @@ export async function runWorker({
         const imagePins = capabilities?.supports_vision
           ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
           : { pins: [], dropped: 0 };
-        let content = `success: ${conflicts.length === 0 ? 'true' : 'false'}\nSummary: ${workerReturn.summary.trim()}`;
+        // A capped worker is never reported as a success, even when its diff applied
+        // cleanly and no conflict was found: the trunk is told to continue from the
+        // result, not that the mission completed.
+        const succeeded = workerReturn.success && conflicts.length === 0;
+        const summary = partial
+          ? partialRoundLimitSummary(workerReturn.summary, diff)
+          : workerReturn.summary.trim();
+        let content = `success: ${succeeded ? 'true' : 'false'}\nSummary: ${summary}`;
         content += formatPinsBlock(hydrated.pins, hydrated.dropped);
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
         content += formatDiffSection(diff);
