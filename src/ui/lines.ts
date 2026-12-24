@@ -1132,7 +1132,11 @@ export interface LogRenderCache {
   width: number
   expanded: boolean
   thinking: SessionState['thinking']
-  /** Live worker progress feeds the running lanes, so it is part of the key too. */
+  /**
+   * Live worker progress feeds the running lanes. Kept beside the structural key rather
+   * than inside it: a progress event changes nothing a completed turn rendered, so it
+   * only re-renders the open turn instead of the whole transcript.
+   */
   workerProgress: SessionState['workerProgress']
   palette: Palette | undefined
   reasoning: ReadonlyMap<number, boolean> | undefined
@@ -1168,7 +1172,12 @@ export function createLogRenderCache(): LogRenderCache {
   }
 }
 
-/** Whether the cache was built for this width, folding and palette. */
+/**
+ * Whether the cache was built for this width, folding, thinking mode and palette — the
+ * structural key every rendered row depends on. `workerProgress` is checked on its own
+ * (see {@link buildLogLinesSplit}): a progress event only affects a running lane, which
+ * lives in the open turn, so the finalized prefix stays reusable.
+ */
 function renderKeyMatches(
   cache: LogRenderCache,
   width: number,
@@ -1180,7 +1189,6 @@ function renderKeyMatches(
   return cache.width === width
     && cache.expanded === expanded
     && cache.thinking === state.thinking
-    && cache.workerProgress === state.workerProgress
     && cache.palette === palette
     && cache.reasoning === folds.reasoning
     && cache.tools === folds.tools
@@ -1193,6 +1201,22 @@ function lastTurnEndIndex(items: Item[]): number {
     if (items[index]?.kind === 'turn-end') return index
   }
   return -1
+}
+
+/**
+ * Whether a finalized prefix rendered the same rows whatever `workerProgress` says.
+ *
+ * A tool call only reads live progress while it has no result yet
+ * (`result === undefined ? state.workerProgress?.[callId] : undefined`), so a prefix
+ * whose calls all have their results is independent of progress — a progress event
+ * cannot change a single row of it. A prefix that holds a still-running call (a worker
+ * lane the turn closed around) does depend on it and has to be rendered again.
+ */
+function prefixIgnoresProgress(prefix: LogPrefixBlock, results: Map<string, Extract<Item, { kind: 'tool-result' }>>): boolean {
+  for (const item of prefix.items) {
+    if (item.kind === 'tool-call' && !results.has(item.callId)) return false
+  }
+  return true
 }
 
 /** The tool-group class an item belongs to, or undefined when it is not a tool item at all. */
@@ -1487,10 +1511,13 @@ export function buildLogLinesSplit(
   const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
   const items = state.items
   const liveItem = mutableTailStart(state)
-  const cacheable = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds)
+  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds)
+  // Live worker progress is compared apart from the structural key: it only ever changes
+  // a running lane, which lives in the open turn.
+  const progressSame = cache !== undefined && cache.workerProgress === state.workerProgress
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
-  if (cacheable && cache.items === items && cache.lines !== undefined) {
+  if (keyHit && progressSame && cache.items === items && cache.lines !== undefined) {
     return { lines: cache.lines, liveStart: cache.liveLine ?? cache.lines.length }
   }
 
@@ -1506,7 +1533,12 @@ export function buildLogLinesSplit(
   let start = 0
   let prefix: LogPrefixBlock | undefined
   const itemLines: number[] | undefined = cache === undefined ? undefined : []
-  const candidate = cacheable ? cache.prefix : undefined
+  // A worker progress event leaves a finalized prefix untouched (every call in it has
+  // its result, and only a result-less call reads progress), so the open turn is the
+  // only thing re-rendered. A prefix holding a still-running call re-renders whole.
+  const candidate = keyHit && cache.prefix !== undefined && (progressSame || prefixIgnoresProgress(cache.prefix, results))
+    ? cache.prefix
+    : undefined
   if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
     let reusable = true
     for (let index = 0; index < candidate.items.length; index += 1) {

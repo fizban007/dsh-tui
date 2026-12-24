@@ -194,6 +194,98 @@ describe('log render cache', () => {
     expect(textOf(buildLogLines(stateWith(current), 100, false, p, {}, cache)).length)
       .toBeGreaterThan(textOf(buildLogLines(stateWith(items), 100, false, p)).length)
   })
+
+  it('re-renders only the open turn when worker progress changes', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(3)
+    const withOpen: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'audit the parser' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+    ]
+    const progress = (round: number, command: string) => ({
+      w1: {
+        kind: 'scout', phase: 'tool', round, steps: [],
+        roll: [{ kind: 'step' as const, text: `shell ${command}`, tool: 'shell', args: command }],
+      },
+    })
+    const before = buildLogLines(stateWith(withOpen, { workerProgress: progress(1, 'ls') }), 100, false, p, {}, cache)
+    expect(textOf(before).join('\n')).toContain('$ ls')
+    // The three closed turns are the finalized prefix; the open turn (and its lane) is live.
+    const prefixLines = cache.prefix?.lines.length ?? 0
+    expect(prefixLines).toBeGreaterThan(0)
+    expect(prefixLines).toBeLessThan(before.length)
+
+    // A progress event replaces `workerProgress` and leaves `items` alone: the prefix is
+    // reused (the very same row objects) and only the open turn is rendered again.
+    const after = buildLogLines(stateWith(withOpen, { workerProgress: progress(2, 'pnpm test') }), 100, false, p, {}, cache)
+    expect(textOf(after).join('\n')).toContain('$ pnpm test')
+    for (let index = 0; index < prefixLines; index += 1) expect(after[index]).toBe(before[index])
+    expect(textOf(after)).toEqual(textOf(buildLogLines(stateWith(withOpen, { workerProgress: progress(2, 'pnpm test') }), 100, false, p)))
+  })
+
+  it('re-renders the prefix when a still-running lane sits inside it', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(1)
+    // A worker call with no result yet, closed off by a turn receipt: the prefix holds a
+    // lane that reads live progress, so a progress change cannot reuse it.
+    const withRunning: Item[] = [
+      ...items,
+      { id: nextId, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+      { id: nextId + 1, kind: 'turn-end', outcome: 'completed', durationMs: 10 },
+    ]
+    const progress = (command: string) => ({
+      w1: {
+        kind: 'scout', phase: 'tool', round: 1, steps: [],
+        roll: [{ kind: 'step' as const, text: `shell ${command}`, tool: 'shell', args: command }],
+      },
+    })
+    const first = textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('ls') }), 100, false, p, {}, cache))
+    expect(first.join('\n')).toContain('$ ls')
+    const second = textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('pnpm test') }), 100, false, p, {}, cache))
+    expect(second.join('\n')).toContain('$ pnpm test')
+    expect(second).toEqual(textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('pnpm test') }), 100, false, p)))
+  })
+
+  it('keeps a worker progress update inside the tick budget on a 2 000-turn transcript', () => {
+    const { items, nextId } = transcript(2000)
+    const withOpen: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'audit the parser' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+    ]
+    const progress = (round: number) => ({
+      w1: {
+        kind: 'scout', phase: 'tool', round, steps: [],
+        roll: [{ kind: 'step' as const, text: `shell cmd-${round}`, tool: 'shell', args: `cmd-${round}` }],
+      },
+    })
+    const best = (run: () => void): number => {
+      let fastest = Number.POSITIVE_INFINITY
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const started = performance.now()
+        run()
+        fastest = Math.min(fastest, performance.now() - started)
+      }
+      return fastest
+    }
+    const cold = best(() => { buildLogLines(stateWith(withOpen, { workerProgress: progress(0) }), 100, false, p) })
+    expect(cold).toBeGreaterThan(0)
+
+    const cache = createLogRenderCache()
+    buildLogLines(stateWith(withOpen, { workerProgress: progress(0) }), 100, false, p, {}, cache)
+    let round = 1
+    // Every call replaces `workerProgress` with a new object (what a progress event does)
+    // while leaving the transcript alone.
+    const update = best(() => {
+      buildLogLines(stateWith(withOpen, { workerProgress: progress(round) }), 100, false, p, {}, cache)
+      round += 1
+    })
+    // Only the open turn re-renders: a fraction of the full render and well inside the
+    // 50 ms tick that drives the activity line.
+    expect(update).toBeLessThan(Math.max(4, cold / 2))
+    expect(update).toBeLessThan(40)
+  })
 })
 
 describe('live-tail split (audit B8)', () => {
