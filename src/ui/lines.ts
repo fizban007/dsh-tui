@@ -899,6 +899,17 @@ export function workerActivityRows(progress: WorkerProgress | undefined): Worker
     .filter(row => row.tool !== undefined)
 }
 
+/**
+ * The one-line label for a running worker's live reasoning, used by the activity
+ * line: the model's own `**Title**` when it wrote one, otherwise the first line of
+ * its thinking. Empty when the worker has reported no reasoning yet.
+ */
+export function workerThinkingTitle(reasoning: string | undefined): string {
+  if (reasoning === undefined) return ''
+  const title = reasoningTitle(reasoning).title
+  return title.replace(/\s+/g, ' ').trim()
+}
+
 /** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
 function workerToolDisplayName(tool: string): string {
   return tool === 'shell' ? 'bash' : toolDisplayName(tool)

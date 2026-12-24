@@ -1,7 +1,7 @@
 /** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
 import { COMMAND_GROUPS, commandAvailable, menuMatches } from '../core/commands.js'
 import {
-  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, wrapParagraphs,
+  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, workerThinkingTitle, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
@@ -56,11 +56,13 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    // The newest rolled tool call is what the worker is doing now: the lane renders
-    // one line per call, no model prose and no shell output.
+    // The lane already lists the worker's tool calls, so this line shows what the
+    // worker is thinking instead: its `**Title**` line or the first line of its live
+    // reasoning, falling back to the newest rolled tool call when it is not thinking.
+    const thinking = workerThinkingTitle(worker.reasoning)
     const rows = workerActivityRows(worker)
-    const last = rows[rows.length - 1]?.text
-    doing = last === undefined ? verb : `${verb} · ${last}`
+    const label = thinking.length > 0 ? thinking : rows[rows.length - 1]?.text
+    doing = label === undefined || label.length === 0 ? verb : `${verb} · ${label}`
   } else if (liveTitle.length > 0) doing = liveTitle
   else if (liveText.length > 0) doing = 'Writing'
   const parts: string[] = []

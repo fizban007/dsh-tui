@@ -518,7 +518,7 @@ test('worker shell uses Append prefill and continues from the appended continuat
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-test('worker turns emit no prose progress, only rounds, tools and output', async () => {
+test('worker turns relay coalesced reasoning progress and never answer text', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-deltas-'));
   const finishArgs = JSON.stringify({ success: true, summary: 'read the files', pins: [] });
   const reasoningChunks = Array.from({ length: 20 }, (_, i) => `thinking ${i} `);
@@ -557,12 +557,21 @@ test('worker turns emit no prose progress, only rounds, tools and output', async
     onProgress: (event) => { progress.push(event); },
   });
   assert.match(result, /read the files/);
-  // The worker's reasoning/text stream feeds the loop guard only: lanes render tool
-  // calls, so no prose reaches the progress wire at all.
-  assert.deepEqual(progress.filter(event => event.phase === 'reasoning' || event.phase === 'text'), []);
+  // The worker's reasoning is relayed for the host's activity line, coalesced so the
+  // wire never carries one event per token; answer text is never relayed.
+  assert.deepEqual(progress.filter(event => event.phase === 'text'), []);
+  const reasoning = progress.filter(event => event.phase === 'reasoning');
+  assert.ok(reasoning.length > 0, 'reasoning reaches the progress wire');
+  assert.ok(reasoning.length < reasoningChunks.length, 'deltas are coalesced, not one per token');
+  assert.equal(reasoning.map(event => event.text).join(''), reasoningChunks.join(''));
+  assert.ok(reasoning.every(event => event.round === 1));
   assert.ok(progress.every(event => typeof event.phase === 'string' && event.phase.length > 0));
   assert.ok(progress.some(event => event.phase === 'round' && event.round === 1));
   assert.ok(progress.some(event => event.phase === 'tool' && event.tool === 'finish'));
+  // a pending delta always flushes before the next non-reasoning event
+  const firstReasoning = progress.findIndex(event => event.phase === 'reasoning');
+  const toolAfter = progress.findIndex((event, index) => index > firstReasoning && event.phase === 'tool');
+  assert.ok(firstReasoning >= 0 && toolAfter > firstReasoning);
   await fs.rm(repo, { recursive: true, force: true });
 });
 

@@ -19,6 +19,12 @@ const REPLAY_EVENT_LIMIT = 20_000
 
 /** Steps retained for a running worker's rolling activity view (tool calls, newest last). */
 const WORKER_ROLL_LIMIT = 24
+/**
+ * Characters kept of a running worker's live reasoning. The activity line only
+ * needs the model's `**Title**` line or its first line, both of which sit at the
+ * head, so the tail can be dropped.
+ */
+const WORKER_REASONING_LIMIT = 400
 
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
@@ -111,6 +117,12 @@ export interface WorkerProgress {
   output?: string[]
   /** Recent progress steps in arrival order (the rolling view renders the tool calls among them). */
   roll?: WorkerActivity[]
+  /**
+   * The worker's live reasoning, coalesced in place for the activity line's "what
+   * is it thinking" label. Cleared at every round/tool/nudge boundary, so it only
+   * ever describes the step the worker is on right now.
+   */
+  reasoning?: string
 }
 
 export interface TrunkDraft {
@@ -374,6 +386,10 @@ export class SessionController {
     const clipped = step !== undefined && step.length > 0
       ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
       : undefined
+    // The worker's reasoning streams as throttled `reasoning` deltas; the activity line
+    // shows its title/first line. Answer text is not relayed by the worker at all.
+    const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
+    const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
     const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
     const outputLines = (previous: string[]): string[] => {
       if (phase === 'tool' || phase === 'round') return []
@@ -407,6 +423,12 @@ export class SessionController {
     }
     const output = outputLines(previous?.output ?? [])
     const roll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs)
+    const priorReasoning = previous?.reasoning
+    let reasoning: string | undefined = clearsReasoning ? undefined : priorReasoning
+    if (reasoningDelta.length > 0) {
+      const text = (priorReasoning ?? '') + reasoningDelta
+      reasoning = text.length > WORKER_REASONING_LIMIT ? text.slice(0, WORKER_REASONING_LIMIT) : text
+    }
     const next: WorkerProgress = {
       kind, phase, round, steps,
       ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
@@ -414,6 +436,7 @@ export class SessionController {
       ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
       ...(output.length > 0 ? { output } : {}),
       ...(roll.length > 0 ? { roll } : {}),
+      ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
     }
     this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
   }

@@ -464,6 +464,21 @@ describe('flare worker live progress', () => {
       expect(line.spans.map(span => span.text).join('')).toMatch(/^ │$/)
       expect(line.click?.kind).toBe('tool')
     }
+
+    // the worker's live reasoning feeds the activity line, never a lane row
+    const thinking = stateWith(items, {
+      workerProgress: {
+        w1: {
+          kind: 'scout', phase: 'reasoning', round: 7,
+          steps: ['round 7', 'shell rg x'], roll: [{ kind: 'step' as const, text: 'shell rg x', tool: 'shell', args: 'rg x' }],
+          reasoning: '**Tracing the retry helper**\nthe read showed nothing',
+        },
+      },
+    })
+    const thinkingText = textOf(buildLogLines(thinking, 100, false, p))
+    expect(thinkingText).toHaveLength(4)
+    expect(thinkingText.join('\n')).not.toContain('Tracing the retry helper')
+    expect(thinkingText.join('\n')).not.toContain('read showed nothing')
   })
 
   it('shows one row per tool call and keeps the newest calls', () => {

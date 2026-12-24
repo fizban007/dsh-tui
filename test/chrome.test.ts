@@ -227,6 +227,30 @@ describe('activity (freehand activity line)', () => {
     expect(out[1]).toContain('Scouting · shell pnpm test')
     expect(out[1]).not.toContain('src/a.test.ts')
   })
+  it('labels the worker activity line from its live reasoning before the newest tool call', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    const progress = {
+      kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read a.ts:1-2'],
+      roll: [{ kind: 'step' as const, text: 'read a.ts:1-2', tool: 'read', args: 'a.ts:1-2' }],
+    }
+    // the model's own `**Title**` line wins
+    const titled = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: { w: { ...progress, reasoning: '**Tracing the retry helper**\nthe read showed nothing' } },
+    })
+    expect(text(activityLines(titled, p, 100, Date.now()))[1]).toContain('Scouting · Tracing the retry helper')
+    // otherwise the first line of its thinking
+    const untitled = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: { w: { ...progress, reasoning: 'Checking the failing test\nmore detail' } },
+    })
+    const line = text(activityLines(untitled, p, 100, Date.now()))[1]
+    expect(line).toContain('Scouting · Checking the failing test')
+    expect(line).not.toContain('more detail')
+    // no reasoning yet: the newest tool call, as before
+    const quiet = stateWith({ status: 'running', inFlight: true, items, workerProgress: { w: progress } })
+    expect(text(activityLines(quiet, p, 100, Date.now()))[1]).toContain('Scouting · read a.ts:1-2')
+  })
   it('shows a running /btw side question with its clock and cancel hint', () => {
     const items = [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }]
     const out = text(activityLines(stateWith({ items }), p, 100, Date.now()))

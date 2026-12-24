@@ -324,7 +324,7 @@ function workerUserPrompt(kind, question, capabilities) {
   return `[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call ${finishCall} immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted \`pins\`${imageClause} so the coordinator can move on.\n\n[YOUR SCOUT SUB-MISSION]\n${question}`;
 }
 
-async function streamWorkerTurn(client, start, signal, loopGuard) {
+async function streamWorkerTurn(client, start, signal, loopGuard, onReasoning) {
   let text = '';
   let reasoning = '';
   let parentPrefixTokens = 0;
@@ -338,6 +338,7 @@ async function streamWorkerTurn(client, start, signal, loopGuard) {
       reasoning += chunk;
       const detection = loopGuard.pushReasoning(chunk);
       if (detection !== undefined) throw new WorkerLoopDetected(detection);
+      if (typeof onReasoning === 'function') onReasoning(chunk);
     } else if (event.text_delta) {
       const chunk = event.text_delta.text ?? '';
       text += chunk;
@@ -491,13 +492,47 @@ export async function runWorker({
   let workerReturn;
   const deleted = new Set();
   const client = service.client;
-  const emitProgress = (event) => {
+  const rawEmitProgress = (event) => {
     if (typeof onProgress !== 'function') return;
     try {
       onProgress(event);
     } catch {
       /* progress observers never interrupt a worker */
     }
+  };
+  // The worker's reasoning streams token by token; coalesce those deltas into
+  // throttled `reasoning` progress events so a host's activity line can show what
+  // the worker is thinking without one notification per token. Answer text is not
+  // relayed: it narrates shell output and ends in the finish JSON. A pending delta
+  // always flushes before the next non-reasoning event (round/tool/nudge/output)
+  // so the preview never trails reality.
+  const REASONING_FLUSH_MS = 120;
+  const REASONING_FLUSH_CHARS = 512;
+  let reasoningBuffer = '';
+  let reasoningTimer;
+  let currentRound = 0;
+  const flushReasoning = () => {
+    if (reasoningTimer !== undefined) {
+      clearTimeout(reasoningTimer);
+      reasoningTimer = undefined;
+    }
+    if (reasoningBuffer.length === 0) return;
+    const text = reasoningBuffer;
+    reasoningBuffer = '';
+    rawEmitProgress({ phase: 'reasoning', round: currentRound, text });
+  };
+  const emitProgress = (event) => {
+    if (event?.phase !== 'reasoning') flushReasoning();
+    rawEmitProgress(event);
+  };
+  const emitReasoning = (text) => {
+    if (typeof text !== 'string' || text.length === 0) return;
+    reasoningBuffer += text;
+    if (reasoningBuffer.length >= REASONING_FLUSH_CHARS) {
+      flushReasoning();
+      return;
+    }
+    if (reasoningTimer === undefined) reasoningTimer = setTimeout(flushReasoning, REASONING_FLUSH_MS);
   };
   const deleteWorkerContinuation = async (id) => {
     if (!id || id === trunkContinuationId) return;
@@ -518,6 +553,7 @@ export async function runWorker({
         break;
       }
       emitProgress({ phase: 'round', round: round + 1 });
+      currentRound = round + 1;
       const requireExactPrefix = loopBreaksUsed === 0
         && emptyToolRetries === 0
         && (!currentContIsAppend || deltaMessages.length === 0)
@@ -539,7 +575,7 @@ export async function runWorker({
       const loopGuard = new LoopGuard();
       let done;
       try {
-        done = await streamWorkerTurn(client, start, signal, loopGuard);
+        done = await streamWorkerTurn(client, start, signal, loopGuard, emitReasoning);
       } catch (error) {
         if (error instanceof WorkerLoopDetected) {
           if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
@@ -881,6 +917,7 @@ export async function runWorker({
     }
     return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
   } finally {
+    flushReasoning();
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
     await workspace.dispose();
   }

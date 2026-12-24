@@ -102,7 +102,7 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
   })
 
-  it('ignores worker prose phases entirely: no preview, no steps, no roll rows', async () => {
+  it('coalesces worker reasoning for the activity line, ignoring answer text', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
@@ -111,14 +111,15 @@ describe('SessionController', () => {
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'Look at the ' })
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'parser first.' })
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: '{"success": true}' })
-    // A lane renders tool calls only, so prose deltas leave no trace in the state:
-    // no `preview` field, nothing in `steps`, nothing in the rolling view.
-    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({ steps: ['round 1'] })
+    // Reasoning coalesces in place for the activity line; neither it nor the (relayed
+    // or not) answer text enters `steps` or the rolling view.
+    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
+      steps: ['round 1'],
+      reasoning: 'Look at the parser first.',
+    })
     expect(controller.getSnapshot().workerProgress?.['w1']?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
-    expect('preview' in (controller.getSnapshot().workerProgress?.['w1'] ?? {})).toBe(false)
-    // a tool call still rolls, and the prose that follows does not disturb it
+    // a tool call rolls and supersedes the reasoning it decided on
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'src/a.ts' })
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'reading it' })
     expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
       steps: ['round 1', 'read src/a.ts'],
       roll: [
@@ -126,7 +127,12 @@ describe('SessionController', () => {
         { kind: 'step', text: 'read src/a.ts', tool: 'read', args: 'src/a.ts' },
       ],
     })
-    expect('preview' in (controller.getSnapshot().workerProgress?.['w1'] ?? {})).toBe(false)
+    expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toBeUndefined()
+    // the next step's reasoning starts fresh, and a new round clears it again
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'reading it' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toBe('reading it')
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 2 })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.reasoning).toBeUndefined()
   })
 
   it('maps completed, aborted, blocked and failed turn ends to program status outcomes', async () => {
