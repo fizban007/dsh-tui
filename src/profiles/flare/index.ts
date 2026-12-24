@@ -6,8 +6,8 @@
  * The core knows none of this: it resolves the active profile through
  * `resolveProfile()` and calls these hooks.
  */
-import type { SessionState } from '../../ui/controller.js'
-import { duration } from '../../ui/lines.js'
+import type { SessionState } from '../../core/session.js'
+import { duration } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
 import {

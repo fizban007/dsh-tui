@@ -20,7 +20,7 @@ import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 
 import { highlightCodeBlock } from './highlight.js'
 import {
   cellWidth, fitText, mergeSpans, plain, sanitizeTerminalText, wrapParagraphs, type RenderedLine, type Span,
-} from './lines.js'
+} from './text.js'
 
 // ---- marked: one configured instance, plus the CJK-adjacent strong emphasis fix ------------- //
 

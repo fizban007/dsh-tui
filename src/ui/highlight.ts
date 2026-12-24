@@ -18,7 +18,7 @@
  * (each returned entry is one source line). Oversized input (a pasted log) skips scanning
  * and falls back to unhighlighted rows instead of spending the frame in a regex loop.
  */
-import { mergeSpans, type Span } from './lines.js'
+import { mergeSpans, type Span } from './text.js'
 
 // ---- language configuration ------------------------------------------------------------------ //
 

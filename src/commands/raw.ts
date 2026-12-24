@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { BRIDGE_METHODS } from '../core/bridge-contract.js'
 import { connect } from '../dsh/connection.js'
 import type { ConnectionMode } from '../dsh/connection.js'
 import type { ConfigOverrides, ResolvedTarget } from '../types.js'
@@ -135,7 +136,7 @@ export async function runRaw(options: RawOptions): Promise<number> {
   let interrupted = false
   const onSigint = (): void => {
     interrupted = true
-    void connection.client.request('session/cancel', { sessionId }, { signal: AbortSignal.timeout(1500) })
+    void connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId }, { signal: AbortSignal.timeout(1500) })
       .catch(() => { connection.child.kill('SIGTERM') })
   }
   process.once('SIGINT', onSigint)

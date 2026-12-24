@@ -4,7 +4,7 @@
  * the viewport top sits in highlighted. Pure: it takes the transcript geometry and
  * returns the cells plus the click targets App routes.
  */
-import { cellWidth, fitText, type RenderedLine, type Span } from './lines.js'
+import { cellWidth, fitText, type RenderedLine, type Span } from './text.js'
 
 /** A user turn as the rail sees it: the transcript row its prompt starts on. */
 export interface RailTurn {

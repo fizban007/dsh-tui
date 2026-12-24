@@ -1,7 +1,7 @@
 /** Convert persisted dsh session events into transcript items for resume replay. */
 import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
-import { reasoningTitle } from '../ui/lines.js'
-import type { Item } from '../ui/controller.js'
+import { reasoningTitle } from '../ui/text.js'
+import type { Item } from './session.js'
 
 export const COMPACTION_NOTICE = 'Context compacted · earlier turns summarized for the model'
 

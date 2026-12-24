@@ -14,6 +14,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
 import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
@@ -153,18 +154,18 @@ class BridgeServer extends BaseServer {
     // reaches them and fails with its own explanation instead of a silent no-op.
     if (isFlareMethod(method)) return await flareRequest(this.flareHost(), method, params)
     switch (method) {
-      case 'session/cancel': return this.cancelSession(params)
-      case 'session/close': return this.closeSession(params)
-      case 'session/steer': return this.steerSession(params)
-      case 'session/list': return this.listSessions(params)
-      case 'session/set-config': return this.setSessionConfig(params)
-      case 'session/history': return this.sessionHistory(params)
-      case 'session/fork': return this.forkSession(params)
-      case 'llm/catalog': return this.modelCatalog(params)
-      case 'llm/model': return this.modelInfo(params)
-      case 'permission/catalog': return this.permissionCatalog()
-      case 'preset/list': return this.presetList(params)
-      case 'preset/select': return this.presetSelect(params)
+      case BRIDGE_METHODS.sessionCancel: return this.cancelSession(params)
+      case BRIDGE_METHODS.sessionClose: return this.closeSession(params)
+      case BRIDGE_METHODS.sessionSteer: return this.steerSession(params)
+      case BRIDGE_METHODS.sessionList: return this.listSessions(params)
+      case BRIDGE_METHODS.sessionSetConfig: return this.setSessionConfig(params)
+      case BRIDGE_METHODS.sessionHistory: return this.sessionHistory(params)
+      case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
+      case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
+      case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
+      case BRIDGE_METHODS.permissionCatalog: return this.permissionCatalog()
+      case BRIDGE_METHODS.presetList: return this.presetList(params)
+      case BRIDGE_METHODS.presetSelect: return this.presetSelect(params)
       default: return super.handleRequest(method, params)
     }
   }
@@ -507,7 +508,7 @@ export function apply(ctx: any, config: any = {}): void {
     if (typeof sessionId !== 'string' || sessionId.length === 0) return next()
     return (async function* () {
       for await (const chunk of next()) {
-        try { transport.notify('dsh-tui/stream', { sessionId, chunk }) } catch { /* transport closed */ }
+        try { transport.notify(BRIDGE_STREAM_NOTIFICATION, { sessionId, chunk }) } catch { /* transport closed */ }
         yield chunk
       }
     })()

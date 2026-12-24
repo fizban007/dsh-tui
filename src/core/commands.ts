@@ -1,3 +1,5 @@
+import { BRIDGE_METHODS } from './bridge-contract.js'
+
 export type CommandKind = 'local' | 'native'
 
 export interface CommandSpec {
@@ -123,7 +125,7 @@ export function commandAvailable(
   capabilities?: readonly string[],
 ): boolean {
   if (command.kind === 'native') return available === undefined || available.has(command.name)
-  if (command.name === '/preset') return capabilities === undefined || capabilities.includes('preset/list')
+  if (command.name === '/preset') return capabilities === undefined || capabilities.includes(BRIDGE_METHODS.presetList)
   return true
 }
 

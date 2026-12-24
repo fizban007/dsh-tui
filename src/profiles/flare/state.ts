@@ -7,7 +7,7 @@
  * surface) instead of reaching into the controller, so the core carries no Flare
  * progress or `/btw` logic of its own.
  */
-import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../ui/controller.js'
+import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../core/session.js'
 import type { ProfileNotificationHost } from '../types.js'
 import { flareWorkerResult } from './tools.js'
 

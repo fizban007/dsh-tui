@@ -10,15 +10,55 @@
  * Types only: importing this file pulls in no runtime code.
  */
 import type { CommandSpec } from '../core/commands.js'
-import type { PickerRow } from '../ui/chrome.js'
-import type { Item, PendingApproval, SessionController, SessionState, WorkerProgress } from '../ui/controller.js'
-import type { ClickTarget, FoldOverrides, LogContext, RenderedLine, Span } from '../ui/lines.js'
+import type {
+  ApprovalOutcome, Item, PendingApproval, SessionState, ToolCallItem, ToolResultItem, WorkerProgress,
+} from '../core/session.js'
+import type { ClickTarget, FoldOverrides, RenderedLine, Span } from '../ui/text.js'
+import type { Palette } from '../ui/theme.js'
 
 /** Notice styles the core accepts for transcript notices. */
 export type NoticeStyle = 'dim' | 'warn' | 'err'
 
-export type ToolCallItem = Extract<Item, { kind: 'tool-call' }>
-export type ToolResultItem = Extract<Item, { kind: 'tool-result' }>
+export type { ToolCallItem, ToolResultItem } from '../core/session.js'
+
+/**
+ * What a session render is given: the terminal width, the folding/thinking settings and
+ * the active profile (with that profile's own opaque per-session state).
+ *
+ * Declared here rather than in `src/ui/lines.ts` because the seam is what consumes it —
+ * a profile's renderers take it as their context — and importing it from the UI would
+ * make the seam and the renderer depend on each other. `src/ui/lines.ts` re-exports it.
+ */
+export interface LogContext {
+  width: number
+  thinking: 'titles' | 'full' | 'off'
+  expanded: boolean
+  palette: Palette
+  /** The active profile extension: owns lanes, custom items and tool summaries. */
+  profile?: ProfileExtension
+  /**
+   * The active profile's own per-session state (DST's plan mode, goal, todos and live
+   * subagent lanes). Passed through untouched: the core has no idea what is in it.
+   */
+  profileState?: unknown
+}
+
+/**
+ * The controller surface a profile hook may use (`handleCommand`, `onEscape`,
+ * `handleApprovalChoice`). Structurally the methods of `SessionController` a profile is
+ * allowed to call, named here so the seam declares its own contract instead of importing
+ * the controller — which imports the profile registry, which imports the profiles.
+ */
+export interface ProfileController {
+  /** The session-state surface a profile's notification handler may use. */
+  readonly profileHost: ProfileNotificationHost
+  /** The current session state (read-only use). */
+  getSnapshot(): SessionState
+  /** Answer the approval request on screen (`id` selects a specific queued request). */
+  answerApproval(outcome: ApprovalOutcome, id?: string): void
+  /** Append an info card to the transcript. */
+  addInfo(lines: Span[][] | string[]): void
+}
 
 /** One tool call with its optional result and live progress, as the renderer sees it. */
 export interface ToolEntry {
@@ -65,7 +105,18 @@ export interface ApprovalCustomization {
   /** Replacement subtitle (defaults to the request's reason). */
   subtitle?: string
   /** Extra choices appended after `Allow once` and before `Reject`. */
-  extraChoices?: PickerRow[]
+  extraChoices?: ApprovalChoice[]
+}
+
+/**
+ * One selectable row a profile contributes to the approval modal. Structurally the core's
+ * `PickerRow` (`src/ui/chrome.ts`), named here so the seam declares its own shape instead
+ * of importing the chrome module (which imports this one).
+ */
+export interface ApprovalChoice {
+  label: string
+  detail?: string
+  value: string
 }
 
 /**
@@ -106,7 +157,7 @@ export interface ProfileExtension {
      * Handle a profile-specific approval choice (e.g. `allowed-session`).
      * Return true when the choice was consumed.
      */
-    handleApprovalChoice?(value: string, controller: SessionController): Promise<boolean> | boolean
+    handleApprovalChoice?(value: string, controller: ProfileController): Promise<boolean> | boolean
   }
   readonly tools?: {
     /** Whether calls to this tool render as a profile lane (instead of a tool card). */
@@ -131,14 +182,14 @@ export interface ProfileExtension {
     renderCustomItem?(item: Item, ctx: ItemRenderContext, folds?: FoldOverrides): RenderedLine[] | undefined
   }
   /** Handle a profile-owned slash command (`name` includes the leading `/`). */
-  handleCommand?(name: string, raw: string, args: string, controller: SessionController): Promise<boolean> | boolean
+  handleCommand?(name: string, raw: string, args: string, controller: ProfileController): Promise<boolean> | boolean
   /**
    * Handle Esc / Ctrl+C; return an {@link EscapeResult} (even `{}`) when the profile
    * consumed the key — e.g. a `/btw` card is running or cancelling, so the core must
    * not fall through to stopping the turn or quitting — or `undefined` to let the core
    * handle it.
    */
-  onEscape?(state: SessionState, controller: SessionController): Promise<EscapeResult | undefined> | EscapeResult | undefined
+  onEscape?(state: SessionState, controller: ProfileController): Promise<EscapeResult | undefined> | EscapeResult | undefined
   /** Whether the activity animation must run even though no main turn is busy. */
   isActivityAnimating?(state: SessionState): boolean
   /** Handle a bridge notification; return true when the profile consumed it. */

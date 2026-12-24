@@ -3,7 +3,7 @@
  * the visible ones and drawing the search bar. Pure: everything here takes rendered
  * lines and returns rendered lines, so it is testable without a terminal.
  */
-import { cellWidth, mergeSpans, type RenderedLine, type Span } from './lines.js'
+import { cellWidth, mergeSpans, type RenderedLine, type Span } from './text.js'
 
 /** One match: the transcript row and the `[start, end)` cell columns of the hit. */
 export interface SearchMatch {

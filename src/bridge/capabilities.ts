@@ -24,12 +24,19 @@
  * DSH-base profile mounts and a Flare profile does not.
  */
 
-/** Protocol version advertised under `capabilities.dshTui.version`. */
-export const PROTOCOL_VERSION = 1
+import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+
+/**
+ * Protocol version advertised under `capabilities.dshTui.version`. It is the shared
+ * contract constant (`src/core/bridge-contract.ts`) the TUI client checks against, so the
+ * two sides cannot drift apart; `PROTOCOL_VERSION` stays as this module's historical name.
+ */
+export { BRIDGE_PROTOCOL_VERSION } from '../core/bridge-contract.js'
+export const PROTOCOL_VERSION = BRIDGE_PROTOCOL_VERSION
 
 /** Every notification channel the bridge can emit (a subset is advertised per profile). */
 export const NOTIFICATIONS = [
-  'dsh-tui/stream',
+  BRIDGE_STREAM_NOTIFICATION,
   'dsh-tui/worker-progress',
   'dsh-tui/trunk-progress',
   'dsh-tui/subagent-progress',
@@ -65,21 +72,21 @@ interface MethodEntry extends GatedEntry {
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
 const METHODS: readonly MethodEntry[] = [
-  { method: 'session/cancel' },
-  { method: 'session/close' },
-  { method: 'session/steer' },
-  { method: 'session/list' },
-  { method: 'session/set-config' },
-  { method: 'session/history' },
+  { method: BRIDGE_METHODS.sessionCancel },
+  { method: BRIDGE_METHODS.sessionClose },
+  { method: BRIDGE_METHODS.sessionSteer },
+  { method: BRIDGE_METHODS.sessionList },
+  { method: BRIDGE_METHODS.sessionSetConfig },
+  { method: BRIDGE_METHODS.sessionHistory },
   // Needs `sessionData` (`dsh-session-data`): forks a stored session into a seeded
   // child. Unadvertised when the profile does not mount it, so the TUI's capability
   // check refuses `/fork` and `/rewind` before `/rewind` touches the checkpoint store.
-  { method: 'session/fork', needs: 'sessionData' },
-  { method: 'llm/catalog' },
-  { method: 'llm/model' },
-  { method: 'permission/catalog', needs: 'permissionPresets' },
-  { method: 'preset/list', needs: 'agentPresets' },
-  { method: 'preset/select', needs: 'agentPresets' },
+  { method: BRIDGE_METHODS.sessionFork, needs: 'sessionData' },
+  { method: BRIDGE_METHODS.llmCatalog },
+  { method: BRIDGE_METHODS.llmModel },
+  { method: BRIDGE_METHODS.permissionCatalog, needs: 'permissionPresets' },
+  { method: BRIDGE_METHODS.presetList, needs: 'agentPresets' },
+  { method: BRIDGE_METHODS.presetSelect, needs: 'agentPresets' },
   { method: 'flare/allow-session', needs: 'flare' },
   { method: 'flare/btw', needs: 'flare' },
   { method: 'flare/btw-cancel', needs: 'flare' },
@@ -97,7 +104,7 @@ interface NotificationEntry extends GatedEntry {
  * relays the `subagents` service's lifecycle, so it exists only where that is.
  */
 const NOTIFICATION_ENTRIES: readonly NotificationEntry[] = [
-  { channel: 'dsh-tui/stream' },
+  { channel: BRIDGE_STREAM_NOTIFICATION },
   { channel: 'dsh-tui/worker-progress', needs: 'flare' },
   { channel: 'dsh-tui/trunk-progress', needs: 'flare' },
   { channel: 'dsh-tui/subagent-progress', needs: 'subagents' },

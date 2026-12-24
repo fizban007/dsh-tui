@@ -334,6 +334,7 @@ describe('core isolation: the core never knows Flare', () => {
     'ui/App.tsx',
     'ui/chrome.ts',
     'ui/lines.ts',
+    'ui/text.ts',
     'ui/controller.ts',
     'ui/rail.ts',
     'ui/search.ts',
@@ -341,6 +342,8 @@ describe('core isolation: the core never knows Flare', () => {
     'ui/highlight.ts',
     'core/commands.ts',
     'core/tools.ts',
+    'core/bridge-contract.ts',
+    'core/session.ts',
   ]
 
   it('imports nothing from src/profiles/flare/ in the core renderer, controller or command/tool modules', () => {

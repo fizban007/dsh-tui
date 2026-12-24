@@ -37,7 +37,7 @@ function stateWith(extra: Partial<SessionState> = {}): SessionState {
     route: { provider: 'flare', model: 'local-model' },
     status: 'idle', inFlight: false, switching: false, items: [], live: { reasoning: '', text: '', tools: {} },
     hint: '', thinking: 'titles', bridgeMethods: ['flare/btw', 'session/cancel', 'session/history'],
-    stepChars: 0, streamChars: 0, stopping: false,
+    stepChars: 0, streamChars: 0, stopping: false, profileExtension: flareProfile,
     ...extra,
   }
 }

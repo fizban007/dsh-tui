@@ -8,13 +8,15 @@
  * clamped as a last resort, so a narrow terminal can never make one row wrap into two.
  */
 import { parseArgs } from '../../core/tools.js'
+import { diffViewLines, headerSpans, statusText } from '../../ui/lines.js'
+import { markdownLines } from '../../ui/markdown.js'
 import {
-  cellWidth, clampRow, diffViewLines, fitText, headerSpans, markdownLines, mergeSpans, plain, statusText, wrapParagraphs,
-  type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
-} from '../../ui/lines.js'
+  cellWidth, clampRow, fitText, mergeSpans, plain, wrapParagraphs,
+  type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
+} from '../../ui/text.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
-import type { SessionState } from '../../ui/controller.js'
-import type { ActivityStatus, ToolCallItem, ToolEntry } from '../types.js'
+import type { SessionState } from '../../core/session.js'
+import type { ActivityStatus, LogContext, ToolCallItem, ToolEntry } from '../types.js'
 import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
 
 /** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */

@@ -1,5 +1,5 @@
 /** Text selection for the fullscreen transcript: pi's double/triple-click word/line ranges and cell slicing. */
-import { cellWidth, type RenderedLine, type Span } from './lines.js'
+import { cellWidth, type RenderedLine, type Span } from './text.js'
 
 export interface SelectionPoint { row: number; col: number }
 

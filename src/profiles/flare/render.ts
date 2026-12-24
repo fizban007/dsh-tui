@@ -5,14 +5,15 @@
  * Moved out of `src/ui/lines.ts`; the shared drawing primitives (spans, wrapping,
  * gutters, headers, diffs) stay in `src/ui/lines.ts` and are composed here.
  */
+import { diffViewLines, headerSpans, statusText, unifiedDiffLines } from '../../ui/lines.js'
+import { markdownLines } from '../../ui/markdown.js'
 import {
-  cellWidth, clampRow, diffViewLines, fitText, gutter, headerSpans, markdownLines, mergeSpans, plain, reasoningTitle,
-  statusText, unifiedDiffLines, wrapParagraphs,
-  type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
-} from '../../ui/lines.js'
+  cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, wrapParagraphs,
+  type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
+} from '../../ui/text.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
-import type { Item, WorkerActivity, WorkerProgress } from '../../ui/controller.js'
-import type { ToolEntry, ToolResultItem } from '../types.js'
+import type { Item, WorkerActivity, WorkerProgress } from '../../core/session.js'
+import type { LogContext, ToolEntry, ToolResultItem } from '../types.js'
 import { flareWorkerRecordFor, type FlareWorkerRecord, type FlareWorkerStep } from './state.js'
 import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorkerResult } from './tools.js'
 

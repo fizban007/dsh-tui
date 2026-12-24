@@ -4,6 +4,13 @@ import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
+import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import type {
+  ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
+  PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
+  QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionState,
+  SessionStatus, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+} from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, countTurnEnds, replayEvents } from '../core/replay.js'
@@ -28,9 +35,19 @@ import type { ModelRoute, SessionSummary } from '../types.js'
 import { resolveProfile } from '../profiles/resolve.js'
 import type { ProfileExtension, ProfileNotificationHost } from '../profiles/types.js'
 
-export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
-export type ThinkingMode = 'titles' | 'full' | 'off'
-export const BRIDGE_PROTOCOL_VERSION = 1
+// The session data types (items, state, rewind and question shapes) live in
+// `src/core/session.ts` so the renderer, the replayer and the profiles can read them
+// without importing the controller. Re-exported here, where callers and tests have always
+// found them.
+export type {
+  ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
+  PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
+  QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionSpan,
+  SessionState, SessionStatus, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+} from '../core/session.js'
+// The protocol version is the shared bridge contract (`src/core/bridge-contract.ts`);
+// re-exported here because callers and tests have always read it from the controller.
+export { BRIDGE_PROTOCOL_VERSION }
 export { VERSION }
 
 /**
@@ -74,250 +91,6 @@ function sameRoute(left: ModelRoute, right: ModelRoute): boolean {
  */
 export function shortSessionId(sessionId: string): string {
   return sessionId.slice(0, 8)
-}
-
-export type Item =
-  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
-  | { id: number; kind: 'user'; text: string }
-  | { id: number; kind: 'command'; text: string }
-  | { id: number; kind: 'info'; lines: Span[][] }
-  | { id: number; kind: 'assistant'; text: string }
-  | { id: number; kind: 'reasoning'; title: string; body: string; text: string }
-  | { id: number; kind: 'tool-call'; callId: string; name: string; args: string; startedAt: number }
-  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
-  | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
-  | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
-  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'cancelling' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
-
-export interface LiveTool { id?: string; name: string; args: string }
-export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
-
-export interface Usage {
-  inputTokens?: number
-  outputTokens?: number
-  cacheReadTokens?: number
-  totalTokens?: number
-}
-
-export interface PendingApproval {
-  /** Stable identity of this request: the host's `callId` when it sent one, else a counter id. */
-  id: string
-  /** The session the request is for (the host sends it); undefined on older servers. */
-  sessionId?: string
-  /** The tool call the request belongs to, when the host sent one. */
-  callId?: string
-  toolName: string
-  reason?: string
-  resolve: (result: { outcome: ApprovalOutcome }) => void
-}
-
-/** One entry of live worker activity — a tool/nudge step (older data may still carry shell output). */
-export interface WorkerActivity {
-  kind: 'step' | 'output'
-  text: string
-  /** Tool name when the step is a tool call (`phase: 'tool'`), so lanes can render it like a main-thread call. */
-  tool?: string
-  /** One-line argument summary the worker reported for that call. */
-  args?: string
-}
-
-/** Live progress reported by a running flare scout/audit/modify worker. */
-export interface WorkerProgress {
-  kind: string
-  phase: string
-  round: number
-  tool?: string
-  summary?: string
-  message?: string
-  steps: string[]
-  /** Recent live shell output lines for this worker's current shell call. */
-  output?: string[]
-  /** Recent progress steps in arrival order (the rolling view renders the tool calls among them). */
-  roll?: WorkerActivity[]
-  /**
-   * The worker's live reasoning, coalesced in place for the activity line's "what
-   * is it thinking" label. Cleared at every round/tool/nudge boundary, so it only
-   * ever describes the step the worker is on right now.
-   */
-  reasoning?: string
-}
-
-export interface TrunkDraft {
-  attemptId: string
-  text: string
-  reasoning: string
-  startedAt: number
-}
-
-export interface CatalogModel {
-  provider: string
-  id: string
-  name: string
-  description?: string
-}
-
-export interface Catalog {
-  providers: Array<{ id: string; name: string }>
-  models: CatalogModel[]
-}
-
-export interface ModelDetails {
-  provider: string
-  id: string
-  name: string
-  contextWindow?: number
-  reasoningEfforts: Array<{ id: string; name: string; description?: string }>
-  defaultEffort?: string
-}
-
-export interface PresetInfo {
-  id: string
-  isDefault: boolean
-  name?: string
-  description?: string
-  broken?: string
-}
-
-export interface PresetList {
-  presets: PresetInfo[]
-  defaultId?: string
-  current?: string
-}
-
-export interface QuestionOption { label: string; description?: string }
-
-export interface QuestionItem {
-  id: string
-  question: string
-  detail?: string
-  header?: string
-  options?: QuestionOption[]
-  multiSelect?: boolean
-  intent?: Record<string, unknown>
-}
-
-export interface QuestionAnswer { id: string; selected: string[]; custom?: string }
-
-export type QuestionResult = { answers: QuestionAnswer[] } | { cancelled: true }
-
-export interface PendingQuestion {
-  requestId?: string
-  questions: QuestionItem[]
-  resolve: (result: QuestionResult) => void
-}
-
-export interface ResumeInfo {
-  sessionId: string
-  title: string
-  turns: number
-  hiddenTurns: number
-  replayed: boolean
-}
-
-/** What `/fork [name]` did: the forked session now active and the session it came from. */
-export interface ForkInfo extends ResumeInfo {
-  /** The session the fork was taken from (closed, but left intact on disk). */
-  from: string
-  /** The title the fork itself set (`/fork <name>`); absent when the child only inherited one. */
-  forkTitle?: string
-}
-
-/** What `/rewind [n]` did: the forked session now active and the boundary it restored. */
-export interface RewindInfo {
-  /** The new session id (the forked child now active; the same session for `/rewind 0`). */
-  sessionId: string
-  title: string
-  /** The session rewound from (left intact on disk, checkpoints included). */
-  from: string
-  /** Completed-turn boundary restored: the state after this turn. */
-  turn: number
-  /** How many turns were retracted (0 for `/rewind 0`, which restores the latest checkpoint). */
-  turnsBack: number
-  /** The inclusive event index the fork was cut at — absent for `/rewind 0` (no fork). */
-  at?: number
-  /** Whether the working tree was put back to the checkpoint's tree. */
-  treeRestored: boolean
-  /**
-   * The rewind left the working tree alone on purpose — either asked to
-   * (`restoreTree: false`) or because the directory is not a git work tree, where a
-   * checkpoint can exist at all. Absent when a tree restore was attempted, so an
-   * attempted restore that failed (`treeRestored: false`) is never mistaken for this.
-   */
-  conversationOnly?: boolean
-  /** Number of files written from the tree, when it was restored. */
-  restoredFiles?: number
-  /** Number of files removed (created after the target turn), when it was restored. */
-  removedFiles?: number
-}
-
-/**
- * One completed turn as a rewind destination, newest first: what the double-Esc rewind
- * picker lists. `turnsBack` is the argument `rewindSession` takes, `hasCheckpoint` says
- * whether the working tree can be put back to that boundary too.
- */
-export interface RewindTarget {
-  turnsBack: number
-  turn: number
-  /** The prompt that started the turn (empty when the turn had no user message). */
-  text: string
-  hasCheckpoint: boolean
-}
-
-export interface SessionState {
-  sessionId: string
-  target: string
-  profile: string
-  cwd: string
-  title: string
-  route: ModelRoute
-  preset?: string
-  status: 'idle' | 'running'
-  inFlight: boolean
-  /**
-   * True while a session switch (`/new`, resume, fork, rewind) is still doing its async
-   * work — closing the old session, forking, restoring the working tree, replaying the
-   * history. While it is set, prompts and config writes are refused: a turn typed during
-   * a rewind would otherwise be sent against a tree that is mid-restore, and one typed
-   * during a resume against a session that is being closed.
-   */
-  switching: boolean
-  items: Item[]
-  live: LiveState
-  /** Parent tool-call id -> latest progress from its running flare worker. */
-  workerProgress?: Record<string, WorkerProgress>
-  /**
-   * The active profile's own per-session state, owned entirely by the profile (DST's
-   * plan mode, active goal, todo list and live subagent lanes). The core never reads
-   * its shape: it only clears it when the session is replaced and tracks its identity
-   * in the render cache.
-   */
-  profileState?: unknown
-  /** Live main-thread text/reasoning preview from the flare adapter before official chunks. */
-  draft?: TrunkDraft
-  /** OSC 7501 status left behind after a turn stops (done/error/idle/blocked). */
-  programOutcome?: ProgramTurnOutcome | null
-  hint: string
-  usage?: Usage
-  pendingApproval?: PendingApproval
-  pendingQuestion?: PendingQuestion
-  permissionPreset?: string
-  thinking: ThinkingMode
-  bridgeMethods: string[]
-  /**
-   * The active profile extension (`flare` or `dst`), resolved once for the connection.
-   * Stable for the session's lifetime; the core reads it to decide what a profile owns.
-   */
-  profileExtension?: ProfileExtension
-  contextWindow?: number
-  runStartedAt?: number
-  /** Wall-clock start of the current model step's stream; undefined once the step stops streaming. */
-  streamStartedAt?: number
-  /** Characters streamed in the current model step (the live tok/s numerator). */
-  stepChars: number
-  streamChars: number
-  stopping: boolean
-  /** Output tokens per second of the last completed model step. */
-  tokensPerSec?: number
 }
 
 function emptyLive(): LiveState {
@@ -443,8 +216,8 @@ export class SessionController {
     if (bridgeVersion !== undefined && bridgeVersion !== BRIDGE_PROTOCOL_VERSION) {
       this.addNotice(`bridge protocol v${bridgeVersion} (dsh-tui expects v${BRIDGE_PROTOCOL_VERSION}) — continuing with feature negotiation`, 'warn')
     }
-    if (this.state.bridgeMethods.includes('llm/model')) void this.refreshContextWindow()
-    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.llmModel)) void this.refreshContextWindow()
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
   }
 
   private async refreshPreset(): Promise<void> {
@@ -598,9 +371,9 @@ export class SessionController {
    * caller can fall back to the connection route.
    */
   private async readSessionRoute(sessionId: string): Promise<ModelRoute | undefined> {
-    if (!this.state.bridgeMethods.includes('session/set-config')) return undefined
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetConfig)) return undefined
     try {
-      const result = await this.connection.client.request('session/set-config', { sessionId }) as {
+      const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetConfig, { sessionId }) as {
         selection?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
       }
       const provider = result?.selection?.provider
@@ -823,7 +596,7 @@ export class SessionController {
     }
     this.append({ id: this.nextId++, kind: 'user', text: clean })
     this.set({ hint: '' })
-    const method = this.state.bridgeMethods.includes('session/steer') ? 'session/steer' : 'session/query'
+    const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     try {
       await this.connection.client.request(method, {
         sessionId: this.state.sessionId,
@@ -838,7 +611,7 @@ export class SessionController {
   async cancel(): Promise<void> {
     this.set({ stopping: true })
     try {
-      await this.connection.client.request('session/cancel', { sessionId: this.state.sessionId })
+      await this.connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId: this.state.sessionId })
     } catch (error) {
       this.set({ stopping: false })
       this.addNotice(`cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
@@ -859,7 +632,7 @@ export class SessionController {
       // The model/effort the user picked for this session; the new one starts from the
       // connection's route in the SDK, so it has to be carried across explicitly.
       const selection: ModelRoute = this.state.route
-      try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
+      try { await this.connection.client.request(BRIDGE_METHODS.sessionClose, { sessionId: previous }) } catch { /* stock server has no close */ }
       // Prompts belong to the session that raised them: settle them rather than
       // dropping the resolvers on the floor.
       this.cancelApprovals()
@@ -882,7 +655,7 @@ export class SessionController {
       this.set({ items: [this.bannerItem()] })
       this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
       void this.refreshContextWindow()
-      if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
+      if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
     })
   }
 
@@ -893,7 +666,7 @@ export class SessionController {
    * would keep advertising a model the new session is not using.
    */
   private async reapplyRoute(sessionId: string, selection: ModelRoute): Promise<void> {
-    if (!this.state.bridgeMethods.includes('session/set-config')) return
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetConfig)) return
     const initial = this.connection.route
     if (selection.provider === initial.provider
       && selection.model === initial.model
@@ -901,7 +674,7 @@ export class SessionController {
       return
     }
     try {
-      const result = await this.connection.client.request('session/set-config', {
+      const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetConfig, {
         sessionId,
         provider: selection.provider,
         model: selection.model,
@@ -921,7 +694,7 @@ export class SessionController {
 
   async setModel(provider: string, model: string): Promise<ModelRoute> {
     this.refuseWhileSwitching()
-    const result = await this.connection.client.request('session/set-config', {
+    const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetConfig, {
       sessionId: this.state.sessionId, provider, model, reasoningEffort: null,
     }) as { selection?: { provider?: string; model?: string } }
     const next: ModelRoute = { provider: result?.selection?.provider ?? provider, model: result?.selection?.model ?? model }
@@ -932,7 +705,7 @@ export class SessionController {
 
   async setEffort(effort: string | null): Promise<ModelRoute> {
     this.refuseWhileSwitching()
-    const result = await this.connection.client.request('session/set-config', {
+    const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetConfig, {
       sessionId: this.state.sessionId, reasoningEffort: effort,
     }) as { selection?: { provider?: string; model?: string; reasoningEffort?: string } }
     const selection = result?.selection
@@ -946,11 +719,11 @@ export class SessionController {
   }
 
   async catalog(): Promise<Catalog> {
-    return await this.connection.client.request('llm/catalog', {}) as Catalog
+    return await this.connection.client.request(BRIDGE_METHODS.llmCatalog, {}) as Catalog
   }
 
   async modelInfo(): Promise<ModelDetails> {
-    return await this.connection.client.request('llm/model', {
+    return await this.connection.client.request(BRIDGE_METHODS.llmModel, {
       provider: this.state.route.provider, model: this.state.route.model,
     }) as ModelDetails
   }
@@ -1014,7 +787,7 @@ export class SessionController {
   }
 
   async listSessions(options: { cwd?: string | null; limit?: number } = {}): Promise<SessionSummary[]> {
-    const result = await this.connection.client.request('session/list', {
+    const result = await this.connection.client.request(BRIDGE_METHODS.sessionList, {
       ...(options.cwd !== undefined && options.cwd !== null ? { cwd: options.cwd } : {}),
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     }) as { sessions?: SessionSummary[] }
@@ -1042,8 +815,8 @@ export class SessionController {
     }
     this.cancelQuestions()
     await this.connection.client.request('session/resume', { sessionId })
-    if (this.state.bridgeMethods.includes('session/close')) {
-      try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* nothing to close */ }
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionClose)) {
+      try { await this.connection.client.request(BRIDGE_METHODS.sessionClose, { sessionId: previous }) } catch { /* nothing to close */ }
     }
     let events: unknown[] = []
     let eventTotal: number | undefined
@@ -1059,7 +832,7 @@ export class SessionController {
     // The live answer is what the resumed agent is actually running in — the history
     // header is the directory the session was *created* in, so it is only a fallback.
     if (liveCwd !== undefined) cwd = liveCwd
-    if (this.state.bridgeMethods.includes('session/history')) {
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) {
       try {
         // Walk the log backwards from the newest page: the bridge answers with a
         // window of events plus `nextCursor` (the `before` value for the page before
@@ -1079,7 +852,7 @@ export class SessionController {
             nextCursor?: number | null
           }
           try {
-            history = await this.connection.client.request('session/history', {
+            history = await this.connection.client.request(BRIDGE_METHODS.sessionHistory, {
               sessionId,
               limit: REPLAY_PAGE_SIZE,
               ...(before === undefined ? {} : { before }),
@@ -1188,7 +961,7 @@ export class SessionController {
       }).catch(() => { /* a baseline checkpoint never disturbs a resume */ })
     }
     void this.refreshContextWindow()
-    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
   }
 
@@ -1205,13 +978,13 @@ export class SessionController {
       throw new Error('session is still running')
     }
     this.refuseWhileSwitching()
-    if (!this.state.bridgeMethods.includes('session/fork')) {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionFork)) {
       throw new Error('fork needs the sessionData service in this profile')
     }
     return await this.withSwitch(async () => {
       const from = this.state.sessionId
       const title = typeof name === 'string' ? name.trim() : ''
-      const result = await this.connection.client.request('session/fork', {
+      const result = await this.connection.client.request(BRIDGE_METHODS.sessionFork, {
         sessionId: from,
         ...(title.length > 0 ? { name: title } : {}),
       }) as { sessionId?: unknown; title?: unknown }
@@ -1302,7 +1075,7 @@ export class SessionController {
     // B24). The capability itself comes from the bridge's advertisement, so this fires
     // before anything is snapshotted or forked (audit B16).
     if (n === 0) return await this.restoreLatestCheckpoint(from, cwd, checkpoints)
-    if (!this.state.bridgeMethods.includes('session/fork')) {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionFork)) {
       throw new Error('rewind needs the sessionData service in this profile')
     }
     const target = this.turnCount - n
@@ -1368,7 +1141,7 @@ export class SessionController {
       snapshotTree = snapshot.tree
       snapshotRepoRoot = snapshot.repoRoot
     }
-    const fork = await this.connection.client.request('session/fork', {
+    const fork = await this.connection.client.request(BRIDGE_METHODS.sessionFork, {
       sessionId: from,
       at,
       origin: 'rewind',
@@ -1529,7 +1302,7 @@ export class SessionController {
    * own `seq` when it has one, else its index in the log.
    */
   private async turnEndLogIndex(turn: number): Promise<number | undefined> {
-    if (!this.state.bridgeMethods.includes('session/history')) return undefined
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) return undefined
     const sessionId = this.state.sessionId
     let before: number | undefined
     // Pages newest-first: each entry is `[absoluteStartIndex, events]`.
@@ -1538,7 +1311,7 @@ export class SessionController {
     for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
       let history: { events?: unknown[]; total?: number; nextCursor?: number | null }
       try {
-        history = await this.connection.client.request('session/history', {
+        history = await this.connection.client.request(BRIDGE_METHODS.sessionHistory, {
           sessionId,
           limit: REPLAY_PAGE_SIZE,
           ...(before === undefined ? {} : { before }),
@@ -1571,7 +1344,7 @@ export class SessionController {
   }
 
   async listPresets(): Promise<PresetList> {
-    const raw = await this.connection.client.request('preset/list', { sessionId: this.state.sessionId }) as {
+    const raw = await this.connection.client.request(BRIDGE_METHODS.presetList, { sessionId: this.state.sessionId }) as {
       presets?: Array<Record<string, unknown>>
       defaultId?: unknown
       current?: unknown
@@ -1600,7 +1373,7 @@ export class SessionController {
 
   async selectPreset(id: string): Promise<string> {
     this.refuseWhileSwitching()
-    const result = await this.connection.client.request('preset/select', {
+    const result = await this.connection.client.request(BRIDGE_METHODS.presetSelect, {
       sessionId: this.state.sessionId, preset: id,
     }) as { preset?: unknown }
     const preset = typeof result?.preset === 'string' && result.preset.length > 0 ? result.preset : id
@@ -1609,7 +1382,7 @@ export class SessionController {
   }
 
   async permissionCatalog(): Promise<{ options: Array<{ value: string; name: string; description?: string }>; defaultPreset?: string }> {
-    const result = await this.connection.client.request('permission/catalog', {}) as {
+    const result = await this.connection.client.request(BRIDGE_METHODS.permissionCatalog, {}) as {
       options?: Array<{ value?: unknown; name?: unknown; description?: unknown }>
       defaultPreset?: unknown
     }
@@ -1721,11 +1494,11 @@ export class SessionController {
 
   private onNotification(method: string, params: unknown): void {
     const p = (params ?? {}) as Record<string, any>
-    if (method === 'dsh-tui/stream') {
+    if (method === BRIDGE_STREAM_NOTIFICATION) {
       if (p.sessionId === this.state.sessionId) this.onStream((p.chunk ?? {}) as Record<string, any>)
       return
     }
-    if (method.startsWith('dsh-tui/') && method !== 'dsh-tui/stream') {
+    if (method.startsWith('dsh-tui/') && method !== BRIDGE_STREAM_NOTIFICATION) {
       // Every other `dsh-tui/*` channel is a profile's own progress stream (a provider's
       // worker rolls, a subagent runner's child activity): the bridge advertises one
       // only when the service that emits it is mounted, and the active profile decides

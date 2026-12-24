@@ -1,0 +1,303 @@
+/**
+ * The pure session-data types: what a session's transcript and state are made of.
+ *
+ * They live in `src/core/` rather than in `src/ui/controller.ts` because the renderer
+ * (`src/ui/lines.ts`, `src/ui/chrome.ts`), the replayer (`src/core/replay.ts`), the profile
+ * seam (`src/profiles/types.ts`) and both profiles all read them — importing them from the
+ * controller made `core/replay -> ui/controller -> core/replay` and
+ * `profiles/* -> ui/controller -> profiles/*` cycles. Nothing here imports from `src/ui/`
+ * or `src/profiles/`, so the module is the bottom of the session graph.
+ *
+ * `SessionState.profileExtension` is generic so the profile seam can narrow it to
+ * `ProfileExtension` without this module importing the seam: a bare `SessionState` types it
+ * as `unknown`, and consumers that need the profile cast it once.
+ */
+import type { ModelRoute } from '../types.js'
+import type { ProgramTurnOutcome } from './programStatus.js'
+import type { FileDiff } from './tools.js'
+
+/** One stored session as `session/list` reports it (declared in `src/types.ts`). */
+export type { SessionSummary } from '../types.js'
+
+/** How the user (or the host) answered one approval request. */
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
+
+/** How much of a reasoning block the transcript shows. */
+export type ThinkingMode = 'titles' | 'full' | 'off'
+
+/** Whether a session is idle or has a turn running. */
+export type SessionStatus = 'idle' | 'running'
+
+/**
+ * One styled run of text inside an `info` item's lines. Structurally identical to the UI's
+ * `Span` (`src/ui/text.ts`); declared here so `Item` can live in `core/` without importing
+ * the UI layer, and assignable to and from `Span` in both directions.
+ */
+export interface SessionSpan {
+  text: string
+  color?: string
+  bg?: string
+  bold?: boolean
+  dim?: boolean
+  italic?: boolean
+  underline?: boolean
+  inverse?: boolean
+  strikethrough?: boolean
+}
+
+/** One entry of the transcript: everything the session has shown so far. */
+export type Item =
+  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
+  | { id: number; kind: 'user'; text: string }
+  | { id: number; kind: 'command'; text: string }
+  | { id: number; kind: 'info'; lines: SessionSpan[][] }
+  | { id: number; kind: 'assistant'; text: string }
+  | { id: number; kind: 'reasoning'; title: string; body: string; text: string }
+  | { id: number; kind: 'tool-call'; callId: string; name: string; args: string; startedAt: number }
+  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
+  | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
+  | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
+  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'cancelling' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
+
+/** One `tool-call` transcript item, as a renderer or a profile lane sees it. */
+export type ToolCallItem = Extract<Item, { kind: 'tool-call' }>
+
+/** One `tool-result` transcript item. */
+export type ToolResultItem = Extract<Item, { kind: 'tool-result' }>
+
+export interface LiveTool { id?: string; name: string; args: string }
+export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
+
+export interface Usage {
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  totalTokens?: number
+}
+
+export interface PendingApproval {
+  /** Stable identity of this request: the host's `callId` when it sent one, else a counter id. */
+  id: string
+  /** The session the request is for (the host sends it); undefined on older servers. */
+  sessionId?: string
+  /** The tool call the request belongs to, when the host sent one. */
+  callId?: string
+  toolName: string
+  reason?: string
+  resolve: (result: { outcome: ApprovalOutcome }) => void
+}
+
+/** One entry of live worker activity — a tool/nudge step (older data may still carry shell output). */
+export interface WorkerActivity {
+  kind: 'step' | 'output'
+  text: string
+  /** Tool name when the step is a tool call (`phase: 'tool'`), so lanes can render it like a main-thread call. */
+  tool?: string
+  /** One-line argument summary the worker reported for that call. */
+  args?: string
+}
+
+/** Live progress reported by a running flare scout/audit/modify worker. */
+export interface WorkerProgress {
+  kind: string
+  phase: string
+  round: number
+  tool?: string
+  summary?: string
+  message?: string
+  steps: string[]
+  /** Recent live shell output lines for this worker's current shell call. */
+  output?: string[]
+  /** Recent progress steps in arrival order (the rolling view renders the tool calls among them). */
+  roll?: WorkerActivity[]
+  /**
+   * The worker's live reasoning, coalesced in place for the activity line's "what
+   * is it thinking" label. Cleared at every round/tool/nudge boundary, so it only
+   * ever describes the step the worker is on right now.
+   */
+  reasoning?: string
+}
+
+export interface TrunkDraft {
+  attemptId: string
+  text: string
+  reasoning: string
+  startedAt: number
+}
+
+export interface CatalogModel {
+  provider: string
+  id: string
+  name: string
+  description?: string
+}
+
+export interface Catalog {
+  providers: Array<{ id: string; name: string }>
+  models: CatalogModel[]
+}
+
+export interface ModelDetails {
+  provider: string
+  id: string
+  name: string
+  contextWindow?: number
+  reasoningEfforts: Array<{ id: string; name: string; description?: string }>
+  defaultEffort?: string
+}
+
+export interface PresetInfo {
+  id: string
+  isDefault: boolean
+  name?: string
+  description?: string
+  broken?: string
+}
+
+export interface PresetList {
+  presets: PresetInfo[]
+  defaultId?: string
+  current?: string
+}
+
+export interface QuestionOption { label: string; description?: string }
+
+export interface QuestionItem {
+  id: string
+  question: string
+  detail?: string
+  header?: string
+  options?: QuestionOption[]
+  multiSelect?: boolean
+  intent?: Record<string, unknown>
+}
+
+export interface QuestionAnswer { id: string; selected: string[]; custom?: string }
+
+export type QuestionResult = { answers: QuestionAnswer[] } | { cancelled: true }
+
+export interface PendingQuestion {
+  requestId?: string
+  questions: QuestionItem[]
+  resolve: (result: QuestionResult) => void
+}
+
+export interface ResumeInfo {
+  sessionId: string
+  title: string
+  turns: number
+  hiddenTurns: number
+  replayed: boolean
+}
+
+/** What `/fork [name]` did: the forked session now active and the session it came from. */
+export interface ForkInfo extends ResumeInfo {
+  /** The session the fork was taken from (closed, but left intact on disk). */
+  from: string
+  /** The title the fork itself set (`/fork <name>`); absent when the child only inherited one. */
+  forkTitle?: string
+}
+
+/** What `/rewind [n]` did: the forked session now active and the boundary it restored. */
+export interface RewindInfo {
+  /** The new session id (the forked child now active; the same session for `/rewind 0`). */
+  sessionId: string
+  title: string
+  /** The session rewound from (left intact on disk, checkpoints included). */
+  from: string
+  /** Completed-turn boundary restored: the state after this turn. */
+  turn: number
+  /** How many turns were retracted (0 for `/rewind 0`, which restores the latest checkpoint). */
+  turnsBack: number
+  /** The inclusive event index the fork was cut at — absent for `/rewind 0` (no fork). */
+  at?: number
+  /** Whether the working tree was put back to the checkpoint's tree. */
+  treeRestored: boolean
+  /**
+   * The rewind left the working tree alone on purpose — either asked to
+   * (`restoreTree: false`) or because the directory is not a git work tree, where a
+   * checkpoint can exist at all. Absent when a tree restore was attempted, so an
+   * attempted restore that failed (`treeRestored: false`) is never mistaken for this.
+   */
+  conversationOnly?: boolean
+  /** Number of files written from the tree, when it was restored. */
+  restoredFiles?: number
+  /** Number of files removed (created after the target turn), when it was restored. */
+  removedFiles?: number
+}
+
+/**
+ * One completed turn as a rewind destination, newest first: what the double-Esc rewind
+ * picker lists. `turnsBack` is the argument `rewindSession` takes, `hasCheckpoint` says
+ * whether the working tree can be put back to that boundary too.
+ */
+export interface RewindTarget {
+  turnsBack: number
+  turn: number
+  /** The prompt that started the turn (empty when the turn had no user message). */
+  text: string
+  hasCheckpoint: boolean
+}
+
+/**
+ * One session's conversation state. `P` is the active profile extension's type: the
+ * controller instantiates it with `ProfileExtension`, while a caller that only reads the
+ * session transcript (the renderer, the replayer, a profile) sees it as `unknown` and casts
+ * where it needs the profile — which is what keeps this module free of the profile seam.
+ */
+export interface SessionState<P = unknown> {
+  sessionId: string
+  target: string
+  profile: string
+  cwd: string
+  title: string
+  route: ModelRoute
+  preset?: string
+  status: SessionStatus
+  inFlight: boolean
+  /**
+   * True while a session switch (`/new`, resume, fork, rewind) is still doing its async
+   * work — closing the old session, forking, restoring the working tree, replaying the
+   * history. While it is set, prompts and config writes are refused: a turn typed during
+   * a rewind would otherwise be sent against a tree that is mid-restore, and one typed
+   * during a resume against a session that is being closed.
+   */
+  switching: boolean
+  items: Item[]
+  live: LiveState
+  /** Parent tool-call id -> latest progress from its running flare worker. */
+  workerProgress?: Record<string, WorkerProgress>
+  /**
+   * The active profile's own per-session state, owned entirely by the profile (DST's
+   * plan mode, active goal, todo list and live subagent lanes). The core never reads
+   * its shape: it only clears it when the session is replaced and tracks its identity
+   * in the render cache.
+   */
+  profileState?: unknown
+  /** Live main-thread text/reasoning preview from the flare adapter before official chunks. */
+  draft?: TrunkDraft
+  /** OSC 7501 status left behind after a turn stops (done/error/idle/blocked). */
+  programOutcome?: ProgramTurnOutcome | null
+  hint: string
+  usage?: Usage
+  pendingApproval?: PendingApproval
+  pendingQuestion?: PendingQuestion
+  permissionPreset?: string
+  thinking: ThinkingMode
+  bridgeMethods: string[]
+  /**
+   * The active profile extension (`flare` or `dst`), resolved once for the connection.
+   * Stable for the session's lifetime; the core reads it to decide what a profile owns.
+   */
+  profileExtension?: P
+  contextWindow?: number
+  runStartedAt?: number
+  /** Wall-clock start of the current model step's stream; undefined once the step stops streaming. */
+  streamStartedAt?: number
+  /** Characters streamed in the current model step (the live tok/s numerator). */
+  stepChars: number
+  streamChars: number
+  stopping: boolean
+  /** Output tokens per second of the last completed model step. */
+  tokensPerSec?: number
+}

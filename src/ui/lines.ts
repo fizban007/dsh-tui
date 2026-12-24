@@ -3,11 +3,24 @@ import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from 
 import {
   BRANCH, BRAND_NAME, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState, WorkerProgress } from './controller.js'
-import type { ProfileExtension, ToolEntry } from '../profiles/types.js'
-import { resolveProfile } from '../profiles/resolve.js'
+import type { Item, SessionState, WorkerProgress } from '../core/session.js'
+import type { LogContext, ProfileExtension, ToolEntry } from '../profiles/types.js'
 import { markdownLines, streamingMarkdownLines } from './markdown.js'
 
+import {
+  cellWidth, clampRow, decorOf, duration, fitText, gutter, kfmt, mergeSpans, padText, pastTense, plain,
+  reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
+} from './text.js'
+import type { ClickTarget, FoldOverrides, RenderedLine, Span } from './text.js'
+
+// The row grammar builds on the pure primitives in `./text.js` (the span/row types, cell
+// measurement, wrapping and sanitization). Re-exported here so every existing importer of
+// this module keeps working untouched.
+export {
+  cellWidth, clampRow, decorOf, duration, fitText, gutter, kfmt, mergeSpans, padText, pastTense, plain,
+  reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
+  type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
+} from './text.js'
 /**
  * A profile's argument-summary hook, as `headerSpans` consumes it: given a tool name
  * and its parsed arguments, the one-line summary the profile wants shown (or
@@ -16,265 +29,21 @@ import { markdownLines, streamingMarkdownLines } from './markdown.js'
 export type ArgSummaryHook = (name: string, args: Record<string, unknown>) => string | undefined
 
 /**
- * The profile extension a render belongs to: the session's resolved profile when the
- * controller set one, else the fallback resolution from the session's profile name
- * (unit tests and stubs build bare states).
- */
-export function profileOf(state: SessionState): ProfileExtension {
-  return state.profileExtension ?? resolveProfile({ profile: state.profile })
-}
-
-export interface Span {
-  text: string
-  color?: string
-  bg?: string
-  bold?: boolean
-  dim?: boolean
-  italic?: boolean
-  underline?: boolean
-  inverse?: boolean
-  strikethrough?: boolean
-}
-
-export type ClickTarget =
-  | { kind: 'reasoning'; id: number; expanded: boolean }
-  | { kind: 'tool'; key: string; expanded: boolean }
-  | { kind: 'turn'; id: number; expanded: boolean }
-  | { kind: 'tail' }
-
-export interface RenderedLine {
-  spans: Span[]
-  /** What a click on this row does (pi-style MouseRegion targets on thinking and tool blocks). */
-  click?: ClickTarget
-  /** Optional [start, end) cell columns where the click target is active; the whole row when absent. */
-  clickCols?: readonly [number, number]
-  /**
-   * Leading cells of decoration (the ` │    ` / ` ├─ ` gutter, a ` › ` prompt mark): mouse
-   * selection and copy skip them, so a drag over an indented block yields its text alone.
-   * A row whose whole width is decoration (a bare ` │` spacer) contributes an empty line.
-   */
-  decor?: number
-  /**
-   * True when this row is a continuation of the row above: the same logical line, wrapped
-   * to the terminal width by `wrapSpans`, not a hard break. Copying across such a pair
-   * joins them back into one line instead of inserting a newline mid-sentence.
-   */
-  softWrap?: boolean
-}
-
-export interface FoldOverrides {
-  reasoning?: ReadonlyMap<number, boolean>
-  tools?: ReadonlyMap<string, boolean>
-  /** User prompt id -> whether its agent response is shown (default true). */
-  turns?: ReadonlyMap<number, boolean>
-}
-
-// ---- terminal sanitization -------------------------------------------------------------------------------------- //
-//
-// Everything a row prints came from somewhere else: a model's answer, a tool's output, a
-// file's bytes, a session log. Any of those can carry terminal control sequences, so a row
-// is filtered before Ink ever sees it — otherwise a tool result could move the cursor,
-// recolour the screen, or (with OSC 8) draw a hyperlink that is not there.
-const ANSI_OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
-const ANSI_STRING = /\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07)/g
-const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
-const ANSI_TWO_BYTE = /\x1b[@-Z\\-_]/g
-/** C0/C1 controls that survive the sequence strips: everything except `\n` (line structure). */
-const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g
-
-/**
- * Plain terminal-safe text: CSI, OSC, DCS/APC/PM/SOS and stray two-byte escapes are removed,
- * tabs expand to two spaces (a tab would jump to the next 8-cell stop and overflow a row),
- * and the remaining C0/C1 controls are dropped. `\n` is kept — line structure belongs to the
- * wrapping layer, which splits on it.
- */
-export function sanitizeTerminalText(text: string): string {
-  if (text.length === 0) return text
-  return text
-    .replace(ANSI_OSC, '')
-    .replace(ANSI_STRING, '')
-    .replace(ANSI_CSI, '')
-    .replace(ANSI_TWO_BYTE, '')
-    .replace(/\t/g, '  ')
-    .replace(CONTROL_CHARS, '')
-}
-
-// ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
-const COMBINING_MARK = /\p{Mark}/u
-/** Code points a terminal draws as an emoji glyph (✅ ❌ ⚡ ⭐ …), two cells wide. */
-const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u
-
-/**
- * Terminal cells one code point occupies: 0 for combining marks, zero-width joiners/spaces,
- * variation selectors and controls (they attach to the glyph before them instead of taking
- * a cell of their own); 2 for CJK/fullwidth and the emoji a terminal draws double-width
- * (✅ ❌ ⚡ ⭐ …, plus ⚠ which is text-default but rendered wide); 1 otherwise.
+ * The extension a render falls back to when neither the caller nor the session named
+ * one: a profile that contributes nothing (the seam allows every hook to be absent).
  *
- * `\p{Emoji_Presentation}` is the exact set of code points that are emoji by default, so
- * box drawing, arrows and the checklist glyphs (`☐ ☑ ✓`) stay one cell — only the symbols a
- * terminal actually widens are counted as two.
+ * The core renderers do not look a profile up by name any more: resolving it here meant
+ * importing the profile registry, which imports the profiles, which import this module —
+ * a cycle. The controller resolves the profile once and hands it down (`state.
+ * profileExtension`, or the explicit `profile` argument its callers pass).
  */
-function charWidth(ch: string): number {
-  const code = ch.codePointAt(0) ?? 0
-  if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return 0
-  if (code === 0x200b || (code >= 0x200c && code <= 0x200f) || code === 0x2060 || code === 0xfeff) return 0
-  if ((code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef)) return 0
-  if (code >= 0x300 && COMBINING_MARK.test(ch)) return 0
-  if (code >= 0x231a && EMOJI_PRESENTATION.test(ch)) return 2
-  if (code === 0x26a0) return 2
-  if (code >= 0x1100 && (
-    code <= 0x115f || code === 0x2329 || code === 0x232a ||
-    (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) ||
-    (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f000 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)
-  )) return 2
-  return 1
-}
+const EMPTY_PROFILE: ProfileExtension = { id: 'core' }
 
-export function cellWidth(text: string): number {
-  let width = 0
-  for (const ch of text) width += charWidth(ch)
-  return width
-}
-
-export function fitText(text: string, width: number): string {
-  if (cellWidth(text) <= width) return text
-  let out = ''
-  let used = 0
-  for (const ch of text) {
-    const w = charWidth(ch)
-    // Zero-width code points ride along with their base glyph: a combining mark or a
-    // variation selector must not be dropped because the base filled the last cell.
-    if (w > 0 && used + w > width - 1) break
-    out += ch
-    used += w
-  }
-  return out + '…'
-}
-
-export function padText(text: string, width: number): string {
-  return text + ' '.repeat(Math.max(0, width - cellWidth(text)))
-}
-
-function sameStyle(a: Span, b: Span): boolean {
-  return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic
-    && a.underline === b.underline && a.inverse === b.inverse && a.strikethrough === b.strikethrough
-}
-
-export function mergeSpans(spans: Span[]): Span[] {
-  const out: Span[] = []
-  for (const span of spans) {
-    if (span.text.length === 0) continue
-    const last = out[out.length - 1]
-    if (last !== undefined && sameStyle(last, span)) last.text += span.text
-    else out.push({ ...span })
-  }
-  return out
-}
-
-/** Wrap styled spans to at most `width` cells. */
-export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
-  const w = Math.max(4, width)
-  const lines: Span[][] = [[]]
-  let used = 0
-  for (const span of spans) {
-    for (const ch of span.text) {
-      const cw = charWidth(ch)
-      // A zero-width code point (combining mark, variation selector, ZWJ) belongs to the
-      // glyph before it: wrapping there would put the accent on the next row by itself.
-      if (cw > 0 && used + cw > w && used > 0) { lines.push([]); used = 0 }
-      lines[lines.length - 1]!.push({ ...span, text: ch })
-      used += cw
-    }
-  }
-  // Every row after the first is a soft wrap of the same logical line: a copy that spans
-  // the break must join it back rather than turn the width into a newline.
-  return lines.map((line, index) => ({ spans: mergeSpans(line), ...(index > 0 ? { softWrap: true } : {}) }))
-}
-
-export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
-  const out: RenderedLine[] = []
-  let current: Span[] = []
-  const flush = (): void => { out.push(...wrapSpans(current, width)); current = [] }
-  for (const span of spans) {
-    const parts = span.text.split('\n')
-    parts.forEach((part, index) => {
-      if (index > 0) flush()
-      if (part.length > 0) current.push({ ...span, text: part })
-    })
-  }
-  flush()
-  return out
-}
-
-export function plain(spans: Span[]): string {
-  return spans.map(span => span.text).join('')
-}
-
-/** Cells of a decoration prefix (a gutter mark or prompt gutter), for `RenderedLine.decor`. */
-function decorOf(spans: readonly Span[]): number {
-  return cellWidth(spans.map(span => span.text).join(''))
-}
-
-/** Fit a rendered row to the terminal width, so it can never wrap into a second line. */
-export function clampRow(spans: Span[], width: number): Span[] {
-  const text = plain(spans)
-  if (cellWidth(text) <= width) return spans
-  return [{ text: fitText(text, Math.max(4, width)) }]
-}
-
-/**
- * The last gate before Ink: one row, terminal-safe, and never wider than the terminal.
- *
- * Fullscreen mode paints exactly `viewportHeight` rows, so a single row carrying a newline
- * (or a control sequence that moves the cursor) corrupts every row above it. This sanitizes
- * each span's text (`sanitizeTerminalText`, then any surviving `\r`/`\n` becomes a space) and
- * clamps the total cell width to `width`, keeping span styling intact and shrinking `decor`
- * to what actually survived.
- */
-export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
-  const limit = Math.max(1, Math.floor(width))
-  const spans: Span[] = []
-  let used = 0
-  let truncated = false
-  for (const span of row.spans) {
-    const text = sanitizeTerminalText(span.text).replace(/[\r\n]/g, ' ')
-    if (text.length === 0) continue
-    let kept = ''
-    for (const ch of text) {
-      const cw = charWidth(ch)
-      if (cw > 0 && used + cw > limit) { truncated = true; break }
-      kept += ch
-      used += cw
-    }
-    if (kept.length > 0) spans.push({ ...span, text: kept })
-    if (truncated) break
-  }
-  const merged = mergeSpans(spans)
-  const decor = row.decor === undefined ? undefined : Math.min(row.decor, cellWidth(plain(merged)))
-  return {
-    ...row,
-    spans: merged,
-    ...(decor === undefined ? {} : { decor }),
-  }
-}
-
-
-/** Body beside *mark* on its first line and *rest* on the others (freehand's gutter); body wraps inside. */
-export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[]): RenderedLine[] {
-  const markText = plain(mark)
-  const restSpans = rest ?? [{ text: ' '.repeat(cellWidth(markText)) }]
-  const bodyWidth = Math.max(10, width - cellWidth(markText))
-  const wrapped = wrapParagraphs(body, bodyWidth)
-  const markWidth = cellWidth(markText)
-  const restWidth = cellWidth(plain(restSpans))
-  return wrapped.map((line, index) => ({
-    spans: mergeSpans([...(index === 0 ? mark : restSpans).map(s => ({ ...s })), ...line.spans]),
-    decor: index === 0 ? markWidth : restWidth,
-    // The gutter only changes the mark; a wrapped row is still the same logical line.
-    ...(line.softWrap === true ? { softWrap: true } : {}),
-  }))
+/** The profile a render belongs to: the explicit argument, the session's, or the empty one. */
+function activeProfileOf(state: SessionState, profile?: ProfileExtension): ProfileExtension {
+  // `SessionState` is generic over the profile extension (`src/core/session.ts` types it as
+  // `unknown` so the session types stay free of the profile seam): narrow it here once.
+  return profile ?? (state.profileExtension as ProfileExtension | undefined) ?? EMPTY_PROFILE
 }
 
 // ---- Markdown (CommonMark/GFM, see markdown.ts) ---------------------------------------------------------------- //
@@ -283,78 +52,6 @@ export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[])
 // grammar (marked plus our gutters, code frames and tables) stay separate concerns. These
 // re-exports keep every existing importer working.
 export { inlineSpans, markdownLines } from './markdown.js'
-
-// ---- freehand's text helpers ------------------------------------------------------------------------------------ //
-const IRREGULAR: Record<string, string> = {
-  being: 'was', beginning: 'began', breaking: 'broke', bringing: 'brought', building: 'built',
-  buying: 'bought', catching: 'caught', choosing: 'chose', coming: 'came', cutting: 'cut',
-  dealing: 'dealt', digging: 'dug', doing: 'did', drawing: 'drew', feeling: 'felt', finding: 'found',
-  getting: 'got', giving: 'gave', going: 'went', having: 'had', hitting: 'hit', holding: 'held',
-  keeping: 'kept', knowing: 'knew', laying: 'laid', leading: 'led', leaving: 'left', letting: 'let',
-  losing: 'lost', making: 'made', meaning: 'meant', meeting: 'met', paying: 'paid', putting: 'put',
-  reading: 'read', running: 'ran', saying: 'said', seeing: 'saw', seeking: 'sought', selling: 'sold',
-  sending: 'sent', setting: 'set', shooting: 'shot', showing: 'showed', sitting: 'sat',
-  speaking: 'spoke', spending: 'spent', splitting: 'split', standing: 'stood', sticking: 'stuck',
-  taking: 'took', teaching: 'taught', telling: 'told', thinking: 'thought', understanding: 'understood',
-  winning: 'won', writing: 'wrote',
-}
-const NOT_VERBS = new Set(['anything', 'billing', 'ceiling', 'evening', 'everything', 'morning', 'nothing', 'pricing', 'something', 'spring', 'string', 'thing', 'things'])
-
-/** "Clarifying the task" -> "Clarified the task" (freehand's past_tense). */
-export function pastTense(title: string): string {
-  const words = title.split(' ')
-  const past = (word: string): string | undefined => {
-    const low = word.toLowerCase()
-    if (!low.endsWith('ing') || low.length < 5 || !/^[a-z]+$/.test(low) || NOT_VERBS.has(low)) return undefined
-    let done: string | undefined
-    for (const prefix of ['', 're', 'un', 'over', 'out', 'mis', 'under']) {
-      if (low.startsWith(prefix)) {
-        const stem = low.slice(prefix.length)
-        if (IRREGULAR[stem] !== undefined) { done = prefix + IRREGULAR[stem]; break }
-      }
-    }
-    if (done === undefined) {
-      const stem = low.slice(0, -3)
-      done = stem.endsWith('y') && !'aeiou'.includes(stem.at(-2) ?? '') ? `${stem.slice(0, -1)}ied` : stem.endsWith('e') ? `${stem}d` : `${stem}ed`
-    }
-    return word[0] === word[0]?.toUpperCase() ? done.charAt(0).toUpperCase() + done.slice(1) : done
-  }
-  const first = words.length > 0 ? past(words[0] ?? '') : undefined
-  if (first === undefined) return title
-  words[0] = first
-  for (let i = 1; i < words.length - 1; i++) {
-    if ((words[i] === 'and' || words[i] === 'or') && past(words[i + 1] ?? '') !== undefined) words[i + 1] = past(words[i + 1] ?? '') ?? words[i + 1] ?? ''
-  }
-  return words.join(' ')
-}
-
-export function kfmt(n: number): string {
-  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(Math.trunc(n))
-}
-
-export function duration(seconds: number): string {
-  const s = Math.trunc(seconds)
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.trunc(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.trunc(s / 3600)}h ${String(Math.trunc(s % 3600 / 60)).padStart(2, '0')}m`
-}
-
-export function shortPath(path: string, home: string = process.env.HOME ?? ''): string {
-  if (home.length > 0 && (path === home || path.startsWith(`${home}/`))) return `~${path.slice(home.length)}`
-  return path
-}
-
-/** Extract the reasoning step's title the way freehand does: "**Title**" or the first line. */
-export function reasoningTitle(text: string): { title: string; body: string } {
-  const match = /^\s*\*\*(.+?)\*\*\s*/s.exec(text)
-  // The label lands on the one-line activity row, so every whitespace run (a multi-line
-  // `**…\n…**` heading included) collapses to a single space.
-  if (match !== null) return { title: (match[1] ?? '').replace(/\s+/g, ' ').trim(), body: text.slice(match[0].length).trim() }
-  const trimmed = text.trim()
-  if (trimmed.length === 0) return { title: '', body: '' }
-  const first = trimmed.split('\n')[0] ?? ''
-  const rest = trimmed.slice(first.length).trim()
-  // dsh reasoning has no bold title: the first line is the label, the whole text is what expands under it.
-  return { title: first.slice(0, 100).replace(/\s+/g, ' ').trim(), body: rest.length > 0 ? rest : trimmed }
-}
 
 // ---- bash runs: freehand's command kinds and summary line -------------------------------------------------------- //
 const KINDS: Record<string, [string, string, string, string]> = {
@@ -421,19 +118,9 @@ export function toolSummarySpans(names: string[], active: boolean): Span[] {
 }
 
 // ---- log items ---------------------------------------------------------------------------------------------------- //
-export interface LogContext {
-  width: number
-  thinking: 'titles' | 'full' | 'off'
-  expanded: boolean
-  palette: Palette
-  /** The active profile extension: owns lanes, custom items and tool summaries. */
-  profile?: ProfileExtension
-  /**
-   * The active profile's own per-session state (DST's plan mode, goal, todos and live
-   * subagent lanes). Passed through untouched: the core has no idea what is in it.
-   */
-  profileState?: unknown
-}
+// The render context is declared by the profile seam (`src/profiles/types.ts`) because a
+// profile's renderers take it as their argument; re-exported here for existing importers.
+export type { LogContext } from '../profiles/types.js'
 
 function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: Palette): RenderedLine[] {
   const beside: Span[][] = [
@@ -920,7 +607,7 @@ function toolGroupStart(items: Item[], index: number, profile?: ProfileExtension
  *   steps, output and meta keep changing until it settles.
  */
 export function mutableTailStart(state: SessionState, profile?: ProfileExtension): number {
-  const activeProfile = profile ?? profileOf(state)
+  const activeProfile = activeProfileOf(state, profile)
   const items = state.items
   const answered = new Set<string>()
   for (const item of items) if (item.kind === 'tool-result') answered.add(item.callId)
@@ -1231,7 +918,7 @@ export function buildLogLinesSplit(
   cache?: LogRenderCache,
   profile?: ProfileExtension,
 ): LogRender {
-  const activeProfile = profile ?? profileOf(state)
+  const activeProfile = activeProfileOf(state, profile)
   const w = Math.max(24, width)
   const ctx: LogContext = {
     width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,

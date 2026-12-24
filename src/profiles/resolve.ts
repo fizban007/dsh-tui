@@ -7,6 +7,7 @@
  * last resort only when neither capability nor rows are known (e.g. a stock SDK
  * server with no `--dump-config` rows).
  */
+import type { SessionState } from '../core/session.js'
 import type { DshRow } from '../types.js'
 import { dstProfile } from './dst/index.js'
 import { flareProfile } from './flare/index.js'
@@ -39,4 +40,16 @@ export function resolveProfile(input: ResolveProfileInput = {}): ProfileExtensio
     return dstProfile
   }
   return profile === 'flare' ? flareProfile : dstProfile
+}
+
+/**
+ * The profile extension a render belongs to: the session's resolved profile when the
+ * controller set one, else the fallback resolution from the session's profile name
+ * (unit tests and stubs build bare states).
+ *
+ * Lives here, not in the core renderer: the core resolves no profile by name, so it does
+ * not import this registry (which imports the profiles, which import the renderer).
+ */
+export function profileOf(state: SessionState): ProfileExtension {
+  return (state.profileExtension as ProfileExtension | undefined) ?? resolveProfile({ profile: state.profile })
 }

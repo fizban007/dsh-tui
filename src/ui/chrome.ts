@@ -2,12 +2,23 @@
 import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
 import type { FileCandidate } from '../core/files.js'
 import {
-  cellWidth, clampRow, duration, fitText, kfmt, padText, plain, profileOf, reasoningTitle, wrapParagraphs,
+  cellWidth, clampRow, duration, fitText, kfmt, padText, plain, reasoningTitle, wrapParagraphs,
   type RenderedLine, type Span,
-} from './lines.js'
+} from './text.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
-import type { Item, SessionState } from './controller.js'
+import type { Item, SessionState } from '../core/session.js'
 import type { ProfileExtension } from '../profiles/types.js'
+
+/**
+ * The extension a render falls back to when neither the caller nor the session named
+ * one (see `src/ui/lines.ts`): the chrome never resolves a profile by name, so it does
+ * not import the profile registry.
+ */
+const EMPTY_PROFILE: ProfileExtension = { id: 'core' }
+
+// The profile seam declares its own activity-line shape (`ActivityStatus`); re-exported
+// here so core callers keep importing it from the chrome module they already use.
+export type { ActivityStatus } from '../profiles/types.js'
 
 /** The core shortcut grid. A profile may replace entries (`shortcutOverrides`) or add rows. */
 export const SHORTCUTS: Array<[string, string]> = [
@@ -119,7 +130,7 @@ export function activityLines(
   nowMs: number,
   profile?: ProfileExtension,
 ): RenderedLine[] {
-  const activeProfile = profile ?? profileOf(state)
+  const activeProfile = profile ?? (state.profileExtension as ProfileExtension | undefined) ?? EMPTY_PROFILE
   const mainBusy = busyState(state)
   const tool = mainBusy ? runningTool(state) : undefined
   // A profile may have its own busy state (e.g. a side question running while the main
