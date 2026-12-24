@@ -227,7 +227,10 @@ describe('inline mode (audit B8)', () => {
     }
     stub.forkSession = async (name?: string) => {
       forked.push(name)
-      return { sessionId: 'child-1', title: 'my branch', turns: 0, hiddenTurns: 0, replayed: false }
+      return {
+        sessionId: 'child-1', title: 'my branch', from: 'parent-0', forkTitle: 'my branch',
+        turns: 0, hiddenTurns: 0, replayed: false,
+      }
     }
     stub.addNotice = (text, style) => { notices.push([text, style]) }
     const stdin = fakeStdin()
@@ -248,8 +251,34 @@ describe('inline mode (audit B8)', () => {
     expect(forked).toEqual(['my branch'])
     app.unmount()
     await tick()
-    // The footer flashes the fork's title (the live frame is painted at unmount here).
-    expect(stdout.text()).toContain('Forked to my branch')
+    // The footer always names the child id — the inherited transcript makes the title
+    // useless as a marker — and adds the title only when the fork itself set one.
+    expect(stdout.text()).toContain('Forked to child-1 · my branch')
+
+    // A bare `/fork` names the child id alone: the child inherits the parent's title, so
+    // printing it would read exactly like `Resumed <title>`.
+    stub.forkSession = async () => ({
+      sessionId: 'child-2', title: 'This is my repo of', from: 'parent-0',
+      turns: 0, hiddenTurns: 0, replayed: false,
+    })
+    const unnamedStdin = fakeStdin()
+    const unnamedOut = new Capture()
+    const unnamed = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: unnamedOut as unknown as NodeJS.WritableStream,
+      stdin: unnamedStdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    unnamedStdin.write('/fork')
+    await tick()
+    unnamedStdin.write('\r')
+    await tick()
+    unnamed.unmount()
+    await tick()
+    expect(unnamedOut.text()).toContain('Forked to child-2')
+    expect(unnamedOut.text()).not.toContain('This is my repo of')
 
     // A failing fork is reported as an error notice, not swallowed.
     stub.forkSession = async () => { throw new Error('fork point 9 is not an event of session s') }
@@ -306,7 +335,8 @@ describe('inline mode (audit B8)', () => {
     expect(rewound).toEqual([1])
     app.unmount()
     await tick()
-    expect(stdout.text()).toContain('Rewound 1 turn to rewound branch')
+    // The child id leads (the replayed log and inherited title look unchanged).
+    expect(stdout.text()).toContain('Rewound 1 turn to child-1 · rewound branch')
 
     // An explicit count is passed through.
     const third = fakeStdin()

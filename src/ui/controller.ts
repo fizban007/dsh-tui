@@ -60,6 +60,15 @@ function sameRoute(left: ModelRoute, right: ModelRoute): boolean {
     && (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null)
 }
 
+/**
+ * The first eight characters of a session id, the form notices and flashes use to name
+ * a session (`/new`, `/fork`, `/rewind`). A fork's child id is the only thing that tells
+ * it apart from the parent — the two share a transcript and usually a title.
+ */
+function shortSessionId(sessionId: string): string {
+  return sessionId.slice(0, 8)
+}
+
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
   const lines: string[] = []
@@ -235,6 +244,14 @@ export interface ResumeInfo {
   turns: number
   hiddenTurns: number
   replayed: boolean
+}
+
+/** What `/fork [name]` did: the forked session now active and the session it came from. */
+export interface ForkInfo extends ResumeInfo {
+  /** The session the fork was taken from (closed, but left intact on disk). */
+  from: string
+  /** The title the fork itself set (`/fork <name>`); absent when the child only inherited one. */
+  forkTitle?: string
 }
 
 /** What `/rewind [n]` did: the forked session now active and the boundary it restored. */
@@ -850,7 +867,7 @@ export class SessionController {
     })
     await this.reapplyRoute(sessionId, selection)
     this.set({ items: [this.bannerItem()] })
-    this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
+    this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
     void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
   }
@@ -1130,7 +1147,7 @@ export class SessionController {
    * handle; the child is then picked up through the ordinary `resumeSession` flow, so
    * the transcript, directory, route and preset are the fork's own.
    */
-  async forkSession(name?: string): Promise<ResumeInfo> {
+  async forkSession(name?: string): Promise<ForkInfo> {
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
@@ -1138,14 +1155,26 @@ export class SessionController {
     if (!this.state.bridgeMethods.includes('session/fork')) {
       throw new Error('fork needs the sessionData service in this profile')
     }
+    const from = this.state.sessionId
     const title = typeof name === 'string' ? name.trim() : ''
     const result = await this.connection.client.request('session/fork', {
-      sessionId: this.state.sessionId,
+      sessionId: from,
       ...(title.length > 0 ? { name: title } : {}),
-    }) as { sessionId?: unknown }
+    }) as { sessionId?: unknown; title?: unknown }
     const childId = typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
-    return await this.resumeSession(childId)
+    // The bridge reports a title only when it wrote the fork's own `session/title`; a
+    // child forked without a name inherits the parent's, which is not a fork marker.
+    const forkTitle = typeof result?.title === 'string' && result.title.length > 0 ? result.title : undefined
+    const info = await this.resumeSession(childId)
+    // `resumeSession` replaces the transcript with the child's (identical) log, so without
+    // this line a fork would be invisible: the only lasting sign is this notice naming
+    // both ids.
+    this.addNotice(
+      `Forked ${shortSessionId(childId)} from ${shortSessionId(from)}${forkTitle === undefined ? '' : ` · ${forkTitle}`}`,
+      'dim',
+    )
+    return { ...info, from, ...(forkTitle === undefined ? {} : { forkTitle }) }
   }
 
   /**
@@ -1200,6 +1229,13 @@ export class SessionController {
       if (entry.turn <= target) saveCheckpoint({ ...entry, sessionId: childId })
     }
     this.turnCount = Math.min(this.turnCount, target)
+    // Same reason `/fork` gets one: the child's replayed log looks exactly like the one
+    // that was there, so the notice naming both ids is the only lasting sign of the move.
+    const turns = n === 1 ? '1 turn' : `${n} turns`
+    this.addNotice(
+      `Rewound ${turns} to ${shortSessionId(childId)} from ${shortSessionId(from)} · turn ${target}`,
+      'dim',
+    )
     if (!restored.ok) {
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }

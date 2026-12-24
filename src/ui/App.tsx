@@ -543,7 +543,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       case '/fork': {
         try {
           const info = await controller.forkSession(args)
-          showFlash(info.title.length > 0 ? `Forked to ${info.title}` : `Forked to ${info.sessionId.slice(0, 8)}`, 3)
+          // Always name the child id: the fork inherits the parent's transcript and
+          // usually its title, so `Forked to <title>` alone reads like `Resumed …`.
+          // A title is mentioned only when the fork itself set one (`/fork <name>`).
+          const id = info.sessionId.slice(0, 8)
+          showFlash(info.forkTitle === undefined ? `Forked to ${id}` : `Forked to ${id} · ${info.forkTitle}`, 3)
         } catch (error) {
           controller.addNotice(`fork failed: ${typeError(error)}`, 'err')
         }
@@ -557,7 +561,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         }
         try {
           const info = await controller.rewindSession(count)
-          const label = info.title.length > 0 ? info.title : info.sessionId.slice(0, 8)
+          // The child id first, like `/fork`: the replayed log and the inherited title
+          // are identical to what was there before the rewind.
+          const id = info.sessionId.slice(0, 8)
+          const label = info.title.length > 0 ? `${id} · ${info.title}` : id
           const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
           showFlash(`Rewound ${turns} to ${label}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
         } catch (error) {

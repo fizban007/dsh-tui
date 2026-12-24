@@ -1108,7 +1108,8 @@ describe('SessionController', () => {
     const parent = controller.getSnapshot().sessionId
     const info = await controller.forkSession('branch name')
     expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, name: 'branch name' }])
-    expect(info).toMatchObject({ sessionId: 'child-session', title: 'branch name', turns: 1, replayed: true })
+    // `forkTitle` is the title the fork itself set; `from` names the session left behind.
+    expect(info).toMatchObject({ sessionId: 'child-session', title: 'branch name', from: parent, forkTitle: 'branch name', turns: 1, replayed: true })
     // The child goes through the ordinary resume flow: resume the new id, close the parent.
     expect(calls.find(call => call[0] === 'session/resume')).toEqual(['session/resume', { sessionId: 'child-session' }])
     expect(calls.find(call => call[0] === 'session/close')).toEqual(['session/close', { sessionId: parent }])
@@ -1116,7 +1117,12 @@ describe('SessionController', () => {
     expect(state.sessionId).toBe('child-session')
     expect(state.title).toBe('branch name')
     expect(state.cwd).toBe('/work')
-    expect(state.items.map(item => item.kind)).toEqual(['banner', 'user', 'turn-end'])
+    // The replayed log is identical to the parent's, so the fork's only lasting sign is
+    // the notice appended after it, naming both short ids (and the title the fork set).
+    expect(state.items.map(item => item.kind)).toEqual(['banner', 'user', 'turn-end', 'notice'])
+    const notice = state.items[state.items.length - 1]
+    expect(notice).toMatchObject({ kind: 'notice', style: 'dim' })
+    expect((notice as { text?: string }).text).toBe(`Forked child-se from ${parent.slice(0, 8)} · branch name`)
 
     // A blank name is not sent at all.
     const bare = fakeConnection({
@@ -1127,10 +1133,17 @@ describe('SessionController', () => {
     ;(bare.connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['session/set-config', 'session/history', 'session/fork'] } }
     const second = new SessionController(bare.connection)
     const secondParent = second.getSnapshot().sessionId
-    await second.forkSession('   ')
+    const bareInfo = await second.forkSession('   ')
     const forkCall = bare.calls.find(call => call[0] === 'session/fork')
     expect(forkCall?.[1]).toEqual({ sessionId: secondParent })
     expect((forkCall?.[1] as { name?: string }).name).toBeUndefined()
+    // A child forked without a name inherits the parent's title, which is not a fork
+    // marker: `forkTitle` stays absent and the notice names the ids only.
+    expect(bareInfo.forkTitle).toBeUndefined()
+    expect(bareInfo.from).toBe(secondParent)
+    const bareItems = second.getSnapshot().items
+    expect(bareItems[bareItems.length - 1]).toMatchObject({ kind: 'notice', style: 'dim' })
+    expect((bareItems[bareItems.length - 1] as { text?: string }).text).toBe(`Forked child-2 from ${secondParent.slice(0, 8)}`)
     void notify
   })
 
@@ -1280,6 +1293,16 @@ describe('SessionController', () => {
       // The child inherits the checkpoints at or before the restored boundary, but not
       // the pre-rewind one, so it can keep rewinding.
       expect(loadCheckpoints('child-rewind').map(entry => entry.turn)).toEqual([1])
+      // The replayed log is what was there before, so the rewind's lasting sign is a dim
+      // notice naming both short ids and the turn restored.
+      const rewindNotices = controller.getSnapshot().items
+        .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+      expect(rewindNotices).toContainEqual({
+        id: expect.any(Number),
+        kind: 'notice',
+        style: 'dim',
+        text: `Rewound 1 turn to child-re from ${parent.slice(0, 8)} · turn 1`,
+      })
       void request
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
@@ -1409,6 +1432,8 @@ describe('SessionController', () => {
         .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
         .map(item => item.text)
       expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
+      // The move itself is still noted, before the tree error.
+      expect(notices).toContain(`Rewound 1 turn to child-no from ${parent.slice(0, 8)} · turn 1`)
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
