@@ -4,7 +4,7 @@ export type ThemeName = 'dark' | 'light'
 export interface Palette {
   accent: string; text: string; dim: string; rule: string; ok: string; err: string; warn: string
   code: string; shell: string; str: string; num: string
-  add_bg: string; del_bg: string; add: string; del: string; band: string
+  add_bg: string; del_bg: string; add_word_bg: string; del_word_bg: string; add: string; del: string; band: string
   s1: string; s2: string; s3: string; s4: string; s5: string; s6: string; s7: string; s8: string
 }
 
@@ -18,12 +18,14 @@ export const PALETTES: Record<ThemeName, Palette> = {
   dark: spectrumPalette({
     accent: '#A48BFF', text: '#F5F5F2', dim: '#9C9CA1', rule: '#55555C', ok: '#5CC98B',
     err: '#FF6B6B', warn: '#F2B84B', code: '#8FB6FF', shell: '#FF4D8D', str: '#9AD9AE', num: '#EDC27A',
-    add_bg: '#14361F', del_bg: '#451A20', add: '#7EE2A8', del: '#FFA8B4', band: '#26262B',
+    add_bg: '#14361F', del_bg: '#451A20', add_word_bg: '#235C36', del_word_bg: '#732A35',
+    add: '#7EE2A8', del: '#FFA8B4', band: '#26262B',
   }, '#FFC42E #FF8A2A #FF4A4A #FF4D8D #D43DD0 #7A4DFF #3A78FF #22C3F3'),
   light: spectrumPalette({
     accent: '#6B3FF2', text: '#0B0B0C', dim: '#66666B', rule: '#B4B4AE', ok: '#1A7F37',
     err: '#CF222E', warn: '#8F5F00', code: '#2A5FD1', shell: '#D92A5E', str: '#22723F', num: '#8A5300',
-    add_bg: '#DCF3E0', del_bg: '#FBE2E0', add: '#1A7F37', del: '#CF222E', band: '#E9E9E4',
+    add_bg: '#DCF3E0', del_bg: '#FBE2E0', add_word_bg: '#AEE5BA', del_word_bg: '#F4B8B4',
+    add: '#1A7F37', del: '#CF222E', band: '#E9E9E4',
   }, '#D49400 #E86A0C #EC3B3B #EC3A7C #C232BE #6B3FF2 #2F6BF0 #0FA3D6'),
 }
 

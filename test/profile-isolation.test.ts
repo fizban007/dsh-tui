@@ -316,6 +316,7 @@ describe('core isolation: the core never knows Flare', () => {
     'ui/search.ts',
     'ui/markdown.ts',
     'ui/highlight.ts',
+    'ui/diff.ts',
     'core/commands.ts',
     'core/tools.ts',
     'core/bridge-contract.ts',

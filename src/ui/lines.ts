@@ -7,6 +7,7 @@ import type { Item, SessionState, ShellItem, WorkerProgress } from '../core/sess
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
 import type { LogContext, ProfileExtension, ToolEntry } from '../profiles/types.js'
 import { markdownLines, streamingMarkdownLines } from './markdown.js'
+import { pairDiffBlock, renderDiffTextSpans, renderUnifiedDiff, type DiffSegment } from './diff.js'
 
 import {
   cellWidth, clampRow, decorOf, duration, fitText, graphemeWidth, gutter, kfmt, mergeSpans, padText, pastTense, plain,
@@ -212,22 +213,65 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
     out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: cellWidth(INDENT) })
     const cap = expanded ? 400 : 24
     const diffRoom = Math.max(8, width - cellWidth(INDENT) - 2)
-    for (const line of diff.slice(0, cap)) {
+    const rows = diff.slice(0, cap)
+    // Intra-line word emphasis: each contiguous run of removed lines followed by added lines
+    // is paired, so a rename inside a line lights only the words that changed. Runs that do
+    // not pair meaningfully keep the whole-line tint.
+    const delSegments = new Map<number, DiffSegment[]>()
+    const addSegments = new Map<number, DiffSegment[]>()
+    let scan = 0
+    while (scan < rows.length) {
+      if (rows[scan]?.type !== 'del') {
+        scan += 1
+        continue
+      }
+      const delStart = scan
+      const deletes: string[] = []
+      while (scan < rows.length && rows[scan]?.type === 'del') {
+        deletes.push(rows[scan]?.text ?? '')
+        scan += 1
+      }
+      const addStart = scan
+      const adds: string[] = []
+      while (scan < rows.length && rows[scan]?.type === 'add') {
+        adds.push(rows[scan]?.text ?? '')
+        scan += 1
+      }
+      const paired = pairDiffBlock(deletes, adds)
+      for (const [at, segments] of paired.delSegments) delSegments.set(delStart + at, segments)
+      for (const [at, segments] of paired.addSegments) addSegments.set(addStart + at, segments)
+    }
+    for (let at = 0; at < rows.length; at += 1) {
+      const line = rows[at]
+      if (line === undefined) continue
       const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
       const bg = line.type === 'add' ? 'add_bg' : line.type === 'del' ? 'del_bg' : undefined
       const color = line.type === 'add' ? 'add' : line.type === 'del' ? 'del' : undefined
+      if (bg !== undefined && color !== undefined) {
+        // Added/removed body: the shared word-diff renderer clamps to the room left and
+        // neutralizes every control sequence, then the row pads with the plain line tint.
+        const kind = line.type === 'add' ? 'add' : 'del'
+        const body = renderDiffTextSpans(line.text, kind, kind === 'add' ? addSegments.get(at) : delSegments.get(at), diffRoom)
+        const used = cellWidth(INDENT) + 2 + body.width
+        const spans: Span[] = [
+          { text: INDENT, color: 'rule', bg },
+          { text: sign, color, bold: true, bg },
+          { text: ' ', bg },
+          ...body.spans,
+        ]
+        if (used < width) spans.push({ text: ' '.repeat(width - used), bg })
+        out.push({ spans, decor: cellWidth(INDENT) })
+        continue
+      }
       // One long source line would otherwise widen the row past the terminal: clamp it the
       // way `unifiedDiffLines` does, and neutralize any escape it carries.
       const shown = fitText(sanitizeTerminalText(line.text), diffRoom)
-      const text = `${sign} ${shown}`
-      const used = cellWidth(INDENT) + cellWidth(text)
       const spans: Span[] = [
-        { text: INDENT, color: 'rule', ...(bg === undefined ? {} : { bg }) },
-        { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
-        { text: ' ', ...(bg === undefined ? {} : { bg }) },
-        { text: shown, ...(color === undefined ? { dim: true } : { color }), ...(bg === undefined ? {} : { bg }) },
+        { text: INDENT, color: 'rule' },
+        { text: sign, color: 'dim', bold: true },
+        { text: ' ' },
+        { text: shown, dim: true },
       ]
-      if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
       out.push({ spans, decor: cellWidth(INDENT) })
     }
   }
@@ -235,36 +279,10 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
 }
 
 export function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): RenderedLine[] {
-  const out: RenderedLine[] = []
-  for (const raw of diff.split('\n')) {
-    const add = raw.startsWith('+') && !raw.startsWith('+++')
-    const del = raw.startsWith('-') && !raw.startsWith('---')
-    const header = raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('diff ') || raw.startsWith('index ')
-    const hunk = raw.startsWith('@@')
-    const truncated = raw.startsWith('... [truncated')
-    const sign = add ? '+' : del ? '-' : ' '
-    const bg = add ? 'add_bg' : del ? 'del_bg' : undefined
-    const color = add ? 'add' : del ? 'del' : hunk ? 'accent' : undefined
-    const display = add || del ? raw.slice(1) : raw
-    const max = Math.max(8, width - cellWidth(INDENT) - 2)
-    const shown = fitText(display, max)
-    const spans: Span[] = [
-      { text: INDENT, color: 'rule', ...(bg === undefined ? {} : { bg }) },
-      { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
-      { text: ' ', ...(bg === undefined ? {} : { bg }) },
-      {
-        text: shown,
-        ...(color === undefined ? { dim: true } : { color }),
-        ...(header || hunk || truncated ? { dim: true } : {}),
-        ...(truncated ? { italic: true } : {}),
-        ...(bg === undefined ? {} : { bg }),
-      },
-    ]
-    const used = cellWidth(INDENT) + 2 + cellWidth(shown)
-    if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
-    out.push({ spans, decor: cellWidth(INDENT), ...(target === undefined ? {} : { click: target }) })
-  }
-  return out
+  return renderUnifiedDiff(diff, width, {
+    indent: INDENT,
+    ...(target === undefined ? {} : { target }),
+  })
 }
 
 function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
