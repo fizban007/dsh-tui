@@ -32,6 +32,15 @@ const WIDTH_CASES: Array<[string, number]> = [
   ['a👨‍👩‍👧‍👦', 3],
   ['a👍🏽', 3],
   ['a⚠️', 3],
+  // Indic text: spacing marks (`\p{Mc}` — Devanagari `ा ि ी ः`) are drawn in a cell of their
+  // own, so a cluster is its base plus each trailing spacing mark (`हि` is 2, not 1).
+  ['हिन्दी में परीक्षण', 12],
+  ['हि', 2],
+  ['न्दी', 2],
+  ['री', 2],
+  ['क्ष', 1],
+  ['में', 1],
+  ['ा', 1],
 ]
 
 const CLUSTERS = ['1️⃣', '#️⃣', '❤️', '✔️', '☀️', '▶️', '👨‍👩‍👧‍👦', '🇺🇸', '👍🏽', '⚠', '⚠️', '☐', '☑', '✓'] as const
@@ -71,6 +80,31 @@ describe('grapheme cluster widths (Ink parity)', () => {
     expect(graphemeWidth('🇺🇸')).toBe(2)
     expect(graphemeWidth('👨‍👩‍👧‍👦')).toBe(2)
     expect(graphemeWidth('👍🏽')).toBe(2)
+  })
+
+  it('counts Indic spacing marks like string-width, so Hindi rows do not overflow', () => {
+    // `\p{Mc}` (Devanagari ा ि ी ः …) is a *spacing* mark: a terminal draws it in its own
+    // cell, and Ink's `string-width` adds the East Asian Width of every trailing spacing
+    // mark. Zeroing them (the old `/\p{Mark}/u`) undercounted Hindi text and let a row it
+    // measured as 9 cells arrive at Ink as 12 — overflowing the terminal.
+    expect(cellWidth('हिन्दी में परीक्षण')).toBe(12)
+    expect(graphemeWidth('हि')).toBe(2)
+    expect(graphemeWidth('न्दी')).toBe(2)
+    expect(graphemeWidth('री')).toBe(2)
+    expect(graphemeWidth('क्ष')).toBe(1)
+    expect(graphemeWidth('में')).toBe(1)
+    // A spacing mark on its own is visible (1 cell); a nonspacing one still takes none.
+    expect(graphemeWidth('ा')).toBe(1)
+    expect(graphemeWidth('\u0301')).toBe(0)
+
+    // The phrase fits a 12-cell row untouched and at 11 cells the row stays inside its limit.
+    expect(rowText('हिन्दी में परीक्षण', 12)).toEqual({ text: 'हिन्दी में परीक्षण', width: 12 })
+    expect(rowText('हिन्दी में परीक्षण', 11).width).toBeLessThanOrEqual(11)
+    // A mixed Latin + Hindi row measures additively and never exceeds its limit either.
+    expect(cellWidth('abc हिन्दी')).toBe(8)
+    for (const limit of [4, 6, 8, 10]) {
+      expect(rowText('abc हिन्दी', limit).width, `limit ${limit}`).toBeLessThanOrEqual(limit)
+    }
   })
 })
 

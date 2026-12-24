@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { configOverridesFromFlags, extractResume, main } from '../src/cli.js'
+import { configOverridesFromFlags, extractResume, main, parseCliArgs } from '../src/cli.js'
 
 describe('--resume argument parsing', () => {
   it('treats a bare --resume as a picker request', () => {
@@ -108,5 +108,67 @@ describe('CLI help', () => {
     } finally {
       log.mockRestore()
     }
+  })
+})
+
+describe('raw prompt and trailing flags', () => {
+  /** The prompt `main` would send: everything after the `raw` subcommand, joined. */
+  const promptOf = (positionals: string[]): string => positionals.slice(1).join(' ')
+
+  it('parses a known flag after the raw prompt and keeps the prompt text', () => {
+    // A scripted invocation: `--json` after the prompt is our flag, not a word of the prompt.
+    const parsed = parseCliArgs(['raw', 'hi', '--json'])
+    expect(parsed.values.json).toBe(true)
+    expect(parsed.positionals).toEqual(['raw', 'hi'])
+    expect(promptOf(parsed.positionals)).toBe('hi')
+  })
+
+  it('parses --yes after a quoted prompt', () => {
+    const parsed = parseCliArgs(['raw', 'fix it', '--yes'])
+    expect(parsed.values.yes).toBe(true)
+    expect(parsed.positionals).toEqual(['raw', 'fix it'])
+    expect(promptOf(parsed.positionals)).toBe('fix it')
+  })
+
+  it('parses a value flag after the raw prompt and takes its value', () => {
+    const parsed = parseCliArgs(['raw', 'hi', '--cwd', '/work'])
+    expect(parsed.values.cwd).toBe('/work')
+    expect(parsed.positionals).toEqual(['raw', 'hi'])
+    expect(promptOf(parsed.positionals)).toBe('hi')
+  })
+
+  it('keeps a flag-shaped word in a raw prompt literal', () => {
+    // `--resume` here is the word the prompt asks about: no resume id, no picker, and the
+    // whole sentence reaches the prompt.
+    const parsed = parseCliArgs(['raw', 'explain', 'the', '--resume', 'flag'])
+    expect(parsed.positionals).toEqual(['raw', 'explain', 'the', '--resume', 'flag'])
+    expect(promptOf(parsed.positionals)).toBe('explain the --resume flag')
+    expect(parsed.resume.resumeId).toBeUndefined()
+    expect(parsed.resume.resumePicker).toBe(false)
+    // The same with the subcommand's own options in front of the prompt.
+    const withFlag = parseCliArgs(['raw', '--json', 'explain', '--resume', 'flag'])
+    expect(withFlag.values.json).toBe(true)
+    expect(promptOf(withFlag.positionals)).toBe('explain --resume flag')
+    expect(withFlag.resume.resumePicker).toBe(false)
+  })
+
+  it('treats everything after the -- sentinel as literal prompt text', () => {
+    const parsed = parseCliArgs(['raw', '--', 'hi', '--json'])
+    expect(parsed.values.json).toBe(false)
+    expect(parsed.positionals).toEqual(['raw', 'hi', '--json'])
+    expect(promptOf(parsed.positionals)).toBe('hi --json')
+  })
+
+  it('keeps the resume picker and the raw subcommand together for --resume raw hi', () => {
+    const parsed = parseCliArgs(['--resume', 'raw', 'hi'])
+    expect(parsed.resume.resumePicker).toBe(true)
+    expect(parsed.resume.resumeId).toBeUndefined()
+    expect(parsed.positionals).toEqual(['raw', 'hi'])
+    expect(promptOf(parsed.positionals)).toBe('hi')
+    // And with a trailing flag the picker still parses the flag.
+    const withFlag = parseCliArgs(['--resume', 'raw', 'hi', '--json'])
+    expect(withFlag.resume.resumePicker).toBe(true)
+    expect(withFlag.values.json).toBe(true)
+    expect(promptOf(withFlag.positionals)).toBe('hi')
   })
 })

@@ -415,6 +415,8 @@ export class OverlayWorkspace {
    * the path goes. Components are walked one at a time so a symlinked *ancestor* is caught
    * (`link/secret.txt`, not just `link`), and the result is canonicalized for links further
    * along the target.
+   *
+   * `undefined` when the link chain loops: there is no real path to place the operation at.
    */
   canonicalInside(absolute, relative) {
     const parts = relative.split('/').filter(part => part.length > 0);
@@ -442,6 +444,9 @@ export class OverlayWorkspace {
    * or smuggle a write into `.git/`. A path that leaves the repository — lexically or
    * through a symlink — is reported `inside: false` with the real path it names, so
    * `read`/`edit`/`write` must pass it through the authorizer as an external file op.
+   * A path that runs through a symlink **loop** (`a -> b -> a`) has no real path at all:
+   * `resolveTarget` throws `symlink loop: <raw>` instead of guessing one inside the
+   * repository (the write would otherwise land in the overlay and vanish at apply time).
    */
   resolveTarget(rel) {
     const raw = String(rel ?? '').trim();
@@ -454,6 +459,7 @@ export class OverlayWorkspace {
       // the overlay instead of being misclassified as an external file op (which would
       // bypass the overlay and read or write the real repository directly).
       const canonical = path.isAbsolute(raw) ? canonicalizeExisting(lexical) : lexical;
+      if (canonical === undefined) throw new Error(`symlink loop: ${raw}`);
       if (!isInsideRoot(this.repoRoot, canonical)) {
         return { raw, absolute: lexical, relative: raw, inside: false };
       }
@@ -465,7 +471,10 @@ export class OverlayWorkspace {
     }
     // Lexically inside, but the path may run through a symlink — one the repository already
     // had, or one this workspace created in its upper layer — that leaves the repository.
+    // A loop (`a -> b -> a`) has no real path to write at: refuse it outright instead of
+    // letting the write land in the overlay and vanish when the change is applied.
     const canonical = this.canonicalInside(lexical, lexicalRelative);
+    if (canonical === undefined) throw new Error(`symlink loop: ${raw}`);
     if (!isInsideRoot(this.repoRoot, canonical)) {
       return { raw, absolute: canonical, relative: raw, inside: false };
     }
@@ -773,8 +782,10 @@ export class OverlayWorkspace {
     // it before deciding it escapes, so the shell still runs in the overlay mount instead of
     // being refused for a path that names the repository itself.
     if (!isInsideRoot(this.repoRoot, cwdAbsolute, true) && path.isAbsolute(cwdRelRaw)) {
+      // `undefined` (a symlink loop) leaves the lexical path in place: it is outside the
+      // repository, so the containment check below refuses it.
       const canonicalCwd = canonicalizeExisting(cwdAbsolute);
-      if (isInsideRoot(this.repoRoot, canonicalCwd, true)) cwdAbsolute = canonicalCwd;
+      if (canonicalCwd !== undefined && isInsideRoot(this.repoRoot, canonicalCwd, true)) cwdAbsolute = canonicalCwd;
     }
     // Lexical containment first, then the same symlink-aware check the file tools use: a
     // directory that is a link — in the repository or created by this workspace — points the
@@ -785,6 +796,14 @@ export class OverlayWorkspace {
     if (cwdRel !== '.') {
       if (hasGitComponent(cwdRel)) return escapeError;
       const canonical = this.canonicalInside(cwdAbsolute, cwdRel);
+      // A symlink loop has no real directory to `cd` into: refuse it like an escape.
+      if (canonical === undefined) {
+        return {
+          content: `Error: Run: symlink loop in working directory: ${cwdRelRaw}`,
+          summary: cwdSummary,
+          isError: true,
+        };
+      }
       const canonicalRel = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
       if (!isInsideRoot(this.repoRoot, canonical, true)) return escapeError;
       if (canonicalRel !== '.' && hasGitComponent(canonicalRel)) return escapeError;
@@ -908,6 +927,13 @@ export class OverlayWorkspace {
           const a = stat.isSymbolicLink() ? await fsp.readlink(upperPath) : undefined;
           const b = lowerStat.isSymbolicLink() ? await fsp.readlink(lowerPath) : undefined;
           if (a !== b) changes.push({ rel, kind: 'modified', after: upperPath });
+          continue;
+        }
+        if (stat.isFile() && lowerStat.isDirectory()) {
+          // `rm -rf zdir && echo z > zdir`: the overlay holds a regular file where the
+          // repository holds a directory. Neither branch below matched, so the change used
+          // to be invisible to `diff()` and to the sibling merge — the file never landed.
+          changes.push({ rel, kind: 'modified', after: upperPath });
           continue;
         }
         if (stat.isFile() && lowerStat.isFile()) {

@@ -103,7 +103,15 @@ export function sanitizeTerminalText(text: string): string {
 }
 
 // ---- text measurement (terminal cells; grapheme clusters, matching Ink's string-width) --------------------------- //
-const COMBINING_MARK = /\p{Mark}/u
+/**
+ * Nonspacing (`\p{Mn}`) and enclosing (`\p{Me}`) marks take no cell of their own — they ride
+ * with the glyph before them. A **spacing** mark (`\p{Mc}`, e.g. Devanagari `ा`, `ि`, `ी`)
+ * is drawn in its own cell, so it must not be zeroed: Ink's `string-width` counts it, and
+ * zeroing it made Indic text overflow every row it was measured into.
+ */
+const COMBINING_MARK = /[\p{Mn}\p{Me}]/u
+/** A spacing mark: attaches to its base but occupies a cell of its own (Ink counts it). */
+const SPACING_MARK = /\p{Mc}/u
 /** Code points a terminal draws as an emoji glyph by default (✅ ❌ ⚡ ⭐ …), two cells wide. */
 const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u
 /** A keycap sequence: its base digit/symbol, an optional VS16, and U+20E3. */
@@ -142,31 +150,56 @@ function isWideCodePoint(code: number): boolean {
 }
 
 /**
+ * Cells the code points *after* a cluster's base scalar add: Ink's `string-width` gives every
+ * trailing spacing mark (`\p{Mc}` — Devanagari `ा`, `ि`, `ी`, `ः`, …) and every
+ * fullwidth/halfwidth form its own East Asian Width. A cluster like `हि` is therefore two
+ * cells (the consonant plus its spacing vowel sign), not one: measuring only the base scalar
+ * undercounted every Indic row the way zeroing the mark did.
+ */
+function trailingSpacingWidth(rest: string): number {
+  let extra = 0
+  for (const ch of rest) {
+    const code = ch.codePointAt(0) ?? 0
+    if (SPACING_MARK.test(ch) || (code >= 0xff00 && code <= 0xffef)) {
+      extra += isWideCodePoint(code) ? 2 : 1
+    }
+  }
+  return extra
+}
+
+/**
  * Terminal cells one **grapheme cluster** occupies, matching Ink's `string-width` (which is
  * what actually decides whether a row overflows):
  *
- * - a cluster with no visible code point (controls, lone combining marks) is 0;
+ * - a cluster with no visible code point (controls, lone nonspacing/enclosing marks) is 0;
  * - a keycap (`1️⃣`, `#️⃣`), a regional-indicator flag (`🇺🇸`), or a cluster carrying VS16
  *   (`❤️` `✔️` `☀️` `▶️`), a ZWJ (`👨‍👩‍👧‍👦`), or an emoji-by-default base (`👍🏽`) is 2;
  * - a cluster carrying VS15 (text presentation) is 1;
- * - otherwise the base code point decides: East Asian Wide / Fullwidth is 2, anything else
- *   (including a bare `⚠`, which has no emoji presentation by default) is 1.
+ * - otherwise the base code point decides — East Asian Wide / Fullwidth is 2, anything else
+ *   (including a bare `⚠`, which has no emoji presentation by default) is 1 — and every
+ *   trailing spacing mark (`\p{Mc}`) or fullwidth/halfwidth form adds its own cells.
  */
 export function graphemeWidth(segment: string): number {
   if (segment.length === 0) return 0
   let baseCode = -1
-  for (const ch of segment) {
-    const code = ch.codePointAt(0) ?? 0
-    if (isZeroWidthCodePoint(code, ch)) continue
-    baseCode = code
-    break
+  let rest = ''
+  {
+    const chars = [...segment]
+    for (let index = 0; index < chars.length; index += 1) {
+      const ch = chars[index] ?? ''
+      const code = ch.codePointAt(0) ?? 0
+      if (isZeroWidthCodePoint(code, ch)) continue
+      baseCode = code
+      rest = chars.slice(index + 1).join('')
+      break
+    }
   }
   if (baseCode === -1) return 0
   if (KEYCAP_SEQUENCE.test(segment)) return 2
   if (REGIONAL_INDICATOR_PAIR.test(segment)) return 2
   if (segment.includes(VARIATION_SELECTOR_TEXT)) return 1
   if (segment.includes(VARIATION_SELECTOR_EMOJI) || segment.includes(ZERO_WIDTH_JOINER) || EMOJI_PRESENTATION.test(segment)) return 2
-  return isWideCodePoint(baseCode) ? 2 : 1
+  return (isWideCodePoint(baseCode) ? 2 : 1) + trailingSpacingWidth(rest)
 }
 
 export function cellWidth(text: string): number {

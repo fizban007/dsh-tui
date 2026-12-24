@@ -103,8 +103,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
     timer.unref?.()
     void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
   }
-  process.once('SIGTERM', onSignal)
-  process.once('SIGHUP', onSignal)
+  // `on` rather than `once`: a `once` listener removes itself before it runs, which makes
+  // Ink's `signal-exit` see itself as the only remaining listener and re-raise the signal —
+  // killing the process before `onSignal` can close the controller and remove the overlay.
+  // Both are detached again with `process.off` in the `finally` below.
+  process.on('SIGTERM', onSignal)
+  process.on('SIGHUP', onSignal)
   const app = render(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
@@ -119,6 +123,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     process.off('SIGTERM', onSignal)
     process.off('SIGHUP', onSignal)
     if (fullscreen) {
+      process.off('exit', leaveAltScreen)
       leaveAltScreen()
       const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[detectTheme()])
       if (dump.length > 0) process.stdout.write(dump + '\n')

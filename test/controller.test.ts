@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,6 +7,7 @@ import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
+import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
 describe('SessionController', () => {
@@ -1721,12 +1722,47 @@ describe('SessionController', () => {
       // A prompt with no completed turn behind it is not a rewind destination.
       await controller.submit('still running')
       // Rewinding turn 2 (turnsBack: 2) restores turn 1's checkpoint; rewinding turn 3
-      // (turnsBack: 1) restores turn 2's checkpoint (missing here).
-      saveCheckpoint({ sessionId, turn: 1, tree: 'a'.repeat(40), createdAt: 1 })
+      // (turnsBack: 1) restores turn 2's checkpoint (missing here). The checkpoint records
+      // its worktree root: a root-less legacy entry can never have its files restored.
+      saveCheckpoint({ sessionId, turn: 1, tree: 'a'.repeat(40), createdAt: 1, repoRoot: dir })
 
       expect(controller.rewindTargets()).toEqual([
         { turnsBack: 1, turn: 3, text: 'third prompt', hasCheckpoint: false },
         { turnsBack: 2, turn: 2, text: 'second prompt', hasCheckpoint: true },
+      ])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('offers a root-less legacy checkpoint as conversation-only in the rewind picker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-targets-legacy-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(dir, 'state')
+    try {
+      const { connection, notify } = fakeConnection()
+      ;(connection.target as { cwd: string }).cwd = dir
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      const completeTurn = async (text: string): Promise<void> => {
+        await controller.submit(text)
+        notify('session.status', { sessionId, status: 'idle' })
+        notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+      }
+      await completeTurn('first prompt')
+      await completeTurn('second prompt')
+      await completeTurn('third prompt')
+      // A v1 entry: written before `repoRoot` was recorded, so `rewindSession` refuses to
+      // restore its files. Offering it as "checkpoint ready" in the picker would lead
+      // straight to that refusal; it has to read as conversation-only instead.
+      saveCheckpoint({ sessionId, turn: 1, tree: 'a'.repeat(40), createdAt: 1 })
+      saveCheckpoint({ sessionId, turn: 2, tree: 'b'.repeat(40), createdAt: 2, repoRoot: dir })
+
+      expect(controller.rewindTargets()).toEqual([
+        { turnsBack: 1, turn: 3, text: 'third prompt', hasCheckpoint: true },
+        { turnsBack: 2, turn: 2, text: 'second prompt', hasCheckpoint: false },
       ])
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
@@ -2255,7 +2291,7 @@ describe('SessionController', () => {
       writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
 
       await expect(controller.rewindSession(1)).rejects.toThrow(
-        'checkpoint for turn 1 has no worktree root (older store format) — rewind conversation only or recapture',
+        'checkpoint for turn 1 has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)',
       )
       // Refused before anything moved: the conversation was not forked, no recovery point
       // was recorded, the session is still the parent and the working tree is untouched.
@@ -2266,7 +2302,7 @@ describe('SessionController', () => {
 
       // `/rewind 0` refuses the same way, before recording or restoring anything.
       await expect(controller.rewindSession(0)).rejects.toThrow(
-        'checkpoint for turn 1 has no worktree root (older store format) — rewind conversation only or recapture',
+        'checkpoint for turn 1 has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)',
       )
       expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
       expect(loadCheckpoints(parent)[0]?.rewind).toBeUndefined()
@@ -2657,6 +2693,64 @@ describe('SessionController', () => {
     expect(state.pendingApproval).toBeUndefined()
     expect(state.pendingQuestion).toBeUndefined()
     expect(controller.pendingApprovals()).toEqual([])
+  })
+
+  it('accepts a prompt for the resumed session during its baseline capture, and still cancels one for the session being left', async () => {
+    let releaseCapture: (value: unknown) => void = () => {}
+    const captureGate = new Promise(resolve => { releaseCapture = resolve })
+    let captureStarted: () => void = () => {}
+    const captureEntered = new Promise<void>(resolve => { captureStarted = resolve })
+    const capture = checkpointState.captureBaselineCheckpoint
+    const spy = vi.spyOn(checkpointState, 'captureBaselineCheckpoint').mockImplementation(async (input: any) => {
+      captureStarted()
+      await captureGate
+      return await capture(input)
+    })
+    try {
+      const { connection, request } = fakeConnection({
+        'session/resume': () => ({}),
+        // One `turn/end` in the log, so the resume records a baseline checkpoint — and that
+        // capture is the gated await the prompts below arrive during.
+        'session/history': () => ({
+          sessionId: 'new-session', header: { cwd: '/work' }, total: 1,
+          events: [{ type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } }], nextCursor: null,
+        }),
+        'session/working-directory/get': () => ({ cwd: '/work' }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'resumed-model' } }),
+      })
+      const controller = new SessionController(connection)
+      const leaving = controller.getSnapshot().sessionId
+      const resuming = controller.resumeSession('new-session')
+      await captureEntered
+      // The switch has committed the new session; only the baseline capture is still running.
+      expect(controller.getSnapshot().sessionId).toBe('new-session')
+      expect(controller.getSnapshot().switching).toBe(true)
+
+      // A prompt addressed to the session that is now on screen is genuine: it is shown
+      // (not cancelled) even though the switch lock is still held for the capture.
+      void request('approval/request', { sessionId: 'new-session', callId: 'fresh', toolName: 'bash' })
+      expect(controller.getSnapshot().pendingApproval).toMatchObject({ callId: 'fresh' })
+      void request('user-question/ask', { sessionId: 'new-session', requestId: 'q-fresh', questions: [{ id: 'q', question: '?' }] })
+      expect(controller.getSnapshot().pendingQuestion).toBeDefined()
+
+      // A prompt naming the session we just left is still cancelled at once: it can never
+      // be shown on the new session's screen.
+      await expect(request('approval/request', { sessionId: leaving, callId: 'stale', toolName: 'bash' }))
+        .resolves.toEqual({ outcome: 'cancelled' })
+      await expect(request('user-question/ask', { sessionId: leaving, requestId: 'q-stale', questions: [{ id: 'q', question: '?' }] }))
+        .resolves.toEqual({ cancelled: true })
+      expect(controller.getSnapshot().pendingApproval).toMatchObject({ callId: 'fresh' })
+
+      releaseCapture(undefined)
+      await resuming
+      // The capture finishing does not drop the new session's own pending prompts, and the
+      // switch lock is released with the session.
+      expect(controller.getSnapshot().switching).toBe(false)
+      expect(controller.getSnapshot().pendingApproval).toMatchObject({ callId: 'fresh' })
+      expect(controller.getSnapshot().pendingQuestion).toBeDefined()
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('never drives switchDepth negative when the child exits mid-switch', async () => {

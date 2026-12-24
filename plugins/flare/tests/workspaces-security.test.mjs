@@ -7,6 +7,7 @@ import path from 'node:path';
 import { makeWorkspace } from './support/workspaces.mjs';
 import { makeRemovable } from '../src/workspaces.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
+import { canonicalizeExisting, writeEscapesRepo } from '../src/containment.js';
 
 /**
  * A repository plus an outside directory, both canonical (the workspace canonicalizes its
@@ -434,6 +435,117 @@ test('a file replaced by a directory applies and merges without EEXIST', async (
     await applying.dispose();
     await merging.dispose();
     await replacing.dispose();
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a symlink loop has no real path: writes refuse it and apply/merge block it', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    // `a -> b -> a` in the repository: an internal loop, so the lexical path looks inside the
+    // repository while no real path exists for it.
+    await fs.symlink('b', path.join(repo, 'a'));
+    await fs.symlink('a', path.join(repo, 'b'));
+
+    // `canonicalizeExisting` reports that it cannot name a path for the loop (instead of
+    // returning the lexical path, which would look like an inside path).
+    assert.equal(canonicalizeExisting(path.join(repo, 'a')), undefined);
+    assert.equal(canonicalizeExisting(path.join(repo, 'a', 'x')), undefined);
+    // A self-link is a loop too; an ordinary path still resolves.
+    await fs.symlink('self', path.join(repo, 'self'));
+    assert.equal(canonicalizeExisting(path.join(repo, 'self')), undefined);
+    assert.equal(canonicalizeExisting(path.join(repo, 'inside.txt')), path.join(repo, 'inside.txt'));
+
+    // `writeEscapesRepo` treats an unresolvable path as escaping, so both apply paths block it.
+    assert.equal(writeEscapesRepo(repo, 'a/x', true), true);
+    assert.equal(writeEscapesRepo(repo, 'a/x', false), true);
+    assert.equal(writeEscapesRepo(repo, 'inside.txt', true), false);
+
+    const workspace = makeWorkspace(repo);
+    // A write through the loop is refused with an actionable error instead of landing in
+    // the overlay and vanishing at apply time.
+    assert.throws(() => workspace.resolveTarget('a/x'), /symlink loop: a\/x/);
+    const wrote = await workspace.write('a/x', 'through the loop\n');
+    assert.equal(wrote.isError, true);
+    assert.match(wrote.content, /symlink loop: a\/x/);
+    // Nothing was created for it in the overlay or the repository.
+    assert.equal(await fs.stat(path.join(workspace.upper, 'a')).then(() => true, () => false), false);
+    assert.deepEqual((await workspace.changedFiles()).map(change => change.rel), []);
+
+    // A change that reaches the apply gate anyway (as a sibling's overlay would) is blocked
+    // there: no disk is touched and a symlink conflict is reported.
+    const sibling = makeWorkspace(repo);
+    await fs.writeFile(path.join(sibling.upper, 'a'), 'not a link\n');
+    const applied = await sibling.applyToRepo();
+    assert.deepEqual(applied.modified_paths, []);
+    assert.equal(applied.conflicts.length, 1);
+    assert.equal(applied.conflicts[0].rel, 'a');
+    assert.equal(applied.conflicts[0].kind, 'symlink');
+    assert.equal(await fs.readlink(path.join(repo, 'a')), 'b');
+
+    // The sibling merge blocks a path *through* the loop the same way: a change at `a/x`
+    // whose parent walks the loop is never written and is reported as a symlink conflict.
+    const throughLoop = makeWorkspace(repo);
+    await fs.mkdir(path.join(throughLoop.upper, 'a'), { recursive: true });
+    await fs.writeFile(path.join(throughLoop.upper, 'a', 'x'), 'through the loop\n');
+    const merged = await mergeModifyWorkspaces(repo, [throughLoop]);
+    assert.deepEqual(merged.modified_paths, []);
+    assert.equal(merged.conflicts.length, 1);
+    assert.equal(merged.conflicts[0].rel, 'a/x');
+    assert.equal(merged.conflicts[0].kind, 'symlink');
+    assert.equal(merged.conflicts[0].reason, 'blocked write outside repository through symlink');
+    assert.equal(await fs.readlink(path.join(repo, 'a')), 'b');
+    await throughLoop.dispose();
+
+    await workspace.dispose();
+    await sibling.dispose();
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a file replacing a repository directory is a change and merges into a file', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    // `rm -rf zdir && echo z > zdir`: the repository holds a directory where the worker's
+    // overlay now holds a plain file.
+    await fs.mkdir(path.join(repo, 'zdir'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'zdir', 'old.txt'), 'old\n');
+
+    const workspace = makeWorkspace(repo);
+    await fs.writeFile(path.join(workspace.upper, 'zdir'), 'z\n');
+
+    // Previously neither changedFiles branch matched (a file over a directory is not a
+    // file-over-file edit), so the replacement was invisible to diff() and to the merge.
+    const changes = await workspace.changedFiles();
+    assert.deepEqual(
+      changes.map(change => [change.rel, change.kind]),
+      [['zdir', 'modified']],
+    );
+    const diff = await workspace.diff();
+    assert.deepEqual(diff.files.map(file => [file.rel_path, file.kind]), [['zdir', 'modified']]);
+    assert.match(diff.files[0].diff, /\+z/);
+
+    const merged = await mergeModifyWorkspaces(repo, [workspace]);
+    assert.deepEqual(merged.conflicts, []);
+    assert.deepEqual(merged.modified_paths, ['zdir']);
+    assert.equal((await fs.stat(path.join(repo, 'zdir'))).isFile(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'zdir'), 'utf8'), 'z\n');
+    await workspace.dispose();
+
+    // The same replacement through a direct apply, from a fresh repository.
+    await fs.rm(path.join(repo, 'zdir'), { recursive: true, force: true });
+    await fs.mkdir(path.join(repo, 'zdir'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'zdir', 'old.txt'), 'old\n');
+    const applying = makeWorkspace(repo);
+    await fs.writeFile(path.join(applying.upper, 'zdir'), 'applied\n');
+    const applied = await applying.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.deepEqual(applied.modified_paths, ['zdir']);
+    assert.equal((await fs.stat(path.join(repo, 'zdir'))).isFile(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'zdir'), 'utf8'), 'applied\n');
+    await applying.dispose();
   } finally {
     await cleanup();
   }

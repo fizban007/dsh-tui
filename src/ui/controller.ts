@@ -121,6 +121,15 @@ export class SessionController {
    * `state.switching`.
    */
   private switchDepth = 0
+  /**
+   * True only while the switch is still leaving the OLD session: from `withSwitch`'s entry
+   * until `enterSession` commits the new `sessionId` (or the switch unwinds). Prompts raised
+   * in that window belong to a session that is going away and are cancelled; once the new
+   * session is committed — during the baseline capture, say — a prompt addressed to it is a
+   * genuine prompt and is shown, while one naming the old session is still cancelled by its
+   * session id.
+   */
+  private switchingAway = false
   private stepStartedAt: number | undefined
   /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
   private approvalQueue: PendingApproval[] = []
@@ -240,6 +249,7 @@ export class SessionController {
     // No switch can finish against a dead child: release the lock so the prompt is not
     // refused forever.
     this.switchDepth = 0
+    this.switchingAway = false
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
@@ -448,7 +458,12 @@ export class SessionController {
    * await is already refused) and cleared only when the outermost switch finishes.
    */
   private async withSwitch<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.switchDepth === 0) this.set({ switching: true, hint: '' })
+    if (this.switchDepth === 0) {
+      this.set({ switching: true, hint: '' })
+      // Until `enterSession` commits the new session, any prompt raised still belongs to the
+      // session being left: it is cancelled rather than queued (see `onRequest`).
+      this.switchingAway = true
+    }
     this.switchDepth += 1
     try {
       return await fn()
@@ -456,7 +471,10 @@ export class SessionController {
       // `onChildExit` and `close()` reset `switchDepth` to 0 while a switch may still be
       // unwinding: clamp so the counter can never go negative and leave `switching` stuck.
       this.switchDepth = Math.max(0, this.switchDepth - 1)
-      if (this.switchDepth === 0) this.set({ switching: false })
+      if (this.switchDepth === 0) {
+        this.switchingAway = false
+        this.set({ switching: false })
+      }
     }
   }
 
@@ -929,6 +947,10 @@ export class SessionController {
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
     })
+    // The new session is the one on screen from here on: a prompt addressed to it is a
+    // genuine prompt and must be shown (the baseline capture below can take a while), while
+    // one naming the session we just left is still cancelled by its session id.
+    this.switchingAway = false
     const items: Item[] = [this.bannerItem(cwd)]
     if (replayed.hiddenTurns > 0) {
       items.push({
@@ -1149,7 +1171,7 @@ export class SessionController {
         const verdict = await verifyCheckpointRepoRoot(cwd, checkpoint.repoRoot)
         if (!verdict.ok) {
           throw new Error(verdict.reason === 'missing'
-            ? `checkpoint for turn ${target} has no worktree root (older store format) — rewind conversation only or recapture`
+            ? `checkpoint for turn ${target} has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)`
             : `refusing to rewind: ${verdict.error}`)
         }
       }
@@ -1238,14 +1260,23 @@ export class SessionController {
    * The completed turns that can be rewound past, newest first — what the double-Esc
    * picker lists. `turnsBack` is what `rewindSession` takes (retracting `turn` and
    * landing at `turn - 1`), `hasCheckpoint` says whether the working tree can be restored
-   * to that landing boundary (`turn - 1`), and `text` is the prompt that started `turn`
-   * (so the picker can refill the input with it). Turn 1 is omitted because `rewindSession`
-   * requires a completed turn (`target >= 1`) to fork at.
+   * to that landing boundary (`turn - 1`) — which a checkpoint needs a recorded
+   * `repoRoot` for, since a legacy entry without one can never have its files restored —
+   * and `text` is the prompt that started `turn` (so the picker can refill the input with
+   * it). Turn 1 is omitted because `rewindSession` requires a completed turn
+   * (`target >= 1`) to fork at.
    */
   rewindTargets(): RewindTarget[] {
     const targets: RewindTarget[] = []
     if (this.turnCount < 2) return targets
-    const withCheckpoint = new Set(loadCheckpoints(this.state.sessionId).map(entry => entry.turn))
+    // A root-less legacy entry is offered as conversation-only: `rewindSession` refuses to
+    // restore files without a worktree root, so promising "checkpoint ready" would lead
+    // straight to a refusal.
+    const withCheckpoint = new Set(
+      loadCheckpoints(this.state.sessionId)
+        .filter(entry => entry.repoRoot !== undefined)
+        .map(entry => entry.turn),
+    )
     const prompts = this.state.items.filter((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user')
     for (let turn = this.turnCount; turn >= 2; turn -= 1) {
       targets.push({
@@ -1299,7 +1330,7 @@ export class SessionController {
     const verdict = await verifyCheckpointRepoRoot(cwd, expectedRepoRoot)
     if (!verdict.ok) {
       throw new Error(verdict.reason === 'missing'
-        ? `checkpoint for turn ${latest.turn} has no worktree root (older store format) — rewind conversation only or recapture`
+        ? `checkpoint for turn ${latest.turn} has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)`
         : `refusing to rewind: ${verdict.error}`)
     }
     // `/rewind 0` deletes files and reverts edits just like `/rewind n`, so its own
@@ -1456,10 +1487,12 @@ export class SessionController {
       return new Promise(resolve => {
         const sessionId = typeof p.sessionId === 'string' && p.sessionId.length > 0 ? p.sessionId : undefined
         const callId = typeof p.callId === 'string' && p.callId.length > 0 ? p.callId : undefined
-        // A session switch is in flight: the session on screen is going away and any
-        // prompt raised now would be queued under it and leak into the session being
-        // entered. Settle it cancelled at once so the worker fails closed.
-        if (this.state.switching || this.switchDepth > 0) {
+        // The session on screen is going away (a switch has begun and the new session is
+        // not committed yet): a prompt raised now would be queued under the old session and
+        // leak across the boundary, so settle it cancelled at once. Once the new session is
+        // committed `switchingAway` is false and its own prompts are shown — only a request
+        // naming another session is cancelled then (checked next).
+        if (this.switchingAway) {
           resolve({ outcome: 'cancelled' })
           return
         }
@@ -1494,9 +1527,11 @@ export class SessionController {
       })
     }
     if (method === 'user-question/ask') {
-      // Same rule as an approval: nothing raised during a session switch can be shown on
-      // a screen that is being replaced, so it is cancelled instead of queued.
-      if (this.state.switching || this.switchDepth > 0) return Promise.resolve({ cancelled: true })
+      // Same rule as an approval: nothing raised while the old session is being left can be
+      // shown on a screen that is being replaced, so it is cancelled instead of queued —
+      // while a question the freshly committed session asks (during its baseline capture,
+      // say) is genuine and shown.
+      if (this.switchingAway) return Promise.resolve({ cancelled: true })
       if (typeof p.sessionId === 'string' && p.sessionId !== this.state.sessionId) return Promise.resolve({ cancelled: true })
       const questions: QuestionItem[] = (Array.isArray(p.questions) ? p.questions : []).map((raw: any): QuestionItem => {
         const options: QuestionOption[] = Array.isArray(raw?.options)
@@ -1793,6 +1828,7 @@ export class SessionController {
     this.closing = true
     // A switch still in flight has no session left to finish against: release the lock.
     this.switchDepth = 0
+    this.switchingAway = false
     if (this.state.switching) this.set({ switching: false })
     // No modal survives the controller: settle what is queued before the pipe closes.
     this.cancelApprovals()

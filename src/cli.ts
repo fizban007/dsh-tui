@@ -111,6 +111,81 @@ const VALUE_FLAGS = new Set([
 ])
 
 /**
+ * Boolean flags that stay flags even after a `raw` prompt has begun: `dsh-tui raw "fix it"
+ * --yes` is a scripted invocation, not a prompt that mentions `--yes`.
+ */
+const BOOLEAN_FLAGS = new Set([
+  '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
+  '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--progress-updates', '--force',
+])
+
+/** The option table `parseArgs` parses. */
+const CLI_OPTIONS = {
+  profile: { type: 'string', short: 'p' },
+  provider: { type: 'string' },
+  model: { type: 'string' },
+  effort: { type: 'string' },
+  cwd: { type: 'string' },
+  'dsh-home': { type: 'string' },
+  stock: { type: 'boolean', default: false },
+  json: { type: 'boolean', default: false },
+  yes: { type: 'boolean', default: false },
+  overlay: { type: 'boolean', default: false },
+  help: { type: 'boolean', default: false },
+  version: { type: 'boolean', short: 'V', default: false },
+  inline: { type: 'boolean', default: false },
+  continue: { type: 'boolean', short: 'c', default: false },
+  'allow-unsafe': { type: 'boolean', default: false },
+  'no-agents-md': { type: 'boolean', default: false },
+  'progress-updates': { type: 'boolean', default: false },
+  url: { type: 'string' },
+  'flare-url': { type: 'string' },
+  only: { type: 'string' },
+  force: { type: 'boolean', default: false },
+} as const
+
+/**
+ * Split the tokens of a `raw` prompt region (everything from the first prompt word on) into
+ * the option arguments `parseArgs` should still see and the prompt words that stay literal.
+ *
+ * A known flag stays a flag (`raw "fix it" --yes` is the scripted invocation it looks like),
+ * while every other token — prompt words, a `--resume`/`--resume=` the prompt happens to
+ * mention, anything past the `--` sentinel — stays prompt text, in order.
+ */
+function partitionRawTail(tokens: string[]): { options: string[]; prompt: string[] } {
+  const options: string[] = []
+  const prompt: string[] = []
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index] ?? ''
+    if (token === '--') {
+      // The sentinel ends our flags: everything after it is prompt text, exactly as written.
+      prompt.push(...tokens.slice(index + 1))
+      break
+    }
+    // `--flag=value` names the flag before its `=`, so the table matches either spelling.
+    const eq = token.startsWith('--') ? token.indexOf('=') : -1
+    const name = eq > 0 ? token.slice(0, eq) : token
+    if (BOOLEAN_FLAGS.has(name)) {
+      options.push(token)
+      continue
+    }
+    if (VALUE_FLAGS.has(name)) {
+      options.push(token)
+      if (eq < 0) {
+        const value = tokens[index + 1]
+        if (value !== undefined) {
+          options.push(value)
+          index++
+        }
+      }
+      continue
+    }
+    prompt.push(token)
+  }
+  return { options, prompt }
+}
+
+/**
  * Where a `raw` prompt begins in the extracted `args`: the first non-flag word after the
  * `raw` subcommand and its options (`args.length` when the command is not `raw` or no
  * prompt word has appeared). Everything from there on is prompt text — a flag-shaped word
@@ -194,53 +269,40 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
   return { args, ...(resumeId === undefined ? {} : { resumeId }), resumePicker }
 }
 
-export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+/**
+ * Parse CLI argv: the option values, the ordered positionals (the `raw` prompt words
+ * included) and the `--resume` extraction. `parseArgs` may throw — {@link main} turns that
+ * into the usage message and exit 2.
+ */
+export function parseCliArgs(argv: string[]) {
   const resume = extractResume(argv)
   // A `raw` prompt may itself contain a flag-shaped word (`raw explain the --resume flag`):
-  // those tokens are prompt text, so only the part before the prompt is option-parsed and
-  // the prompt words are appended to the positionals exactly as the user wrote them.
+  // those tokens are prompt text. Only the part before the prompt is option-parsed, and the
+  // prompt region is split so a known flag after it still parses (`raw "fix it" --yes`) while
+  // everything else stays literal prompt text, in order.
   const promptStart = rawPromptStart(resume.args)
+  const { options, prompt } = partitionRawTail(resume.args.slice(promptStart))
+  const parsed = parseArgs({
+    args: [...resume.args.slice(0, promptStart), ...options],
+    allowPositionals: true,
+    options: CLI_OPTIONS,
+  })
+  return { values: parsed.values, positionals: [...parsed.positionals, ...prompt], resume }
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
   // with an uncaught stack trace is unusable, so report the first line of the problem
   // plus the usage and exit 2.
   let parsed
   try {
-    parsed = parseArgs({
-      args: resume.args.slice(0, promptStart),
-      allowPositionals: true,
-      options: {
-        profile: { type: 'string', short: 'p' },
-        provider: { type: 'string' },
-        model: { type: 'string' },
-        effort: { type: 'string' },
-        cwd: { type: 'string' },
-        'dsh-home': { type: 'string' },
-        stock: { type: 'boolean', default: false },
-        json: { type: 'boolean', default: false },
-        yes: { type: 'boolean', default: false },
-        overlay: { type: 'boolean', default: false },
-        help: { type: 'boolean', default: false },
-        version: { type: 'boolean', short: 'V', default: false },
-        inline: { type: 'boolean', default: false },
-        continue: { type: 'boolean', short: 'c', default: false },
-        'allow-unsafe': { type: 'boolean', default: false },
-        'no-agents-md': { type: 'boolean', default: false },
-        'progress-updates': { type: 'boolean', default: false },
-        url: { type: 'string' },
-        'flare-url': { type: 'string' },
-        only: { type: 'string' },
-        force: { type: 'boolean', default: false },
-      },
-    })
+    parsed = parseCliArgs(argv)
   } catch (error) {
     const first = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
-  const { values } = parsed
-  // The `raw` prompt words (everything from the first non-flag word on) join the positionals
-  // in order, so `raw explain the --resume flag` sends the whole sentence.
-  const positionals = [...parsed.positionals, ...resume.args.slice(promptStart)]
+  const { values, positionals, resume } = parsed
   if (values.version === true) {
     console.log(VERSION)
     return 0
