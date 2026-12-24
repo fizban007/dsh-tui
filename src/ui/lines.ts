@@ -951,20 +951,31 @@ export function workerPreviewTitle(preview: WorkerPreview | undefined, output: r
   return one.length > 100 ? `${one.slice(0, 99)}…` : one
 }
 
+/** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
+const LANE_GUTTER = ' │'
+
 /**
  * The rolling view of what the worker's model is thinking right now: its prose
  * wrapped to the lane width, newest rows last (flare-code's streaming thinking block).
+ * Always emits exactly the window's row count: a short (or absent) preview is padded
+ * with empty gutter rows, so a running lane's height never changes as thinking
+ * arrives and the viewport cannot jump.
  */
-function workerPreviewSpans(preview: WorkerPreview, width: number, output: readonly string[], open: boolean): Span[][] {
+function workerPreviewSpans(preview: WorkerPreview | undefined, width: number, output: readonly string[], open: boolean): Span[][] {
+  const count = open ? LANE_PREVIEW_ROWS_EXPANDED : LANE_PREVIEW_ROWS
   const wrapped: string[] = []
-  for (const line of previewProseLines(preview.text, output)) {
-    for (const row of wrapSpans([{ text: line }], Math.max(12, width - 8))) {
-      wrapped.push(row.spans.map(span => span.text).join('').replace(/\s+$/, ''))
+  if (preview !== undefined && preview.kind === 'reasoning') {
+    for (const line of previewProseLines(preview.text, output)) {
+      for (const row of wrapSpans([{ text: line }], Math.max(12, width - 8))) {
+        wrapped.push(row.spans.map(span => span.text).join('').replace(/\s+$/, ''))
+      }
     }
   }
-  return wrapped
-    .slice(-(open ? LANE_PREVIEW_ROWS_EXPANDED : LANE_PREVIEW_ROWS))
-    .map((row): Span[] => [{ text: ' │    ', color: 'rule' }, { text: `~ ${row}`, dim: true, italic: true }])
+  const shown = wrapped.slice(-count)
+  const out: Span[][] = []
+  for (let i = shown.length; i < count; i += 1) out.push([{ text: LANE_GUTTER, color: 'rule' }])
+  for (const row of shown) out.push([{ text: ' │    ', color: 'rule' }, { text: `~ ${row}`, dim: true, italic: true }])
+  return out
 }
 
 function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
@@ -1000,18 +1011,19 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
     // Clicking a running lane folds the rolling view away entirely (override === false);
     // otherwise it rolls by default and shows more rows once expanded.
     if (override === false) return out
-    const rows = workerActivityRows(progress)
-    const shown = rows.slice(-(open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS))
+    // Fixed-height blocks: the rolling window and the thinking preview always occupy
+    // their full row count, padded with empty gutter rows, so a running lane keeps the
+    // same height as activity and thinking arrive (the viewport never jumps).
+    const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
+    const shown = workerActivityRows(progress).slice(-rollCount)
+    for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }])
     for (const row of shown) push(workerActivitySpans(row, width))
     // The live reasoning preview sits below the rolling window, so a long tool history
     // never pushes what the model is thinking off screen. It gets several wrapped rows
     // of its own (flare-code's streaming thinking block) instead of a single label.
     // Only reasoning previews: worker answer text echoes shell output and the finish
     // JSON, which is not what the lane should show.
-    const preview = progress?.preview
-    if (preview !== undefined && preview.kind === 'reasoning') {
-      for (const spans of workerPreviewSpans(preview, width, workerOutputLines(progress), open)) push(spans)
-    }
+    for (const spans of workerPreviewSpans(progress?.preview, width, workerOutputLines(progress), open)) push(spans)
     return out
   }
   if (open) {
