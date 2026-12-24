@@ -245,20 +245,38 @@ describe('session detail cache (audit B6 performance note)', () => {
     expect(attempts).toEqual([])
   })
 
-  it('bounds the cache and evicts the least recently used session', () => {
-    const cache = createSessionDetailCache(2)
-    const detail = { updatedAt: 1 }
-    cache.set('a', { stamp: 'a1', detail })
-    cache.set('b', { stamp: 'b1', detail })
-    // Touching `a` makes `b` the least recently used entry.
-    expect(cache.get('a')?.stamp).toBe('a1')
-    cache.set('c', { stamp: 'c1', detail })
-    expect(cache.size).toBe(2)
-    expect(cache.get('b')).toBeUndefined()
-    expect(cache.get('a')?.stamp).toBe('a1')
-    expect(cache.get('c')?.stamp).toBe('c1')
-    cache.delete('a')
-    expect(cache.get('a')).toBeUndefined()
-    expect(cache.size).toBe(1)
+  it('keeps hitting with more candidates than any fixed bound, and forgets deleted sessions', async () => {
+    // 200 sessions in one directory: a count-bounded LRU below that would evict each
+    // entry just before the next listing needed it.
+    const ids = Array.from({ length: 200 }, (_, index) => `s${index}`)
+    const present = new Set(ids)
+    const opened: string[] = []
+    const persistence: SessionPersistenceLike = {
+      list: async () => [...present].map((id, index) => ({
+        header: { id, cwd: '/work', createdAt: index },
+        revision: `rev-${id}`,
+        sizeBytes: 100,
+      })),
+      open: async (id) => {
+        opened.push(id)
+        return { read: async () => ({ events: [] }), close: async () => {} }
+      },
+    }
+    const cache = createSessionDetailCache()
+    const noLive = { has: () => false }
+    await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 1 }, value => value, cache)
+    expect(opened).toHaveLength(200)
+    opened.length = 0
+    await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 1 }, value => value, cache)
+    expect(opened).toEqual([])
+
+    // A listing for another directory keeps /work's entries…
+    await listSessionsFrom(persistence, noLive, { cwd: '/elsewhere', limit: 1 }, value => value, cache)
+    expect(cache.size).toBe(200)
+    // …and a session deleted from the store is dropped.
+    present.delete('s7')
+    await listSessionsFrom(persistence, noLive, { cwd: '/work', limit: 1 }, value => value, cache)
+    expect(cache.size).toBe(199)
+    expect(cache.get('s7')).toBeUndefined()
   })
 })

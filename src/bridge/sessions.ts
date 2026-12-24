@@ -41,48 +41,45 @@ export interface CachedSessionDetail {
 }
 
 /**
- * A bounded, per-session cache of the detail a listing derived from a log.
+ * A per-session cache of the detail a listing derived from a log.
  *
  * Every candidate in a `session/list` has to be read for its activity time, so a
  * listing with many sessions (or `-c`, which needs the oldest one too) re-reads
  * every log each time. The snapshot the listing already carries names the log's
  * revision and size, so an entry read at that same stamp is reused and only a
  * log that actually changed is read again.
+ *
+ * The cache is bounded by the store, not by a count: every listing visits every
+ * candidate in the same order, so a count-bounded LRU smaller than the candidate
+ * set evicts each entry just before it is needed and never hits. Instead each
+ * listing calls `retain()` with the ids the store still holds, which drops the
+ * entries of deleted sessions. An entry is a timestamp plus a short title and
+ * preview, so one per stored session is cheap.
  */
 export interface SessionDetailCache {
   get(sessionId: string): CachedSessionDetail | undefined
   set(sessionId: string, entry: CachedSessionDetail): void
   delete(sessionId: string): void
+  /** Drop every entry whose session is not in `sessionIds` (the store's current ids). */
+  retain(sessionIds: ReadonlySet<string>): void
   readonly size: number
 }
 
-/** Sessions kept in a {@link SessionDetailCache}. */
-const DEFAULT_CACHE_ENTRIES = 64
-
-/** A fresh detail cache for {@link listSessionsFrom}; least recently used is evicted. */
-export function createSessionDetailCache(maxEntries: number = DEFAULT_CACHE_ENTRIES): SessionDetailCache {
+/** A fresh detail cache for {@link listSessionsFrom}. */
+export function createSessionDetailCache(): SessionDetailCache {
   const entries = new Map<string, CachedSessionDetail>()
-  const limit = Math.max(1, Math.floor(maxEntries))
   return {
     get(sessionId) {
-      const hit = entries.get(sessionId)
-      if (hit === undefined) return undefined
-      // Re-insert so a session that is listed every time stays the most recently used.
-      entries.delete(sessionId)
-      entries.set(sessionId, hit)
-      return hit
+      return entries.get(sessionId)
     },
     set(sessionId, entry) {
-      entries.delete(sessionId)
       entries.set(sessionId, entry)
-      while (entries.size > limit) {
-        const oldest = entries.keys().next().value
-        if (oldest === undefined) break
-        entries.delete(oldest)
-      }
     },
     delete(sessionId) {
       entries.delete(sessionId)
+    },
+    retain(sessionIds) {
+      for (const id of [...entries.keys()]) if (!sessionIds.has(id)) entries.delete(id)
     },
     get size() {
       return entries.size
@@ -183,6 +180,17 @@ export async function listSessionsFrom(
   cache?: SessionDetailCache,
 ): Promise<{ sessions: ListedSession[]; total: number }> {
   const listed = await persistence.list({})
+  // Forget sessions the store no longer holds. Every stored id counts, not just this
+  // listing's working-directory matches, so listings for different directories do
+  // not evict each other's entries.
+  if (cache !== undefined) {
+    const stored = new Set<string>()
+    for (const snapshot of listed) {
+      const id = snapshot?.header?.id
+      if (typeof id === 'string') stored.add(id)
+    }
+    cache.retain(stored)
+  }
   const cwdFilter = typeof params.cwd === 'string' ? resolvePath(params.cwd) : undefined
   const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : DEFAULT_LIMIT
   const sessions: ListedSession[] = []
