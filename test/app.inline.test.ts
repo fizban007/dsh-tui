@@ -416,6 +416,55 @@ describe('inline mode (audit B8)', () => {
     expect(notices).toContainEqual(['rewind failed: nothing to rewind to: the session has 1 completed turn', 'err'])
   })
 
+  it('appends the not-restored suffix to the /rewind and /rewind 0 flashes (audit B17)', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const { controller } = fakeController(state)
+    const stub = controller as unknown as { rewindSession: (turnsBack?: number) => Promise<unknown> }
+    // The tree restore failed but the conversation was cut (and, for `/rewind 0`, put
+    // back in place): both flashes say so with the same suffix. Short ids and title,
+    // because the footer wraps at the capture's 100 columns and the suffix has to fit.
+    stub.rewindSession = async (turnsBack?: number) => ({
+      sessionId: 'c9', title: 'rb', from: 'parent', turn: 2,
+      turnsBack: turnsBack ?? 1, at: 12, treeRestored: false,
+    })
+
+    const plain = fakeStdin()
+    const plainOut = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: plainOut as unknown as NodeJS.WritableStream,
+      stdin: plain as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    plain.write('/rewind')
+    await tick()
+    plain.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(plainOut.text()).toContain('Rewound 1 turn to c9 · rb (working tree not restored)')
+
+    const zero = fakeStdin()
+    const zeroOut = new Capture()
+    const restored = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: zeroOut as unknown as NodeJS.WritableStream,
+      stdin: zero as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    zero.write('/rewind 0')
+    await tick()
+    zero.write('\r')
+    await tick()
+    restored.unmount()
+    await tick()
+    expect(zeroOut.text()).toContain('Restored the latest checkpoint in c9 (working tree not restored)')
+  })
+
   it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
     const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
       live: { reasoning: '', text: 'still writing', tools: {} }, streamChars: 13,

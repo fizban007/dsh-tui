@@ -1,19 +1,18 @@
 /**
  * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
  * session/cancel, session/close, session/list, session/set-config, session/history, session/fork.
+ * What `initialize` advertises is decided in `./capabilities.ts`: `session/fork` is listed
+ * only when the profile mounts the `sessionData` service it needs.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { createSessionDetailCache, listSessionsFrom } from './sessions.js'
-
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'session/fork', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
-const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
-const PROTOCOL_VERSION = 1
 /**
  * Logs read whole from a persistence backend without an event count (the jsonl
  * store): the newest `session/history` page of a resume reads the log, and every
@@ -81,9 +80,22 @@ class BridgeServer extends BaseServer {
       ...(result ?? {}),
       capabilities: {
         ...(baseCapabilities ?? {}),
-        dshTui: { version: PROTOCOL_VERSION, methods: [...EXTENSION_METHODS], notifications: [...NOTIFICATIONS] },
+        // What this profile can actually serve: a verb whose optional service is not
+        // mounted is left out, so a capability-reading client refuses `/fork` and
+        // `/rewind` before anything changes (`./capabilities.ts`).
+        dshTui: bridgeCapabilities(this.serviceAvailability()),
       },
     }
+  }
+
+  /**
+   * Which optional profile services this profile mounts, for the capability
+   * advertisement. Read fresh on every `initialize` (the loader has awaited by then),
+   * never cached: a service that goes away must stop being advertised.
+   */
+  private serviceAvailability(): BridgeServiceAvailability {
+    const sessionData = this.service('sessionData')
+    return { sessionData: sessionData !== undefined && typeof sessionData.open === 'function' }
   }
 
   async handleRequest(method: string, params: any): Promise<any> {

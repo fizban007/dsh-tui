@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
-import { checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
 import type { Connection } from '../src/dsh/connection.js'
 
 function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
@@ -1615,6 +1615,46 @@ describe('SessionController', () => {
     await expect(busy.rewindSession(1)).rejects.toThrow('session is still running')
     expect(busy.getSnapshot().hint).toBe('still running')
     expect(capable.calls.some(call => call[0] === 'session/fork')).toBe(false)
+  })
+
+  it('refuses a rewind before touching the checkpoint store when the bridge advertises no session/fork (audit B16)', async () => {
+    // A profile without the `sessionData` service: the bridge advertises no
+    // `session/fork`, so the capability check refuses the rewind up front — before the
+    // pre-rewind snapshot, the fork and the carry-over would have written anything.
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-nocap-repo-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-nocap-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, calls } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      // No `session/fork` in the advertised methods (the default fake bridge has none).
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId, turn: 1, seq: 4, tree: 'a'.repeat(40), createdAt: 1 })
+      const store = checkpointsPath(sessionId)
+      const before = readFileSync(store)
+      expect(existsSync(checkpointMetaPath(sessionId))).toBe(false)
+
+      await expect(controller.rewindSession(1)).rejects.toThrow('rewind needs the sessionData service in this profile')
+      await expect(controller.rewindSession(0)).rejects.toThrow('rewind needs the sessionData service in this profile')
+
+      // Byte-identical store, no capture-failure sidecar, no fork request, and the
+      // working tree is exactly as it was.
+      expect(readFileSync(store).equals(before)).toBe(true)
+      expect(existsSync(checkpointMetaPath(sessionId))).toBe(false)
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+      expect(controller.getSnapshot().sessionId).toBe(sessionId)
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
   })
 
   it('resumes the child and notes it when the tree cannot be restored', async () => {
