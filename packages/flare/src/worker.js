@@ -101,6 +101,28 @@ function progressText(value, maxChars) {
   return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 }
 
+const NUDGE_FALLBACK = 'loop guard nudge';
+
+/**
+ * The message text for a `nudge` progress event.
+ *
+ * A loop-guard verdict carries its text in `message` (when the verdict is a nudge)
+ * or `reason` (when it terminates), so a call site that picks the wrong field — or a
+ * verdict that omits it — interpolates `undefined` and the host renders
+ * `nudge: undefined`. Take the candidates in order, skip anything that is not a
+ * usable string, and fall back to a fixed label.
+ */
+export function nudgeText(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const text = candidate.replace(/\s+/g, ' ').trim();
+    if (text.length === 0) continue;
+    if (text === 'undefined' || text === 'null') continue;
+    return text;
+  }
+  return NUDGE_FALLBACK;
+}
+
 /** A compact one-line description of a workspace tool call for progress updates. */
 function summarizeToolCall(name, args) {
   if (name === 'shell') return progressText(args?.command, 100);
@@ -579,7 +601,7 @@ export async function runWorker({
         if (error instanceof WorkerLoopDetected) {
           if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
             loopBreaksUsed += 1;
-            emitProgress({ phase: 'nudge', round: round + 1, message: 'repetition loop — restarting worker' });
+            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('repetition loop — restarting worker') });
             if (loopBreakBaseLen === undefined) loopBreakBaseLen = deltaMessages.length;
             else deltaMessages = deltaMessages.slice(0, loopBreakBaseLen);
             deltaMessages.push(textMessage(
@@ -625,7 +647,7 @@ export async function runWorker({
         }
         if (emptyToolRetries < 1) {
           emptyToolRetries += 1;
-          emitProgress({ phase: 'nudge', round: round + 1, message: 'no tool call — retrying' });
+          emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('no tool call — retrying') });
           deltaMessages = [textMessage('user', 'Call a workspace tool to continue, or call `finish(success, summary, pins)` to return your result.')];
           continue;
         }
@@ -654,7 +676,7 @@ export async function runWorker({
           && (!parsed.success || disallowedToolHits > 0 || kind === 'modify' || parsed.summary.trim().length === 0);
         if (prematureClose && prematureFinishRetries < MAX_PREMATURE_FINISH_RETRIES) {
           prematureFinishRetries += 1;
-          emitProgress({ phase: 'nudge', round: round + 1, message: 'premature finish — retrying' });
+          emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('premature finish — retrying') });
           const nudge = kind === 'modify'
             ? `You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (\`read\`, \`shell\`, \`edit\`, \`write\`) yet for: ${clampSummary(assignment, 200)}. Use workspace tools to perform the requested work now, then call \`finish(success, summary, pins)\` with your actual results.`
             : kind === 'audit'
@@ -670,12 +692,12 @@ export async function runWorker({
       const roundSignature = done.toolCalls.map(call => [call.name, call.arguments]);
       const roundVerdict = progressGuard.checkRoundSignature(roundSignature);
       if (roundVerdict.verdict === 'terminate') {
-        emitProgress({ phase: 'nudge', round: round + 1, message: roundVerdict.reason });
+        emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(roundVerdict.reason, roundVerdict.message, 'repeated tool call') });
         workerReturn = { success: false, summary: roundVerdict.reason, pins: [], image_pins: [] };
         break;
       }
       if (roundVerdict.verdict === 'nudge') {
-        emitProgress({ phase: 'nudge', round: round + 1, message: roundVerdict.message });
+        emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(roundVerdict.message, roundVerdict.reason, 'repeated tool call') });
         deltaMessages = done.toolCalls.map(call => toolResultMessage(call.id, call.name, roundVerdict.message, true));
         continue;
       }
@@ -718,7 +740,14 @@ export async function runWorker({
         }
         if (!allowedTools.includes(call.name)) {
           disallowedToolHits += 1;
-          emitProgress({ phase: 'nudge', round: round + 1, message: `disallowed tool ${call.name}` });
+          emitProgress({
+            phase: 'nudge',
+            round: round + 1,
+            message: nudgeText(
+              typeof call.name === 'string' && call.name.length > 0 ? `disallowed tool ${call.name}` : '',
+              'disallowed tool',
+            ),
+          });
           let msg;
           if (['scout', 'audit', 'modify'].includes(call.name)) {
             if (workspaceToolsExecuted === 0) {
@@ -740,12 +769,12 @@ export async function runWorker({
         if (call.name === 'read') {
           const verdict = progressGuard.checkReadBeforeExec(parsedArgs, roundHadRedundantRead);
           if (verdict.verdict === 'terminate') {
-            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.reason });
+            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'redundant read') });
             terminated = verdict.reason;
             break;
           }
           if (verdict.verdict === 'nudge') {
-            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.message });
+            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.message, verdict.reason, 'redundant read') });
             roundHadRedundantRead = true;
             nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
             continue;
@@ -755,12 +784,12 @@ export async function runWorker({
         if (kind !== 'modify' && call.name === 'shell') {
           const verdict = progressGuard.checkScoutShellBeforeExec(parsedArgs);
           if (verdict.verdict === 'terminate') {
-            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.reason });
+            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'no-op shell command') });
             terminated = verdict.reason;
             break;
           }
           if (verdict.verdict === 'nudge') {
-            emitProgress({ phase: 'nudge', round: round + 1, message: verdict.message });
+            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.message, verdict.reason, 'no-op shell command') });
             nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
             continue;
           }

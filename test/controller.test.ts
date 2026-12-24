@@ -105,6 +105,27 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
   })
 
+  it('skips a nudge step whose message is missing or the literal undefined', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'w1', name: 'scout', arguments: '{"question":"q"}' } } })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    // no message field at all, an interpolated undefined/null from an older bridge, and blanks
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1, message: 'undefined' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1, message: '  null  ' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1, message: '   ' })
+    const skipped = controller.getSnapshot().workerProgress?.['w1']
+    expect(skipped).toMatchObject({ kind: 'scout', phase: 'nudge', round: 1, steps: ['round 1'] })
+    expect(skipped?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
+    expect(JSON.stringify(skipped)).not.toContain('undefined')
+    expect(JSON.stringify(skipped)).not.toContain('nudge:')
+    // a real nudge still becomes a step, whitespace-collapsed
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'nudge', round: 1, message: '  Redundant   read ' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.steps).toEqual(['round 1', 'nudge: Redundant read'])
+  })
+
   it('coalesces worker reasoning for the activity line, ignoring answer text', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

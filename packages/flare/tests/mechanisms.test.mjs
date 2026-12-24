@@ -12,7 +12,7 @@ import {
   formatCompactionHandoff,
 } from '../src/catalog.js';
 import { FlareAdapter } from '../src/adapter.js';
-import { runWorker } from '../src/worker.js';
+import { nudgeText, runWorker } from '../src/worker.js';
 import { OverlayWorkspace } from '../src/workspaces.js';
 import { allowUnsafe, clearSessionState } from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
@@ -84,6 +84,22 @@ test('worker progress guard blocks redundant reads and no-op scout shells', () =
   assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'allow');
   assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'nudge');
   assert.equal(shellGuard.checkScoutShellBeforeExec({ command: 'echo something' }).verdict, 'terminate');
+});
+
+test('a nudge progress message is never the literal undefined', () => {
+  // A verdict carries its text in `message` (nudge) or `reason` (terminate); accept either.
+  assert.equal(nudgeText('message text', 'reason text'), 'message text');
+  assert.equal(nudgeText(undefined, 'reason text'), 'reason text');
+  // An interpolated undefined/null, a non-string or a blank is not a message.
+  assert.equal(nudgeText(undefined, 'undefined', 'null', '', '   ', 42, null), 'loop guard nudge');
+  assert.equal(nudgeText('  spaced   out  '), 'spaced out');
+  // A real verdict's text survives verbatim.
+  const guard = new WorkerProgressGuard();
+  const args = { path: 'a.txt', start_line: 1, end_line: 20 };
+  guard.recordReadSuccess(args, 'a.txt:1-20 (20 lines)', 'L1: a\n');
+  const verdict = guard.checkReadBeforeExec(args, false);
+  assert.equal(verdict.verdict, 'nudge');
+  assert.match(nudgeText(verdict.message, verdict.reason), /Redundant read/);
 });
 
 test('systemone screener posts the flare-code action and fails closed', async () => {

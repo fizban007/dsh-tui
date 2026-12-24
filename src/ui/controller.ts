@@ -396,7 +396,9 @@ export class SessionController {
       stepArgs = summary
     } else if (phase === 'nudge') {
       const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
-      step = message.length > 0 ? `nudge: ${message}` : 'nudge'
+      // A nudge is only a step when it carries real text: a missing message — or an
+      // interpolated `undefined` from an older bridge — would read as `nudge: undefined`.
+      if (message.length > 0 && message !== 'undefined' && message !== 'null') step = `nudge: ${message}`
     } else if (phase === 'round') {
       step = `round ${round}`
     }
