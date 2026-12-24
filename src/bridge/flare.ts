@@ -16,7 +16,11 @@
 export interface FlareBridgeHost {
   /** The profile's `flare` service, or `undefined` when it does not mount `plugins/flare/index.js`. */
   flare(): any
-  /** The live agent of a session; throws `TypeError`/`unknown session` like the bridge's other verbs. */
+  /**
+   * The live agent of a session, provisioned on demand when the host can create the
+   * record (a fresh session before its first prompt). Throws/rejects `TypeError` or
+   * `unknown session` like the bridge's other verbs, and may be async: callers await it.
+   */
   agentFor(sessionId: unknown): any
   /** Whether this connection holds a live session record for the id. */
   hasSession(sessionId: string): boolean
@@ -46,7 +50,7 @@ export async function flareRequest(host: FlareBridgeHost, method: string, params
 /** `flare/allow-session`: grant every flagged Flare worker action in a session for its lifetime. */
 export async function allowSession(host: FlareBridgeHost, params: any): Promise<any> {
   const sessionId = params?.sessionId
-  const agent = host.agentFor(sessionId)
+  const agent = await host.agentFor(sessionId)
   const flare = host.flare()
   if (flare === undefined || typeof flare.allowSession !== 'function') {
     throw new Error('flare/allow-session needs the flare provider in this profile')
@@ -58,7 +62,7 @@ export async function allowSession(host: FlareBridgeHost, params: any): Promise<
 /** `flare/btw`: run a read-only side-question Flare worker forked from the trunk continuation. */
 export async function runBtw(host: FlareBridgeHost, params: any): Promise<any> {
   const sessionId = params?.sessionId
-  const agent = host.agentFor(sessionId)
+  const agent = await host.agentFor(sessionId)
   const question = typeof params?.question === 'string' ? params.question.trim() : ''
   if (question.length === 0) throw new TypeError('flare/btw requires a non-empty question')
   const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`

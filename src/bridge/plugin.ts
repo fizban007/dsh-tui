@@ -144,7 +144,9 @@ class BridgeServer extends BaseServer {
   private flareHost(): FlareBridgeHost {
     return {
       flare: () => this.service('flare'),
-      agentFor: (sessionId: unknown) => this.record(sessionId).handle.agent,
+      // Lazily provisioned: a fresh TUI session has no record until its first prompt, and
+      // `/btw` or a route change can legitimately land before that.
+      agentFor: async (sessionId: unknown) => (await this.ensureRecord(sessionId)).handle.agent,
       hasSession: (sessionId: string) => this.sessionsMap().has(sessionId),
     }
   }
@@ -201,6 +203,23 @@ class BridgeServer extends BaseServer {
     return record
   }
 
+  /**
+   * Resolve a session record, creating it under the initialized route when the connection
+   * does not hold one yet (a fresh TUI session before its first prompt, or a call that
+   * lands first). Falls back to the strict `unknown session` error when the base server
+   * offers no provisioning hook (test fixtures, older SDKs).
+   */
+  private async ensureRecord(sessionId: unknown): Promise<any> {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const existing = this.sessionsMap().get(sessionId)
+    if (existing !== undefined) return existing
+    if (typeof (this as any).getOrCreateSession === 'function') {
+      const created = await (this as any).getOrCreateSession(sessionId)
+      if (created !== undefined) return created
+    }
+    throw new Error(`unknown session ${sessionId}`)
+  }
+
   private async cancelSession(params: any): Promise<any> {
     const record = this.record(params?.sessionId)
     const agent = record.handle.agent
@@ -236,15 +255,9 @@ class BridgeServer extends BaseServer {
   }
 
   private async setSessionConfig(params: any): Promise<any> {
-    const sessionId = params?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
-    let record = this.sessionsMap().get(sessionId)
-    if (record === undefined && typeof (this as any).getOrCreateSession === 'function') {
-      // A route change before the first prompt still works: create the session under the
-      // initialized route, then record the selection for the next model step.
-      record = await (this as any).getOrCreateSession(sessionId)
-    }
-    if (record === undefined) throw new Error(`unknown session ${sessionId}`)
+    // A route change before the first prompt still works: the session is created under the
+    // initialized route, then the selection is recorded for the next model step.
+    const record = await this.ensureRecord(params?.sessionId)
     const agent = record.handle.agent
     const modelControl = agent?.model
     if (modelControl === undefined || typeof modelControl.select !== 'function') {
@@ -394,9 +407,7 @@ class BridgeServer extends BaseServer {
     if (typeof preset !== 'string' || preset.length === 0) throw new TypeError('preset must be a non-empty string')
     const presets = this.service('agentPresets')
     if (presets === undefined || typeof presets.select !== 'function') throw new Error('this profile has no agent presets')
-    let record = this.sessionsMap().get(sessionId)
-    if (record === undefined && typeof (this as any).getOrCreateSession === 'function') record = await (this as any).getOrCreateSession(sessionId)
-    if (record === undefined) throw new Error(`unknown session ${sessionId}`)
+    const record = await this.ensureRecord(sessionId)
     try {
       const committed = await presets.select(record.handle.agent, preset)
       return { preset: typeof committed === 'string' && committed.length > 0 ? committed : preset }

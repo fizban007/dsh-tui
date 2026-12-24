@@ -249,21 +249,23 @@ export function apply(ctx, config) {
     if (reason !== undefined) return { kind: 'deny', reason };
     return next();
   }, { global: true });
+  /** The trunk system prompt: the section text, and what a fork-less `/btw` root embeds. */
+  const trunkSystemPrompt = (session) => {
+    const base = config.systemPrompt.trim().length > 0
+      ? config.systemPrompt
+      : DEFAULT_MAIN_SYSTEM_PROMPT;
+    const prompt = config.progressUpdates === false ? base : withProgressUpdates(base);
+    const repoRoot = session !== undefined && workingDirectory !== undefined
+      ? workingDirectory.get(session)
+      : (session?.header?.cwd ?? process.cwd());
+    return composeSystemPrompt(prompt, repoRoot, config.loadAgentsMd);
+  };
   ctx.systemPrompt.section({
     name: 'flare:system-prompt',
     order: 0,
     complete: true,
     interpolate: false,
-    text: ({ session }) => {
-      const base = config.systemPrompt.trim().length > 0
-        ? config.systemPrompt
-        : DEFAULT_MAIN_SYSTEM_PROMPT;
-      const prompt = config.progressUpdates === false ? base : withProgressUpdates(base);
-      const repoRoot = session !== undefined && workingDirectory !== undefined
-        ? workingDirectory.get(session)
-        : (session?.header?.cwd ?? process.cwd());
-      return composeSystemPrompt(prompt, repoRoot, config.loadAgentsMd);
-    },
+    text: ({ session }) => trunkSystemPrompt(session),
   });
 
   const registerWorkerTool = (kind) => {
@@ -419,7 +421,13 @@ export function apply(ctx, config) {
       if (agent === undefined) throw new Error('flare /btw requires a live agent session');
       const session = agent.session;
       const anchor = lastAssistantContinuation(session);
-      if (anchor === undefined) {
+      // A session with no Flare assistant turn yet has no trunk continuation to fork
+      // from. With the fixed flare catalog the trunk prompt is fully known without a
+      // transcript, so the run can mint an equivalent root of its own; a profile that
+      // assembles the catalog from host tool schemas still needs the transcript.
+      const canMintRoot = flareService.adapter?.fixedCatalog === true
+        && typeof flareService.adapter?.createRootContinuation === 'function';
+      if (anchor === undefined && !canMintRoot) {
         throw new Error('flare /btw requires a Flare assistant continuation in the session transcript (ask something first)');
       }
       const clean = String(question ?? '').trim();
@@ -434,7 +442,9 @@ export function apply(ctx, config) {
       const key = `${session.id}\u0000${callId}`;
       btwRuns.set(key, { controller, sessionId: session.id, callId });
       // `/btw` forks from the same trunk continuation a worker does: pin it for the run.
-      const releaseContinuation = pinContinuation(anchor.continuationId);
+      // A root minted for a fresh session is pinned once it exists (below).
+      let releaseContinuation = anchor === undefined ? () => {} : pinContinuation(anchor.continuationId);
+      let rootContinuationId;
       // `/btw` leaves the same compact worker-log record as a worker tool call, so a
       // replayed session can show the side question too. Exactly one, however it ends.
       const recorder = createWorkerRecorder({
@@ -451,6 +461,23 @@ export function apply(ctx, config) {
       };
       try {
         const capabilities = await flareService.adapter.capabilities(runSignal);
+        let parentContinuationId = anchor === undefined ? undefined : anchor.continuationId;
+        if (parentContinuationId === undefined) {
+          // Fresh session: mint the trunk-equivalent root for this side question alone,
+          // and pin it so nothing retires it while the worker forks from it.
+          const rootId = await flareService.adapter.createRootContinuation({
+            sessionId: session.id,
+            systemText: trunkSystemPrompt(session),
+            signal: runSignal,
+            reasoningEffort: model?.reasoningEffort,
+          });
+          if (typeof rootId !== 'string' || rootId.length === 0) {
+            throw new Error('flare /btw could not mint a root continuation for this fresh session');
+          }
+          rootContinuationId = rootId;
+          parentContinuationId = rootId;
+          releaseContinuation = pinContinuation(rootId);
+        }
         const authorizer = createWorkerAuthorizer({
           ctx,
           agent,
@@ -468,8 +495,9 @@ export function apply(ctx, config) {
           service: flareService,
           kind: 'btw',
           assignment: clean,
-          allTurnCalls: anchor.calls,
-          parentContinuationId: anchor.continuationId,
+          // A root minted for a fresh session has no main-thread tool calls to close.
+          allTurnCalls: anchor === undefined ? [] : anchor.calls,
+          parentContinuationId,
           activeCallId: callId,
           repoRoot,
           signal: runSignal,
@@ -503,6 +531,9 @@ export function apply(ctx, config) {
         throw error;
       } finally {
         btwRuns.delete(key);
+        // A minted root is this run's alone: retiring it while still pinned defers the
+        // delete until the release below, so the worker's last fork never loses it.
+        if (rootContinuationId !== undefined) flareService.adapter.retireContinuation?.(rootContinuationId);
         releaseContinuation();
       }
     };

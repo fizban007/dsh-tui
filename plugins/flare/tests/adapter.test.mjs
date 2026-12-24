@@ -123,6 +123,45 @@ test('the plugin syncs the budget at startup, on capability refresh, and honours
   ]);
 });
 
+test('createRootContinuation mints the trunk-equivalent root for a fresh session', async () => {
+  const adapter = new FlareAdapter(fakeContext, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 120000,
+    catalog: 'flare',
+  });
+  const requests = [];
+  adapter.client.getCapabilities = async () => ({ strict_tools: true, speculative_grammar_delivery: true, supports_vision: false });
+  adapter.client.createContinuation = async (request) => {
+    requests.push(request);
+    return { continuation_id: 'root-1' };
+  };
+  const id = await adapter.createRootContinuation({
+    sessionId: 'sess-fresh',
+    systemText: 'TRUNK PROMPT',
+    reasoningEffort: 'high',
+  });
+  assert.equal(id, 'root-1');
+  assert.equal(requests.length, 1);
+  const request = requests[0];
+  // The composed system prompt is the whole prefill prefix, under the session's cache salt
+  // the first real trunk turn would use.
+  assert.equal(request.cache_salt, 'sess-fresh');
+  assert.equal(request.prefill, true);
+  assert.equal(request.reasoning_effort, 'high');
+  assert.equal(request.messages.length, 1);
+  assert.equal(request.messages[0].role, 'ROLE_SYSTEM');
+  assert.equal(request.messages[0].parts[0].text, 'TRUNK PROMPT');
+  // The fixed flare catalog is sold at token 0: worker rounds send `tools: []`.
+  assert.ok(request.tools.some(tool => tool.name === 'finish'), 'the wire catalog carries the worker tools');
+  assert.ok(request.tools.every(tool => tool.strict === true));
+  // A server that returns no id leaves the caller to fail loudly instead of forking ''.
+  adapter.client.createContinuation = async () => ({});
+  assert.equal(await adapter.createRootContinuation({ sessionId: 'sess-fresh', systemText: 'x' }), '');
+  adapter.close();
+});
+
 test('capability refreshes notify observers once per fresh read', async () => {
   const adapter = new FlareAdapter(fakeContext, {
     provider: 'flare',

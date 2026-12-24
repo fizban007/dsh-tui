@@ -24,6 +24,23 @@ function host(flare: any, sessions: Record<string, any> = { s1: { agent: { sessi
   }
 }
 
+/**
+ * A host that lazily provisions the session record, the way the real bridge server does
+ * (`getOrCreateSession`): an empty session map still yields a live agent for a fresh id.
+ */
+function lazyHost(flare: any): FlareBridgeHost {
+  const sessions: Record<string, any> = {}
+  return {
+    flare: () => flare,
+    agentFor: async (sessionId: unknown) => {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+      sessions[sessionId] ??= { agent: { session: { id: sessionId } } }
+      return sessions[sessionId].agent
+    },
+    hasSession: (sessionId: string) => sessions[sessionId] !== undefined,
+  }
+}
+
 describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
   it('routes only the three Flare verbs', async () => {
     expect([...FLARE_METHODS]).toEqual(['flare/allow-session', 'flare/btw', 'flare/btw-cancel'])
@@ -41,6 +58,34 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
       .rejects.toThrow('unknown session nope')
     await expect(flareRequest(host(undefined), 'flare/btw', { sessionId: 'nope', question: 'x' }))
       .rejects.toThrow('unknown session nope')
+  })
+
+  it('awaits a lazily provisioned session so a fresh idle session can /btw and /allow', async () => {
+    // A fresh TUI session has no bridge record until its first prompt; the host creates
+    // it on demand, so neither verb may treat the missing record as fatal.
+    const runBtwSpy = vi.fn(async () => ({ output: 'because' }))
+    const allowSessionSpy = vi.fn()
+    const h = lazyHost({ runBtw: runBtwSpy, allowSession: allowSessionSpy })
+    await expect(flareRequest(h, 'flare/btw', { sessionId: 'fresh-1', question: 'why?' }))
+      .resolves.toEqual({ output: 'because' })
+    const call = runBtwSpy.mock.calls[0] as unknown as [{ agent: any; question: string }]
+    expect(call[0].agent).toEqual({ session: { id: 'fresh-1' } })
+    expect(call[0].question).toBe('why?')
+    await expect(flareRequest(h, 'flare/allow-session', { sessionId: 'fresh-2' })).resolves.toEqual({})
+    expect(allowSessionSpy).toHaveBeenCalledWith('fresh-2')
+    // The provisioned record is then held, so a later cancel/reuse sees the session.
+    expect(h.hasSession('fresh-1')).toBe(true)
+    // An async lookup that rejects still surfaces its own error, not a silent no-op.
+    const failing: FlareBridgeHost = {
+      flare: () => ({ runBtw: runBtwSpy }),
+      agentFor: async () => { throw new Error('unknown session gone') },
+      hasSession: () => false,
+    }
+    await expect(flareRequest(failing, 'flare/btw', { sessionId: 'gone', question: 'why?' }))
+      .rejects.toThrow('unknown session gone')
+    // Bad ids are still rejected before provisioning is attempted.
+    await expect(flareRequest(h, 'flare/btw', { sessionId: '', question: 'why?' }))
+      .rejects.toThrow('sessionId must be a non-empty string')
   })
 
   it('fails loudly, not silently, when the profile has no Flare provider', async () => {

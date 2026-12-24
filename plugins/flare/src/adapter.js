@@ -361,6 +361,35 @@ export class FlareAdapter extends LlmAdapter {
     };
   }
 
+  /**
+   * Mint a root continuation for a session that has no assistant turn yet (a fresh
+   * session's `/btw`). It is the same record the first real trunk turn would create —
+   * the whole composed system prompt as the prefill prefix plus the declared wire tool
+   * catalog, under the session's `cache_salt` — so the trunk's own root mint reuses the
+   * prefix cache and no session state is disturbed. The caller owns the id and must
+   * retire it when its fork ends.
+   */
+  async createRootContinuation({ sessionId, systemText, signal, reasoningEffort }) {
+    const capabilities = await this.capabilities(signal);
+    const mappedTools = this.fixedCatalog
+      ? buildFlareWireTools(capabilities)
+      : mapTools([], capabilities);
+    const input = [{
+      role: 'system',
+      content: [{ type: 'text', text: String(systemText ?? '') }],
+      source: { kind: 'system-prompt' },
+    }];
+    const request = {
+      messages: await this.mapMessages(input, true, new Map()),
+      tools: mappedTools,
+      cache_salt: `${sessionId}`,
+      prefill: true,
+    };
+    if (reasoningEffort !== undefined) request.reasoning_effort = String(reasoningEffort);
+    const info = await this.client.createContinuation(request, signal);
+    return typeof info?.continuation_id === 'string' ? info.continuation_id : '';
+  }
+
   async reusableAnchor(input, options, toolsHash) {
     let index = -1;
     for (let at = input.length - 1; at >= 0; at -= 1) {

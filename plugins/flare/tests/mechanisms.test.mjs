@@ -798,6 +798,117 @@ test('/btw cancel aborts an in-flight side question for the session', async () =
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('/btw in a fresh session mints and retires its own root continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-fresh-'));
+  const starts = [];
+  const roots = [];
+  const retired = [];
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      const finishArgs = JSON.stringify({ success: true, summary: 'fresh side answer', pins: [] });
+      yield {
+        tool_call_delta: {
+          call_index: 0, id: 'call-finish', name: 'finish',
+          arguments_delta: finishArgs, completed: true, arguments_json: finishArgs,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: 'btw-cont' }, finish_reason: 'tool_calls', prompt_tokens: 5, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const flareService = {
+    client,
+    adapter: {
+      fixedCatalog: true,
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+      async createRootContinuation(request) {
+        roots.push(request);
+        return 'root-cont';
+      },
+      retireContinuation(id) { retired.push(id); },
+    },
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'flare') return flareService;
+      if (name === 'workingDirectory') return { get: () => repo };
+      return undefined;
+    },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on() {},
+  };
+  applyAgent(ctx, {
+    systemPrompt: 'TRUNK PROMPT',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  // A fresh session: no turn yet, so no assistant message carries a continuation id.
+  const session = { id: 'sess-fresh', header: { cwd: repo }, deriveMessages: () => [] };
+  const agent = { session, model: { current: () => ({ reasoningEffort: undefined }) } };
+  const result = await flareService.runBtw({
+    agent, question: 'what is in a.txt?', callId: 'btw-1', signal: new AbortController().signal,
+  });
+  assert.match(result.output, /fresh side answer/);
+  // One root minted from the composed trunk prompt, under this session's id.
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].sessionId, 'sess-fresh');
+  assert.match(roots[0].systemText, /TRUNK PROMPT/);
+  const first = starts[0];
+  assert.equal(first.parent_continuation_id, 'root-cont');
+  // No pending main-thread tool calls: the delta is just the side question, and the
+  // minted root is the first record, so no exact-prefix replay is demanded.
+  assert.equal(first.require_exact_prefix, false);
+  assert.equal(first.delta_messages.length, 1);
+  assert.match(first.delta_messages[0].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  // The minted root belonged to this run alone and is retired when it ends.
+  assert.deepEqual(retired, ['root-cont']);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw without the fixed flare catalog still needs a trunk continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-no-root-'));
+  const flareService = {
+    client: { async deleteContinuation() {} },
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, max_model_len: 100000 };
+      },
+    },
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'flare') return flareService;
+      if (name === 'workingDirectory') return { get: () => repo };
+      return undefined;
+    },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on() {},
+  };
+  applyAgent(ctx, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  const session = { id: 'sess-fresh', header: { cwd: repo }, deriveMessages: () => [] };
+  const agent = { session, model: { current: () => ({ reasoningEffort: undefined }) } };
+  await assert.rejects(
+    flareService.runBtw({ agent, question: 'where is x?', callId: 'btw-2', signal: new AbortController().signal }),
+    /ask something first/,
+  );
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('tool-argument loop reasons name the tool that looped', () => {
   const segment = 'checked src/lib.rs line 42 and confirmed it matches; ';
   for (const toolName of ['finish', 'shell']) {
