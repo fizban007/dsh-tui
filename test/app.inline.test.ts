@@ -1,0 +1,151 @@
+import { PassThrough, Writable } from 'node:stream'
+import React from 'react'
+import { render } from 'ink'
+import { describe, expect, it } from 'vitest'
+import { App } from '../src/ui/App.js'
+import type { SessionController, SessionState } from '../src/ui/controller.js'
+
+/** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
+class Capture extends Writable {
+  isTTY = false
+  columns = 100
+  rows = 30
+  private readonly chunks: string[] = []
+  override _write(chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.chunks.push(String(chunk))
+    callback()
+  }
+  text(): string {
+    return this.chunks.join('')
+  }
+}
+
+/** A raw-mode-capable stdin stand-in: `useInput` calls `setRawMode` on mount. */
+function fakeStdin(): PassThrough {
+  const stdin = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown; ref?: () => unknown; unref?: () => unknown }
+  stdin.isTTY = true
+  stdin.setRawMode = () => stdin
+  stdin.ref = () => stdin
+  stdin.unref = () => stdin
+  return stdin
+}
+
+function baseState(items: SessionState['items'], extra: Partial<SessionState> = {}): SessionState {
+  return {
+    sessionId: 's', target: 'test', profile: 'test', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    status: 'running', inFlight: true, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
+    thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false, ...extra,
+  }
+}
+
+function fakeController(initial: SessionState): { controller: SessionController; set: (next: SessionState) => void } {
+  let snapshot = initial
+  const listeners = new Set<() => void>()
+  const noop = (): void => {}
+  const stub = {
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    getSnapshot: () => snapshot,
+    nativeCommandNames: () => undefined,
+    addNotice: noop, addInfo: noop, addCommand: noop,
+    stderrTail: () => [],
+    close: async () => {},
+  }
+  return {
+    controller: stub as unknown as SessionController,
+    set: (next: SessionState) => {
+      snapshot = next
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 20) })
+
+function mountInline(controller: SessionController): { app: ReturnType<typeof render>; stdout: Capture } {
+  const stdout = new Capture()
+  const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    stdout: stdout as unknown as NodeJS.WritableStream,
+    stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
+    stderr: new Capture() as unknown as NodeJS.WritableStream,
+    exitOnCtrlC: false,
+    interactive: false,
+    patchConsole: false,
+  })
+  return { app, stdout }
+}
+
+describe('inline mode (audit B8)', () => {
+  it('keeps streaming text out of the committed <Static> transcript', async () => {
+    const { controller, set } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      live: { reasoning: '', text: 'partial answer', tools: {} }, streamChars: 14,
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+
+    // While the text is still streaming, everything Ink has committed to the scrollback
+    // (the <Static> rows) is the user prompt alone — the provisional rows are live-region
+    // content, so they can still grow, be replaced by a retry, or disappear.
+    const midStream = stdout.text()
+    expect(midStream).toContain(' › q')
+    expect(midStream).not.toContain('partial answer')
+
+    // The real assistant message lands and the provisional text goes away.
+    set(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'partial answer' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    app.unmount()
+    await tick()
+
+    const output = stdout.text()
+    // The committed answer is printed exactly once. When provisional rows were fed to
+    // <Static> as well, the same text was printed twice: once while streaming and again
+    // when the assistant message arrived.
+    expect(output.split('partial answer').length - 1).toBe(1)
+    expect(output).toContain(' ├─ partial answer')
+  })
+
+  it('replaces provisional text when a retry restarts, leaving one committed answer', async () => {
+    const { controller, set } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      live: { reasoning: '', text: 'first attempt', tools: {} },
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    // A loop-guard retry throws the draft away and streams again.
+    set(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      live: { reasoning: '', text: 'second attempt', tools: {} },
+    }))
+    await tick()
+    expect(stdout.text()).not.toContain('first attempt')
+    expect(stdout.text()).not.toContain('second attempt')
+
+    set(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'second attempt' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    app.unmount()
+    await tick()
+
+    const output = stdout.text()
+    // Neither attempt is committed while streaming; the final answer is committed once.
+    expect(output).not.toContain('first attempt')
+    expect(output.split('second attempt').length - 1).toBe(1)
+  })
+
+  it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      live: { reasoning: '', text: 'still writing', tools: {} }, streamChars: 13,
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    // Committed rows only, before unmount: the prompt, no provisional text.
+    expect(stdout.text()).toContain(' › q')
+    expect(stdout.text()).not.toContain('still writing')
+    app.unmount()
+    await tick()
+    // The live frame painted at exit does carry the provisional tail.
+    expect(stdout.text()).toContain('still writing')
+  })
+})

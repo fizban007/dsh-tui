@@ -5,7 +5,7 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { appendHistory, loadHistory } from '../state/history.js'
 import { insertText, killToEndOfLine, normalizePaste } from '../core/input.js'
 import {
-  buildLogLines, cellWidth, sliceViewport, wrapParagraphs,
+  buildLogLines, cellWidth, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type RenderedLine, type Span,
 } from './lines.js'
 import {
@@ -624,7 +624,14 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
     : picker
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
-  const logLines = buildLogLines(state, width, expanded, palette, { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen })
+  const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
+  // Two halves on purpose: `committedLines` is the transcript (only items the session has
+  // actually recorded — inline mode feeds it to `<Static>`, which prints each row once and
+  // can never take it back), and `streaming` is the provisional reply text still being
+  // streamed, which belongs in the live region so it can grow or be replaced.
+  const committedLines = buildLogLines(state, width, expanded, palette, folds)
+  const streaming = streamingLines(state, width, folds)
+  const logLines = [...committedLines, ...streaming]
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
@@ -1124,10 +1131,20 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           </Box>
         )
         : (
-          <Static key={state.sessionId} items={logLines}>
+          <Static key={state.sessionId} items={committedLines}>
             {(line, index) => <SpanLine key={index} line={line} palette={palette} />}
           </Static>
         )}
+      {!fullscreen && streaming.length > 0
+        ? (
+          // Inline mode only: the fullscreen viewport already paints `logLines`, which is
+          // committed + streaming. Here `<Static>` owns the committed rows, so the
+          // provisional tail has to be its own live block above the activity line.
+          <Box flexDirection="column">
+            {streaming.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
+          </Box>
+        )
+        : null}
       {activePicker !== undefined && pickerView !== undefined
         ? (
           <>

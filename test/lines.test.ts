@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildLogLines, cellWidth, commandKind, duration, fitText, inlineSpans, markdownLines, pastTense, plainTranscript,
-  reasoningTitle, sliceViewport, summarySpans, wrapSpans, type RenderedLine, type Span,
+  reasoningTitle, sliceViewport, streamingLines, summarySpans, wrapSpans, type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
@@ -155,15 +155,57 @@ describe('log grammar', () => {
     const secondPromptRow = foldedLines.findIndex(line => line.includes('second question'))
     expect(folded[secondPromptRow]?.click).toEqual({ kind: 'turn', id: 6, expanded: true })
   })
-  it('hides live streaming text when the active turn is folded', () => {
+  it('keeps live streaming text out of the committed transcript and in its own tail', () => {
     const running = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
       status: 'running', inFlight: true, live: { reasoning: 'hmm', text: 'partial answer', tools: {} }, streamChars: 10,
     })
-    const open = textOf(buildLogLines(running, 60, false, p)).join('\n')
-    expect(open).toContain('partial answer')
-    const folded = textOf(buildLogLines(running, 60, false, p, { turns: new Map([[1, false]]) })).join('\n')
-    expect(folded).toContain('live question')
-    expect(folded).not.toContain('partial answer')
+    // The committed log (what `<Static>` prints, once and for all) never carries provisional text.
+    const committed = textOf(buildLogLines(running, 60, false, p)).join('\n')
+    expect(committed).toContain('live question')
+    expect(committed).not.toContain('partial answer')
+    // The provisional tail is its own render, so it can grow, be replaced or vanish.
+    const tail = textOf(streamingLines(running, 60)).join('\n')
+    expect(tail).toContain('partial answer')
+    expect(tail).not.toContain('live question')
+  })
+  it('renders the trunk draft when no official stream text has arrived yet', () => {
+    const drafting = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
+      status: 'running', inFlight: true, draft: { attemptId: 't1', text: 'draft answer', reasoning: 'hmm', startedAt: 0 },
+    })
+    expect(textOf(streamingLines(drafting, 60)).join('\n')).toContain('draft answer')
+    // The official stream wins once it starts.
+    const official = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
+      status: 'running', inFlight: true, live: { reasoning: '', text: 'official answer', tools: {} },
+      draft: { attemptId: 't1', text: 'draft answer', reasoning: 'hmm', startedAt: 0 },
+    })
+    const tail = textOf(streamingLines(official, 60)).join('\n')
+    expect(tail).toContain('official answer')
+    expect(tail).not.toContain('draft answer')
+  })
+  it('hides the streaming tail when the active turn is folded', () => {
+    const running = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
+      status: 'running', inFlight: true, live: { reasoning: 'hmm', text: 'partial answer', tools: {} }, streamChars: 10,
+    })
+    expect(textOf(streamingLines(running, 60)).join('\n')).toContain('partial answer')
+    expect(textOf(streamingLines(running, 60, { turns: new Map([[1, false]]) }))).toEqual([])
+    // A closed turn is never collapsed by the live tail.
+    const closed = stateWith([
+      { id: 1, kind: 'user', text: 'live question' },
+      { id: 2, kind: 'turn-end', outcome: 'completed' },
+    ], { live: { reasoning: '', text: 'late text', tools: {} } })
+    expect(textOf(streamingLines(closed, 60, { turns: new Map([[1, false]]) })).join('\n')).toContain('late text')
+  })
+  it('drops the streaming tail once the assistant message commits', () => {
+    const streaming = stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, live: { reasoning: '', text: 'hello', tools: {} },
+    })
+    expect(textOf(streamingLines(streaming, 60)).join('\n')).toContain('hello')
+    const committed = stateWith([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'hello' },
+    ], { live: { reasoning: '', text: '', tools: {} } })
+    expect(streamingLines(committed, 60)).toEqual([])
+    expect(textOf(buildLogLines(committed, 60, false, p)).join('\n')).toContain('hello')
   })
   it('folds reasoning to pi’s “Thinking...” label and expands to the whole block', () => {
     const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps', text: 'Checking the logs\nDetailed steps' }]
@@ -812,5 +854,13 @@ describe('plainTranscript', () => {
       { id: 2, kind: 'assistant', text: '**hello**' },
     ]), 60, p)
     expect(text).toBe(' › hi\n │\n ├─ hello')
+  })
+  it('keeps a still-streaming answer in the exit dump', () => {
+    const text = plainTranscript(stateWith(
+      [{ id: 1, kind: 'user', text: 'hi' }],
+      { status: 'running', inFlight: true, live: { reasoning: '', text: 'still writing', tools: {} } },
+    ), 60, p)
+    expect(text).toContain(' › hi')
+    expect(text).toContain('still writing')
   })
 })

@@ -1080,7 +1080,6 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
   const st = { printed: false, inTurn: false, inReply: false }
   const turns = folds.turns
   let silentTurn = false
-  let activeCollapsed = false
   const gap = (kind: string): void => {
     if (st.printed) out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }] } : { spans: [] })
     st.printed = true
@@ -1093,14 +1092,12 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
     if (silentTurn) {
       if (item.kind === 'turn-end') {
         silentTurn = false
-        activeCollapsed = false
         st.inTurn = false
         st.inReply = false
         continue
       }
       if (item.kind !== 'user') continue
       silentTurn = false
-      activeCollapsed = false
     }
     switch (item.kind) {
       case 'banner':
@@ -1127,7 +1124,6 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         st.inTurn = true
         st.inReply = false
         if (!open) silentTurn = true
-        activeCollapsed = !open
         break
       }
       case 'command':
@@ -1238,7 +1234,6 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
         out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt] })
         st.inTurn = false
         st.inReply = false
-        activeCollapsed = false
         break
       }
       case 'btw': {
@@ -1255,15 +1250,43 @@ export function buildLogLines(state: SessionState, width: number, expanded: bool
       }
     }
   }
-  // Streaming reply text appears immediately, as freehand prints each completed line.
-  const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
-  if (liveText.length > 0 && !activeCollapsed) {
-    const mark = [{ text: BRANCH, color: 'rule' }]
-    const rest = [{ text: ' │  ', color: 'rule' }]
-    wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
-      out.push({ spans: mergeSpans([...(index === 0 ? mark : rest), ...line.spans]) })
-    })
+  return out
+}
+
+/**
+ * Whether the active (trailing) turn is folded away: the last item is a user prompt whose
+ * turn the user collapsed, and no `turn/end` has closed it yet. Inline mode uses this to
+ * decide whether the provisional live text is shown at all.
+ */
+function activeTurnCollapsed(state: SessionState, folds: FoldOverrides): boolean {
+  const items = state.items
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]
+    if (item === undefined) continue
+    if (item.kind === 'turn-end') return false
+    if (item.kind === 'user') return folds.turns?.get(item.id) === false
   }
+  return false
+}
+
+/**
+ * The provisional tail: the reply text streamed so far (`live.text`, or the trunk draft
+ * before the official chunks arrive) as ` ├─ ` / ` │  ` rows. It is NOT part of the
+ * committed transcript — `buildLogLines` never includes it — because inline mode feeds
+ * `<Static>`, which prints an item once and never takes it back. Provisional rows have
+ * to stay in the live region so they can grow, be replaced by retries, or vanish when
+ * the real assistant message lands. Hidden while the active turn is folded.
+ */
+export function streamingLines(state: SessionState, width: number, folds: FoldOverrides = {}): RenderedLine[] {
+  const w = Math.max(24, width)
+  const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
+  if (liveText.length === 0 || activeTurnCollapsed(state, folds)) return []
+  const mark = [{ text: BRANCH, color: 'rule' }]
+  const rest = [{ text: ' │  ', color: 'rule' }]
+  const out: RenderedLine[] = []
+  wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
+    out.push({ spans: mergeSpans([...(index === 0 ? mark : rest), ...line.spans]) })
+  })
   return out
 }
 
@@ -1282,7 +1305,9 @@ export function sliceViewport(lines: RenderedLine[], height: number, anchor: num
 }
 
 export function plainTranscript(state: SessionState, width: number, palette: Palette, limit = 1000): string {
-  const lines = buildLogLines(state, width, false, palette)
+  // The scrollback dump is a snapshot, not a feed, so it carries the provisional tail too:
+  // a still-streaming answer should not vanish from the transcript when the TUI exits.
+  const lines = [...buildLogLines(state, width, false, palette), ...streamingLines(state, width)]
   return lines.slice(-limit).map(line => plain(line.spans).trimEnd()).join('\n').trimEnd()
 }
 
