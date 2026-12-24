@@ -28,6 +28,91 @@ function hasGitComponent(rel) {
   return rel.split(/[\\/]+/).some(part => part.toLowerCase() === '.git');
 }
 
+/** A symlink chain longer than this is treated as a loop: stop rather than spin. */
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Whether `candidate` lies inside `root` — strictly, unless `allowEqual` says the root
+ * itself counts (a shell `cwd` of `.`). Both paths must already be absolute.
+ */
+function isInsideRoot(root, candidate, allowEqual = false) {
+  const rel = path.relative(root, candidate);
+  if (rel === '') return allowEqual;
+  if (path.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`);
+}
+
+function lstatSyncOrUndefined(target) {
+  try {
+    return fs.lstatSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The real path `targetPath` names, even when its tail does not exist yet: walk up to the
+ * deepest existing ancestor, `realpathSync` it, and append the missing segments.
+ *
+ * Symlinks — a dangling one included — are followed hop by hop, so a link pointing outside
+ * the repository resolves to the outside path it names instead of to its own path inside
+ * the repository. That is what lets the containment checks see through a symlink that
+ * would otherwise make an external path look local.
+ */
+function canonicalizeExisting(targetPath, hops = 0) {
+  const absolute = path.resolve(targetPath);
+  if (hops > MAX_SYMLINK_HOPS) return absolute;
+  const tail = [];
+  let current = absolute;
+  for (;;) {
+    const stat = lstatSyncOrUndefined(current);
+    if (stat === undefined) {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      tail.push(path.basename(current));
+      current = parent;
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      let link;
+      try {
+        link = fs.readlinkSync(current);
+      } catch {
+        link = undefined;
+      }
+      if (link === undefined) return absolute;
+      const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(current), link);
+      const joined = tail.length === 0 ? resolved : path.resolve(resolved, ...tail.slice().reverse());
+      if (joined === absolute) return absolute;
+      return canonicalizeExisting(joined, hops + 1);
+    }
+    let base;
+    try {
+      base = fs.realpathSync(current);
+    } catch {
+      return absolute;
+    }
+    return tail.length === 0 ? base : path.join(base, ...tail.reverse());
+  }
+}
+
+/**
+ * Resolve a symlink whose logical place inside the repository is `logical` (its bytes live
+ * at `linkPath`, which may be in the upper layer): a relative target is resolved against the
+ * link's logical directory, then the remaining path segments are appended.
+ */
+function followLogicalLink(logical, linkPath, rest) {
+  let link;
+  try {
+    link = fs.readlinkSync(linkPath);
+  } catch {
+    return canonicalizeExisting(logical);
+  }
+  const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(logical), link);
+  const candidate = rest.length === 0 ? resolved : path.resolve(resolved, ...rest);
+  return canonicalizeExisting(candidate);
+}
+
 /** Whether `rel` lies inside the repository's `.git` directory. */
 function isGitInternal(rel) {
   return rel === '.git' || rel.startsWith('.git/');
@@ -279,7 +364,16 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
 
 export class OverlayWorkspace {
   constructor(repoRoot, { readOnly = false } = {}) {
-    this.repoRoot = path.resolve(repoRoot);
+    // Canonical from the start: every containment check compares against real paths, and a
+    // checkout reached through a symlinked parent (`/tmp` -> `/private/tmp`, a linked home)
+    // would otherwise make the repository's own files look like they escape it.
+    let canonical = path.resolve(repoRoot);
+    try {
+      canonical = fs.realpathSync(canonical);
+    } catch {
+      /* a path that does not exist yet stays as given */
+    }
+    this.repoRoot = canonical;
     this.readOnly = readOnly;
     this.root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-flare-ws-'));
     this.upper = path.join(this.root, 'upper');
@@ -303,17 +397,75 @@ export class OverlayWorkspace {
     return { absolute, relative };
   }
 
+  /**
+   * The real path a repository-relative path names, following symlinks from the workspace's
+   * upper layer or from the repository itself. A component that exists in `upper` shadows
+   * the repository's copy — a link the worker just created is the one that decides where
+   * the path goes. Components are walked one at a time so a symlinked *ancestor* is caught
+   * (`link/secret.txt`, not just `link`), and the result is canonicalized for links further
+   * along the target.
+   */
+  canonicalInside(absolute, relative) {
+    const parts = relative.split('/').filter(part => part.length > 0);
+    for (let index = 0; index < parts.length; index += 1) {
+      const prefix = parts.slice(0, index + 1);
+      const logical = path.join(this.repoRoot, ...prefix);
+      const upperPath = path.join(this.upper, ...prefix);
+      const upperStat = lstatSyncOrUndefined(upperPath);
+      if (upperStat !== undefined) {
+        if (upperStat.isSymbolicLink()) return followLogicalLink(logical, upperPath, parts.slice(index + 1));
+        // A real entry in the upper layer shadows the repository's copy: no symlink here.
+        continue;
+      }
+      const stat = lstatSyncOrUndefined(logical);
+      if (stat === undefined) break;
+      if (stat.isSymbolicLink()) return followLogicalLink(logical, logical, parts.slice(index + 1));
+    }
+    return canonicalizeExisting(absolute);
+  }
+
+  /**
+   * What `rel` names: `{ raw, absolute, relative, inside }`. A path that stays inside the
+   * repository is returned with its canonical absolute and relative forms, so a symlink
+   * (`ext -> /outside`, `hooks -> .git/hooks`) can never make an outside target look local
+   * or smuggle a write into `.git/`. A path that leaves the repository — lexically or
+   * through a symlink — is reported `inside: false` with the real path it names, so
+   * `read`/`edit`/`write` must pass it through the authorizer as an external file op.
+   */
   resolveTarget(rel) {
     const raw = String(rel ?? '').trim();
     if (raw.length === 0) throw new Error('path must not be empty');
-    const absolute = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(this.repoRoot, raw);
-    const relativeNative = path.relative(this.repoRoot, absolute);
-    const inside = relativeNative !== '' && !relativeNative.startsWith('..') && !path.isAbsolute(relativeNative);
-    const relative = (inside ? relativeNative : raw).replace(/\\/g, '/');
-    if (inside && hasGitComponent(relative)) {
+    const lexical = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(this.repoRoot, raw);
+    if (!isInsideRoot(this.repoRoot, lexical)) {
+      return { raw, absolute: lexical, relative: raw, inside: false };
+    }
+    const lexicalRelative = path.relative(this.repoRoot, lexical).replace(/\\/g, '/');
+    if (hasGitComponent(lexicalRelative)) {
       throw new Error(`refusing to touch files inside .git/ internals: ${raw}`);
     }
-    return { raw, absolute, relative, inside };
+    // Lexically inside, but the path may run through a symlink — one the repository already
+    // had, or one this workspace created in its upper layer — that leaves the repository.
+    const canonical = this.canonicalInside(lexical, lexicalRelative);
+    if (!isInsideRoot(this.repoRoot, canonical)) {
+      return { raw, absolute: canonical, relative: raw, inside: false };
+    }
+    const canonicalRelative = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
+    if (hasGitComponent(canonicalRelative)) {
+      throw new Error(`refusing to touch files inside .git/ internals: ${raw}`);
+    }
+    return { raw, absolute: canonical, relative: canonicalRelative, inside: true };
+  }
+
+  /**
+   * Whether writing `rel` in the repository would land outside it: an existing symlink on
+   * the way (or, with `includeDestination`, the destination itself) redirects the write.
+   * A change's own symlink is created after its destination is removed, so replacing a link
+   * only needs its parent checked.
+   */
+  writeEscapesRepo(rel, includeDestination = true) {
+    const dest = path.join(this.repoRoot, rel);
+    if (!isInsideRoot(this.repoRoot, canonicalizeExisting(path.dirname(dest)), true)) return true;
+    return includeDestination && !isInsideRoot(this.repoRoot, canonicalizeExisting(dest));
   }
 
   async authorizeExternal(op, absolute, raw) {
@@ -424,6 +576,11 @@ export class OverlayWorkspace {
 
   async edit(rel, target, replacement) {
     const trimmed = String(rel ?? '').trim();
+    // Defence in depth: the worker catalog already refuses `edit` in a read-only workspace,
+    // and a read-only workspace must not mutate a file even through an external path.
+    if (this.readOnly) {
+      return { content: `Error: Edit ${trimmed}: workspace is read-only`, summary: `Edit ${trimmed}`, isError: true };
+    }
     if (String(target ?? '').length === 0) {
       return { content: `Error: Edit ${trimmed}: target text must not be empty`, summary: `Edit ${trimmed}`, isError: true };
     }
@@ -488,6 +645,9 @@ export class OverlayWorkspace {
 
   async write(rel, content) {
     const trimmed = String(rel ?? '').trim();
+    if (this.readOnly) {
+      return { content: `Error: Write ${trimmed}: workspace is read-only`, summary: `Write ${trimmed}`, isError: true };
+    }
     let upperPath;
     let relative;
     try {
@@ -524,9 +684,25 @@ export class OverlayWorkspace {
       return { content: 'Error: Run: command must not be empty', summary: 'Run', isError: true };
     }
     const cwdRelRaw = String(cwd ?? '.').trim() || '.';
-    const cwdRel = path.relative(this.repoRoot, path.resolve(this.repoRoot, cwdRelRaw)).replace(/\\/g, '/') || '.';
-    if (cwdRel.startsWith('..') || path.isAbsolute(cwdRel)) {
-      return { content: `Error: Run: working directory escapes repository: ${cwdRelRaw}`, summary: `Run ${clampChars(commandText, 60)}`, isError: true };
+    const cwdAbsolute = path.resolve(this.repoRoot, cwdRelRaw);
+    const cwdSummary = `Run ${clampChars(commandText, 60)}`;
+    const escapeError = {
+      content: `Error: Run: working directory escapes repository: ${cwdRelRaw}`,
+      summary: cwdSummary,
+      isError: true,
+    };
+    // Lexical containment first, then the same symlink-aware check the file tools use: a
+    // directory that is a link — in the repository or created by this workspace — points the
+    // child's `cd` outside the read-only bind mount, where its write root would let even a
+    // read-only worker delete files the repository does not own.
+    if (!isInsideRoot(this.repoRoot, cwdAbsolute, true)) return escapeError;
+    const cwdRel = path.relative(this.repoRoot, cwdAbsolute).replace(/\\/g, '/') || '.';
+    if (cwdRel !== '.') {
+      if (hasGitComponent(cwdRel)) return escapeError;
+      const canonical = this.canonicalInside(cwdAbsolute, cwdRel);
+      const canonicalRel = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
+      if (!isInsideRoot(this.repoRoot, canonical, true)) return escapeError;
+      if (canonicalRel !== '.' && hasGitComponent(canonicalRel)) return escapeError;
     }
     if (typeof this.authorizer === 'function') {
       const decision = await this.authorizer({
@@ -557,7 +733,11 @@ export class OverlayWorkspace {
       'mount --bind "$1" "$1"',
       'mount -o remount,bind,ro "$1"',
       'mkdir -p "$4"',
-      'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3" "$4"',
+      // `userxattr` first: inside a user namespace the overlay's own metadata must live in
+      // the `user.` xattr namespace, and without it `rm -rf` of a directory that exists in
+      // `lowerdir` fails with EIO when overlayfs tries to mark the upper copy opaque. Kernels
+      // that predate the option fall back to the plain mount.
+      'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3,userxattr" "$4" 2>/dev/null || mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3" "$4"',
       'cd "$4/$5"',
       'exec bash -c "$6"',
     ].join('\n');
@@ -726,16 +906,23 @@ export class OverlayWorkspace {
         const dest = path.join(this.repoRoot, rel);
         const stat = await lstatOrUndefined(upperPath);
         if (stat === undefined) continue;
+        // Applying is the one write that leaves the overlay for the real repository, so a
+        // symlink the repository already had (or one the worker created) must not be able to
+        // redirect the copy, the symlink or the removal outside it. A destination that
+        // escapes is skipped, never followed.
         if (stat.isCharacterDevice()) {
+          if (this.writeEscapesRepo(rel, false)) continue;
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
           const targetRel = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
+          if (this.writeEscapesRepo(targetRel, false)) continue;
           await fsp.rm(path.join(this.repoRoot, targetRel), { recursive: true, force: true }).catch(() => {});
           continue;
         }
         if (stat.isDirectory()) {
+          if (this.writeEscapesRepo(rel)) continue;
           await fsp.mkdir(dest, { recursive: true });
           if (await isOverlayOpaqueDirectory(upperPath)) {
             // Opaque dir: remove repository entries that are absent from this upper dir.
@@ -747,12 +934,17 @@ export class OverlayWorkspace {
           await walkUpper(upperPath, rel);
           continue;
         }
-        await fsp.mkdir(path.dirname(dest), { recursive: true });
         if (stat.isSymbolicLink()) {
+          // The link replaces its destination, so only the destination's parent matters.
+          if (this.writeEscapesRepo(rel, false)) continue;
+          await fsp.mkdir(path.dirname(dest), { recursive: true });
           const link = await fsp.readlink(upperPath);
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           await fsp.symlink(link, dest).catch(() => {});
         } else {
+          // A copy follows an existing symlink at the destination, so it must not escape.
+          if (this.writeEscapesRepo(rel)) continue;
+          await fsp.mkdir(path.dirname(dest), { recursive: true });
           await copyAppliedFile(upperPath, dest, rel, stat);
         }
       }

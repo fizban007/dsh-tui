@@ -1,0 +1,169 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { FlareClient } from '../src/client.js';
+
+/**
+ * A fake bidirectional Append stream: an EventEmitter with the write/end/cancel surface
+ * `append` uses. Like grpc-js, a pending write reports failure through its callback —
+ * including when the stream is cancelled underneath it.
+ */
+class FakeAppendCall extends EventEmitter {
+  constructor({ writeError, emitError, autoWrite = true, autoEnd = false } = {}) {
+    super();
+    this.writeError = writeError;
+    this.emitError = emitError;
+    this.autoWrite = autoWrite;
+    this.autoEnd = autoEnd;
+    this.pending = [];
+    this.writes = [];
+    this.ended = false;
+    this.cancelled = false;
+  }
+
+  write(payload, callback) {
+    this.writes.push(payload);
+    if (callback !== undefined) this.pending.push(callback);
+    // The stream fails asynchronously: grpc-js reports the failure both on the call's
+    // `'error'` event and through the write callback, which is exactly the window where
+    // `append` has not reached `await done` yet.
+    if (this.emitError !== undefined) {
+      const error = this.emitError;
+      this.emitError = undefined;
+      setImmediate(() => this.emit('error', error));
+    }
+    if (this.autoWrite) {
+      const error = this.writeError;
+      setImmediate(() => this.settleWrites(error));
+    }
+    return false;
+  }
+
+  settleWrites(error) {
+    const callbacks = this.pending;
+    this.pending = [];
+    for (const callback of callbacks) callback(error);
+  }
+
+  end() {
+    this.ended = true;
+    if (this.autoEnd) setImmediate(() => this.emit('end'));
+  }
+
+  cancel() {
+    this.cancelled = true;
+    const error = Object.assign(new Error('Cancelled'), { code: 1 });
+    setImmediate(() => this.settleWrites(error));
+  }
+}
+
+function fakeClient(call) {
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = { append: () => call, close: () => {} };
+  return client;
+}
+
+/** Collect any unhandled rejection that surfaces while `body` runs. */
+async function watchUnhandled(body) {
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const result = await body();
+    // Node reports an unhandled rejection on a later turn of the event loop, so let both
+    // the microtask queue and a timer pass before saying there was none.
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { result, unhandled };
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+}
+
+test('append rejects cleanly and never leaks an unhandled rejection when the write and stream both fail', async () => {
+  const streamError = Object.assign(new Error('stream reset'), { code: 13 });
+  const writeError = Object.assign(new Error('write failed'), { code: 13 });
+  const call = new FakeAppendCall({ writeError, emitError: streamError });
+  const client = fakeClient(call);
+  const chunks = (async function* () {
+    yield { delta: 'never reached' };
+  })();
+
+  // `done` rejects on the stream error while the header write is failing, before `append`
+  // ever awaits it. Without a handler attached at creation that rejection is unhandled and
+  // takes the host process down.
+  const { result: rejection, unhandled } = await watchUnhandled(() =>
+    client.append({ continuation_id: 'cont-1' }, chunks, new AbortController().signal)
+      .then(() => undefined, error => error));
+
+  assert.ok(rejection instanceof Error, 'append rejected');
+  assert.match(rejection.message, /Flare append/);
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  assert.equal(call.writes.length, 1, 'only the header write was attempted');
+  assert.equal(call.cancelled, true, 'the stream was cancelled on the failure path');
+  assert.equal(call.ended, false);
+});
+
+test('append still rejects with the stream error when the writes succeed and the stream fails', async () => {
+  const streamError = Object.assign(new Error('stream reset'), { code: 13 });
+  const call = new FakeAppendCall({ emitError: streamError });
+  const client = fakeClient(call);
+  const chunks = (async function* () {
+    yield { delta: 'one' };
+  })();
+
+  const { result: rejection, unhandled } = await watchUnhandled(() =>
+    client.append({ continuation_id: 'cont-2' }, chunks, new AbortController().signal)
+      .then(() => undefined, error => error));
+
+  assert.ok(rejection instanceof Error, 'append rejected');
+  assert.match(rejection.message, /Flare append/);
+  assert.equal(call.writes.length, 2, 'header then one chunk were written');
+  assert.equal(call.ended, true, 'the stream was closed after the chunks');
+  assert.equal(call.cancelled, true, 'the stream was cancelled on the error path');
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});
+
+test('append aborts cleanly when the caller signal fires while a write is pending', async () => {
+  const call = new FakeAppendCall({ autoWrite: false });
+  const client = fakeClient(call);
+  const controller = new AbortController();
+  const chunks = (async function* () {
+    yield { delta: 'never reached' };
+  })();
+
+  const { result: rejection, unhandled } = await watchUnhandled(() => {
+    const pending = client.append({ continuation_id: 'cont-3' }, chunks, controller.signal);
+    // Abort while the header write is still in flight.
+    controller.abort();
+    return pending.then(() => undefined, error => error);
+  });
+
+  assert.ok(rejection instanceof Error, 'append rejected');
+  assert.match(rejection.message, /aborted|Cancelled/i);
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  assert.equal(call.cancelled, true, 'the stream was cancelled by the abort');
+});
+
+test('append resolves the response when the stream ends normally', async () => {
+  const call = new FakeAppendCall({ autoEnd: true });
+  call.on('data', () => {});
+  const client = fakeClient(call);
+  // Emit the single AppendResponse before the stream ends.
+  const originalWrite = call.write.bind(call);
+  call.write = (payload, callback) => {
+    const result = originalWrite(payload, callback);
+    setImmediate(() => call.emit('data', { continuation_id: 'cont-4', finish_reason: 'stop' }));
+    return result;
+  };
+  const chunks = (async function* () {
+    yield { delta: 'one' };
+  })();
+  const { result, unhandled } = await watchUnhandled(() =>
+    client.append({ continuation_id: 'cont-4' }, chunks, new AbortController().signal)
+      .then(value => value, error => error));
+
+  assert.ok(result !== undefined && !(result instanceof Error), `expected a response, got ${String(result)}`);
+  assert.equal(result.continuation_id, 'cont-4');
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});

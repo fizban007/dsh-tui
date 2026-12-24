@@ -153,6 +153,12 @@ export class FlareClient {
         else resolve(response);
       });
     });
+    // `done` rejects on a stream `error` or an abort, and either can happen while the
+    // header or a chunk is still being written — before any `await done` is reached. A
+    // rejection nobody is awaiting yet would surface as an unhandled rejection and take
+    // the whole host process down, so a no-op handler is attached the moment the promise
+    // exists. `await done` below still rethrows the exact error when it gets there.
+    done.catch(() => {});
     // Keep an error listener attached after settlement/cancel.
     call.on('error', () => {});
     try {
