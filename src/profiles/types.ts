@@ -69,7 +69,10 @@ export interface ToolEntry {
 
 /** Rendering context shared by the transcript renderers (the core's `LogContext`). */
 export type ToolRenderContext = LogContext
-export type ItemRenderContext = LogContext
+export type ItemRenderContext = LogContext & {
+  /** Whether this item sits inside an open agent turn (carries the main ` │` rail). */
+  readonly inTurn?: boolean
+}
 
 /**
  * The core surface a profile's notification handler may use. The controller owns

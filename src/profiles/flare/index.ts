@@ -129,7 +129,7 @@ export const flareProfile: ProfileExtension = {
     isLiveItem: item => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'),
     renderCustomItem(item, ctx, folds) {
       if (item.kind !== 'btw') return undefined
-      return btwLines(item, ctx.width, folds, ctx.expanded)
+      return btwLines(item, ctx.width, folds, ctx.expanded, ctx.inTurn === true)
     },
   },
   handleCommand(name, _raw, args, controller) {

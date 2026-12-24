@@ -600,6 +600,55 @@ describe('/btw cards: indented frame and click-to-fold', () => {
       }
     }
   })
+
+  it('keeps the main turn rail continuous when /btw renders inside an agent turn and stays 4-space indented when idle', () => {
+    const inTurnBtw = btwItem({ id: 10, btwId: 'btw-turn', durationMs: 1200, output: PINNED_OUTPUT })
+    const idleBtw = btwItem({ id: 20, btwId: 'btw-idle', durationMs: 800, output: PINNED_OUTPUT })
+
+    // Direct in-turn render keeps ` │  ` in columns 0..3 and still strips both rail and card frame on copy.
+    const direct = btwLines(inTurnBtw, 100, undefined, false, true)
+    for (const row of direct) {
+      expect(plain(row.spans).startsWith(' │  '), `missing turn rail: ${JSON.stringify(plain(row.spans))}`).toBe(true)
+      expect(row.decor).toBeGreaterThanOrEqual(cellWidth(' │  │'))
+    }
+    expect(plain(direct[0]!.spans)).toMatch(/^ │  ╭─ ▾ ◇ btw · /)
+    expect(plain(direct[direct.length - 1]!.spans)).toBe(' │  ╰─ ✓ done · 1.2s')
+    const width = Math.max(...direct.map(row => cellWidth(plain(row.spans))))
+    const copied = selectionText(direct, { start: { row: 0, col: 0 }, end: { row: direct.length - 1, col: width - 1 }, endBoundary: false })
+    for (const glyph of ['╭', '╰', '│', '─']) expect(copied).not.toContain(glyph)
+    expect(copied).toContain('The parser lives in src/parser.ts')
+
+    // Folded in-turn card keeps the turn rail too.
+    const [foldedInTurn] = btwLines(inTurnBtw, 100, { tools: new Map([['btw-card:btw-turn', false]]) }, false, true)
+    expect(plain(foldedInTurn!.spans)).toBe(' │  ─ ▸ ◇ btw · where is the parser? · ✓ done · 1.2s')
+    expect(foldedInTurn!.decor).toBe(cellWidth(' │  ─ '))
+
+    // End-to-end transcript: the /btw inside the turn gets ` │  `, the /btw after turn-end gets `    `.
+    const state = stateWith({
+      items: [
+        { id: 1, kind: 'user', text: 'fix the bug' },
+        inTurnBtw,
+        { id: 11, kind: 'assistant', text: 'Done.' },
+        { id: 12, kind: 'turn-end', outcome: 'completed', durationMs: 4000 },
+        idleBtw,
+      ],
+    })
+    const lines = rowTexts(buildLogLines(state, 100, false, PALETTE))
+    const turnCardStart = lines.findIndex(line => line.includes('╭─ ▾ ◇ btw · where is the parser?'))
+    const turnCardEnd = lines.findIndex((line, index) => index > turnCardStart && line.includes('╰─ ✓ done · 1.2s'))
+    expect(turnCardStart).toBeGreaterThan(0)
+    expect(turnCardEnd).toBeGreaterThan(turnCardStart)
+    for (let i = turnCardStart; i <= turnCardEnd; i += 1) {
+      expect(lines[i]!.startsWith(' │  '), `turn btw row ${i}: ${JSON.stringify(lines[i])}`).toBe(true)
+    }
+    const idleCardStart = lines.findIndex((line, index) => index > turnCardEnd && line.includes('╭─ ▾ ◇ btw · where is the parser?'))
+    const idleCardEnd = lines.findIndex((line, index) => index > idleCardStart && line.includes('╰─ ✓ done · 0.8s'))
+    expect(idleCardStart).toBeGreaterThan(turnCardEnd)
+    expect(idleCardEnd).toBeGreaterThan(idleCardStart)
+    for (let i = idleCardStart; i <= idleCardEnd; i += 1) {
+      expect(lines[i]!.startsWith('    '), `idle btw row ${i}: ${JSON.stringify(lines[i])}`).toBe(true)
+    }
+  })
 })
 
 // ---- fake bridge --------------------------------------------------------------------------------------------------- //
