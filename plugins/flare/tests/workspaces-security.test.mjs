@@ -4,7 +4,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { OverlayWorkspace } from '../src/workspaces.js';
+import { makeWorkspace } from './support/workspaces.mjs';
+import { makeRemovable } from '../src/workspaces.js';
+import { mergeModifyWorkspaces } from '../src/merge.js';
 
 /**
  * A repository plus an outside directory, both canonical (the workspace canonicalizes its
@@ -32,7 +34,7 @@ test('resolveTarget reports a symlink that leaves the repository as an external 
   const { repo, outside, cleanup } = await makeFixture();
   try {
     await fs.symlink(outside, path.join(repo, 'ext'));
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     const target = workspace.resolveTarget('ext/secret.txt');
     assert.equal(target.inside, false);
     assert.equal(target.absolute, path.join(outside, 'secret.txt'));
@@ -51,7 +53,7 @@ test('resolveTarget reports a symlink that leaves the repository as an external 
 test('a symlink in the workspace upper layer is followed by resolveTarget too', async () => {
   const { repo, outside, cleanup } = await makeFixture();
   try {
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     // A link the worker created in the overlay: the repository itself has no `ext`.
     await fs.symlink(outside, path.join(workspace.upper, 'ext'));
     const target = workspace.resolveTarget('ext/secret.txt');
@@ -67,7 +69,7 @@ test('read, write and edit through an escaping symlink all go to the authorizer 
   const { repo, outside, cleanup } = await makeFixture();
   try {
     await fs.symlink(outside, path.join(repo, 'ext'));
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     const seen = [];
     workspace.setAuthorizer(async (action) => {
       seen.push(action);
@@ -107,7 +109,7 @@ test('a symlink into .git/ is refused even though it stays inside the repository
   const { repo, cleanup } = await makeFixture();
   try {
     await fs.symlink(path.join(repo, '.git', 'hooks'), path.join(repo, 'hooks'));
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     assert.throws(() => workspace.resolveTarget('hooks/pre-commit'), /refusing to touch files inside \.git\/ internals/);
     const read = await workspace.read('hooks/pre-commit');
     assert.equal(read.isError, true);
@@ -125,7 +127,7 @@ test('shell refuses a working directory that escapes the repository through a sy
   const { repo, outside, cleanup } = await makeFixture();
   try {
     await fs.symlink(outside, path.join(repo, 'ext'));
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     const seen = [];
     workspace.setAuthorizer(async (action) => {
       seen.push(action);
@@ -151,7 +153,7 @@ test('shell refuses a working directory that escapes the repository through a sy
 test('shell refuses a working directory inside .git/', async () => {
   const { repo, cleanup } = await makeFixture();
   try {
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     const result = await workspace.shell('echo hi', '.git/hooks');
     assert.equal(result.isError, true);
     assert.match(result.content, /working directory escapes repository: \.git\/hooks/);
@@ -164,7 +166,7 @@ test('shell refuses a working directory inside .git/', async () => {
 test('a read-only workspace refuses edit and write even on external paths', async () => {
   const { repo, outside, cleanup } = await makeFixture();
   try {
-    const workspace = new OverlayWorkspace(repo, { readOnly: true });
+    const workspace = makeWorkspace(repo, { readOnly: true });
     const seen = [];
     workspace.setAuthorizer(async (action) => {
       seen.push(action);
@@ -196,7 +198,7 @@ test('shell can rm -rf a tracked directory in the overlay (userxattr mount)', as
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'], { cwd: repo });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: repo });
 
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     const probe = await workspace.shell('true', '.', 30);
     if (probe.isError && /unshare|overlay|Operation not permitted|Permission denied|Invalid argument/i.test(probe.content)) {
       await workspace.dispose();
@@ -224,7 +226,7 @@ test('applyToRepo never writes through a repository symlink that points outside'
   const { repo, outside, cleanup } = await makeFixture();
   try {
     await fs.symlink(outside, path.join(repo, 'ext'));
-    const workspace = new OverlayWorkspace(repo);
+    const workspace = makeWorkspace(repo);
     // The overlay holds a change at `ext/secret.txt`, reached through the repository's
     // escaping link: applying it must be skipped rather than following the link outside.
     await fs.mkdir(path.join(workspace.upper, 'ext'), { recursive: true });
@@ -232,6 +234,206 @@ test('applyToRepo never writes through a repository symlink that points outside'
     await workspace.applyToRepo();
     assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'top secret\n');
     await workspace.dispose();
+  } finally {
+    await cleanup();
+  }
+});
+
+test('applyToRepo reports a blocked symlink escape as a conflict and omits it from modified_paths', async () => {
+  const { repo, outside, cleanup } = await makeFixture();
+  const workspace = makeWorkspace(repo);
+  try {
+    await fs.symlink(outside, path.join(repo, 'ext'));
+    // The overlay holds a change at `ext/secret.txt`, reached through the repository's
+    // escaping link: applying it must not follow the link, and must not pretend it landed.
+    await fs.mkdir(path.join(workspace.upper, 'ext'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, 'ext', 'secret.txt'), 'from overlay\n');
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'top secret\n');
+    // The escaping directory is the blocked path: nothing under it is walked or written.
+    const blocked = applied.conflicts.find(conflict => conflict.rel === 'ext');
+    assert.ok(blocked !== undefined, `expected a conflict, got ${JSON.stringify(applied.conflicts)}`);
+    assert.equal(blocked.kind, 'symlink');
+    assert.equal(blocked.reason, 'blocked write outside repository through symlink');
+    assert.deepEqual(blocked.candidates, []);
+    assert.ok(
+      !applied.modified_paths.includes('ext/secret.txt'),
+      `the blocked path is still reported as modified: ${JSON.stringify(applied.modified_paths)}`,
+    );
+    assert.ok(
+      !applied.modified_paths.includes('ext'),
+      `the blocked directory is still reported as modified: ${JSON.stringify(applied.modified_paths)}`,
+    );
+  } finally {
+    await workspace.dispose();
+    await cleanup();
+  }
+});
+
+test('a symlinked cwd keeps absolute paths inside the overlay', async () => {
+  const { repo, cleanup } = await makeFixture();
+  const linkRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-link-')));
+  const link = path.join(linkRoot, 'repo');
+  const workspace = makeWorkspace(repo);
+  try {
+    // The repository at `repo` is reached through a symlinked parent (`/link -> /real`), so
+    // an absolute path built from that cwd is lexically outside `repoRoot` but names a file
+    // of the repository. It must stay an overlay operation — not an external file op that
+    // bypasses the overlay and writes the real repository directly.
+    await fs.symlink(repo, link);
+    const absolute = path.join(link, 'a.txt');
+    const target = workspace.resolveTarget(absolute);
+    assert.equal(target.inside, true);
+    assert.equal(target.relative, 'a.txt');
+    assert.equal(target.absolute, path.join(repo, 'a.txt'));
+
+    // Reading the repository's own file through the link is an inside read too.
+    const read = await workspace.read(path.join(link, 'inside.txt'));
+    assert.equal(read.isError, false, read.content);
+    assert.match(read.content, /inside/);
+
+    const wrote = await workspace.write(absolute, 'via link\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    // The write landed in the overlay: the repository has no `a.txt` until it is applied.
+    await assert.rejects(fs.stat(path.join(repo, 'a.txt')), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'a.txt'), 'utf8'), 'via link\n');
+    const diff = await workspace.diff();
+    assert.deepEqual(diff.files.map(file => [file.rel_path, file.kind]), [['a.txt', 'created']]);
+
+    // Applying it writes the repository's own file, not a copy beside the link.
+    await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'via link\n');
+  } finally {
+    await workspace.dispose();
+    await fs.rm(linkRoot, { recursive: true, force: true });
+    await cleanup();
+  }
+});
+
+test('a sibling write through another sibling\'s escaping symlink never leaves the repository', async () => {
+  const { repo, outside, cleanup } = await makeFixture();
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
+  try {
+    // Sibling A drops an escaping symlink into its overlay; sibling B writes "through" it.
+    await fs.symlink(outside, path.join(first.upper, 'hook'));
+    const wrote = await second.write('hook/pwned.txt', 'pwned\n');
+    assert.notEqual(wrote?.isError, true, JSON.stringify(wrote));
+
+    const merged = await mergeModifyWorkspaces(repo, [first, second]);
+    // Nothing was written outside the repository.
+    assert.equal(await fs.stat(path.join(outside, 'pwned.txt')).then(() => true, () => false), false);
+    // The blocked change is reported as a symlink conflict, not a silent success.
+    const blocked = merged.conflicts.find(conflict => conflict.rel === 'hook/pwned.txt');
+    assert.ok(blocked !== undefined, `expected a conflict, got ${JSON.stringify(merged.conflicts)}`);
+    assert.equal(blocked.kind, 'symlink');
+    assert.equal(blocked.reason, 'blocked write outside repository through symlink');
+    assert.deepEqual(blocked.candidates, []);
+    assert.ok(!merged.modified_paths.includes('hook/pwned.txt'), JSON.stringify(merged.modified_paths));
+  } finally {
+    await first.dispose();
+    await second.dispose();
+    await cleanup();
+  }
+});
+
+test('dispose removes a workspace whose mount left a mode-000 work directory', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    const workspace = makeWorkspace(repo);
+    // An overlayfs mount with `userxattr` leaves the mount's work directory at mode 000.
+    // `rm -r` cannot descend into a directory it may not search, so the removal failed and
+    // the workspace tree leaked in /tmp: restore the bits, then the removal succeeds.
+    const workDir = path.join(workspace.root, 'run-1', 'work');
+    const workWork = path.join(workDir, 'work');
+    await fs.mkdir(path.join(workWork, 'sub'), { recursive: true });
+    await fs.writeFile(path.join(workWork, 'sub', 'leftover'), 'x\n');
+    await fs.chmod(workWork, 0o000);
+
+    // The helper gives the unreadable directory its bits back, and every other directory
+    // in the tree keeps owner read/write/search so the removal can traverse it.
+    await makeRemovable(workspace.root);
+    assert.equal((await fs.stat(workWork)).mode & 0o700, 0o700);
+    assert.equal((await fs.stat(path.join(workWork, 'sub'))).mode & 0o700, 0o700);
+
+    // And `dispose()` removes the tree even when a mode-000 directory is back inside it.
+    await fs.chmod(workWork, 0o000);
+    await workspace.dispose();
+    assert.equal(await fs.stat(workspace.root).then(() => true, () => false), false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a write whose destination is a directory is refused up front', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await fs.mkdir(path.join(repo, 'notes'), { recursive: true });
+    const workspace = makeWorkspace(repo);
+
+    // The repository's own directory is the effective entry: the write is refused here,
+    // where the worker can read it, instead of failing later with EISDIR at apply time.
+    const overRepoDir = await workspace.write('notes', 'not a directory\n');
+    assert.equal(overRepoDir.isError, true);
+    assert.match(overRepoDir.content, /notes is a directory/);
+    // Nothing was copied up for the refused write, and the repository's directory is intact.
+    assert.equal(await fs.stat(path.join(workspace.upper, 'notes')).then(() => true, () => false), false);
+    assert.equal((await fs.stat(path.join(repo, 'notes'))).isDirectory(), true);
+
+    // A directory that exists only in the overlay (created by the worker) is refused too.
+    await fs.mkdir(path.join(workspace.upper, 'built', 'inner'), { recursive: true });
+    const overOverlayDir = await workspace.write('built', 'x\n');
+    assert.equal(overOverlayDir.isError, true);
+    assert.match(overOverlayDir.content, /built is a directory/);
+
+    // A plain file — including one inside that directory — still writes.
+    const inner = await workspace.write('built/inner/ok.txt', 'fine\n');
+    assert.equal(inner.isError, false, inner.content);
+    const fresh = await workspace.write('fresh.txt', 'hello\n');
+    assert.equal(fresh.isError, false, fresh.content);
+    await workspace.dispose();
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a file replaced by a directory applies and merges without EEXIST', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await fs.writeFile(path.join(repo, 'f2'), 'a file\n');
+    // `rm f2 && mkdir f2`: the worker's overlay holds a directory where the repository has a
+    // file. Applying must replace the file, not fail with EEXIST.
+    const applying = makeWorkspace(repo);
+    await fs.mkdir(path.join(applying.upper, 'f2'), { recursive: true });
+    await fs.writeFile(path.join(applying.upper, 'f2', 'inner.txt'), 'inner\n');
+    const applied = await applying.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.stat(path.join(repo, 'f2'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'f2', 'inner.txt'), 'utf8'), 'inner\n');
+
+    // The same shape through the sibling merge.
+    await fs.writeFile(path.join(repo, 'g2'), 'another file\n');
+    const merging = makeWorkspace(repo);
+    await fs.mkdir(path.join(merging.upper, 'g2'), { recursive: true });
+    await fs.writeFile(path.join(merging.upper, 'g2', 'inner.txt'), 'merged\n');
+    const merged = await mergeModifyWorkspaces(repo, [merging]);
+    assert.deepEqual(merged.conflicts, []);
+    assert.equal((await fs.stat(path.join(repo, 'g2'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'g2', 'inner.txt'), 'utf8'), 'merged\n');
+
+    // And the reverse: a file replacing a directory (`rm -r d2 && touch d2`).
+    await fs.mkdir(path.join(repo, 'd2'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'd2', 'old.txt'), 'old\n');
+    const replacing = makeWorkspace(repo);
+    await fs.writeFile(path.join(replacing.upper, 'd2'), 'now a file\n');
+    const replaced = await replacing.applyToRepo();
+    assert.deepEqual(replaced.conflicts, []);
+    assert.equal((await fs.stat(path.join(repo, 'd2'))).isFile(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'd2'), 'utf8'), 'now a file\n');
+
+    await applying.dispose();
+    await merging.dispose();
+    await replacing.dispose();
   } finally {
     await cleanup();
   }

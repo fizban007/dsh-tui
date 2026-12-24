@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createModifyBatcher, createModifyJoin, MODIFY_BATCH_DEADLINE_MS } from '../src/batch.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from '../src/merge.js';
-import { OverlayWorkspace } from '../src/workspaces.js';
+import { makeWorkspace } from './support/workspaces.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -536,8 +536,8 @@ test('a late sibling merges against the pre-batch base and reports a real confli
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-base-'));
   await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await first.edit('lines.txt', 'two', 'TWO first');
   await second.edit('lines.txt', 'two', 'TWO second');
 
@@ -602,4 +602,68 @@ test('whenSettled waits for a batch that nobody awaits, and never rejects', asyn
   merger.reject(new Error('merge failed'));
   await waiting;
   assert.equal(done, true);
+});
+
+test('dispose(prefix) drops the session\'s settled record once its apply finishes', async () => {
+  const applied = [];
+  const gate = deferred();
+  const batcher = createModifyBatcher({
+    apply: async (workspace) => { applied.push(workspace); await gate.promise; return { modified_paths: [workspace] }; },
+    merge: async workspaces => ({ modified_paths: workspaces }),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's40' };
+  const repeat = () => batcher.join({ key: 's40:c', expected: 1, workspace: 'w1', context, callId: 'a' });
+
+  const done = repeat();
+  await tick();
+  // While the apply is in flight the settled record is what dedupes a repeat report for
+  // the call the batch counted.
+  assert.equal(await repeat(), undefined);
+  assert.equal(applied.length, 1);
+
+  // Disposing some other session leaves this session's record alone.
+  batcher.dispose('s41:');
+  assert.equal(await repeat(), undefined);
+  assert.equal(applied.length, 1);
+
+  // Disposing this session flushes it, but the record is not dropped while the apply it
+  // started is still running: a report for the same call is still that worker.
+  batcher.dispose('s40:');
+  assert.equal(await repeat(), undefined);
+  assert.equal(applied.length, 1, 'the in-flight apply is still the only one');
+
+  gate.resolve();
+  await done;
+  await tick();
+
+  // The apply has finished, so the record is gone: the same call id is no longer known
+  // and starts a fresh batch, which waits for its sibling.
+  await batcher.join({ key: 's40:c', expected: 2, workspace: 'w1', context, callId: 'a' });
+  assert.equal(batcher.pending(), 1, 'the cleared call id started a new, waiting batch');
+  batcher.dispose('s40:');
+});
+
+test('dispose(prefix) clears a settled record immediately when nothing is in flight', async () => {
+  const applied = [];
+  const batcher = createModifyBatcher({
+    apply: async (workspace) => { applied.push(workspace); return { modified_paths: [workspace] }; },
+    merge: async workspaces => ({ modified_paths: workspaces }),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's42' };
+  await batcher.join({ key: 's42:c', expected: 1, workspace: 'w1', context, callId: 'a' });
+  await tick();
+  assert.deepEqual(applied, ['w1']);
+
+  // Settled: a repeat report for the counted call is ignored.
+  assert.equal(await batcher.join({ key: 's42:c', expected: 1, workspace: 'w1', context, callId: 'a' }), undefined);
+  assert.equal(applied.length, 1);
+
+  batcher.dispose('s42:');
+  assert.equal(batcher.pending(), 0);
+
+  // Nothing is settled for the session any more: the same call id now starts a fresh
+  // batch and applies on its own.
+  await batcher.join({ key: 's42:c', expected: 1, workspace: 'w2', context, callId: 'a' });
+  await tick();
+  assert.deepEqual(applied, ['w1', 'w2']);
 });

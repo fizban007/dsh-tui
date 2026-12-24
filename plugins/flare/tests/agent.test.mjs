@@ -15,7 +15,7 @@ import {
   composeSystemPrompt,
   withProgressUpdates,
 } from '../src/system-prompt.js';
-import { OverlayWorkspace } from '../src/workspaces.js';
+import { makeWorkspace, releasing } from './support/workspaces.mjs';
 import { formatConflictsBlock, formatSiblingConflictsBlock, runWorker } from '../src/worker.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 
@@ -95,7 +95,7 @@ test('parseWorkerReturnJson validates finish payloads', () => {
 test('overlay workspace isolates edits and applies successful work', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-repo-'));
   await fs.writeFile(path.join(repo, 'a.txt'), 'alpha\nbeta\n');
-  const workspace = new OverlayWorkspace(repo, { readOnly: false });
+  const workspace = makeWorkspace(repo, { readOnly: false });
   assert.match((await workspace.read('a.txt')).content, /L1: alpha/);
   assert.equal((await workspace.edit('a.txt', 'beta', 'BETA')).isError, false);
   assert.equal((await workspace.write('created.txt', 'new\n')).isError, false);
@@ -236,7 +236,7 @@ test('gitignored churn stays out of a worker diff but is still applied as-is', a
   gitSync(repo, 'add', '-f', 'kept.log');
   gitSync(repo, 'commit', '-qm', 'init');
 
-  const workspace = new OverlayWorkspace(repo);
+  const workspace = makeWorkspace(repo);
   // Builder churn: a dependency cache, a vitest results file and a build output.
   await workspace.write('node_modules/.vitest-cache/entry.js', 'cache\n'.repeat(400));
   await workspace.write('node_modules/.vite/results.json', '{"version":1}\n');
@@ -277,8 +277,8 @@ test('parallel modify merge discards gitignored outputs from every sibling', asy
   gitSync(repo, 'add', '-A');
   gitSync(repo, 'commit', '-qm', 'init');
 
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await first.write('dist/a.js', 'a\n');
   await first.write('node_modules/.cache/a.js', 'cache\n');
   await first.edit('app.js', 'one', 'ONE');
@@ -304,7 +304,7 @@ test('parallel modify merge discards gitignored outputs from every sibling', asy
 test('without git, the always-ignored directory names still filter the change set', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-nogit-'));
   await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
-  const workspace = new OverlayWorkspace(repo);
+  const workspace = makeWorkspace(repo);
   await workspace.write('node_modules/pkg/index.js', 'dep\n');
   await workspace.write('target/debug/out', 'build\n');
   await workspace.write('dist/bundle.js', 'built\n');
@@ -329,7 +329,7 @@ test('a tracked file named like an ignored directory keeps its change', async ()
   gitSync(repo, 'commit', '-qm', 'init');
 
   // Editing the file named `target` is a real change.
-  const editing = new OverlayWorkspace(repo);
+  const editing = makeWorkspace(repo);
   await editing.edit('target', 'file that', 'FILE that');
   await editing.edit('app.js', 'one', 'ONE');
   const edited = await editing.diff();
@@ -337,7 +337,7 @@ test('a tracked file named like an ignored directory keeps its change', async ()
   await editing.dispose();
 
   // Deleting it is a real deletion, too.
-  const deleting = new OverlayWorkspace(repo);
+  const deleting = makeWorkspace(repo);
   const removed = await deleting.shell('rm target', '.', 30);
   assert.equal(removed.isError, false);
   const deleted = await deleting.diff();
@@ -350,7 +350,7 @@ test('a tracked file named like an ignored directory keeps its change', async ()
   await fs.writeFile(path.join(dirRepo, 'app.js'), 'one\n');
   gitSync(dirRepo, 'add', '-A');
   gitSync(dirRepo, 'commit', '-qm', 'init');
-  const scratch = new OverlayWorkspace(dirRepo);
+  const scratch = makeWorkspace(dirRepo);
   await scratch.write('target/debug/out', 'build\n');
   await scratch.write('node_modules/pkg/index.js', 'dep\n');
   await scratch.edit('app.js', 'one', 'ONE');
@@ -371,7 +371,7 @@ test('creating a new file named like an ignored directory keeps its change', asy
   // A brand-new file whose *name* is an always-ignored directory name is a real
   // change: `.gitignore`'s `node_modules/` and `target/` match directories only, and
   // the always-ignored rule is applied to directories, not to files.
-  const creating = new OverlayWorkspace(repo);
+  const creating = makeWorkspace(repo);
   await creating.write('target', 'a new file called target\n');
   await creating.write('node_modules', 'a new file called node_modules\n');
   await creating.edit('app.js', 'one', 'ONE');
@@ -392,7 +392,7 @@ test('creating a new file named like an ignored directory keeps its change', asy
   await fs.writeFile(path.join(dirRepo, 'app.js'), 'one\n');
   gitSync(dirRepo, 'add', '-A');
   gitSync(dirRepo, 'commit', '-qm', 'init');
-  const scratch = new OverlayWorkspace(dirRepo);
+  const scratch = makeWorkspace(dirRepo);
   await scratch.write('target/debug/out', 'build\n');
   await scratch.write('node_modules/pkg/index.js', 'dep\n');
   await scratch.edit('app.js', 'one', 'ONE');
@@ -406,15 +406,15 @@ test('creating a new file named like an ignored directory keeps its change', asy
 test('parallel modify workspaces merge disjoint edits and mark conflicts', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-'));
   await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\nfour\n');
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await first.edit('lines.txt', 'one', 'ONE');
   await second.edit('lines.txt', 'four', 'FOUR');
   const merged = await mergeModifyWorkspaces(repo, [first, second]);
   assert.deepEqual(merged.conflicts, []);
   assert.equal(await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'), 'ONE\ntwo\nthree\nFOUR\n');
-  const third = new OverlayWorkspace(repo);
-  const fourth = new OverlayWorkspace(repo);
+  const third = makeWorkspace(repo);
+  const fourth = makeWorkspace(repo);
   await third.edit('lines.txt', 'two', 'TWO-a');
   await fourth.edit('lines.txt', 'two', 'TWO-b');
   const conflicted = await mergeModifyWorkspaces(repo, [third, fourth]);
@@ -437,8 +437,8 @@ test('binary merge conflicts keep both candidates and never write markers into t
   const ours = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0a, 0x0b, 0x0c]);
   const theirs = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0e, 0x0f]);
   await fs.writeFile(path.join(repo, 'logo.png'), base);
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await fs.writeFile(path.join(first.upper, 'logo.png'), ours);
   await fs.writeFile(path.join(second.upper, 'logo.png'), theirs);
 
@@ -470,8 +470,8 @@ test('merge candidates never overwrite an existing file', async () => {
   // A file the repository already has under the candidate name (an earlier merge's
   // candidate, or real content) must survive untouched.
   await fs.writeFile(path.join(repo, 'logo.png.base'), 'pre-existing\n');
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await fs.writeFile(path.join(first.upper, 'logo.png'), ours);
   await fs.writeFile(path.join(second.upper, 'logo.png'), theirs);
 
@@ -499,8 +499,8 @@ test('merge conflicts are attributed to the sibling whose change conflicted', as
   const build = async () => {
     const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-owner-'));
     await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
-    const first = new OverlayWorkspace(repo);
-    const second = new OverlayWorkspace(repo);
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
     await first.edit('lines.txt', 'two', 'TWO-a');
     await second.edit('lines.txt', 'two', 'TWO-b');
     return { repo, first, second };
@@ -541,8 +541,8 @@ test('identical binary changes from two siblings merge cleanly', async () => {
   const base = Buffer.from([0x00, 0x01, 0x02]);
   const shared = Buffer.from([0x00, 0x09, 0x09]);
   await fs.writeFile(path.join(repo, 'logo.png'), base);
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await fs.writeFile(path.join(first.upper, 'logo.png'), shared);
   await fs.writeFile(path.join(second.upper, 'logo.png'), shared);
 
@@ -562,8 +562,8 @@ test('merge keeps a sibling chmod +x when the other sibling only edited the text
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-chmod-a-'));
   await fs.writeFile(path.join(repo, 'run.sh'), 'echo hi\n');
   await fs.chmod(path.join(repo, 'run.sh'), 0o644);
-  const editor = new OverlayWorkspace(repo);
-  const chmodder = new OverlayWorkspace(repo);
+  const editor = makeWorkspace(repo);
+  const chmodder = makeWorkspace(repo);
   await editor.edit('run.sh', 'hi', 'HELLO');
   // A worker's `chmod +x` leaves the upper copy with the same bytes under a new mode.
   await fs.mkdir(path.dirname(path.join(chmodder.upper, 'run.sh')), { recursive: true });
@@ -589,8 +589,8 @@ test('merge keeps an earlier sibling chmod +x when a later sibling edits the tex
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-chmod-b-'));
   await fs.writeFile(path.join(repo, 'run.sh'), 'echo hi\n');
   await fs.chmod(path.join(repo, 'run.sh'), 0o644);
-  const chmodder = new OverlayWorkspace(repo);
-  const editor = new OverlayWorkspace(repo);
+  const chmodder = makeWorkspace(repo);
+  const editor = makeWorkspace(repo);
   await fs.mkdir(path.dirname(path.join(chmodder.upper, 'run.sh')), { recursive: true });
   await fs.copyFile(path.join(repo, 'run.sh'), path.join(chmodder.upper, 'run.sh'));
   await fs.chmod(path.join(chmodder.upper, 'run.sh'), 0o755);
@@ -613,8 +613,8 @@ test('merge keeps an earlier sibling chmod +x when a later sibling edits the tex
 test('a supplied pre-batch base exposes a conflict the live repository would hide', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-base-'));
   await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
-  const first = new OverlayWorkspace(repo);
-  const second = new OverlayWorkspace(repo);
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
   await first.edit('lines.txt', 'two', 'TWO first');
   await second.edit('lines.txt', 'two', 'TWO second');
 
@@ -637,6 +637,57 @@ test('a supplied pre-batch base exposes a conflict the live repository would hid
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('a worker started after an earlier batch landed merges its edit cleanly', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-late-worker-'));
+  await fs.writeFile(path.join(repo, 'lines.txt'), 'one\n');
+
+  // The batch's pre-batch base: the file before any sibling of it landed.
+  const baseBytes = new Map([['lines.txt', await fs.readFile(path.join(repo, 'lines.txt'))]]);
+  const baseModes = new Map([['lines.txt', (await fs.lstat(path.join(repo, 'lines.txt'))).mode & 0o777]]);
+
+  // An earlier sibling of the batch lands first, adding a line.
+  const earlier = makeWorkspace(repo);
+  await earlier.write('lines.txt', 'one\ntwo\n');
+  await earlier.applyToRepo();
+  assert.equal(await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'), 'one\ntwo\n');
+
+  // A straggler starts now — it never saw the pre-batch file — and edits the line the
+  // earlier sibling added.
+  const late = makeWorkspace(repo);
+  await late.edit('lines.txt', 'two', 'two late');
+  assert.equal(
+    late.baseSnapshots.get('lines.txt')?.bytes?.toString('utf8'),
+    'one\ntwo\n',
+    'the workspace recorded the post-batch file it edited from as its own base',
+  );
+
+  // Merging it against the batch-wide pre-batch base would report a conflict; the
+  // worker's own recorded base applies its edit cleanly.
+  const merged = await mergeModifyWorkspaces(repo, [late], { baseBytes, baseModes });
+  assert.deepEqual(merged.conflicts, []);
+  assert.equal(await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'), 'one\ntwo late\n');
+  assert.deepEqual(merged.modified_paths, ['lines.txt']);
+
+  // Concurrent siblings of one batch both record the same pre-batch bytes, so their merge
+  // still sees the pre-batch base and reports a conflict.
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
+  await first.edit('lines.txt', 'two late', 'TWO first');
+  await second.edit('lines.txt', 'two late', 'TWO second');
+  const concurrent = await mergeModifyWorkspaces(repo, [first, second]);
+  assert.equal(concurrent.conflicts.length, 1);
+  assert.match(
+    await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'),
+    /<<<<<<< ours\nTWO first\n=======\nTWO second\n>>>>>>> theirs/m,
+  );
+
+  await earlier.dispose();
+  await late.dispose();
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('formatConflictsBlock lists each conflict with its preserved candidates', () => {
   assert.equal(formatConflictsBlock([]), '');
   assert.equal(formatConflictsBlock(undefined), '');
@@ -645,6 +696,9 @@ test('formatConflictsBlock lists each conflict with its preserved candidates', (
     { rel: 'lines.txt', kind: 'text', reason: '1 merge conflict(s) — conflict markers written', candidates: [] },
   ]);
   assert.match(block, /^\n\nConflicts \(2\)/);
+  // No owner: these came from applying this worker's own change (a blocked escape, say),
+  // not from a sibling batch merge.
+  assert.match(block, /^\n\nConflicts \(2\) — this worker's change could not be applied to the repository:/);
   assert.match(block, /- logo\.png — binary conflict — kept ours in place, no markers written; candidates: logo\.png\.base, logo\.png\.theirs/);
   assert.match(block, /- lines\.txt — 1 merge conflict\(s\) — conflict markers written$/m);
 });
@@ -716,7 +770,7 @@ test('a modify worker reports merge conflicts instead of clean success', async (
     activeCallId: 'call-modify',
     repoRoot: repo,
     signal: new AbortController().signal,
-    onModifyResult: async () => merged,
+    onModifyResult: releasing(merged),
   });
   assert.match(result, /^success: false\nSummary: updated a\.txt/);
   assert.match(result, /Conflicts \(1\)/);
@@ -732,7 +786,7 @@ test('a modify worker reports merge conflicts instead of clean success', async (
     activeCallId: 'call-modify',
     repoRoot: repo,
     signal: new AbortController().signal,
-    onModifyResult: async () => ({ modified_paths: ['a.txt'], conflicts: [] }),
+    onModifyResult: releasing({ modified_paths: ['a.txt'], conflicts: [] }),
   });
   assert.match(clean, /^success: true\nSummary: updated a\.txt/);
   assert.equal(clean.includes('Conflicts ('), false);
@@ -748,7 +802,7 @@ test('a modify worker reports merge conflicts instead of clean success', async (
     activeCallId: 'call-modify',
     repoRoot: repo,
     signal: new AbortController().signal,
-    onModifyResult: async () => undefined,
+    onModifyResult: releasing(undefined),
   });
   assert.match(queuedResult, /^success: true\nSummary: updated a\.txt/);
   assert.match(queuedResult, /Batch: this change is merged with the sibling modify workers' changes before your next step/);
@@ -797,7 +851,7 @@ test('a last joiner reports a sibling\'s conflict without failing itself', async
     activeCallId: 'call-second',
     repoRoot: repo,
     signal: new AbortController().signal,
-    onModifyResult: async () => ({ modified_paths: ['b.txt'], conflicts }),
+    onModifyResult: releasing({ modified_paths: ['b.txt'], conflicts }),
   });
 
   // The only conflict belongs to the sibling that already reported success: this
@@ -830,7 +884,7 @@ test('applying a workspace leaves existing git objects alone and tolerates read-
   gitSync(repo, 'add', '-A');
   gitSync(repo, 'commit', '-qm', 'init');
 
-  const workspace = new OverlayWorkspace(repo);
+  const workspace = makeWorkspace(repo);
   await workspace.edit('app.js', 'one', 'ONE');
   await workspace.write('second.js', 'two\n');
   // A worker that commits inside its workspace writes loose objects into the upper layer.

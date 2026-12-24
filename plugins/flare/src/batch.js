@@ -273,7 +273,42 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     await Promise.all(running.map(([, done]) => done));
   };
 
-  return { arm, join, pending, flushPrefix, whenSettled, dispose: flushPrefix };
+  /**
+   * Forget the settled bookkeeping for keys under `prefix`: a session is over, so the
+   * entries no longer mean anything and their pre-batch file bytes (`baseSnapshot`)
+   * should not be retained. An entry whose apply/merge is still in flight is dropped
+   * once that promise settles — until then it is still what dedupes a repeat report
+   * for a call the batch counted. A strictly newer batch for the same key keeps its
+   * own record.
+   */
+  const releaseSettled = (prefix) => {
+    for (const key of [...settled.keys()]) {
+      if (prefix !== undefined && !key.startsWith(prefix)) continue;
+      const running = inflight.get(key);
+      if (running === undefined) {
+        settled.delete(key);
+        continue;
+      }
+      void running.then(() => {
+        const current = inflight.get(key);
+        if (current === undefined || current === running) settled.delete(key);
+      });
+    }
+  };
+
+  /**
+   * A session went away: flush its pending batches (so accepted worktrees are not
+   * stranded waiting for a sibling that will never report) and then drop the
+   * matching `settled` records, releasing the buffered pre-batch bytes they hold.
+   * Unlike {@link flushPrefix}, which a turn end also calls while stragglers may
+   * still report, this is the terminal cleanup for a session.
+   */
+  const dispose = (prefix) => {
+    flushPrefix(prefix);
+    releaseSettled(prefix);
+  };
+
+  return { arm, join, pending, flushPrefix, whenSettled, dispose };
 }
 
 /**

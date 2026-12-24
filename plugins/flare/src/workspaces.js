@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
@@ -12,6 +13,8 @@ const MAX_SHELL_TIMEOUT_SECS = 600;
 const SHELL_LIVE_HEAD_BUDGET = 24 * 1024;
 const SHELL_SPILL_TAIL_BYTES = 8 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
+/** Why a change that would land outside the repository is refused (same wording as `merge.js`). */
+const BLOCKED_WRITE_REASON = 'blocked write outside repository through symlink';
 
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -28,20 +31,6 @@ function hasGitComponent(rel) {
   return rel.split(/[\\/]+/).some(part => part.toLowerCase() === '.git');
 }
 
-/** A symlink chain longer than this is treated as a loop: stop rather than spin. */
-const MAX_SYMLINK_HOPS = 40;
-
-/**
- * Whether `candidate` lies inside `root` — strictly, unless `allowEqual` says the root
- * itself counts (a shell `cwd` of `.`). Both paths must already be absolute.
- */
-function isInsideRoot(root, candidate, allowEqual = false) {
-  const rel = path.relative(root, candidate);
-  if (rel === '') return allowEqual;
-  if (path.isAbsolute(rel)) return false;
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`);
-}
-
 function lstatSyncOrUndefined(target) {
   try {
     return fs.lstatSync(target);
@@ -51,66 +40,42 @@ function lstatSyncOrUndefined(target) {
 }
 
 /**
- * The real path `targetPath` names, even when its tail does not exist yet: walk up to the
- * deepest existing ancestor, `realpathSync` it, and append the missing segments.
+ * Make a workspace tree removable: `chmod` every directory in it to `0o700` (best-effort,
+ * never following a symlink), each directory before its children are read.
  *
- * Symlinks — a dangling one included — are followed hop by hop, so a link pointing outside
- * the repository resolves to the outside path it names instead of to its own path inside
- * the repository. That is what lets the containment checks see through a symlink that
- * would otherwise make an external path look local.
+ * An overlayfs mount with `userxattr` leaves the mount's work directory — `run-N/work/work`
+ * — behind at mode `000`. `rm -r` cannot descend into a directory it may not search, so
+ * the removal failed (it was caught and swallowed) and every shell run leaked its
+ * `/tmp/dsh-flare-ws-*` tree. With the permissions restored the removal can read and unlink
+ * everything inside.
+ * @param {string} dir
+ * @returns {Promise<void>}
  */
-function canonicalizeExisting(targetPath, hops = 0) {
-  const absolute = path.resolve(targetPath);
-  if (hops > MAX_SYMLINK_HOPS) return absolute;
-  const tail = [];
-  let current = absolute;
-  for (;;) {
-    const stat = lstatSyncOrUndefined(current);
-    if (stat === undefined) {
-      const parent = path.dirname(current);
-      if (parent === current) return absolute;
-      tail.push(path.basename(current));
-      current = parent;
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      let link;
-      try {
-        link = fs.readlinkSync(current);
-      } catch {
-        link = undefined;
-      }
-      if (link === undefined) return absolute;
-      const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(current), link);
-      const joined = tail.length === 0 ? resolved : path.resolve(resolved, ...tail.slice().reverse());
-      if (joined === absolute) return absolute;
-      return canonicalizeExisting(joined, hops + 1);
-    }
-    let base;
-    try {
-      base = fs.realpathSync(current);
-    } catch {
-      return absolute;
-    }
-    return tail.length === 0 ? base : path.join(base, ...tail.reverse());
+export async function makeRemovable(dir) {
+  const stat = await lstatOrUndefined(dir);
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) return;
+  if ((stat.mode & 0o700) !== 0o700) await fsp.chmod(dir, 0o700).catch(() => {});
+  let entries;
+  try {
+    entries = await fsp.readdir(dir);
+  } catch {
+    return;
   }
+  for (const entry of entries) await makeRemovable(path.join(dir, entry));
 }
 
 /**
- * Resolve a symlink whose logical place inside the repository is `logical` (its bytes live
- * at `linkPath`, which may be in the upper layer): a relative target is resolved against the
- * link's logical directory, then the remaining path segments are appended.
+ * Remove a workspace tree even when something inside it was left unreadable: restore the
+ * directory bits, remove, and give a tree that is still there one more pass.
+ * @param {string} dir
+ * @returns {Promise<void>}
  */
-function followLogicalLink(logical, linkPath, rest) {
-  let link;
-  try {
-    link = fs.readlinkSync(linkPath);
-  } catch {
-    return canonicalizeExisting(logical);
-  }
-  const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(logical), link);
-  const candidate = rest.length === 0 ? resolved : path.resolve(resolved, ...rest);
-  return canonicalizeExisting(candidate);
+async function removeTree(dir) {
+  await makeRemovable(dir);
+  await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  if (!fs.existsSync(dir)) return;
+  await makeRemovable(dir);
+  await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
 /** Whether `rel` lies inside the repository's `.git` directory. */
@@ -395,6 +360,36 @@ export class OverlayWorkspace {
     fs.mkdirSync(this.merged, { recursive: true });
     this.shellSeq = 0;
     this.authorizer = undefined;
+    /**
+     * The lower-layer bytes and permission bits each path had when this workspace first
+     * copied it up (`rel → { bytes, mode }`), recorded before the copy-up overwrites
+     * anything. A straggler that starts after an earlier sibling has already landed edits
+     * from the post-batch file, so its own recorded base — not the batch's pre-batch one —
+     * is what its three-way merge has to compare against.
+     * @type {Map<string, { bytes: Buffer | undefined, mode: number | undefined }>}
+     */
+    this.baseSnapshots = new Map();
+  }
+
+  /**
+   * Remember the lower-layer state of `relative` the first time it is copied up into the
+   * overlay: the bytes and permission bits the repository had when this workspace first
+   * wrote the path. Never recorded twice — the first copy-up is the base every later edit
+   * in this workspace was made against.
+   * @param {string} relative repository-relative path (must be inside the repository)
+   * @returns {Promise<void>}
+   */
+  async recordBaseSnapshot(relative) {
+    if (path.isAbsolute(relative)) return;
+    if (this.baseSnapshots.has(relative)) return;
+    const lowerPath = path.join(this.repoRoot, relative);
+    const stat = await lstatOrUndefined(lowerPath);
+    if (stat === undefined || !stat.isFile()) {
+      this.baseSnapshots.set(relative, { bytes: undefined, mode: undefined });
+      return;
+    }
+    const bytes = await fsp.readFile(lowerPath).catch(() => undefined);
+    this.baseSnapshots.set(relative, { bytes, mode: stat.mode & 0o777 });
   }
 
   setAuthorizer(authorizer) {
@@ -402,7 +397,10 @@ export class OverlayWorkspace {
   }
 
   async dispose() {
-    await fsp.rm(this.root, { recursive: true, force: true }).catch(() => {});
+    // Restore unreadable directory bits first: an overlayfs `userxattr` mount leaves its
+    // `run-N/work/work` at mode `000`, and a plain `rm -r` cannot descend into it — which
+    // is how workspace trees used to leak in `/tmp`.
+    await removeTree(this.root);
   }
 
   resolveRead(rel) {
@@ -448,9 +446,18 @@ export class OverlayWorkspace {
   resolveTarget(rel) {
     const raw = String(rel ?? '').trim();
     if (raw.length === 0) throw new Error('path must not be empty');
-    const lexical = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(this.repoRoot, raw);
+    let lexical = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(this.repoRoot, raw);
     if (!isInsideRoot(this.repoRoot, lexical)) {
-      return { raw, absolute: lexical, relative: raw, inside: false };
+      // A path that reaches the repository through a symlinked parent — a `cwd` given as
+      // `/link/repo` for a repository at `/real/repo` — is lexically outside the repository
+      // but canonically inside it. Retry with the canonical path, so the operation stays in
+      // the overlay instead of being misclassified as an external file op (which would
+      // bypass the overlay and read or write the real repository directly).
+      const canonical = path.isAbsolute(raw) ? canonicalizeExisting(lexical) : lexical;
+      if (!isInsideRoot(this.repoRoot, canonical)) {
+        return { raw, absolute: lexical, relative: raw, inside: false };
+      }
+      lexical = canonical;
     }
     const lexicalRelative = path.relative(this.repoRoot, lexical).replace(/\\/g, '/');
     if (hasGitComponent(lexicalRelative)) {
@@ -476,9 +483,7 @@ export class OverlayWorkspace {
    * only needs its parent checked.
    */
   writeEscapesRepo(rel, includeDestination = true) {
-    const dest = path.join(this.repoRoot, rel);
-    if (!isInsideRoot(this.repoRoot, canonicalizeExisting(path.dirname(dest)), true)) return true;
-    return includeDestination && !isInsideRoot(this.repoRoot, canonicalizeExisting(dest));
+    return writeEscapesRepo(this.repoRoot, rel, includeDestination);
   }
 
   async authorizeExternal(op, absolute, raw) {
@@ -491,15 +496,46 @@ export class OverlayWorkspace {
     }, raw);
   }
 
-  effectivePath(rel) {
-    const { absolute, relative } = normalizeRel(rel, this.repoRoot);
-    const upperPath = path.join(this.upper, relative);
-    return { lowerPath: absolute, upperPath, relative };
+  /**
+   * The upper- and lower-layer paths for a repository-relative path — the one
+   * `resolveTarget` already proved is inside the repository. The raw argument is never
+   * re-parsed: a path that reached the repository through a symlinked parent (or through a
+   * symlink inside it) has a raw form `normalizeRel` would reject, and its relative path is
+   * what names the entry in both layers.
+   */
+  effectivePaths(relative) {
+    return {
+      lowerPath: path.join(this.repoRoot, relative),
+      upperPath: path.join(this.upper, relative),
+      relative,
+    };
   }
 
   async isWhiteout(upperPath) {
     const stat = await lstatOrUndefined(upperPath);
     return stat !== undefined && stat.isCharacterDevice();
+  }
+
+  /**
+   * What the overlay's view of `relative` is right now: the upper entry when there is one
+   * (a whiteout char-device means the path was deleted, so it is absent), otherwise the
+   * repository's own entry. Lets a write refuse a destination that is a directory up front,
+   * instead of failing later at apply time with `EISDIR`.
+   * @param {string} relative repository-relative path
+   * @returns {Promise<'absent' | 'file' | 'dir' | 'other'>}
+   */
+  async effectiveEntryKind(relative) {
+    const { lowerPath, upperPath } = this.effectivePaths(relative);
+    const upperStat = await lstatOrUndefined(upperPath);
+    if (upperStat !== undefined) {
+      if (upperStat.isCharacterDevice()) return 'absent';
+      if (upperStat.isDirectory()) return 'dir';
+      return upperStat.isFile() ? 'file' : 'other';
+    }
+    const lowerStat = await lstatOrUndefined(lowerPath);
+    if (lowerStat === undefined) return 'absent';
+    if (lowerStat.isDirectory()) return 'dir';
+    return lowerStat.isFile() ? 'file' : 'other';
   }
 
   async readEffective(rel) {
@@ -512,7 +548,10 @@ export class OverlayWorkspace {
       if (stat.isDirectory()) throw new Error(`${target.raw} is a directory`);
       return { bytes: await fsp.readFile(target.absolute), relative: target.raw, path: target.absolute, external: true };
     }
-    const { lowerPath, upperPath, relative } = this.effectivePath(rel);
+    // Build the layer paths from the target `resolveTarget` just proved is inside the
+    // repository — the raw argument may be a symlinked-cwd absolute path `normalizeRel`
+    // would reject.
+    const { lowerPath, upperPath, relative } = this.effectivePaths(target.relative);
     if (await this.isWhiteout(upperPath)) throw new Error(`file not found: ${rel}`);
     const upperStat = await lstatOrUndefined(upperPath);
     if (upperStat !== undefined) {
@@ -610,7 +649,7 @@ export class OverlayWorkspace {
         relative = targetPath.raw;
         upperPath = targetPath.absolute;
       } else {
-        const paths = this.effectivePath(trimmed);
+        const paths = this.effectivePaths(targetPath.relative);
         upperPath = paths.upperPath;
         relative = paths.relative;
       }
@@ -642,6 +681,9 @@ export class OverlayWorkspace {
     }
     const offset = matches[0];
     const after = before.slice(0, offset) + replacement + before.slice(offset + target.length);
+    // First copy-up of an inside-repo path: record what the repository held before this
+    // workspace wrote it, so a merge knows the base this edit was made against.
+    if (targetPath.inside === true) await this.recordBaseSnapshot(relative);
     await fsp.mkdir(path.dirname(upperPath), { recursive: true });
     await fsp.writeFile(upperPath, after, 'utf8');
     await preserveLowerMode(this.repoRoot, relative, upperPath);
@@ -664,6 +706,7 @@ export class OverlayWorkspace {
     }
     let upperPath;
     let relative;
+    let inside = false;
     try {
       const target = this.resolveTarget(trimmed);
       if (!target.inside) {
@@ -674,15 +717,34 @@ export class OverlayWorkspace {
         upperPath = target.absolute;
         relative = target.raw;
       } else {
-        const paths = this.effectivePath(trimmed);
+        const paths = this.effectivePaths(target.relative);
         upperPath = paths.upperPath;
         relative = paths.relative;
+        inside = true;
       }
     } catch (error) {
       return { content: `Error: Write ${trimmed}: ${error.message}`, summary: `Write ${trimmed}`, isError: true };
     }
-    await fsp.mkdir(path.dirname(upperPath), { recursive: true });
-    await fsp.writeFile(upperPath, String(content ?? ''), 'utf8');
+    // A destination that is a directory cannot become a file: say so here, where the worker
+    // can read it, instead of letting `writeFile` hit `EISDIR` (or leaving a change that
+    // only fails later, when it is applied to the repository).
+    const kind = inside
+      ? await this.effectiveEntryKind(relative)
+      : ((await lstatOrUndefined(upperPath))?.isDirectory() === true ? 'dir' : 'absent');
+    if (kind === 'dir') {
+      return { content: `Error: Write ${trimmed}: ${inside ? relative : trimmed} is a directory`, summary: `Write ${trimmed}`, isError: true };
+    }
+    // First copy-up of an inside-repo path: record what the repository held before this
+    // workspace wrote it, so a merge knows the base this write was made against.
+    if (inside) await this.recordBaseSnapshot(relative);
+    try {
+      await fsp.mkdir(path.dirname(upperPath), { recursive: true });
+      await fsp.writeFile(upperPath, String(content ?? ''), 'utf8');
+    } catch (error) {
+      // A parent component that is a file (`write('f.txt/inner', ...)`) fails with ENOTDIR:
+      // report it as a tool error rather than throwing out of the tool call.
+      return { content: `Error: Write ${trimmed}: ${error.message}`, summary: `Write ${trimmed}`, isError: true };
+    }
     await preserveLowerMode(this.repoRoot, relative, upperPath);
     const lines = String(content ?? '').split('\n').length;
     const size = formatSize(Buffer.byteLength(String(content ?? ''), 'utf8'));
@@ -699,13 +761,21 @@ export class OverlayWorkspace {
       return { content: 'Error: Run: command must not be empty', summary: 'Run', isError: true };
     }
     const cwdRelRaw = String(cwd ?? '.').trim() || '.';
-    const cwdAbsolute = path.resolve(this.repoRoot, cwdRelRaw);
+    let cwdAbsolute = path.resolve(this.repoRoot, cwdRelRaw);
     const cwdSummary = `Run ${clampChars(commandText, 60)}`;
     const escapeError = {
       content: `Error: Run: working directory escapes repository: ${cwdRelRaw}`,
       summary: cwdSummary,
       isError: true,
     };
+    // A working directory given through a symlinked parent (`/link/repo` for a `/real/repo`
+    // checkout) is lexically outside the repository but canonically inside it: canonicalize
+    // it before deciding it escapes, so the shell still runs in the overlay mount instead of
+    // being refused for a path that names the repository itself.
+    if (!isInsideRoot(this.repoRoot, cwdAbsolute, true) && path.isAbsolute(cwdRelRaw)) {
+      const canonicalCwd = canonicalizeExisting(cwdAbsolute);
+      if (isInsideRoot(this.repoRoot, canonicalCwd, true)) cwdAbsolute = canonicalCwd;
+    }
     // Lexical containment first, then the same symlink-aware check the file tools use: a
     // directory that is a link — in the repository or created by this workspace — points the
     // child's `cd` outside the read-only bind mount, where its write root would let even a
@@ -761,7 +831,9 @@ export class OverlayWorkspace {
       ['-Ur', '-m', 'sh', '-c', wrapper, 'sh', this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText],
       { cwd: this.repoRoot, env: process.env, signal, timeoutMs: timeout * 1000, onOutput },
     );
-    await fsp.rm(runRoot, { recursive: true, force: true }).catch(() => {});
+    // The mount's `work/work` directory is left at mode `000` by `userxattr`, so a plain
+    // removal would fail and keep the run tree alive until the workspace is disposed.
+    await removeTree(runRoot);
     const text = stripAnsi(result.stdout.toString('utf8'));
     let trailer;
     if (result.timedOut) trailer = `\n[timed out after ${timeout}s; exit code: 124]`;
@@ -914,9 +986,21 @@ export class OverlayWorkspace {
    * build caches, `.git/`, symlinks and permissions included, matching flare-code's
    * `apply_accepted_overlay`. The reported `modified_paths` stay filtered to the
    * non-ignored change set, so touched-file tracking never lists caches.
+   *
+   * A change that would land outside the repository (through a symlink the repository
+   * already had, or one a worker created) is never followed: it touches no disk, is
+   * reported in `conflicts` as a `symlink` conflict, and is left out of
+   * `modified_paths` so the caller cannot mistake it for an applied change.
    */
   async applyToRepo() {
     const changes = await this.changedFiles();
+    const blocked = new Set();
+    const conflicts = [];
+    const block = (rel) => {
+      if (blocked.has(rel)) return;
+      blocked.add(rel);
+      conflicts.push({ rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
+    };
     const walkUpper = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
@@ -928,20 +1012,26 @@ export class OverlayWorkspace {
         // Applying is the one write that leaves the overlay for the real repository, so a
         // symlink the repository already had (or one the worker created) must not be able to
         // redirect the copy, the symlink or the removal outside it. A destination that
-        // escapes is skipped, never followed.
+        // escapes is blocked — never touched, never followed — and reported as a conflict.
         if (stat.isCharacterDevice()) {
-          if (this.writeEscapesRepo(rel, false)) continue;
+          if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
           const targetRel = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
-          if (this.writeEscapesRepo(targetRel, false)) continue;
+          if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
           await fsp.rm(path.join(this.repoRoot, targetRel), { recursive: true, force: true }).catch(() => {});
           continue;
         }
         if (stat.isDirectory()) {
-          if (this.writeEscapesRepo(rel)) continue;
+          if (this.writeEscapesRepo(rel)) { block(rel); continue; }
+          // A directory landing where something other than a directory is now (`rm f2 &&
+          // mkdir f2`): that entry has to go first, or `mkdir` fails with EEXIST.
+          const destStat = await lstatOrUndefined(dest);
+          if (destStat !== undefined && !destStat.isDirectory()) {
+            await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+          }
           await fsp.mkdir(dest, { recursive: true });
           if (await isOverlayOpaqueDirectory(upperPath)) {
             // Opaque dir: remove repository entries that are absent from this upper dir.
@@ -955,21 +1045,38 @@ export class OverlayWorkspace {
         }
         if (stat.isSymbolicLink()) {
           // The link replaces its destination, so only the destination's parent matters.
-          if (this.writeEscapesRepo(rel, false)) continue;
+          if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
           await fsp.mkdir(path.dirname(dest), { recursive: true });
           const link = await fsp.readlink(upperPath);
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           await fsp.symlink(link, dest).catch(() => {});
         } else {
           // A copy follows an existing symlink at the destination, so it must not escape.
-          if (this.writeEscapesRepo(rel)) continue;
+          if (this.writeEscapesRepo(rel)) { block(rel); continue; }
+          // A file replacing a directory (`rm -r d && touch d`): `copyFile` would hit EISDIR,
+          // so the directory goes first.
+          if ((await lstatOrUndefined(dest))?.isDirectory() === true) {
+            await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+          }
           await fsp.mkdir(path.dirname(dest), { recursive: true });
           await copyAppliedFile(upperPath, dest, rel, stat);
         }
       }
     };
     await walkUpper(this.upper, '');
-    return { changes, modified_paths: [...new Set(changes.map(change => change.rel))].sort() };
+    // A blocked directory blocks everything under it as well: none of those changes landed.
+    const isBlocked = (rel) => {
+      if (blocked.has(rel)) return true;
+      for (const blockedRel of blocked) {
+        if (rel.startsWith(`${blockedRel}/`)) return true;
+      }
+      return false;
+    };
+    const modified = [...new Set(changes.map(change => change.rel))]
+      .filter(rel => !isBlocked(rel))
+      .sort();
+    conflicts.sort((left, right) => left.rel.localeCompare(right.rel));
+    return { changes, modified_paths: modified, conflicts };
   }
 }
 

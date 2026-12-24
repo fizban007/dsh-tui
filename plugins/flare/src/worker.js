@@ -275,10 +275,12 @@ function conflictPathsOf(conflicts) {
 }
 
 /**
- * The conflict section of a modify worker's result: one line per file the batch
- * merge could not apply cleanly, with any candidate files preserved beside it.
- * Only this worker's *own* conflicts belong here — they are what fails the change.
- * Empty when the merge was clean (or the worker was not batched).
+ * The conflict section of a modify worker's result: one line per file that could not be
+ * applied cleanly, with any candidate files preserved beside it. Only this worker's *own*
+ * conflicts belong here — they are what fails the change. An attributed conflict came from
+ * a sibling batch merge; one without an owner came from applying this worker's own change
+ * (a blocked symlink escape, say), and the section says which. Empty when the change
+ * applied cleanly (or the worker was not batched).
  */
 export function formatConflictsBlock(conflicts) {
   if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
@@ -288,7 +290,11 @@ export function formatConflictsBlock(conflicts) {
       : '';
     return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates}`;
   });
-  return `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:\n${lines.join('\n')}`;
+  const merged = conflicts.some(conflict => conflict?.owner !== undefined && conflict?.owner !== null);
+  const header = merged
+    ? `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:`
+    : `\n\nConflicts (${conflicts.length}) — this worker's change could not be applied to the repository:`;
+  return `${header}\n${lines.join('\n')}`;
 }
 
 /**

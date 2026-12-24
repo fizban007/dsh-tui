@@ -12,6 +12,7 @@ import {
   appendWorkerRecord,
   createWorkerRecorder,
 } from '../src/worker-log.js';
+import { releasing } from './support/workspaces.mjs';
 import { runWorker } from '../src/worker.js';
 import { apply as applyAgent } from '../agent.js';
 
@@ -311,7 +312,7 @@ test('runWorker classify records a modify worker: changed files applied, conflic
     { name: 'finish', arguments: JSON.stringify({ success: true, summary: 'changed a.txt', pins: [] }) },
   ]);
   const conflicted = await runRecorded(modifyOptions(repo, conflictClient.client, {
-    onModifyResult: async () => ({ conflicts: [{ rel: 'a.txt', reason: 'overlapping edits' }] }),
+    onModifyResult: releasing({ conflicts: [{ rel: 'a.txt', reason: 'overlapping edits' }] }),
   }), { callId: 'call-m-conflict', kind: 'modify', task: 'Change a.txt' });
   assert.match(conflicted.result, /^success: false\nSummary: changed a\.txt/);
   assert.match(conflicted.result, /Conflicts \(1\)/);

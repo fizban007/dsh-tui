@@ -13,7 +13,7 @@ import {
 } from '../src/catalog.js';
 import { FlareAdapter } from '../src/adapter.js';
 import { nudgeText, runWorker } from '../src/worker.js';
-import { OverlayWorkspace } from '../src/workspaces.js';
+import { makeWorkspace, releasing } from './support/workspaces.mjs';
 import { allowUnsafe, clearSessionState } from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
 
@@ -448,7 +448,7 @@ test('external workspace actions pass through the authorizer and deny cleanly', 
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ext-'));
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-out-'));
   await fs.writeFile(path.join(outside, 'secret.txt'), 'top\n');
-  const workspace = new OverlayWorkspace(repo);
+  const workspace = makeWorkspace(repo);
   const seen = [];
   workspace.setAuthorizer(async (action) => {
     seen.push(action);
@@ -1157,10 +1157,10 @@ test('a modify worker stopped at its round limit keeps its work instead of rolli
   await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
   const joins = [];
   const batched = await run({
-    onModifyResult: async (workspace, diff, success) => {
+    onModifyResult: releasing(async (workspace, diff, success) => {
       joins.push({ files: diff.files.map(file => file.rel_path), success });
       return undefined;
-    },
+    }),
   });
   assert.deepEqual(joins, [{ files: ['a.txt'], success: true }]);
   assert.match(batched.result, /^success: false\nSummary: worker reached 2-round limit/);
@@ -1512,14 +1512,14 @@ test('pins of a queued modify worker are labelled as pre-batch disk', async () =
 
   // An early joiner of a parallel batch: its edits are queued, not in the repository yet, so
   // the pinned snippets came from the pre-batch tree and the label has to say so.
-  const queuedResult = await run(async () => undefined);
+  const queuedResult = await run(releasing(undefined));
   assert.match(queuedResult, /Pins \(verbatim from pre-batch disk; this worker's edits are queued\):/);
   assert.match(queuedResult, /Image pins \(attached visually in order from pre-batch disk; this worker's edits are queued\):/);
   assert.match(queuedResult, /--- a\.txt:1-2 \(context\) ---\nL1: line 1\nL2: line 2/);
   assert.match(queuedResult, /\[image 1\] shot\.png \(image\/png, 4 B\) — visual/);
 
   // A single modify applies as it reports: the pins see the disk as it stands.
-  const appliedResult = await run(async () => ({ modified_paths: ['a.txt'], conflicts: [] }));
+  const appliedResult = await run(releasing({ modified_paths: ['a.txt'], conflicts: [] }));
   assert.match(appliedResult, /Pins \(verbatim from disk\):/);
   assert.match(appliedResult, /Image pins \(attached visually in order from disk\):/);
   assert.equal(appliedResult.includes('pre-batch disk'), false);

@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { writeEscapesRepo } from './containment.js';
 
 async function lstatOrUndefined(target) {
   try {
@@ -68,6 +69,13 @@ export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
     const changes = await workspace.changedFiles();
     for (const change of changes) {
       if (bytes.has(change.rel)) continue;
+      // Never read the base through a symlink that leaves the repository: a change whose
+      // path escapes is recorded with no base bytes (and gets no read).
+      if (writeEscapesRepo(canonicalRoot, change.rel, true)) {
+        bytes.set(change.rel, undefined);
+        modes.set(change.rel, undefined);
+        continue;
+      }
       const dest = path.join(canonicalRoot, change.rel);
       const stat = await lstatOrUndefined(dest);
       const file = stat !== undefined && stat.isFile();
@@ -110,9 +118,12 @@ const CANDIDATE_SUFFIX_LIMIT = 100;
 async function writeCandidate(repoRoot, rel, suffix, bytes) {
   if (bytes === undefined) return undefined;
   const first = `${rel}.${suffix}`;
-  await fs.mkdir(path.dirname(path.join(repoRoot, first)), { recursive: true });
+  await ensureRepoDir(repoRoot, path.dirname(path.join(repoRoot, first)));
   for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
     const candidateRel = attempt === 0 ? first : `${first}.${attempt}`;
+    // A candidate never lands outside the repository: an occupying symlink that points out
+    // is skipped rather than followed.
+    if (writeEscapesRepo(repoRoot, candidateRel, true)) continue;
     const dest = path.join(repoRoot, candidateRel);
     try {
       await fs.writeFile(dest, bytes, { flag: 'wx' });
@@ -153,8 +164,49 @@ async function gitMergeFile(base, ours, theirs) {
   }
 }
 
-async function writeRepoFile(dest, content, mode) {
-  await fs.mkdir(path.dirname(dest), { recursive: true });
+/**
+ * Create `dir` inside the repository, replacing any non-directory entry that stands where a
+ * directory component goes. A sibling that did `rm f2 && mkdir f2` turns the repository's
+ * file `f2` into a directory, and a plain `mkdir -p` fails on the file with EEXIST / ENOTDIR.
+ * Every component is inside `canonicalRoot`, which the caller has already proved.
+ */
+async function ensureRepoDir(canonicalRoot, dir) {
+  const rel = path.relative(canonicalRoot, dir);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    await fs.mkdir(dir, { recursive: true });
+    return;
+  }
+  let current = canonicalRoot;
+  for (const part of rel.split(path.sep)) {
+    if (part.length === 0 || part === '.') continue;
+    current = path.join(current, part);
+    const stat = await lstatOrUndefined(current);
+    if (stat === undefined) {
+      await fs.mkdir(current).catch(() => {});
+      continue;
+    }
+    if (stat.isDirectory()) continue;
+    if (stat.isSymbolicLink()) {
+      // A link to a directory inside the repository still works as that directory.
+      const target = await fs.stat(current).catch(() => undefined);
+      if (target?.isDirectory() === true) continue;
+    }
+    await fs.rm(current, { recursive: true, force: true }).catch(() => {});
+    await fs.mkdir(current).catch(() => {});
+  }
+}
+
+/**
+ * Write a merged file into the repository. A directory standing where the file goes (`rm -r
+ * d && touch d` by a sibling) is removed first — `writeFile` would hit EISDIR — and a file
+ * standing where a parent directory goes is replaced by `ensureRepoDir`. The caller has
+ * already proved the path stays inside the repository.
+ */
+async function writeRepoFile(canonicalRoot, dest, content, mode) {
+  await ensureRepoDir(canonicalRoot, path.dirname(dest));
+  if ((await lstatOrUndefined(dest))?.isDirectory() === true) {
+    await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+  }
   await fs.writeFile(dest, content);
   if (mode !== undefined) await fs.chmod(dest, mode).catch(() => {});
 }
@@ -164,8 +216,10 @@ async function writeRepoFile(dest, content, mode) {
  * applies cleanly; later siblings three-way merge against the pre-batch base.
  *
  * Returns `{ modified_paths, conflicts }`. `conflicts` entries are
- * `{ rel, kind: 'text' | 'binary', reason, candidates }` plus `owner` when the
- * caller supplied owners — see {@link mergeModifyWorkspaces}. Text conflicts keep
+ * `{ rel, kind: 'text' | 'binary' | 'symlink', reason, candidates }` plus `owner` when the
+ * caller supplied owners — see {@link mergeModifyWorkspaces}. A change whose path runs
+ * through a symlink that leaves the repository is never written (or read): it becomes a
+ * `symlink` conflict and stays out of `modified_paths`. Text conflicts keep
  * the merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
  * conflicts never touch the bytes in the repository — `ours` stays in place and
  * the base plus the incoming candidate are written beside it as `<rel>.base` and
@@ -183,6 +237,12 @@ async function writeRepoFile(dest, content, mode) {
  * batch's first sibling landed. Entries already present are reused as-is; missing ones
  * are read from the live repository and recorded back into the maps, so a straggler
  * merging after its siblings applied still sees the base they all started from.
+ *
+ * A workspace's own `baseSnapshots` (what it recorded when it first copied a path up,
+ * `rel → { bytes, mode }`) takes precedence over that shared base: siblings of one batch
+ * recorded the same pre-batch bytes, but a worker started after an earlier sibling landed
+ * recorded the post-batch file it actually edited — merging it against the older base
+ * would report a conflict where its edit applies cleanly.
  *
  * Permissions are merged alongside bytes: a sibling's `chmod` (a mode that differs from
  * the base) is applied even when its bytes are unchanged, and a later sibling's
@@ -216,6 +276,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         continue;
       }
       const dest = path.join(canonicalRoot, change.rel);
+      if (writeEscapesRepo(canonicalRoot, change.rel, true)) {
+        // A path that runs through an escaping symlink is never read; it has no base here.
+        base.set(change.rel, undefined);
+        baseModes.set(change.rel, undefined);
+        continue;
+      }
       const stat = await lstatOrUndefined(dest);
       const file = stat !== undefined && stat.isFile();
       const bytes = file ? await fs.readFile(dest) : undefined;
@@ -237,21 +303,44 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     const owned = owner === undefined || owner === null ? {} : { owner };
     for (const change of changedByWorkspace[index]) {
       const dest = path.join(canonicalRoot, change.rel);
-      const baseBytes = base.get(change.rel);
-      const baseMode = baseModes.get(change.rel);
+      const deleting = change.kind === 'deleted';
+      // The incoming entry decides how much of the path has to stay inside the repository:
+      // a deletion or an incoming symlink replaces what is at `dest` itself, so only its
+      // parent has to be contained; a regular write must also keep the destination inside.
+      const theirsStat = deleting ? undefined : await lstatOrUndefined(change.after);
+      const includeDestination = !deleting && theirsStat?.isSymbolicLink() !== true;
+      if (writeEscapesRepo(canonicalRoot, change.rel, includeDestination)) {
+        // Applying this change would land outside the repository (a sibling created
+        // `hook -> /outside` and this change writes `hook/pwned.txt`): touch no disk and
+        // report it as a conflict instead of claiming the change applied.
+        conflicts.push({
+          rel: change.rel,
+          kind: 'symlink',
+          reason: 'blocked write outside repository through symlink',
+          candidates: [],
+          ...owned,
+        });
+        continue;
+      }
+      // A workspace that copied this path up recorded what the repository held at that
+      // moment — the base its own edit was made against. That wins over the batch-wide
+      // pre-batch base: siblings of one batch all recorded the same pre-batch bytes, while
+      // a straggler started after an earlier sibling landed recorded the post-batch file it
+      // actually edited, so merging against the older base would invent a conflict.
+      const recorded = workspace.baseSnapshots?.get?.(change.rel);
+      const baseBytes = recorded === undefined ? base.get(change.rel) : recorded.bytes;
+      const baseMode = recorded === undefined ? baseModes.get(change.rel) : recorded.mode;
       const oursStat = await lstatOrUndefined(dest);
       const ours = oursStat !== undefined && oursStat.isFile() ? await fs.readFile(dest) : undefined;
       // What the repository holds right now, permissions included: a `chmod` an earlier
       // sibling already made stays unless this sibling changed the mode from the base.
       const oursMode = oursStat !== undefined && oursStat.isFile() ? permissionBits(oursStat.mode) : undefined;
       let theirs;
-      let theirsStat;
       if (change.kind !== 'deleted') {
-        theirsStat = await lstatOrUndefined(change.after);
         if (theirsStat?.isSymbolicLink()) {
           const link = await fs.readlink(change.after);
           await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-          await fs.mkdir(path.dirname(dest), { recursive: true });
+          await ensureRepoDir(canonicalRoot, path.dirname(dest));
           await fs.symlink(link, dest).catch(() => {});
           modifiedPaths.add(change.rel);
           continue;
@@ -261,14 +350,14 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       if (theirs === undefined && change.kind !== 'deleted') {
         // Non-file entry with no supported merge semantics: copy it directly.
         await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await ensureRepoDir(canonicalRoot, path.dirname(dest));
         if (theirsStat?.isDirectory()) await fs.cp(change.after, dest, { recursive: true });
         modifiedPaths.add(change.rel);
         continue;
       }
       if (bytesEqual(ours, baseBytes)) {
         if (theirs === undefined) await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        else await writeRepoFile(dest, theirs, mergedMode(theirsStat, oursMode, baseMode));
+        else await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode));
         modifiedPaths.add(change.rel);
         continue;
       }
@@ -323,7 +412,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       );
       if (result === undefined) {
         const merged = conflictMarkers(baseBytes, ours, theirs);
-        await writeRepoFile(dest, Buffer.from(merged), mergedMode(theirsStat, oursMode, baseMode));
+        await writeRepoFile(canonicalRoot, dest, Buffer.from(merged), mergedMode(theirsStat, oursMode, baseMode));
         conflicts.push({
           rel: change.rel,
           kind: 'text',
@@ -334,7 +423,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       } else {
         // The merged text keeps the mode already in the repository unless this sibling
         // changed it from the base — a text-only edit must not clear an earlier `chmod +x`.
-        await writeRepoFile(dest, result.content, mergedMode(theirsStat, oursMode, baseMode));
+        await writeRepoFile(canonicalRoot, dest, result.content, mergedMode(theirsStat, oursMode, baseMode));
         if (result.conflicts > 0) {
           conflicts.push({
             rel: change.rel,

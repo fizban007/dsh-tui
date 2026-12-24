@@ -29,21 +29,46 @@ function lastAssistantContinuation(session) {
   return undefined;
 }
 
+/** gRPC statuses that mean the continuation itself is gone (5 = NOT_FOUND, 9 = FAILED_PRECONDITION). */
+const UNAVAILABLE_GRPC_CODES = new Set([5, 9]);
+/** The protocol's lowercase string form and the uppercase enum name both normalise to these. */
+const UNAVAILABLE_CODE_NAMES = new Set(['not_found', 'failed_precondition']);
+/** How deep a `cause` chain is walked: `client.js` wraps a gRPC failure once, the rest is slack. */
+const MAX_CAUSE_DEPTH = 8;
+
+/** Whether one error link carries an unavailable-continuation status. */
+function hasUnavailableCode(value) {
+  if (value === null || value === undefined) return false;
+  // `client.js` marks a wrapped gRPC failure rebuildable exactly for the two statuses that
+  // mean the parent continuation is unusable, so the flag alone is enough.
+  if (value.rebuildable === true) return true;
+  const code = value.code;
+  if (typeof code === 'number') return UNAVAILABLE_GRPC_CODES.has(code);
+  if (typeof code === 'string') return UNAVAILABLE_CODE_NAMES.has(code.trim().toLowerCase());
+  return false;
+}
+
 /**
  * Whether a compaction stream failure means the parent continuation is not usable
  * (`NOT_FOUND` / `FAILED_PRECONDITION`) — in which case ordinary basic compaction can still
  * do the job.
  *
- * The Flare protocol reports the lowercase string form through `event.error.code`, while a
- * gRPC `ServiceError` carries the numeric status (5 = `NOT_FOUND`, 9 = `FAILED_PRECONDITION`)
- * and some paths pass the uppercase enum name — so all three shapes are recognised.
+ * Three shapes reach this: the Flare protocol's lowercase string through `event.error.code`,
+ * a gRPC `ServiceError` with the numeric status (5 = `NOT_FOUND`, 9 = `FAILED_PRECONDITION`)
+ * or its uppercase enum name, and — the shape that actually happens in practice, because
+ * `src/client.js` wraps every gRPC failure — `{ code: 'TRANSPORT', cause: { code: 5 } }`,
+ * with the real status on the `cause` chain (and `rebuildable: true` beside it). Every link
+ * of the chain is inspected, so the wrapped form is recognised instead of rethrown.
  */
 export function isContinuationUnavailableError(error) {
-  const code = error?.code;
-  if (typeof code === 'number') return code === 5 || code === 9;
-  if (typeof code === 'string') {
-    const normalized = code.trim().toLowerCase();
-    return normalized === 'not_found' || normalized === 'failed_precondition';
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {
+    if (current === null || typeof current !== 'object') return false;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    if (hasUnavailableCode(current)) return true;
+    current = current.cause;
   }
   return false;
 }
