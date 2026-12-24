@@ -10,7 +10,9 @@ import { COMPACTION_NOTICE, countTurnEnds, replayEvents } from '../core/replay.j
 import { availableNativeCommands } from '../dsh/profile.js'
 import {
   captureBaselineCheckpoint,
+  captureFailureFor,
   captureTurnCheckpoint,
+  checkpointMissReason,
   isGitWorkTree,
   loadCheckpoints,
   pruneCheckpoints,
@@ -1236,13 +1238,22 @@ export class SessionController {
     }
     const checkpoint = checkpoints.find(entry => entry.turn === target)
     if (checkpoint === undefined) {
-      // Two different reasons, told apart: the directory may not be a repository at
-      // all (nothing is ever captured there), or a turn simply happened before this
-      // TUI session started — checkpoints are only recorded from the moment a turn
+      // Each cause is told apart, so the refusal never reads as the wrong one: the
+      // directory may not be a repository at all (nothing is ever captured there); the
+      // capture for that turn may have failed (recorded when it happened); the turn may
+      // have been dropped by the 50-turn cap; or it simply happened before this TUI
+      // session started — checkpoints are only recorded from the moment a turn
       // completes, or as a baseline when a session is opened, so earlier turns of a
       // resumed session stay out of reach.
       if (!(await isGitWorkTree(cwd))) {
         throw new Error(`rewind needs the working directory to be a git work tree: ${cwd} is not one`)
+      }
+      const miss = checkpointMissReason(from, target)
+      if (miss.reason === 'capture-failed') {
+        throw new Error(`no checkpoint for turn ${target} — its capture failed: ${miss.error}`)
+      }
+      if (miss.reason === 'dropped-by-cap') {
+        throw new Error(`no checkpoint for turn ${target} — it is older than the last ${miss.kept} turns, which are the ones kept`)
       }
       throw new Error(`no checkpoint for turn ${target} — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to`)
     }
@@ -1318,7 +1329,10 @@ export class SessionController {
       if (!(await isGitWorkTree(cwd))) {
         throw new Error(`rewind needs the working directory to be a git work tree: ${cwd} is not one`)
       }
-      throw new Error('nothing to restore: this session has no checkpoint')
+      const failure = captureFailureFor(from, this.turnCount)
+      throw new Error(failure === undefined
+        ? 'nothing to restore: this session has no checkpoint'
+        : `nothing to restore: this session has no checkpoint (the capture for turn ${this.turnCount} failed: ${failure.error})`)
     }
     const tree = latest.rewind?.tree ?? latest.tree
     const snapshot = await snapshotWorkingTree(cwd)

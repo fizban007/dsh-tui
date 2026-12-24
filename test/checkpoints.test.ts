@@ -5,7 +5,10 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   captureBaselineCheckpoint,
+  captureFailureFor,
   captureTurnCheckpoint,
+  checkpointMetaPath,
+  checkpointMissReason,
   checkpointsPath,
   GIT_LISTING_MAX_BYTES,
   gitTreePaths,
@@ -15,6 +18,8 @@ import {
   loadCheckpoints,
   MAX_CHECKPOINTS_PER_SESSION,
   pruneCheckpoints,
+  recordCaptureFailure,
+  resetCaptureFailures,
   restoreGitTree,
   saveCheckpoint,
   saveRewindState,
@@ -439,6 +444,102 @@ describe('baseline checkpoints and pruning', () => {
     expect(pruneCheckpoints('s-cut', 0, env).ok).toBe(true)
     expect(existsSync(checkpointsPath('s-cut', env))).toBe(false)
     expect(loadCheckpoints('s-cut', env)).toEqual([])
+  })
+})
+
+describe('why a turn has no checkpoint (audit B15)', () => {
+  afterEach(() => { resetCaptureFailures() })
+
+  it('names the 50-turn cap for a turn it dropped', () => {
+    const { env } = stateEnv()
+    for (let turn = 1; turn <= MAX_CHECKPOINTS_PER_SESSION + 7; turn += 1) {
+      expect(saveCheckpoint({ sessionId: 's-cap', turn, tree: 'a'.repeat(40), createdAt: turn }, env).ok).toBe(true)
+    }
+    // Turns 1–7 were dropped by the cap; the kept ones are 8..57.
+    expect(checkpointMissReason('s-cap', 3, env)).toEqual({ reason: 'dropped-by-cap', kept: MAX_CHECKPOINTS_PER_SESSION })
+    expect(checkpointMissReason('s-cap', 7, env)).toEqual({ reason: 'dropped-by-cap', kept: MAX_CHECKPOINTS_PER_SESSION })
+    expect(checkpointMissReason('s-cap', 8, env)).toEqual({ reason: 'not-recorded' })
+    expect(checkpointMissReason('s-cap', 99, env)).toEqual({ reason: 'not-recorded' })
+    // The cap is remembered in the sidecar beside the store, not inside the store.
+    expect(JSON.parse(readFileSync(checkpointMetaPath('s-cap', env), 'utf8'))).toMatchObject({ droppedThrough: 7 })
+    expect(loadCheckpoints('s-cap', env)).toHaveLength(MAX_CHECKPOINTS_PER_SESSION)
+  })
+
+  it('treats a full store that starts above the turn as the cap too', () => {
+    // A store written before the cap was recorded has no sidecar to say so.
+    const { env } = stateEnv()
+    for (let turn = 8; turn <= 7 + MAX_CHECKPOINTS_PER_SESSION; turn += 1) {
+      expect(saveCheckpoint({ sessionId: 's-legacy', turn, tree: 'b'.repeat(40), createdAt: turn }, env).ok).toBe(true)
+    }
+    expect(existsSync(checkpointMetaPath('s-legacy', env))).toBe(false)
+    expect(checkpointMissReason('s-legacy', 3, env)).toEqual({ reason: 'dropped-by-cap', kept: MAX_CHECKPOINTS_PER_SESSION })
+    // Inside the window the turn is simply one this session never recorded.
+    expect(checkpointMissReason('s-legacy', 12, env)).toEqual({ reason: 'not-recorded' })
+  })
+
+  it('records a failed capture and names its error', async () => {
+    const plain = tempDir('dsh-tui-checkpoint-fail-')
+    const { env } = stateEnv()
+    const failed = await captureTurnCheckpoint({ sessionId: 's-fail', turn: 2, cwd: plain, env })
+    expect(failed.ok).toBe(false)
+    expect(checkpointMissReason('s-fail', 2, env)).toEqual({
+      reason: 'capture-failed',
+      error: `${plain} is not a git work tree (or git is unavailable): no snapshot taken`,
+    })
+    expect(captureFailureFor('s-fail', 2, env)).toMatchObject({ turn: 2 })
+    // Turn 1 was never attempted: that is the ordinary "not recorded" case.
+    expect(checkpointMissReason('s-fail', 1, env)).toEqual({ reason: 'not-recorded' })
+  })
+
+  it('keeps the failure in the sidecar for a later process', async () => {
+    const plain = tempDir('dsh-tui-checkpoint-fail-persist-')
+    const { env } = stateEnv()
+    await captureTurnCheckpoint({ sessionId: 's-fail-persist', turn: 2, cwd: plain, env })
+    const meta = JSON.parse(readFileSync(checkpointMetaPath('s-fail-persist', env), 'utf8')) as { failures: Array<{ turn: number }> }
+    expect(meta.failures).toHaveLength(1)
+    expect(meta.failures[0]).toMatchObject({ turn: 2 })
+    // A fresh process has no in-memory record: the sidecar still names the reason.
+    resetCaptureFailures()
+    expect(checkpointMissReason('s-fail-persist', 2, env).reason).toBe('capture-failed')
+  })
+
+  it('clears a recorded failure once the turn is captured', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    recordCaptureFailure('s-clear', 1, 'git add -A: boom', env, () => 5)
+    expect(checkpointMissReason('s-clear', 1, env)).toEqual({ reason: 'capture-failed', error: 'git add -A: boom' })
+    const captured = await captureTurnCheckpoint({ sessionId: 's-clear', turn: 1, cwd: repo, env })
+    expect(captured.ok).toBe(true)
+    expect(checkpointMissReason('s-clear', 1, env)).toEqual({ reason: 'not-recorded' })
+    // Nothing left to say, so the sidecar is gone again.
+    expect(existsSync(checkpointMetaPath('s-clear', env))).toBe(false)
+    expect(captureFailureFor('s-clear', 1, env)).toBeUndefined()
+    // A successful session leaves the checkpoint directory as store files only.
+    expect(readdirSync(dirname(checkpointsPath('s-clear', env)))).toEqual(['s-clear.json'])
+  })
+
+  it('still names a failed capture when the state directory is unwritable', async () => {
+    const repo = gitRepo()
+    const home = tempDir('dsh-tui-checkpoint-fail-ro-')
+    const notADir = join(home, 'state-is-a-file')
+    writeFileSync(notADir, 'not a directory', 'utf8')
+    const env = { HOME: home, XDG_STATE_HOME: notADir } as NodeJS.ProcessEnv
+    const result = await captureTurnCheckpoint({ sessionId: 's-fail-ro', turn: 3, cwd: repo, env })
+    expect(result.ok).toBe(false)
+    // The sidecar could not be written either, so this process's own record is what
+    // `/rewind` reads.
+    expect(checkpointMissReason('s-fail-ro', 3, env).reason).toBe('capture-failed')
+    resetCaptureFailures()
+    expect(checkpointMissReason('s-fail-ro', 3, env)).toEqual({ reason: 'not-recorded' })
+  })
+
+  it('prunes a failure for a turn past the cut a rewind made', () => {
+    const { env } = stateEnv()
+    saveCheckpoint({ sessionId: 's-prune-fail', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env)
+    saveCheckpoint({ sessionId: 's-prune-fail', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }, env)
+    recordCaptureFailure('s-prune-fail', 3, 'snapshot failed', env, () => 3)
+    expect(pruneCheckpoints('s-prune-fail', 2, env).ok).toBe(true)
+    expect(captureFailureFor('s-prune-fail', 3, env)).toBeUndefined()
   })
 })
 

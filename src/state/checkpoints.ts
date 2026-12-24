@@ -46,6 +46,15 @@ import { dirname, join, relative, resolve } from 'node:path'
  * that cannot be parsed is moved aside to `<store>.bak` before the first write that
  * replaces it, so the unreadable contents are kept rather than overwritten.
  *
+ * Two reasons a turn has *no* checkpoint are not checkpoints, so they live in a
+ * sidecar beside the store (`<session>.meta.json`, written under the same lock and
+ * only while it has something to say): the highest turn the 50-turn cap dropped, and
+ * the turns whose capture failed. `/rewind` reads both to name the real reason — the
+ * cap, a failed capture, a turn from before this TUI session, or a directory that is
+ * not a git work tree — instead of guessing (audit B15). A failure recorded in this
+ * process is also kept in memory, because the case that makes a capture fail (an
+ * unwritable state directory) is the one where the sidecar cannot be written either.
+ *
  * Everything here is best-effort: a directory that is not a git work tree, a
  * missing `git`, an unwritable state directory or a corrupt store file yield a
  * result object instead of throwing, because a turn must never fail over a
@@ -110,6 +119,19 @@ export interface RewindState {
   createdAt: number
 }
 
+/**
+ * A capture that failed, recorded so `/rewind` can say why a turn has no checkpoint
+ * instead of blaming the day the TUI session started (audit B15).
+ */
+export interface CaptureFailure {
+  /** Turn whose capture failed. */
+  turn: number
+  /** Why it failed — the error the snapshot or the store reported. */
+  error: string
+  /** Wall-clock time of the failed attempt, ms since the epoch. */
+  at: number
+}
+
 export interface CaptureInput {
   sessionId: string
   turn: number
@@ -141,6 +163,199 @@ export function checkpointsDir(env: NodeJS.ProcessEnv = process.env): string {
 export function checkpointsPath(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
   const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, '_')
   return join(checkpointsDir(env), `${safe}.json`)
+}
+
+/**
+ * The sidecar that remembers what the checkpoint list cannot: turns the 50-turn cap
+ * dropped, and captures that failed.
+ *
+ * `$XDG_STATE_HOME/dsh-tui/checkpoints/<session>.meta.json`. It only exists while it
+ * has something to say — a session whose captures all succeeded never gets one, so
+ * the checkpoint directory stays exactly the store files.
+ */
+export function checkpointMetaPath(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
+  const file = checkpointsPath(sessionId, env)
+  return file.endsWith('.json') ? `${file.slice(0, -'.json'.length)}.meta.json` : `${file}.meta.json`
+}
+
+interface StoreMeta {
+  /** Highest turn ever dropped by the per-session checkpoint cap. */
+  droppedThrough?: number
+  /** Captures that failed and have not succeeded since. */
+  failures: CaptureFailure[]
+}
+
+function parseMeta(parsed: unknown): StoreMeta {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { failures: [] }
+  const candidate = parsed as Record<string, unknown>
+  const droppedThrough = typeof candidate.droppedThrough === 'number' && Number.isFinite(candidate.droppedThrough)
+    ? Math.trunc(candidate.droppedThrough)
+    : undefined
+  const failures: CaptureFailure[] = []
+  for (const raw of Array.isArray(candidate.failures) ? candidate.failures : []) {
+    if (raw === null || typeof raw !== 'object') continue
+    const entry = raw as Record<string, unknown>
+    const turn = typeof entry.turn === 'number' && Number.isFinite(entry.turn) ? Math.trunc(entry.turn) : undefined
+    const error = typeof entry.error === 'string' && entry.error.length > 0 ? entry.error : undefined
+    if (turn === undefined || turn < 1 || error === undefined) continue
+    const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? Math.trunc(entry.at) : 0
+    failures.push({ turn, error, at })
+  }
+  failures.sort((left, right) => left.turn - right.turn)
+  return { ...(droppedThrough === undefined ? {} : { droppedThrough }), failures }
+}
+
+/** Read the sidecar; a missing or unreadable file says nothing (it is only a hint). */
+function readMeta(sessionId: string, env: NodeJS.ProcessEnv): StoreMeta {
+  let text: string
+  try {
+    text = readFileSync(checkpointMetaPath(sessionId, env), 'utf8')
+  } catch {
+    return { failures: [] }
+  }
+  try {
+    return parseMeta(JSON.parse(text))
+  } catch {
+    return { failures: [] }
+  }
+}
+
+function sameMeta(left: StoreMeta, right: StoreMeta): boolean {
+  if ((left.droppedThrough ?? 0) !== (right.droppedThrough ?? 0)) return false
+  if (left.failures.length !== right.failures.length) return false
+  return left.failures.every((entry, index) => {
+    const other = right.failures[index]
+    return other !== undefined && other.turn === entry.turn && other.error === entry.error && other.at === entry.at
+  })
+}
+
+/**
+ * Write the sidecar atomically (temporary file, then rename), or remove it once it has
+ * nothing left to record. Best effort: a failure here only costs the explanation, and
+ * this process still holds its own records in memory.
+ */
+function writeMeta(sessionId: string, env: NodeJS.ProcessEnv, meta: StoreMeta): void {
+  const file = checkpointMetaPath(sessionId, env)
+  try {
+    if (meta.droppedThrough === undefined && meta.failures.length === 0) {
+      rmSync(file, { force: true })
+      return
+    }
+    const payload: Record<string, unknown> = { version: 1 }
+    if (meta.droppedThrough !== undefined) payload.droppedThrough = meta.droppedThrough
+    if (meta.failures.length > 0) payload.failures = meta.failures
+    writeAtomic(file, `${JSON.stringify(payload, null, 2)}\n`)
+  } catch { /* a missing reason is better than a broken rewind */ }
+}
+
+/**
+ * Captures that failed in this process, keyed by session then turn.
+ *
+ * The sidecar keeps a failure for a later run, but it cannot be written when the state
+ * directory itself is unwritable — the very case that makes a capture fail — so the
+ * same record is kept in memory for the rest of this process.
+ */
+const memoryFailures = new Map<string, Map<number, CaptureFailure>>()
+
+function rememberFailure(sessionId: string, failure: CaptureFailure): void {
+  let perSession = memoryFailures.get(sessionId)
+  if (perSession === undefined) {
+    perSession = new Map()
+    memoryFailures.set(sessionId, perSession)
+  }
+  perSession.set(failure.turn, failure)
+}
+
+function forgetFailure(sessionId: string, turn: number): void {
+  const perSession = memoryFailures.get(sessionId)
+  if (perSession === undefined) return
+  perSession.delete(turn)
+  if (perSession.size === 0) memoryFailures.delete(sessionId)
+}
+
+/** Drop this process's failure records for every turn past `maxTurn` (a rewind's cut). */
+function forgetFailuresAbove(sessionId: string, maxTurn: number): void {
+  const perSession = memoryFailures.get(sessionId)
+  if (perSession === undefined) return
+  for (const turn of [...perSession.keys()]) {
+    if (turn > maxTurn) perSession.delete(turn)
+  }
+  if (perSession.size === 0) memoryFailures.delete(sessionId)
+}
+
+/** Drop the in-memory capture-failure records (tests; a fresh process starts empty). */
+export function resetCaptureFailures(): void {
+  memoryFailures.clear()
+}
+
+/**
+ * Record that a turn's capture failed, so a later `/rewind` can name the reason instead
+ * of blaming the TUI session's start. Never throws.
+ */
+export function recordCaptureFailure(
+  sessionId: string,
+  turn: number,
+  error: string,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = Date.now,
+): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return
+  const at = Math.trunc(turn)
+  if (!Number.isFinite(at) || at < 1) return
+  const failure: CaptureFailure = { turn: at, error: error.length > 0 ? error : 'unknown error', at: now() }
+  rememberFailure(sessionId, failure)
+  try {
+    withStoreLock(sessionId, env, () => {
+      const meta = readMeta(sessionId, env)
+      const existing = meta.failures.find(entry => entry.turn === at)
+      // The same failure again (a session in a directory that never becomes a git work
+      // tree) says nothing new: keep the first record rather than rewriting the file.
+      if (existing !== undefined && existing.error === failure.error) return
+      const failures = meta.failures.filter(entry => entry.turn !== at)
+      failures.push(failure)
+      failures.sort((left, right) => left.turn - right.turn)
+      writeMeta(sessionId, env, { ...meta, failures })
+    })
+  } catch { /* the in-memory record still names it */ }
+}
+
+/** The recorded capture failure for a turn, from this process or the sidecar. */
+export function captureFailureFor(sessionId: string, turn: number, env: NodeJS.ProcessEnv = process.env): CaptureFailure | undefined {
+  const at = Math.trunc(turn)
+  if (!Number.isFinite(at)) return undefined
+  const fromMemory = memoryFailures.get(sessionId)?.get(at)
+  if (fromMemory !== undefined) return fromMemory
+  return readMeta(sessionId, env).failures.find(entry => entry.turn === at)
+}
+
+/**
+ * Why a turn has no checkpoint — so `/rewind` can name the true reason instead of
+ * guessing. The four causes it separates: a capture that failed, a turn the 50-turn cap
+ * dropped, a turn from before this TUI session started (`not-recorded`), and a
+ * directory that is not a git work tree at all (checked by the caller).
+ */
+export type CheckpointMiss =
+  | { reason: 'capture-failed'; error: string }
+  | { reason: 'dropped-by-cap'; kept: number }
+  | { reason: 'not-recorded' }
+
+export function checkpointMissReason(sessionId: string, turn: number, env: NodeJS.ProcessEnv = process.env): CheckpointMiss {
+  const at = Math.trunc(turn)
+  if (Number.isFinite(at)) {
+    const failure = captureFailureFor(sessionId, at, env)
+    if (failure !== undefined) return { reason: 'capture-failed', error: failure.error }
+  }
+  const meta = readMeta(sessionId, env)
+  if (Number.isFinite(at) && meta.droppedThrough !== undefined && at <= meta.droppedThrough) {
+    return { reason: 'dropped-by-cap', kept: MAX_CHECKPOINTS_PER_SESSION }
+  }
+  // A store written before the cap was recorded: full, and starting above the turn.
+  const entries = loadCheckpoints(sessionId, env)
+  if (Number.isFinite(at) && entries.length >= MAX_CHECKPOINTS_PER_SESSION) {
+    const oldest = entries[0]?.turn
+    if (oldest !== undefined && at < oldest) return { reason: 'dropped-by-cap', kept: MAX_CHECKPOINTS_PER_SESSION }
+  }
+  return { reason: 'not-recorded' }
 }
 
 /** A clean environment for `git`: no inherited repository, index or config injection. */
@@ -482,31 +697,55 @@ function preserveCorruptStore(file: string): void {
 let storeTempSeq = 0
 
 /**
- * Write one session's checkpoint list atomically: a temporary file in the store's
- * own directory, then a rename over the store.
+ * Write `text` to `target` atomically: a temporary file in the same directory, then a
+ * rename over the target.
  *
- * The rename is atomic inside a directory, so a reader sees the old store or the new
- * one — never a half-written file — and a write that fails before the rename leaves
- * the previous store exactly as it was. The temporary file is removed on failure.
+ * The rename is atomic inside a directory, so a reader sees the old file or the new one
+ * — never a half-written file — and a write that fails before the rename leaves the
+ * previous file exactly as it was. The temporary file is removed on failure. Throws on
+ * failure; callers that report instead of throwing catch it.
  */
-function writeStore(file: string, kept: readonly TurnCheckpoint[]): SaveResult {
+function writeAtomic(target: string, text: string): void {
   storeTempSeq += 1
-  const temp = `${file}.tmp-${process.pid}-${storeTempSeq}`
+  const temp = `${target}.tmp-${process.pid}-${storeTempSeq}`
   try {
-    writeFileSync(temp, `${JSON.stringify(kept, null, 2)}\n`, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+    writeFileSync(temp, text, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
     // `mode` only applies on creation: tighten a temp file a different umask left
-    // readable by others, so the store the rename installs is private.
+    // readable by others, so the file the rename installs is private.
     try {
       if ((statSync(temp).mode & 0o077) !== 0) chmodSync(temp, FILE_MODE)
     } catch { /* best effort */ }
-    renameSync(temp, file)
-    return { ok: true }
+    renameSync(temp, target)
   } catch (error) {
     try {
       rmSync(temp, { force: true })
     } catch { /* best effort */ }
+    throw error
+  }
+}
+
+/** Write one session's checkpoint list atomically (see {@link writeAtomic}). */
+function writeStore(file: string, kept: readonly TurnCheckpoint[]): SaveResult {
+  try {
+    writeAtomic(file, `${JSON.stringify(kept, null, 2)}\n`)
+    return { ok: true }
+  } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * The entries the 50-turn cap keeps, and the highest turn it dropped.
+ *
+ * The dropped turn is remembered in the sidecar so a later `/rewind` aimed past the cap
+ * can say so instead of blaming the TUI session's start (audit B15).
+ */
+function applyCap(sorted: readonly TurnCheckpoint[]): { kept: TurnCheckpoint[]; droppedThrough?: number } {
+  if (sorted.length <= MAX_CHECKPOINTS_PER_SESSION) return { kept: [...sorted] }
+  const cut = sorted.length - MAX_CHECKPOINTS_PER_SESSION
+  const dropped = sorted.slice(0, cut)
+  const highest = dropped.reduce((max, entry) => Math.max(max, entry.turn), 0)
+  return { kept: sorted.slice(cut), ...(highest > 0 ? { droppedThrough: highest } : {}) }
 }
 
 /**
@@ -533,7 +772,20 @@ export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEn
       const kept = all.filter(entry => entry.turn !== checkpoint.turn)
       kept.push(merged)
       kept.sort((left, right) => left.turn - right.turn)
-      return writeStore(file, kept.slice(-MAX_CHECKPOINTS_PER_SESSION))
+      const { kept: trimmed, droppedThrough } = applyCap(kept)
+      const result = writeStore(file, trimmed)
+      if (!result.ok) return result
+      // This capture succeeded: a failure recorded for the turn no longer applies, and
+      // any turn the cap just dropped is remembered so `/rewind` can name the cap.
+      forgetFailure(checkpoint.sessionId, checkpoint.turn)
+      const meta = readMeta(checkpoint.sessionId, env)
+      const through = Math.max(meta.droppedThrough ?? 0, droppedThrough ?? 0)
+      const next: StoreMeta = {
+        ...(through > 0 ? { droppedThrough: through } : {}),
+        failures: meta.failures.filter(entry => entry.turn !== checkpoint.turn),
+      }
+      if (!sameMeta(meta, next)) writeMeta(checkpoint.sessionId, env, next)
+      return { ok: true }
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -569,7 +821,15 @@ export function saveRewindState(
         ? { sessionId, turn: at, tree, createdAt: rewind.createdAt, rewind }
         : { ...prior, rewind })
       kept.sort((left, right) => left.turn - right.turn)
-      return writeStore(file, kept.slice(-MAX_CHECKPOINTS_PER_SESSION))
+      const { kept: trimmed, droppedThrough } = applyCap(kept)
+      const result = writeStore(file, trimmed)
+      if (!result.ok) return result
+      if (droppedThrough !== undefined) {
+        const meta = readMeta(sessionId, env)
+        const next: StoreMeta = { ...meta, droppedThrough: Math.max(meta.droppedThrough ?? 0, droppedThrough) }
+        if (!sameMeta(meta, next)) writeMeta(sessionId, env, next)
+      }
+      return { ok: true }
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -580,15 +840,22 @@ export function saveRewindState(
  * Capture a turn's working-tree snapshot and record it. Returns `{ ok: false }`
  * with a reason when the directory is not a git work tree, `git` is unavailable,
  * or the store cannot be written — a turn never fails over this.
+ *
+ * A failure is recorded (in memory and, when the store is writable, in the sidecar) so
+ * a later `/rewind` aimed at this turn can name the reason instead of blaming the day
+ * the TUI session started (audit B15). A successful capture clears that record.
  */
 export async function captureTurnCheckpoint(input: CaptureInput): Promise<CheckpointResult> {
   const sessionId = input.sessionId
   if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'sessionId must not be empty' }
   const turn = Math.trunc(input.turn)
   if (!Number.isFinite(turn) || turn < 1) return { ok: false, error: 'turn must be a positive integer' }
+  const env = input.env ?? process.env
   const tree = await gitTreeSnapshot(input.cwd)
   if (tree === undefined) {
-    return { ok: false, error: `${input.cwd} is not a git work tree (or git is unavailable): no snapshot taken` }
+    const error = `${input.cwd} is not a git work tree (or git is unavailable): no snapshot taken`
+    recordCaptureFailure(sessionId, turn, error, env, input.now ?? Date.now)
+    return { ok: false, error }
   }
   const checkpoint: TurnCheckpoint = {
     sessionId,
@@ -597,8 +864,12 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
     tree,
     createdAt: (input.now ?? Date.now)(),
   }
-  const saved = saveCheckpoint(checkpoint, input.env ?? process.env)
-  if (!saved.ok) return { ok: false, error: saved.error ?? 'could not write the checkpoint store' }
+  const saved = saveCheckpoint(checkpoint, env)
+  if (!saved.ok) {
+    const error = saved.error ?? 'could not write the checkpoint store'
+    recordCaptureFailure(sessionId, turn, error, env, input.now ?? Date.now)
+    return { ok: false, error }
+  }
   return { ok: true, checkpoint }
 }
 
@@ -638,12 +909,24 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
       const { entries: existing, corrupt } = readStore(sessionId, env)
       if (corrupt) preserveCorruptStore(file)
       const kept = existing.filter(entry => entry.turn <= maxTurn)
-      if (kept.length === existing.length) return { ok: true }
-      if (kept.length === 0) {
-        rmSync(file, { force: true })
+      // A turn past the cut no longer exists in the child, so a failure recorded for it
+      // has nothing left to explain; entries at or before the cut keep their record.
+      const meta = readMeta(sessionId, env)
+      const failures = meta.failures.filter(entry => entry.turn <= maxTurn)
+      const metaChanged = failures.length !== meta.failures.length
+      forgetFailuresAbove(sessionId, maxTurn)
+      if (kept.length === existing.length) {
+        if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
         return { ok: true }
       }
-      return writeStore(file, kept)
+      if (kept.length === 0) {
+        rmSync(file, { force: true })
+      } else {
+        const result = writeStore(file, kept)
+        if (!result.ok) return result
+      }
+      if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
+      return { ok: true }
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }

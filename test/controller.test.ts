@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
-import { checkpointsPath, gitTreeSnapshot, loadCheckpoints, saveCheckpoint } from '../src/state/checkpoints.js'
+import { checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
 import type { Connection } from '../src/dsh/connection.js'
 
 function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
@@ -1542,6 +1542,63 @@ describe('SessionController', () => {
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('names the real reason a turn has no checkpoint (audit B15)', async () => {
+    resetCaptureFailures()
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-reason-state-'))
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-reason-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    const make = (): SessionController => {
+      const fake = fakeConnection({ 'session/fork': () => ({ sessionId: 'child' }) })
+      ;(fake.connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['session/fork'] } }
+      const controller = new SessionController(fake.connection)
+      ;(controller as unknown as { state: { cwd: string } }).state.cwd = repo
+      return controller
+    }
+    try {
+      // A capture that failed: the refusal names the error the capture reported.
+      const failed = make()
+      ;(failed as unknown as { turnCount: number }).turnCount = 3
+      recordCaptureFailure(failed.getSnapshot().sessionId, 2, 'git add -A: boom')
+      await expect(failed.rewindSession(1)).rejects.toThrow(
+        'no checkpoint for turn 2 — its capture failed: git add -A: boom',
+      )
+
+      // A turn the 50-turn cap dropped: the refusal says so instead of blaming the TUI.
+      const capped = make()
+      const cappedId = capped.getSnapshot().sessionId
+      for (let turn = 1; turn <= MAX_CHECKPOINTS_PER_SESSION + 7; turn += 1) {
+        saveCheckpoint({ sessionId: cappedId, turn, tree: 'a'.repeat(40), createdAt: turn })
+      }
+      ;(capped as unknown as { turnCount: number }).turnCount = MAX_CHECKPOINTS_PER_SESSION + 7
+      await expect(capped.rewindSession(54)).rejects.toThrow(
+        `no checkpoint for turn 3 — it is older than the last ${MAX_CHECKPOINTS_PER_SESSION} turns, which are the ones kept`,
+      )
+
+      // A turn from before this TUI session is still the ordinary case.
+      const fresh = make()
+      ;(fresh as unknown as { turnCount: number }).turnCount = 2
+      await expect(fresh.rewindSession(1)).rejects.toThrow(
+        'no checkpoint for turn 1 — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to',
+      )
+
+      // `/rewind 0` names the failure too when nothing was ever captured.
+      const nothing = make()
+      ;(nothing as unknown as { turnCount: number }).turnCount = 4
+      recordCaptureFailure(nothing.getSnapshot().sessionId, 4, 'snapshot failed')
+      await expect(nothing.rewindSession(0)).rejects.toThrow(
+        'nothing to restore: this session has no checkpoint (the capture for turn 4 failed: snapshot failed)',
+      )
+    } finally {
+      resetCaptureFailures()
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
       rmSync(state, { recursive: true, force: true })
     }
   })
