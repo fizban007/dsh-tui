@@ -356,7 +356,7 @@ describe('inline mode (audit B8)', () => {
     await tick()
     expect(rewound).toEqual([1, 3])
 
-    // A count that is not a positive integer is reported, not sent.
+    // A count that is not a non-negative integer is reported, not sent.
     const fourth = fakeStdin()
     const bad = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
@@ -373,7 +373,28 @@ describe('inline mode (audit B8)', () => {
     bad.unmount()
     await tick()
     expect(rewound).toEqual([1, 3])
-    expect(notices).toContainEqual(['rewind needs a positive number of turns (/rewind [n])', 'err'])
+    expect(notices).toContainEqual(['rewind needs a number of turns (/rewind [n])', 'err'])
+
+    // `/rewind 0` restores the latest checkpoint in place: the count is passed
+    // through as 0 and the flash says so instead of claiming turns were retracted.
+    const zeroStdin = fakeStdin()
+    const zeroOut = new Capture()
+    const restored = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: zeroOut as unknown as NodeJS.WritableStream,
+      stdin: zeroStdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    zeroStdin.write('/rewind 0')
+    await tick()
+    zeroStdin.write('\r')
+    await tick()
+    restored.unmount()
+    await tick()
+    expect(rewound).toEqual([1, 3, 0])
+    expect(zeroOut.text()).toContain('Restored the latest checkpoint in child-1')
 
     // A failing rewind is reported as an error notice.
     stub.rewindSession = async () => { throw new Error('nothing to rewind to: the session has 1 completed turn') }

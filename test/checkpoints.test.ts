@@ -15,6 +15,7 @@ import {
   pruneCheckpoints,
   restoreGitTree,
   saveCheckpoint,
+  saveRewindState,
 } from '../src/state/checkpoints.js'
 
 const previousUmask = process.umask(0o022)
@@ -215,20 +216,68 @@ describe('baseline checkpoints and pruning', () => {
     expect(loadCheckpoints('s-resumed', env).map(entry => entry.turn)).toEqual([44])
   })
 
-  it('keeps the seq of a checkpoint already recorded for that turn', async () => {
+  it('never replaces a checkpoint that is already recorded for that turn', async () => {
     const repo = gitRepo()
     const { env } = stateEnv()
-    await captureTurnCheckpoint({ sessionId: 's-seq', turn: 3, seq: 12, cwd: repo, env, now: () => 1 })
-    // Re-opening the session refreshes the tree (the boundary before the next turn)
-    // but must not lose the fork point the original capture knew.
+    const captured = await captureTurnCheckpoint({ sessionId: 's-seq', turn: 3, seq: 12, cwd: repo, env, now: () => 1 })
+    // Re-opening the session must leave the turn's own snapshot exactly as it was: the
+    // working tree may be a rewound or hand-edited one, and overwriting the tree would
+    // lose what that turn produced (and, with it, the fork point).
     writeFileSync(join(repo, 'a.txt'), 'changed by hand\n', 'utf8')
     const baseline = await captureBaselineCheckpoint({ sessionId: 's-seq', turn: 3, cwd: repo, env, now: () => 2 })
     expect(baseline.ok).toBe(true)
     expect(baseline.checkpoint?.seq).toBe(12)
+    expect(baseline.checkpoint?.tree).toBe(captured.checkpoint?.tree)
     const stored = loadCheckpoints('s-seq', env)
     expect(stored).toHaveLength(1)
-    expect(stored[0]).toMatchObject({ turn: 3, seq: 12 })
-    expect(git(repo, 'show', `${stored[0]?.tree ?? ''}:a.txt`).trim()).toBe('changed by hand')
+    expect(stored[0]).toMatchObject({ turn: 3, seq: 12, tree: captured.checkpoint?.tree })
+    // The tree is still the one the turn ended with, not what is on disk now.
+    expect(git(repo, 'show', `${stored[0]?.tree ?? ''}:a.txt`).trim()).toBe('one')
+  })
+
+  it('keeps the seq when a re-capture of the same turn has none', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    await captureTurnCheckpoint({ sessionId: 's-reseq', turn: 2, seq: 9, cwd: repo, env, now: () => 1 })
+    writeFileSync(join(repo, 'a.txt'), 'later\n', 'utf8')
+    await captureTurnCheckpoint({ sessionId: 's-reseq', turn: 2, cwd: repo, env, now: () => 2 })
+    const stored = loadCheckpoints('s-reseq', env)
+    expect(stored).toHaveLength(1)
+    expect(stored[0]).toMatchObject({ turn: 2, seq: 9 })
+    expect(git(repo, 'show', `${stored[0]?.tree ?? ''}:a.txt`).trim()).toBe('later')
+  })
+
+  it('records a pre-rewind state beside the turn checkpoint without replacing it', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const captured = await captureTurnCheckpoint({ sessionId: 's-rw', turn: 2, seq: 9, cwd: repo, env, now: () => 1 })
+    writeFileSync(join(repo, 'a.txt'), 'later\n', 'utf8')
+    const later = await gitTreeSnapshot(repo)
+    expect(later).toMatch(/^[0-9a-f]{40,64}$/)
+    expect(saveRewindState('s-rw', 2, later ?? '', env, () => 5).ok).toBe(true)
+    const stored = loadCheckpoints('s-rw', env)
+    expect(stored).toHaveLength(1)
+    // The turn keeps its own tree and its fork point; the pre-rewind tree lives beside them.
+    expect(stored[0]).toMatchObject({ turn: 2, seq: 9, tree: captured.checkpoint?.tree })
+    expect(stored[0]?.rewind).toEqual({ tree: later, createdAt: 5 })
+    // A re-capture of the same turn without a seq keeps seq and the rewind state.
+    writeFileSync(join(repo, 'a.txt'), 'again\n', 'utf8')
+    await captureTurnCheckpoint({ sessionId: 's-rw', turn: 2, cwd: repo, env, now: () => 6 })
+    const recaptured = loadCheckpoints('s-rw', env)
+    expect(recaptured[0]).toMatchObject({ turn: 2, seq: 9 })
+    expect(recaptured[0]?.rewind).toEqual({ tree: later, createdAt: 5 })
+    // Neither does a baseline on resume replace it.
+    const baseline = await captureBaselineCheckpoint({ sessionId: 's-rw', turn: 2, cwd: repo, env, now: () => 7 })
+    expect(baseline.checkpoint?.rewind).toEqual({ tree: later, createdAt: 5 })
+    // For a turn with no checkpoint yet, the pre-rewind snapshot becomes its checkpoint.
+    expect(saveRewindState('s-rw-only', 4, later ?? '', env, () => 8).ok).toBe(true)
+    const only = loadCheckpoints('s-rw-only', env)
+    expect(only).toHaveLength(1)
+    expect(only[0]).toMatchObject({ turn: 4, tree: later })
+    expect(only[0]?.rewind).toEqual({ tree: later, createdAt: 8 })
+    // Bad input is reported, not thrown.
+    expect(saveRewindState('s-rw-only', 4, 'not-a-tree', env).ok).toBe(false)
+    expect(saveRewindState('s-rw-only', 0, later ?? '', env).ok).toBe(false)
   })
 
   it('prunes checkpoints beyond the turn a rewind cut back to', () => {

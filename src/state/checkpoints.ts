@@ -53,6 +53,22 @@ export interface TurnCheckpoint {
   tree: string
   /** Wall-clock capture time, ms since the epoch. */
   createdAt: number
+  /**
+   * The working tree as it stood just before a `/rewind` was taken from this
+   * session at this turn — the state the rewind left behind. `/rewind 0` restores
+   * it, so a rewind can be undone from the session that was left (or from the
+   * child that continued it). Kept beside `tree` so a rewind never destroys the
+   * checkpoint of the turn it came from.
+   */
+  rewind?: RewindState
+}
+
+/** The pre-rewind working tree recorded on a turn's checkpoint. */
+export interface RewindState {
+  /** Git tree id of the working tree at the moment the rewind was taken. */
+  tree: string
+  /** Wall-clock capture time, ms since the epoch. */
+  createdAt: number
 }
 
 export interface CaptureInput {
@@ -123,33 +139,49 @@ export async function isGitWorkTree(cwd: string): Promise<boolean> {
   return inside === 'true'
 }
 
+export interface SnapshotResult {
+  ok: boolean
+  /** The tree id, when the snapshot succeeded. */
+  tree?: string
+  error?: string
+}
+
 /**
- * A git tree id of the working tree at `cwd`, or `undefined` when `cwd` is not a
- * git work tree, `git` is unavailable, or the snapshot fails.
+ * Snapshot the working tree at `cwd` and report why it failed.
  *
  * The snapshot runs through a temporary index, so the repository's real index —
  * whatever the user has staged — is left exactly as it was.
  */
-export async function gitTreeSnapshot(cwd: string): Promise<string | undefined> {
-  if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-  if (!(await isGitWorkTree(cwd))) return undefined
+export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> {
+  if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
+  if (!(await isGitWorkTree(cwd))) return { ok: false, error: `${cwd} is not a git work tree` }
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
-  } catch {
-    return undefined
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
   try {
     const env = gitEnv(join(dir, 'index'))
-    const added = await runGit(['add', '-A'], cwd, env)
-    if (added === undefined) return undefined
-    const tree = await runGit(['write-tree'], cwd, env)
-    return tree !== undefined && /^[0-9a-f]{40,64}$/.test(tree) ? tree : undefined
+    const added = await runGitChecked(['add', '-A'], cwd, env)
+    if (!added.ok) return { ok: false, error: `git add -A: ${added.stderr.trim() || 'failed'}` }
+    const wrote = await runGitChecked(['write-tree'], cwd, env)
+    if (!wrote.ok) return { ok: false, error: `git write-tree: ${wrote.stderr.trim() || 'failed'}` }
+    const tree = wrote.stdout.trim()
+    return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${tree || 'nothing'}` }
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
     } catch { /* best effort */ }
   }
+}
+
+/**
+ * A git tree id of the working tree at `cwd`, or `undefined` when `cwd` is not a
+ * git work tree, `git` is unavailable, or the snapshot fails.
+ */
+export async function gitTreeSnapshot(cwd: string): Promise<string | undefined> {
+  return (await snapshotWorkingTree(cwd)).tree
 }
 
 /** Read one session's checkpoints, oldest first. A missing or corrupt store is `[]`. */
@@ -165,12 +197,21 @@ export function loadCheckpoints(sessionId: string, env: NodeJS.ProcessEnv = proc
       const candidate = entry as Record<string, unknown>
       if (typeof candidate.turn !== 'number' || !Number.isFinite(candidate.turn)) continue
       if (typeof candidate.tree !== 'string' || candidate.tree.length === 0) continue
+      const rewind = candidate.rewind !== null && typeof candidate.rewind === 'object' ? candidate.rewind as Record<string, unknown> : undefined
       out.push({
         sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
         turn: Math.trunc(candidate.turn),
         ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: Math.trunc(candidate.seq) } : {}),
         tree: candidate.tree,
         createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
+        ...(rewind !== undefined && typeof rewind.tree === 'string' && rewind.tree.length > 0
+          ? {
+              rewind: {
+                tree: rewind.tree,
+                createdAt: typeof rewind.createdAt === 'number' && Number.isFinite(rewind.createdAt) ? rewind.createdAt : 0,
+              },
+            }
+          : {}),
       })
     }
     out.sort((left, right) => left.turn - right.turn)
@@ -187,15 +228,58 @@ export interface SaveResult {
 
 /**
  * Add a checkpoint to its session's store: a second checkpoint for the same turn
- * replaces the first, the list is kept in turn order and capped at
+ * replaces its tree and time, the list is kept in turn order and capped at
  * {@link MAX_CHECKPOINTS_PER_SESSION} (oldest dropped). Never throws.
+ *
+ * A re-capture keeps what only the earlier entry knew: the `turn/end` `seq` (the
+ * fork point) when the new report carries none, and any recorded pre-rewind state.
  */
 export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
-    const existing = loadCheckpoints(checkpoint.sessionId, env).filter(entry => entry.turn !== checkpoint.turn)
-    existing.push(checkpoint)
-    existing.sort((left, right) => left.turn - right.turn)
-    return writeStore(checkpoint.sessionId, existing.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
+    const all = loadCheckpoints(checkpoint.sessionId, env)
+    const prior = all.find(entry => entry.turn === checkpoint.turn)
+    const merged: TurnCheckpoint = {
+      ...checkpoint,
+      ...(checkpoint.seq === undefined && prior?.seq !== undefined ? { seq: prior.seq } : {}),
+      ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
+    }
+    const kept = all.filter(entry => entry.turn !== checkpoint.turn)
+    kept.push(merged)
+    kept.sort((left, right) => left.turn - right.turn)
+    return writeStore(checkpoint.sessionId, kept.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Record the working tree a `/rewind` left behind on the session's checkpoint for
+ * `turn` — beside its `tree`/`seq`, never replacing them.
+ *
+ * The entry keeps describing the state *after* `turn` (so a later `/rewind` still
+ * targets it); the pre-rewind tree lives in its `rewind` field and is what
+ * `/rewind 0` restores. When the turn has no checkpoint yet (a session that was
+ * never captured for it) the snapshot itself becomes that turn's checkpoint.
+ */
+export function saveRewindState(
+  sessionId: string,
+  turn: number,
+  tree: string,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = Date.now,
+): SaveResult {
+  try {
+    const at = Math.trunc(turn)
+    if (!isTreeId(tree) || !Number.isFinite(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
+    const all = loadCheckpoints(sessionId, env)
+    const prior = all.find(entry => entry.turn === at)
+    const rewind: RewindState = { tree, createdAt: now() }
+    const kept = all.filter(entry => entry.turn !== at)
+    kept.push(prior === undefined
+      ? { sessionId, turn: at, tree, createdAt: rewind.createdAt, rewind }
+      : { ...prior, rewind })
+    kept.sort((left, right) => left.turn - right.turn)
+    return writeStore(sessionId, kept.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
@@ -251,19 +335,21 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
  *
  * The tree as it stands now is the boundary *before the next turn*, so capturing
  * it makes `/rewind 1` after one more turn work: it restores what the working tree
- * looked like when the session was opened. An existing checkpoint for the same
- * turn keeps its `seq` (the `turn/end` event it names is still that turn's), so a
- * baseline refresh never loses the fork point.
+ * looked like when the session was opened.
+ *
+ * A turn that already has a checkpoint is **left exactly as it is**: resuming a
+ * session records whatever is on disk at that moment, which may be a rewound or
+ * hand-edited tree, so overwriting the turn's own snapshot would lose the state
+ * that turn actually produced (and with it the fork point). The existing entry —
+ * tree, `seq` and any pre-rewind state — is returned unchanged.
  */
 export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>): Promise<CheckpointResult> {
   const turn = Math.trunc(input.turn)
   const existing = Number.isFinite(turn) && turn >= 1
     ? loadCheckpoints(input.sessionId, input.env ?? process.env).find(entry => entry.turn === turn)
     : undefined
-  return await captureTurnCheckpoint({
-    ...input,
-    ...(existing?.seq === undefined ? {} : { seq: existing.seq }),
-  })
+  if (existing !== undefined) return { ok: true, checkpoint: existing }
+  return await captureTurnCheckpoint(input)
 }
 
 /**

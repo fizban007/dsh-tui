@@ -1452,7 +1452,10 @@ describe('SessionController', () => {
       ;(controller as unknown as { turnCount: number }).turnCount = 3
       await expect(controller.rewindSession(1)).rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
       await expect(controller.rewindSession(9)).rejects.toThrow('nothing to rewind to')
-      await expect(controller.rewindSession(0)).rejects.toThrow('rewind needs a positive number of turns')
+      await expect(controller.rewindSession(-1)).rejects.toThrow('rewind needs a number of turns (/rewind [n])')
+      // `/rewind 0` (restore the latest checkpoint) with nothing recorded: same split —
+      // not a repository here, "nothing to restore" inside one.
+      await expect(controller.rewindSession(0)).rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
       expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
 
       // Inside a git work tree the refusal says the other thing: the turn predates
@@ -1464,6 +1467,7 @@ describe('SessionController', () => {
         await expect(controller.rewindSession(1)).rejects.toThrow(
           'no checkpoint for turn 2 — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to',
         )
+        await expect(controller.rewindSession(0)).rejects.toThrow('nothing to restore: this session has no checkpoint')
       } finally {
         rmSync(repo, { recursive: true, force: true })
       }
@@ -1490,22 +1494,27 @@ describe('SessionController', () => {
 
   it('resumes the child and notes it when the tree cannot be restored', async () => {
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-nogit-state-'))
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-badtree-'))
     const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
     process.env.XDG_STATE_HOME = join(state, 'state')
     try {
       const { connection, calls } = fakeConnection({
         'session/fork': () => ({ sessionId: 'child-nogit', at: 4 }),
-        'session/history': () => ({ sessionId: 'child-nogit', header: { cwd: '/work' }, total: 0, events: [], nextCursor: null }),
-        'session/working-directory/get': () => ({ cwd: '/work' }),
+        'session/history': () => ({ sessionId: 'child-nogit', header: { cwd: repo }, total: 0, events: [], nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
       const controller = new SessionController(connection)
       const parent = controller.getSnapshot().sessionId
-      // A checkpoint whose tree the directory cannot provide (the cwd is not a git repo).
+      // A checkpoint whose tree this repository does not hold: the snapshot succeeds
+      // (so the rewind may proceed) but the restore cannot.
       saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: 'b'.repeat(40), createdAt: 1 })
       ;(controller as unknown as { turnCount: number }).turnCount = 2
 
@@ -1524,6 +1533,143 @@ describe('SessionController', () => {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
       rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to rewind, changing nothing, when the working tree cannot be snapshotted', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-s9-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-s9-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, calls } = fakeConnection({
+        'session/fork': () => ({ sessionId: 'child-s9', at: 4 }),
+        'session/history': () => ({ sessionId: 'child-s9', header: { cwd: repo }, total: 0, events: [], nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      const tree = await gitTreeSnapshot(repo)
+      expect(tree).toMatch(/^[0-9a-f]{40,64}$/)
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree ?? '', createdAt: 1 })
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      // Turn 2 left work on disk that a rewind would overwrite.
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      writeFileSync(join(repo, 'b.txt'), 'created in turn 2\n', 'utf8')
+      // Break the repository, so the pre-rewind snapshot cannot be taken.
+      rmSync(join(repo, '.git'), { recursive: true, force: true })
+
+      await expect(controller.rewindSession(1)).rejects.toThrow(/^could not snapshot the working tree: /)
+      // Nothing moved: no fork, no checkout, the later turn's files are still there,
+      // the active session is still the parent and the store was not touched.
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('created in turn 2\n')
+      expect(controller.getSnapshot().sessionId).toBe(parent)
+      const stored = loadCheckpoints(parent)
+      expect(stored).toHaveLength(1)
+      expect(stored[0]).toMatchObject({ turn: 1, seq: 4, tree })
+      expect(stored[0]?.rewind).toBeUndefined()
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the pre-rewind state recoverable with /rewind 0', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b11-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b11-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 4, time: 1500, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 2000, data: { turn: 2 } },
+        { type: 'user/message', time: 2001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 9, time: 2500, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection } = fakeConnection({
+        'session/fork': () => ({ sessionId: 'child-b11', at: 4 }),
+        'session/history': () => ({ sessionId: 'child-b11', header: { cwd: repo }, total: log.length, events: log, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      // Turn 1 leaves a.txt at 'two'; turn 2 at 'three' and adds c.txt.
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1 })
+      writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
+      writeFileSync(join(repo, 'c.txt'), 'made in turn 2\n', 'utf8')
+      const tree2 = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 9, tree: tree2 ?? '', createdAt: 2 })
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+
+      await controller.rewindSession(1)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(existsSync(join(repo, 'c.txt'))).toBe(false)
+      // The parent's turn-2 checkpoint still holds what turn 2 produced, its fork point
+      // intact, with the pre-rewind tree recorded beside it.
+      const parentAfterRewind = loadCheckpoints(parent).find(entry => entry.turn === 2)
+      expect(parentAfterRewind).toMatchObject({ turn: 2, seq: 9, tree: tree2 })
+      expect(parentAfterRewind?.rewind).toMatchObject({ tree: expect.stringMatching(/^[0-9a-f]{40,64}$/) })
+
+      // `/rewind 0` in the child undoes that rewind: the pre-rewind tree comes back.
+      writeFileSync(join(repo, 'a.txt'), 'four\n', 'utf8')
+      const undone = await controller.rewindSession(0)
+      expect(undone).toMatchObject({ sessionId: 'child-b11', turnsBack: 0, treeRestored: true })
+      expect(undone.at).toBeUndefined()
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
+      expect(readFileSync(join(repo, 'c.txt'), 'utf8')).toBe('made in turn 2\n')
+
+      // Resuming the parent does not clobber its checkpoints — the baseline leaves the
+      // recorded turn alone — and `/rewind 0` there restores the same pre-rewind state.
+      await controller.resumeSession(parent)
+      const parentAfterResume = loadCheckpoints(parent).find(entry => entry.turn === 2)
+      expect(parentAfterResume).toMatchObject({ turn: 2, seq: 9, tree: tree2 })
+      writeFileSync(join(repo, 'a.txt'), 'hand edit\n', 'utf8')
+      const parentUndone = await controller.rewindSession(0)
+      expect(parentUndone).toMatchObject({ sessionId: parent, turnsBack: 0, treeRestored: true })
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
+      expect(readFileSync(join(repo, 'c.txt'), 'utf8')).toBe('made in turn 2\n')
+      // The recorded state is still the recovered one: another `/rewind 0` is idempotent.
+      const again = await controller.rewindSession(0)
+      expect(again.treeRestored).toBe(true)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
     }
   })
 })

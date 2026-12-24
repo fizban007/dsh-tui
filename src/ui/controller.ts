@@ -16,6 +16,9 @@ import {
   pruneCheckpoints,
   restoreGitTree,
   saveCheckpoint,
+  saveRewindState,
+  snapshotWorkingTree,
+  type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
@@ -264,17 +267,17 @@ export interface ForkInfo extends ResumeInfo {
 
 /** What `/rewind [n]` did: the forked session now active and the boundary it restored. */
 export interface RewindInfo {
-  /** The new session id (the forked child now active). */
+  /** The new session id (the forked child now active; the same session for `/rewind 0`). */
   sessionId: string
   title: string
   /** The session rewound from (left intact on disk, checkpoints included). */
   from: string
   /** Completed-turn boundary restored: the state after this turn. */
   turn: number
-  /** How many turns were retracted. */
+  /** How many turns were retracted (0 for `/rewind 0`, which restores the latest checkpoint). */
   turnsBack: number
-  /** The inclusive event index the fork was cut at (the target turn's `turn/end`). */
-  at: number
+  /** The inclusive event index the fork was cut at — absent for `/rewind 0` (no fork). */
+  at?: number
   /** Whether the working tree was put back to the checkpoint's tree. */
   treeRestored: boolean
   /** Number of files written from the tree, when it was restored. */
@@ -1197,11 +1200,16 @@ export class SessionController {
 
   /**
    * `/rewind [n]`: go back `n` turns (default one). The working tree is snapshotted
-   * first — recorded as the current turn's checkpoint so the state the rewind left
-   * behind is recoverable from the session it left — then the conversation is cut
+   * first — recorded beside the current turn's checkpoint, never replacing it — so
+   * the state the rewind left behind stays recoverable, then the conversation is cut
    * back through `session/fork` (`origin: 'rewind'`) at the target turn's
    * `turn/end`, the working tree is put back to that turn's checkpoint tree, and the
    * forked child is resumed. The session rewound from stays on disk untouched.
+   *
+   * `/rewind 0` restores the latest checkpoint's tree without touching the
+   * conversation: the pre-rewind state recorded on the session a rewind was taken
+   * from, or the state after the latest turn when there was none — it undoes the
+   * last rewind.
    */
   async rewindSession(turnsBack = 1): Promise<RewindInfo> {
     if (this.state.inFlight || this.state.status === 'running') {
@@ -1212,10 +1220,11 @@ export class SessionController {
       throw new Error('rewind needs the sessionData service in this profile')
     }
     const n = Number.isFinite(turnsBack) ? Math.trunc(turnsBack) : Number.NaN
-    if (!Number.isFinite(n) || n < 1) throw new Error('rewind needs a positive number of turns (/rewind [n])')
+    if (!Number.isFinite(n) || n < 0) throw new Error('rewind needs a number of turns (/rewind [n])')
     const from = this.state.sessionId
     const cwd = this.state.cwd
     const checkpoints = loadCheckpoints(from)
+    if (n === 0) return await this.restoreLatestCheckpoint(from, cwd, checkpoints)
     const target = this.turnCount - n
     if (target < 1) {
       const turns = this.turnCount
@@ -1235,9 +1244,17 @@ export class SessionController {
     }
     const at = typeof checkpoint.seq === 'number' ? checkpoint.seq : await this.turnEndLogIndex(target)
     if (at === undefined) throw new Error(`rewind could not find the end of turn ${target} in the session log`)
-    // Snapshot what the working tree holds right now before anything moves: recorded
-    // as the current turn's checkpoint, so a rewind's own result is recoverable.
-    const before = await captureTurnCheckpoint({ sessionId: from, turn: this.turnCount, cwd })
+    // Snapshot the working tree before anything moves. The restore needs it to know
+    // which files a later turn created, and it is the recovery point — so the rewind
+    // is refused outright (no fork, no checkout) unless it succeeded.
+    const snapshot = await snapshotWorkingTree(cwd)
+    if (!snapshot.ok || snapshot.tree === undefined) {
+      throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+    }
+    // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
+    // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
+    // this rewind leaves behind.
+    saveRewindState(from, this.turnCount, snapshot.tree)
     const fork = await this.connection.client.request('session/fork', {
       sessionId: from,
       at,
@@ -1245,15 +1262,16 @@ export class SessionController {
     }) as { sessionId?: unknown }
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
-    const restored = await restoreGitTree(cwd, checkpoint.tree, {
-      ...(before.checkpoint?.tree === undefined ? {} : { currentTree: before.checkpoint.tree }),
-    })
+    const restored = await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshot.tree })
     const info = await this.resumeSession(childId)
     // Turns at or before the restored boundary carry into the fork, so the child can
     // rewind again; the checkpoint the child starts from is the one just restored.
     for (const entry of checkpoints) {
       if (entry.turn <= target) saveCheckpoint({ ...entry, sessionId: childId })
     }
+    // The child continues from the restored tree, so `/rewind 0` there undoes this
+    // very rewind and brings the pre-rewind working tree back.
+    saveRewindState(childId, target, snapshot.tree)
     // The child only has `target` turns: drop anything the parent held beyond that
     // (including a baseline `resumeSession` recorded from the child's replayed log).
     pruneCheckpoints(childId, target)
@@ -1275,6 +1293,48 @@ export class SessionController {
       turn: target,
       turnsBack: n,
       at,
+      treeRestored: restored.ok,
+      ...(restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
+    }
+  }
+
+  /**
+   * `/rewind 0`: put the working tree back without touching the conversation.
+   *
+   * The tree restored is the latest checkpoint's: the pre-rewind state a `/rewind`
+   * recorded there (`entry.rewind`) when there is one — undoing that rewind from the
+   * session it left behind, or from the child that continued it — and otherwise the
+   * state after the latest completed turn. A snapshot of the current tree decides
+   * which files to remove, and a failed snapshot refuses the restore rather than
+   * overwriting anything with no way back.
+   */
+  private async restoreLatestCheckpoint(from: string, cwd: string, checkpoints: readonly TurnCheckpoint[]): Promise<RewindInfo> {
+    const latest = [...checkpoints].reverse().find(entry => entry.turn <= this.turnCount) ?? checkpoints[checkpoints.length - 1]
+    if (latest === undefined) {
+      if (!(await isGitWorkTree(cwd))) {
+        throw new Error(`rewind needs the working directory to be a git work tree: ${cwd} is not one`)
+      }
+      throw new Error('nothing to restore: this session has no checkpoint')
+    }
+    const tree = latest.rewind?.tree ?? latest.tree
+    const snapshot = await snapshotWorkingTree(cwd)
+    if (!snapshot.ok || snapshot.tree === undefined) {
+      throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+    }
+    const restored = await restoreGitTree(cwd, tree, { currentTree: snapshot.tree })
+    const label = latest.rewind === undefined
+      ? `turn ${latest.turn}`
+      : `the state before the rewind at turn ${latest.turn}`
+    this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
+    if (!restored.ok) {
+      this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
+    }
+    return {
+      sessionId: from,
+      title: this.state.title,
+      from,
+      turn: latest.turn,
+      turnsBack: 0,
       treeRestored: restored.ok,
       ...(restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
     }

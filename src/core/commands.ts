@@ -23,7 +23,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/resume', about: 'resume an earlier session in this directory (opens the picker)', group: 'Session', kind: 'local' },
       { name: '/sessions', about: 'search and switch sessions in this directory (type to filter)', group: 'Session', kind: 'local' },
       { name: '/fork', about: 'fork this session into a new one at the current point (/fork [name])', group: 'Session', kind: 'local' },
-      { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n])', group: 'Session', kind: 'local' },
+      { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n]; /rewind 0 restores the latest checkpoint)', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
       { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
       { name: '/preset', about: 'agent preset for this session (tools and prompt; fixed after the first turn)', group: 'Session', kind: 'local' },

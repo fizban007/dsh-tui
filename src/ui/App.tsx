@@ -555,15 +555,20 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       case '/rewind': {
         const count = args.length === 0 ? 1 : Number(args)
-        if (!Number.isInteger(count) || count < 1) {
-          controller.addNotice('rewind needs a positive number of turns (/rewind [n])', 'err')
+        if (!Number.isInteger(count) || count < 0) {
+          controller.addNotice('rewind needs a number of turns (/rewind [n])', 'err')
           break
         }
         try {
           const info = await controller.rewindSession(count)
           // The child id first, like `/fork`: the replayed log and the inherited title
-          // are identical to what was there before the rewind.
+          // are identical to what was there before the rewind. `/rewind 0` keeps the
+          // session and only puts the working tree back.
           const id = info.sessionId.slice(0, 8)
+          if (info.turnsBack === 0) {
+            showFlash(`Restored the latest checkpoint in ${id}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
+            break
+          }
           const label = info.title.length > 0 ? `${id} · ${info.title}` : id
           const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
           showFlash(`Rewound ${turns} to ${label}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
