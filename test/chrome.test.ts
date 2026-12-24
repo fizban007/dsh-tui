@@ -212,7 +212,7 @@ describe('activity (freehand activity line)', () => {
     const out = text(activityLines(state, p, 100, Date.now()))
     expect(out[1]).toContain('Scouting · read a.ts:1-2')
   })
-  it('shows shell output in the activity line rather than a tool step', () => {
+  it('labels the activity line from the newest tool call, never from shell output', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
     const state = stateWith({
       status: 'running', inFlight: true, items,
@@ -224,7 +224,8 @@ describe('activity (freehand activity line)', () => {
       },
     })
     const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · src/a.test.ts:12:1  expected 1 to be 2')
+    expect(out[1]).toContain('Scouting · shell pnpm test')
+    expect(out[1]).not.toContain('src/a.test.ts')
   })
   it('shows a running /btw side question with its clock and cancel hint', () => {
     const items = [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }]

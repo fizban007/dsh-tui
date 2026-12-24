@@ -56,8 +56,8 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    // The newest rolled activity row (a tool call or a shell-output line) is what the
-    // worker is doing now; the lane renders no model prose at all.
+    // The newest rolled tool call is what the worker is doing now: the lane renders
+    // one line per call, no model prose and no shell output.
     const rows = workerActivityRows(worker)
     const last = rows[rows.length - 1]?.text
     doing = last === undefined ? verb : `${verb} · ${last}`

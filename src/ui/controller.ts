@@ -17,7 +17,7 @@ export { VERSION }
 /** Events requested for a resume replay; the bridge slices this many from the end of the persisted log. */
 const REPLAY_EVENT_LIMIT = 20_000
 
-/** Lines retained for a running worker's rolling activity view (steps and shell output interleaved). */
+/** Steps retained for a running worker's rolling activity view (tool calls, newest last). */
 const WORKER_ROLL_LIMIT = 24
 
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
@@ -32,14 +32,14 @@ function outputLinesFrom(text: string): string[] {
 }
 
 /**
- * Append one progress event to the worker's rolling activity view.
- * Steps and shell output keep their arrival order, unlike `steps`/`output` where
- * shell output is reset whenever the worker starts a new tool call.
+ * Append one progress step to the worker's rolling activity view.
+ * The roll holds steps only (tool calls and nudges); shell output lives in the
+ * `output` ring, so a chatty shell call can never push tool calls out of the
+ * lane's window.
  */
 function appendWorkerActivity(
   previous: readonly WorkerActivity[] | undefined,
   step: string | undefined,
-  output: readonly string[],
   tool?: string,
   args?: string,
 ): WorkerActivity[] {
@@ -55,7 +55,6 @@ function appendWorkerActivity(
       })
     }
   }
-  for (const line of output) roll.push({ kind: 'output', text: line })
   while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
   return roll
 }
@@ -89,7 +88,7 @@ export interface PendingApproval {
   resolve: (result: { outcome: ApprovalOutcome }) => void
 }
 
-/** One line of live worker activity — a tool/nudge step or a shell output line. */
+/** One entry of live worker activity — a tool/nudge step (older data may still carry shell output). */
 export interface WorkerActivity {
   kind: 'step' | 'output'
   text: string
@@ -110,7 +109,7 @@ export interface WorkerProgress {
   steps: string[]
   /** Recent live shell output lines for this worker's current shell call. */
   output?: string[]
-  /** Recent live activity in arrival order: steps and shell output interleaved (the rolling view). */
+  /** Recent progress steps in arrival order (the rolling view renders the tool calls among them). */
   roll?: WorkerActivity[]
 }
 
@@ -407,7 +406,7 @@ export class SessionController {
       while (steps.length > 12) steps.shift()
     }
     const output = outputLines(previous?.output ?? [])
-    const roll = appendWorkerActivity(previous?.roll, clipped, freshOutput, stepTool, stepArgs)
+    const roll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs)
     const next: WorkerProgress = {
       kind, phase, round, steps,
       ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),

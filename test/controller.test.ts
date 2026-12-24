@@ -256,21 +256,27 @@ describe('SessionController', () => {
     expect(fallback.calls).toContainEqual(['session/query', { sessionId: queuedSession, contentBlocks: [{ type: 'text', text: 'after this turn' }] }])
   })
 
-  it('caps the worker activity roll and does not repeat a consecutive identical step', () => {
+  it('caps the worker activity roll, keeps tool calls and drops shell output', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
     expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
+    // Shell output lives in the `output` ring only: it never takes a roll entry, so a
+    // chatty shell call cannot push the tool calls out of the lane's window.
     notify('dsh-tui/worker-progress', {
       sessionId, callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell',
       text: Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n'),
     })
+    expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
+    for (let i = 0; i < 30; i += 1) {
+      notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'shell', summary: `cmd ${i}` })
+    }
     const roll = controller.getSnapshot().workerProgress?.w1?.roll ?? []
     expect(roll).toHaveLength(24)
-    expect(roll[0]).toEqual({ kind: 'output', text: 'line 6' })
-    expect(roll[23]).toEqual({ kind: 'output', text: 'line 29' })
+    expect(roll[0]).toEqual({ kind: 'step', text: 'shell cmd 6', tool: 'shell', args: 'cmd 6' })
+    expect(roll[23]).toEqual({ kind: 'step', text: 'shell cmd 29', tool: 'shell', args: 'cmd 29' })
   })
 
   it('keeps worker shell output and consumes live trunk drafts when official chunks arrive', () => {
@@ -282,14 +288,11 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.w1?.output).toEqual(['PASS a', 'PASS b'])
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/a.ts' })
     expect(controller.getSnapshot().workerProgress?.w1?.output).toBeUndefined()
-    // The rolling activity keeps steps and shell output in arrival order even though
-    // `output` is reset when the worker moves on to the next tool call.
-    // A tool step also carries the call it came from (name + arg summary), so the lane
-    // can render it in the main-thread tool-call format.
+    // The roll keeps the tool steps in arrival order (shell output stays in the
+    // `output` ring). A step also carries the call it came from (name + arg summary),
+    // so the lane can render it in the main-thread tool-call format.
     expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([
       { kind: 'step', text: 'shell npm test', tool: 'shell', args: 'npm test' },
-      { kind: 'output', text: 'PASS a' },
-      { kind: 'output', text: 'PASS b' },
       { kind: 'step', text: 'edit src/a.ts', tool: 'edit', args: 'src/a.ts' },
     ])
 

@@ -857,9 +857,9 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   return out.map(line => ({ ...line, click: target }))
 }
 
-/** Rolling activity rows shown on a running lane by default (flare-code's live view). */
+/** Tool-call rows shown on a running lane by default — one line per call the worker made. */
 const LANE_ROLL_ROWS = 4
-/** Rolling activity rows shown when the lane is expanded (click it or ctrl+o). */
+/** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
 const LANE_ROLL_ROWS_EXPANDED = 10
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
 const ROUND_STEP = /^round \d+$/
@@ -882,22 +882,21 @@ function workerStepRow(row: WorkerActivity): WorkerActivity {
 }
 
 /**
- * The running worker's live activity in arrival order, as (kind, text) rows.
- * Round counters are dropped (the header shows the round) so every row says what
- * the worker is actually doing. Falls back to the separate step/output rings when
- * the server sent no roll.
+ * The running worker's live tool calls in arrival order: one row per call, newest
+ * last. Round counters are bookkeeping (the lane header carries `rN`), shell output
+ * belongs to the `output` ring, and loop-guard nudges are not calls — so only
+ * steps the worker made with a catalog tool survive. Falls back to the `steps` ring
+ * when the server sent no roll.
  */
 export function workerActivityRows(progress: WorkerProgress | undefined): WorkerActivity[] {
   if (progress === undefined) return []
   const rows: WorkerActivity[] = progress.roll !== undefined && progress.roll.length > 0
     ? progress.roll
-    : [
-        ...progress.steps.map((text): WorkerActivity => ({ kind: 'step', text })),
-        ...(progress.output ?? []).map((text): WorkerActivity => ({ kind: 'output', text })),
-      ]
+    : progress.steps.map((text): WorkerActivity => ({ kind: 'step', text }))
   return rows
-    .filter(row => !(row.kind === 'step' && ROUND_STEP.test(row.text)))
+    .filter(row => row.kind === 'step' && !ROUND_STEP.test(row.text))
     .map(workerStepRow)
+    .filter(row => row.tool !== undefined)
 }
 
 /** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
@@ -905,22 +904,30 @@ function workerToolDisplayName(tool: string): string {
   return tool === 'shell' ? 'bash' : toolDisplayName(tool)
 }
 
+/** Fit a rendered row to the terminal width, so a lane row can never wrap into a second line. */
+function clampRow(spans: Span[], width: number): Span[] {
+  const text = plain(spans)
+  if (cellWidth(text) <= width) return spans
+  return [{ text: fitText(text, Math.max(4, width)) }]
+}
+
+/**
+ * One rolled tool call as a single line in the main-thread tool-call format: the
+ * lane's indent plus the branch arm, then the bold tool name with its fitted
+ * argument summary (or the coloured `$ ` prefix the main thread gives bash). The
+ * row is clamped to the terminal width, so it is one line at every width.
+ */
 function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
-  if (entry.kind === 'output') {
-    const text = fitText(entry.text, Math.max(12, width - 8))
-    return [{ text: INDENT, color: 'rule' }, { text: `$ ${text}`, color: 'code', dim: true }]
-  }
+  const gutter = cellWidth(INDENT) + cellWidth(BRANCH)
+  const room = Math.max(8, width - gutter)
   if (entry.tool !== undefined) {
-    // The main-thread tool-call format: branch gutter, bold tool name, the coloured
-    // `$` prefix for shell commands, and the fitted argument summary.
-    return [
+    return clampRow([
       { text: INDENT, color: 'rule' },
       { text: BRANCH, color: 'rule' },
-      ...headerSpans(workerToolDisplayName(entry.tool), entry.args ?? '', Math.max(24, width - cellWidth(INDENT))),
-    ]
+      ...headerSpans(workerToolDisplayName(entry.tool), entry.args ?? '', room),
+    ], width)
   }
-  const text = fitText(entry.text, Math.max(12, width - 8))
-  return [{ text: INDENT, color: 'rule' }, { text: `↳ ${text}`, dim: true }]
+  return clampRow([{ text: INDENT, color: 'rule' }, { text: `↳ ${fitText(entry.text, room)}`, dim: true }], width)
 }
 
 /** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
@@ -954,14 +961,14 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
     if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
     if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
   }
-  push([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)])
+  push(clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)], width))
   if (running) {
     // Clicking a running lane folds the rolling view away entirely (override === false);
     // otherwise it rolls by default and shows more rows once expanded.
     if (override === false) return out
-    // Fixed-height window: the rolling activity window always occupies its full row
-    // count, padded with empty gutter rows, so a running lane keeps the same height as
-    // activity arrives (the viewport never jumps).
+    // Fixed-height window of one row per tool call: the window always occupies its full
+    // row count, padded with empty gutter rows, so a running lane keeps the same height
+    // as calls arrive (the viewport never jumps).
     const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
     const shown = workerActivityRows(progress).slice(-rollCount)
     for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }])
