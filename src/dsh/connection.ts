@@ -7,7 +7,7 @@ import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummar
 import { redactSecrets, secretValues } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDump } from './profile.js'
 import { dshBin, dshProcessEnv } from './spawn.js'
-import type { ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
+import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
 
 export type ConnectionMode = 'bridge' | 'stock'
 
@@ -16,6 +16,8 @@ export interface ConnectOptions {
   /** Defaults to 'bridge' when a bridge path is supplied, otherwise 'stock'. */
   mode?: ConnectionMode
   bridgePath?: string
+  /** Per-row config overrides the overlay applies (row id → config values). */
+  configOverrides?: ConfigOverrides
 }
 
 export interface ConnectionExit {
@@ -34,6 +36,8 @@ export interface Connection {
   overlayPath: string
   overlayText: string
   overlaySummary: OverlaySummary
+  /** Composed profile rows from `dsh --dump-config` (gates profile-specific capabilities, e.g. native commands). */
+  rows?: DshRow[]
   stderrLines: string[]
   protocolWarnings: string[]
   /** Registers a callback for an unexpected child exit (not our own close/shutdown). */
@@ -85,12 +89,16 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const overlayOptions: OverlayOptions = {
     mode,
     ...(mode === 'bridge' && options.bridgePath !== undefined ? { bridgePath: options.bridgePath } : {}),
+    ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
   }
   const overlay = writeOverlay(target, rows, overlayOptions)
   const overlaySummary = summarizeOverlay(rows, overlayOptions)
 
-  const args = ['--profile', target.profile, '--patch', overlay.path]
+  // Our overlay goes last so its disabled rows, inserts and CLI-flag config overrides
+  // win over the profile and over any user-configured `--patch` files.
+  const args = ['--profile', target.profile]
   for (const patch of target.patches) args.push('--patch', patch)
+  args.push('--patch', overlay.path)
   const child = spawn(dshBin(), args, {
     cwd: target.cwd,
     env: dshProcessEnv(target),
@@ -182,7 +190,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   return {
     target, mode, route, child, client, serverInfo, capabilities,
-    overlayPath: overlay.path, overlayText: overlay.text, overlaySummary,
+    overlayPath: overlay.path, overlayText: overlay.text, overlaySummary, rows,
     stderrLines, protocolWarnings, onExit, diagnostics, close,
   }
 }

@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { connect } from '../dsh/connection.js'
 import type { ConnectionMode } from '../dsh/connection.js'
-import type { ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, ResolvedTarget } from '../types.js'
 
 export interface RawOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
+  configOverrides?: ConfigOverrides
   prompt: string
   json: boolean
   yes: boolean
@@ -65,6 +66,7 @@ export async function runRaw(options: RawOptions): Promise<number> {
       target: options.target,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
     })
   } catch (error) {
     console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)

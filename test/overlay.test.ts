@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildOverlayText, summarizeOverlay } from '../src/launch/overlay.js'
+import { buildOverlayText, resolveConfigOverrides, summarizeOverlay } from '../src/launch/overlay.js'
 import { parseDump } from '../src/dsh/profile.js'
 import type { ResolvedTarget } from '../src/types.js'
 
@@ -10,6 +10,10 @@ const ROWS = `- id: headless-startup
   name: '@deepseek-ai/dsh-headless'
 - id: agent-preset-registry
   name: '@deepseek-ai/dsh-agent-preset-registry'
+  disabled: false
+`
+const WITH_AGENT = `${ROWS}- id: flare-agent
+  name: 'dsh-flare'
   disabled: false
 `
 
@@ -34,11 +38,15 @@ describe('buildOverlayText', () => {
     expect(summarizeOverlay(rows, { mode: 'bridge', bridgePath: '/x' })).toEqual({
       disabled: ['headless-runner (@deepseek-ai/dsh-headless)', 'agent-preset-registry (@deepseek-ai/dsh-agent-preset-registry)'],
       inserted: ['sdk-app-startup', 'dsh-tui-bridge'],
+      overridden: [],
+      ignoredOverrides: [],
     })
     const withStartup = parseDump(ROWS + "- id: sdk-app-startup\n  name: '@deepseek-ai/dsh-sdk-app'\n")
     expect(summarizeOverlay(withStartup, { mode: 'stock' })).toEqual({
       disabled: ['headless-runner (@deepseek-ai/dsh-headless)', 'agent-preset-registry (@deepseek-ai/dsh-agent-preset-registry)'],
       inserted: ['sdk-jsonrpc-server'],
+      overridden: [],
+      ignoredOverrides: [],
     })
   })
   it('keeps the registry enabled when the profile defines its own presets', () => {
@@ -50,6 +58,8 @@ describe('buildOverlayText', () => {
     expect(summarizeOverlay(rows, options)).toEqual({
       disabled: ['headless-runner (@deepseek-ai/dsh-headless)'],
       inserted: ['sdk-app-startup', 'dsh-tui-bridge'],
+      overridden: [],
+      ignoredOverrides: [],
     })
   })
   it('omits the startup row when the profile already has one', () => {
@@ -57,5 +67,69 @@ describe('buildOverlayText', () => {
     const text = buildOverlayText(target, parseDump(withStartup), { mode: 'stock' })
     expect(text).not.toContain('sdk-app-startup\n      name')
     expect(text).toContain("name: '@deepseek-ai/dsh-sdk-jsonrpc-server'")
+  })
+})
+
+describe('config overrides', () => {
+  it('writes a config entry for a row the profile has, quoting strings and keeping booleans bare', () => {
+    const rows = parseDump(WITH_AGENT)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'flare-agent': { allowUnsafe: true, loadAgentsMd: false, label: "it's here" } },
+    })
+    expect(text).toContain([
+      "- id: 'flare-agent'",
+      '  config:',
+      '    allowUnsafe: true',
+      '    loadAgentsMd: false',
+      "    label: 'it''s here'",
+    ].join('\n'))
+  })
+  it('writes no entry for a row the profile does not have and reports it as ignored', () => {
+    const rows = parseDump(ROWS)
+    const options = { mode: 'bridge' as const, bridgePath: '/x', configOverrides: { 'flare-agent': { allowUnsafe: true } } }
+    expect(buildOverlayText(target, rows, options)).not.toContain('flare-agent')
+    expect(summarizeOverlay(rows, options)).toEqual({
+      disabled: ['headless-runner (@deepseek-ai/dsh-headless)', 'agent-preset-registry (@deepseek-ai/dsh-agent-preset-registry)'],
+      inserted: ['sdk-app-startup', 'dsh-tui-bridge'],
+      overridden: [],
+      ignoredOverrides: ['flare-agent'],
+    })
+  })
+  it('merges an override into the entry of a row the overlay disables', () => {
+    const rows = parseDump(ROWS)
+    const text = buildOverlayText(target, rows, {
+      mode: 'bridge',
+      bridgePath: '/x',
+      configOverrides: { 'agent-preset-registry': { verbose: true } },
+    })
+    expect(text).toContain([
+      "- id: 'agent-preset-registry'",
+      '  disabled: true',
+      '  config:',
+      '    verbose: true',
+    ].join('\n'))
+    // Exactly one entry for the row, not two.
+    expect(text.match(/agent-preset-registry/g)?.length).toBe(1)
+  })
+  it('summarizes applied overrides with their keys and values', () => {
+    const rows = parseDump(WITH_AGENT)
+    const options = { mode: 'stock' as const, configOverrides: { 'flare-agent': { baseURL: 'http://host:8001', retries: 3 } } }
+    expect(summarizeOverlay(rows, options).overridden).toEqual([
+      'flare-agent (baseURL=http://host:8001, retries=3)',
+    ])
+  })
+  it('splits requested overrides into the applied rows and the unknown ids, sorted', () => {
+    const rows = parseDump(WITH_AGENT)
+    const resolved = resolveConfigOverrides(rows, {
+      mode: 'stock',
+      configOverrides: { zzz: { a: 1 }, 'flare-agent': { allowUnsafe: true }, aaa: { b: 2 }, empty: {} },
+    })
+    expect(resolved.applied).toEqual([{ id: 'flare-agent', config: { allowUnsafe: true } }])
+    // `empty` carries no keys, so it is dropped rather than reported as ignored.
+    expect(resolved.ignored).toEqual(['aaa', 'zzz'])
+  })
+  it('applies no overrides when none were requested', () => {
+    expect(summarizeOverlay(parseDump(ROWS), { mode: 'stock' })).toMatchObject({ overridden: [], ignoredOverrides: [] })
   })
 })

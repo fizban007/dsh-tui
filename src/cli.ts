@@ -9,6 +9,7 @@ import { runProbe } from './commands/probe.js'
 import { runRaw } from './commands/raw.js'
 import { runTui } from './tui.js'
 import type { ConnectionMode } from './dsh/connection.js'
+import type { ConfigOverrides } from './types.js'
 
 const USAGE = `dsh-tui — a small, freehand-shaped TUI for the DeepSeek Harness
 
@@ -31,8 +32,16 @@ Options:
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
   --resume [id]         resume a session by id; with no id, open the resume picker
+  --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
+  --no-agents-md        skip repository AGENTS.md in the flare prompt (flare-agent.loadAgentsMd)
+  --progress-updates    keep flare-agent's "Progress updates" prompt block (the flare profile turns it off)
+  --url <url>           flare server endpoint (llm-flare.baseURL)
   -V, --version         print the version
   --help                show this help
+
+Config overrides are written into the temporary overlay patch, which is applied last,
+and only for profile rows the target profile actually mounts (the rest are reported as
+ignored in /status, /diag and probe).
 `
 
 function packageRoot(): string {
@@ -51,6 +60,32 @@ function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePa
   const bridgePath = join(packageRoot(), 'dist', 'dsh-tui-bridge.mjs')
   if (existsSync(bridgePath)) return { mode: 'bridge', bridgePath }
   return { mode: 'stock' }
+}
+
+/** The flags that map onto per-row profile config (`OverlayOptions.configOverrides`). */
+export interface OverrideFlagValues {
+  'allow-unsafe'?: boolean
+  'no-agents-md'?: boolean
+  'progress-updates'?: boolean
+  url?: string
+}
+
+/**
+ * Turn the flare config flags into per-row config overrides. The overlay writes an
+ * override only for a row id the composed profile actually has, so these are safe to
+ * pass on any target: on a profile without `flare-agent`/`llm-flare` they are reported
+ * as ignored rather than written as a stray row.
+ */
+export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOverrides | undefined {
+  const overrides: ConfigOverrides = {}
+  const flareAgent: Record<string, unknown> = {}
+  if (values['allow-unsafe'] === true) flareAgent.allowUnsafe = true
+  if (values['no-agents-md'] === true) flareAgent.loadAgentsMd = false
+  if (values['progress-updates'] === true) flareAgent.progressUpdates = true
+  if (Object.keys(flareAgent).length > 0) overrides['flare-agent'] = flareAgent
+  const url = typeof values.url === 'string' ? values.url.trim() : ''
+  if (url.length > 0) overrides['llm-flare'] = { baseURL: url }
+  return Object.keys(overrides).length === 0 ? undefined : overrides
 }
 
 /** `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes directly. */
@@ -101,6 +136,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       version: { type: 'boolean', short: 'V', default: false },
       inline: { type: 'boolean', default: false },
       continue: { type: 'boolean', short: 'c', default: false },
+      'allow-unsafe': { type: 'boolean', default: false },
+      'no-agents-md': { type: 'boolean', default: false },
+      'progress-updates': { type: 'boolean', default: false },
+      url: { type: 'string' },
     },
   })
   if (values.version === true) {
@@ -120,6 +159,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(`unknown command "${command}"\n\n${USAGE}`)
     return 2
   }
+  if (values.url !== undefined && values.url.trim().length === 0) {
+    console.error('--url needs a value: dsh-tui --url http://host:port')
+    return 2
+  }
   let target
   try {
     target = resolveTarget({
@@ -135,12 +178,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 2
   }
   const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
+  const configOverrides = configOverridesFromFlags(values)
+  const overrides = configOverrides === undefined ? {} : { configOverrides }
 
   if (command === 'probe') {
     return runProbe({
       target,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      ...overrides,
       json: values.json === true,
       showOverlay: values.overlay === true,
     })
@@ -156,6 +202,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       prompt,
+      ...overrides,
       json: values.json === true,
       yes: values.yes === true,
     })
@@ -169,6 +216,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     mode,
     fullscreen: values.inline !== true,
     ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+    ...overrides,
     ...(values['continue'] === true ? { continueSession: true } : {}),
     ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
     ...(resume.resumePicker ? { resumePicker: true } : {}),

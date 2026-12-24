@@ -8,12 +8,13 @@ import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
 import { PALETTES, detectTheme } from './ui/theme.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
-import type { ResolvedTarget } from './types.js'
+import type { ConfigOverrides, ResolvedTarget } from './types.js'
 
 export interface TuiOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
+  configOverrides?: ConfigOverrides
   fullscreen?: boolean
   continueSession?: boolean
   resumeSessionId?: string
@@ -35,6 +36,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
       target: options.target,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
     })
   } catch (error) {
     console.error(`could not connect to ${options.target.name}: ${error instanceof Error ? error.message : String(error)}`)

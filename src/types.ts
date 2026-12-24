@@ -8,7 +8,7 @@ export interface TargetSpec {
   provider?: string
   model?: string
   effort?: string
-  /** Extra --patch overlays applied after our bridge overlay. */
+  /** Extra --patch overlays, applied before our generated overlay so CLI flags win. */
   patches?: string[]
   /** Extra environment for the child. */
   env?: Record<string, string>
@@ -25,6 +25,9 @@ export interface ResolvedTarget {
   patches: string[]
   env: Record<string, string>
 }
+
+/** Per-row config overrides, keyed by profile row id (from CLI flags). */
+export type ConfigOverrides = Record<string, Record<string, unknown>>
 
 export interface DshRow {
   id: string

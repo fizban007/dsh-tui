@@ -1,11 +1,12 @@
 import { connect } from '../dsh/connection.js'
 import type { ConnectionMode } from '../dsh/connection.js'
-import type { ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, ResolvedTarget } from '../types.js'
 
 export interface ProbeOptions {
   target: ResolvedTarget
   mode: ConnectionMode
   bridgePath?: string
+  configOverrides?: ConfigOverrides
   json: boolean
   showOverlay: boolean
 }
@@ -17,6 +18,7 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
       target: options.target,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
     })
   } catch (error) {
     console.error(`probe failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -42,7 +44,9 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
     console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
     console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())
     console.log(`bridge:     ${report.bridge === null ? 'stock SDK server (no extensions)' : `v${report.bridge.version ?? '?'} — ${(report.bridge.methods ?? []).join(', ')}`}`)
-    console.log(`overlay:    disabled ${report.overlay.disabled.length > 0 ? report.overlay.disabled.join(', ') : 'none'} · inserted ${report.overlay.inserted.length > 0 ? report.overlay.inserted.join(', ') : 'none'}`)
+    const overridden = (report.overlay.overridden ?? []).length > 0 ? report.overlay.overridden.join(', ') : 'none'
+    const ignoredOverrides = (report.overlay.ignoredOverrides ?? []).length > 0 ? ` · ignored ${report.overlay.ignoredOverrides.join(', ')}` : ''
+    console.log(`overlay:    disabled ${report.overlay.disabled.length > 0 ? report.overlay.disabled.join(', ') : 'none'} · inserted ${report.overlay.inserted.length > 0 ? report.overlay.inserted.join(', ') : 'none'} · overridden ${overridden}${ignoredOverrides}`)
     if (report.diagnostics.length === 0) {
       console.log('diagnostics: none')
     } else {

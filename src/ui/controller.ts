@@ -383,13 +383,15 @@ export class SessionController {
       : `in ${promptTokens.toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
     const diagnostics = this.connection.diagnostics?.() ?? []
     const info = this.connection.serverInfo ?? {}
-    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [] }
+    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] }
+    const overridden = overlay.overridden ?? []
+    const ignoredOverrides = overlay.ignoredOverrides ?? []
     return [
       ['Model', route],
       ['Preset', state.preset ?? 'default'],
       ['Target', `${state.target} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
-      ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted (see /diag)`],
+      ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted${overridden.length > 0 ? ` · ${overridden.length} overridden` : ''}${ignoredOverrides.length > 0 ? ` · ${ignoredOverrides.length} ignored` : ''} (see /diag)`],
       ['Context', context],
       ['Tokens', tokens],
       ['Session', `${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`],
@@ -403,7 +405,7 @@ export class SessionController {
   diagnosticsRows(): Array<[string, string]> {
     const state = this.state
     const info = this.connection.serverInfo ?? {}
-    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [] }
+    const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] }
     const stderr = this.connection.stderrLines ?? []
     const warnings = this.connection.diagnostics?.() ?? []
     const bridgeVersion = this.bridgeVersion()
@@ -412,6 +414,8 @@ export class SessionController {
       : 'stock SDK server (no extensions)'
     const disabled = overlay.disabled.length > 0 ? overlay.disabled.join(', ') : 'none'
     const inserted = overlay.inserted.length > 0 ? overlay.inserted.join(', ') : 'none'
+    const overridden = (overlay.overridden ?? []).length > 0 ? overlay.overridden.join(', ') : 'none'
+    const ignoredOverrides = (overlay.ignoredOverrides ?? []).length > 0 ? overlay.ignoredOverrides.join(', ') : 'none'
     return [
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
       ['Target', `${state.target} (profile ${state.profile})`],
@@ -419,7 +423,7 @@ export class SessionController {
       ['Preset', state.preset ?? 'default'],
       ['Cwd', state.cwd],
       ['Bridge', bridge],
-      ['Overlay', `disabled: ${disabled} · inserted: ${inserted}`],
+      ['Overlay', `disabled: ${disabled} · inserted: ${inserted} · overridden: ${overridden} · ignored: ${ignoredOverrides}`],
       ['Stderr', stderr.length === 0 ? 'none' : `${stderr.length} line${stderr.length === 1 ? '' : 's'}${warnings.length > 0 ? ` · ${warnings.length} warning${warnings.length === 1 ? '' : 's'}` : ''}`],
     ]
   }
