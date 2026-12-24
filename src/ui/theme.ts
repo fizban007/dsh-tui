@@ -44,6 +44,144 @@ export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {
   return background === 7 || background === 15 ? 'light' : 'dark'
 }
 
+/** A user's theme choice: an explicit palette, or `auto` to follow the terminal background. */
+export type ThemePreference = 'auto' | ThemeName
+
+/** Every valid theme preference, in `/theme` and `/config` cycling order. */
+export const THEME_PREFERENCES = ['auto', 'dark', 'light'] as const
+
+/** RGB triples a terminal reports, each channel 0–255. */
+export interface RgbColor { r: number; g: number; b: number }
+
+/** OSC 11 query: "what is your background colour?". */
+const OSC11_QUERY = '\x1b]11;?\x07'
+
+/**
+ * Parse a terminal's OSC 11 reply (`\x1b]11;rgb:<r>/<g>/<b>` terminated by BEL or ST).
+ * Terminals report 1–4 hex digits per channel, so each value is scaled from that
+ * width to 0–255. Anything that is not a complete, well-formed reply is `undefined`.
+ */
+export function parseOsc11Color(reply: string): RgbColor | undefined {
+  const match = /\x1b\]11;rgb:([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)/.exec(reply)
+  if (match === null) return undefined
+  const channel = (hex: string | undefined): number => {
+    const digits = hex ?? ''
+    const max = 16 ** digits.length - 1
+    return Math.round((Number.parseInt(digits, 16) / Math.max(1, max)) * 255)
+  }
+  return { r: channel(match[1]), g: channel(match[2]), b: channel(match[3]) }
+}
+
+/** Rec. 601 sRGB luma: a bright background needs the light palette. */
+export function isLightRgb(rgb: RgbColor): boolean {
+  return 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b > 140
+}
+
+export interface ProbeThemeOptions {
+  stdin?: NodeJS.ReadStream
+  stdout?: NodeJS.WriteStream
+  timeoutMs?: number
+  env?: NodeJS.ProcessEnv
+}
+
+/**
+ * Ask the terminal for its background colour via OSC 11 and map the reply to a
+ * theme. Bounded by `timeoutMs` (default 400 ms) and silent on every failure:
+ * a non-TTY, a dumb terminal, a terminal that never answers, or a raw-mode error
+ * all yield `undefined` so the caller falls back to `COLORFGBG`, then `dark`.
+ * Raw mode is always restored, so this must run before Ink takes over stdin.
+ */
+export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeName | undefined> {
+  const stdin = opts.stdin ?? process.stdin
+  const stdout = opts.stdout ?? process.stdout
+  const timeoutMs = opts.timeoutMs ?? 400
+  const env = opts.env ?? process.env
+  if (env.TERM === 'dumb') return Promise.resolve(undefined)
+  if (stdin?.isTTY !== true || stdout?.isTTY !== true) return Promise.resolve(undefined)
+  if (typeof stdin.setRawMode !== 'function') return Promise.resolve(undefined)
+  return new Promise<ThemeName | undefined>((resolve) => {
+    let settled = false
+    let wasRaw = false
+    let wasFlowing = false
+    let buffer = ''
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onData = (chunk: string | Buffer): void => {
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      // A reply arrives in one or two chunks; cap the buffer so a chatty terminal
+      // cannot grow it without bound while we wait for the terminator.
+      if (buffer.length > 8192) buffer = buffer.slice(-8192)
+      const rgb = parseOsc11Color(buffer)
+      if (rgb !== undefined) settle(isLightRgb(rgb) ? 'light' : 'dark')
+    }
+    const settle = (theme: ThemeName | undefined): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      try {
+        stdin.off('data', onData)
+      } catch { /* listener removal is best effort */ }
+      try {
+        if (!wasRaw) stdin.setRawMode(false)
+      } catch { /* restore is best effort; never throw from a probe */ }
+      try {
+        if (!wasFlowing) stdin.pause()
+      } catch { /* pause is best effort */ }
+      resolve(theme)
+    }
+    try {
+      wasRaw = (stdin as { isRaw?: boolean }).isRaw === true
+      wasFlowing = stdin.readableFlowing === true
+      if (!wasRaw) stdin.setRawMode(true)
+      stdin.on('data', onData)
+      timer = setTimeout(() => settle(undefined), Math.max(0, timeoutMs))
+      stdout.write(OSC11_QUERY)
+    } catch {
+      settle(undefined)
+    }
+  })
+}
+
+/** `DSH_TUI_THEME` (case-insensitive `auto` | `dark` | `light`), or `undefined` when unset/invalid. */
+export function envThemeOverride(env: NodeJS.ProcessEnv = process.env): ThemePreference | undefined {
+  const raw = (env.DSH_TUI_THEME ?? '').trim().toLowerCase()
+  return raw === 'auto' || raw === 'dark' || raw === 'light' ? raw : undefined
+}
+
+export interface ResolvedTheme {
+  preference: ThemePreference
+  resolved: ThemeName
+  source: 'env' | 'saved' | 'auto'
+}
+
+/**
+ * Pick the theme that applies now: `DSH_TUI_THEME` beats the saved preference,
+ * which beats the default `auto`. An `auto` preference resolves to the probed
+ * terminal background, falling back to `detectTheme(env)` (`COLORFGBG` → dark).
+ */
+export function resolveTheme(
+  pref: ThemePreference | undefined,
+  detected: ThemeName | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedTheme {
+  const automatic = (preference: ThemePreference): ResolvedTheme => ({
+    preference,
+    resolved: detected ?? detectTheme(env),
+    source: preference === 'auto' ? 'auto' : 'saved',
+  })
+  const override = envThemeOverride(env)
+  if (override !== undefined) {
+    return override === 'auto'
+      ? { ...automatic('auto'), preference: 'auto', source: 'env' }
+      : { preference: override, resolved: override, source: 'env' }
+  }
+  const saved = pref === 'auto' || pref === 'dark' || pref === 'light' ? pref : undefined
+  if (saved !== undefined) {
+    return saved === 'auto' ? automatic('auto') : { preference: saved, resolved: saved, source: 'saved' }
+  }
+  return automatic('auto')
+}
+
 export function isDark(p: Palette): boolean {
   return oklch(p.text)[0] > 0.6
 }

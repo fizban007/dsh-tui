@@ -589,7 +589,7 @@ export function helpGridLines(
 export interface PickerRow { label: string; detail?: string; value: string }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config'
   title: string
   subtitle?: string
   rows: PickerRow[]

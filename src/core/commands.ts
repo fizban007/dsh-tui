@@ -42,6 +42,8 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     group: 'Setup',
     commands: [
       { name: '/mouse', about: 'turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)', group: 'Setup', kind: 'local' },
+      { name: '/theme', about: 'terminal theme: auto (follows the terminal background), dark or light (/theme [auto|dark|light])', group: 'Setup', kind: 'local' },
+      { name: '/config', about: 'preferences: theme, reasoning summaries, tool output and mouse capture', group: 'Setup', kind: 'local' },
       { name: '/diag', about: 'version, target, overlay and child stderr diagnostics', group: 'Setup', kind: 'local' },
       { name: '/help', about: 'commands and keys', group: 'Setup', kind: 'local' },
     ],

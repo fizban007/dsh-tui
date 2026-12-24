@@ -5,6 +5,7 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { appendHistory, loadHistory } from '../state/history.js'
+import { savePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
   deleteBackward, deleteForward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
   nextCodePoint, normalizePaste, prevCodePoint,
@@ -24,7 +25,7 @@ import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
 } from './selection.js'
-import { PALETTES, detectTheme, type Palette } from './theme.js'
+import { PALETTES, THEME_PREFERENCES, detectTheme, envThemeOverride, type Palette, type ThemeName } from './theme.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 
@@ -164,11 +165,23 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
   }
 }
 
-export function App({ controller, targetName, fullscreen, startResumePicker = false }: {
+export function App({
+  controller, targetName, fullscreen, startResumePicker = false,
+  initialPreferences, initialDetectedTheme, onThemeChange,
+  persistPreferences = savePreferences,
+}: {
   controller: SessionController
   targetName: string
   fullscreen: boolean
   startResumePicker?: boolean
+  /** Preferences loaded from disk before the mount (`/config` starts from these). */
+  initialPreferences?: TuiPreferences
+  /** The terminal background probed before Ink took over stdin; `COLORFGBG` when absent. */
+  initialDetectedTheme?: ThemeName
+  /** The active palette after a `/theme` or `/config` change, so the exit transcript matches. */
+  onThemeChange?: (theme: ThemeName) => void
+  /** Where `/theme` and `/config` persist; injectable so tests never touch the state dir. */
+  persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -205,15 +218,21 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex, setSearchIndex] = useState(0)
-  const [expanded, setExpanded] = useState(false)
+  /** Theme choice (`auto` follows the terminal); `DSH_TUI_THEME` wins over the saved file. */
+  const [themePref, setThemePref] = useState<ThemePreference>(() => envThemeOverride() ?? initialPreferences?.theme ?? 'auto')
+  /** What the terminal said its background is; fixed for the mount, probed before Ink. */
+  const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
+  const [expanded, setExpanded] = useState(initialPreferences?.expanded ?? false)
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
   const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(() => new Map())
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
-  const [mouseCapture, setMouseCapture] = useState(true)
-  /** Whether this mount actually turned terminal mouse tracking on (`/mouse`). */
-  const mouseTracking = useRef(false)
+  /** The saved mouse-capture preference; inline mode never turns terminal tracking on. */
+  const [mousePref, setMousePref] = useState(initialPreferences?.mouse ?? true)
+  const mouseCapture = fullscreen ? mousePref : false
+  /** Whether this mount actually turned terminal mouse tracking on (`/mouse`, startup, `/config`). */
+  const mouseTracking = useRef(fullscreen && mousePref)
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
   const selectionGesture = useRef<SelectionGesture | undefined>(undefined)
   const lastTextClick = useRef<TextClickState | undefined>(undefined)
@@ -230,7 +249,13 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const { exit } = useApp()
   const { stdout } = useStdout()
   const { stdin } = useStdin()
-  const palette = PALETTES[detectTheme()]
+  const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
+  const palette = PALETTES[resolvedTheme]
+  // The exit-time transcript (plainTranscript in tui.tsx) follows the theme that was live
+  // when the app left, not just what the terminal said at startup.
+  const onThemeChangeRef = useRef(onThemeChange)
+  onThemeChangeRef.current = onThemeChange
+  useEffect(() => { onThemeChangeRef.current?.(resolvedTheme) }, [resolvedTheme])
 
   useEffect(() => {
     const stream = stdout as unknown as {
@@ -373,6 +398,66 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       rows: modes.map(mode => ({ label: mode, detail: THINKING_ABOUT[mode], value: mode })),
       index: Math.max(0, modes.indexOf(state.thinking)),
       filter: '', filterable: false,
+    })
+  }
+
+  // ---- preferences (`/theme`, `/config`, `/thinking`, `/mouse`) ----------------------------------------------- //
+  /** Warned once per mount when the preferences file could not be written. */
+  const prefsWarned = useRef(false)
+  /** Persist the live values plus one change; a write failure warns once and never interrupts. */
+  const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
+    const result = persistPreferences({
+      theme: themePref,
+      thinking: state.thinking,
+      mouse: mousePref,
+      expanded,
+      ...overrides,
+    })
+    if (result?.ok !== true && !prefsWarned.current) {
+      prefsWarned.current = true
+      controller.addNotice(`preferences not saved: ${result?.error ?? 'unknown error'}`, 'warn')
+    }
+  }
+
+  const themeLabel = (pref: ThemePreference): string => (pref === 'auto' ? `auto (${detectedTheme})` : pref)
+
+  const applyTheme = (next: ThemePreference): void => {
+    setThemePref(next)
+    persistPrefs({ theme: next })
+    showFlash(`Theme: ${themeLabel(next)}`, 2)
+  }
+
+  const openThemePicker = (): void => {
+    const order: ThemePreference[] = [...THEME_PREFERENCES]
+    setPicker({
+      action: 'theme', title: 'Theme',
+      rows: [
+        { label: `Auto (terminal: ${detectedTheme})`, detail: 'follow the terminal background', value: 'auto' },
+        { label: 'Dark', detail: 'dark palette', value: 'dark' },
+        { label: 'Light', detail: 'light palette', value: 'light' },
+      ],
+      index: Math.max(0, order.indexOf(themePref)),
+      filter: '', filterable: false,
+    })
+  }
+
+  /** The `/config` panel's rows, read fresh on every render so a toggle shows up immediately. */
+  const configRows = (): PickerRow[] => [
+    { label: 'Theme', detail: themeLabel(themePref), value: 'theme' },
+    { label: 'Thinking', detail: state.thinking, value: 'thinking' },
+    { label: 'Tool output', detail: expanded ? 'expanded' : 'compact', value: 'expanded' },
+    {
+      label: 'Mouse capture',
+      detail: fullscreen ? (mousePref ? 'on' : 'off') : 'fullscreen only',
+      value: 'mouse',
+    },
+  ]
+
+  const openConfigPicker = (): void => {
+    setPicker({
+      action: 'config', title: 'Preferences',
+      subtitle: 'select a row to change it · esc closes',
+      rows: configRows(), index: 0, filter: '', filterable: false,
     })
   }
 
@@ -689,6 +774,43 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       return
     }
+    if (current.action === 'theme') {
+      setPicker(undefined)
+      applyTheme(row.value as ThemePreference)
+      return
+    }
+    if (current.action === 'config') {
+      // The panel stays open: every row toggles its value live, shows the new value in its
+      // detail and persists, so the next row can be changed without reopening `/config`.
+      if (row.value === 'theme') {
+        const next = THEME_PREFERENCES[(THEME_PREFERENCES.indexOf(themePref as typeof THEME_PREFERENCES[number]) + 1) % THEME_PREFERENCES.length] ?? 'auto'
+        applyTheme(next)
+      } else if (row.value === 'thinking') {
+        const modes: ThinkingMode[] = ['titles', 'full', 'off']
+        const next = modes[(modes.indexOf(state.thinking) + 1) % modes.length] ?? 'titles'
+        controller.setThinking(next)
+        persistPrefs({ thinking: next })
+        showFlash(`Reasoning summaries: ${next}`, 2)
+      } else if (row.value === 'expanded') {
+        const next = !expanded
+        setExpanded(next)
+        persistPrefs({ expanded: next })
+        showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
+      } else if (row.value === 'mouse') {
+        if (!fullscreen) {
+          showFlash('Mouse capture is only available in fullscreen mode', 2)
+        } else {
+          const next = !mousePref
+          setMousePref(next)
+          mouseTracking.current = next
+          process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
+          if (!next) { setSelection(undefined); selectionGesture.current = undefined }
+          persistPrefs({ mouse: next })
+          showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
+        }
+      }
+      return
+    }
     setPicker(undefined)
     if (current.action === 'model') {
       let provider = state.route.provider
@@ -717,6 +839,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     controller.setThinking(row.value as ThinkingMode)
+    persistPrefs({ thinking: row.value as ThinkingMode })
     controller.addInfo([[{ text: `Reasoning summaries: ${row.value}` }]])
   }
 
@@ -745,16 +868,28 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           controller.addNotice('Mouse capture is only available in fullscreen mode', 'dim')
           break
         }
-        const next = !mouseCapture
-        setMouseCapture(next)
+        const next = !mousePref
+        setMousePref(next)
         mouseTracking.current = next
         process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
         if (!next) { setSelection(undefined); selectionGesture.current = undefined }
+        persistPrefs({ mouse: next })
         showFlash(next
           ? 'Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the terminal does). /mouse turns it off.'
           : 'Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.')
         break
       }
+      case '/theme': {
+        const arg = args.trim().toLowerCase()
+        if (arg.length === 0) { openThemePicker(); break }
+        if (arg !== 'auto' && arg !== 'dark' && arg !== 'light') {
+          controller.addNotice('Usage: /theme [auto|dark|light]', 'dim')
+          break
+        }
+        applyTheme(arg)
+        break
+      }
+      case '/config': openConfigPicker(); break
       case '/resume': await openSessionsPicker('Resume a session'); break
       case '/sessions': await openSessionsPicker('Sessions'); break
       case '/fork': {
@@ -883,7 +1018,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         ],
         index: approvalIndex, filter: '', filterable: false,
       }
-    : picker
+    : picker === undefined
+      ? undefined
+      // `/config`'s rows hold live values: recompute them each render so a toggle is
+      // visible in the panel without closing it.
+      : picker.action === 'config' ? { ...picker, rows: configRows() } : picker
   // The picker's rows share the terminal with the transcript, the two rules and the input:
   // a short terminal gets a shorter list rather than a list that pushes its own selection
   // off the screen.

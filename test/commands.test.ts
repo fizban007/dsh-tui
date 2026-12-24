@@ -63,6 +63,20 @@ describe('slash commands', () => {
     const extra: CommandSpec = { name: '/servers', about: 'pick a server', group: 'Servers', kind: 'local' }
     expect(commandGroups([extra]).at(-1)).toEqual({ group: 'Servers', commands: [extra] })
   })
+  it('offers /theme and /config in the Setup group', () => {
+    const setup = commandGroups().find(group => group.group === 'Setup')
+    const names = setup?.commands.map(command => command.name) ?? []
+    expect(names).toContain('/theme')
+    expect(names).toContain('/config')
+    expect(resolveCommand('/theme')?.kind).toBe('local')
+    expect(resolveCommand('/config')?.kind).toBe('local')
+    expect(isNativeCommand('/theme')).toBe(false)
+    expect(isNativeCommand('/config')).toBe(false)
+    // Both are reachable from the slash menu on their own prefixes.
+    expect(menuMatches('/the').map(command => command.name)).toEqual(['/theme'])
+    expect(menuMatches('/con').map(command => command.name)).toEqual(['/config'])
+    expect(shownCommands().some(command => command.name === '/config')).toBe(true)
+  })
   it('gates /preset on the preset/list capability when capabilities are known', () => {
     const withPresets = shownCommands(undefined, undefined, ['preset/list']).map(command => command.name)
     const withoutPresets = shownCommands(undefined, undefined, ['session/list']).map(command => command.name)

@@ -4,10 +4,12 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import React from 'react'
 import { render } from 'ink'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/ui/App.js'
 import type { SessionController, SessionState } from '../src/ui/controller.js'
 import { appendHistory } from '../src/state/history.js'
+import type { TuiPreferences } from '../src/state/preferences.js'
+import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
@@ -22,6 +24,14 @@ class Capture extends Writable {
   }
   text(): string {
     return this.chunks.join('')
+  }
+  /** Every frame Ink wrote, oldest first: a picker that opens and closes differs here. */
+  frames(): string[] {
+    return this.chunks.filter(chunk => chunk.trim().length > 0)
+  }
+  /** The last non-empty frame: what the screen showed after the last keypress. */
+  lastFrame(): string {
+    return this.frames().at(-1) ?? ''
   }
 }
 
@@ -48,12 +58,14 @@ function fakeController(initial: SessionState): {
   set: (next: SessionState) => void
   hints: string[]
   sent: string[]
+  thinking: SessionState['thinking'][]
 } {
   let snapshot = initial
   const listeners = new Set<() => void>()
   const noop = (): void => {}
   const hints: string[] = []
   const sent: string[] = []
+  const thinking: SessionState['thinking'][] = []
   const stub = {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
     getSnapshot: () => snapshot,
@@ -70,6 +82,13 @@ function fakeController(initial: SessionState): {
     },
     submit: async (text: string) => { sent.push(text) },
     steer: async (text: string) => { sent.push(text) },
+    // `/thinking` and the `/config` Thinking row call through to the controller and
+    // re-render from the new snapshot; record each mode so a test can see the change.
+    setThinking: (mode: SessionState['thinking']) => {
+      thinking.push(mode)
+      snapshot = { ...snapshot, thinking: mode }
+      for (const listener of [...listeners]) listener()
+    },
   }
   return {
     controller: stub as unknown as SessionController,
@@ -79,6 +98,7 @@ function fakeController(initial: SessionState): {
     },
     hints,
     sent,
+    thinking,
   }
 }
 
@@ -1338,5 +1358,447 @@ describe('Ctrl+D deletes a whole code point (v0.3.1 part 2)', () => {
     expect(sent[0]).not.toMatch(/[\ud800-\udfff]/)
     app.unmount()
     await tick()
+  })
+})
+
+describe('Wave 1A: /theme and /config preferences', () => {
+  /** Ink flushes a lone ESC only after its escape-sequence timeout. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 60) })
+
+  /** `DSH_TUI_THEME` overrides every saved preference: keep it out of these tests. */
+  let savedThemeEnv: string | undefined
+  beforeEach(() => {
+    savedThemeEnv = process.env.DSH_TUI_THEME
+    delete process.env.DSH_TUI_THEME
+  })
+  afterEach(() => {
+    if (savedThemeEnv === undefined) delete process.env.DSH_TUI_THEME
+    else process.env.DSH_TUI_THEME = savedThemeEnv
+  })
+
+  interface PreferencesProps {
+    fullscreen?: boolean
+    initialPreferences?: TuiPreferences
+    initialDetectedTheme?: ThemeName
+    onThemeChange?: (theme: ThemeName) => void
+    persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+  }
+
+  /**
+   * Mount the App with the preference props. Every mount gets a `persistPreferences`
+   * stub (default: accept and drop) so no test can reach the real state directory.
+   */
+  function mountWith(controller: SessionController, props: PreferencesProps = {}): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: props.fullscreen === true,
+      ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
+      ...(props.initialDetectedTheme === undefined ? {} : { initialDetectedTheme: props.initialDetectedTheme }),
+      ...(props.onThemeChange === undefined ? {} : { onThemeChange: props.onThemeChange }),
+      persistPreferences: props.persistPreferences ?? (() => ({ ok: true })),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Type a slash command into the prompt and run it with Enter. */
+  async function runCommand(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  /** Record every save attempt; `fail` makes each one report that error instead. */
+  function captureSaves(fail?: string): {
+    saved: TuiPreferences[]
+    persist: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+  } {
+    const saved: TuiPreferences[] = []
+    return {
+      saved,
+      persist: prefs => {
+        saved.push(prefs)
+        return fail === undefined ? { ok: true } : { ok: false, error: fail }
+      },
+    }
+  }
+
+  it('/theme dark swaps the palette live, persists it and flashes the change', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialDetectedTheme: 'light',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    // `auto` follows the background the probe reported before Ink took over stdin.
+    expect(themes).toEqual(['light'])
+    await runCommand(stdin, '/theme dark')
+    expect(saved).toEqual([{ theme: 'dark', thinking: 'titles', mouse: true, expanded: false }])
+    // The exit-time transcript palette follows the theme that was live, not the probe.
+    expect(themes).toEqual(['light', 'dark'])
+    app.unmount()
+    await tick()
+    // The frame painted at exit carries the flash for the change.
+    expect(stdout.lastFrame()).toContain('Theme: dark')
+  })
+
+  it('/theme auto follows the detected terminal background again', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'dark' },
+      initialDetectedTheme: 'light',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    expect(themes).toEqual(['dark'])
+    await runCommand(stdin, '/theme auto')
+    expect(saved.at(-1)?.theme).toBe('auto')
+    expect(themes).toEqual(['dark', 'light'])
+    app.unmount()
+    await tick()
+    expect(stdout.lastFrame()).toContain('Theme: auto (light)')
+  })
+
+  it('rejects an unknown /theme argument with the usage notice and changes nothing', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const notices: Array<[string, string | undefined]> = []
+    ;(controller as unknown as { addNotice: (text: string, style?: string) => void }).addNotice = (text, style) => { notices.push([text, style]) }
+    const { app, stdin } = mountWith(controller, {
+      initialDetectedTheme: 'light',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/theme sepia')
+    expect(notices).toContainEqual(['Usage: /theme [auto|dark|light]', 'dim'])
+    expect(saved).toEqual([])
+    expect(themes).toEqual(['light'])
+    app.unmount()
+    await tick()
+  })
+
+  it('opens the theme picker on a bare /theme, marking the current choice', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'dark' },
+      initialDetectedTheme: 'light',
+    })
+    await tick()
+    await runCommand(stdin, '/theme')
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Auto (terminal: light)')
+    expect(frame).toContain('Dark')
+    expect(frame).toContain('Light')
+    // The row on the band is the one the saved preference already picks.
+    expect(frame).toContain('❯ Dark')
+    expect(frame).toContain('esc cancel')
+  })
+
+  it('applies the row chosen in the /theme picker and closes it', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/theme')
+    // Auto -> Dark -> Light.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)?.theme).toBe('light')
+    expect(themes).toEqual(['dark', 'light'])
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Theme: light')
+    // The picker closed on the choice instead of staying open.
+    expect(frame).not.toContain('Auto (terminal: dark)')
+  })
+
+  it('/config lists the four preferences with their live values', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto', thinking: 'titles', expanded: false, mouse: true },
+      initialDetectedTheme: 'dark',
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Preferences')
+    expect(frame).toContain('❯ Theme')
+    expect(frame).toContain('auto (dark)')
+    expect(frame).toContain('Thinking')
+    expect(frame).toContain('titles')
+    expect(frame).toContain('Tool output')
+    expect(frame).toContain('compact')
+    expect(frame).toContain('Mouse capture')
+    // Inline mode never entered the alternate screen, so the row says so.
+    expect(frame).toContain('fullscreen only')
+  })
+
+  it('/config toggles Theme live, persists it and keeps the panel open', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto', thinking: 'titles', expanded: false, mouse: true },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+    // Row 1 — Theme cycles auto -> dark.
+    stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'titles', mouse: true, expanded: false })
+    app.unmount()
+    await tick()
+    // The panel was still open on the Theme row, now showing the new value.
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Preferences')
+    expect(frame).toMatch(/❯ Theme\s+dark\b/)
+  })
+
+  it('/config toggles Thinking and Tool output live inside one open panel', async () => {
+    const { controller, thinking } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'dark', thinking: 'titles', expanded: false, mouse: true },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+
+    // Row 2 — Thinking cycles titles -> full through the controller.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(thinking).toEqual(['full'])
+    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: false })
+
+    // Row 3 — Tool output toggles compact -> expanded in the same panel.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: true })
+
+    app.unmount()
+    await tick()
+    // The still-open panel shows both refreshed details.
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Preferences')
+    expect(frame).toMatch(/Thinking\s+full\b/)
+    expect(frame).not.toContain('titles')
+    expect(frame).toMatch(/❯ Tool output\s+expanded\b/)
+    expect(frame).not.toContain('compact')
+  })
+
+  it('/config refuses mouse capture inline, flashes why, and Esc closes the panel', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    try {
+      const { app, stdin, stdout } = mountWith(controller, {
+        initialPreferences: { mouse: true },
+        persistPreferences: persist,
+      })
+      await tick()
+      await runCommand(stdin, '/config')
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      // Inline mode never entered the alternate screen: the row refuses to toggle.
+      expect(written.join('')).not.toContain('\x1b[?1000h')
+      expect(saved).toEqual([])
+
+      // Esc closes the panel; the refusal flash the toggle queued reaches the footer.
+      stdin.write('\x1b')
+      await escSettle()
+      await tick()
+      app.unmount()
+      await tick()
+      const closed = stdout.lastFrame()
+      expect(closed).toContain('Mouse capture is only available in fullscreen mode')
+      // The panel really did close on Esc: its rows are gone from the last frame.
+      expect(closed).not.toContain('Preferences')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('/config turns mouse capture off and on in fullscreen with the terminal tracking sequences', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    try {
+      const { app, stdin, stdout } = mountWith(controller, {
+        fullscreen: true,
+        initialPreferences: { mouse: true },
+        persistPreferences: persist,
+      })
+      await tick()
+      await runCommand(stdin, '/config')
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\x1b[B')
+      await tick()
+      written.length = 0
+      stdin.write('\r')
+      await tick()
+      expect(written.join('')).toContain('\x1b[?1006l')
+      expect(saved.at(-1)?.mouse).toBe(false)
+
+      // The panel stayed open on the same row, so a second Enter turns it back on.
+      written.length = 0
+      stdin.write('\r')
+      await tick()
+      expect(written.join('')).toContain('\x1b[?1000h')
+      expect(saved.at(-1)?.mouse).toBe(true)
+      app.unmount()
+      await tick()
+      // The last frame still shows the open panel, now reading `on`.
+      const frame = stdout.lastFrame()
+      expect(frame).toContain('Preferences')
+      expect(frame).toMatch(/❯ Mouse capture\s+on\b/)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('warns once when the preferences file cannot be written and keeps toggling', async () => {
+    const { controller, thinking } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves('EACCES: permission denied')
+    const notices: Array<[string, string | undefined]> = []
+    ;(controller as unknown as { addNotice: (text: string, style?: string) => void }).addNotice = (text, style) => { notices.push([text, style]) }
+    const { app, stdin } = mountWith(controller, {
+      initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+    stdin.write('\r')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    // Both saves were attempted; the live state still moved on.
+    expect(saved.length).toBe(2)
+    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: false })
+    expect(thinking).toEqual(['full'])
+    expect(notices.filter(([text]) => text.startsWith('preferences not saved:')))
+      .toEqual([['preferences not saved: EACCES: permission denied', 'warn']])
+  })
+
+  it('lets DSH_TUI_THEME win over the saved theme preference', async () => {
+    process.env.DSH_TUI_THEME = 'dark'
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app } = mountWith(controller, {
+      initialPreferences: { theme: 'light' },
+      initialDetectedTheme: 'light',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    expect(themes).toEqual(['dark'])
+    // Reading the override never rewrites the saved preference behind the user's back.
+    expect(saved).toEqual([])
+    app.unmount()
+    await tick()
+  })
+
+  it('persists changes made through the /thinking picker and /mouse', async () => {
+    const { controller, thinking } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const first = mountWith(controller, {
+      initialPreferences: { thinking: 'titles', mouse: true },
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(first.stdin, '/thinking')
+    // The picker opens on the current mode (titles); one row down is full.
+    first.stdin.write('\x1b[B')
+    await tick()
+    first.stdin.write('\r')
+    await tick()
+    expect(thinking).toEqual(['full'])
+    expect(saved.at(-1)?.thinking).toBe('full')
+    first.app.unmount()
+    await tick()
+
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    try {
+      const second = mountWith(controller, {
+        fullscreen: true,
+        initialPreferences: { thinking: 'full', mouse: true },
+        persistPreferences: persist,
+      })
+      await tick()
+      await runCommand(second.stdin, '/mouse')
+      expect(written.join('')).toContain('\x1b[?1006l')
+      expect(saved.at(-1)?.mouse).toBe(false)
+      second.app.unmount()
+      await tick()
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

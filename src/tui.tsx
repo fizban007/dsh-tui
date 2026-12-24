@@ -6,7 +6,9 @@ import type { ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
-import { PALETTES, detectTheme } from './ui/theme.js'
+import { PALETTES, envThemeOverride, probeTerminalTheme, resolveTheme } from './ui/theme.js'
+import type { ThemeName } from './ui/theme.js'
+import { loadPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
 
@@ -22,7 +24,11 @@ export interface TuiOptions {
   resumePicker?: boolean
 }
 
-const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+/** Enter the alternate screen; mouse reporting is a separate, persisted choice. */
+const ENTER_ALT_SCREEN = '\x1b[?1049h'
+/** Click/drag (1000), drag motion (1002), SGR coordinates (1006). */
+const MOUSE_TRACKING_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+/** Leaving the screen always releases mouse reporting, whether or not it was ever on. */
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h'
 
 export async function runTui(options: TuiOptions): Promise<number> {
@@ -43,6 +49,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
     return 1
   }
   const controller = new SessionController(connection)
+  // Preferences are a convenience like history: a missing, corrupt or unwritable
+  // file yields defaults here and is reported only when the user changes something.
+  const { prefs } = loadPreferences()
+  // The saved reasoning-summary verbosity applies from the first frame, so a resumed
+  // session and a fresh one start folded the way the user left them.
+  if (prefs.thinking !== undefined) controller.setThinking(prefs.thinking)
   if (options.resumeSessionId !== undefined) {
     try {
       await controller.resumeSession(options.resumeSessionId)
@@ -82,6 +94,16 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const clearOnExit = (): void => { programStatus.clear() }
   process.once('exit', clearOnExit)
   const fullscreen = options.fullscreen === true
+  // Theme: `DSH_TUI_THEME` > saved preference > auto. An `auto` theme probes the
+  // terminal's background with OSC 11 — which takes raw mode and reads stdin — so it
+  // runs here, before the alternate screen is entered and before Ink claims the
+  // terminal: zero stdin collision, and the very first frame is already the right palette.
+  const themePreference = envThemeOverride() ?? prefs.theme ?? 'auto'
+  const detected = themePreference === 'auto'
+    ? await probeTerminalTheme({ timeoutMs: 400 })
+    : undefined
+  // The palette the app is showing right now, so the exiting transcript matches it.
+  let activeTheme: ThemeName = resolveTheme(themePreference, detected).resolved
   let inAltScreen = false
   const leaveAltScreen = (): void => {
     if (!inAltScreen) return
@@ -89,7 +111,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
     process.stdout.write(LEAVE_ALT_SCREEN)
   }
   if (fullscreen) {
-    process.stdout.write(ENTER_ALT_SCREEN)
+    // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen
+    // is entered either way, so leaving still restores the terminal.
+    process.stdout.write(prefs.mouse === false ? ENTER_ALT_SCREEN : ENTER_ALT_SCREEN + MOUSE_TRACKING_ON)
     inAltScreen = true
     process.once('exit', leaveAltScreen)
   }
@@ -112,6 +136,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const app = render(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
+    initialPreferences: prefs,
+    ...(detected === undefined ? {} : { initialDetectedTheme: detected }),
+    // `/theme` and `/config` change the live palette; the exit transcript follows it.
+    onThemeChange: (theme: ThemeName) => { activeTheme = theme },
   }), { exitOnCtrlC: false })
   try {
     await app.waitUntilExit()
@@ -125,7 +153,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     if (fullscreen) {
       process.off('exit', leaveAltScreen)
       leaveAltScreen()
-      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[detectTheme()])
+      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[activeTheme])
       if (dump.length > 0) process.stdout.write(dump + '\n')
     }
   }
