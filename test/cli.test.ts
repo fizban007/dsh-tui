@@ -14,6 +14,27 @@ describe('--resume argument parsing', () => {
   it('leaves other arguments untouched', () => {
     expect(extractResume(['-c', '--profile', 'flare'])).toEqual({ args: ['-c', '--profile', 'flare'], resumePicker: false })
   })
+  it('stops at -- so a prompt that mentions --resume stays prompt text', () => {
+    expect(extractResume(['raw', '--', 'what', 'does', '--resume', 'do']))
+      .toEqual({ args: ['raw', '--', 'what', 'does', '--resume', 'do'], resumePicker: false })
+    // Flags before the sentinel still count.
+    expect(extractResume(['--resume', 'abc123', 'raw', '--', '--resume']))
+      .toEqual({ args: ['raw', '--', '--resume'], resumeId: 'abc123', resumePicker: false })
+  })
+})
+
+describe('CLI argument errors', () => {
+  it('reports an unknown flag cleanly and exits 2 instead of throwing', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await expect(main(['--definitely-not-a-flag'])).resolves.toBe(2)
+      const printed = error.mock.calls.flat().join('\n')
+      expect(printed).toContain('--definitely-not-a-flag')
+      expect(printed).toContain('Usage:')
+    } finally {
+      error.mockRestore()
+    }
+  })
 })
 
 describe('config override flags', () => {

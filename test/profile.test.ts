@@ -171,4 +171,36 @@ process.stdout.write([
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('redacts credential values out of dsh stderr when --dump-config fails (Wave B2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-profile-redact-'))
+    const stub = join(dir, 'stub-dsh.mjs')
+    writeFileSync(stub, `#!/usr/bin/env node
+process.stderr.write('route failed for ' + (process.env.FLARE_API_KEY ?? '') + ' using Authorization: Bearer tok-leak-9876\\n')
+process.exit(1)
+`, 'utf8')
+    chmodSync(stub, 0o755)
+    const previous = process.env.DSH_TUI_DSH_BIN
+    process.env.DSH_TUI_DSH_BIN = stub
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: dir, cwd: dir,
+        patches: [], env: { FLARE_API_KEY: 'super-secret-marker-9876' },
+      }
+      let message = ''
+      try {
+        readProfileDump(target)
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error)
+      }
+      expect(message).toContain('exited 1')
+      expect(message).toContain('route failed for [redacted]')
+      expect(message).not.toContain('super-secret-marker-9876')
+      expect(message).not.toContain('tok-leak-9876')
+    } finally {
+      if (previous === undefined) delete process.env.DSH_TUI_DSH_BIN
+      else process.env.DSH_TUI_DSH_BIN = previous
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

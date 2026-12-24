@@ -56,6 +56,11 @@ describe('cleanToolOutput', () => {
   it('unwraps the fs tools envelope', () => {
     expect(cleanToolOutput('<path>/tmp/a.txt</path>\n<type>file</type>\n<content>\nCreated file\n</content>')).toBe('/tmp/a.txt\nCreated file')
     expect(cleanToolOutput('plain output')).toBe('plain output')
+    // A file the tool printed may legitimately contain `<content>`: an XML feed is not a
+    // DSH envelope and must come back byte for byte.
+    const feed = '<?xml version="1.0"?>\n<feed><entry><content>hi</content></entry></feed>'
+    expect(cleanToolOutput(feed)).toBe(feed)
+    expect(cleanToolOutput('<content>only a content tag</content>')).toBe('<content>only a content tag</content>')
   })
 })
 

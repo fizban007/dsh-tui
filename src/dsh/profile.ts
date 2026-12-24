@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import type { DshRow, ModelRoute, ResolvedTarget } from '../types.js'
 import { dshProcessEnv, dshBin } from './spawn.js'
 
@@ -50,7 +51,13 @@ export function parseDump(text: string): DshRow[] {
     if (inConfig) {
       // Keep the block verbatim (nested maps, lists, typed scalars) so an overlay
       // override can re-emit the row's complete config — a dsh row patch replaces
-      // the whole config, so the keys we do not override must survive too.
+      // the whole config, so the keys we do not override must survive too. Blank lines
+      // are kept as well: a block scalar (`|`) may contain them and they are part of the
+      // value (`rawConfigEntries` drops the ones that only separate entries).
+      if (line.length === 0) {
+        current.configBlock?.push('')
+        continue
+      }
       if (/^ {4,}\S/.test(line)) current.configBlock?.push(line)
       const m = /^    ([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line)
       if (m !== null && m[2] !== undefined && m[2].length > 0 && !m[2].startsWith('!!')) {
@@ -75,14 +82,21 @@ export function profileDumpArgs(target: ResolvedTarget, patches: readonly string
 }
 
 export function readProfileDump(target: ResolvedTarget): ProfileDump {
+  // The child's environment is what its own diagnostics can echo back: redact those
+  // credential values (and token shapes) out of stderr before it is thrown or reported,
+  // so a failing `dsh --dump-config` never prints an API key to the terminal.
+  const env = dshProcessEnv(target)
   const result = spawnSync(dshBin(), profileDumpArgs(target), {
     encoding: 'utf8',
-    env: dshProcessEnv(target),
+    env,
     timeout: 30_000,
     maxBuffer: 32 * 1024 * 1024,
   })
-  if (result.error !== undefined) throw new Error(`dsh --dump-config failed: ${result.error.message}`)
-  const stderr = result.stderr ?? ''
+  const secrets = environmentSecretValues(env)
+  if (result.error !== undefined) {
+    throw new Error(`dsh --dump-config failed: ${redactSecrets(result.error.message, secrets)}`)
+  }
+  const stderr = redactSecrets(result.stderr ?? '', secrets)
   if (result.status !== 0) {
     const detail = stderr.trim()
     if (/does not exist/i.test(detail)) {

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import React from 'react'
 import { render } from 'ink'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { App } from '../src/ui/App.js'
 import type { SessionController, SessionState } from '../src/ui/controller.js'
 import { appendHistory } from '../src/state/history.js'
@@ -1207,5 +1207,81 @@ describe('Wave B1: every painted row is sanitized', () => {
     expect(out).toContain('click')
     expect(out).not.toContain('evil.example')
     expect(out).not.toContain('\x1b]8;;')
+  })
+})
+
+describe('Wave B2: /mouse is fullscreen-only', () => {
+  it('refuses /mouse in inline mode and never turns terminal mouse tracking on', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], { status: 'idle', inFlight: false }))
+    const notices: Array<[string, string | undefined]> = []
+    ;(controller as unknown as { addNotice: (text: string, style?: string) => void }).addNotice = (text, style) => { notices.push([text, style]) }
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    try {
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      await tick()
+      stdin.write('/mouse')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      app.unmount()
+      await tick()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(notices).toEqual([['Mouse capture is only available in fullscreen mode', 'dim']])
+    // Inline mode never entered the alternate screen, so no mouse-reporting sequence may
+    // be written: enabling it there would swallow the terminal's own selection.
+    expect(written.join('')).not.toContain('\x1b[?1000h')
+  })
+
+  it('turns mouse tracking back off when the screen unmounts', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], { status: 'idle', inFlight: false }))
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    const stdin = fakeStdin()
+    try {
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+        stdout: new Capture() as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      await tick()
+      // First /mouse turns capture off (it starts on), the second turns it back on.
+      stdin.write('/mouse')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      stdin.write('/mouse')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      expect(written.join('')).toContain('\x1b[?1000h')
+      written.length = 0
+      app.unmount()
+      await tick()
+      // Leaving the screen releases the terminal's selection again.
+      expect(written.join('')).toContain('\x1b[?1006l')
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

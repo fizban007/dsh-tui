@@ -95,13 +95,21 @@ export function textFromBlocks(content: unknown): string {
     .join('\n')
 }
 
-/** Unwrap the fs tools' `<path>…</path><content>…</content>` envelope when present. */
+/**
+ * Unwrap the fs tools' `<path>…</path>…<content>…</content>` envelope when present.
+ *
+ * Only DSH's own envelope is unwrapped: it opens with `<path>` and closes with `</content>`.
+ * A file the tool printed may itself contain `<content>…</content>` (an XML feed read with
+ * `cat`), and stripping that would corrupt the output the model is meant to see.
+ */
 export function cleanToolOutput(raw: string): string {
-  const pathMatch = /<path>([\s\S]*?)<\/path>/.exec(raw)
-  const contentMatch = /<content>\n?([\s\S]*?)\n?<\/content>/.exec(raw)
-  if (contentMatch === null) return raw
+  const text = raw.trim()
+  if (!text.startsWith('<path>') || !text.endsWith('</content>')) return raw
+  const pathMatch = /^<path>([\s\S]*?)<\/path>/.exec(text)
+  const contentMatch = /<content>\n?([\s\S]*?)\n?<\/content>$/.exec(text)
+  if (pathMatch === null || contentMatch === null) return raw
   const body = contentMatch[1] ?? ''
-  return pathMatch === null ? body : `${pathMatch[1] ?? ''}\n${body}`.trim()
+  return `${pathMatch[1] ?? ''}\n${body}`.trim()
 }
 
 /** Narrow the tool result's opaque meta to file diffs (shape: { diffs: FileDiff[] }). */

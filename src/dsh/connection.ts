@@ -93,6 +93,35 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   }
   const overlay = writeOverlay(target, rows, overlayOptions)
   const overlaySummary = summarizeOverlay(rows, overlayOptions)
+  // The overlay lives in a fresh temp directory until `close()` removes it. Between here
+  // and the successful return, a signal (or any thrown error) would otherwise leave it in
+  // `/tmp` forever, so a startup-only handler stops the child we just spawned, removes the
+  // directory and exits: the ownership passes to the caller once `connect()` resolves and
+  // the handlers are detached right then.
+  let overlayRemoved = false
+  const removeOverlay = (): void => {
+    if (overlayRemoved) return
+    overlayRemoved = true
+    rmSync(overlay.dir, { recursive: true, force: true })
+  }
+  let childRef: ChildProcessWithoutNullStreams | undefined
+  let startupDone = false
+  const onStartupSignal = (signal: NodeJS.Signals): void => {
+    if (startupDone) return
+    startupDone = true
+    detachStartupSignals()
+    try { childRef?.kill('SIGKILL') } catch { /* already gone */ }
+    removeOverlay()
+    process.exit(signal === 'SIGINT' ? 130 : 143)
+  }
+  const onStartupSigint = (): void => { onStartupSignal('SIGINT') }
+  const onStartupSigterm = (): void => { onStartupSignal('SIGTERM') }
+  const detachStartupSignals = (): void => {
+    process.removeListener('SIGINT', onStartupSigint)
+    process.removeListener('SIGTERM', onStartupSigterm)
+  }
+  process.once('SIGINT', onStartupSigint)
+  process.once('SIGTERM', onStartupSigterm)
 
   // Our overlay goes last so its disabled rows, inserts and CLI-flag config overrides
   // win over the profile and over any user-configured `--patch` files.
@@ -110,6 +139,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
+  childRef = child
   const stderrLines: string[] = []
   let stderrPartial = ''
   child.stderr.setEncoding('utf8')
@@ -155,8 +185,10 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   const fail = async (error: unknown): Promise<never> => {
     expectedExit = true
+    startupDone = true
+    detachStartupSignals()
     await stopChild(child)
-    rmSync(overlay.dir, { recursive: true, force: true })
+    removeOverlay()
     const detail = diagnostics().slice(0, 8).join('\n')
     const reason = error instanceof Error ? error.message : String(error)
     throw new Error(`${reason}${detail.length > 0 ? `\n--- dsh diagnostics ---\n${detail}` : ''}`)
@@ -190,8 +222,13 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     // Fire the graceful shutdown, then wait for the child to leave; signals are the fallback.
     client.request('shutdown', {}, { signal: AbortSignal.timeout(2000) }).catch(() => { /* exit below */ })
     if (!await waitForExit(child, 2500)) await stopChild(child)
-    rmSync(overlay.dir, { recursive: true, force: true })
+    removeOverlay()
   }
+
+  // Connected: the caller owns the child and the overlay now, so the temporary startup
+  // signal handlers stand down (a later signal is the event loop's business).
+  startupDone = true
+  detachStartupSignals()
 
   return {
     target, mode, route, child, client, serverInfo, capabilities,

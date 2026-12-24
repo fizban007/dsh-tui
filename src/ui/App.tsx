@@ -5,7 +5,10 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp, normalizePaste } from '../core/input.js'
+import {
+  deleteBackward, deleteForward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
+  nextCodePoint, normalizePaste, prevCodePoint,
+} from '../core/input.js'
 import {
   buildLogLinesSplit, cellWidth, createLogRenderCache, sanitizeRow, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
@@ -94,6 +97,10 @@ const QUESTION_DONE = 'question:done'
 
 /** Two Esc presses this close together, on an idle empty prompt, open the rewind picker. */
 const DOUBLE_ESC_MS = 500
+
+/** Terminal mouse reporting: click/drag (1000), drag motion (1002), SGR coordinates (1006). */
+const MOUSE_TRACKING_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+const MOUSE_TRACKING_OFF = '\x1b[?1006l\x1b[?1002l\x1b[?1000l'
 
 function whenLabel(ms: number): string {
   const diff = Date.now() - ms
@@ -193,6 +200,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(() => new Map())
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
   const [mouseCapture, setMouseCapture] = useState(true)
+  /** Whether this mount actually turned terminal mouse tracking on (`/mouse`). */
+  const mouseTracking = useRef(false)
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
   const selectionGesture = useRef<SelectionGesture | undefined>(undefined)
   const lastTextClick = useRef<TextClickState | undefined>(undefined)
@@ -717,9 +726,17 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       case '/copy': copyArgs(args); break
       case '/mouse': {
+        // Inline mode never enters the alternate screen (and so never enables terminal mouse
+        // reporting); turning it on here would swallow the terminal's own selection without
+        // an alternate screen to restore, so the toggle is fullscreen-only.
+        if (!fullscreen) {
+          controller.addNotice('Mouse capture is only available in fullscreen mode', 'dim')
+          break
+        }
         const next = !mouseCapture
         setMouseCapture(next)
-        process.stdout.write(next ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '\x1b[?1006l\x1b[?1002l\x1b[?1000l')
+        mouseTracking.current = next
+        process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
         if (!next) { setSelection(undefined); selectionGesture.current = undefined }
         showFlash(next
           ? 'Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the terminal does). /mouse turns it off.'
@@ -1282,6 +1299,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     return () => { stdin.off('data', onData) }
   }, [stdin])
 
+  useEffect(() => () => {
+    // `/mouse` turned terminal mouse reporting on: whichever path leaves this screen
+    // (quit, Ctrl+D, an exit code from the app) hands the terminal its selection back
+    // instead of leaving mouse capture behind in the shell.
+    if (mouseTracking.current) {
+      mouseTracking.current = false
+      process.stdout.write(MOUSE_TRACKING_OFF)
+    }
+  }, [])
+
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
     if (activePicker !== undefined && pickerView !== undefined) {
@@ -1361,7 +1388,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       if (key.return || (key.ctrl && chunk === 'n') || key.downArrow) { stepSearch(1); return }
       if ((key.ctrl && chunk === 'p') || key.upArrow) { stepSearch(-1); return }
-      if (key.backspace || key.delete) { updateSearch([...searchQuery].slice(0, -1).join('')); return }
+      if (key.backspace || key.delete) { updateSearch(deleteBackward(searchQuery, searchQuery.length).value); return }
       if (!key.ctrl && !key.meta && !key.tab && chunk.length > 0 && !/[\r\n]/.test(chunk)) {
         updateSearch(searchQuery + chunk)
         return
@@ -1511,8 +1538,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (key.ctrl && chunk === 'e') { setCursor(lineEnd(input, cursor)); return }
     if (key.home) { setCursor(lineStart(input, cursor)); return }
     if (key.end) { setCursor(lineEnd(input, cursor)); return }
-    if (key.leftArrow) { setCursor(position => Math.max(0, position - 1)); return }
-    if (key.rightArrow) { setCursor(position => Math.min(input.length, position + 1)); return }
+    // Arrow keys step a whole code point: an emoji is two UTF-16 units, and landing between
+    // them would leave a lone surrogate in the draft as soon as anything is deleted.
+    if (key.leftArrow) { setCursor(position => prevCodePoint(input, position)); return }
+    if (key.rightArrow) { setCursor(position => nextCodePoint(input, position)); return }
     if (key.ctrl && chunk === 'k') {
       edit((value, position) => killToEndOfLine(value, position))
       return
@@ -1527,11 +1556,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.backspace) {
-      edit((value, position) => position === 0 ? { value, position } : { value: value.slice(0, position - 1) + value.slice(position), position: position - 1 })
+      edit((value, position) => deleteBackward(value, position))
       return
     }
     if (key.delete) {
-      edit((value, position) => position >= value.length ? { value, position } : { value: value.slice(0, position) + value.slice(position + 1), position })
+      edit((value, position) => deleteForward(value, position))
       return
     }
     if (key.return) {

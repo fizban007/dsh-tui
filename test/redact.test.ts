@@ -18,6 +18,25 @@ describe('diagnostic redaction', () => {
     expect(redactSecrets('key sk-1234567890abcdef leaked', [])).toBe('key [redacted] leaked')
     expect(redactSecrets('Authorization: Bearer tok123', [])).toBe('Authorization: Bearer [redacted]')
   })
+  it('redacts underscore-prefixed GitHub tokens and hyphenated shapes alike (Wave B2)', () => {
+    // Classic GitHub tokens use an underscore: the hyphen-only pattern missed them entirely.
+    expect(redactSecrets('auth ghp_abcdefghijklmnopqrstuvwxyz0123 leaked', [])).toBe('auth [redacted] leaked')
+    expect(redactSecrets('gho_abcdefghijklmnopqrstuvwxyz0123', [])).toBe('[redacted]')
+    expect(redactSecrets('ghu_abcdefghijklmnopqrstuvwxyz0123', [])).toBe('[redacted]')
+    expect(redactSecrets('ghs_abcdefghijklmnopqrstuvwxyz0123', [])).toBe('[redacted]')
+    expect(redactSecrets('ghr_abcdefghijklmnopqrstuvwxyz0123', [])).toBe('[redacted]')
+    expect(redactSecrets('fine-grained github_pat_11ABCDEFG0123456789abcdef done', [])).toBe('fine-grained [redacted] done')
+    // The hyphenated families still match.
+    expect(redactSecrets('pk-1234567890abcdef', [])).toBe('[redacted]')
+    expect(redactSecrets('xoxb-1234567890-abcdefghij', [])).toBe('[redacted]')
+    expect(redactSecrets('sk-1234567890abcdef', [])).toBe('[redacted]')
+  })
+  it('redacts Bearer tokens inside quoted JSON headers without eating the closing quote (Wave B2)', () => {
+    expect(redactSecrets('{"Authorization": "Bearer tok123"}', [])).toBe('{"Authorization": "Bearer [redacted]"}')
+    expect(redactSecrets("headers: 'authorization': 'Bearer s3cr3t'", [])).toBe("headers: 'authorization': 'Bearer [redacted]'")
+    expect(redactSecrets('Authorization: Bearer tok123', [])).toBe('Authorization: Bearer [redacted]')
+    expect(redactSecrets('Authorization="Bearer tok123"', [])).toBe('Authorization="Bearer [redacted]"')
+  })
   it('redacts URL credentials in the text itself', () => {
     expect(redactSecrets('endpoint http://operator:pw123@host:8001/v1', [])).toBe('endpoint http://[redacted]@host:8001/v1')
     expect(redactUrlCredentials('https://token@example.test')).toBe('https://[redacted]@example.test')

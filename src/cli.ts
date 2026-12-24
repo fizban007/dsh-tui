@@ -101,13 +101,22 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
   return Object.keys(overrides).length === 0 ? undefined : overrides
 }
 
-/** `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes directly. */
+/**
+ * `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes
+ * directly. Everything from `--` onward is passed through verbatim: past that sentinel the
+ * words belong to the prompt (`raw -- what does --resume do` asks about the flag rather
+ * than resuming a session).
+ */
 export function extractResume(argv: string[]): { args: string[]; resumeId?: string; resumePicker: boolean } {
   const args: string[] = []
   let resumeId: string | undefined
   let resumePicker = false
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index] ?? ''
+    if (arg === '--') {
+      args.push(...argv.slice(index))
+      break
+    }
     if (arg === '--resume') {
       const next = argv[index + 1]
       if (next !== undefined && !next.startsWith('-')) {
@@ -131,33 +140,44 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const resume = extractResume(argv)
-  const { values, positionals } = parseArgs({
-    args: resume.args,
-    allowPositionals: true,
-    options: {
-      profile: { type: 'string', short: 'p' },
-      provider: { type: 'string' },
-      model: { type: 'string' },
-      effort: { type: 'string' },
-      cwd: { type: 'string' },
-      'dsh-home': { type: 'string' },
-      stock: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-      yes: { type: 'boolean', default: false },
-      overlay: { type: 'boolean', default: false },
-      help: { type: 'boolean', default: false },
-      version: { type: 'boolean', short: 'V', default: false },
-      inline: { type: 'boolean', default: false },
-      continue: { type: 'boolean', short: 'c', default: false },
-      'allow-unsafe': { type: 'boolean', default: false },
-      'no-agents-md': { type: 'boolean', default: false },
-      'progress-updates': { type: 'boolean', default: false },
-      url: { type: 'string' },
-      'flare-url': { type: 'string' },
-      only: { type: 'string' },
-      force: { type: 'boolean', default: false },
-    },
-  })
+  // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
+  // with an uncaught stack trace is unusable, so report the first line of the problem
+  // plus the usage and exit 2.
+  let parsed
+  try {
+    parsed = parseArgs({
+      args: resume.args,
+      allowPositionals: true,
+      options: {
+        profile: { type: 'string', short: 'p' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        cwd: { type: 'string' },
+        'dsh-home': { type: 'string' },
+        stock: { type: 'boolean', default: false },
+        json: { type: 'boolean', default: false },
+        yes: { type: 'boolean', default: false },
+        overlay: { type: 'boolean', default: false },
+        help: { type: 'boolean', default: false },
+        version: { type: 'boolean', short: 'V', default: false },
+        inline: { type: 'boolean', default: false },
+        continue: { type: 'boolean', short: 'c', default: false },
+        'allow-unsafe': { type: 'boolean', default: false },
+        'no-agents-md': { type: 'boolean', default: false },
+        'progress-updates': { type: 'boolean', default: false },
+        url: { type: 'string' },
+        'flare-url': { type: 'string' },
+        only: { type: 'string' },
+        force: { type: 'boolean', default: false },
+      },
+    })
+  } catch (error) {
+    const first = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
+    console.error(`${first}\n\n${USAGE}`)
+    return 2
+  }
+  const { values, positionals } = parsed
   if (values.version === true) {
     console.log(VERSION)
     return 0

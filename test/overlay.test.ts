@@ -28,6 +28,13 @@ describe('buildOverlayText', () => {
     expect(text).toContain('inject: [sdkAppStartup, loader]')
     expect(text).not.toContain('sdk-jsonrpc-server')
   })
+  it('percent-encodes a bridge path that contains URL-significant characters', () => {
+    const text = buildOverlayText(target, parseDump(ROWS), {
+      mode: 'bridge', bridgePath: '/opt/dsh#1/my build/dsh-tui-bridge.mjs',
+    })
+    expect(text).toContain("name: 'file:///opt/dsh%231/my%20build/dsh-tui-bridge.mjs'")
+    expect(text).not.toContain('dsh#1')
+  })
   it('stock mode mounts the stock sdk server instead', () => {
     const text = buildOverlayText(target, parseDump(ROWS), { mode: 'stock' })
     expect(text).toContain("name: '@deepseek-ai/dsh-sdk-jsonrpc-server'")
@@ -132,6 +139,32 @@ describe('config overrides', () => {
       '      - /a',
       '      - /b',
       '    task: !!js ctx.task',
+      '    loadAgentsMd: false',
+    ].join('\n'))
+  })
+  it('keeps the blank lines inside a multi-line config value', () => {
+    const rows = parseDump(`- id: flare-agent
+  name: 'plugins/flare/agent.js'
+  disabled: false
+  config:
+    systemPrompt: |
+      line one
+
+      line two
+    progressUpdates: false
+`)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'flare-agent': { loadAgentsMd: false } },
+    })
+    expect(text).toContain([
+      "- id: 'flare-agent'",
+      '  config:',
+      '    systemPrompt: |',
+      '      line one',
+      '',
+      '      line two',
+      '    progressUpdates: false',
       '    loadAgentsMd: false',
     ].join('\n'))
   })

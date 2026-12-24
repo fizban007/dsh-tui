@@ -24,7 +24,13 @@ interface Pending {
 
 /** Newline-delimited JSON-RPC 2.0 client over a child's stdio. */
 export class JsonRpcClient {
-  private buffer = ''
+  /**
+   * The pieces of the line still waiting for its `\n`: the decoder's stream may split a
+   * message across any number of chunks, and appending to one string then re-scanning it
+   * from the start (`indexOf` on the whole buffer) is quadratic on a large message. The
+   * pieces are joined once, when the newline that completes the line arrives.
+   */
+  private readonly lineChunks: string[] = []
   private nextId = 1
   private readonly pending = new Map<number, Pending>()
   private requestHandler: RequestHandler | undefined
@@ -49,14 +55,20 @@ export class JsonRpcClient {
   onProtocolError(handler: ProtocolErrorHandler): void { this.protocolErrorHandler = handler }
 
   private onData(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true })
+    const text = typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true })
+    // Scan only what just arrived, advancing `start` past each newline: the framing stays
+    // linear however many chunks a message is split across.
+    let start = 0
     for (;;) {
-      const index = this.buffer.indexOf('\n')
+      const index = text.indexOf('\n', start)
       if (index < 0) break
-      const line = this.buffer.slice(0, index).trim()
-      this.buffer = this.buffer.slice(index + 1)
+      const piece = text.slice(start, index)
+      const line = (this.lineChunks.length === 0 ? piece : `${this.lineChunks.join('')}${piece}`).trim()
+      this.lineChunks.length = 0
+      start = index + 1
       if (line.length > 0) this.onLine(line)
     }
+    if (start < text.length) this.lineChunks.push(text.slice(start))
   }
 
   private onLine(line: string): void {
@@ -81,7 +93,9 @@ export class JsonRpcClient {
       if (pending === undefined) return
       this.pending.delete(msg.id as number)
       pending.cleanup()
-      if (msg.error !== undefined) {
+      // `"error": null` is not an error: JSON-RPC servers that always emit the member
+      // would otherwise crash the reader on `msg.error.code`.
+      if (msg.error !== undefined && msg.error !== null) {
         pending.reject(new RpcError(msg.error.code ?? -32603, msg.error.message ?? 'JSON-RPC error', msg.error.data))
       } else {
         pending.resolve(msg.result)

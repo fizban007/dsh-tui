@@ -50,6 +50,49 @@ describe('JsonRpcClient', () => {
     expect(bad).toEqual(['not json', '42'])
   })
 
+  it('treats a null error member as success', async () => {
+    const { client, fromServer, toServer } = connected()
+    const pending = client.request('thing')
+    const sent: string[] = []
+    toServer.on('data', chunk => sent.push(String(chunk)))
+    await new Promise(resolve => setTimeout(resolve, 1))
+    const id = (JSON.parse(sent.join('').trim()) as { id: number }).id
+    // A server that always emits the member answers `"error": null` on success: reading
+    // `error.code` off that used to throw inside the reader.
+    fromServer.write(JSON.stringify({ jsonrpc: '2.0', id, result: { ok: true }, error: null }) + '\n')
+    await expect(pending).resolves.toEqual({ ok: true })
+  })
+
+  it('frames messages split across many chunks and several messages in one chunk', async () => {
+    const { client, fromServer, toServer } = connected()
+    const notes: Array<[string, unknown]> = []
+    client.onNotification((method, params) => { notes.push([method, params]) })
+    const text = 'x'.repeat(20_000)
+    const line = JSON.stringify({ jsonrpc: '2.0', method: 'session.event', params: { text } }) + '\n'
+    for (let index = 0; index < line.length; index += 5) fromServer.write(line.slice(index, index + 5))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(notes).toEqual([['session.event', { text }]])
+
+    // Several complete lines arriving in one write are dispatched in order.
+    const first = JSON.stringify({ jsonrpc: '2.0', method: 'session.status', params: { status: 'a' } }) + '\n'
+    const second = JSON.stringify({ jsonrpc: '2.0', method: 'session.status', params: { status: 'b' } }) + '\n'
+    fromServer.write(first + second)
+    // A response whose id is still pending still correlates after the split framing.
+    const pending = client.request('thing')
+    const sent: string[] = []
+    toServer.on('data', chunk => sent.push(String(chunk)))
+    await new Promise(resolve => setTimeout(resolve, 1))
+    const id = (JSON.parse(sent.join('').trim()) as { id: number }).id
+    fromServer.write(JSON.stringify({ jsonrpc: '2.0', id, result: 7 }))
+    fromServer.write('\n')
+    await expect(pending).resolves.toBe(7)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(notes.slice(1)).toEqual([
+      ['session.status', { status: 'a' }],
+      ['session.status', { status: 'b' }],
+    ])
+  })
+
   it('answers server requests and reports handler failures', async () => {
     const { client, fromServer, toServer } = connected()
     client.onRequest(async (method) => {

@@ -52,12 +52,27 @@ export function redactUrlCredentials(text: string): string {
   return text.replace(new RegExp(URL_USERINFO_SOURCE, 'gi'), '$1[redacted]@')
 }
 
+/**
+ * Token shapes worth redacting on sight: the hyphenated families (`sk-…`, `pk-…`,
+ * `xoxb-…`) and the underscore-prefixed GitHub ones (`ghp_…`, `gho_…`, `ghu_…`, `ghs_…`,
+ * `ghr_…`, `github_pat_…`). Classic GitHub tokens use an underscore, which the old
+ * hyphen-only pattern never matched.
+ */
+const TOKEN_SHAPE = /\b(?:(?:sk|pk|xox[baprs])-|(?:ghp|gho|ghu|ghs|ghr)_|github_pat_)[A-Za-z0-9_-]{8,}\b/g
+
+/**
+ * An `Authorization: Bearer …` header, plain or JSON-quoted. The token stops at
+ * whitespace or a quote so `"Authorization": "Bearer tok"` keeps its closing quote
+ * instead of swallowing it into the redaction.
+ */
+const BEARER_HEADER = /(["']?\bAuthorization["']?\s*[:=]\s*["']?Bearer\s+)[^\s"']+/gi
+
 /** Redact configured credential values and common token shapes (sk-…, Bearer …, URL userinfo). */
 export function redactSecrets(text: string, secrets: readonly string[]): string {
   let out = text
   for (const secret of secrets) out = out.split(secret).join('[redacted]')
-  out = out.replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|xox[baprs])-[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
-  out = out.replace(/(\bAuthorization\s*[:=]\s*Bearer\s+)\S+/gi, '$1[redacted]')
+  out = out.replace(TOKEN_SHAPE, '[redacted]')
+  out = out.replace(BEARER_HEADER, '$1[redacted]')
   out = redactUrlCredentials(out)
   return out
 }

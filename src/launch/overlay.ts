@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { appRunnerRows, hasBridgeRow, hasSdkStartup, presetRegistryRowsWithoutPresets, sdkServerRows } from '../dsh/profile.js'
 import { redactSecrets, urlHasCredentials } from '../core/redact.js'
 import type { ConfigOverrides, DshRow, ResolvedTarget } from '../types.js'
@@ -36,21 +37,37 @@ interface RawConfigEntry {
   lines: string[]
 }
 
+/** Drop the blank lines that trail an entry: only blanks *inside* a value are kept. */
+function trimTrailingBlank(entries: readonly RawConfigEntry[]): void {
+  const last = entries[entries.length - 1]
+  if (last === undefined) return
+  while (last.lines.length > 0 && (last.lines[last.lines.length - 1] ?? '').length === 0) last.lines.pop()
+}
+
 /**
  * Split a dumped config block into per-key entries, keeping nested maps/lists and
  * typed scalars verbatim (only the base indent is stripped). Entries start at the
  * block's first-line indent; anything deeper belongs to the entry above it.
+ *
+ * Blank lines are kept when they sit *inside* an entry (a block scalar such as `|` may
+ * contain them and they are part of the value); leading blanks before the first entry and
+ * the blanks that separate entries are dropped, so joining the block does not gain rows.
  */
 function rawConfigEntries(block: readonly string[] | undefined): RawConfigEntry[] {
-  const lines = (block ?? []).filter(line => line.trim().length > 0)
   const entries: RawConfigEntry[] = []
-  if (lines.length === 0) return entries
-  const base = /^ */.exec(lines[0] ?? '')?.[0].length ?? 4
-  for (const line of lines) {
+  let base: number | undefined
+  for (const line of block ?? []) {
+    if (line.trim().length === 0) {
+      const last = entries[entries.length - 1]
+      if (last !== undefined) last.lines.push('')
+      continue
+    }
     const indent = /^ */.exec(line)?.[0].length ?? 0
+    base ??= indent
     if (indent === base) {
       const match = /^ *([^:]+):(.*)$/.exec(line)
       if (match !== null) {
+        trimTrailingBlank(entries)
         entries.push({ key: unquote(match[1] ?? ''), lines: [line.slice(base)] })
         continue
       }
@@ -58,6 +75,7 @@ function rawConfigEntries(block: readonly string[] | undefined): RawConfigEntry[
     const last = entries[entries.length - 1]
     if (last !== undefined) last.lines.push(line.slice(base))
   }
+  trimTrailingBlank(entries)
   return entries
 }
 
@@ -74,7 +92,8 @@ function mergedConfigLines(row: DshRow | undefined, override: Record<string, unk
   const out: string[] = []
   for (const entry of rawConfigEntries(row?.configBlock)) {
     if (!pending.has(entry.key)) {
-      for (const line of entry.lines) out.push(`${indent}${line}`)
+      // A blank line inside a block scalar stays blank (no indentation of its own).
+      for (const line of entry.lines) out.push(line.length === 0 ? '' : `${indent}${line}`)
       continue
     }
     const value = pending.get(entry.key)
@@ -203,7 +222,9 @@ export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options
       if (options.bridgePath === undefined) throw new Error('bridge mode needs a bridge plugin path')
       lines.push(
         '    - id: dsh-tui-bridge',
-        `      name: ${quote(`file://${options.bridgePath}`)}`,
+        // `pathToFileURL` percent-encodes the path (`#` -> `%23`, spaces -> `%20`), so a
+        // checkout under such a directory still loads instead of truncating at the `#`.
+        `      name: ${quote(pathToFileURL(options.bridgePath).href)}`,
         '      inject: [sdkAppStartup, loader]',
         '      config:',
         '        startupWaitMs: 0',
