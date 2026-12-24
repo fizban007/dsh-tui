@@ -128,7 +128,7 @@ export interface ProfileExtension {
     /** Whether this item can still change in place (inline mode keeps it out of `<Static>`). */
     isLiveItem?(item: Item): boolean
     /** Render a profile-owned transcript item; `undefined` falls back to the core renderer. */
-    renderCustomItem?(item: Item, ctx: ItemRenderContext): RenderedLine[] | undefined
+    renderCustomItem?(item: Item, ctx: ItemRenderContext, folds?: FoldOverrides): RenderedLine[] | undefined
   }
   /** Handle a profile-owned slash command (`name` includes the leading `/`). */
   handleCommand?(name: string, raw: string, args: string, controller: SessionController): Promise<boolean> | boolean

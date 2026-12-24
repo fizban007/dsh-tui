@@ -6,66 +6,142 @@
  * gutters, headers, diffs) stay in `src/ui/lines.ts` and are composed here.
  */
 import {
-  cellWidth, clampRow, diffViewLines, fitText, gutter, headerSpans, markdownLines, mergeSpans, reasoningTitle,
-  statusText, toolDisplayName, unifiedDiffLines, wrapParagraphs, wrapSpans,
+  cellWidth, clampRow, diffViewLines, fitText, headerSpans, markdownLines, mergeSpans, plain, reasoningTitle,
+  statusText, toolDisplayName, unifiedDiffLines, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
 } from '../../ui/lines.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../ui/controller.js'
 import type { ToolEntry, ToolResultItem } from '../types.js'
-import { flareToolArgSummary, flareWorkerResult, type FlareWorkerResult } from './tools.js'
+import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorkerResult } from './tools.js'
 
 interface FlareResultStyle {
   /** Gutter printed on every row (worker lanes indent by a branch, `/btw` cards by a pipe). */
   indent?: string
   /** Dim the body (worker lanes) or print it in the terminal's normal color (`/btw` cards). */
   dim?: boolean
+  /**
+   * Make the pin block collapsible: the caller passes the fold state and the click
+   * target, so `/btw` cards start folded and expand on click or ctrl+o. Omitted,
+   * pins always render expanded (worker lanes).
+   */
+  pinsFold?: { open: boolean; target: ClickTarget }
 }
 
-/** The body of one Flare worker result: summary, pins, image pins, files, conflicts, diff. */
+/** Compact `path:a-b, c-d` pin locations for the folded pins summary row. */
+function pinLocations(pins: FlarePin[]): string {
+  const order: string[] = []
+  const ranges = new Map<string, string[]>()
+  for (const pin of pins) {
+    if (pin.path === undefined) { order.push(pin.header); continue }
+    let list = ranges.get(pin.path)
+    if (list === undefined) { list = []; ranges.set(pin.path, list); order.push(pin.path) }
+    if (pin.start !== undefined && pin.end !== undefined) list.push(`${pin.start}-${pin.end}`)
+  }
+  return order
+    .map(entry => {
+      const list = ranges.get(entry)
+      return list === undefined || list.length === 0 ? entry : `${entry}:${list.join(', ')}`
+    })
+    .join(', ')
+}
+
+/** The pin block's counts: `2 pins, 1 image, 3 dropped` (parts with no entries are omitted). */
+function pinCounts(flare: FlareWorkerResult): string[] {
+  const counts: string[] = []
+  if (flare.pins.length > 0) counts.push(`${flare.pins.length} ${flare.pins.length === 1 ? 'pin' : 'pins'}`)
+  if (flare.imagePins.length > 0) counts.push(`${flare.imagePins.length} ${flare.imagePins.length === 1 ? 'image' : 'images'}`)
+  if (flare.droppedPins > 0) counts.push(`${flare.droppedPins} dropped`)
+  return counts
+}
+
+/**
+ * The body of one Flare worker result: summary, pins, image pins, files, conflicts,
+ * diff. Every returned row is a single screen row: no row carries a `\n` and no row
+ * is wider than `width` cells, because the fullscreen viewport paints one rendered
+ * row per screen row and a row that wraps in Ink garbles every row above it.
+ */
 export function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget, style: FlareResultStyle = {}): RenderedLine[] {
   const indent = style.indent ?? INDENT
   const dim = style.dim ?? true
   const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
   const indentWidth = cellWidth(indent)
-  const push = (spans: Span[]): void => {
-    out.push({ spans: mergeSpans(spans), decor: indentWidth, ...(target === undefined ? {} : { click: target }) })
+  const push = (spans: Span[], click: ClickTarget | undefined = target): void => {
+    out.push({
+      spans: mergeSpans(spans),
+      decor: indentWidth,
+      ...(click === undefined ? {} : { click }),
+    })
   }
-  const bodyWidth = Math.max(10, width - cellWidth(indent))
+  const bodyWidth = Math.max(4, width - indentWidth)
+  /** Wrap a row to the room left by the gutter and `prefix`, then gutter every wrapped row. */
+  const pushWrapped = (body: Span[], prefix = '', click: ClickTarget | undefined = target): void => {
+    const prefixWidth = cellWidth(prefix)
+    const room = Math.max(4, width - indentWidth - prefixWidth)
+    const lead: Span[] = prefix.length === 0 ? [] : [{ text: prefix }]
+    for (const row of wrapParagraphs(body, room)) {
+      push([{ text: indent, color: 'rule' }, ...lead.map(span => ({ ...span })), ...row.spans], click)
+    }
+  }
   for (const line of markdownLines(flare.summary, bodyWidth)) {
     const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
     push([{ text: indent, color: 'rule' }, ...styled])
   }
-  if (flare.pins.length > 0 || flare.droppedPins > 0) {
-    const dropped = flare.droppedPins > 0 ? `, ${flare.droppedPins} dropped` : ''
-    push([{ text: indent, color: 'rule' }, { text: `Pins (${flare.pins.length}${dropped})`, bold: true, ...quiet }])
-    for (const pin of flare.pins) {
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: pin.header, color: 'accent', ...quiet }])
-      for (const row of wrapSpans([{ text: pin.snippet, ...quiet }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
+  const pinsFold = style.pinsFold
+  const hasPinBlock = flare.pins.length > 0 || flare.droppedPins > 0 || flare.imagePins.length > 0
+  if (hasPinBlock) {
+    // A foldable pin block is one click target: the toggle row and every row it reveals.
+    const pinClick = pinsFold === undefined ? target : pinsFold.target
+    if (pinsFold !== undefined && !pinsFold.open) {
+      // Folded: one compact summary row, so `/btw` keeps the answer on screen and the
+      // raw verbatim snippets stay one click (or ctrl+o) away.
+      const locations = pinLocations(flare.pins)
+      pushWrapped([
+        { text: '▸ ', color: 'accent', ...quiet },
+        { text: pinCounts(flare).join(', '), ...quiet },
+        ...(locations.length === 0 ? [] : [{ text: ` · ${locations}`, ...quiet }]),
+        { text: ' (click to expand)', dim: true },
+      ], '', pinsFold.target)
+    } else {
+      if (pinsFold !== undefined) {
+        pushWrapped([
+          { text: '▾ ', color: 'accent', ...quiet },
+          { text: pinCounts(flare).join(', '), bold: true, ...quiet },
+          { text: ' (click to fold)', dim: true },
+        ], '', pinsFold.target)
+      } else if (flare.pins.length > 0 || flare.droppedPins > 0) {
+        const dropped = flare.droppedPins > 0 ? `, ${flare.droppedPins} dropped` : ''
+        pushWrapped([{ text: `Pins (${flare.pins.length}${dropped})`, bold: true, ...quiet }])
       }
-    }
-  }
-  if (flare.imagePins.length > 0) {
-    push([{ text: indent, color: 'rule' }, { text: `Image pins (${flare.imagePins.length})`, bold: true, ...quiet }])
-    for (const image of flare.imagePins) {
-      for (const row of wrapSpans([{ text: image, ...quiet }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
+      for (const pin of flare.pins) {
+        pushWrapped([{ text: pin.header, color: 'accent', ...quiet }], '  ', pinClick)
+        // `wrapParagraphs`, not `wrapSpans`: a pin snippet is multi-line verbatim text,
+        // and an embedded `\n` inside one rendered row overflows the viewport. Behind a
+        // fold toggle the snippet is dimmed, so the answer above stays the card's voice.
+        const snippet: Span = pinsFold === undefined ? { text: pin.snippet, ...quiet } : { text: pin.snippet, dim: true }
+        for (const row of wrapParagraphs([snippet], Math.max(4, width - indentWidth - 2))) {
+          push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans], pinClick)
+        }
+      }
+      if (flare.imagePins.length > 0) {
+        // With a fold toggle the counts row already names the images.
+        if (pinsFold === undefined) pushWrapped([{ text: `Image pins (${flare.imagePins.length})`, bold: true, ...quiet }])
+        for (const image of flare.imagePins) pushWrapped([{ text: image, ...quiet }], '  ', pinClick)
       }
     }
   }
   if (flare.files.length > 0) {
     const names = flare.files.map(file => file.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, ...quiet }])
+    pushWrapped([{ text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, ...quiet }])
   }
   if (flare.conflicts.length > 0) {
     const names = flare.conflicts.map(conflict => conflict.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Conflicts (${flare.conflicts.length}): ${names}`, bold: true, color: 'err' }])
+    pushWrapped([{ text: `Conflicts (${flare.conflicts.length}): ${names}`, bold: true, color: 'err' }])
     for (const conflict of flare.conflicts) {
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}`, color: 'err' }])
+      pushWrapped([{ text: `${conflict.path} — ${conflict.reason}`, color: 'err' }], '  ')
       if (conflict.candidates.length > 0) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
+        pushWrapped([{ text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }], '  ')
       }
     }
   }
@@ -74,19 +150,19 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
   // named here (the batch notice carries the same attribution in the transcript).
   if (flare.siblingConflicts.length > 0) {
     const names = flare.siblingConflicts.map(conflict => conflict.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Sibling conflicts (${flare.siblingConflicts.length}): ${names}`, bold: true, color: 'warn' }])
+    pushWrapped([{ text: `Sibling conflicts (${flare.siblingConflicts.length}): ${names}`, bold: true, color: 'warn' }])
     for (const conflict of flare.siblingConflicts) {
       const owner = conflict.owner === undefined ? '' : ` (owner: ${conflict.owner})`
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}${owner}`, color: 'warn' }])
+      pushWrapped([{ text: `${conflict.path} — ${conflict.reason}${owner}`, color: 'warn' }], '  ')
       if (conflict.candidates.length > 0) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
+        pushWrapped([{ text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }], '  ')
       }
     }
   }
   if (flare.diff !== undefined) {
     out.push(...unifiedDiffLines(flare.diff, width, target))
   } else if (flare.noChanges) {
-    push([{ text: indent, color: 'rule' }, { text: 'No repository changes', ...quiet }])
+    pushWrapped([{ text: 'No repository changes', ...quiet }])
   }
   return out
 }
@@ -259,45 +335,103 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   return out
 }
 
-/** The `/btw` card's body gutter: a pipe on every row, so the indented block reads as one column. */
-const BTW_GUTTER = ' │ '
+/**
+ * The `/btw` card's frame: every glyph sits in column 1 so the card reads as one
+ * column, and the body starts in column 4 — aligned with the `◇` and the footer
+ * text. Frame glyphs are decoration (`decor`), so drag-select copies the card's
+ * text alone.
+ */
+const BTW_GUTTER = ' │  '
+const BTW_TOP = ' ╭─ '
+const BTW_TAG = '◇ btw · '
+const BTW_TAG_BARE = '◇ btw'
+const BTW_CONT = ' │    '
+const BTW_CLOSE = ' ╰─ '
+const BTW_SPACER = ' │'
 
-/** One `/btw` card: header (question + status), live steps/shell output, or the answer body. */
-export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
+/** How many live steps / shell lines a running `/btw` card shows. */
+const BTW_ROLL_ROWS = 3
+
+/** One `/btw` card: framed question header, live steps or answer body, and a status footer. */
+export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number, folds?: FoldOverrides, expanded = false): RenderedLine[] {
   const out: RenderedLine[] = []
+  const gutterWidth = cellWidth(BTW_GUTTER)
   const failed = item.status === 'error'
-  const meta = item.status === 'running'
-    ? 'running'
-    : item.status === 'cancelling'
-      ? 'cancelling'
-      : item.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'done'
-  out.push(...gutter([{ text: ' ◇ ', color: 'accent', bold: true }], [
-    { text: 'btw · ', color: 'accent', bold: true },
-    { text: item.question, bold: true },
-    { text: `  ${meta}`, ...(failed ? { color: 'err' as const } : { dim: true }) },
-  ], width, [{ text: '   ' }]))
-  // The body is the answer the user asked for, so it prints in the normal color —
-  // dim is what made the whole card read like a thinking trace.
-  const bodyMark: Span[] = [{ text: BTW_GUTTER, color: 'rule' }]
-  // Still ours while the cancel is in flight: keep the live steps and shell output.
+  /** One body row behind the card's pipe gutter, wrapped to the terminal width. */
+  const pushBody = (body: Span[]): void => {
+    for (const row of wrapParagraphs(body, Math.max(4, width - gutterWidth))) {
+      out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...row.spans]), decor: gutterWidth })
+    }
+  }
+  /** A frame row: never wider than the terminal, its leading glyph/pipe column decoration. */
+  const pushFrame = (spans: Span[], decor: number): void => {
+    const merged = mergeSpans(spans)
+    out.push({
+      spans: cellWidth(plain(merged)) <= width ? merged : [{ text: fitText(plain(merged), Math.max(4, width)) }],
+      decor: Math.min(decor, width),
+    })
+  }
+  // ---- header: ` ╭─ ◇ btw · <question>`, long questions hanging off the card's pipe ---- //
+  const hasQuestion = item.question.trim().length > 0
+  const tag = hasQuestion ? BTW_TAG : BTW_TAG_BARE
+  const headRoom = Math.max(4, width - cellWidth(BTW_TOP) - cellWidth(tag))
+  wrapParagraphs([{ text: item.question, bold: true }], headRoom).forEach((row, index) => {
+    if (index === 0) {
+      pushFrame([{ text: BTW_TOP, color: 'rule' }, { text: tag, color: 'accent', bold: true }, ...row.spans], cellWidth(BTW_TOP))
+    } else {
+      pushFrame([{ text: BTW_CONT, color: 'rule' }, ...row.spans], cellWidth(BTW_CONT))
+    }
+  })
+
+  // ---- footer: the card's status, with the elapsed time once the card settled ---- //
+  const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
+  const emitFooter = (): void => {
+    if (item.status === 'running') {
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: 'running', color: 'accent' }, { text: ' · esc to cancel', dim: true }], cellWidth(BTW_CLOSE))
+    } else if (item.status === 'cancelling') {
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: 'cancelling', dim: true }], cellWidth(BTW_CLOSE))
+    } else if (item.status === 'cancelled') {
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: `cancelled${elapsed}`, dim: true }], cellWidth(BTW_CLOSE))
+    } else if (failed) {
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: `failed${elapsed}`, color: 'err' }], cellWidth(BTW_CLOSE))
+    } else {
+      pushFrame([
+        { text: BTW_CLOSE, color: 'rule' },
+        { text: '✓ ', color: 'ok' },
+        { text: 'done', color: 'ok' },
+        ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
+      ], cellWidth(BTW_CLOSE))
+    }
+  }
+
+  // Still ours while the cancel is in flight: keep the live steps and shell output,
+  // without the `round N` bookkeeping — the activity line already carries the round.
   if (item.status === 'running' || item.status === 'cancelling') {
-    for (const step of item.steps.slice(-3)) {
-      out.push(...gutter(bodyMark, [{ text: `↳ ${step}` }], width, bodyMark))
-    }
-    for (const line of (item.shellOutput ?? []).slice(-3)) {
-      out.push(...gutter(bodyMark, [{ text: `$ ${line}`, color: 'code' }], width, bodyMark))
-    }
+    const steps = item.steps.filter(step => !ROUND_STEP.test(step)).slice(-BTW_ROLL_ROWS)
+    for (const step of steps) pushBody([{ text: `↳ ${step}` }])
+    for (const line of (item.shellOutput ?? []).slice(-BTW_ROLL_ROWS)) pushBody([{ text: `$ ${line}`, color: 'code' }])
+    emitFooter()
     return out
   }
-  if (item.output !== undefined && item.output.length > 0) {
-    const flare = flareWorkerResult('scout', item.output)
-    if (flare !== undefined) {
-      out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, { indent: BTW_GUTTER, dim: false }))
-    } else {
-      for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : {}) }], Math.max(8, width - cellWidth(BTW_GUTTER)))) {
-        out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...line.spans]), decor: cellWidth(BTW_GUTTER) })
-      }
-    }
+
+  // ---- settled: the answer in the normal color, with the pins folded by default ---- //
+  const output = (item.output ?? '').replace(/\n+$/, '')
+  const flare = output.length > 0 ? flareWorkerResult('scout', output) : undefined
+  if (flare !== undefined || output.length > 0) {
+    // A breathing row between the header and the body: the answer is the card's content.
+    out.push({ spans: [{ text: BTW_SPACER, color: 'rule' }], decor: cellWidth(BTW_SPACER) })
   }
+  if (flare !== undefined) {
+    const pinsOpen = folds?.tools?.get(item.btwId) ?? expanded
+    const pinsTarget: ClickTarget = { kind: 'tool', key: item.btwId, expanded: pinsOpen }
+    out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, {
+      indent: BTW_GUTTER,
+      dim: false,
+      pinsFold: { open: pinsOpen, target: pinsTarget },
+    }))
+  } else if (output.length > 0) {
+    pushBody([{ text: output, ...(failed ? { color: 'err' } : {}) }])
+  }
+  emitFooter()
   return out
 }

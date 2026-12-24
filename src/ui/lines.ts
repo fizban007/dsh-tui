@@ -1275,7 +1275,7 @@ function renderLogItems(
       default: {
         // Any other item kind is profile-owned: only the active profile knows how to
         // draw it, and the core never names the kind itself.
-        const custom = ctx.profile?.items?.renderCustomItem?.(item, ctx)
+        const custom = ctx.profile?.items?.renderCustomItem?.(item, ctx, folds)
         if (custom !== undefined) {
           gap(item.kind)
           out.push(...custom)

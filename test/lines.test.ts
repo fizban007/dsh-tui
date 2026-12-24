@@ -5,6 +5,8 @@ import {
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
+import { btwLines, flareResultLines } from '../src/profiles/flare/render.js'
+import { flareWorkerResult } from '../src/profiles/flare/tools.js'
 
 const p = PALETTES.dark
 
@@ -797,69 +799,241 @@ describe('flare worker lanes', () => {
 })
 
 describe('btw cards', () => {
-  it('renders live side-question steps and the finished summary', () => {
+  type BtwItem = Extract<Item, { kind: 'btw' }>
+  const btw = (patch: Partial<BtwItem>): Item => ({
+    id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, ...patch,
+  })
+  const pinnedOutput = [
+    'success: true',
+    'Summary: The parser lives in **src/parser.ts** and reads the token stream.',
+    '',
+    'Pins (verbatim from disk):',
+    '',
+    '--- src/profiles/resolve.ts:24-42 (entry) ---',
+    'L24: const profile = resolveProfile({ profile: state.profile })',
+    'L25: return profile ?? DST_PROFILE',
+    '',
+    '--- src/ui/lines.ts:1-22 ---',
+    "L1: import { describe, expect, it } from 'vitest'",
+  ].join('\n')
+
+  it('frames the card, streams live steps, and closes with the answer', () => {
     const running = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'running', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
+      btw({ status: 'running', steps: ['round 1', 'read src/parser.ts:1-40'] }),
     ])
-    const live = textOf(buildLogLines(running, 100, false, p)).join('\n')
-    expect(live).toContain('◇ btw')
-    expect(live).toContain('where is the parser?')
-    expect(live).toContain('↳ read src/parser.ts:1-40')
+    const live = textOf(buildLogLines(running, 100, false, p))
+    expect(live[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    // `round N` is bookkeeping, not activity: only the live step streams on the card.
+    expect(live.join('\n')).toContain('↳ read src/parser.ts:1-40')
+    expect(live.join('\n')).not.toContain('round 1')
+    expect(live.at(-1)).toBe(' ╰─ running · esc to cancel')
 
     const done = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, output: 'success: true\nSummary: It lives in src/parser.ts.' },
+      btw({ status: 'done', durationMs: 3200, output: 'success: true\nSummary: It lives in src/parser.ts.' }),
     ])
-    const finished = textOf(buildLogLines(done, 100, false, p)).join('\n')
-    expect(finished).toContain('It lives in src/parser.ts.')
-    expect(finished).not.toContain('success: true')
+    const finished = textOf(buildLogLines(done, 100, false, p))
+    expect(finished[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    // A breathing row keeps the answer off the frame's top border.
+    expect(finished[1]).toBe(' │')
+    expect(finished.join('\n')).toContain('It lives in src/parser.ts.')
+    expect(finished.join('\n')).not.toContain('success: true')
+    expect(finished.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
   })
 
   it('prints the body in normal color behind a pipe gutter', () => {
     const long = `success: true\nSummary: ${'the parser lives in src/parser.ts and reads the token stream, '.repeat(4)}end.`
-    const done = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, output: long },
-    ])
+    const done = stateWith([btw({ status: 'done', output: long })])
     const rows = buildLogLines(done, 80, false, p)
     const text = textOf(rows)
-    const body = rows.slice(1)
+    // Everything between the breathing row and the closing footer is the answer body.
+    const body = rows.slice(2, -1)
     expect(body.length).toBeGreaterThan(1)
     // Every body row (wrapped continuations included) carries the card's pipe gutter.
-    for (const line of text.slice(1)) expect(line.startsWith(' │ ')).toBe(true)
+    for (const line of textOf(body)) expect(line.startsWith(' │  ')).toBe(true)
     // The answer prints in the normal color: nothing in the body is dim.
     expect(spansOf(body).some(span => span.dim === true)).toBe(false)
     expect(text.join('\n')).toContain('the parser lives in src/parser.ts')
 
-    // The live steps read the same way: pipe gutter, normal color.
-    const running = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'running', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
-    ])
+    // The live steps read the same way: pipe gutter, normal color, a running footer.
+    const running = stateWith([btw({ status: 'running', steps: ['read src/parser.ts:1-40'] })])
     const liveRows = buildLogLines(running, 80, false, p)
-    const liveBody = liveRows.slice(1)
-    for (const line of textOf(liveBody)) expect(line.startsWith(' │ ')).toBe(true)
+    const liveBody = liveRows.slice(1, -1)
+    for (const line of textOf(liveBody)) expect(line.startsWith(' │  ')).toBe(true)
     expect(spansOf(liveBody).some(span => span.dim === true)).toBe(false)
     expect(textOf(liveBody).join('\n')).toContain('↳ read src/parser.ts:1-40')
+    expect(textOf(liveRows).at(-1)).toBe(' ╰─ running · esc to cancel')
   })
 
   it('marks a cancelled side question without a failure summary', () => {
-    const cancelled = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'cancelled', steps: [], startedAt: 0, durationMs: 1200 },
-    ])
-    const lines = textOf(buildLogLines(cancelled, 100, false, p)).join('\n')
-    expect(lines).toContain('◇ btw')
-    expect(lines).toContain('cancelled')
-    expect(lines).not.toContain('failed')
+    const cancelled = stateWith([btw({ status: 'cancelled', durationMs: 1200 })])
+    const lines = textOf(buildLogLines(cancelled, 100, false, p))
+    expect(lines[0]).toContain('◇ btw')
+    expect(lines.at(-1)).toBe(' ╰─ cancelled · 1.2s')
+    expect(lines.join('\n')).not.toContain('failed')
+    // No answer body, so the card is just its frame.
+    expect(lines).toHaveLength(2)
   })
 
   it('keeps a cancelling side question live until the bridge acknowledges', () => {
-    const cancelling = stateWith([
-      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'cancelling', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
-    ])
+    const cancelling = stateWith([btw({ status: 'cancelling', steps: ['read src/parser.ts:1-40'] })])
     const lines = textOf(buildLogLines(cancelling, 100, false, p))
-    expect(lines[0]).toContain('cancelling')
-    expect(lines[0]).not.toContain('cancelled')
+    expect(lines.at(-1)).toBe(' ╰─ cancelling')
+    expect(lines.at(-1)).not.toContain('cancelled')
     // The worker is still running: its steps keep streaming on the card.
     expect(lines.slice(1).join('\n')).toContain('↳ read src/parser.ts:1-40')
     expect(lines.join('\n')).not.toContain('failed')
+  })
+
+  it('folds /btw pins by default behind a click target and expands on click or ctrl+o', () => {
+    const state = stateWith([btw({ output: pinnedOutput, durationMs: 3200 })])
+    const folded = buildLogLines(state, 100, false, p)
+    const foldedText = textOf(folded)
+    expect(foldedText[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    const summary = folded.find(line => textOf([line])[0]?.includes('pins') === true)
+    const summaryText = summary === undefined ? '' : textOf([summary])[0] ?? ''
+    expect(summaryText).toContain('▸ 2 pins')
+    expect(summaryText).toContain('src/profiles/resolve.ts:24-42, src/ui/lines.ts:1-22')
+    expect(summaryText).toContain('(click to expand)')
+    expect(summary?.click).toEqual({ kind: 'tool', key: 'btw-1', expanded: false })
+    // The verbatim snippets stay folded away, so the answer keeps the screen.
+    expect(foldedText.join('\n')).not.toContain('L24:')
+    expect(foldedText.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
+
+    const clicked = buildLogLines(state, 100, false, p, { tools: new Map([['btw-1', true]]) })
+    const clickedText = textOf(clicked)
+    const open = clicked.find(line => textOf([line])[0]?.includes('▾ 2 pins') === true)
+    expect(open?.click).toEqual({ kind: 'tool', key: 'btw-1', expanded: true })
+    expect(clickedText.some(line => line.includes('--- src/profiles/resolve.ts:24-42 (entry) ---'))).toBe(true)
+    // A multi-line pin snippet is one rendered row per source line, never one row with `\n`.
+    const pinRows = clicked.filter(line => textOf([line])[0]?.includes('L24:') === true || textOf([line])[0]?.includes('L25:') === true)
+    expect(pinRows).toHaveLength(2)
+    expect(textOf(pinRows).every(line => !line.includes('\n'))).toBe(true)
+    // Expanded pins are supporting evidence: dimmed, so the answer above stays the card's voice.
+    expect(spansOf(pinRows).some(span => span.text.startsWith('L24:') && span.dim === true)).toBe(true)
+    const answerRows = clicked.filter(line => textOf([line])[0]?.includes('reads the token stream') === true)
+    expect(answerRows.length).toBeGreaterThan(0)
+    expect(spansOf(answerRows).some(span => span.dim === true)).toBe(false)
+    expect(clickedText.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
+
+    // ctrl+o (the global expanded flag) opens the pins the same way.
+    const expandedText = textOf(buildLogLines(state, 100, true, p))
+    expect(expandedText.some(line => line.includes('▾ 2 pins'))).toBe(true)
+    expect(expandedText.some(line => line.includes('L24:'))).toBe(true)
+  })
+
+  it('keeps every /btw row on a single screen row at any width', () => {
+    const question = 'where does the parser live and how does it handle nested expressions across every module in the tree?'
+    const output = [
+      'success: true',
+      `Summary: ${'The parser lives in **src/parser.ts** and reads the token stream from `src/lexer.ts`. '.repeat(3)}`,
+      '',
+      'Pins (verbatim from disk):',
+      '',
+      '--- src/profiles/very-long-resolve-module-name.ts:24-42 (entry pinned verbatim from disk) ---',
+      `L24: const ${'veryLongIdentifier'.repeat(5)} = resolveProfile({ profile: state.profile })`,
+      `L25: return ${'profile ?? DST_PROFILE'.repeat(3)}`,
+      '',
+      '--- src/ui/lines.ts:1-22 ---',
+      "L1: import { describe, expect, it } from 'vitest'",
+      '',
+      '[image 1] /tmp/very/long/path/to/a/screenshot-of-the-broken-layout.png (image/png, 1960x1200, 240.0 KiB)',
+      '',
+      '[dropped 2 invalid/out-of-repo pin reference(s)]',
+      '',
+      `Changed files (6, +12 -6): ${['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'].map(name => `${name} (+2 -1)`).join(', ')}`,
+      '',
+      "Conflicts (1) — this worker's change was merged with sibling modify workers and did not apply cleanly:",
+      '- src/profiles/resolve.ts — binary conflict — kept ours in place, no markers written; candidates: src/profiles/resolve.ts.base, src/profiles/resolve.ts.theirs',
+    ].join('\n')
+    const items = [
+      btw({
+        question,
+        output,
+        durationMs: 3200,
+      }),
+    ]
+    const done = stateWith(items)
+    const running = stateWith([
+      btw({
+        question,
+        status: 'running',
+        steps: ['round 2', `read ${'src/very/long/directory/'.repeat(4)}file.ts:1-40`, 'shell rg parser src'],
+        shellOutput: [`${'rg --hidden --glob "**/*.ts" '.repeat(4)}parser src`],
+      }),
+    ])
+    for (const width of [50, 63, 100]) {
+      for (const folds of [{}, { tools: new Map([['btw-1', true]]) }]) {
+        for (const expanded of [false, true]) {
+          for (const line of btwLines(items[0] as BtwItem, width, folds, expanded)) {
+            const text = textOf([line])[0] ?? ''
+            expect(text).not.toContain('\n')
+            expect(cellWidth(text)).toBeLessThanOrEqual(width)
+          }
+        }
+      }
+      for (const state of [done, running]) {
+        for (const expanded of [false, true]) {
+          for (const line of buildLogLines(state, width, expanded, p)) {
+            const text = textOf([line])[0] ?? ''
+            expect(text).not.toContain('\n')
+            expect(cellWidth(text)).toBeLessThanOrEqual(width)
+          }
+        }
+      }
+    }
+  })
+
+  it('keeps every flareResultLines row on a single screen row at any width', () => {
+    const raw = [
+      'success: false',
+      'Summary: Renamed the helper across **every** module in the pipeline.',
+      '',
+      'Pins (verbatim from disk):',
+      '',
+      '--- src/profiles/very-long-resolve-module-name.ts:24-42 (entry pinned verbatim from disk) ---',
+      `L24: const ${'veryLongIdentifier'.repeat(5)} = resolveProfile({ profile: state.profile })`,
+      `L25: return ${'profile ?? DST_PROFILE'.repeat(3)}`,
+      '',
+      '--- src/ui/lines.ts:1-22 ---',
+      "L1: import { describe, expect, it } from 'vitest'",
+      '',
+      '[dropped 2 invalid/out-of-repo pin reference(s)]',
+      '',
+      'Image pins (attached visually in order from disk):',
+      '[image 1] /tmp/very/long/path/to/a/screenshot-of-the-broken-layout.png (image/png, 1960x1200, 240.0 KiB)',
+      '',
+      `Changed files (6, +12 -6): ${['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'].map(name => `${name} (+2 -1)`).join(', ')}`,
+      '',
+      "Conflicts (2) — this worker's change was merged with sibling modify workers and did not apply cleanly:",
+      '- src/profiles/resolve.ts — binary conflict — kept ours in place, no markers written; candidates: src/profiles/resolve.ts.base, src/profiles/resolve.ts.theirs',
+      '- src/b.ts — 3 merge conflict(s) — conflict markers written; candidates: src/b.ts.base, src/b.ts.theirs',
+      '',
+      "Sibling conflicts (1) — other modify workers in this batch did not merge cleanly (this worker's own change applied):",
+      '- lines.txt — 1 merge conflict(s) — conflict markers written (owner: modify(First edit))',
+    ].join('\n')
+    const flare = flareWorkerResult('modify', raw)
+    expect(flare).toBeDefined()
+    if (flare === undefined) return
+    const target = { kind: 'tool', key: 'btw-1', expanded: false } as const
+    const styles = [
+      {},
+      { dim: false },
+      { pinsFold: { open: false, target } },
+      { dim: false, pinsFold: { open: false, target } },
+      { pinsFold: { open: true, target: { kind: 'tool', key: 'btw-1', expanded: true } } },
+      { dim: false, pinsFold: { open: true, target: { kind: 'tool', key: 'btw-1', expanded: true } } },
+    ]
+    for (const width of [50, 63, 100]) {
+      for (const style of styles) {
+        for (const failed of [false, true]) {
+          for (const line of flareResultLines(flare, width, failed, undefined, style)) {
+            const text = textOf([line])[0] ?? ''
+            expect(text).not.toContain('\n')
+            expect(cellWidth(text)).toBeLessThanOrEqual(width)
+          }
+        }
+      }
+    }
   })
 })
 
