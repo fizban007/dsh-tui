@@ -1,0 +1,332 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import { bridgeCapabilities } from '../src/bridge/capabilities.js'
+import { menuMatches, shownCommands } from '../src/core/commands.js'
+import { helpCommandLines, menuLines, profileShortcuts, SHORTCUTS } from '../src/ui/chrome.js'
+import { PALETTES } from '../src/ui/theme.js'
+import type { SessionState } from '../src/ui/controller.js'
+import type { DshRow } from '../src/types.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
+import { resolveProfile } from '../src/profiles/resolve.js'
+import type { ProfileExtension, ProfileNotificationHost } from '../src/profiles/types.js'
+
+const PALETTE = PALETTES.dark
+
+function stateWith(extra: Partial<SessionState> = {}): SessionState {
+  return {
+    sessionId: 's', target: 'target', profile: 'dst', cwd: '/tmp', title: '',
+    route: { provider: 'flare', model: 'local-model' },
+    status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} },
+    hint: '', thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false,
+    ...extra,
+  }
+}
+
+function row(id: string, name: string, disabled = false): DshRow {
+  return { id, name, disabled, config: {} }
+}
+
+/** A minimal host for profile notification hooks: records notices and patches. */
+function fakeHost(state: SessionState): {
+  host: ProfileNotificationHost
+  notices: Array<{ text: string; style?: string }>
+  patches: Array<Partial<SessionState>>
+} {
+  const notices: Array<{ text: string; style?: string }> = []
+  const patches: Array<Partial<SessionState>> = []
+  let current = state
+  let id = 100
+  const host: ProfileNotificationHost = {
+    get state() { return current },
+    set(patch) { patches.push(patch); current = { ...current, ...patch } },
+    addNotice(text, style) { notices.push({ text, ...(style === undefined ? {} : { style }) }) },
+    append() { /* not needed here */ },
+    nextItemId: () => id++,
+    request: async () => ({}),
+  }
+  return { host, notices, patches }
+}
+
+function flatLines(lines: Array<{ spans: Array<{ text: string }> }>): string {
+  return lines.map(line => line.spans.map(span => span.text).join('')).join('\n')
+}
+
+describe('profile resolution (capability first, never the name alone)', () => {
+  it('resolves Flare from an advertised flare/* method', () => {
+    expect(resolveProfile({ bridgeMethods: ['session/cancel', 'flare/btw'] }).id).toBe('flare')
+    expect(resolveProfile({ bridgeMethods: ['flare/allow-session'] }).id).toBe('flare')
+  })
+
+  it('resolves Flare from an enabled Flare profile row', () => {
+    const rows = [row('session-title', '@deepseek-ai/dsh-session-title'), row('flare-agent', 'dsh-flare/agent')]
+    expect(resolveProfile({ bridgeMethods: ['session/cancel'], rows }).id).toBe('flare')
+    // A disabled Flare row is not a Flare profile.
+    const off = [row('flare-agent', 'dsh-flare/agent', true)]
+    expect(resolveProfile({ bridgeMethods: ['session/cancel'], rows: off }).id).toBe('dst')
+  })
+
+  it('resolves DST when the capabilities and rows say so, even for a profile named flare', () => {
+    // The name alone never wins once capabilities or rows are known.
+    expect(resolveProfile({ bridgeMethods: ['session/cancel'], profile: 'flare' }).id).toBe('dst')
+    expect(resolveProfile({ bridgeMethods: [], rows: [], profile: 'flare' }).id).toBe('dst')
+    expect(resolveProfile({ bridgeMethods: ['session/cancel'], rows: [row('x', 'y')], profile: 'flare' }).id).toBe('dst')
+  })
+
+  it('falls back to the profile name only when nothing else is known', () => {
+    expect(resolveProfile({ profile: 'flare' }).id).toBe('flare')
+    expect(resolveProfile({ profile: 'dst' }).id).toBe('dst')
+    expect(resolveProfile({ profile: 'freehand' }).id).toBe('dst')
+    expect(resolveProfile().id).toBe('dst')
+  })
+})
+
+describe('dst profile: no Flare surface', () => {
+  it('owns no commands or shortcut overrides, so /btw never appears', () => {
+    expect(dstProfile.id).toBe('dst')
+    expect(dstProfile.commands).toBeUndefined()
+    expect(dstProfile.shortcutOverrides).toBeUndefined()
+    expect(menuMatches('/b', undefined, dstProfile.commands).map(command => command.name)).not.toContain('/btw')
+    expect(menuMatches('/btw', undefined, dstProfile.commands)).toEqual([])
+    const names = shownCommands(undefined, dstProfile.commands, ['session/cancel', 'preset/list']).map(c => c.name)
+    expect(names).not.toContain('/btw')
+  })
+
+  it('shows the core placeholder and core shortcut wording, never a /btw hint', () => {
+    const shortcuts = profileShortcuts(dstProfile.shortcutOverrides, dstProfile.extraShortcuts)
+    const esc = shortcuts.find(([key]) => key === 'esc')
+    expect(esc).toEqual(['esc', 'stop the model'])
+    expect(shortcuts.some(([, what]) => what.includes('/btw'))).toBe(false)
+    expect(dstProfile.chrome?.busyPlaceholder).toBeUndefined()
+    // The core falls back to its own neutral placeholder when the profile has no hook.
+    const coreDefault = "Steer the active turn"
+    expect(srcOf('ui/App.tsx')).toContain(coreDefault)
+  })
+
+  it('offers no Allow for session approval choice and customizes nothing', () => {
+    expect(dstProfile.approval).toBeUndefined()
+    const approval = { id: 'a1', toolName: 'flare_shell', resolve: () => {} }
+    expect(dstProfile.approval?.customizeApproval?.(approval, stateWith({ bridgeMethods: ['flare/allow-session'] }))).toBeUndefined()
+  })
+
+  it('has no lane tools, no worker failure predicate and no /btw activity state', () => {
+    expect(dstProfile.tools?.isLaneTool?.('scout')).toBeUndefined()
+    expect(dstProfile.tools?.isToolResultFailure).toBeUndefined()
+    expect(dstProfile.items).toBeUndefined()
+    expect(dstProfile.isActivityAnimating).toBeUndefined()
+    const state = stateWith({
+      items: [{ id: 1, kind: 'btw', btwId: 'b1', question: 'q', status: 'running', steps: ['read a'], startedAt: 0 }],
+      status: 'running', inFlight: true,
+    })
+    expect(dstProfile.chrome?.activityStatus?.(state, undefined, 1000)).toBeUndefined()
+    expect(dstProfile.handleCommand?.('/btw', '/btw q', 'q', {} as never)).toBeUndefined()
+  })
+
+  it('keeps DSH-base tool argument summaries (web_search, subagent, todo_write)', () => {
+    expect(dstProfile.tools?.toolArgSummary?.('web_search', { query: 'flare mDNS' })).toBe('flare mDNS')
+    expect(dstProfile.tools?.toolArgSummary?.('web_fetch', { url: 'http://x/y' })).toBe('http://x/y')
+    expect(dstProfile.tools?.toolArgSummary?.('firecrawl_scrape', { url: 'http://a/b' })).toBe('http://a/b')
+    expect(dstProfile.tools?.toolArgSummary?.('todo_write', { todos: [1, 2, 3] })).toBe('3 items')
+    expect(dstProfile.tools?.toolArgSummary?.('subagent', { agent: 'explorer', task: 'find x' })).toBe('explorer · find x')
+  })
+
+  it('a plain DST bridge advertises no flare/* method and no Flare notification', () => {
+    const capabilities = bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true, flare: false,
+    })
+    expect(capabilities.methods.filter(method => method.startsWith('flare/'))).toEqual([])
+    expect(capabilities.notifications).toEqual(['dsh-tui/stream'])
+  })
+})
+
+describe('flare profile: full parity for a profile that mounts dsh-flare', () => {
+  const flareCaps = ['session/cancel', 'flare/btw', 'flare/btw-cancel', 'flare/allow-session']
+
+  it('owns /btw in the command list, the menu and /help', () => {
+    expect(flareProfile.id).toBe('flare')
+    expect(flareProfile.commands?.map(command => command.name)).toContain('/btw')
+    expect(menuMatches('/bt', undefined, flareProfile.commands, flareCaps).map(c => c.name)).toContain('/btw')
+    const menu = flatLines(menuLines('/btw', PALETTE, 100, 0, undefined, flareProfile.commands, flareCaps))
+    expect(menu).toContain('/btw')
+    const help = helpCommandLines(
+      100, undefined, flareProfile.commands, flareCaps,
+      profileShortcuts(flareProfile.shortcutOverrides, flareProfile.extraShortcuts),
+    ).map(spans => spans.map(span => span.text).join('')).join('\n')
+    expect(help).toContain('/btw')
+    expect(help).toContain('stop the model or /btw')
+  })
+
+  it('upgrades the esc shortcut wording while the core keeps its neutral one', () => {
+    expect(SHORTCUTS.find(([key]) => key === 'esc')).toEqual(['esc', 'stop the model'])
+    const shortcuts = profileShortcuts(flareProfile.shortcutOverrides, flareProfile.extraShortcuts)
+    expect(shortcuts.find(([key]) => key === 'esc')).toEqual(['esc', 'stop the model or /btw'])
+  })
+
+  it('advertises /btw in the busy placeholder only while a turn runs', () => {
+    const busy = flareProfile.chrome?.busyPlaceholder?.(stateWith({ status: 'running', inFlight: true }))
+    expect(busy).toBeDefined()
+    expect(busy).toContain('/btw')
+    expect(flareProfile.chrome?.busyPlaceholder?.(stateWith())).toBeUndefined()
+  })
+
+  it('offers Allow for session for a flare worker approval when the bridge supports it', () => {
+    const state = stateWith({ bridgeMethods: flareCaps })
+    const shell = { id: 'a1', toolName: 'flare_shell', reason: 'low score', resolve: () => {} }
+    const view = flareProfile.approval?.customizeApproval?.(shell, state)
+    expect(view?.title).toBe('flare worker shell command')
+    expect(view?.extraChoices?.map(row => row.label)).toContain('Allow for session')
+    expect(view?.extraChoices?.map(row => row.value)).toContain('allowed-session')
+    const file = flareProfile.approval?.customizeApproval?.({ ...shell, toolName: 'flare_file_op' }, state)
+    expect(file?.title).toBe('flare worker file operation')
+    // Without the capability the extra choice is not offered.
+    const noCap = flareProfile.approval?.customizeApproval?.(shell, stateWith({ bridgeMethods: ['session/cancel'] }))
+    expect(noCap?.extraChoices).toBeUndefined()
+    // A plain DSH tool name is left to the core modal untouched.
+    expect(flareProfile.approval?.customizeApproval?.({ ...shell, toolName: 'bash' }, state)).toBeUndefined()
+  })
+
+  it('animates and reports the activity line while a /btw card runs and is idle otherwise', () => {
+    const btwItem: SessionState['items'][number] = {
+      id: 1, kind: 'btw', btwId: 'b1', question: 'why?', status: 'running', steps: ['read src/a.ts'], startedAt: 0,
+    }
+    const running = stateWith({ items: [btwItem] })
+    expect(flareProfile.isActivityAnimating?.(running)).toBe(true)
+    expect(flareProfile.isActivityAnimating?.(stateWith())).toBe(false)
+    const status = flareProfile.chrome?.activityStatus?.(running, undefined, 5000)
+    expect(status?.doing).toBe('btw · read src/a.ts')
+    expect(status?.parts?.[status.parts.length - 1]).toBe('esc to cancel')
+    // A cancelling card still animates and says so.
+    const cancelling = stateWith({ items: [{ ...btwItem, status: 'cancelling' }] })
+    expect(flareProfile.isActivityAnimating?.(cancelling)).toBe(true)
+    const cancellingStatus = flareProfile.chrome?.activityStatus?.(cancelling, undefined, 5000)
+    expect(cancellingStatus?.parts?.[cancellingStatus.parts.length - 1]).toBe('cancelling')
+  })
+
+  it('treats scout/audit/modify as lane tools with worker arg summaries and failure envelopes', () => {
+    expect(flareProfile.tools?.isLaneTool?.('scout')).toBe(true)
+    expect(flareProfile.tools?.isLaneTool?.('audit')).toBe(true)
+    expect(flareProfile.tools?.isLaneTool?.('modify')).toBe(true)
+    expect(flareProfile.tools?.isLaneTool?.('web_search')).toBeFalsy()
+    expect(flareProfile.tools?.toolArgSummary?.('scout', { question: 'Where is x?' })).toBe('Where is x?')
+    expect(flareProfile.tools?.toolArgSummary?.('modify', { task: 'Fix it' })).toBe('Fix it')
+    expect(flareProfile.tools?.isToolResultFailure?.('scout', 'success: false\nSummary: boom')).toBe(true)
+    expect(flareProfile.tools?.isToolResultFailure?.('scout', 'success: true\nSummary: ok')).toBe(false)
+    expect(flareProfile.tools?.isToolResultFailure?.('web_search', 'anything')).toBe(false)
+    const diff = flareProfile.tools?.extraDiffCounts?.(
+      'modify',
+      'success: true\nSummary: done\n\nChanged files (1, +3 -2): src/a.ts (+3 -2)',
+    )
+    expect(diff).toEqual({ added: 3, removed: 2 })
+  })
+
+  it('handles its own progress notifications and ignores everything else', () => {
+    const state = stateWith({ sessionId: 's' })
+    const { host, patches, notices } = fakeHost(state)
+    expect(flareProfile.onNotification?.('dsh-tui/worker-progress', {
+      sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'src/a.ts',
+    }, host)).toBe(true)
+    expect(patches.length).toBeGreaterThan(0)
+    expect(flareProfile.onNotification?.('dsh-tui/trunk-progress', { sessionId: 's', type: 'start' }, host)).toBe(true)
+    // A batch notice lands in the transcript as a notice through the host.
+    expect(flareProfile.onNotification?.('dsh-tui/worker-progress', {
+      sessionId: 's', callId: '', kind: 'modify', phase: 'notice', message: 'modify batch settled', level: 'warn',
+    }, host)).toBe(true)
+    expect(notices.some(notice => notice.text.includes('modify batch settled'))).toBe(true)
+    // Another profile's or the core's notifications are left alone.
+    expect(flareProfile.onNotification?.('dsh-tui/stream', { sessionId: 's' }, host)).toBe(false)
+    expect(flareProfile.onNotification?.('session.event', {}, host)).toBe(false)
+  })
+
+  it('a Flare bridge advertises the flare/* verbs and both Flare notification streams', () => {
+    const capabilities = bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true, flare: true,
+    })
+    expect(capabilities.methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/btw', 'flare/btw-cancel']))
+    expect(capabilities.notifications).toEqual(['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'])
+  })
+
+  it('offers /preset only when the bridge advertises preset/list', () => {
+    const withPresets = shownCommands(undefined, dstProfile.commands, ['preset/list']).map(c => c.name)
+    const withoutPresets = shownCommands(undefined, dstProfile.commands, ['session/cancel']).map(c => c.name)
+    expect(withPresets).toContain('/preset')
+    expect(withoutPresets).not.toContain('/preset')
+    // Unknown capabilities hide nothing.
+    expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toContain('/preset')
+  })
+})
+
+/** Strip block and line comments, so the isolation scan reads code rather than prose. */
+function codeOnly(source: string): string {
+  const withoutBlocks = source.replace(/\/\*[\s\S]*?\*\//g, '')
+  return withoutBlocks
+    .split('\n')
+    .map(line => line.replace(/(^|[^:])\/\/.*$/, '$1'))
+    .join('\n')
+}
+
+function srcOf(relative: string): string {
+  return readFileSync(fileURLToPath(new URL(`../src/${relative}`, import.meta.url)), 'utf8')
+}
+
+describe('core isolation: the core never knows Flare', () => {
+  const CORE_FILES = [
+    'ui/App.tsx',
+    'ui/chrome.ts',
+    'ui/lines.ts',
+    'ui/controller.ts',
+    'core/commands.ts',
+    'core/tools.ts',
+  ]
+
+  it('imports nothing from src/profiles/flare/ in the core renderer, controller or command/tool modules', () => {
+    for (const file of CORE_FILES) {
+      const source = readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8')
+      const imports = source.split('\n').filter(line => /^\s*(import|export)\b/.test(line) || line.includes('from \''))
+      for (const line of imports) {
+        expect(line, `${file} must not import the Flare profile`).not.toMatch(/profiles\/flare/)
+      }
+      expect(codeOnly(source), `${file} must not reference the Flare profile module`).not.toMatch(/profiles\/flare/)
+    }
+  })
+
+  it('hardcodes no Flare tool names, /btw command, or flare/* method checks', () => {
+    const forbidden = [
+      /\bscout\b/, /\baudit\b/, /\bmodify\b/, /flare_shell/, /flare_file_op/, /\/btw\b/, /flare\//,
+      /flareProfile/, /flareWorkerResult/, /FLARE_WORKER_TOOLS/,
+    ]
+    for (const file of CORE_FILES) {
+      const code = codeOnly(srcOf(file))
+      for (const pattern of forbidden) {
+        expect(code, `${file} must not hardcode ${String(pattern)}`).not.toMatch(pattern)
+      }
+    }
+  })
+
+  it('reaches profile behaviour only through the ProfileExtension hooks', () => {
+    const app = srcOf('ui/App.tsx')
+    const chrome = srcOf('ui/chrome.ts')
+    const lines = srcOf('ui/lines.ts')
+    const controller = srcOf('ui/controller.ts')
+    for (const hook of ['isActivityAnimating', 'onEscape', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand']) {
+      expect(app, `App must go through profile.${hook}`).toContain(hook)
+    }
+    expect(chrome).toContain('activityStatus')
+    expect(lines).toContain('renderCustomItem')
+    expect(lines).toContain('renderToolLane')
+    expect(lines).toContain('renderToolResult')
+    expect(controller).toContain('resolveProfile')
+    expect(controller).toContain('profile.onNotification')
+  })
+
+  it('keeps the profile seam types free of runtime imports', () => {
+    const types = srcOf('profiles/types.ts')
+    for (const line of types.split('\n')) {
+      if (/^\s*import\b/.test(line)) expect(line.trimStart()).toMatch(/^import type /)
+    }
+  })
+})
+
+/** Compile-time guard: both profiles satisfy the seam. */
+const _profiles: ProfileExtension[] = [flareProfile, dstProfile]
+void _profiles

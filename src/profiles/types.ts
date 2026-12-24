@@ -1,0 +1,131 @@
+/**
+ * The profile seam: everything a profile (DST or Flare) contributes to the TUI core.
+ *
+ * The core (`src/ui/`, `src/core/`, `src/bridge/`) knows nothing about Flare tool
+ * names, `/btw`, worker lanes or `flare/*` RPC methods: those live in a profile
+ * module under `src/profiles/<id>/` and reach the core through this interface.
+ * Every hook is optional — a profile that contributes nothing (the plain DST
+ * profile) is a valid extension with just an id.
+ *
+ * Types only: importing this file pulls in no runtime code.
+ */
+import type { CommandSpec } from '../core/commands.js'
+import type { PickerRow } from '../ui/chrome.js'
+import type { Item, PendingApproval, SessionController, SessionState, WorkerProgress } from '../ui/controller.js'
+import type { ClickTarget, FoldOverrides, LogContext, RenderedLine, Span } from '../ui/lines.js'
+
+/** Notice styles the core accepts for transcript notices. */
+export type NoticeStyle = 'dim' | 'warn' | 'err'
+
+export type ToolCallItem = Extract<Item, { kind: 'tool-call' }>
+export type ToolResultItem = Extract<Item, { kind: 'tool-result' }>
+
+/** One tool call with its optional result and live progress, as the renderer sees it. */
+export interface ToolEntry {
+  call: ToolCallItem
+  result?: ToolResultItem
+  progress?: WorkerProgress
+}
+
+/** Rendering context shared by the transcript renderers (the core's `LogContext`). */
+export type ToolRenderContext = LogContext
+export type ItemRenderContext = LogContext
+
+/**
+ * The core surface a profile's notification handler may use. The controller owns
+ * session state; a profile never touches it directly.
+ */
+export interface ProfileNotificationHost {
+  /** Live session state (read-only use). */
+  readonly state: SessionState
+  /** Replace part of the session state (the controller notifies its subscribers). */
+  set(patch: Partial<SessionState>): void
+  /** Add a transcript notice. */
+  addNotice(text: string, style?: NoticeStyle): void
+  /** Append a transcript item. */
+  append(item: Item): void
+  /** Allocate the next transcript item id. */
+  nextItemId(): number
+  /** Bridge RPC against the current connection. */
+  request(method: string, params?: unknown): Promise<unknown>
+}
+
+/** What the activity line should show for this profile's own state. */
+export interface ActivityStatus {
+  /** The "what is it doing" phrase (shimmered by the core). */
+  doing: string
+  /** Trailing clock/keys, e.g. `['12s', 'esc to cancel']`. */
+  parts?: string[]
+}
+
+/** Extra approval-modal content a profile contributes for one pending request. */
+export interface ApprovalCustomization {
+  /** Replacement title (e.g. `flare worker shell command`); the core adds `Allow …?`. */
+  title?: string
+  /** Replacement subtitle (defaults to the request's reason). */
+  subtitle?: string
+  /** Extra choices appended after `Allow once` and before `Reject`. */
+  extraChoices?: PickerRow[]
+}
+
+/**
+ * A profile's contribution to the TUI. All hooks are optional; the core falls back
+ * to its own generic behaviour when a hook is absent or returns `undefined`/`false`.
+ */
+export interface ProfileExtension {
+  /** Stable profile id: `'flare'` or `'dst'`. */
+  readonly id: string
+  /** Extra profile-owned slash commands (local kind). */
+  readonly commands?: readonly CommandSpec[]
+  /** Replacements for the core shortcut grid entries, keyed by the key label. */
+  readonly shortcutOverrides?: Readonly<Record<string, string>>
+  /** Extra shortcut rows appended to the core grid. */
+  readonly extraShortcuts?: ReadonlyArray<[string, string]>
+  readonly chrome?: {
+    /** Input placeholder while a turn runs (core default: `'Steer the active turn'`). */
+    busyPlaceholder?(state: SessionState): string | undefined
+    /** Activity-line phrase for this profile's own busy state (e.g. a `/btw` card). */
+    activityStatus?(state: SessionState, runningTool: ToolCallItem | undefined, nowMs: number): ActivityStatus | undefined
+    /** Extra footer spans (badges) drawn after the target badge. */
+    footerBadges?(state: SessionState, width: number): Span[]
+  }
+  readonly approval?: {
+    /** Customize the approval modal for one pending request. */
+    customizeApproval?(approval: PendingApproval, state: SessionState): ApprovalCustomization | undefined
+    /**
+     * Handle a profile-specific approval choice (e.g. `allowed-session`).
+     * Return true when the choice was consumed.
+     */
+    handleApprovalChoice?(value: string, controller: SessionController): Promise<boolean> | boolean
+  }
+  readonly tools?: {
+    /** Whether calls to this tool render as a profile lane (instead of a tool card). */
+    isLaneTool?(name: string): boolean
+    /** Argument summary override for a tool name, given the parsed arguments. */
+    toolArgSummary?(name: string, args: Record<string, unknown>): string | undefined
+    /** Whether a successful tool result should be treated as a failure. */
+    isToolResultFailure?(name: string, output: string): boolean
+    /** Extra added/removed line counts for a tool result (beyond its file diffs). */
+    extraDiffCounts?(name: string, output: string): { added: number; removed: number } | undefined
+    /** Replacement status text for a tool result (e.g. `worker failed`). */
+    statusText?(result: ToolResultItem): string | undefined
+    /** Render a lane tool call (header + rows); `undefined` falls back to the core card. */
+    renderToolLane?(entry: ToolEntry, ctx: ToolRenderContext, folds: FoldOverrides): RenderedLine[] | undefined
+    /** Render a finished tool result's body in a tool group; `undefined` falls back to raw output. */
+    renderToolResult?(entry: ToolEntry, ctx: ToolRenderContext, open: boolean, target: ClickTarget): RenderedLine[] | undefined
+  }
+  readonly items?: {
+    /** Whether this item can still change in place (inline mode keeps it out of `<Static>`). */
+    isLiveItem?(item: Item): boolean
+    /** Render a profile-owned transcript item; `undefined` falls back to the core renderer. */
+    renderCustomItem?(item: Item, ctx: ItemRenderContext): RenderedLine[] | undefined
+  }
+  /** Handle a profile-owned slash command (`name` includes the leading `/`). */
+  handleCommand?(name: string, raw: string, args: string, controller: SessionController): Promise<boolean> | boolean
+  /** Handle Esc; return true when the profile consumed it (e.g. cancelled a `/btw`). */
+  onEscape?(state: SessionState, controller: SessionController): Promise<boolean> | boolean
+  /** Whether the activity animation must run even though no main turn is busy. */
+  isActivityAnimating?(state: SessionState): boolean
+  /** Handle a bridge notification; return true when the profile consumed it. */
+  onNotification?(method: string, params: Record<string, any>, host: ProfileNotificationHost): boolean
+}

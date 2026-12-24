@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { isNativeCommand, menuMatches, parseSlash, resolveCommand, shownCommands } from '../src/core/commands.js'
+import { commandGroups, isNativeCommand, menuMatches, parseSlash, resolveCommand, shownCommands, type CommandSpec } from '../src/core/commands.js'
+
+const BTW: CommandSpec = { name: '/btw', about: 'side question', group: 'Conversation', kind: 'local' }
 
 describe('slash commands', () => {
   it('parses a command and its arguments', () => {
@@ -43,5 +45,32 @@ describe('slash commands', () => {
     expect(menuMatches('/pl').map(command => command.name)).toContain('/plan')
     expect(shownCommands(available).filter(command => command.kind === 'native').map(command => command.name)).toEqual(['/compact', '/permission'])
     expect(shownCommands(available).some(command => command.name === '/sessions')).toBe(true)
+  })
+  it('knows no profile-owned commands of its own', () => {
+    // `/btw` belongs to the Flare profile now: the core only sees it through `extraCommands`.
+    expect(resolveCommand('/btw')).toBeUndefined()
+    expect(shownCommands().some(command => command.name === '/btw')).toBe(false)
+    expect(menuMatches('/bt').map(command => command.name)).toEqual([])
+  })
+  it('threads a profile\'s own commands through resolve, shown, menu and help groups', () => {
+    expect(resolveCommand('/btw', [BTW])?.name).toBe('/btw')
+    expect(shownCommands(undefined, [BTW]).some(command => command.name === '/btw')).toBe(true)
+    expect(menuMatches('/bt', undefined, [BTW]).map(command => command.name)).toEqual(['/btw'])
+    // An extra command joins the group it names, so `/help` shows it under Conversation.
+    const conversation = commandGroups([BTW]).find(group => group.group === 'Conversation')
+    expect(conversation?.commands.map(command => command.name)).toEqual(['/copy', '/thinking', '/btw'])
+    // Unknown group: appended as its own section.
+    const extra: CommandSpec = { name: '/servers', about: 'pick a server', group: 'Servers', kind: 'local' }
+    expect(commandGroups([extra]).at(-1)).toEqual({ group: 'Servers', commands: [extra] })
+  })
+  it('gates /preset on the preset/list capability when capabilities are known', () => {
+    const withPresets = shownCommands(undefined, undefined, ['preset/list']).map(command => command.name)
+    const withoutPresets = shownCommands(undefined, undefined, ['session/list']).map(command => command.name)
+    expect(withPresets).toContain('/preset')
+    expect(withoutPresets).not.toContain('/preset')
+    expect(menuMatches('/pre', undefined, undefined, ['session/list'])).toEqual([])
+    expect(menuMatches('/pre', undefined, undefined, ['preset/list']).map(command => command.name)).toEqual(['/preset'])
+    // Unknown capabilities (undefined) never hide anything.
+    expect(shownCommands().map(command => command.name)).toContain('/preset')
   })
 })

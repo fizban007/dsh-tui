@@ -1,0 +1,154 @@
+/**
+ * The Flare profile: everything the TUI adds for a profile that mounts
+ * `dsh-flare` — `/btw`, Esc-cancelling a side question, worker lanes,
+ * `Allow for session` approvals, worker progress and trunk drafts.
+ *
+ * The core knows none of this: it resolves the active profile through
+ * `resolveProfile()` and calls these hooks.
+ */
+import type { SessionState } from '../../ui/controller.js'
+import { duration } from '../../ui/lines.js'
+import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
+import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
+import { applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, grantFlareSession } from './state.js'
+import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './tools.js'
+
+function busyState(state: SessionState): boolean {
+  return state.inFlight || state.status === 'running'
+}
+
+function runningBtw(state: SessionState): Extract<SessionState['items'][number], { kind: 'btw' }> | undefined {
+  return [...state.items].reverse().find(
+    (item): item is Extract<SessionState['items'][number], { kind: 'btw' }> =>
+      item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'),
+  )
+}
+
+const FLARE_APPROVAL_TITLES: Record<string, string> = {
+  flare_shell: 'flare worker shell command',
+  flare_file_op: 'flare worker file operation',
+}
+
+function flareApprovalTitle(toolName: string): string | undefined {
+  return FLARE_APPROVAL_TITLES[toolName]
+}
+
+export const flareProfile: ProfileExtension = {
+  id: 'flare',
+  commands: [
+    { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
+  ],
+  shortcutOverrides: {
+    esc: 'stop the model or /btw',
+  },
+  chrome: {
+    busyPlaceholder: state => (busyState(state) ? 'Steer the active turn · /btw for a side question' : undefined),
+    activityStatus(state, runningTool, nowMs): ActivityStatus | undefined {
+      const mainBusy = busyState(state)
+      const worker = runningTool === undefined ? undefined : state.workerProgress?.[runningTool.callId]
+      if (mainBusy && worker !== undefined) {
+        const verb = worker.kind === 'scout'
+          ? 'Scouting'
+          : worker.kind === 'audit'
+            ? 'Auditing'
+            : worker.kind === 'modify' ? 'Modifying' : 'Working'
+        // The lane already lists the worker's tool calls, so the activity line shows
+        // what the worker is thinking instead: its `**Title**` line or the first line
+        // of its live reasoning, falling back to the newest rolled tool call.
+        const thinking = workerThinkingTitle(worker.reasoning)
+        const rows = workerActivityRows(worker)
+        const label = thinking.length > 0 ? thinking : rows[rows.length - 1]?.text
+        return { doing: label === undefined || label.length === 0 ? verb : `${verb} · ${label}` }
+      }
+      const btw = runningBtw(state)
+      if (!mainBusy && btw !== undefined) {
+        const last = btw.steps[btw.steps.length - 1]
+        return {
+          doing: last === undefined ? 'btw' : `btw · ${last}`,
+          parts: [
+            duration(Math.max(0, (nowMs - btw.startedAt) / 1000)),
+            btw.status === 'cancelling' ? 'cancelling' : 'esc to cancel',
+          ],
+        }
+      }
+      return undefined
+    },
+  },
+  approval: {
+    customizeApproval(approval, state): ApprovalCustomization | undefined {
+      const title = flareApprovalTitle(approval.toolName)
+      if (title === undefined) return undefined
+      return {
+        title,
+        ...(state.bridgeMethods.includes('flare/allow-session')
+          ? { extraChoices: [{ label: 'Allow for session', value: 'allowed-session' }] }
+          : {}),
+      }
+    },
+    async handleApprovalChoice(value, controller): Promise<boolean> {
+      if (value !== 'allowed-session') return false
+      const pending = controller.getSnapshot().pendingApproval
+      if (pending === undefined) return true
+      if (!controller.getSnapshot().bridgeMethods.includes('flare/allow-session')) {
+        controller.answerApproval('allowed-once', pending.id)
+        return true
+      }
+      // Grant first, then answer exactly the request the modal was showing: another
+      // request may have arrived, or this one may have been answered, while the grant
+      // was in flight.
+      await grantFlareSession(controller.profileHost)
+      controller.answerApproval('allowed-once', pending.id)
+      return true
+    },
+  },
+  tools: {
+    isLaneTool: name => FLARE_WORKER_TOOLS.has(name),
+    toolArgSummary: (name, args) => flareToolArgSummary(name, args),
+    isToolResultFailure: (name, output) => flareWorkerResult(name, output)?.success === false,
+    extraDiffCounts(name, output) {
+      const flare = flareWorkerResult(name, output)
+      return flare === undefined ? undefined : { added: flare.added, removed: flare.removed }
+    },
+    statusText(result: ToolResultItem): string | undefined {
+      const flare = flareWorkerResult(result.name, result.output)
+      return flare === undefined ? undefined : statusTextFor(result, flare)
+    },
+    renderToolLane: (entry: ToolEntry, ctx, folds) => workerLaneLines(entry, ctx, folds),
+    renderToolResult(entry, ctx, _open, target) {
+      const result = entry.result
+      if (result === undefined) return undefined
+      const flare = flareWorkerResult(entry.call.name, result.output)
+      if (flare === undefined) return undefined
+      const failed = result.status === 'error' || flare.success === false
+      return flareResultLines(flare, ctx.width, failed, target)
+    },
+  },
+  items: {
+    isLiveItem: item => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'),
+    renderCustomItem(item, ctx) {
+      if (item.kind !== 'btw') return undefined
+      return btwLines(item, ctx.width)
+    },
+  },
+  handleCommand(name, _raw, args, controller) {
+    if (name !== '/btw') return false
+    void askBtw(controller.profileHost, args)
+    return true
+  },
+  async onEscape(state, controller) {
+    if (runningBtw(state) === undefined) return false
+    return await cancelBtw(controller.profileHost)
+  },
+  isActivityAnimating: state => runningBtw(state) !== undefined,
+  onNotification(method, params, host) {
+    if (method === 'dsh-tui/worker-progress') {
+      applyWorkerProgress(host, params)
+      return true
+    }
+    if (method === 'dsh-tui/trunk-progress') {
+      applyTrunkProgress(host, params)
+      return true
+    }
+    return false
+  },
+}

@@ -33,12 +33,14 @@ Options:
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
   --resume [id]         resume a session by id; with no id, open the resume picker
+  -V, --version         print the version
+  --help                show this help
+
+Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
   --no-agents-md        skip repository AGENTS.md in the flare prompt (flare-agent.loadAgentsMd)
   --progress-updates    keep flare-agent's "Progress updates" prompt block (the flare profile turns it off)
   --url <url>           flare server endpoint (llm-flare.baseURL; no user:pass@)
-  -V, --version         print the version
-  --help                show this help
 
 Config overrides are written into the temporary overlay patch, which is applied last,
 and only for profile rows the target profile actually mounts (the rest are reported as

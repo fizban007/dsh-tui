@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activityLines, footerLine, helpCommandLines, helpGridLines, menuLines, pickerLines, SHORTCUTS, statusInfoLines,
-  type Picker,
+  activityLines, footerLine, helpCommandLines, helpGridLines, menuLines, pickerLines, profileShortcuts, SHORTCUTS,
+  statusInfoLines, type Picker,
 } from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { SessionState } from '../src/ui/controller.js'
@@ -100,7 +100,7 @@ describe('menu (freehand _menu)', () => {
   it('pages long matches with "N of M · ↑↓ for more"', () => {
     const lines = menuLines('/', p, 100, 0)
     expect(lines.length).toBeGreaterThan(8)
-    expect(text(lines).at(-1)).toBe('   1 of 21 · ↑↓ for more')
+    expect(text(lines).at(-1)).toBe('   1 of 20 · ↑↓ for more')
   })
   it('shows inside matches after starts-with matches', () => {
     expect(text(menuLines('/del', p, 100, 0))[0]).toContain('/model')
@@ -115,6 +115,20 @@ describe('menu (freehand _menu)', () => {
     expect(help).toContain('/compact')
     expect(help).toContain('/sessions')
   })
+  it('shows a profile\'s own commands and gates /preset on the capability', () => {
+    const btw = { name: '/btw', about: 'side question', group: 'Conversation', kind: 'local' as const }
+    expect(text(menuLines('/bt', p, 100, 0, undefined, [btw])).join('\n')).toContain('/btw')
+    expect(menuLines('/bt', p, 100, 0)).toEqual([])
+    // No `preset/list` capability: `/preset` is hidden from the menu and /help.
+    expect(menuLines('/pre', p, 100, 0, undefined, undefined, ['session/list'])).toEqual([])
+    const help = helpCommandLines(100, undefined, [btw], ['session/list'])
+      .map(spans => spans.map(span => span.text).join('')).join('\n')
+    expect(help).toContain('/btw')
+    expect(help).not.toContain('/preset')
+    const withCapability = helpCommandLines(100, undefined, undefined, ['preset/list'])
+      .map(spans => spans.map(span => span.text).join('')).join('\n')
+    expect(withCapability).toContain('/preset')
+  })
 })
 
 describe('shortcut grid (freehand _help)', () => {
@@ -128,6 +142,16 @@ describe('shortcut grid (freehand _help)', () => {
     expect(text(last.lines).join('\n')).toContain('ctrl+d')
     expect(text(last.lines).join('\n')).toContain('quit')
     expect(text(last.lines).at(-1)).toContain('↑↓ more · esc close')
+  })
+  it('keeps the core esc wording and lets a profile replace or extend the grid', () => {
+    expect(SHORTCUTS.find(([key]) => key === 'esc')?.[1]).toBe('stop the model')
+    const flare = profileShortcuts({ esc: 'stop the model or /btw' }, [['ctrl+b', 'btw']])
+    expect(flare.find(([key]) => key === 'esc')?.[1]).toBe('stop the model or /btw')
+    expect(flare.at(-1)).toEqual(['ctrl+b', 'btw'])
+    // Every other row is the core grid unchanged.
+    expect(flare.filter(([key]) => key !== 'esc').slice(0, -1)).toEqual(SHORTCUTS.filter(([key]) => key !== 'esc'))
+    // Without a profile the grid is the core one.
+    expect(profileShortcuts()).toEqual(SHORTCUTS)
   })
 })
 

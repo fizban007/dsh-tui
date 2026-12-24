@@ -1,5 +1,5 @@
 /** Convert persisted dsh session events into transcript items for resume replay. */
-import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks } from './tools.js'
+import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
 import { reasoningTitle } from '../ui/lines.js'
 import type { Item } from '../ui/controller.js'
 
@@ -43,7 +43,21 @@ function record(value: unknown): Record<string, any> | undefined {
 
 interface TurnDraft { items: Item[]; startTime?: number }
 
-export function replayEvents(events: unknown[], nextId: () => number, maxTurns: number = Number.POSITIVE_INFINITY): ReplayResult {
+/**
+ * Whether a tool result that the harness reported as successful is really a failure.
+ *
+ * The core has no idea which tool names belong to a profile's own tools (Flare's
+ * scout/audit/modify workers report `success: false` inside a text envelope): the
+ * active profile answers through `ProfileExtension.tools.isToolResultFailure`.
+ */
+export type ToolResultFailure = (name: string, output: string) => boolean
+
+export function replayEvents(
+  events: unknown[],
+  nextId: () => number,
+  maxTurns: number = Number.POSITIVE_INFINITY,
+  isToolResultFailure?: ToolResultFailure,
+): ReplayResult {
   const turns: TurnDraft[] = []
   let current: TurnDraft | undefined
   let explicitTitle: string | undefined
@@ -153,8 +167,8 @@ export function replayEvents(events: unknown[], nextId: () => number, maxTurns: 
           }
         }
         const output = cleanToolOutput(textFromBlocks(message.content))
-        const flare = flareWorkerResult(name, output)
-        const failed = data.error !== undefined || message.isError === true || (flare !== undefined && !flare.success)
+        const failed = data.error !== undefined || message.isError === true
+          || isToolResultFailure?.(name, output) === true
         const diffs = diffsFromMeta(data.meta)
         const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
         turn.items.push({

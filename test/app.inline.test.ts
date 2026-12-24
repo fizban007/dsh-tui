@@ -4,6 +4,7 @@ import { render } from 'ink'
 import { describe, expect, it } from 'vitest'
 import { App } from '../src/ui/App.js'
 import type { SessionController, SessionState } from '../src/ui/controller.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
 class Capture extends Writable {
@@ -169,7 +170,9 @@ describe('inline mode (audit B8)', () => {
       { id: 1, kind: 'user', text: 'q' },
       { id: 2, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"where"}', startedAt: 0 },
     ]
+    // Worker lanes belong to the Flare profile, so this state resolves it.
     const { controller, set } = fakeController(baseState(items, {
+      profileExtension: flareProfile,
       workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 2, steps: ['round 2', 'read a.ts'], roll: [{ kind: 'step', text: 'read a.ts', tool: 'read', args: 'a.ts' }] } },
     }))
     const { app, stdout } = mountInline(controller)
@@ -180,7 +183,7 @@ describe('inline mode (audit B8)', () => {
       ...items,
       { id: 3, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: 'success: true\nSummary: it lives in src/a.ts' },
       { id: 4, kind: 'assistant', text: 'done' },
-    ], { status: 'idle', inFlight: false }))
+    ], { status: 'idle', inFlight: false, profileExtension: flareProfile }))
     await tick()
     app.unmount()
     await tick()
@@ -192,10 +195,11 @@ describe('inline mode (audit B8)', () => {
   })
 
   it('commits a /btw card only once it has settled', async () => {
+    // A `/btw` card is a profile-owned item: the Flare profile renders it.
     const { controller, set } = fakeController(baseState([
       { id: 1, kind: 'user', text: 'q' },
       { id: 2, kind: 'btw', btwId: 'btw-1', question: 'where is it?', status: 'running', steps: ['read src/a.ts:1-2'], startedAt: 0 },
-    ]))
+    ], { profileExtension: flareProfile }))
     const { app, stdout } = mountInline(controller)
     await tick()
     // Nothing of the running card has been committed to the scrollback yet.
@@ -205,7 +209,7 @@ describe('inline mode (audit B8)', () => {
     set(baseState([
       { id: 1, kind: 'user', text: 'q' },
       { id: 2, kind: 'btw', btwId: 'btw-1', question: 'where is it?', status: 'done', steps: [], startedAt: 0, output: 'success: true\nSummary: urgent-answer-7f3a' },
-    ], { status: 'idle', inFlight: false }))
+    ], { status: 'idle', inFlight: false, profileExtension: flareProfile }))
     await tick()
     app.unmount()
     await tick()
@@ -478,5 +482,62 @@ describe('inline mode (audit B8)', () => {
     await tick()
     // The live frame painted at exit does carry the provisional tail.
     expect(stdout.text()).toContain('still writing')
+  })
+})
+
+describe('profile-owned commands (Phase 2 seam)', () => {
+  const flare = (seen: Array<[string, string, string]>): unknown => ({
+    id: 'flare',
+    commands: [{ name: '/btw', about: 'side question', group: 'Conversation', kind: 'local' }],
+    handleCommand: (name: string, raw: string, args: string): boolean => {
+      seen.push([name, raw, args])
+      return true
+    },
+  })
+
+  it('dispatches a profile command through the active profile', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: Array<[string, string, string]> = []
+    ;(controller as unknown as { profile?: unknown }).profile = flare(seen)
+    const stdin = fakeStdin()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: new Capture() as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('/btw why?')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    // The core no longer knows `/btw`: the resolved profile handled the command.
+    expect(seen).toEqual([['/btw', '/btw why?', 'why?']])
+  })
+
+  it('offers a profile command in the slash menu while the token is unfinished', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: Array<[string, string, string]> = []
+    ;(controller as unknown as { profile?: unknown }).profile = flare(seen)
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('/bt')
+    await tick()
+    app.unmount()
+    await tick()
+    // The menu frame painted at unmount carries the profile's own command.
+    expect(stdout.text()).toContain('/btw')
+    expect(stdout.text()).toContain('side question')
   })
 })

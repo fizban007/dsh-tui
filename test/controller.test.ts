@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
+import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
 import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
 import type { Connection } from '../src/dsh/connection.js'
 
@@ -22,7 +24,11 @@ function fakeConnection(handlers: Record<string, (params: any) => unknown> = {})
   const connection = {
     target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: { API_KEY: 'sk-secret-12345678' } },
     route: { provider: 'flare', model: 'local-model' },
-    capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog'] } },
+    // A Flare-profile bridge: the advertised `flare/*` verb is what resolves the Flare
+    // profile extension (`src/profiles/resolve.ts`), and the worker/trunk progress
+    // notifications below are handled by that profile. `flare/btw-cancel` and
+    // `flare/allow-session` stay unadvertised so the fallback paths remain covered.
+    capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'flare/btw'] } },
     serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
     overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'], overridden: [], ignoredOverrides: [] },
     stderrLines,
@@ -522,7 +528,7 @@ describe('SessionController', () => {
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
     const first = request('approval/request', { sessionId, callId: 'a', toolName: 'flare_shell' })
-    const granting = controller.approveForSession()
+    const granting = flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller)
     // A different request shows up while the session grant is in flight.
     const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell' })
     expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'a' })
@@ -633,7 +639,7 @@ describe('SessionController', () => {
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw')
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
-    const pending = controller.askBtw('where is the parser?')
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
     const started = controller.getSnapshot().items.find(item => item.kind === 'btw')
     expect(started).toMatchObject({ kind: 'btw', question: 'where is the parser?', status: 'running', steps: [] })
     if (started?.kind !== 'btw') throw new Error('missing btw item')
@@ -657,9 +663,9 @@ describe('SessionController', () => {
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
-    expect(await controller.cancelBtw()).toBe(false)
-    const pending = controller.askBtw('where is the parser?')
-    expect(await controller.cancelBtw()).toBe(true)
+    expect(await cancelBtw(controller.profileHost)).toBe(false)
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
+    expect(await cancelBtw(controller.profileHost)).toBe(true)
     expect(calls).toContainEqual(['flare/btw-cancel', { sessionId }])
     const cancelled = controller.getSnapshot().items.find(item => item.kind === 'btw')
     expect(cancelled).toMatchObject({ kind: 'btw', status: 'cancelled' })
@@ -677,8 +683,8 @@ describe('SessionController', () => {
     const { connection, calls } = fakeConnection({ 'flare/btw': () => btwResult })
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw')
     const controller = new SessionController(connection)
-    const pending = controller.askBtw('where is the parser?')
-    expect(await controller.cancelBtw()).toBe(false)
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
+    expect(await cancelBtw(controller.profileHost)).toBe(false)
     expect(calls.some(([method]) => method === 'flare/btw-cancel')).toBe(false)
     expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('btw cancel needs'))).toBe(true)
     resolveBtw({ output: 'success: true\nSummary: ok' })
@@ -694,8 +700,8 @@ describe('SessionController', () => {
     })
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
     const controller = new SessionController(connection)
-    const pending = controller.askBtw('where is the parser?')
-    expect(await controller.cancelBtw()).toBe(false)
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
+    expect(await cancelBtw(controller.profileHost)).toBe(false)
     expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'running' })
     expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('btw cancel failed'))).toBe(true)
     // The worker was never stopped, so its answer still lands on the card.
@@ -713,8 +719,8 @@ describe('SessionController', () => {
     })
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
     const controller = new SessionController(connection)
-    const pending = controller.askBtw('where is the parser?')
-    expect(await controller.cancelBtw()).toBe(false)
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
+    expect(await cancelBtw(controller.profileHost)).toBe(false)
     expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'running' })
     expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('nothing was running'))).toBe(true)
     resolveBtw({ output: 'success: true\nSummary: finished first' })
@@ -733,8 +739,8 @@ describe('SessionController', () => {
     })
     ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
     const controller = new SessionController(connection)
-    const pending = controller.askBtw('where is the parser?')
-    const cancelling = controller.cancelBtw()
+    const pending = askBtw(controller.profileHost, 'where is the parser?')
+    const cancelling = cancelBtw(controller.profileHost)
     // The card is pending, not cancelled: the worker is still running.
     expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'cancelling' })
     resolveBtw({ output: 'success: true\nSummary: answered before the cancel landed' })
@@ -753,7 +759,7 @@ describe('SessionController', () => {
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
     const pending = request('approval/request', { toolName: 'flare_shell', reason: 'low SystemOne score' })
-    await controller.approveForSession()
+    await flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller)
     await expect(pending).resolves.toEqual({ outcome: 'allowed-once' })
     expect(calls).toContainEqual(['flare/allow-session', { sessionId }])
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()

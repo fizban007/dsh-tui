@@ -1,20 +1,36 @@
 /** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
-import { COMMAND_GROUPS, commandAvailable, menuMatches } from '../core/commands.js'
+import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
 import {
-  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, workerThinkingTitle, wrapParagraphs,
+  cellWidth, duration, fitText, kfmt, padText, profileOf, reasoningTitle, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
 import type { Item, SessionState } from './controller.js'
+import type { ProfileExtension } from '../profiles/types.js'
 
+/** The core shortcut grid. A profile may replace entries (`shortcutOverrides`) or add rows. */
 export const SHORTCUTS: Array<[string, string]> = [
   ['/', 'commands'], ['@', 'mention a file'], ['!', 'shell command'],
   ['enter', 'send'], ['alt+enter', 'new line'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
   ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
-  ['esc', 'stop the model or /btw'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
+  ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
   ['ctrl+v', 'paste an image'], ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
   ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'], ['ctrl+d', 'quit'],
 ]
+
+/**
+ * The shortcut grid for one profile: the core entries with the profile's replacements
+ * applied by key label (`shortcutOverrides`), then any extra rows it adds.
+ */
+export function profileShortcuts(
+  overrides?: Readonly<Record<string, string>>,
+  extra?: ReadonlyArray<[string, string]>,
+): Array<[string, string]> {
+  return [
+    ...SHORTCUTS.map(([key, what]): [string, string] => [key, overrides?.[key] ?? what]),
+    ...(extra === undefined ? [] : extra.map(([key, what]): [string, string] => [key, what])),
+  ]
+}
 
 export const PICKER_ROWS = 10
 export const PICKER_SHORT = 6
@@ -37,34 +53,35 @@ function runningTool(state: SessionState): Extract<Item, { kind: 'tool-call' }> 
 }
 
 /** "While the model works": the blinking dot, shimmering what-it-is-doing, the clock/tokens/esc tail, running $ line. */
-export function activityLines(state: SessionState, p: Palette, width: number, nowMs: number): RenderedLine[] {
-  const btw = [...state.items].reverse().find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'))
+export function activityLines(
+  state: SessionState,
+  p: Palette,
+  width: number,
+  nowMs: number,
+  profile?: ProfileExtension,
+): RenderedLine[] {
+  const activeProfile = profile ?? profileOf(state)
   const mainBusy = busyState(state)
-  if (!mainBusy && btw === undefined) return []
+  const tool = mainBusy ? runningTool(state) : undefined
+  // A profile may have its own busy state (e.g. a side question running while the main
+  // turn is idle) and its own phrase for what the model is doing.
+  const status = activeProfile.chrome?.activityStatus?.(state, tool, nowMs)
+  if (!mainBusy && status === undefined) return []
   const now = nowMs / 1000
   const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
-  const tool = mainBusy ? runningTool(state) : undefined
-  const worker = tool === undefined ? undefined : state.workerProgress?.[tool.callId]
   const liveReasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
   const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
   const liveTitle = liveReasoning.length > 0 && liveText.length === 0 ? reasoningTitle(liveReasoning).title : ''
-  let doing = 'Thinking'
-  if (!mainBusy && btw !== undefined) {
-    const last = btw.steps[btw.steps.length - 1]
-    doing = last === undefined ? 'btw' : `btw · ${last}`
-  } else if (state.stopping) doing = 'Stopping'
-  else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
-  else if (worker !== undefined) {
-    const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    // The lane already lists the worker's tool calls, so this line shows what the
-    // worker is thinking instead: its `**Title**` line or the first line of its live
-    // reasoning, falling back to the newest rolled tool call when it is not thinking.
-    const thinking = workerThinkingTitle(worker.reasoning)
-    const rows = workerActivityRows(worker)
-    const label = thinking.length > 0 ? thinking : rows[rows.length - 1]?.text
-    doing = label === undefined || label.length === 0 ? verb : `${verb} · ${label}`
-  } else if (liveTitle.length > 0) doing = liveTitle
-  else if (liveText.length > 0) doing = 'Writing'
+  // The core ladder, with the profile's own phrase taking the running-tool step's place.
+  let doing: string | undefined = mainBusy ? undefined : status?.doing
+  if (doing === undefined) {
+    if (state.stopping) doing = 'Stopping'
+    else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
+    else if (mainBusy && status !== undefined && status.doing.length > 0) doing = status.doing
+    else if (liveTitle.length > 0) doing = liveTitle
+    else if (liveText.length > 0) doing = 'Writing'
+    else doing = 'Thinking'
+  }
   const parts: string[] = []
   if (mainBusy) {
     if (state.runStartedAt !== undefined) parts.push(duration(Math.max(0, (nowMs - state.runStartedAt) / 1000)))
@@ -72,9 +89,8 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
     const tokens = Math.round((state.draft === undefined ? state.streamChars : draftChars) / 4)
     if (tokens > 0) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
     if (!state.stopping) parts.push('esc to interrupt')
-  } else if (btw !== undefined) {
-    parts.push(duration(Math.max(0, (nowMs - btw.startedAt) / 1000)))
-    parts.push(btw.status === 'cancelling' ? 'cancelling' : 'esc to cancel')
+  } else if (status?.parts !== undefined) {
+    parts.push(...status.parts)
   }
   while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
   const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''
@@ -218,8 +234,16 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
 }
 
 /** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */
-export function menuLines(input: string, p: Palette, width: number, index: number, available?: ReadonlySet<string>): RenderedLine[] {
-  const matches = menuMatches(input, available)
+export function menuLines(
+  input: string,
+  p: Palette,
+  width: number,
+  index: number,
+  available?: ReadonlySet<string>,
+  extraCommands?: readonly CommandSpec[],
+  capabilities?: readonly string[],
+): RenderedLine[] {
+  const matches = menuMatches(input, available, extraCommands, capabilities)
   if (matches.length === 0) return []
   const start = Math.max(0, Math.min(index - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
   const rows = matches.slice(start, start + MENU_ROWS)
@@ -241,16 +265,23 @@ export function menuLines(input: string, p: Palette, width: number, index: numbe
 }
 
 /** The `?` overlay: shortcuts in as many columns as fit, paged when taller than the footer allows. */
-export function helpGridLines(p: Palette, width: number, rows: number, page: number, busy: boolean): { lines: RenderedLine[]; page: number; pages: number } {
-  const keyW = Math.max(...SHORTCUTS.map(([key]) => cellWidth(key))) + 1
-  const whatW = Math.max(...SHORTCUTS.map(([, what]) => cellWidth(what))) + 1
+export function helpGridLines(
+  p: Palette,
+  width: number,
+  rows: number,
+  page: number,
+  busy: boolean,
+  shortcuts: ReadonlyArray<[string, string]> = SHORTCUTS,
+): { lines: RenderedLine[]; page: number; pages: number } {
+  const keyW = Math.max(...shortcuts.map(([key]) => cellWidth(key))) + 1
+  const whatW = Math.max(...shortcuts.map(([, what]) => cellWidth(what))) + 1
   const cols = Math.max(1, Math.min(3, Math.floor((width - 1) / (2 + keyW + whatW))))
-  const rowCount = Math.ceil(SHORTCUTS.length / cols)
+  const rowCount = Math.ceil(shortcuts.length / cols)
   const grid: Span[][] = []
   for (let r = 0; r < rowCount; r++) {
     const spans: Span[] = []
     for (let c = 0; c < cols; c++) {
-      const entry = SHORTCUTS[c * rowCount + r]
+      const entry = shortcuts[c * rowCount + r]
       if (entry === undefined) continue
       spans.push({ text: `  ${padText(entry[0], keyW)}`, color: 'accent' })
       spans.push({ text: padText(entry[1], whatW), dim: true })
@@ -374,19 +405,25 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
 }
 
 /** /help: the commands by what they are for, then the keys in as many columns as the width takes. */
-export function helpCommandLines(width: number, available?: ReadonlySet<string>): Span[][] {
+export function helpCommandLines(
+  width: number,
+  available?: ReadonlySet<string>,
+  extraCommands?: readonly CommandSpec[],
+  capabilities?: readonly string[],
+  shortcuts: ReadonlyArray<[string, string]> = SHORTCUTS,
+): Span[][] {
   const room = width - 4
   const out: Span[][] = []
   let firstGroup = true
-  COMMAND_GROUPS.forEach((group) => {
-    const commands = group.commands.filter(command => commandAvailable(command, available))
+  commandGroups(extraCommands).forEach((group) => {
+    const commands = group.commands.filter(command => commandAvailable(command, available, capabilities))
     if (commands.length === 0) return
     if (!firstGroup) out.push([])
     firstGroup = false
     out.push([{ text: group.group, bold: true }])
     for (const command of commands) out.push([{ text: `  ${command.name}`, color: 'accent' }, { text: '  ' }, { text: command.about, dim: true }])
   })
-  const keys: Array<[string, string]> = [...SHORTCUTS, ['\\ enter', 'new line'], ['?', 'these keys']]
+  const keys: Array<[string, string]> = [...shortcuts, ['\\ enter', 'new line'], ['?', 'these keys']]
   const keyW = Math.max(...keys.map(([key]) => cellWidth(key)))
   const whatW = Math.max(...keys.map(([, what]) => cellWidth(what)))
   const cols = Math.max(1, Math.min(3, Math.floor((room + 2) / (keyW + whatW + 4))))

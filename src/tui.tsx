@@ -59,6 +59,16 @@ export async function runTui(options: TuiOptions): Promise<number> {
       controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
     }
   }
+  // Config overrides only apply to rows the composed profile actually mounts: a flag
+  // naming a row this target does not have (say `--url` on a profile without `llm-flare`)
+  // is ignored rather than written as a stray row, so say so once instead of staying silent.
+  const ignoredOverrides = connection.overlaySummary?.ignoredOverrides ?? []
+  if (ignoredOverrides.length > 0) {
+    controller.addNotice(
+      `ignored config override${ignoredOverrides.length === 1 ? '' : 's'} for profile ${options.target.profile} (no such row): ${ignoredOverrides.join(', ')}`,
+      'warn',
+    )
+  }
   const programStatus = new ProgramStatusReporter({
     enabled: process.stdout.isTTY === true && process.env.DSH_TUI_PROGRAM_STATUS !== '0',
     write: sequence => { process.stdout.write(sequence) },

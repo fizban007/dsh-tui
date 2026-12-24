@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { replayEvents } from '../src/core/replay.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
 
 function counter(): () => number {
   let id = 1
@@ -37,15 +38,25 @@ describe('session replay', () => {
     expect(replayed.items[7]).toMatchObject({ kind: 'turn-end', outcome: 'interrupted', durationMs: 500 })
   })
 
-  it('replays flare worker failures as failed tool results', () => {
-    const replayed = replayEvents([
+  it('replays profile-declared tool failures as failed tool results', () => {
+    // The core has no idea which tool names belong to a profile's own tools: the
+    // active profile's `tools.isToolResultFailure` decides, exactly as it does live.
+    const events = [
       { type: 'tool/call', time: 10, data: { callId: 's1', name: 'scout', arguments: '{"question":"q"}' } },
       { type: 'tool/result', time: 20, data: { message: { toolCallId: 's1', content: [{ type: 'text', text: 'success: false\nSummary: nope' }] } } },
       { type: 'tool/call', time: 30, data: { callId: 's2', name: 'scout', arguments: '{"question":"q2"}' } },
       { type: 'tool/result', time: 40, data: { message: { toolCallId: 's2', content: [{ type: 'text', text: 'success: true\nSummary: found it' }] } } },
-    ], counter())
-    expect(replayed.items.filter(item => item.kind === 'tool-result')).toMatchObject([
+    ]
+    const flare = replayEvents(events, counter(), Number.POSITIVE_INFINITY,
+      (name, output) => flareProfile.tools?.isToolResultFailure?.(name, output) === true)
+    expect(flare.items.filter(item => item.kind === 'tool-result')).toMatchObject([
       { name: 'scout', status: 'error' },
+      { name: 'scout', status: 'ok' },
+    ])
+    // Without a profile (the plain DST core) the same envelope is an ordinary result.
+    const plain = replayEvents(events, counter())
+    expect(plain.items.filter(item => item.kind === 'tool-result')).toMatchObject([
+      { name: 'scout', status: 'ok' },
       { name: 'scout', status: 'ok' },
     ])
   })

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { cleanToolOutput, diffCounts, diffLines, diffsFromMeta, flareWorkerResult, parseArgs, toolArgSummary } from '../src/core/tools.js'
+import { cleanToolOutput, diffCounts, diffLines, diffsFromMeta, parseArgs, toolArgSummary } from '../src/core/tools.js'
+import { flareToolArgSummary, flareWorkerResult } from '../src/profiles/flare/tools.js'
 
 describe('tool argument summaries', () => {
   it('summarizes known tools by their salient argument', () => {
@@ -7,9 +8,15 @@ describe('tool argument summaries', () => {
     expect(toolArgSummary('read', '{"file_path":"/tmp/a.txt","limit":5}')).toBe('/tmp/a.txt')
     expect(toolArgSummary('grep', '{"pattern":"foo","path":"src"}')).toBe('foo in src')
     expect(toolArgSummary('unknown_tool', '{"thing":"value"}')).toBe('thing: value')
-    expect(toolArgSummary('scout', '{"question":"where is x?"}')).toBe('where is x?')
-    expect(toolArgSummary('audit', '{"question":"check y"}')).toBe('check y')
-    expect(toolArgSummary('modify', '{"task":"fix z"}')).toBe('fix z')
+    // Flare's worker tools are summarized by the Flare profile's hook, not the core.
+    expect(toolArgSummary('scout', '{"question":"where is x?"}')).toBe('question: where is x?')
+  })
+  it('lets a profile summarize its own tool names', () => {
+    expect(toolArgSummary('scout', '{"question":"where is x?"}', 90, flareToolArgSummary)).toBe('where is x?')
+    expect(toolArgSummary('audit', '{"question":"check y"}', 90, flareToolArgSummary)).toBe('check y')
+    expect(toolArgSummary('modify', '{"task":"fix z"}', 90, flareToolArgSummary)).toBe('fix z')
+    // A name the hook does not own still falls back to the first string argument.
+    expect(toolArgSummary('unknown_tool', '{"thing":"value"}', 90, flareToolArgSummary)).toBe('thing: value')
   })
   it('falls back to raw text when arguments are not JSON', () => {
     expect(parseArgs('not json')).toBeUndefined()

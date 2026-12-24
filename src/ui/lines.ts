@@ -1,9 +1,27 @@
 /** Freehand's log grammar, ported from freehand/ui.py: thread, banded user turns, cards, diffs, receipts. */
-import { diffCounts, diffLines, flareWorkerResult, parseArgs, toolArgSummary, type FileDiff, type FlareWorkerResult } from '../core/tools.js'
+import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
 import {
   BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState, WorkerActivity, WorkerProgress } from './controller.js'
+import type { Item, SessionState, WorkerProgress } from './controller.js'
+import type { ProfileExtension, ToolEntry } from '../profiles/types.js'
+import { resolveProfile } from '../profiles/resolve.js'
+
+/**
+ * A profile's argument-summary hook, as `headerSpans` consumes it: given a tool name
+ * and its parsed arguments, the one-line summary the profile wants shown (or
+ * `undefined` to keep the core's own formatting).
+ */
+export type ArgSummaryHook = (name: string, args: Record<string, unknown>) => string | undefined
+
+/**
+ * The profile extension a render belongs to: the session's resolved profile when the
+ * controller set one, else the fallback resolution from the session's profile name
+ * (unit tests and stubs build bare states).
+ */
+export function profileOf(state: SessionState): ProfileExtension {
+  return state.profileExtension ?? resolveProfile({ profile: state.profile })
+}
 
 export interface Span {
   text: string
@@ -77,7 +95,7 @@ function sameStyle(a: Span, b: Span): boolean {
   return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic && a.underline === b.underline && a.inverse === b.inverse
 }
 
-function mergeSpans(spans: Span[]): Span[] {
+export function mergeSpans(spans: Span[]): Span[] {
   const out: Span[] = []
   for (const span of spans) {
     if (span.text.length === 0) continue
@@ -119,9 +137,17 @@ export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
   return out
 }
 
-function plain(spans: Span[]): string {
+export function plain(spans: Span[]): string {
   return spans.map(span => span.text).join('')
 }
+
+/** Fit a rendered row to the terminal width, so it can never wrap into a second line. */
+export function clampRow(spans: Span[], width: number): Span[] {
+  const text = plain(spans)
+  if (cellWidth(text) <= width) return spans
+  return [{ text: fitText(text, Math.max(4, width)) }]
+}
+
 
 /** Body beside *mark* on its first line and *rest* on the others (freehand's gutter); body wraps inside. */
 export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[]): RenderedLine[] {
@@ -493,9 +519,6 @@ const KINDS: Record<string, [string, string, string, string]> = {
   edit: ['Editing', 'Edited', 'file', 'files'],
   write: ['Writing', 'Wrote', 'file', 'files'],
   run: ['Running', 'Ran', 'shell command', 'shell commands'],
-  scout: ['Scouting', 'Scouted', 'question', 'questions'],
-  audit: ['Auditing', 'Audited', 'question', 'questions'],
-  modify: ['Modifying', 'Modified', 'task', 'tasks'],
   tool: ['Calling', 'Called', 'tool', 'tools'],
 }
 const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
@@ -543,9 +566,7 @@ const TOOL_KINDS: Record<string, string> = {
   ls: 'list', list: 'list', list_dir: 'list',
   edit: 'edit', apply_patch: 'edit', multi_edit: 'edit',
   write: 'write',
-  scout: 'scout', audit: 'audit', modify: 'modify',
 }
-const FLARE_WORKER_TOOLS = new Set(['scout', 'audit', 'modify'])
 
 /** Classify a non-bash tool call into the same summary vocabulary as shell commands. */
 export function toolKind(name: string): string { return TOOL_KINDS[name] ?? 'tool' }
@@ -562,6 +583,8 @@ export interface LogContext {
   thinking: 'titles' | 'full' | 'off'
   expanded: boolean
   palette: Palette
+  /** The active profile extension: owns lanes, custom items and tool summaries. */
+  profile?: ProfileExtension
 }
 
 function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: Palette): RenderedLine[] {
@@ -601,14 +624,14 @@ function bashArgs(call: Extract<Item, { kind: 'tool-call' }>): string {
   return typeof command === 'string' ? command : call.args
 }
 
-function statusText(result: Extract<Item, { kind: 'tool-result' }>): string {
+export function statusText(result: Extract<Item, { kind: 'tool-result' }>): string {
   const time = result.durationMs === undefined ? '' : `${(result.durationMs / 1000).toFixed(1)}s`
   if (result.status === 'ok') return time
   const why = result.errorText ?? 'failed'
   return time.length > 0 ? `${why} · ${time}` : why
 }
 
-function headerSpans(name: string, argsJson: string, width: number, meta?: Span[]): Span[] {
+export function headerSpans(name: string, argsJson: string, width: number, meta?: Span[], argSummary?: ArgSummaryHook): Span[] {
   const edge = Math.min(width, 110) - 1
   const metaWidth = meta === undefined ? 0 : cellWidth(plain(meta))
   const room = edge - 4 - (metaWidth > 0 ? metaWidth + 2 : 0)
@@ -622,12 +645,13 @@ function headerSpans(name: string, argsJson: string, width: number, meta?: Span[
     const textRoom = room - 2 - cellWidth(plain(notes))
     parts = [{ text: '$ ', color: 'shell' }, { text: fitText(lines[0] ?? '', Math.max(textRoom, 12)) }, ...notes]
   } else {
+    const parsed = parseArgs(argsJson)
+    // A profile may know what a tool's arguments mean (a worker's mission, a search
+    // query); the core falls back to the raw arguments when it does not.
+    const summary = parsed === undefined ? undefined : argSummary?.(name, parsed)
     let argsText: string
-    if (FLARE_WORKER_TOOLS.has(name)) {
-      const mission = toolArgSummary(name, argsJson, 400)
-      argsText = mission.length > 0 ? mission : argsJson
-    } else {
-      const parsed = parseArgs(argsJson)
+    if (summary !== undefined && summary.length > 0) argsText = summary
+    else {
       try { argsText = parsed === undefined ? argsJson : JSON.stringify(parsed) } catch { argsText = argsJson }
     }
     parts = [{ text: name, bold: true }, { text: `(${fitText(argsText, Math.max(room - name.length - 2, 12))})` }]
@@ -638,7 +662,7 @@ function headerSpans(name: string, argsJson: string, width: number, meta?: Span[
   return spans
 }
 
-function diffViewLines(files: FileDiff[], width: number, expanded: boolean): RenderedLine[] {
+export function diffViewLines(files: FileDiff[], width: number, expanded: boolean): RenderedLine[] {
   const out: RenderedLine[] = []
   for (const file of files) {
     const diff = diffLines(file.oldText, file.newText)
@@ -664,7 +688,7 @@ function diffViewLines(files: FileDiff[], width: number, expanded: boolean): Ren
   return out
 }
 
-function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): RenderedLine[] {
+export function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): RenderedLine[] {
   const out: RenderedLine[] = []
   for (const raw of diff.split('\n')) {
     const add = raw.startsWith('+') && !raw.startsWith('+++')
@@ -697,112 +721,29 @@ function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): Re
   return out
 }
 
-interface FlareResultStyle {
-  /** Gutter printed on every row (worker lanes indent by a branch, `/btw` cards by a pipe). */
-  indent?: string
-  /** Dim the body (worker lanes) or print it in the terminal's normal color (`/btw` cards). */
-  dim?: boolean
-}
-
-function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget, style: FlareResultStyle = {}): RenderedLine[] {
-  const indent = style.indent ?? INDENT
-  const dim = style.dim ?? true
-  const quiet: { dim?: boolean } = dim ? { dim: true } : {}
-  const out: RenderedLine[] = []
-  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), ...(target === undefined ? {} : { click: target }) }) }
-  const bodyWidth = Math.max(10, width - cellWidth(indent))
-  for (const line of markdownLines(flare.summary, bodyWidth)) {
-    const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
-    push([{ text: indent, color: 'rule' }, ...styled])
-  }
-  if (flare.pins.length > 0 || flare.droppedPins > 0) {
-    const dropped = flare.droppedPins > 0 ? `, ${flare.droppedPins} dropped` : ''
-    push([{ text: indent, color: 'rule' }, { text: `Pins (${flare.pins.length}${dropped})`, bold: true, ...quiet }])
-    for (const pin of flare.pins) {
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: pin.header, color: 'accent', ...quiet }])
-      for (const row of wrapSpans([{ text: pin.snippet, ...quiet }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
-      }
-    }
-  }
-  if (flare.imagePins.length > 0) {
-    push([{ text: indent, color: 'rule' }, { text: `Image pins (${flare.imagePins.length})`, bold: true, ...quiet }])
-    for (const image of flare.imagePins) {
-      for (const row of wrapSpans([{ text: image, ...quiet }], Math.max(8, bodyWidth - 2))) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans])
-      }
-    }
-  }
-  if (flare.files.length > 0) {
-    const names = flare.files.map(file => file.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Changed files (${flare.files.length}, +${flare.added} −${flare.removed}): ${names}`, bold: true, ...quiet }])
-  }
-  if (flare.conflicts.length > 0) {
-    const names = flare.conflicts.map(conflict => conflict.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Conflicts (${flare.conflicts.length}): ${names}`, bold: true, color: 'err' }])
-    for (const conflict of flare.conflicts) {
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}`, color: 'err' }])
-      if (conflict.candidates.length > 0) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
-      }
-    }
-  }
-  // Conflicts owned by another modify worker in the batch: this worker's own change
-  // applied, so the lane is not failed — but the conflicted file and its owner are
-  // named here (the batch notice carries the same attribution in the transcript).
-  if (flare.siblingConflicts.length > 0) {
-    const names = flare.siblingConflicts.map(conflict => conflict.path).join(', ')
-    push([{ text: indent, color: 'rule' }, { text: `Sibling conflicts (${flare.siblingConflicts.length}): ${names}`, bold: true, color: 'warn' }])
-    for (const conflict of flare.siblingConflicts) {
-      const owner = conflict.owner === undefined ? '' : ` (owner: ${conflict.owner})`
-      push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `${conflict.path} — ${conflict.reason}${owner}`, color: 'warn' }])
-      if (conflict.candidates.length > 0) {
-        push([{ text: indent, color: 'rule' }, { text: '  ' }, { text: `candidates: ${conflict.candidates.join(', ')}`, ...quiet }])
-      }
-    }
-  }
-  if (flare.diff !== undefined) {
-    out.push(...unifiedDiffLines(flare.diff, width, target))
-  } else if (flare.noChanges) {
-    push([{ text: indent, color: 'rule' }, { text: 'No repository changes', ...quiet }])
-  }
-  return out
-}
-
-function statusTextFor(result: Extract<Item, { kind: 'tool-result' }>, flare: FlareWorkerResult | undefined): string {
-  if (result.status === 'ok' && flare?.success === false) {
-    return flare.conflicts.length > 0 ? 'merge conflicts' : 'worker failed'
-  }
-  return statusText(result)
-}
-
-type ToolEntry = { call: Extract<Item, { kind: 'tool-call' }>; result?: Extract<Item, { kind: 'tool-result' }>; progress?: WorkerProgress }
-
 function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
-  const { width } = ctx
+  const { width, profile } = ctx
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const running = entries.some(entry => entry.result === undefined)
-  const flareResults = new Map<ToolEntry, FlareWorkerResult | undefined>()
-  for (const entry of entries) {
-    if (entry.result !== undefined) flareResults.set(entry, flareWorkerResult(entry.call.name, entry.result.output))
-  }
   const entryFailed = (entry: ToolEntry): boolean => {
     const result = entry.result
     if (result === undefined) return false
-    return result.status === 'error' || flareResults.get(entry)?.success === false
+    return result.status === 'error' || profile?.tools?.isToolResultFailure?.(entry.call.name, result.output) === true
   }
+  /** A finished result's status text: the profile may relabel it (`worker failed`). */
+  const statusFor = (result: Extract<Item, { kind: 'tool-result' }>): string =>
+    profile?.tools?.statusText?.(result) ?? statusText(result)
   const failed = entries.filter(entryFailed)
   const out: RenderedLine[] = []
   if (open) {
     entries.forEach((entry, index) => {
       if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
       const result = entry.result
-      const flare = flareResults.get(entry)
       const bad = entryFailed(entry)
       const meta: Span[] = result === undefined
         ? [{ text: 'running', color: 'accent' }]
-        : [{ text: statusTextFor(result, flare), ...(bad ? { color: 'err' } : { dim: true }) }]
-      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
+        : [{ text: statusFor(result), ...(bad ? { color: 'err' } : { dim: true }) }]
+      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)] })
       if (shell) {
         const lines = bashArgs(entry.call).trim().split('\n')
         for (const extra of lines.slice(1)) {
@@ -818,12 +759,17 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         }
         return
       }
-      if (!shell && flare !== undefined) {
-        out.push(...flareResultLines(flare, width, bad, target))
-        if (result.diffs !== undefined) {
-          for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+      if (!shell) {
+        // A profile may format a finished result itself (a worker's summary, pins and
+        // diff); the core keeps its raw-output card when the hook declines.
+        const rendered = profile?.tools?.renderToolResult?.(entry, ctx, open, target)
+        if (rendered !== undefined) {
+          out.push(...rendered)
+          if (result.diffs !== undefined) {
+            for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+          }
+          return
         }
-        return
       }
       const body = result.output.replace(/\n+$/, '')
       const bodyLines = body.length === 0 ? (shell ? ['(no output)'] : []) : body.split('\n')
@@ -857,10 +803,13 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         added += counts.added
         removed += counts.removed
       }
-      const flare = flareResults.get(entry)
-      if (flare !== undefined) {
-        added += flare.added
-        removed += flare.removed
+      const result = entry.result
+      if (result !== undefined) {
+        const extra = profile?.tools?.extraDiffCounts?.(entry.call.name, result.output)
+        if (extra !== undefined) {
+          added += extra.added
+          removed += extra.removed
+        }
       }
     }
     if (added > 0) summary.push({ text: ` +${added}`, color: 'ok' })
@@ -870,8 +819,8 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   const FAILED_SHOWN = 3
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
-    const meta: Span[] = [{ text: statusTextFor(result, flareResults.get(entry)), color: 'err' }]
-    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta)] })
+    const meta: Span[] = [{ text: statusFor(result), color: 'err' }]
+    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)] })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
     for (const line of shown) {
@@ -881,206 +830,6 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   }
   if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }] })
   return out.map(line => ({ ...line, click: target }))
-}
-
-/** Tool-call rows shown on a running lane by default — one line per call the worker made. */
-const LANE_ROLL_ROWS = 3
-/** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
-const LANE_ROLL_ROWS_EXPANDED = 10
-/** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
-const ROUND_STEP = /^round \d+$/
-/** The flare worker catalog's tool names: a step starting with one is a tool call. */
-const WORKER_STEP_TOOLS = new Set(['shell', 'read', 'edit', 'write', 'view_image', 'finish'])
-
-/**
- * A rolled step as a tool call, so the lane can render it with the main-thread
- * tool-call format. The controller attaches `tool`/`args` to every `phase: 'tool'`
- * step; a step that only carries text (a `steps`-ring fallback or older bridge data)
- * is recognised by its leading tool name. Nudges and anything else stay text steps.
- */
-function workerStepRow(row: WorkerActivity): WorkerActivity {
-  if (row.kind !== 'step' || row.tool !== undefined) return row
-  const match = /^([A-Za-z_]+)(?:\s+([\s\S]*))?$/.exec(row.text)
-  const tool = match?.[1] ?? ''
-  if (!WORKER_STEP_TOOLS.has(tool)) return row
-  const args = match?.[2]
-  return { ...row, tool, ...(args === undefined || args.length === 0 ? {} : { args }) }
-}
-
-/**
- * The running worker's live tool calls in arrival order: one row per call, newest
- * last. Round counters are bookkeeping (the lane header carries `rN`), shell output
- * belongs to the `output` ring, and loop-guard nudges are not calls — so only
- * steps the worker made with a catalog tool survive. Falls back to the `steps` ring
- * when the server sent no roll.
- */
-export function workerActivityRows(progress: WorkerProgress | undefined): WorkerActivity[] {
-  if (progress === undefined) return []
-  const rows: WorkerActivity[] = progress.roll !== undefined && progress.roll.length > 0
-    ? progress.roll
-    : progress.steps.map((text): WorkerActivity => ({ kind: 'step', text }))
-  return rows
-    .filter(row => row.kind === 'step' && !ROUND_STEP.test(row.text))
-    .map(workerStepRow)
-    .filter(row => row.tool !== undefined)
-}
-
-/**
- * The one-line label for a running worker's live reasoning, used by the activity
- * line: the model's own `**Title**` when it wrote one, otherwise the first line of
- * its thinking. Empty when the worker has reported no reasoning yet.
- */
-export function workerThinkingTitle(reasoning: string | undefined): string {
-  if (reasoning === undefined) return ''
-  const title = reasoningTitle(reasoning).title
-  return title.replace(/\s+/g, ' ').trim()
-}
-
-/** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
-function workerToolDisplayName(tool: string): string {
-  return tool === 'shell' ? 'bash' : toolDisplayName(tool)
-}
-
-/** Fit a rendered row to the terminal width, so a lane row can never wrap into a second line. */
-function clampRow(spans: Span[], width: number): Span[] {
-  const text = plain(spans)
-  if (cellWidth(text) <= width) return spans
-  return [{ text: fitText(text, Math.max(4, width)) }]
-}
-
-/**
- * One rolled tool call as a single line in the main-thread tool-call format: the
- * lane's indent plus the branch arm, then the bold tool name with its fitted
- * argument summary (or the coloured `$ ` prefix the main thread gives bash). The
- * row is clamped to the terminal width, so it is one line at every width.
- */
-function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
-  const gutter = cellWidth(INDENT) + cellWidth(BRANCH)
-  const room = Math.max(8, width - gutter)
-  if (entry.tool !== undefined) {
-    return clampRow([
-      { text: INDENT, color: 'rule' },
-      { text: BRANCH, color: 'rule' },
-      ...headerSpans(workerToolDisplayName(entry.tool), entry.args ?? '', room),
-    ], width)
-  }
-  return clampRow([{ text: INDENT, color: 'rule' }, { text: `↳ ${fitText(entry.text, room)}`, dim: true }], width)
-}
-
-/** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
-const LANE_GUTTER = ' │'
-
-function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
-  const { width } = ctx
-  const call = entry.call
-  const result = entry.result
-  const progress = entry.progress
-  const running = result === undefined
-  const flare = result === undefined ? undefined : flareWorkerResult(call.name, result.output)
-  const failed = result !== undefined && (result.status === 'error' || flare?.success === false)
-  const key = call.callId.length > 0 ? call.callId : `worker-${call.id}`
-  const override = folds.tools?.get(key)
-  const open = override ?? ctx.expanded
-  // A running lane shows its rolling activity until the user clicks it shut; finished
-  // lanes keep the old default (folded, click or ctrl+o to expand).
-  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
-  const out: RenderedLine[] = []
-  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
-  // The header names the round and the newest activity, never a `round N` counter.
-  const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
-  const meta: Span[] = running
-    ? [{
-        text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${newestActivity !== undefined && newestActivity.length > 0 ? ` · ${fitText(newestActivity, 34)}` : ''}`,
-        color: 'accent',
-      }]
-    : [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
-  if (!running && flare !== undefined) {
-    if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
-    if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
-  }
-  push(clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)], width))
-  if (running) {
-    // Clicking a running lane folds the rolling view away entirely (override === false);
-    // otherwise it rolls by default and shows more rows once expanded.
-    if (override === false) return out
-    // Fixed-height window of one row per tool call: the window always occupies its full
-    // row count, padded with empty gutter rows, so a running lane keeps the same height
-    // as calls arrive (the viewport never jumps).
-    const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
-    const shown = workerActivityRows(progress).slice(-rollCount)
-    for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }])
-    for (const row of shown) push(workerActivitySpans(row, width))
-    return out
-  }
-  if (open) {
-    if (flare !== undefined) {
-      out.push(...flareResultLines(flare, width, failed, target))
-      if (result.diffs !== undefined) {
-        for (const line of diffViewLines(result.diffs, width, open)) out.push({ ...line, click: target })
-      }
-    } else {
-      const body = result.output.replace(/\n+$/, '')
-      const bodyLines = body.length === 0 ? [] : body.split('\n')
-      const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
-      for (const line of shown) {
-        push([{ text: ' │    ', color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }])
-      }
-    }
-  } else if (failed) {
-    if (flare !== undefined) {
-      for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {
-        push([{ text: ' │    ', color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))])
-      }
-    } else {
-      const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)
-      for (const line of tail) {
-        push([{ text: ' │    ', color: 'rule' }, { text: fitText(line, Math.max(12, width - 8)), color: 'err', dim: true }])
-      }
-    }
-  }
-  return out
-}
-
-/** The `/btw` card's body gutter: a pipe on every row, so the indented block reads as one column. */
-const BTW_GUTTER = ' │ '
-
-function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
-  const out: RenderedLine[] = []
-  const failed = item.status === 'error'
-  const meta = item.status === 'running'
-    ? 'running'
-    : item.status === 'cancelling'
-      ? 'cancelling'
-      : item.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'done'
-  out.push(...gutter([{ text: ' ◇ ', color: 'accent', bold: true }], [
-    { text: 'btw · ', color: 'accent', bold: true },
-    { text: item.question, bold: true },
-    { text: `  ${meta}`, ...(failed ? { color: 'err' as const } : { dim: true }) },
-  ], width, [{ text: '   ' }]))
-  // The body is the answer the user asked for, so it prints in the normal color —
-  // dim is what made the whole card read like a thinking trace.
-  const bodyMark: Span[] = [{ text: BTW_GUTTER, color: 'rule' }]
-  // Still ours while the cancel is in flight: keep the live steps and shell output.
-  if (item.status === 'running' || item.status === 'cancelling') {
-    for (const step of item.steps.slice(-3)) {
-      out.push(...gutter(bodyMark, [{ text: `↳ ${step}` }], width, bodyMark))
-    }
-    for (const line of (item.shellOutput ?? []).slice(-3)) {
-      out.push(...gutter(bodyMark, [{ text: `$ ${line}`, color: 'code' }], width, bodyMark))
-    }
-    return out
-  }
-  if (item.output !== undefined && item.output.length > 0) {
-    const flare = flareWorkerResult('scout', item.output)
-    if (flare !== undefined) {
-      out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, { indent: BTW_GUTTER, dim: false }))
-    } else {
-      for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : {}) }], Math.max(8, width - cellWidth(BTW_GUTTER)))) {
-        out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...line.spans]) })
-      }
-    }
-  }
-  return out
 }
 
 /** The cursor state a render threads from one item to the next. */
@@ -1145,6 +894,8 @@ export interface LogRenderCache {
    */
   workerProgress: SessionState['workerProgress']
   palette: Palette | undefined
+  /** The profile extension the rows were rendered for (identity check: lanes and item kinds). */
+  profile: ProfileExtension | undefined
   reasoning: ReadonlyMap<number, boolean> | undefined
   tools: ReadonlyMap<string, boolean> | undefined
   turns: ReadonlyMap<number, boolean> | undefined
@@ -1167,6 +918,7 @@ export function createLogRenderCache(): LogRenderCache {
     thinking: 'titles',
     workerProgress: undefined,
     palette: undefined,
+    profile: undefined,
     reasoning: undefined,
     tools: undefined,
     turns: undefined,
@@ -1191,11 +943,13 @@ function renderKeyMatches(
   state: SessionState,
   palette: Palette,
   folds: FoldOverrides,
+  profile: ProfileExtension,
 ): boolean {
   return cache.width === width
     && cache.expanded === expanded
     && cache.thinking === state.thinking
     && cache.palette === palette
+    && cache.profile === profile
     && cache.reasoning === folds.reasoning
     && cache.tools === folds.tools
     && cache.turns === folds.turns
@@ -1229,18 +983,18 @@ function prefixStillValid(
 }
 
 /** The tool-group class an item belongs to, or undefined when it is not a tool item at all. */
-function toolGroupClass(item: Item | undefined): string | undefined {
+function toolGroupClass(item: Item | undefined, profile?: ProfileExtension): string | undefined {
   if (item === undefined) return undefined
   if (item.kind !== 'tool-call' && item.kind !== 'tool-result') return undefined
-  if (FLARE_WORKER_TOOLS.has(item.name)) return 'worker'
+  if (profile?.tools?.isLaneTool?.(item.name) === true) return 'lane'
   return item.name === 'bash' ? 'bash' : 'tool'
 }
 
 /** The first item of the contiguous run of `index`'s tool-group class. */
-function toolGroupStart(items: Item[], index: number): number {
-  const cls = toolGroupClass(items[index])
+function toolGroupStart(items: Item[], index: number, profile?: ProfileExtension): number {
+  const cls = toolGroupClass(items[index], profile)
   let start = index
-  while (start > 0 && toolGroupClass(items[start - 1]) === cls) start -= 1
+  while (start > 0 && toolGroupClass(items[start - 1], profile) === cls) start -= 1
   return start
 }
 
@@ -1256,10 +1010,11 @@ function toolGroupStart(items: Item[], index: number): number {
  *   a group is only final once its own rows stop depending on the transcript;
  * - a trailing tool group that is not closed by a following item: another call of the
  *   same class could still join it and change the group's summary;
- * - a `/btw` card that is still `running` (or `cancelling`): its steps, shell output
- *   and meta keep changing until it settles.
+ * - a profile-owned item that reports itself live (`profile.items.isLiveItem`): its
+ *   steps, output and meta keep changing until it settles.
  */
-export function mutableTailStart(state: SessionState): number {
+export function mutableTailStart(state: SessionState, profile?: ProfileExtension): number {
+  const activeProfile = profile ?? profileOf(state)
   const items = state.items
   const answered = new Set<string>()
   for (const item of items) if (item.kind === 'tool-result') answered.add(item.callId)
@@ -1267,20 +1022,20 @@ export function mutableTailStart(state: SessionState): number {
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]
     if (item === undefined) continue
-    if (item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling')) {
+    if (activeProfile.items?.isLiveItem?.(item) === true) {
       live = Math.min(live, index)
       break
     }
     if (item.kind === 'tool-call' && !answered.has(item.callId)) {
-      live = Math.min(live, toolGroupStart(items, index))
+      live = Math.min(live, toolGroupStart(items, index, activeProfile))
       break
     }
   }
   // A group that reaches the end of the transcript has not been closed off yet: a later
   // call of the same class would join it, changing the group's combined rows.
   const last = items.length - 1
-  if (last >= 0 && toolGroupClass(items[last]) !== undefined) {
-    live = Math.min(live, toolGroupStart(items, last))
+  if (last >= 0 && toolGroupClass(items[last], activeProfile) !== undefined) {
+    live = Math.min(live, toolGroupStart(items, last, activeProfile))
   }
   return live
 }
@@ -1407,12 +1162,15 @@ function renderLogItems(
         break
       }
       case 'tool-call': {
-        if (FLARE_WORKER_TOOLS.has(item.name)) {
+        if (ctx.profile?.tools?.isLaneTool?.(item.name) === true) {
+          // Profile lane tools (a provider's worker calls): consecutive calls of the
+          // same kind render as their own lanes, one per call.
+          const isLane = (name: string): boolean => ctx.profile?.tools?.isLaneTool?.(name) === true
           const entries: ToolEntry[] = []
           let j = i
           while (j < items.length) {
             const next = items[j]
-            if (next?.kind === 'tool-call' && FLARE_WORKER_TOOLS.has(next.name)) {
+            if (next?.kind === 'tool-call' && isLane(next.name)) {
               const result = results.get(next.callId)
               if (result !== undefined) consumed.add(result.id)
               const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
@@ -1420,7 +1178,7 @@ function renderLogItems(
               j++
               continue
             }
-            if (next?.kind === 'tool-result' && FLARE_WORKER_TOOLS.has(next.name)) {
+            if (next?.kind === 'tool-result' && isLane(next.name)) {
               consumed.add(next.id)
               j++
               continue
@@ -1428,7 +1186,17 @@ function renderLogItems(
             break
           }
           gap('tool')
-          for (const entry of entries) out.push(...workerLaneLines(entry, ctx, folds))
+          for (const entry of entries) {
+            const rendered = ctx.profile?.tools?.renderToolLane?.(entry, ctx, folds)
+            if (rendered !== undefined) {
+              out.push(...rendered)
+              continue
+            }
+            // A profile that marks a tool as a lane but renders no lane of its own still
+            // gets its card: fall back to an ordinary tool block.
+            const key = entry.call.callId.length > 0 ? entry.call.callId : `lane-${entry.call.id}`
+            out.push(...toolGroupLines([entry], ctx, folds.tools?.get(key) ?? ctx.expanded, key, false))
+          }
           i = j - 1
           break
         }
@@ -1475,16 +1243,21 @@ function renderLogItems(
         st.inReply = false
         break
       }
-      case 'btw': {
-        gap('btw')
-        out.push(...btwLines(item, w))
-        break
-      }
       case 'notice': {
         gap('notice')
         const color = item.style === 'warn' ? 'warn' : item.style === 'err' ? 'err' : undefined
         const text: Span = { text: item.text, ...(color === undefined ? { dim: true } : { color }) }
         out.push(...gutter(lead(), [text], w, lead()))
+        break
+      }
+      default: {
+        // Any other item kind is profile-owned: only the active profile knows how to
+        // draw it, and the core never names the kind itself.
+        const custom = ctx.profile?.items?.renderCustomItem?.(item, ctx)
+        if (custom !== undefined) {
+          gap(item.kind)
+          out.push(...custom)
+        }
         break
       }
     }
@@ -1515,12 +1288,14 @@ export function buildLogLinesSplit(
   palette: Palette,
   folds: FoldOverrides = {},
   cache?: LogRenderCache,
+  profile?: ProfileExtension,
 ): LogRender {
+  const activeProfile = profile ?? profileOf(state)
   const w = Math.max(24, width)
-  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette }
+  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette, profile: activeProfile }
   const items = state.items
-  const liveItem = mutableTailStart(state)
-  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds)
+  const liveItem = mutableTailStart(state, activeProfile)
+  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds, activeProfile)
   // Live worker progress is compared apart from the structural key: it only ever changes
   // a running lane, which lives in the open turn.
   const progressSame = cache !== undefined && cache.workerProgress === state.workerProgress
@@ -1589,6 +1364,7 @@ export function buildLogLinesSplit(
     cache.thinking = state.thinking
     cache.workerProgress = state.workerProgress
     cache.palette = palette
+    cache.profile = activeProfile
     cache.reasoning = folds.reasoning
     cache.tools = folds.tools
     cache.turns = folds.turns
@@ -1622,8 +1398,9 @@ export function buildLogLines(
   palette: Palette,
   folds: FoldOverrides = {},
   cache?: LogRenderCache,
+  profile?: ProfileExtension,
 ): RenderedLine[] {
-  return buildLogLinesSplit(state, width, expanded, palette, folds, cache).lines
+  return buildLogLinesSplit(state, width, expanded, palette, folds, cache, profile).lines
 }
 
 /**

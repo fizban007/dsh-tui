@@ -10,8 +10,9 @@ import {
 } from './lines.js'
 import {
   activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
-  pickerLines, pickerShown, statusInfoLines, type Picker, type PickerRow,
+  pickerLines, pickerShown, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
+import type { ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
@@ -135,6 +136,14 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
   const nativeCommands = controller.nativeCommandNames()
+  /**
+   * The active profile (Flare or DST): its own slash commands and shortcut wording
+   * extend the core's. Stubbed controllers in tests carry no profile.
+   */
+  const profile = controller.profile as ProfileExtension | undefined
+  const extraCommands = profile?.commands
+  const capabilities = state.bridgeMethods
+  const shortcuts = profileShortcuts(profile?.shortcutOverrides, profile?.extraShortcuts)
   const [, setTick] = useState(0)
   const [dims, setDims] = useState({ cols: 100, rows: 30 })
   const [input, setInput] = useState('')
@@ -189,15 +198,14 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   }, [stdout])
 
   const busy = state.inFlight || state.status === 'running'
-  /** A `/btw` side question is running; Esc cancels it before it aborts the main turn. */
-  // A card being cancelled is still ours: Esc must not fall through to the main turn.
-  const btwRunning = state.items.some(item => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'))
+  // A profile may be animating while the main turn is idle (Flare's `/btw` cards).
+  const animating = busy || profile?.isActivityAnimating?.(state) === true
   useEffect(() => {
-    if (!busy) { busySince.current = undefined; return }
+    if (!busy) { busySince.current = undefined; if (!animating) return }
     busySince.current ??= Date.now()
     const timer = setInterval(() => { setTick(value => value + 1) }, 50)
     return () => { clearInterval(timer) }
-  }, [busy])
+  }, [busy, animating])
 
   useEffect(() => {
     setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
@@ -233,12 +241,6 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const quit = (): void => {
     void controller.close().finally(() => { exit() })
-  }
-
-  /** Esc while a `/btw` runs: cancel the side question and leave the main turn alone. */
-  const cancelBtw = async (): Promise<void> => {
-    const cancelled = await controller.cancelBtw()
-    if (cancelled) showFlash('btw cancelled', 2)
   }
 
   const remember = (text: string): void => {
@@ -441,8 +443,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
     if (current.action === 'approval') {
-      if (row.value === 'allowed-session') void controller.approveForSession()
-      else controller.answerApproval(row.value as ApprovalOutcome)
+      // A profile may add its own choices (Flare's `Allow for session`) and handles
+      // them itself; anything else is one of the protocol's outcomes.
+      if (profile?.approval?.handleApprovalChoice !== undefined
+        && await profile.approval.handleApprovalChoice(row.value, controller)) return
+      controller.answerApproval(row.value as ApprovalOutcome)
       return
     }
     if (current.action === 'question') {
@@ -518,8 +523,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (name === '/quit') { if (raw.length > 0) controller.addCommand(raw); quit(); return }
     if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
     controller.addCommand(raw)
+    // Profile-owned commands (e.g. Flare's `/btw`) are dispatched by the active profile
+    // rather than the core switch: the core has no idea they exist.
+    if (profile?.handleCommand !== undefined && await profile.handleCommand(name, raw, args, controller)) return
     switch (name) {
-      case '/help': controller.addInfo(helpCommandLines(width, nativeCommands)); break
+      case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/diag': {
         controller.addInfo(statusInfoLines(controller.diagnosticsRows()))
@@ -592,7 +600,6 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         break
       }
       case '/thinking': openThinkingPicker(); break
-      case '/btw': void controller.askBtw(args); break
       case '/model': await openModelPicker(); break
       case '/effort': await openEffortPicker(); break
       default: controller.addInfo([[{ text: `${name}: not available here`, dim: true }]])
@@ -610,7 +617,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (trimmed.startsWith('/')) {
       const parsed = parseSlash(trimmed)
       if (parsed !== undefined) {
-        const command = resolveCommand(parsed.name)
+        const command = resolveCommand(parsed.name, extraCommands)
         if (command !== undefined && command.kind === 'local') {
           void runLocalCommand(command.name, trimmed, parsed.args)
           return
@@ -642,23 +649,18 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
   const approval = state.pendingApproval
-  const approvalName = approval === undefined
-    ? ''
-    : approval.toolName === 'flare_shell'
-      ? 'flare worker shell command'
-      : approval.toolName === 'flare_file_op'
-        ? 'flare worker file operation'
-        : approval.toolName
-  const flareCanGrantSession = approval !== undefined
-    && (approval.toolName === 'flare_shell' || approval.toolName === 'flare_file_op')
-    && state.bridgeMethods.includes('flare/allow-session')
+  // The active profile may rename the request and offer its own choices (Flare's
+  // `Allow for session`); the core only knows the protocol's own outcomes.
+  const approvalView = approval === undefined ? undefined : profile?.approval?.customizeApproval?.(approval, state)
+  const approvalName = approval === undefined ? '' : (approvalView?.title ?? approval.toolName)
+  const approvalSubtitle = approvalView?.subtitle ?? approval?.reason
   const activePicker: Picker | undefined = approval !== undefined
     ? {
         action: 'approval', title: `Allow ${approvalName}?`,
-        ...(approval.reason === undefined ? {} : { subtitle: approval.reason }),
+        ...(approvalSubtitle === undefined ? {} : { subtitle: approvalSubtitle }),
         rows: [
           { label: 'Allow once', value: 'allowed-once' },
-          ...(flareCanGrantSession ? [{ label: 'Allow for session', value: 'allowed-session' }] : []),
+          ...(approvalView?.extraChoices ?? []),
           { label: 'Reject', value: 'rejected' },
         ],
         index: approvalIndex, filter: '', filterable: false,
@@ -671,7 +673,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   // never take it back — and `liveLines` + `streaming` are the rows that are still moving
   // (a running tool call, a worker lane, a `/btw` card that has not settled, the reply
   // text still being streamed), which belong in the live region.
-  const transcript = buildLogLinesSplit(state, width, expanded, palette, folds, renderCache.current)
+  const transcript = buildLogLinesSplit(state, width, expanded, palette, folds, renderCache.current, profile)
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
   const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
@@ -683,18 +685,22 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
-  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now()) : []
-  const menu = menuDismissed ? [] : menuMatches(input, nativeCommands)
+  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now(), profile) : []
+  const menu = menuDismissed ? [] : menuMatches(input, nativeCommands, extraCommands, capabilities)
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
-  const menuView = menu.length > 0 ? menuLines(input, palette, width, menuSelection, nativeCommands) : []
-  const helpGrid = helpGridLines(palette, width, rows, helpPage, busy)
+  const menuView = menu.length > 0
+    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities)
+    : []
+  const helpGrid = helpGridLines(palette, width, rows, helpPage, busy, shortcuts)
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
     : { text: '? for shortcuts', flash: false }
   const footerView = [footerLine(state, palette, width, hint)]
 
   const inputView: RenderedLine[] = (() => {
-    const placeholder = busy ? 'Steer the active turn · /btw for a side question' : 'Ask anything · / commands · @ files'
+    const placeholder = busy
+      ? (profile?.chrome?.busyPlaceholder?.(state) ?? 'Steer the active turn')
+      : 'Ask anything · / commands · @ files'
     if (input.length === 0) {
       return [{ spans: [
         { text: '› ', color: 'accent', bold: true },
@@ -1014,16 +1020,28 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.escape && !key.ctrl && !key.meta) {
-      if (btwRunning) { void cancelBtw(); return }
-      if (busy) { void controller.cancel(); return }
-      if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
+      void (async () => {
+        // The profile may consume Esc for its own work (Flare cancels a running `/btw`
+        // and leaves the main turn alone); otherwise Esc stops the turn or clears input.
+        if (profile?.onEscape !== undefined && await profile.onEscape(state, controller)) {
+          showFlash('cancelled', 2)
+          return
+        }
+        if (busy) { void controller.cancel(); return }
+        if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
+      })()
       return
     }
     if (key.ctrl && chunk === 'c') {
-      if (btwRunning) { void cancelBtw(); return }
-      if (busy) { void controller.cancel(); return }
-      if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
-      quit()
+      void (async () => {
+        if (profile?.onEscape !== undefined && await profile.onEscape(state, controller)) {
+          showFlash('cancelled', 2)
+          return
+        }
+        if (busy) { void controller.cancel(); return }
+        if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
+        quit()
+      })()
       return
     }
     if (key.ctrl && chunk === 'd') {

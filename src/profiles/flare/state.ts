@@ -1,0 +1,298 @@
+/**
+ * Flare state handling: the worker-progress and trunk-draft notifications, plus the
+ * `/btw` and `flare/allow-session` actions.
+ *
+ * Everything here works on `ProfileNotificationHost` (the core's session-state
+ * surface) instead of reaching into the controller, so the core carries no Flare
+ * progress or `/btw` logic of its own.
+ */
+import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../ui/controller.js'
+import type { ProfileNotificationHost } from '../types.js'
+import { flareWorkerResult } from './tools.js'
+
+/** Steps retained for a running worker's rolling activity view (tool calls, newest last). */
+const WORKER_ROLL_LIMIT = 24
+/**
+ * Characters kept of a running worker's live reasoning. The activity line only
+ * needs the model's `**Title**` line or its first line, both of which sit at the
+ * head, so the tail can be dropped.
+ */
+const WORKER_REASONING_LIMIT = 400
+
+/** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
+function outputLinesFrom(text: string): string[] {
+  const lines: string[] = []
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const line = raw.replace(/\s+$/, '')
+    if (line.length === 0) continue
+    lines.push(line.length > 200 ? `${line.slice(0, 199)}…` : line)
+  }
+  return lines
+}
+
+/**
+ * Append one progress step to the worker's rolling activity view.
+ * The roll holds steps only (tool calls and nudges); shell output lives in the
+ * `output` ring, so a chatty shell call can never push tool calls out of the
+ * lane's window.
+ */
+function appendWorkerActivity(
+  previous: readonly WorkerActivity[] | undefined,
+  step: string | undefined,
+  tool?: string,
+  args?: string,
+): WorkerActivity[] {
+  const roll = previous === undefined ? [] : [...previous]
+  if (step !== undefined && step.length > 0) {
+    const last = roll[roll.length - 1]
+    if (last === undefined || last.kind !== 'step' || last.text !== step) {
+      roll.push({
+        kind: 'step',
+        text: step,
+        ...(tool === undefined ? {} : { tool }),
+        ...(args === undefined ? {} : { args }),
+      })
+    }
+  }
+  while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
+  return roll
+}
+
+/**
+ * Apply one `dsh-tui/worker-progress` event: coalesce the worker's steps, shell
+ * output, tool roll and reasoning into `state.workerProgress`, or into the `/btw`
+ * card the event's callId names.
+ */
+export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<string, any>): void {
+  const phase = typeof p.phase === 'string' ? p.phase : ''
+  // A batch-level notice (a modify batch that settled with no sibling awaiting it):
+  // no worker lane owns it, so it lands in the transcript as a notice.
+  if (phase === 'notice') {
+    const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
+    if (message.length > 0) {
+      const level = p.level === 'err' ? 'err' : p.level === 'dim' ? 'dim' : 'warn'
+      host.addNotice(message, level)
+    }
+    return
+  }
+  const callId = typeof p.callId === 'string' ? p.callId : ''
+  if (callId.length === 0) return
+  const kind = typeof p.kind === 'string' ? p.kind : 'worker'
+  const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
+  let step: string | undefined
+  // The tool call a step came from, kept separate from its display text so the lane
+  // can render it with the main-thread tool-call format (`headerSpans`).
+  let stepTool: string | undefined
+  let stepArgs: string | undefined
+  if (phase === 'tool') {
+    const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
+    const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
+    step = summary.length > 0 ? `${tool} ${summary}` : tool
+    stepTool = tool
+    stepArgs = summary
+  } else if (phase === 'nudge') {
+    const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
+    // A nudge is only a step when it carries real text: a missing message — or an
+    // interpolated `undefined` from an older bridge — would read as `nudge: undefined`.
+    if (message.length > 0 && message !== 'undefined' && message !== 'null') step = `nudge: ${message}`
+  } else if (phase === 'round') {
+    step = `round ${round}`
+  }
+  const clipped = step !== undefined && step.length > 0
+    ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
+    : undefined
+  // The worker's reasoning streams as throttled `reasoning` deltas; the activity line
+  // shows its title/first line. Answer text is not relayed by the worker at all.
+  const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
+  const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
+  const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
+  const outputLines = (previous: string[]): string[] => {
+    if (phase === 'tool' || phase === 'round') return []
+    if (phase !== 'output') return previous
+    const next = [...previous, ...freshOutput]
+    while (next.length > 12) next.shift()
+    return next
+  }
+  const items = host.state.items
+  const btw = items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.btwId === callId)
+  if (btw !== undefined) {
+    const steps = [...btw.steps]
+    if (clipped !== undefined && steps[steps.length - 1] !== clipped) {
+      steps.push(clipped)
+      while (steps.length > 6) steps.shift()
+    }
+    const shellOutput = outputLines(btw.shellOutput ?? [])
+    const previousOutput = btw.shellOutput ?? []
+    const outputChanged = shellOutput.length !== previousOutput.length || shellOutput.some((line, index) => line !== previousOutput[index])
+    if (clipped !== undefined || outputChanged) {
+      host.set({
+        items: host.state.items.map(item => item === btw ? { ...btw, steps, shellOutput } : item),
+      })
+    }
+    return
+  }
+  const previous = host.state.workerProgress?.[callId]
+  const steps = previous === undefined ? [] : [...previous.steps]
+  if (clipped !== undefined) {
+    if (steps[steps.length - 1] !== clipped) steps.push(clipped)
+    while (steps.length > 12) steps.shift()
+  }
+  const output = outputLines(previous?.output ?? [])
+  const roll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs)
+  const priorReasoning = previous?.reasoning
+  let reasoning: string | undefined = clearsReasoning ? undefined : priorReasoning
+  if (reasoningDelta.length > 0) {
+    const text = (priorReasoning ?? '') + reasoningDelta
+    reasoning = text.length > WORKER_REASONING_LIMIT ? text.slice(0, WORKER_REASONING_LIMIT) : text
+  }
+  const next: WorkerProgress = {
+    kind, phase, round, steps,
+    ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
+    ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
+    ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
+    ...(output.length > 0 ? { output } : {}),
+    ...(roll.length > 0 ? { roll } : {}),
+    ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
+  }
+  host.set({ workerProgress: { ...(host.state.workerProgress ?? {}), [callId]: next } })
+}
+
+/**
+ * Apply one `dsh-tui/trunk-progress` event: the Flare adapter's draft text/reasoning
+ * before the official buffered chunks land. Ignored once real stream deltas arrived.
+ */
+export function applyTrunkProgress(host: ProfileNotificationHost, p: Record<string, any>): void {
+  const type = typeof p.type === 'string' ? p.type : ''
+  const attemptId = typeof p.attemptId === 'string' ? p.attemptId : ''
+  if (type === 'start') {
+    if (host.state.draft !== undefined) host.set({ draft: undefined })
+    return
+  }
+  if (type !== 'text-delta' && type !== 'reasoning-delta') return
+  if (host.state.live.text.length > 0 || host.state.live.reasoning.length > 0) return
+  const text = typeof p.text === 'string' ? p.text : ''
+  if (text.length === 0) return
+  const previous = host.state.draft
+  const base = previous !== undefined && previous.attemptId === attemptId
+    ? previous
+    : { attemptId, text: '', reasoning: '', startedAt: Date.now() }
+  const draft: TrunkDraft = type === 'text-delta'
+    ? { ...base, text: base.text + text }
+    : { ...base, reasoning: base.reasoning + text }
+  host.set({ draft })
+}
+
+/** Ask a read-only side question off the live trunk without touching the main transcript. */
+export async function askBtw(host: ProfileNotificationHost, question: string): Promise<void> {
+  const clean = question.trim()
+  if (clean.length === 0) {
+    host.addNotice('Usage: /btw <question>', 'dim')
+    return
+  }
+  if (!host.state.bridgeMethods.includes('flare/btw')) {
+    host.addNotice('btw needs the flare provider and bridge in this profile', 'warn')
+    return
+  }
+  const sessionId = host.state.sessionId
+  const itemId = host.nextItemId()
+  const btwId = `btw-${itemId}`
+  const startedAt = Date.now()
+  host.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
+  try {
+    const result = await host.request('flare/btw', {
+      sessionId, question: clean, callId: btwId,
+    }) as { output?: unknown }
+    if (host.state.sessionId !== sessionId) return
+    const output = typeof result?.output === 'string' ? result.output : ''
+    const parsed = flareWorkerResult('scout', output)
+    const status = parsed?.success === true ? 'done' : 'error'
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    // A card that is still `cancelling` takes the answer: the worker finished
+    // before the bridge could stop it, so the completion wins the race.
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
+        : item),
+    })
+  } catch (error) {
+    if (host.state.sessionId !== sessionId) return
+    const message = error instanceof Error ? error.message : String(error)
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    // `btw cancelled` is the expected rejection of a cancel that is still being
+    // acknowledged — the card stays `cancelling` and `cancelBtw` finishes it.
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? (item.status === 'cancelled' || item.status === 'cancelling'
+            ? item
+            : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
+        : item),
+    })
+  }
+}
+
+/**
+ * Cancel running `/btw` side questions (flare-code: Esc). Returns true when a card
+ * was actually cancelled. The cards go `cancelling` while the bridge is asked —
+ * the worker keeps running until it acknowledges — so a failed request leaves
+ * them running and a completion that arrives first still wins.
+ */
+export async function cancelBtw(host: ProfileNotificationHost): Promise<boolean> {
+  const running = host.state.items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
+  if (running.length === 0) return false
+  if (!host.state.bridgeMethods.includes('flare/btw-cancel')) {
+    host.addNotice('btw cancel needs the flare provider and bridge in this profile', 'warn')
+    return false
+  }
+  const sessionId = host.state.sessionId
+  const ids = new Set(running.map(item => item.btwId))
+  const setStatus = (from: 'running' | 'cancelling', to: 'running' | 'cancelling' | 'cancelled'): number => {
+    const now = Date.now()
+    let changed = 0
+    host.set({
+      items: host.state.items.map(item => {
+        if (item.kind !== 'btw' || !ids.has(item.btwId) || item.status !== from) return item
+        changed += 1
+        return to === 'cancelled'
+          ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
+          : { ...item, status: to }
+      }),
+    })
+    return changed
+  }
+  setStatus('running', 'cancelling')
+  let cancelled = 0
+  try {
+    const result = await host.request('flare/btw-cancel', { sessionId }) as { cancelled?: unknown }
+    cancelled = typeof result?.cancelled === 'number' && Number.isFinite(result.cancelled)
+      ? Math.max(0, Math.trunc(result.cancelled))
+      : 0
+  } catch (error) {
+    // The request never reached a worker: nothing was stopped, so put the cards back.
+    setStatus('cancelling', 'running')
+    host.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+    return false
+  }
+  if (cancelled === 0) {
+    // No run was in flight any more — it finished first. Its answer is what the
+    // card should show, so let the completion land instead of forcing `cancelled`.
+    setStatus('cancelling', 'running')
+    host.addNotice('btw cancel: nothing was running', 'dim')
+    return false
+  }
+  return setStatus('cancelling', 'cancelled') > 0
+}
+
+/**
+ * Grant a Flare worker action for the rest of the session (the `Allow for session`
+ * choice). The caller answers the request that was on screen afterwards, so a
+ * request that arrived while the grant was in flight is untouched.
+ */
+export async function grantFlareSession(host: ProfileNotificationHost): Promise<void> {
+  if (!host.state.bridgeMethods.includes('flare/allow-session')) return
+  try {
+    await host.request('flare/allow-session', { sessionId: host.state.sessionId })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    host.addNotice(`allow session failed: ${message}`, 'warn')
+  }
+}

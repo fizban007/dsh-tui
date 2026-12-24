@@ -13,7 +13,6 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     commands: [
       { name: '/copy', about: "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)", group: 'Conversation', kind: 'local' },
       { name: '/thinking', about: "show the model's reasoning summaries (full) or leave them out", group: 'Conversation', kind: 'local' },
-      { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
     ],
   },
   {
@@ -79,31 +78,74 @@ export function parseSlash(text: string): ParsedSlash | undefined {
   return { name: `/${(match[1] ?? '').toLowerCase()}`, args: (match[2] ?? '').trim() }
 }
 
-/** Resolve aliases; returns undefined for commands we do not know. */
-export function resolveCommand(name: string): CommandSpec | undefined {
-  const resolved = ALIASES[name] ?? name
-  return COMMANDS.find(command => command.name === resolved)
+/**
+ * Every command this profile can know: the core list plus the profile's own commands
+ * (`ProfileExtension.commands`), in that order.
+ */
+export function allCommands(extraCommands?: readonly CommandSpec[]): CommandSpec[] {
+  if (extraCommands === undefined || extraCommands.length === 0) return [...COMMANDS]
+  return [...COMMANDS, ...extraCommands]
 }
 
 /**
- * Whether a command is usable on this profile. Local commands always are; native
- * ones only when the profile serves their row (`available` undefined means the
- * profile rows are unknown, so nothing is filtered out).
+ * The command groups for `/help`: the core groups with a profile's own commands
+ * appended to the group they name (an unknown group is added at the end).
  */
-export function commandAvailable(command: CommandSpec, available?: ReadonlySet<string>): boolean {
-  return command.kind !== 'native' || available === undefined || available.has(command.name)
+export function commandGroups(extraCommands?: readonly CommandSpec[]): Array<{ group: string; commands: CommandSpec[] }> {
+  const groups = COMMAND_GROUPS.map(entry => ({ group: entry.group, commands: [...entry.commands] }))
+  if (extraCommands === undefined || extraCommands.length === 0) return groups
+  for (const command of extraCommands) {
+    const existing = groups.find(entry => entry.group === command.group)
+    if (existing !== undefined) existing.commands.push(command)
+    else groups.push({ group: command.group, commands: [command] })
+  }
+  return groups
+}
+
+/** Resolve aliases; returns undefined for commands we do not know. */
+export function resolveCommand(name: string, extraCommands?: readonly CommandSpec[]): CommandSpec | undefined {
+  const resolved = ALIASES[name] ?? name
+  return allCommands(extraCommands).find(command => command.name === resolved)
+}
+
+/**
+ * Whether a command is usable on this profile.
+ *
+ * Local commands always are — except the capability-gated ones: `/preset` needs the
+ * bridge to advertise `preset/list`, so a profile without the `agentPresets` service
+ * never offers a `/preset` that could only fail. Native commands need their profile
+ * row (`available` undefined means the profile rows are unknown, so nothing is
+ * hidden); `capabilities` undefined likewise means "unknown, do not filter".
+ */
+export function commandAvailable(
+  command: CommandSpec,
+  available?: ReadonlySet<string>,
+  capabilities?: readonly string[],
+): boolean {
+  if (command.kind === 'native') return available === undefined || available.has(command.name)
+  if (command.name === '/preset') return capabilities === undefined || capabilities.includes('preset/list')
+  return true
 }
 
 /** The commands the user can actually reach on this profile. */
-export function shownCommands(available?: ReadonlySet<string>): CommandSpec[] {
-  return COMMANDS.filter(command => commandAvailable(command, available))
+export function shownCommands(
+  available?: ReadonlySet<string>,
+  extraCommands?: readonly CommandSpec[],
+  capabilities?: readonly string[],
+): CommandSpec[] {
+  return allCommands(extraCommands).filter(command => commandAvailable(command, available, capabilities))
 }
 
 /** Commands shown while the input is an unfinished /command token (freehand: starts-with, then inside matches). */
-export function menuMatches(input: string, available?: ReadonlySet<string>): CommandSpec[] {
+export function menuMatches(
+  input: string,
+  available?: ReadonlySet<string>,
+  extraCommands?: readonly CommandSpec[],
+  capabilities?: readonly string[],
+): CommandSpec[] {
   if (!input.startsWith('/') || /\s/.test(input)) return []
   const prefix = input.toLowerCase()
-  const candidates = shownCommands(available)
+  const candidates = shownCommands(available, extraCommands, capabilities)
   const starts = candidates.filter(command => command.name.startsWith(prefix))
   const inside = prefix.length > 1
     ? candidates.filter(command => command.name.slice(1).includes(prefix.slice(1)) && !starts.includes(command))

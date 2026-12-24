@@ -4,7 +4,7 @@ import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
-import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
+import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, countTurnEnds, replayEvents } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
@@ -25,6 +25,8 @@ import {
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
+import { resolveProfile } from '../profiles/resolve.js'
+import type { ProfileExtension, ProfileNotificationHost } from '../profiles/types.js'
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
 export type ThinkingMode = 'titles' | 'full' | 'off'
@@ -41,15 +43,6 @@ const REPLAY_PAGE_SIZE = 5_000
  * of the log must not hang startup. Reaching it is noted as truncated replay.
  */
 const REPLAY_MAX_PAGES = 200
-
-/** Steps retained for a running worker's rolling activity view (tool calls, newest last). */
-const WORKER_ROLL_LIMIT = 24
-/**
- * Characters kept of a running worker's live reasoning. The activity line only
- * needs the model's `**Title**` line or its first line, both of which sit at the
- * head, so the tail can be dropped.
- */
-const WORKER_REASONING_LIMIT = 400
 
 /**
  * Opt-in diagnostic: append one raw `dsh-tui/worker-progress` notification verbatim
@@ -81,45 +74,6 @@ function sameRoute(left: ModelRoute, right: ModelRoute): boolean {
  */
 export function shortSessionId(sessionId: string): string {
   return sessionId.slice(0, 8)
-}
-
-/** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
-function outputLinesFrom(text: string): string[] {
-  const lines: string[] = []
-  for (const raw of text.replace(/\r/g, '').split('\n')) {
-    const line = raw.replace(/\s+$/, '')
-    if (line.length === 0) continue
-    lines.push(line.length > 200 ? `${line.slice(0, 199)}…` : line)
-  }
-  return lines
-}
-
-/**
- * Append one progress step to the worker's rolling activity view.
- * The roll holds steps only (tool calls and nudges); shell output lives in the
- * `output` ring, so a chatty shell call can never push tool calls out of the
- * lane's window.
- */
-function appendWorkerActivity(
-  previous: readonly WorkerActivity[] | undefined,
-  step: string | undefined,
-  tool?: string,
-  args?: string,
-): WorkerActivity[] {
-  const roll = previous === undefined ? [] : [...previous]
-  if (step !== undefined && step.length > 0) {
-    const last = roll[roll.length - 1]
-    if (last === undefined || last.kind !== 'step' || last.text !== step) {
-      roll.push({
-        kind: 'step',
-        text: step,
-        ...(tool === undefined ? {} : { tool }),
-        ...(args === undefined ? {} : { args }),
-      })
-    }
-  }
-  while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
-  return roll
 }
 
 export type Item =
@@ -314,6 +268,11 @@ export interface SessionState {
   permissionPreset?: string
   thinking: ThinkingMode
   bridgeMethods: string[]
+  /**
+   * The active profile extension (`flare` or `dst`), resolved once for the connection.
+   * Stable for the session's lifetime; the core reads it to decide what a profile owns.
+   */
+  profileExtension?: ProfileExtension
   contextWindow?: number
   runStartedAt?: number
   /** Wall-clock start of the current model step's stream; undefined once the step stops streaming. */
@@ -375,11 +334,28 @@ export class SessionController {
    * (a directory that is not a git work tree fails on every turn) warns once.
    */
   private captureWarned: string | undefined
+  /**
+   * The session-state surface a profile's notification handler may use: the
+   * profile never reaches into the controller's private state directly.
+   */
+  readonly profileHost: ProfileNotificationHost
+  /**
+   * The active profile extension, resolved once for this connection: capability first
+   * (the advertised `flare/*` methods or the composed profile rows), never the profile
+   * name alone. The core calls its hooks instead of knowing Flare's surface itself.
+   */
+  readonly profile: ProfileExtension
 
   constructor(private readonly connection: Connection) {
     this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
     const capabilities = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
     const route = connection.route
+    const bridgeMethods = capabilities?.dshTui?.methods ?? []
+    this.profile = resolveProfile({
+      bridgeMethods,
+      ...(connection.rows === undefined ? {} : { rows: connection.rows }),
+      profile: connection.target.profile,
+    })
     this.state = {
       sessionId: randomUUID(),
       target: connection.target.name,
@@ -394,10 +370,20 @@ export class SessionController {
       workerProgress: {},
       hint: '',
       thinking: 'titles',
-      bridgeMethods: capabilities?.dshTui?.methods ?? [],
+      bridgeMethods,
+      profileExtension: this.profile,
       stepChars: 0,
       streamChars: 0,
       stopping: false,
+    }
+    const self = this
+    this.profileHost = {
+      get state() { return self.state },
+      set: (patch) => { self.set(patch) },
+      addNotice: (text, style) => { self.addNotice(text, style) },
+      append: (item) => { self.append(item) },
+      nextItemId: () => self.nextId++,
+      request: (method, params) => self.connection.client.request(method, params as object | undefined) as Promise<unknown>,
     }
     connection.client.onNotification((method, params) => { this.onNotification(method, params) })
     connection.client.onRequest((method, params) => this.onRequest(method, params))
@@ -601,99 +587,6 @@ export class SessionController {
     this.set({ workerProgress: next })
   }
 
-  private onWorkerProgress(p: Record<string, any>): void {
-    const phase = typeof p.phase === 'string' ? p.phase : ''
-    // A batch-level notice (a modify batch that settled with no sibling awaiting it):
-    // no worker lane owns it, so it lands in the transcript as a notice.
-    if (phase === 'notice') {
-      const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
-      if (message.length > 0) {
-        const level = p.level === 'err' ? 'err' : p.level === 'dim' ? 'dim' : 'warn'
-        this.addNotice(message, level)
-      }
-      return
-    }
-    const callId = typeof p.callId === 'string' ? p.callId : ''
-    if (callId.length === 0) return
-    const kind = typeof p.kind === 'string' ? p.kind : 'worker'
-    const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
-    let step: string | undefined
-    // The tool call a step came from, kept separate from its display text so the lane
-    // can render it with the main-thread tool-call format (`headerSpans`).
-    let stepTool: string | undefined
-    let stepArgs: string | undefined
-    if (phase === 'tool') {
-      const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
-      const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
-      step = summary.length > 0 ? `${tool} ${summary}` : tool
-      stepTool = tool
-      stepArgs = summary
-    } else if (phase === 'nudge') {
-      const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
-      // A nudge is only a step when it carries real text: a missing message — or an
-      // interpolated `undefined` from an older bridge — would read as `nudge: undefined`.
-      if (message.length > 0 && message !== 'undefined' && message !== 'null') step = `nudge: ${message}`
-    } else if (phase === 'round') {
-      step = `round ${round}`
-    }
-    const clipped = step !== undefined && step.length > 0
-      ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
-      : undefined
-    // The worker's reasoning streams as throttled `reasoning` deltas; the activity line
-    // shows its title/first line. Answer text is not relayed by the worker at all.
-    const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
-    const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
-    const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
-    const outputLines = (previous: string[]): string[] => {
-      if (phase === 'tool' || phase === 'round') return []
-      if (phase !== 'output') return previous
-      const next = [...previous, ...freshOutput]
-      while (next.length > 12) next.shift()
-      return next
-    }
-    const btw = this.state.items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.btwId === callId)
-    if (btw !== undefined) {
-      const steps = [...btw.steps]
-      if (clipped !== undefined && steps[steps.length - 1] !== clipped) {
-        steps.push(clipped)
-        while (steps.length > 6) steps.shift()
-      }
-      const shellOutput = outputLines(btw.shellOutput ?? [])
-      const previousOutput = btw.shellOutput ?? []
-      const outputChanged = shellOutput.length !== previousOutput.length || shellOutput.some((line, index) => line !== previousOutput[index])
-      if (clipped !== undefined || outputChanged) {
-        this.set({
-          items: this.state.items.map(item => item === btw ? { ...btw, steps, shellOutput } : item),
-        })
-      }
-      return
-    }
-    const previous = this.state.workerProgress?.[callId]
-    const steps = previous === undefined ? [] : [...previous.steps]
-    if (clipped !== undefined) {
-      if (steps[steps.length - 1] !== clipped) steps.push(clipped)
-      while (steps.length > 12) steps.shift()
-    }
-    const output = outputLines(previous?.output ?? [])
-    const roll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs)
-    const priorReasoning = previous?.reasoning
-    let reasoning: string | undefined = clearsReasoning ? undefined : priorReasoning
-    if (reasoningDelta.length > 0) {
-      const text = (priorReasoning ?? '') + reasoningDelta
-      reasoning = text.length > WORKER_REASONING_LIMIT ? text.slice(0, WORKER_REASONING_LIMIT) : text
-    }
-    const next: WorkerProgress = {
-      kind, phase, round, steps,
-      ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
-      ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
-      ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
-      ...(output.length > 0 ? { output } : {}),
-      ...(roll.length > 0 ? { roll } : {}),
-      ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
-    }
-    this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
-  }
-
   addNotice(text: string, style: 'dim' | 'warn' | 'err' = 'dim'): void {
     this.append({ id: this.nextId++, kind: 'notice', text, style })
   }
@@ -847,106 +740,6 @@ export class SessionController {
     }
   }
 
-  /** Ask a read-only side question off the live trunk without touching the main transcript. */
-  async askBtw(question: string): Promise<void> {
-    const clean = question.trim()
-    if (clean.length === 0) {
-      this.addNotice('Usage: /btw <question>', 'dim')
-      return
-    }
-    if (!this.state.bridgeMethods.includes('flare/btw')) {
-      this.addNotice('btw needs the flare provider and bridge in this profile', 'warn')
-      return
-    }
-    const sessionId = this.state.sessionId
-    const itemId = this.nextId++
-    const btwId = `btw-${itemId}`
-    const startedAt = Date.now()
-    this.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
-    try {
-      const result = await this.connection.client.request('flare/btw', {
-        sessionId, question: clean, callId: btwId,
-      }) as { output?: unknown }
-      if (this.state.sessionId !== sessionId) return
-      const output = typeof result?.output === 'string' ? result.output : ''
-      const parsed = flareWorkerResult('scout', output)
-      const status = parsed?.success === true ? 'done' : 'error'
-      const durationMs = Math.max(0, Date.now() - startedAt)
-      // A card that is still `cancelling` takes the answer: the worker finished
-      // before the bridge could stop it, so the completion wins the race.
-      this.set({
-        items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
-          ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
-          : item),
-      })
-    } catch (error) {
-      if (this.state.sessionId !== sessionId) return
-      const message = error instanceof Error ? error.message : String(error)
-      const durationMs = Math.max(0, Date.now() - startedAt)
-      // `btw cancelled` is the expected rejection of a cancel that is still being
-      // acknowledged — the card stays `cancelling` and `cancelBtw` finishes it.
-      this.set({
-        items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
-          ? (item.status === 'cancelled' || item.status === 'cancelling'
-              ? item
-              : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
-          : item),
-      })
-    }
-  }
-
-  /**
-   * Cancel running `/btw` side questions (flare-code: Esc). Returns true when a card
-   * was actually cancelled. The cards go `cancelling` while the bridge is asked —
-   * the worker keeps running until it acknowledges — so a failed request leaves
-   * them running and a completion that arrives first still wins.
-   */
-  async cancelBtw(): Promise<boolean> {
-    const running = this.state.items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
-    if (running.length === 0) return false
-    if (!this.state.bridgeMethods.includes('flare/btw-cancel')) {
-      this.addNotice('btw cancel needs the flare provider and bridge in this profile', 'warn')
-      return false
-    }
-    const sessionId = this.state.sessionId
-    const ids = new Set(running.map(item => item.btwId))
-    const setStatus = (from: 'running' | 'cancelling', to: 'running' | 'cancelling' | 'cancelled'): number => {
-      const now = Date.now()
-      let changed = 0
-      this.set({
-        items: this.state.items.map(item => {
-          if (item.kind !== 'btw' || !ids.has(item.btwId) || item.status !== from) return item
-          changed += 1
-          return to === 'cancelled'
-            ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
-            : { ...item, status: to }
-        }),
-      })
-      return changed
-    }
-    setStatus('running', 'cancelling')
-    let cancelled = 0
-    try {
-      const result = await this.connection.client.request('flare/btw-cancel', { sessionId }) as { cancelled?: unknown }
-      cancelled = typeof result?.cancelled === 'number' && Number.isFinite(result.cancelled)
-        ? Math.max(0, Math.trunc(result.cancelled))
-        : 0
-    } catch (error) {
-      // The request never reached a worker: nothing was stopped, so put the cards back.
-      setStatus('cancelling', 'running')
-      this.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
-      return false
-    }
-    if (cancelled === 0) {
-      // No run was in flight any more — it finished first. Its answer is what the
-      // card should show, so let the completion land instead of forcing `cancelled`.
-      setStatus('cancelling', 'running')
-      this.addNotice('btw cancel: nothing was running', 'dim')
-      return false
-    }
-    return setStatus('cancelling', 'cancelled') > 0
-  }
-
   async cancel(): Promise<void> {
     this.set({ stopping: true })
     try {
@@ -1090,25 +883,6 @@ export class SessionController {
     if (this.state.pendingApproval !== undefined) this.set({ pendingApproval: undefined })
   }
 
-  /** Grant a flare worker action for the rest of the session, then allow this one. */
-  async approveForSession(): Promise<void> {
-    const pending = this.state.pendingApproval
-    if (pending === undefined) return
-    if (!this.state.bridgeMethods.includes('flare/allow-session')) {
-      this.answerApproval('allowed-once', pending.id)
-      return
-    }
-    try {
-      await this.connection.client.request('flare/allow-session', { sessionId: this.state.sessionId })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.addNotice(`allow session failed: ${message}`, 'warn')
-    }
-    // Answer exactly the request the modal was showing: another request may have
-    // arrived, or this one may have been answered, while the grant was in flight.
-    this.answerApproval('allowed-once', pending.id)
-  }
-
   answerQuestion(answers: QuestionAnswer[]): void {
     const pending = this.state.pendingQuestion
     if (pending === undefined) return
@@ -1212,7 +986,14 @@ export class SessionController {
         replayError = error instanceof Error ? error.message : String(error)
       }
     }
-    const replayed = replayEvents(events, () => this.nextId++)
+    // A tool result the harness calls successful can still be a profile-level failure
+    // (a Flare worker reports `success: false` in its text envelope): the profile decides.
+    const replayed = replayEvents(
+      events,
+      () => this.nextId++,
+      Number.POSITIVE_INFINITY,
+      (name, output) => this.profile.tools?.isToolResultFailure?.(name, output) === true,
+    )
     const title = replayed.title ?? ''
     // Checkpoints are keyed by turn: a resumed session continues the count the log
     // already has, so turn N always names the same boundary for `/rewind`. The count
@@ -1704,13 +1485,12 @@ export class SessionController {
       if (p.sessionId === this.state.sessionId) this.onStream((p.chunk ?? {}) as Record<string, any>)
       return
     }
-    if (method === 'dsh-tui/worker-progress') {
-      traceWorkerProgress(p)
-      if (p.sessionId === this.state.sessionId) this.onWorkerProgress(p)
-      return
-    }
-    if (method === 'dsh-tui/trunk-progress') {
-      if (p.sessionId === this.state.sessionId) this.onTrunkProgress(p)
+    if (method === 'dsh-tui/worker-progress' || method === 'dsh-tui/trunk-progress') {
+      // Progress streams belong to the profile that emits them: the Flare provider
+      // relays its workers and trunk drafts, a plain DST profile emits neither. The
+      // trace records every raw event before the session filter, whatever the profile.
+      if (method === 'dsh-tui/worker-progress') traceWorkerProgress(p)
+      if (p.sessionId === this.state.sessionId) this.profile.onNotification?.(method, p, this.profileHost)
       return
     }
     if (method === 'session.event') {
@@ -1743,27 +1523,6 @@ export class SessionController {
     if (method === 'session.query.completed') {
       if (p.sessionId === this.state.sessionId) this.set({ inFlight: false })
     }
-  }
-
-  private onTrunkProgress(p: Record<string, any>): void {
-    const type = typeof p.type === 'string' ? p.type : ''
-    const attemptId = typeof p.attemptId === 'string' ? p.attemptId : ''
-    if (type === 'start') {
-      if (this.state.draft !== undefined) this.set({ draft: undefined })
-      return
-    }
-    if (type !== 'text-delta' && type !== 'reasoning-delta') return
-    if (this.state.live.text.length > 0 || this.state.live.reasoning.length > 0) return
-    const text = typeof p.text === 'string' ? p.text : ''
-    if (text.length === 0) return
-    const previous = this.state.draft
-    const base = previous !== undefined && previous.attemptId === attemptId
-      ? previous
-      : { attemptId, text: '', reasoning: '', startedAt: Date.now() }
-    const draft: TrunkDraft = type === 'text-delta'
-      ? { ...base, text: base.text + text }
-      : { ...base, reasoning: base.reasoning + text }
-    this.set({ draft })
   }
 
   private onStream(chunk: Record<string, any>): void {
@@ -1902,8 +1661,8 @@ export class SessionController {
           }
         }
         const output = cleanToolOutput(textFromBlocks(message.content))
-        const flare = flareWorkerResult(name, output)
-        const failed = data.error !== undefined || message.isError === true || (flare !== undefined && !flare.success)
+        const failed = data.error !== undefined || message.isError === true
+          || this.profile.tools?.isToolResultFailure?.(name, output) === true
         const diffs = diffsFromMeta(data.meta)
         const errorText = data.error === undefined ? undefined : String(data.error?.reason ?? data.error?.code ?? 'failed')
         this.clearWorkerProgress(callId)
