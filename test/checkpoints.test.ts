@@ -11,6 +11,7 @@ import {
   checkpointMissReason,
   checkpointsPath,
   GIT_LISTING_MAX_BYTES,
+  gitDetail,
   gitTreePaths,
   gitTreePathsResult,
   gitTreeSnapshot,
@@ -1062,5 +1063,50 @@ describe('ignored files the restore would destroy (audit S18)', () => {
     expect(restored.removed).toBe(0)
     expect(lstatSync(join(repo, 'build')).isDirectory()).toBe(true)
     expect(readFileSync(join(repo, 'build', 'huge.o'), 'utf8')).toBe('object code\n')
+  })
+})
+
+describe('git failure text in notices (audit B25)', () => {
+  it('keeps only the first non-empty line of git stderr, with its whitespace collapsed', () => {
+    // Git prints as many lines as it likes for one failure; a notice carries one line.
+    const stderr = '\n  error: inflate:\tdata stream error\nfatal: loose object abc is corrupt\n'
+    expect(gitDetail(stderr, 'failed')).toBe('error: inflate: data stream error')
+    // Nothing visible in it: the caller's own wording stands.
+    expect(gitDetail('', 'git write-tree failed')).toBe('git write-tree failed')
+    expect(gitDetail('   \n\t\n', 'failed')).toBe('failed')
+    expect(gitDetail(undefined, 'failed')).toBe('failed')
+    // A single runaway line is capped instead of filling the transcript.
+    const capped = gitDetail(`error: ${'x'.repeat(500)}`, 'failed')
+    expect(capped).toHaveLength(200)
+    expect(capped.endsWith('…')).toBe(true)
+    expect(capped.startsWith('error: xxx')).toBe(true)
+  })
+
+  it('refuses a restore with one line when git prints several for a corrupt pre-rewind tree', async () => {
+    const repo = gitRepo()
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    writeFileSync(join(repo, 'later.txt'), 'created later\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    // A loose object that is not an object any more: `git ls-tree` answers with several
+    // stderr lines (inflate errors, "unable to unpack", "fatal: loose object … corrupt").
+    const corrupt = turn2.tree as string
+    const object = join(repo, '.git', 'objects', corrupt.slice(0, 2), corrupt.slice(2))
+    chmodSync(object, 0o644)
+    writeFileSync(object, 'not a zlib stream', 'utf8')
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: corrupt })
+    expect(restored.ok).toBe(false)
+    const error = restored.error ?? ''
+    // One line: this text lands inside `rewind: the working tree was not restored (…)`.
+    expect(error).not.toContain('\n')
+    expect(error).toMatch(/pre-rewind tree could not be listed/)
+    expect(error).toMatch(new RegExp(`git ls-tree could not list tree ${corrupt}: error: `))
+    // The restore refused before touching the working tree.
+    expect(restored.restored).toBe(0)
+    expect(restored.removed).toBe(0)
+    expect(readFileSync(join(repo, 'later.txt'), 'utf8')).toBe('created later\n')
   })
 })

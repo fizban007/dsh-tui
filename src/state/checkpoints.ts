@@ -70,6 +70,11 @@ import { dirname, join, relative, resolve } from 'node:path'
  * missing `git`, an unwritable state directory or a corrupt store file yield a
  * result object instead of throwing, because a turn must never fail over a
  * checkpoint.
+ *
+ * Every `error` string here is **one line** (audit B25): git prints a single failure
+ * in as many lines as it likes, and those strings end up inside a transcript notice
+ * or a `/rewind` refusal, so {@link gitDetail} keeps the first non-empty line, its
+ * whitespace collapsed and its length capped.
  */
 
 /** Directory mode for the checkpoint folder (owner only). */
@@ -642,12 +647,12 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     if (isAborted(signal)) return abortedSnapshot()
     const added = await gitChecked(['add', '-A'], root, env, signal === undefined ? {} : { signal })
     if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
-    if (!added.ok) return { ok: false, error: `git add -A: ${added.stderr.trim() || 'failed'}` }
+    if (!added.ok) return { ok: false, error: `git add -A: ${gitDetail(added.stderr, 'failed')}` }
     const wrote = await gitChecked(['write-tree'], root, env, signal === undefined ? {} : { signal })
     if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()
-    if (!wrote.ok) return { ok: false, error: `git write-tree: ${wrote.stderr.trim() || 'failed'}` }
+    if (!wrote.ok) return { ok: false, error: `git write-tree: ${gitDetail(wrote.stderr, 'failed')}` }
     const tree = wrote.stdout.trim()
-    return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${tree || 'nothing'}` }
+    return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
@@ -1081,6 +1086,31 @@ function isMaxBufferError(error: unknown): boolean {
   return /maxBuffer/i.test(message)
 }
 
+/** Longest git failure text kept inside a checkpoint notice or a `/rewind` refusal. */
+const GIT_DETAIL_MAX_CHARS = 200
+
+/**
+ * One git failure as a single readable line.
+ *
+ * Git says what went wrong on stderr in as many lines as it likes — a single corrupt
+ * loose object prints five of them (`error: inflate: …`, `error: unable to unpack …`,
+ * `fatal: loose object … is corrupt`) — and those strings end up inside notices and
+ * refusals (`checkpoint not recorded for turn N: …`, `could not snapshot the working
+ * tree: …`), where a blob of several lines is unreadable. Keep the first non-empty
+ * line, collapse its whitespace and cap its length (audit B25).
+ *
+ * @param text git's stderr (or anything else that may span lines).
+ * @param fallback what to say when `text` holds no visible line.
+ */
+export function gitDetail(text: string | undefined, fallback: string): string {
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.replace(/\s+/g, ' ').trim()
+    if (line.length === 0) continue
+    return line.length > GIT_DETAIL_MAX_CHARS ? `${line.slice(0, GIT_DETAIL_MAX_CHARS - 1).trimEnd()}…` : line
+  }
+  return fallback
+}
+
 /**
  * Run `git` as given (no neutralising config args), keeping stdout verbatim, the
  * exit code and why it failed. Callers that touch the worktree go through
@@ -1160,7 +1190,7 @@ export async function gitTreePathsResult(cwd: string, tree: string, options: Git
       error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call`,
     }
   }
-  return { ok: false, error: `git ls-tree could not list tree ${tree}: ${result.stderr.trim() || 'failed'}` }
+  return { ok: false, error: `git ls-tree could not list tree ${tree}: ${gitDetail(result.stderr, 'failed')}` }
 }
 
 /**
@@ -1263,11 +1293,10 @@ async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promi
   const run = await gitWithInput(['check-ignore', '--no-index', '-z', '--stdin'], root, env, `${relPaths.join('\0')}\0`)
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
   if (run.code !== 0 && run.code !== 1) {
-    const detail = (run.stderr ?? '').split('\n').map(line => line.trim()).find(line => line.length > 0)
     return {
       ok: false,
       ignored: new Set<string>(),
-      error: detail ?? `git check-ignore exited ${run.code === null ? 'without a status' : String(run.code)}`,
+      error: gitDetail(run.stderr, run.code === null ? 'git check-ignore exited without a status' : `git check-ignore exited ${run.code}`),
     }
   }
   const ignored = new Set<string>()
@@ -1339,7 +1368,7 @@ async function differingFromTree(
 ): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
   const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...paths], root, env)
   if (!result.ok) {
-    return { ok: false, error: `could not compare the working tree with tree ${tree}: ${result.stderr.trim() || 'git diff failed'}` }
+    return { ok: false, error: `could not compare the working tree with tree ${tree}: ${gitDetail(result.stderr, 'git diff failed')}` }
   }
   return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
 }
@@ -1487,7 +1516,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   try {
     const env = gitEnv(join(dir, 'index'))
     const read = await gitChecked(['read-tree', tree], root, env)
-    if (!read.ok) return fail(`git read-tree ${tree}: ${read.stderr.trim() || 'failed'}`)
+    if (!read.ok) return fail(`git read-tree ${tree}: ${gitDetail(read.stderr, 'failed')}`)
     // Before anything is written: an ignored file the checkout would overwrite or
     // delete is in no checkpoint (captures leave ignored output out), so losing it is
     // permanent. Refuse here, naming the files, instead of destroying them and calling
@@ -1495,7 +1524,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     const hazard = await restoreHazards(root, tree, target, current, env)
     if (!hazard.ok) return fail(hazard.error)
     const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
-    if (!checkout.ok) return fail(`git checkout-index: ${checkout.stderr.trim() || 'failed'}`)
+    if (!checkout.ok) return fail(`git checkout-index: ${gitDetail(checkout.stderr, 'failed')}`)
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
