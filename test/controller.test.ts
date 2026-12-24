@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
-import { checkpointMetaPath, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
 import type { Connection } from '../src/dsh/connection.js'
 
 function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
@@ -27,6 +27,7 @@ function fakeConnection(handlers: Record<string, (params: any) => unknown> = {})
     overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'], overridden: [], ignoredOverrides: [] },
     stderrLines,
     diagnostics: () => stderrLines,
+    close: async () => { /* nothing to shut down in a fake */ },
     onExit(handler: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void) { exitHandler = handler },
     client: {
       onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
@@ -1218,6 +1219,97 @@ describe('SessionController', () => {
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('surfaces a failed checkpoint capture once as a warn notice (audit S13)', async () => {
+    // The default fake target's cwd is /tmp, which is not a git work tree: every turn
+    // fails to snapshot, and the first one says so in the transcript.
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-warn-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    const waitForNotice = async (controller: SessionController): Promise<void> => {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline && !controller.getSnapshot().items.some(item => item.kind === 'notice')) {
+        await new Promise(resolve => { setTimeout(resolve, 25) })
+      }
+    }
+    try {
+      const { connection, notify } = fakeConnection()
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      await waitForNotice(controller)
+      // A second turn with the same failure: the notice is not repeated.
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 9, data: { reason: { kind: 'completed' } } } })
+      await new Promise(resolve => { setTimeout(resolve, 300) })
+      const warnings = controller.getSnapshot().items.filter(item => item.kind === 'notice' && item.style === 'warn')
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatchObject({
+        kind: 'notice',
+        style: 'warn',
+        text: 'checkpoint not recorded for turn 1: /tmp is not a git work tree (or git is unavailable): no snapshot taken',
+      })
+      // The reason is recorded too, so `/rewind` names it rather than guessing.
+      expect(checkpointMissReason(sessionId, 1)).toEqual({
+        reason: 'capture-failed',
+        error: '/tmp is not a git work tree (or git is unavailable): no snapshot taken',
+      })
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('cancels an in-flight capture when the session is replaced or closed (audit S13)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-abort-repo-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-abort-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      // `/new` replaces the session: the capture started by the turn it ends is killed
+      // instead of snapshotting a tree nobody will rewind to.
+      const first = fakeConnection()
+      ;(first.connection.target as unknown as { cwd: string }).cwd = repo
+      const replaced = new SessionController(first.connection)
+      const oldSession = replaced.getSnapshot().sessionId
+      first.notify('session.event', { sessionId: oldSession, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      await replaced.newSession()
+      await new Promise(resolve => { setTimeout(resolve, 300) })
+      expect(loadCheckpoints(oldSession)).toEqual([])
+      expect(checkpointMissReason(oldSession, 1)).toEqual({
+        reason: 'capture-failed',
+        error: 'the capture was aborted before it finished',
+      })
+      // Nothing about the old session's capture lands on the session now on screen.
+      expect(replaced.getSnapshot().items.filter(item => item.kind === 'notice')).toEqual([])
+
+      // Closing the controller cancels its capture too — and says nothing (it is gone).
+      const second = fakeConnection()
+      ;(second.connection.target as unknown as { cwd: string }).cwd = repo
+      const closing = new SessionController(second.connection)
+      const closedSession = closing.getSnapshot().sessionId
+      second.notify('session.event', { sessionId: closedSession, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      await closing.close()
+      await new Promise(resolve => { setTimeout(resolve, 300) })
+      expect(loadCheckpoints(closedSession)).toEqual([])
+      expect(checkpointMissReason(closedSession, 1)).toEqual({
+        reason: 'capture-failed',
+        error: 'the capture was aborted before it finished',
+      })
+      expect(closing.getSnapshot().items.filter(item => item.kind === 'notice')).toEqual([])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
       rmSync(state, { recursive: true, force: true })
     }
   })

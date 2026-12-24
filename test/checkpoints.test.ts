@@ -782,3 +782,58 @@ describe('tree path listings (audit S13)', () => {
     expect(missing.error).toMatch(/is not in this repository/)
   })
 })
+
+describe('cancelled captures (audit S13)', () => {
+  it('aborts a snapshot that is already cancelled, and one cancelled while git runs', async () => {
+    const repo = gitRepo()
+    // Cancelled before anything starts: no git call is made at all.
+    const pre = new AbortController()
+    pre.abort()
+    const already = await snapshotWorkingTree(repo, { signal: pre.signal })
+    expect(already).toEqual({ ok: false, aborted: true, error: 'the capture was aborted before it finished' })
+    expect(already.tree).toBeUndefined()
+
+    // Cancelled while the first git call is in flight: the child is killed and the
+    // snapshot reports a cancellation rather than a failure.
+    const live = new AbortController()
+    const pending = snapshotWorkingTree(repo, { signal: live.signal })
+    live.abort()
+    const mid = await pending
+    expect(mid).toMatchObject({ ok: false, aborted: true })
+    expect(mid.error).toBe('the capture was aborted before it finished')
+    expect(mid.tree).toBeUndefined()
+  })
+
+  it('records a cancelled capture as the turn\'s reason and saves no checkpoint', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const controller = new AbortController()
+    controller.abort()
+    const result = await captureTurnCheckpoint({
+      sessionId: 's-abort', turn: 4, cwd: repo, env, signal: controller.signal,
+    })
+    expect(result).toEqual({ ok: false, aborted: true, error: 'the capture was aborted before it finished' })
+    expect(loadCheckpoints('s-abort', env)).toEqual([])
+    // `/rewind` can name it: the turn has no checkpoint because the capture was cancelled.
+    expect(checkpointMissReason('s-abort', 4, env)).toEqual({
+      reason: 'capture-failed',
+      error: 'the capture was aborted before it finished',
+    })
+    // The next capture that is not cancelled records the turn normally.
+    const captured = await captureTurnCheckpoint({ sessionId: 's-abort', turn: 4, cwd: repo, env })
+    expect(captured.ok).toBe(true)
+    expect(checkpointMissReason('s-abort', 4, env)).toEqual({ reason: 'not-recorded' })
+  })
+
+  it('cancels a baseline capture with the same signal', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const controller = new AbortController()
+    controller.abort()
+    const baseline = await captureBaselineCheckpoint({
+      sessionId: 's-baseline-abort', turn: 3, cwd: repo, env, signal: controller.signal,
+    })
+    expect(baseline).toEqual({ ok: false, aborted: true, error: 'the capture was aborted before it finished' })
+    expect(loadCheckpoints('s-baseline-abort', env)).toEqual([])
+  })
+})

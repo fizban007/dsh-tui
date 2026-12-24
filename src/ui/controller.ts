@@ -20,6 +20,7 @@ import {
   saveCheckpoint,
   saveRewindState,
   snapshotWorkingTree,
+  type CheckpointResult,
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
@@ -355,6 +356,18 @@ export class SessionController {
    * Seeded from a replayed log on resume, reset by `/new`.
    */
   private turnCount = 0
+  /**
+   * Aborts the checkpoint captures this session started. A capture runs in the
+   * background against the working tree, so closing the session or switching to
+   * another one kills the `git` child that is running instead of leaving it behind
+   * (audit S13).
+   */
+  private captureAbort = new AbortController()
+  /**
+   * The last capture failure a notice was already shown for: a failure that repeats
+   * (a directory that is not a git work tree fails on every turn) warns once.
+   */
+  private captureWarned: string | undefined
 
   constructor(private readonly connection: Connection) {
     this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
@@ -401,6 +414,8 @@ export class SessionController {
 
   private onChildExit(exit: ConnectionExit): void {
     this.cancelApprovals()
+    // No further turn can arrive: a capture still running is cancelled with it.
+    this.resetCaptureAbort()
     if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
     this.stepStartedAt = undefined
     const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
@@ -410,6 +425,53 @@ export class SessionController {
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
     })
     this.addNotice(`dsh child exited unexpectedly (${how}) — restart dsh-tui to continue`, 'err')
+  }
+
+  /**
+   * Cancel this session's in-flight checkpoint captures and start a fresh signal for
+   * the session that replaces it: `/new`, a resume, a fork, a rewind, a child exit
+   * and closing the controller all mean the tree the old capture was reading belongs
+   * to a session that is gone (audit S13).
+   */
+  private resetCaptureAbort(): void {
+    this.captureAbort.abort()
+    this.captureAbort = new AbortController()
+    this.captureWarned = undefined
+  }
+
+  /**
+   * Record one completed turn's checkpoint in the background.
+   *
+   * Never throws and never blocks the UI. A capture that fails is surfaced once in the
+   * transcript as a warn notice naming the turn (audit S13), so a turn with no rewind
+   * point is visible instead of silent; a capture cancelled because the session closed
+   * or was replaced says nothing — it belongs to a session that is gone, and its notice
+   * would land on whatever session is on screen now.
+   */
+  private async captureCheckpoint(turn: number, seq: number | undefined): Promise<void> {
+    const sessionId = this.state.sessionId
+    const cwd = this.state.cwd
+    let result: CheckpointResult
+    try {
+      result = await captureTurnCheckpoint({
+        sessionId, turn, cwd, signal: this.captureAbort.signal,
+        ...(seq === undefined ? {} : { seq }),
+      })
+    } catch (error) {
+      result = { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (result.ok) {
+      this.captureWarned = undefined
+      return
+    }
+    if (result.aborted === true) return
+    if (this.closing || this.state.sessionId !== sessionId) return
+    const error = result.error ?? 'unknown error'
+    // Warn once per distinct failure: a directory that never becomes a git work tree
+    // fails on every turn, and the first notice already says everything.
+    if (this.captureWarned === error) return
+    this.captureWarned = error
+    this.addNotice(`checkpoint not recorded for turn ${turn}: ${error}`, 'warn')
   }
 
   private bannerItem(cwd: string = this.state?.cwd ?? this.connection.target.cwd): Item {
@@ -868,6 +930,8 @@ export class SessionController {
     // Prompts belong to the session that raised them: settle them rather than
     // dropping the resolvers on the floor.
     this.cancelApprovals()
+    // A capture still running reads the tree of the session we are leaving.
+    this.resetCaptureAbort()
     this.turnCount = 0
     const sessionId = randomUUID()
     this.set({
@@ -1120,6 +1184,8 @@ export class SessionController {
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
+    // A capture still running reads the tree of the session we are leaving.
+    this.resetCaptureAbort()
     // The selection of the session we are leaving says nothing about the resumed
     // agent, which the SDK built elsewhere: read its own back (a read-only
     // `session/set-config` call) and fall back to the connection route when the
@@ -1159,8 +1225,9 @@ export class SessionController {
     // that anything the caller writes afterwards (a rewind's carried-over
     // checkpoints) lands on top of it.
     if (this.turnCount >= 1) {
-      await captureBaselineCheckpoint({ sessionId, turn: this.turnCount, cwd })
-        .catch(() => { /* a baseline checkpoint never disturbs a resume */ })
+      await captureBaselineCheckpoint({
+        sessionId, turn: this.turnCount, cwd, signal: this.captureAbort.signal,
+      }).catch(() => { /* a baseline checkpoint never disturbs a resume */ })
     }
     void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
@@ -1768,12 +1835,12 @@ export class SessionController {
         // background (never blocking the UI, never failing the turn) so `/rewind`
         // has a tree to restore for this turn.
         this.turnCount += 1
-        void captureTurnCheckpoint({
-          sessionId: this.state.sessionId,
-          turn: this.turnCount,
-          ...(typeof event.seq === 'number' && Number.isFinite(event.seq) ? { seq: event.seq } : {}),
-          cwd: this.state.cwd,
-        }).catch(() => { /* a checkpoint never disturbs a turn */ })
+        // Background, cancellable with the session, and a failure shows up once as a
+        // warn notice (`captureCheckpoint`) rather than a turn with no rewind point.
+        void this.captureCheckpoint(
+          this.turnCount,
+          typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : undefined,
+        )
         const rawReason = data.reason
         const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
         const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined
@@ -1807,6 +1874,9 @@ export class SessionController {
     this.closing = true
     // No modal survives the controller: settle what is queued before the pipe closes.
     this.cancelApprovals()
+    // Kill any checkpoint capture still running: its git child has no session left to
+    // record a tree for (audit S13).
+    this.resetCaptureAbort()
     await this.connection.close()
   }
 }

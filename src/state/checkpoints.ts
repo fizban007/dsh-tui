@@ -55,6 +55,13 @@ import { dirname, join, relative, resolve } from 'node:path'
  * process is also kept in memory, because the case that makes a capture fail (an
  * unwritable state directory) is the one where the sidecar cannot be written either.
  *
+ * A capture runs in the background and is **cancellable** (audit S13): the controller
+ * passes an `AbortSignal`, so closing the session or switching to another one kills
+ * the `git` child that is running instead of leaving it behind, and the capture
+ * reports `aborted` rather than a tree. A capture that failed, timed out or was
+ * cancelled is a turn with no rewind point, so the TUI shows it once as a warn notice
+ * instead of leaving it silent — and the failure is recorded, so `/rewind` names it.
+ *
  * Everything here is best-effort: a directory that is not a git work tree, a
  * missing `git`, an unwritable state directory or a corrupt store file yield a
  * result object instead of throwing, because a turn must never fail over a
@@ -89,6 +96,23 @@ const GIT_ENV_KEYS = [
 ]
 /** Environment variable prefixes that inject git configuration (`GIT_CONFIG_PARAMETERS`, …). */
 const GIT_ENV_PREFIXES = ['GIT_CONFIG']
+/**
+ * What a capture reports when its caller's signal aborted it — a session that closed
+ * or was replaced while the snapshot was still running (audit S13).
+ */
+const ABORTED_CAPTURE = 'the capture was aborted before it finished'
+
+/** Whether a signal has already fired (read through a call so callers can re-check). */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+/** Whether a child-process error is our `AbortSignal` firing rather than a git failure. */
+function isAbortError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown }
+  return candidate.name === 'AbortError' || candidate.code === 'ABORT_ERR'
+}
 
 /** One turn boundary: the tree the repository had when turn `turn` finished. */
 export interface TurnCheckpoint {
@@ -141,6 +165,12 @@ export interface CaptureInput {
   env?: NodeJS.ProcessEnv
   /** Override `Date.now()` (tests). */
   now?: () => number
+  /**
+   * Abort a capture in flight: the running `git` child is killed and the capture
+   * reports `aborted` instead of a tree. A capture runs in the background, so a
+   * session that closes or is replaced does not leave git running behind it.
+   */
+  signal?: AbortSignal
 }
 
 export interface CheckpointResult {
@@ -148,6 +178,8 @@ export interface CheckpointResult {
   /** The checkpoint that was recorded, when capture and persistence succeeded. */
   checkpoint?: TurnCheckpoint
   error?: string
+  /** The caller's signal aborted the capture before it finished (not a failure). */
+  aborted?: boolean
 }
 
 function stateBase(env: NodeJS.ProcessEnv): string {
@@ -379,10 +411,10 @@ function gitEnv(indexPath: string | undefined): NodeJS.ProcessEnv {
  * here passes `-c core.fsmonitor=false` and nulls every configured
  * `filter.<driver>` (`clean`, `smudge`, `process`, `required=false`).
  */
-async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string[]> {
   const args: string[] = ['-c', 'core.fsmonitor=false']
   // `--get-regexp` exits 1 when nothing matches, which is the common case.
-  const listed = await rawGitChecked(['config', '--get-regexp', '--name-only', '^filter\\.'], cwd, env)
+  const listed = await rawGitChecked(['config', '--get-regexp', '--name-only', '^filter\\.'], cwd, env, signal === undefined ? {} : { signal })
   if (!listed.ok) return args
   const drivers = new Set<string>()
   for (const line of listed.stdout.split('\n')) {
@@ -404,16 +436,18 @@ async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv): Promise<str
 interface GitRunOptions {
   /** Cap on captured stdout (bytes). Defaults to the call's own default. */
   maxBuffer?: number
+  /** Abort the call: the running child is killed and the result says `aborted`. */
+  signal?: AbortSignal
 }
 
 /** Run a git command with {@link gitNeutralisers} prepended to its arguments. */
 async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
-  return await rawGitChecked([...await gitNeutralisers(cwd, env), ...args], cwd, env, options)
+  return await rawGitChecked([...await gitNeutralisers(cwd, env, options.signal), ...args], cwd, env, options)
 }
 
 /** Stdout of a neutralised git command (trimmed), or `undefined` when it failed. */
-async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const result = await gitChecked(args, cwd, env)
+async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string | undefined> {
+  const result = await gitChecked(args, cwd, env, signal === undefined ? {} : { signal })
   return result.ok ? result.stdout.trim() : undefined
 }
 
@@ -422,9 +456,9 @@ async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv): P
  * "this directory has no checkpoints because it is not a repository" apart from
  * "this turn was never captured".
  */
-export async function isGitWorkTree(cwd: string): Promise<boolean> {
+export async function isGitWorkTree(cwd: string, signal?: AbortSignal): Promise<boolean> {
   if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const inside = await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
+  const inside = await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined), signal)
   return inside === 'true'
 }
 
@@ -437,9 +471,9 @@ export async function isGitWorkTree(cwd: string): Promise<boolean> {
  * `git ls-tree -r` and `git checkout-index -a` are relative to the current directory
  * unless they are run at the top level.
  */
-export async function gitRepoRoot(cwd: string): Promise<string | undefined> {
+export async function gitRepoRoot(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
   if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined))
+  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined), signal === undefined ? {} : { signal })
   if (!result.ok) return undefined
   const root = result.stdout.trim()
   return root.length > 0 ? resolve(root) : undefined
@@ -450,6 +484,33 @@ export interface SnapshotResult {
   /** The tree id, when the snapshot succeeded. */
   tree?: string
   error?: string
+  /** The caller's signal aborted the snapshot before it finished (audit S13). */
+  aborted?: boolean
+}
+
+/** What a snapshot can be given besides its directory. */
+export interface SnapshotOptions {
+  /** Abort the snapshot: the running `git` child is killed and nothing is recorded. */
+  signal?: AbortSignal
+}
+
+/** The snapshot a caller gets when its own signal aborted it. */
+function abortedSnapshot(): SnapshotResult {
+  return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+}
+
+/**
+ * The failure a capture records for a snapshot that did not abort.
+ *
+ * The long-standing wording stays for the common case (the directory is simply not a
+ * repository); anything else — a failing `git add`, a missing temp directory — reports
+ * what actually happened.
+ */
+function snapshotFailure(cwd: string, snapshot: SnapshotResult): string {
+  const detail = snapshot.error ?? 'the snapshot failed'
+  return detail.endsWith('is not a git work tree')
+    ? `${cwd} is not a git work tree (or git is unavailable): no snapshot taken`
+    : detail
 }
 
 /**
@@ -464,8 +525,8 @@ export interface SnapshotResult {
  * repository with no index file yet (or an unborn HEAD) falls back to
  * `read-tree HEAD`, and a repository with nothing committed simply seeds nothing.
  */
-async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, gitEnv(undefined))
+async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
+  const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, gitEnv(undefined), signal)
   const repoIndex = gitPath === undefined ? undefined : resolve(root, gitPath.trim())
   if (repoIndex !== undefined && existsSync(repoIndex)) {
     try {
@@ -475,12 +536,12 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
       // timestamp tick the index recorded) is taken as unchanged and the snapshot
       // keeps the old blob. Re-enter every entry with no stat data so the add
       // re-hashes each tracked path.
-      await clearStatCache(root, env)
+      await clearStatCache(root, env, signal)
       return
     } catch { /* fall back to HEAD below */ }
   }
   // `read-tree HEAD` fails on an unborn branch (nothing to seed), which is fine.
-  await gitChecked(['read-tree', 'HEAD'], root, env)
+  await gitChecked(['read-tree', 'HEAD'], root, env, signal === undefined ? {} : { signal })
 }
 
 /**
@@ -489,14 +550,15 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
  * tracked paths — including files that match `.gitignore` — while forcing the next
  * `git add -A` to hash their content instead of trusting size and mtime.
  */
-async function clearStatCache(root: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const listed = await gitChecked(['ls-files', '-s', '-z'], root, env)
+async function clearStatCache(root: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
+  const listed = await gitChecked(['ls-files', '-s', '-z'], root, env, signal === undefined ? {} : { signal })
   if (!listed.ok || listed.stdout.length === 0) return
   await runGitWithInput(
-    [...await gitNeutralisers(root, env), 'update-index', '-z', '--index-info'],
+    [...await gitNeutralisers(root, env, signal), 'update-index', '-z', '--index-info'],
     root,
     env,
     listed.stdout,
+    signal,
   )
 }
 
@@ -507,12 +569,20 @@ async function clearStatCache(root: string, env: NodeJS.ProcessEnv): Promise<voi
  * whatever the user has staged — is left exactly as it was; the temporary one is
  * seeded from it (or from HEAD) so tracked files matching `.gitignore` are still
  * part of the snapshot.
+ *
+ * Cancellable (audit S13): `options.signal` kills the `git` child that is running and
+ * stops the steps after it, so a session that closed or was replaced mid-capture does
+ * not keep git running — the result is then `{ ok: false, aborted: true }` rather than
+ * a failure.
  */
-export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> {
+export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions = {}): Promise<SnapshotResult> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
+  const signal = options.signal
+  if (isAborted(signal)) return abortedSnapshot()
   // Run at the repository root, so a session started in a subdirectory still
   // snapshots the whole repository.
-  const root = await gitRepoRoot(cwd)
+  const root = await gitRepoRoot(cwd, signal)
+  if (isAborted(signal)) return abortedSnapshot()
   if (root === undefined) return { ok: false, error: `${cwd} is not a git work tree` }
   let dir: string
   try {
@@ -523,10 +593,13 @@ export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> 
   try {
     const indexPath = join(dir, 'index')
     const env = gitEnv(indexPath)
-    await seedTemporaryIndex(root, indexPath, env)
-    const added = await gitChecked(['add', '-A'], root, env)
+    await seedTemporaryIndex(root, indexPath, env, signal)
+    if (isAborted(signal)) return abortedSnapshot()
+    const added = await gitChecked(['add', '-A'], root, env, signal === undefined ? {} : { signal })
+    if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!added.ok) return { ok: false, error: `git add -A: ${added.stderr.trim() || 'failed'}` }
-    const wrote = await gitChecked(['write-tree'], root, env)
+    const wrote = await gitChecked(['write-tree'], root, env, signal === undefined ? {} : { signal })
+    if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!wrote.ok) return { ok: false, error: `git write-tree: ${wrote.stderr.trim() || 'failed'}` }
     const tree = wrote.stdout.trim()
     return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${tree || 'nothing'}` }
@@ -541,8 +614,8 @@ export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> 
  * A git tree id of the working tree at `cwd`, or `undefined` when `cwd` is not a
  * git work tree, `git` is unavailable, or the snapshot fails.
  */
-export async function gitTreeSnapshot(cwd: string): Promise<string | undefined> {
-  return (await snapshotWorkingTree(cwd)).tree
+export async function gitTreeSnapshot(cwd: string, options: SnapshotOptions = {}): Promise<string | undefined> {
+  return (await snapshotWorkingTree(cwd, options)).tree
 }
 
 /** Turn a parsed store into entries; `undefined` when it is not a list at all. */
@@ -844,6 +917,10 @@ export function saveRewindState(
  * A failure is recorded (in memory and, when the store is writable, in the sidecar) so
  * a later `/rewind` aimed at this turn can name the reason instead of blaming the day
  * the TUI session started (audit B15). A successful capture clears that record.
+ *
+ * `input.signal` cancels a capture in flight: the running git child is killed, the
+ * result is `{ ok: false, aborted: true }`, and the cancellation is recorded as the
+ * turn's reason (audit S13).
  */
 export async function captureTurnCheckpoint(input: CaptureInput): Promise<CheckpointResult> {
   const sessionId = input.sessionId
@@ -851,12 +928,20 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   const turn = Math.trunc(input.turn)
   if (!Number.isFinite(turn) || turn < 1) return { ok: false, error: 'turn must be a positive integer' }
   const env = input.env ?? process.env
-  const tree = await gitTreeSnapshot(input.cwd)
-  if (tree === undefined) {
-    const error = `${input.cwd} is not a git work tree (or git is unavailable): no snapshot taken`
+  const snapshot = await snapshotWorkingTree(input.cwd, input.signal === undefined ? {} : { signal: input.signal })
+  if (snapshot.aborted === true) {
+    // Cancelled by the caller (the session closed or was replaced while git was
+    // running): the turn has no checkpoint, and the reason is recorded so `/rewind`
+    // names the cancellation instead of guessing (audit S13).
+    recordCaptureFailure(sessionId, turn, ABORTED_CAPTURE, env, input.now ?? Date.now)
+    return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+  }
+  if (snapshot.tree === undefined) {
+    const error = snapshotFailure(input.cwd, snapshot)
     recordCaptureFailure(sessionId, turn, error, env, input.now ?? Date.now)
     return { ok: false, error }
   }
+  const tree = snapshot.tree
   const checkpoint: TurnCheckpoint = {
     sessionId,
     turn,
@@ -958,12 +1043,28 @@ function isMaxBufferError(error: unknown): boolean {
  */
 function rawGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
   const maxBuffer = typeof options.maxBuffer === 'number' && options.maxBuffer > 0 ? options.maxBuffer : GIT_DEFAULT_MAX_BYTES
+  const signal = options.signal
+  if (signal?.aborted === true) {
+    return Promise.resolve({ ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true })
+  }
   return new Promise((resolve) => {
     try {
-      execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer }, (error, stdout, stderr) => {
+      execFile('git', ['-C', cwd, ...args], {
+        cwd,
+        env,
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer,
+        // Node kills the child when the signal fires and reports `AbortError`.
+        ...(signal === undefined ? {} : { signal }),
+      }, (error, stdout, stderr) => {
         const out = String(stdout ?? '')
         const err = String(stderr ?? '')
         if (error !== null) {
+          if (isAbortError(error) || signal?.aborted === true) {
+            // Our own signal fired: the caller cancelled, git did not fail.
+            resolve({ ok: false, code: null, stdout: out, stderr: ABORTED_CAPTURE, aborted: true })
+            return
+          }
           if (isMaxBufferError(error)) {
             // Not a git failure: the output did not fit. Say so, so a caller never
             // reports it as a missing object or a failed command.
@@ -1030,14 +1131,28 @@ interface GitRunCode extends GitRun {
   code: number | null
   /** stdout outgrew the call's cap: the command did not fail, its output did not fit. */
   overflow?: boolean
+  /** The caller's signal killed the child: not a git failure, a cancellation. */
+  aborted?: boolean
 }
 
-/** Run `git` with `input` on stdin (for `check-ignore --stdin`), keeping the exit code. */
-function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string): Promise<GitRunCode> {
+/**
+ * Run `git` with `input` on stdin (for `check-ignore --stdin` / `update-index`),
+ * keeping the exit code. A `signal` kills the child, and the result is `aborted`.
+ */
+function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string, signal?: AbortSignal): Promise<GitRunCode> {
+  if (signal?.aborted === true) {
+    return Promise.resolve({ ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true })
+  }
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, stdio: ['pipe', 'pipe', 'pipe'] })
+      child = spawn('git', ['-C', cwd, ...args], {
+        cwd,
+        env,
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...(signal === undefined ? {} : { signal }),
+      })
     } catch (error) {
       resolve({ ok: false, code: null, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
       return
@@ -1052,8 +1167,15 @@ function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, in
     }
     child.stdout?.on('data', (chunk: Buffer) => out.push(chunk))
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk))
-    child.on('error', (error: Error) => settle({ ok: false, code: null, stdout: '', stderr: error.message }))
+    child.on('error', (error: Error) => settle({
+      ok: false, code: null, stdout: '', stderr: isAbortError(error) ? ABORTED_CAPTURE : error.message,
+      ...(isAbortError(error) ? { aborted: true } : {}),
+    }))
     child.on('close', (code: number | null) => {
+      if (signal?.aborted === true) {
+        settle({ ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true })
+        return
+      }
       settle({
         ok: code === 0,
         code,
