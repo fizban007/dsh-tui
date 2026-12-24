@@ -430,7 +430,7 @@ describe('streaming markdown (Part 1 B)', () => {
   function streamState(text: string): SessionState {
     return {
       sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '',
-      route: { provider: 'flare', model: 'local-model' }, status: 'running', inFlight: true, items: [],
+      route: { provider: 'flare', model: 'local-model' }, status: 'running', inFlight: true, switching: false, items: [],
       live: { reasoning: '', text, tools: {} }, hint: '', thinking: 'titles', bridgeMethods: [],
       streamChars: 0, stopping: false,
     }

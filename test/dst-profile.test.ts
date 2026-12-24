@@ -34,7 +34,7 @@ function stateWith(extra: Partial<SessionState> = {}): SessionState {
   return {
     sessionId: 's1', target: 'dsh-base', profile: 'dsh-tui', cwd: '/tmp', title: '',
     route: { provider: 'deepseek', model: 'deepseek-chat' },
-    status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} },
+    status: 'idle', inFlight: false, switching: false, items: [], live: { reasoning: '', text: '', tools: {} },
     hint: '', thinking: 'titles', bridgeMethods: ['session/cancel', 'session/history'], stepChars: 0, streamChars: 0, stopping: false,
     ...extra,
   }

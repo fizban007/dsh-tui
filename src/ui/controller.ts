@@ -273,6 +273,14 @@ export interface SessionState {
   preset?: string
   status: 'idle' | 'running'
   inFlight: boolean
+  /**
+   * True while a session switch (`/new`, resume, fork, rewind) is still doing its async
+   * work — closing the old session, forking, restoring the working tree, replaying the
+   * history. While it is set, prompts and config writes are refused: a turn typed during
+   * a rewind would otherwise be sent against a tree that is mid-restore, and one typed
+   * during a resume against a session that is being closed.
+   */
+  switching: boolean
   items: Item[]
   live: LiveState
   /** Parent tool-call id -> latest progress from its running flare worker. */
@@ -332,10 +340,23 @@ export class SessionController {
   private readonly listeners = new Set<() => void>()
   private nextId = 1
   private closing = false
+  /**
+   * Nesting depth of the session-switch lock: `/fork` and `/rewind` finish by entering
+   * their child through the same resume path, and that inner call belongs to the switch
+   * already in flight — it must not refuse itself, and only the outermost finish clears
+   * `state.switching`.
+   */
+  private switchDepth = 0
   private stepStartedAt: number | undefined
   /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
   private approvalQueue: PendingApproval[] = []
   private approvalSeq = 0
+  /**
+   * User-question requests waiting to be asked, oldest first; `state.pendingQuestion` is
+   * the head. Parallel tool calls can each ask: replacing the unanswered one would leave
+   * its RPC promise hanging forever, so they queue and are answered in turn.
+   */
+  private questionQueue: PendingQuestion[] = []
   private readonly nativeCommands: ReadonlySet<string> | undefined
   /**
    * Completed turns in the current session: a rewind checkpoint is keyed by it.
@@ -350,12 +371,14 @@ export class SessionController {
    */
   private captureAbort = new AbortController()
   /**
-   * The checkpoint capture this session started for its latest `turn/end`, while it
-   * is still running. A rewind waits for it before choosing a checkpoint: a capture
-   * that lands after the restore would record the *restored* files as that turn's
-   * checkpoint, losing the turn's own work from disk and from the store (audit S16).
+   * Every checkpoint capture this session started that is still running, not just the
+   * newest one: a turn's capture runs in the background, so two turns can overlap (a slow
+   * `git write-tree` for turn N while turn N+1's capture finishes first). A rewind waits
+   * for ALL of them before choosing a checkpoint — a capture that lands after the restore
+   * would record the *restored* files as that turn's checkpoint, losing the turn's own
+   * work from disk and from the store (audit S16).
    */
-  private captureInFlight: Promise<void> | undefined
+  private readonly capturesInFlight = new Set<Promise<void>>()
   /**
    * The last capture failure a notice was already shown for: a failure that repeats
    * (a directory that is not a git work tree fails on every turn) warns once.
@@ -392,6 +415,7 @@ export class SessionController {
       route,
       status: 'idle',
       inFlight: false,
+      switching: false,
       items: [this.bannerItem()],
       live: emptyLive(),
       workerProgress: {},
@@ -436,11 +460,14 @@ export class SessionController {
     this.cancelApprovals()
     // No further turn can arrive: a capture still running is cancelled with it.
     this.resetCaptureAbort()
-    if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
+    this.cancelQuestions()
     this.stepStartedAt = undefined
     const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
+    // No switch can finish against a dead child: release the lock so the prompt is not
+    // refused forever.
+    this.switchDepth = 0
     this.set({
-      status: 'idle', inFlight: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
+      status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
     })
@@ -457,39 +484,42 @@ export class SessionController {
     this.captureAbort.abort()
     this.captureAbort = new AbortController()
     this.captureWarned = undefined
-    // The old session's capture is aborted and belongs to a session that is gone: no
-    // new session waits for it.
-    this.captureInFlight = undefined
+    // The old session's captures are aborted and belong to a session that is gone: no
+    // new session waits for them.
+    this.capturesInFlight.clear()
   }
 
   /**
-   * Remember the session's latest checkpoint capture while it runs, so a rewind can
-   * wait for it (`settleCapture`). The promise never rejects — `captureCheckpoint`
-   * catches everything — but the guard is kept so a broken capture cannot wedge a
-   * rewind.
+   * Remember one of the session's checkpoint captures while it runs, so a rewind can
+   * wait for it (`settleCapture`). Several can overlap: an older slow capture must not be
+   * forgotten because a newer one finished first. The promise never rejects —
+   * `captureCheckpoint` catches everything — but the guard is kept so a broken capture
+   * cannot wedge a rewind.
    */
   private trackCapture(capture: Promise<void>): void {
-    this.captureInFlight = capture
+    this.capturesInFlight.add(capture)
     void capture.catch(() => {}).then(() => {
-      if (this.captureInFlight === capture) this.captureInFlight = undefined
+      this.capturesInFlight.delete(capture)
     })
   }
 
   /**
-   * Wait for this session's in-flight checkpoint capture to finish before a rewind
-   * picks a checkpoint (audit S16).
+   * Wait for ALL in-flight checkpoint captures to finish before a rewind picks a
+   * checkpoint (audit S16).
    *
-   * The `turn/end` capture snapshots the working tree in the background. A rewind
-   * that chose its checkpoint before that capture finished would restore an older
-   * tree and then let the capture write the *restored* files as the just-finished
-   * turn's checkpoint — the turn's own work would be gone from disk and from the
-   * store, with `/rewind 0` pointing at the wrong tree. Awaiting the capture first
-   * means the checkpoint list a rewind reads already holds that turn's real tree.
+   * The `turn/end` capture snapshots the working tree in the background, and two turns'
+   * captures can overlap. A rewind that chose its checkpoint while any of them was still
+   * running would restore an older tree and then let that capture write the *restored*
+   * files as its turn's checkpoint — the turn's own work would be gone from disk and from
+   * the store, with `/rewind 0` pointing at the wrong tree. Awaiting every capture first
+   * means the checkpoint list a rewind reads already holds each turn's real tree.
    */
   private async settleCapture(): Promise<void> {
-    const pending = this.captureInFlight
-    if (pending === undefined) return
-    await pending.catch(() => {})
+    // Loop: a capture that was tracked while one batch was settling is waited for too
+    // (a `turn/end` can arrive between the rewind's first await and the restore).
+    while (this.capturesInFlight.size > 0) {
+      await Promise.allSettled([...this.capturesInFlight])
+    }
   }
 
   /**
@@ -636,6 +666,37 @@ export class SessionController {
     this.set({ hint })
   }
 
+  /**
+   * Hold the session-switch lock for `fn`. Re-entrant on purpose: `forkSession` and
+   * `rewindSession` complete by entering their child through the resume path, and that
+   * nested call runs inside the switch already in flight instead of refusing itself.
+   * `state.switching` is set before `fn` starts (so a prompt typed during the first
+   * await is already refused) and cleared only when the outermost switch finishes.
+   */
+  private async withSwitch<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.switchDepth === 0) this.set({ switching: true, hint: '' })
+    this.switchDepth += 1
+    try {
+      return await fn()
+    } finally {
+      this.switchDepth -= 1
+      if (this.switchDepth === 0) this.set({ switching: false })
+    }
+  }
+
+  /**
+   * Refuse a session-level call while another switch is in flight: the session on screen
+   * may be mid-close, mid-fork or mid-restore, so a request against it would land on a
+   * session that is going away. Leaves the `switching session` hint the footer shows, so
+   * the refusal is never silent.
+   */
+  private refuseWhileSwitching(): void {
+    if (this.state.switching || this.switchDepth > 0) {
+      this.set({ hint: 'switching session' })
+      throw new Error('session switch already in progress')
+    }
+  }
+
   statusRows(): Array<[string, string]> {
     const state = this.state
     const route = `${state.route.model} · ${state.route.reasoningEffort ?? 'default'} · ${state.route.provider}`
@@ -720,6 +781,12 @@ export class SessionController {
   async submit(text: string, echo = true): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
+    if (this.state.switching) {
+      // A switch is still closing, forking or restoring: a turn sent now would land on a
+      // session that is going away (or on a working tree mid-restore).
+      this.set({ hint: 'switching session' })
+      return
+    }
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       return
@@ -746,6 +813,10 @@ export class SessionController {
   async steer(text: string): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
+    if (this.state.switching) {
+      this.set({ hint: 'switching session' })
+      return
+    }
     if (!(this.state.inFlight || this.state.status === 'running')) {
       await this.submit(clean)
       return
@@ -779,33 +850,40 @@ export class SessionController {
       this.set({ hint: 'still running' })
       return
     }
-    const previous = this.state.sessionId
-    // The model/effort the user picked for this session; the new one starts from the
-    // connection's route in the SDK, so it has to be carried across explicitly.
-    const selection: ModelRoute = this.state.route
-    try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
-    // Prompts belong to the session that raised them: settle them rather than
-    // dropping the resolvers on the floor.
-    this.cancelApprovals()
-    // A capture still running reads the tree of the session we are leaving.
-    this.resetCaptureAbort()
-    this.turnCount = 0
-    const sessionId = randomUUID()
-    this.set({
-      sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      // A brand-new agent is built from the original connection options, so show that
-      // route (and no stale context window) until the selection is reapplied below.
-      route: this.connection.route, contextWindow: undefined,
-      live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
-      runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
+    if (this.state.switching) {
+      this.set({ hint: 'switching session' })
+      return
+    }
+    await this.withSwitch(async () => {
+      const previous = this.state.sessionId
+      // The model/effort the user picked for this session; the new one starts from the
+      // connection's route in the SDK, so it has to be carried across explicitly.
+      const selection: ModelRoute = this.state.route
+      try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
+      // Prompts belong to the session that raised them: settle them rather than
+      // dropping the resolvers on the floor.
+      this.cancelApprovals()
+      this.cancelQuestions()
+      // A capture still running reads the tree of the session we are leaving.
+      this.resetCaptureAbort()
+      this.turnCount = 0
+      const sessionId = randomUUID()
+      this.set({
+        sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
+        // A brand-new agent is built from the original connection options, so show that
+        // route (and no stale context window) until the selection is reapplied below.
+        route: this.connection.route, contextWindow: undefined,
+        live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+        runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
+      })
+      // The profile's own per-session state belonged to the session that just closed.
+      this.profile.onSessionReset?.(this.profileHost)
+      await this.reapplyRoute(sessionId, selection)
+      this.set({ items: [this.bannerItem()] })
+      this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
+      void this.refreshContextWindow()
+      if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
     })
-    // The profile's own per-session state belonged to the session that just closed.
-    this.profile.onSessionReset?.(this.profileHost)
-    await this.reapplyRoute(sessionId, selection)
-    this.set({ items: [this.bannerItem()] })
-    this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
-    void this.refreshContextWindow()
-    if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
   }
 
   /**
@@ -842,6 +920,7 @@ export class SessionController {
   }
 
   async setModel(provider: string, model: string): Promise<ModelRoute> {
+    this.refuseWhileSwitching()
     const result = await this.connection.client.request('session/set-config', {
       sessionId: this.state.sessionId, provider, model, reasoningEffort: null,
     }) as { selection?: { provider?: string; model?: string } }
@@ -852,6 +931,7 @@ export class SessionController {
   }
 
   async setEffort(effort: string | null): Promise<ModelRoute> {
+    this.refuseWhileSwitching()
     const result = await this.connection.client.request('session/set-config', {
       sessionId: this.state.sessionId, reasoningEffort: effort,
     }) as { selection?: { provider?: string; model?: string; reasoningEffort?: string } }
@@ -909,6 +989,18 @@ export class SessionController {
     if (this.state.pendingApproval !== undefined) this.set({ pendingApproval: undefined })
   }
 
+  /**
+   * Settle EVERY queued question as `cancelled` — not only the one on screen — so no
+   * parallel tool call hangs waiting on a prompt that left the screen (session switch,
+   * new session, child exit, close).
+   */
+  private cancelQuestions(): void {
+    const queued = this.questionQueue
+    this.questionQueue = []
+    for (const entry of queued) entry.resolve({ cancelled: true })
+    if (this.state.pendingQuestion !== undefined) this.set({ pendingQuestion: undefined })
+  }
+
   answerQuestion(answers: QuestionAnswer[]): void {
     const pending = this.state.pendingQuestion
     if (pending === undefined) return
@@ -934,11 +1026,21 @@ export class SessionController {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
     }
+    this.refuseWhileSwitching()
+    return await this.withSwitch(() => this.enterSession(sessionId))
+  }
+
+  /**
+   * The work of `resumeSession`, run inside a switch lock the caller already holds.
+   * `/fork` and `/rewind` both finish here: they are already the switch in progress, so
+   * they must not be refused by the lock they are holding.
+   */
+  private async enterSession(sessionId: string): Promise<ResumeInfo> {
     const previous = this.state.sessionId
     if (previous === sessionId) {
       return { sessionId, title: this.state.title, turns: 0, hiddenTurns: 0, replayed: false }
     }
-    if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
+    this.cancelQuestions()
     await this.connection.client.request('session/resume', { sessionId })
     if (this.state.bridgeMethods.includes('session/close')) {
       try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* nothing to close */ }
@@ -1031,6 +1133,7 @@ export class SessionController {
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
+    this.cancelQuestions()
     // A capture still running reads the tree of the session we are leaving.
     this.resetCaptureAbort()
     // The selection of the session we are leaving says nothing about the resumed
@@ -1101,44 +1204,47 @@ export class SessionController {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
     }
+    this.refuseWhileSwitching()
     if (!this.state.bridgeMethods.includes('session/fork')) {
       throw new Error('fork needs the sessionData service in this profile')
     }
-    const from = this.state.sessionId
-    const title = typeof name === 'string' ? name.trim() : ''
-    const result = await this.connection.client.request('session/fork', {
-      sessionId: from,
-      ...(title.length > 0 ? { name: title } : {}),
-    }) as { sessionId?: unknown; title?: unknown }
-    const childId = typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : ''
-    if (childId.length === 0) throw new Error('session/fork returned no session id')
-    // The bridge reports a title only when it wrote the fork's own `session/title`; a
-    // child forked without a name inherits the parent's, which is not a fork marker.
-    const forkTitle = typeof result?.title === 'string' && result.title.length > 0 ? result.title : undefined
-    // The child's log is the parent's up to this point, so a turn number names the same
-    // boundary in both: carry the parent's checkpoints into the child, as a rewind does,
-    // so `/rewind` works right after a fork instead of refusing with "checkpoints are
-    // recorded from when this TUI session opened" (audit B23). Read them before the
-    // resume, write them afterwards (`resumeSession` records a baseline for the child's
-    // own turn count first; the parent's entries — with their trees and fork points —
-    // replace it, and `pruneCheckpoints` drops anything the child does not reach).
-    const carried = loadCheckpoints(from)
-    // The child is picked up through `resumeSession`, which is also what clears the
-    // profile's per-session state (plan mode, goal, todos) and replays the child's log
-    // into it — a fork taken before the switch keeps its state if the fork itself fails.
-    const info = await this.resumeSession(childId)
-    for (const entry of carried) {
-      if (entry.turn <= this.turnCount) saveCheckpoint({ ...entry, sessionId: childId })
-    }
-    pruneCheckpoints(childId, this.turnCount)
-    // `resumeSession` replaces the transcript with the child's (identical) log, so without
-    // this line a fork would be invisible: the only lasting sign is this notice naming
-    // both ids.
-    this.addNotice(
-      `Forked ${shortSessionId(childId)} from ${shortSessionId(from)}${forkTitle === undefined ? '' : ` · ${forkTitle}`}`,
-      'dim',
-    )
-    return { ...info, from, ...(forkTitle === undefined ? {} : { forkTitle }) }
+    return await this.withSwitch(async () => {
+      const from = this.state.sessionId
+      const title = typeof name === 'string' ? name.trim() : ''
+      const result = await this.connection.client.request('session/fork', {
+        sessionId: from,
+        ...(title.length > 0 ? { name: title } : {}),
+      }) as { sessionId?: unknown; title?: unknown }
+      const childId = typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : ''
+      if (childId.length === 0) throw new Error('session/fork returned no session id')
+      // The bridge reports a title only when it wrote the fork's own `session/title`; a
+      // child forked without a name inherits the parent's, which is not a fork marker.
+      const forkTitle = typeof result?.title === 'string' && result.title.length > 0 ? result.title : undefined
+      // The child's log is the parent's up to this point, so a turn number names the same
+      // boundary in both: carry the parent's checkpoints into the child, as a rewind does,
+      // so `/rewind` works right after a fork instead of refusing with "checkpoints are
+      // recorded from when this TUI session opened" (audit B23). Read them before the
+      // resume, write them afterwards (the resume records a baseline for the child's
+      // own turn count first; the parent's entries — with their trees and fork points —
+      // replace it, and `pruneCheckpoints` drops anything the child does not reach).
+      const carried = loadCheckpoints(from)
+      // The child is picked up through the resume path, which is also what clears the
+      // profile's per-session state (plan mode, goal, todos) and replays the child's log
+      // into it — a fork taken before the switch keeps its state if the fork itself fails.
+      const info = await this.enterSession(childId)
+      for (const entry of carried) {
+        if (entry.turn <= this.turnCount) saveCheckpoint({ ...entry, sessionId: childId })
+      }
+      pruneCheckpoints(childId, this.turnCount)
+      // Entering the child replaces the transcript with its (identical) log, so without
+      // this line a fork would be invisible: the only lasting sign is this notice naming
+      // both ids.
+      this.addNotice(
+        `Forked ${shortSessionId(childId)} from ${shortSessionId(from)}${forkTitle === undefined ? '' : ` · ${forkTitle}`}`,
+        'dim',
+      )
+      return { ...info, from, ...(forkTitle === undefined ? {} : { forkTitle }) }
+    })
   }
 
   /**
@@ -1168,11 +1274,17 @@ export class SessionController {
    * the tree explicitly, so it still refuses outside a git work tree.
    */
   async rewindSession(turnsBack = 1, options?: { restoreTree?: boolean }): Promise<RewindInfo> {
-    const requestedRestore = options?.restoreTree
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
     }
+    this.refuseWhileSwitching()
+    return await this.withSwitch(() => this.rewindSessionLocked(turnsBack, options))
+  }
+
+  /** The work of `rewindSession`, run inside a switch lock the caller already holds. */
+  private async rewindSessionLocked(turnsBack: number, options?: { restoreTree?: boolean }): Promise<RewindInfo> {
+    const requestedRestore = options?.restoreTree
     const n = Number.isFinite(turnsBack) ? Math.trunc(turnsBack) : Number.NaN
     if (!Number.isFinite(n) || n < 0) throw new Error('rewind needs a number of turns (/rewind [n])')
     const from = this.state.sessionId
@@ -1264,9 +1376,9 @@ export class SessionController {
     const restored = restoreTree && checkpoint !== undefined && snapshotTree !== undefined
       ? await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshotTree })
       : undefined
-    // As with `/fork`, the child is entered through `resumeSession`, which clears the
+    // As with `/fork`, the child is entered through the resume path, which clears the
     // profile's per-session state and replays the restored log into it.
-    const info = await this.resumeSession(childId)
+    const info = await this.enterSession(childId)
     // Turns at or before the restored boundary carry into the fork, so the child can
     // rewind again; the checkpoint the child starts from is the one just restored.
     for (const entry of checkpoints) {
@@ -1472,6 +1584,7 @@ export class SessionController {
   }
 
   async selectPreset(id: string): Promise<string> {
+    this.refuseWhileSwitching()
     const result = await this.connection.client.request('preset/select', {
       sessionId: this.state.sessionId, preset: id,
     }) as { preset?: unknown }
@@ -1499,6 +1612,7 @@ export class SessionController {
   }
 
   async setWorkingDirectory(path: string): Promise<string> {
+    this.refuseWhileSwitching()
     const result = await this.connection.client.request('session/working-directory/set', {
       sessionId: this.state.sessionId, path,
     }) as { cwd?: unknown }
@@ -1566,15 +1680,25 @@ export class SessionController {
       })
       if (questions.length === 0) return Promise.resolve({ cancelled: true })
       return new Promise(resolve => {
+        let settled = false
         const pending: PendingQuestion = {
           ...(typeof p.requestId === 'string' ? { requestId: p.requestId } : {}),
           questions,
           resolve: (result) => {
-            this.set({ pendingQuestion: undefined })
+            if (settled) return
+            settled = true
+            this.questionQueue = this.questionQueue.filter(entry => entry !== pending)
             resolve(result)
+            // Only advance the modal when the question it was showing is the one that
+            // just settled; a stale resolve must not replace whatever is on screen now.
+            if (this.state.pendingQuestion === pending) this.set({ pendingQuestion: this.questionQueue[0] })
           },
         }
-        this.set({ pendingQuestion: pending })
+        // A parallel tool call may already have asked: queue behind it rather than
+        // replacing it, so the question the user is reading keeps its identity and the
+        // earlier request's promise is still answered.
+        this.questionQueue = [...this.questionQueue, pending]
+        if (this.state.pendingQuestion === undefined) this.set({ pendingQuestion: pending })
       })
     }
     throw new Error(`unhandled server request ${method}`)
@@ -1616,10 +1740,13 @@ export class SessionController {
       return
     }
     if (method === 'user-question.cancelled') {
-      const pending = this.state.pendingQuestion
-      if (pending !== undefined && (typeof p.requestId !== 'string' || pending.requestId === undefined || p.requestId === pending.requestId)) {
-        pending.resolve({ cancelled: true })
-      }
+      // The host names the request it gave up on: settle that queued question (not only
+      // the one on screen) so a parallel caller waiting behind the modal is released too.
+      const requestId = typeof p.requestId === 'string' ? p.requestId : undefined
+      const pending = requestId === undefined
+        ? this.state.pendingQuestion
+        : this.questionQueue.find(entry => entry.requestId === requestId)
+      if (pending !== undefined) pending.resolve({ cancelled: true })
       return
     }
     if (method === 'session.query.completed') {
@@ -1825,8 +1952,12 @@ export class SessionController {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    // A switch still in flight has no session left to finish against: release the lock.
+    this.switchDepth = 0
+    if (this.state.switching) this.set({ switching: false })
     // No modal survives the controller: settle what is queued before the pipe closes.
     this.cancelApprovals()
+    this.cancelQuestions()
     // Kill any checkpoint capture still running: its git child has no session left to
     // record a tree for (audit S13).
     this.resetCaptureAbort()

@@ -1094,6 +1094,56 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
   })
 
+  it('queues parallel user-question requests and asks the second after the first (Wave A2)', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const first = request('user-question/ask', {
+      requestId: 'r1', sessionId, questions: [{ id: 'q1', question: 'First?' }],
+    })
+    const second = request('user-question/ask', {
+      requestId: 'r2', sessionId, questions: [{ id: 'q2', question: 'Second?' }],
+    })
+    // The modal the user is reading keeps its identity; the second queues behind it
+    // instead of replacing it (which used to leave the first promise hanging forever).
+    expect(controller.getSnapshot().pendingQuestion?.requestId).toBe('r1')
+    expect(controller.getSnapshot().pendingQuestion?.questions[0]?.question).toBe('First?')
+
+    controller.answerQuestion([{ id: 'q1', selected: ['yes'] }])
+    await expect(first).resolves.toEqual({ answers: [{ id: 'q1', selected: ['yes'] }] })
+    // Answering the first advances to the queued one, which is still asked.
+    expect(controller.getSnapshot().pendingQuestion?.requestId).toBe('r2')
+    expect(controller.getSnapshot().pendingQuestion?.questions[0]?.question).toBe('Second?')
+
+    controller.answerQuestion([{ id: 'q2', selected: ['no'] }])
+    await expect(second).resolves.toEqual({ answers: [{ id: 'q2', selected: ['no'] }] })
+    expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
+  })
+
+  it('cancels EVERY queued question when the session goes away (Wave A2)', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const first = request('user-question/ask', { requestId: 'r1', sessionId, questions: [{ id: 'q1', question: 'First?' }] })
+    const second = request('user-question/ask', { requestId: 'r2', sessionId, questions: [{ id: 'q2', question: 'Second?' }] })
+    await controller.newSession()
+    // Both parallel callers are released — a queued question must not survive the switch.
+    await expect(first).resolves.toEqual({ cancelled: true })
+    await expect(second).resolves.toEqual({ cancelled: true })
+    expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
+
+    // Closing the controller settles what is queued just the same.
+    const other = fakeConnection()
+    const closing = new SessionController(other.connection)
+    const otherSession = closing.getSnapshot().sessionId
+    const a = other.request('user-question/ask', { requestId: 'r3', sessionId: otherSession, questions: [{ id: 'q', question: '?' }] })
+    const b = other.request('user-question/ask', { requestId: 'r4', sessionId: otherSession, questions: [{ id: 'q', question: '?' }] })
+    await closing.close()
+    await expect(a).resolves.toEqual({ cancelled: true })
+    await expect(b).resolves.toEqual({ cancelled: true })
+    expect(closing.getSnapshot().pendingQuestion).toBeUndefined()
+  })
+
   it('forks the session into a named child and resumes it', async () => {
     const events = [
       { type: 'session/title', time: 1, data: { title: 'branch name' } },
@@ -1631,6 +1681,61 @@ describe('SessionController', () => {
       const info = await controller.rewindSession(1, { restoreTree: false })
       expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, at: 2, origin: 'rewind' }])
       expect(info).toMatchObject({ sessionId: 'child-no-tree', from: parent, turn: 1, turnsBack: 1, at: 2, treeRestored: false, conversationOnly: true })
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('waits for EVERY in-flight capture before rewinding, not only the newest (Wave A2)', async () => {
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-captures-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    const deferred = (): { promise: Promise<void>; resolve: () => void } => {
+      let resolve: () => void = () => {}
+      const promise = new Promise<void>(done => { resolve = done })
+      return { promise, resolve }
+    }
+    try {
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 1500, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 2000, data: { turn: 2 } },
+        { type: 'user/message', time: 2001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 2500, data: { reason: { kind: 'completed' } } },
+      ]
+      const fake = fakeConnection({
+        'session/fork': (params: any) => ({ sessionId: 'child-captures', at: params.at }),
+        'session/history': (params: any) => ({ sessionId: params?.sessionId, header: { cwd: '/tmp' }, total: log.length, events: log, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: '/tmp' }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(fake.connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      ;(fake.connection.target as unknown as { cwd: string }).cwd = '/tmp'
+      const controller = new SessionController(fake.connection)
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      // Two overlapping background captures: turn 1's is slow, turn 2's finishes first.
+      // Tracking only the newest would let the rewind fork and restore the tree while the
+      // older capture was still reading it, corrupting that turn's checkpoint.
+      const slow = deferred()
+      const fast = deferred()
+      const internals = controller as unknown as { trackCapture(capture: Promise<void>): void }
+      internals.trackCapture(slow.promise)
+      internals.trackCapture(fast.promise)
+      const rewinding = controller.rewindSession(1)
+      fast.resolve()
+      await new Promise(resolve => { setTimeout(resolve, 50) })
+      // The newer capture finished, yet the rewind is still waiting on the older one.
+      expect(fake.calls.some(call => call[0] === 'session/fork')).toBe(false)
+      slow.resolve()
+      const info = await rewinding
+      expect(info).toMatchObject({ sessionId: 'child-captures', treeRestored: false, conversationOnly: true })
+      expect(fake.calls.find(call => call[0] === 'session/fork')?.[1]).toMatchObject({ at: 2, origin: 'rewind' })
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
@@ -2358,5 +2463,92 @@ describe('SessionController', () => {
       rmSync(state, { recursive: true, force: true })
       rmSync(repo, { recursive: true, force: true })
     }
+  })
+
+  it('refuses prompts, config writes and nested switches while a session switch is in flight', async () => {
+    const releases: Array<() => void> = []
+    const { connection, calls } = fakeConnection({
+      'session/resume': () => new Promise(resolve => { releases.push(() => resolve({})) }),
+      'session/history': () => ({ sessionId: 'old-session', header: {}, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/set-config': (params: any) => ({
+        selection: { provider: params.provider ?? 'flare', model: params.model ?? 'local-model' },
+      }),
+    })
+    const controller = new SessionController(connection)
+    const switching = controller.resumeSession('old-session')
+    // The lock is held from the call itself, so a prompt typed during the first await is
+    // refused while the session is still being closed and replayed.
+    expect(controller.getSnapshot().switching).toBe(true)
+
+    const beforeItems = controller.getSnapshot().items.length
+    await controller.submit('typed too early')
+    await controller.steer('steered too early')
+    expect(controller.getSnapshot().hint).toBe('switching session')
+    // No phantom user message and no request against the session being left.
+    expect(controller.getSnapshot().items.length).toBe(beforeItems)
+    expect(calls.filter(call => call[0] === 'session/query' || call[0] === 'session/steer')).toEqual([])
+
+    // Config writes are refused too: none of them may hit a half-switched session.
+    await expect(controller.setModel('flare', 'other')).rejects.toThrow('session switch already in progress')
+    await expect(controller.setEffort('low')).rejects.toThrow('session switch already in progress')
+    await expect(controller.selectPreset('other')).rejects.toThrow('session switch already in progress')
+    await expect(controller.setWorkingDirectory('/elsewhere')).rejects.toThrow('session switch already in progress')
+    // A second switch is refused instead of interleaving with the first.
+    await expect(controller.resumeSession('another')).rejects.toThrow('session switch already in progress')
+    await expect(controller.forkSession('branch')).rejects.toThrow('session switch already in progress')
+    await expect(controller.rewindSession(1)).rejects.toThrow('session switch already in progress')
+    // `/new` returns early with the same hint instead of throwing.
+    await controller.newSession()
+    expect(controller.getSnapshot().hint).toBe('switching session')
+    expect(controller.getSnapshot().switching).toBe(true)
+
+    for (const release of releases) release()
+    await switching
+    expect(controller.getSnapshot().switching).toBe(false)
+
+    // Once the switch is over the same prompt goes through like any other.
+    await controller.submit('now it can go')
+    expect(controller.getSnapshot().items.filter(item => item.kind === 'user').map(item => item.text)).toEqual(['now it can go'])
+    expect(calls.some(call => call[0] === 'session/query')).toBe(true)
+  })
+
+  it('shares one switch lock across fork -> resume, so a fork never refuses its own child', async () => {
+    const { connection, calls } = fakeConnection({
+      'session/fork': () => ({ sessionId: 'child-7', title: 'forked' }),
+      'session/history': (params: any) => ({ sessionId: params.sessionId, header: { cwd: '/work' }, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/set-config': (params: any) => ({
+        selection: { provider: params.provider ?? 'flare', model: params.model ?? 'local-model' },
+      }),
+    })
+    ;(connection.capabilities as { dshTui?: { methods: string[] } }).dshTui?.methods.push('session/fork')
+    const controller = new SessionController(connection)
+    const info = await controller.forkSession('branch')
+    expect(info.sessionId).toBe('child-7')
+    expect(info.forkTitle).toBe('forked')
+    expect(controller.getSnapshot().sessionId).toBe('child-7')
+    expect(controller.getSnapshot().switching).toBe(false)
+    expect(calls.some(call => call[0] === 'session/fork')).toBe(true)
+  })
+
+  it('releases the switch lock when the controller closes or the child exits', async () => {
+    const never = (): Promise<unknown> => new Promise(() => {})
+    const closing = fakeConnection({ 'session/resume': never })
+    const closed = new SessionController(closing.connection)
+    void closed.resumeSession('old-session')
+    expect(closed.getSnapshot().switching).toBe(true)
+    await closed.close()
+    expect(closed.getSnapshot().switching).toBe(false)
+
+    const exiting = fakeConnection({ 'session/resume': never })
+    const exited = new SessionController(exiting.connection)
+    void exited.resumeSession('old-session')
+    expect(exited.getSnapshot().switching).toBe(true)
+    exiting.exit({ code: 1, signal: null })
+    expect(exited.getSnapshot().switching).toBe(false)
+    // A dead child does not leave the prompt refused as "switching" forever.
+    await exited.submit('after exit')
+    expect(exited.getSnapshot().hint).not.toBe('switching session')
   })
 })

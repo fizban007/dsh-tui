@@ -38,15 +38,22 @@ function fakeStdin(): PassThrough {
 function baseState(items: SessionState['items'], extra: Partial<SessionState> = {}): SessionState {
   return {
     sessionId: 's', target: 'test', profile: 'test', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
-    status: 'running', inFlight: true, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
+    status: 'running', inFlight: true, switching: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
     thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false, ...extra,
   }
 }
 
-function fakeController(initial: SessionState): { controller: SessionController; set: (next: SessionState) => void } {
+function fakeController(initial: SessionState): {
+  controller: SessionController
+  set: (next: SessionState) => void
+  hints: string[]
+  sent: string[]
+} {
   let snapshot = initial
   const listeners = new Set<() => void>()
   const noop = (): void => {}
+  const hints: string[] = []
+  const sent: string[] = []
   const stub = {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
     getSnapshot: () => snapshot,
@@ -54,6 +61,15 @@ function fakeController(initial: SessionState): { controller: SessionController;
     addNotice: noop, addInfo: noop, addCommand: noop,
     stderrTail: () => [],
     close: async () => {},
+    // `controller.setHint` / `submit` / `steer` are the surfaces the prompt uses: record
+    // them so a test can see a refusal without a real bridge behind it.
+    setHint: (hint: string) => {
+      hints.push(hint)
+      snapshot = { ...snapshot, hint }
+      for (const listener of [...listeners]) listener()
+    },
+    submit: async (text: string) => { sent.push(text) },
+    steer: async (text: string) => { sent.push(text) },
   }
   return {
     controller: stub as unknown as SessionController,
@@ -61,6 +77,8 @@ function fakeController(initial: SessionState): { controller: SessionController;
       snapshot = next
       for (const listener of [...listeners]) listener()
     },
+    hints,
+    sent,
   }
 }
 
@@ -1087,5 +1105,81 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const escapedOut = escaped.stdout.text()
     expect(escapedOut).not.toContain('/ needle')
     expect(escapedOut).toContain('? for shortcuts')
+  })
+})
+
+describe('Wave A2: session-switch lock and hint surfacing', () => {
+  function mount(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('renders a controller hint in the footer and clears it when the user types', async () => {
+    const shown = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle', inFlight: false, hint: 'still running',
+    }))
+    const view = mount(shown.controller)
+    await tick()
+    view.app.unmount()
+    await tick()
+    const out = view.stdout.text()
+    // The refusal is in the footer's flash slot, not silently dropped.
+    expect(out).toContain('still running')
+    expect(out).not.toContain('? for shortcuts')
+
+    const cleared = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle', inFlight: false, hint: 'still running',
+    }))
+    const typed = mount(cleared.controller)
+    await tick()
+    typed.stdin.write('x')
+    await tick()
+    typed.app.unmount()
+    await tick()
+    // Typing drops the stale hint so it cannot sit in the footer forever.
+    expect(cleared.hints).toContain('')
+    expect(typed.stdout.text()).toContain('? for shortcuts')
+  })
+
+  it('clears the hint on Esc too', async () => {
+    const { controller, hints } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle', inFlight: false, hint: 'still running',
+    }))
+    const { app, stdin } = mount(controller)
+    await tick()
+    stdin.write('\x1b')
+    // A lone ESC is only dispatched once the terminal's escape timeout has passed.
+    await new Promise(resolve => setTimeout(resolve, 60))
+    app.unmount()
+    await tick()
+    expect(hints).toContain('')
+  })
+
+  it('keeps typed text and refuses to send while a session switch is in flight', async () => {
+    const { controller, sent } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle', inFlight: false, switching: true,
+    }))
+    const { app, stdin, stdout } = mount(controller)
+    await tick()
+    stdin.write('hello')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    // Nothing was sent and the draft is still sitting in the input.
+    expect(sent).toEqual([])
+    expect(out).toContain('Switching session…')
+    expect(out).toContain('hello')
   })
 })

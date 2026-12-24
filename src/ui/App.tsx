@@ -260,6 +260,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const rows = dims.rows
   const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
 
+  /**
+   * Drop a controller hint once the user acts on it. `state.hint` is set by refusals
+   * (`still running`, `switching session`), so it belongs to that moment only — typing,
+   * Esc or a submit means the user has moved on and the footer should go back to its
+   * normal hint instead of showing a stale refusal forever.
+   */
+  const clearHint = (): void => {
+    if (state.hint.length > 0) controller.setHint('')
+  }
+
   const quit = (): void => {
     void controller.close().finally(() => { exit() })
   }
@@ -761,6 +771,14 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const submitText = (text: string): void => {
     const trimmed = text.trim()
     if (trimmed.length === 0) return
+    if (state.switching) {
+      // A session switch is still in flight: a turn sent now would land on a session that
+      // is being closed, forked or rewinded. Keep what the user typed so it can go out
+      // once the switch is over.
+      showFlash('Switching session…', 2)
+      return
+    }
+    clearHint()
     setInput('')
     setCursor(0)
     setMenuDismissed(false)
@@ -794,6 +812,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   }
 
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
+    clearHint()
     const result = transform(input, cursor)
     setInput(result.value)
     setCursor(Math.max(0, Math.min(result.value.length, result.position)))
@@ -877,15 +896,22 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setMentionDismissed(false)
   }
   const helpGrid = helpGridLines(palette, width, rows, helpPage, busy, shortcuts)
+  // A flash of our own wins; otherwise a controller hint (`still running`,
+  // `switching session`) lands in the same warn-coloured slot — a refused key used to be
+  // completely silent because nothing rendered `state.hint`.
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
-    : { text: '? for shortcuts', flash: false }
+    : state.hint.length > 0
+      ? { text: state.hint, flash: true }
+      : { text: '? for shortcuts', flash: false }
   const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
 
   const inputView: RenderedLine[] = (() => {
-    const placeholder = busy
-      ? (profile?.chrome?.busyPlaceholder?.(state) ?? 'Steer the active turn')
-      : 'Ask anything · / commands · @ files'
+    const placeholder = state.switching
+      ? 'Switching session…'
+      : busy
+        ? (profile?.chrome?.busyPlaceholder?.(state) ?? 'Steer the active turn')
+        : 'Ask anything · / commands · @ files'
     if (input.length === 0) {
       return [{ spans: [
         { text: '› ', color: 'accent', bold: true },
@@ -1334,6 +1360,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
     if (fullscreen && key.meta && (key.upArrow || key.downArrow)) { jumpTurn(key.upArrow ? -1 : 1); return }
     if (key.escape && !key.ctrl) {
+      clearHint()
       // Esc over the `@` popup only closes the popup: the prompt being written (and any
       // running turn) is left alone. Typing anything reopens it.
       if (mentionToken !== undefined) { setMentionDismissed(true); return }
