@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   captureBaselineCheckpoint,
@@ -252,6 +252,90 @@ describe('rewind checkpoints', () => {
     expect(typeof result.error).toBe('string')
     expect(loadCheckpoints('s-ro', env)).toEqual([])
   })
+})
+
+describe('checkpoint store atomicity (audit S12)', () => {
+  it('moves an unparseable store aside to .bak instead of overwriting it', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-bak', env)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, '{ this is not a checkpoint list', 'utf8')
+
+    expect(loadCheckpoints('s-bak', env)).toEqual([])
+    expect((await captureTurnCheckpoint({ sessionId: 's-bak', turn: 1, cwd: repo, env })).ok).toBe(true)
+
+    const backup = `${file}.bak`
+    expect(readFileSync(backup, 'utf8')).toBe('{ this is not a checkpoint list')
+    expect(loadCheckpoints('s-bak', env)).toHaveLength(1)
+
+    // A second unreadable store takes the next free name, so the first backup survives.
+    writeFileSync(file, 'still broken', 'utf8')
+    expect(saveCheckpoint({ sessionId: 's-bak', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }, env).ok).toBe(true)
+    expect(readFileSync(backup, 'utf8')).toBe('{ this is not a checkpoint list')
+    expect(readFileSync(`${file}.bak.1`, 'utf8')).toBe('still broken')
+    expect(loadCheckpoints('s-bak', env).map(entry => entry.turn)).toEqual([2])
+  })
+
+  it('leaves no temporary file or lock behind after a save', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    expect((await captureTurnCheckpoint({ sessionId: 's-tmp', turn: 1, cwd: repo, env })).ok).toBe(true)
+    expect(saveRewindState('s-tmp', 1, 'c'.repeat(40), env).ok).toBe(true)
+    const file = checkpointsPath('s-tmp', env)
+    expect(readdirSync(dirname(file))).toEqual(['s-tmp.json'])
+  })
+
+  it('waits for another writer and reads what it wrote, so no entry is lost', async () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-race', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const first = { sessionId: 's-race', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }
+    expect(saveCheckpoint(first, env).ok).toBe(true)
+
+    const lock = `${file}.lock`
+    writeFileSync(lock, 'other writer\n', 'utf8')
+    const second = { sessionId: 's-race', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }
+    // Another process finishes its own write and releases the lock while we wait on it.
+    const other = spawn('node', ['-e', [
+      "const fs = require('node:fs')",
+      'setTimeout(() => {',
+      `  fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify(${JSON.stringify([first, second])}, null, 2) + '\\n')`,
+      `  fs.rmSync(${JSON.stringify(lock)}, { force: true })`,
+      '}, 150)',
+    ].join('\n')], { stdio: 'ignore' })
+
+    const started = Date.now()
+    const result = saveCheckpoint({ sessionId: 's-race', turn: 3, tree: 'c'.repeat(40), createdAt: 3 }, env)
+    expect(result.ok).toBe(true)
+    // It waited for the other writer instead of racing it.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100)
+    expect(loadCheckpoints('s-race', env).map(entry => entry.turn)).toEqual([1, 2, 3])
+    expect(existsSync(lock)).toBe(false)
+    other.kill()
+  })
+
+  it('breaks a stale lock, and refuses rather than hanging on a live one', () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-lock', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    writeFileSync(lock, 'dead writer\n', 'utf8')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lock, old, old)
+    expect(saveCheckpoint({ sessionId: 's-lock', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
+    expect(loadCheckpoints('s-lock', env).map(entry => entry.turn)).toEqual([1])
+
+    // A fresh lock blocks the write; it gives up instead of hanging, and what was
+    // already stored is untouched.
+    writeFileSync(lock, `${process.pid}\n`, 'utf8')
+    const blocked = saveCheckpoint({ sessionId: 's-lock', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }, env)
+    expect(blocked.ok).toBe(false)
+    expect(blocked.error).toContain('locked by another writer')
+    expect(loadCheckpoints('s-lock', env).map(entry => entry.turn)).toEqual([1])
+    // The failed write left no lock of its own and no temp file.
+    expect(readdirSync(dirname(file)).sort()).toEqual(['s-lock.json', 's-lock.json.lock'])
+  }, 15_000)
 })
 
 describe('baseline checkpoints and pruning', () => {

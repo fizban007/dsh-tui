@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
@@ -37,6 +37,14 @@ import { dirname, join, relative, resolve } from 'node:path'
  * `required=false`), and the git environment drops `GIT_CONFIG*` and
  * `GIT_ALTERNATE_OBJECT_DIRECTORIES` — so a repository config or `.gitattributes`
  * the agent wrote cannot run a hook or filter on every snapshot with no approval.
+ *
+ * The store is a JSON file per session, written **atomically**: every
+ * read-modify-write takes a lock file (`<store>.lock`, broken once stale), reads,
+ * writes a temporary file in the same directory and renames it over the store, so a
+ * reader never sees a half-written file and two writers (two TUI processes, or a
+ * capture racing a rewind's carry-over) cannot wipe each other's entries. A store
+ * that cannot be parsed is moved aside to `<store>.bak` before the first write that
+ * replaces it, so the unreadable contents are kept rather than overwritten.
  *
  * Everything here is best-effort: a directory that is not a git work tree, a
  * missing `git`, an unwritable state directory or a corrupt store file yield a
@@ -307,46 +315,183 @@ export async function gitTreeSnapshot(cwd: string): Promise<string | undefined> 
   return (await snapshotWorkingTree(cwd)).tree
 }
 
+/** Turn a parsed store into entries; `undefined` when it is not a list at all. */
+function parseStore(parsed: unknown, sessionId: string): TurnCheckpoint[] | undefined {
+  if (!Array.isArray(parsed)) return undefined
+  const out: TurnCheckpoint[] = []
+  for (const entry of parsed) {
+    if (entry === null || typeof entry !== 'object') continue
+    const candidate = entry as Record<string, unknown>
+    if (typeof candidate.turn !== 'number' || !Number.isFinite(candidate.turn)) continue
+    if (typeof candidate.tree !== 'string' || candidate.tree.length === 0) continue
+    const rewind = candidate.rewind !== null && typeof candidate.rewind === 'object' ? candidate.rewind as Record<string, unknown> : undefined
+    out.push({
+      sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
+      turn: Math.trunc(candidate.turn),
+      ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: Math.trunc(candidate.seq) } : {}),
+      tree: candidate.tree,
+      createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
+      ...(rewind !== undefined && typeof rewind.tree === 'string' && rewind.tree.length > 0
+        ? {
+            rewind: {
+              tree: rewind.tree,
+              createdAt: typeof rewind.createdAt === 'number' && Number.isFinite(rewind.createdAt) ? rewind.createdAt : 0,
+            },
+          }
+        : {}),
+    })
+  }
+  out.sort((left, right) => left.turn - right.turn)
+  return out
+}
+
+interface StoreContents {
+  entries: TurnCheckpoint[]
+  /** The store file is there but could not be read as a checkpoint list. */
+  corrupt: boolean
+}
+
+/**
+ * Read a session's store, saying whether the file was there and unreadable.
+ *
+ * A missing file is simply empty. A file that is not a JSON list (or is not JSON at
+ * all) is `corrupt`: the next write moves it aside to `<store>.bak` instead of
+ * overwriting it, so whatever it held is kept.
+ */
+function readStore(sessionId: string, env: NodeJS.ProcessEnv): StoreContents {
+  const file = checkpointsPath(sessionId, env)
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return { entries: [], corrupt: false }
+  }
+  try {
+    const entries = parseStore(JSON.parse(text), sessionId)
+    return entries === undefined ? { entries: [], corrupt: true } : { entries, corrupt: false }
+  } catch {
+    return { entries: [], corrupt: true }
+  }
+}
+
 /** Read one session's checkpoints, oldest first. A missing or corrupt store is `[]`. */
 export function loadCheckpoints(sessionId: string, env: NodeJS.ProcessEnv = process.env): TurnCheckpoint[] {
-  try {
-    const file = checkpointsPath(sessionId, env)
-    if (!existsSync(file)) return []
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    if (!Array.isArray(parsed)) return []
-    const out: TurnCheckpoint[] = []
-    for (const entry of parsed) {
-      if (entry === null || typeof entry !== 'object') continue
-      const candidate = entry as Record<string, unknown>
-      if (typeof candidate.turn !== 'number' || !Number.isFinite(candidate.turn)) continue
-      if (typeof candidate.tree !== 'string' || candidate.tree.length === 0) continue
-      const rewind = candidate.rewind !== null && typeof candidate.rewind === 'object' ? candidate.rewind as Record<string, unknown> : undefined
-      out.push({
-        sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
-        turn: Math.trunc(candidate.turn),
-        ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: Math.trunc(candidate.seq) } : {}),
-        tree: candidate.tree,
-        createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
-        ...(rewind !== undefined && typeof rewind.tree === 'string' && rewind.tree.length > 0
-          ? {
-              rewind: {
-                tree: rewind.tree,
-                createdAt: typeof rewind.createdAt === 'number' && Number.isFinite(rewind.createdAt) ? rewind.createdAt : 0,
-              },
-            }
-          : {}),
-      })
-    }
-    out.sort((left, right) => left.turn - right.turn)
-    return out
-  } catch {
-    return []
-  }
+  return readStore(sessionId, env).entries
 }
 
 export interface SaveResult {
   ok: boolean
   error?: string
+}
+
+/** Block the calling thread for `ms` milliseconds (the store lock wait is synchronous). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/** How long a writer waits for another process's store lock before giving up. */
+const STORE_LOCK_TIMEOUT_MS = 3_000
+/** Delay between lock attempts. */
+const STORE_LOCK_RETRY_MS = 20
+/** A lock file older than this belongs to a writer that is gone and may be broken. */
+const STORE_LOCK_STALE_MS = 10_000
+
+/** The lock file guarding one session's store. */
+function storeLockPath(file: string): string {
+  return `${file}.lock`
+}
+
+/**
+ * Run `fn` while holding the session store's lock, so two read-modify-write cycles
+ * cannot interleave and wipe each other's entries.
+ *
+ * The lock is an exclusively created file (`<store>.lock`) beside the store: created
+ * with `wx`, so only one writer wins; a second writer waits (the wait is synchronous,
+ * because the store API is) and breaks a lock left behind by a writer that died once
+ * it is older than {@link STORE_LOCK_STALE_MS}. If the lock cannot be taken at all —
+ * a directory we cannot write, or another live writer holding it past the timeout —
+ * this throws, and the save reports `{ ok: false, error }`.
+ */
+function withStoreLock<T>(sessionId: string, env: NodeJS.ProcessEnv, fn: (file: string) => T): T {
+  const file = checkpointsPath(sessionId, env)
+  const dir = dirname(file)
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+  const lock = storeLockPath(file)
+  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', FILE_MODE)
+      try {
+        writeFileSync(fd, `${process.pid}\n`, 'utf8')
+      } catch { /* the lock exists either way */ }
+      closeSync(fd)
+      break
+    } catch (error) {
+      if ((error as { code?: unknown } | undefined)?.code !== 'EEXIST') throw error
+    }
+    let stale = false
+    try {
+      stale = Date.now() - statSync(lock).mtimeMs > STORE_LOCK_STALE_MS
+    } catch { /* released while we looked */ }
+    if (stale) {
+      rmSync(lock, { force: true })
+      continue
+    }
+    if (Date.now() >= deadline) throw new Error(`the checkpoint store is locked by another writer (${lock})`)
+    sleepSync(STORE_LOCK_RETRY_MS)
+  }
+  try {
+    return fn(file)
+  } finally {
+    rmSync(lock, { force: true })
+  }
+}
+
+/** The first free `<store>.bak[.n]` name to move an unreadable store to. */
+function corruptBackupPath(file: string): string {
+  if (!existsSync(`${file}.bak`)) return `${file}.bak`
+  for (let attempt = 1; attempt <= 100; attempt += 1) {
+    const candidate = `${file}.bak.${attempt}`
+    if (!existsSync(candidate)) return candidate
+  }
+  return `${file}.bak`
+}
+
+/** Move an unreadable store aside so the write that replaces it does not destroy it. */
+function preserveCorruptStore(file: string): void {
+  try {
+    if (existsSync(file)) renameSync(file, corruptBackupPath(file))
+  } catch { /* the write below reports its own failure */ }
+}
+
+let storeTempSeq = 0
+
+/**
+ * Write one session's checkpoint list atomically: a temporary file in the store's
+ * own directory, then a rename over the store.
+ *
+ * The rename is atomic inside a directory, so a reader sees the old store or the new
+ * one — never a half-written file — and a write that fails before the rename leaves
+ * the previous store exactly as it was. The temporary file is removed on failure.
+ */
+function writeStore(file: string, kept: readonly TurnCheckpoint[]): SaveResult {
+  storeTempSeq += 1
+  const temp = `${file}.tmp-${process.pid}-${storeTempSeq}`
+  try {
+    writeFileSync(temp, `${JSON.stringify(kept, null, 2)}\n`, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+    // `mode` only applies on creation: tighten a temp file a different umask left
+    // readable by others, so the store the rename installs is private.
+    try {
+      if ((statSync(temp).mode & 0o077) !== 0) chmodSync(temp, FILE_MODE)
+    } catch { /* best effort */ }
+    renameSync(temp, file)
+    return { ok: true }
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true })
+    } catch { /* best effort */ }
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 /**
@@ -356,20 +501,25 @@ export interface SaveResult {
  *
  * A re-capture keeps what only the earlier entry knew: the `turn/end` `seq` (the
  * fork point) when the new report carries none, and any recorded pre-rewind state.
+ * The whole read-modify-write runs under the store lock and lands through an atomic
+ * rename, so a concurrent writer cannot interleave with it.
  */
 export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
-    const all = loadCheckpoints(checkpoint.sessionId, env)
-    const prior = all.find(entry => entry.turn === checkpoint.turn)
-    const merged: TurnCheckpoint = {
-      ...checkpoint,
-      ...(checkpoint.seq === undefined && prior?.seq !== undefined ? { seq: prior.seq } : {}),
-      ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
-    }
-    const kept = all.filter(entry => entry.turn !== checkpoint.turn)
-    kept.push(merged)
-    kept.sort((left, right) => left.turn - right.turn)
-    return writeStore(checkpoint.sessionId, kept.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
+    return withStoreLock(checkpoint.sessionId, env, (file) => {
+      const { entries: all, corrupt } = readStore(checkpoint.sessionId, env)
+      if (corrupt) preserveCorruptStore(file)
+      const prior = all.find(entry => entry.turn === checkpoint.turn)
+      const merged: TurnCheckpoint = {
+        ...checkpoint,
+        ...(checkpoint.seq === undefined && prior?.seq !== undefined ? { seq: prior.seq } : {}),
+        ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
+      }
+      const kept = all.filter(entry => entry.turn !== checkpoint.turn)
+      kept.push(merged)
+      kept.sort((left, right) => left.turn - right.turn)
+      return writeStore(file, kept.slice(-MAX_CHECKPOINTS_PER_SESSION))
+    })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
@@ -394,33 +544,18 @@ export function saveRewindState(
   try {
     const at = Math.trunc(turn)
     if (!isTreeId(tree) || !Number.isFinite(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
-    const all = loadCheckpoints(sessionId, env)
-    const prior = all.find(entry => entry.turn === at)
-    const rewind: RewindState = { tree, createdAt: now() }
-    const kept = all.filter(entry => entry.turn !== at)
-    kept.push(prior === undefined
-      ? { sessionId, turn: at, tree, createdAt: rewind.createdAt, rewind }
-      : { ...prior, rewind })
-    kept.sort((left, right) => left.turn - right.turn)
-    return writeStore(sessionId, kept.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) }
-  }
-}
-
-/** Write one session's checkpoint list (already ordered and capped) to its store. */
-function writeStore(sessionId: string, kept: readonly TurnCheckpoint[], env: NodeJS.ProcessEnv): SaveResult {
-  try {
-    const file = checkpointsPath(sessionId, env)
-    const dir = dirname(file)
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-    writeFileSync(file, `${JSON.stringify(kept, null, 2)}\n`, { encoding: 'utf8', mode: FILE_MODE })
-    // `mode` only applies on creation: tighten a file an older build (or a different
-    // umask) left readable by others. Best effort — a chmod failure is not a write failure.
-    try {
-      if ((statSync(file).mode & 0o077) !== 0) chmodSync(file, FILE_MODE)
-    } catch { /* best effort */ }
-    return { ok: true }
+    return withStoreLock(sessionId, env, (file) => {
+      const { entries: all, corrupt } = readStore(sessionId, env)
+      if (corrupt) preserveCorruptStore(file)
+      const prior = all.find(entry => entry.turn === at)
+      const rewind: RewindState = { tree, createdAt: now() }
+      const kept = all.filter(entry => entry.turn !== at)
+      kept.push(prior === undefined
+        ? { sessionId, turn: at, tree, createdAt: rewind.createdAt, rewind }
+        : { ...prior, rewind })
+      kept.sort((left, right) => left.turn - right.turn)
+      return writeStore(file, kept.slice(-MAX_CHECKPOINTS_PER_SESSION))
+    })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
@@ -484,14 +619,17 @@ export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>
  */
 export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
-    const existing = loadCheckpoints(sessionId, env)
-    const kept = existing.filter(entry => entry.turn <= maxTurn)
-    if (kept.length === existing.length) return { ok: true }
-    if (kept.length === 0) {
-      rmSync(checkpointsPath(sessionId, env), { force: true })
-      return { ok: true }
-    }
-    return writeStore(sessionId, kept, env)
+    return withStoreLock(sessionId, env, (file) => {
+      const { entries: existing, corrupt } = readStore(sessionId, env)
+      if (corrupt) preserveCorruptStore(file)
+      const kept = existing.filter(entry => entry.turn <= maxTurn)
+      if (kept.length === existing.length) return { ok: true }
+      if (kept.length === 0) {
+        rmSync(file, { force: true })
+        return { ok: true }
+      }
+      return writeStore(file, kept)
+    })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
