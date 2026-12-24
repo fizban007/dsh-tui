@@ -10,6 +10,7 @@ import type { SessionController, SessionState, ShellItem } from '../src/ui/contr
 import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import { editInExternalEditor } from '../src/core/editor.js'
+import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../src/core/gitDiff.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -2886,5 +2887,307 @@ describe('prompt queueing: Tab queues while busy (Wave 3A)', () => {
     // Idle: Tab queues nothing, and Enter submits the untouched draft.
     expect(queuedOf(controller)).toEqual([])
     expect(sent).toEqual(['hello'])
+  }, 20_000)
+})
+
+describe('/diff overlay (Wave 3C)', () => {
+  let previousStateHome: string | undefined
+  let stateHome = ''
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-diff-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  /** Ink holds a lone ESC briefly to see whether an escape sequence follows. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 80) })
+  /** A frame with its escape sequences stripped: what the terminal actually showed. */
+  const plainFrame = (text: string): string => text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+
+  const sampleDiff = (overrides: Partial<WorkingTreeDiffOk> = {}): WorkingTreeDiffOk => ({
+    ok: true,
+    repoRoot: '/tmp',
+    branch: 'main',
+    files: [
+      { path: 'src/a.ts', added: 1, removed: 1, staged: false, unstaged: true },
+      { path: 'notes.md', added: 0, removed: 0, staged: false, unstaged: false, untracked: true },
+    ],
+    stagedDiff: '',
+    unstagedDiff: [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-const sum = 1',
+      '+const add = 1',
+      '',
+    ].join('\n'),
+    untrackedFiles: ['notes.md'],
+    truncated: false,
+    ...overrides,
+  })
+
+  const cleanDiff = (branch = 'main'): WorkingTreeDiffOk => ({
+    ok: true, repoRoot: '/tmp', branch, files: [], stagedDiff: '', unstagedDiff: '', untrackedFiles: [], truncated: false,
+  })
+
+  /** A tall unstaged diff: three header rows + `count` context lines behind the summary. */
+  const tallDiff = (count: number): WorkingTreeDiffOk => ({
+    ...cleanDiff(),
+    files: [{ path: 'big.ts', added: 0, removed: 0, staged: false, unstaged: true }],
+    unstagedDiff: [
+      'diff --git a/big.ts b/big.ts',
+      '--- a/big.ts',
+      '+++ b/big.ts',
+      `@@ -1,${count} +1,${count} @@`,
+      ...Array.from({ length: count }, (_, index) => ` context line ${index + 1}`),
+      '',
+    ].join('\n'),
+  })
+
+  function mountDiff(
+    controller: SessionController,
+    loadGitDiff: typeof readWorkingTreeDiff,
+    options: { fullscreen?: boolean; columns?: number; rows?: number } = {},
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    // A TTY-ish stdout so Ink paints every frame instead of holding the only frame for
+    // unmount: the overlay's scrolling and tab switches are asserted between keypresses.
+    stdout.isTTY = true
+    stdout.columns = options.columns ?? 100
+    stdout.rows = options.rows ?? 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: options.fullscreen === true, loadGitDiff,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      // Unthrottled frames: every keypress paints immediately, so each scroll step can be
+      // asserted on the frame written since the previous one.
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Type one command into the prompt and run it with Enter. */
+  async function runDiff(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  it('opens a fullscreen overlay with the summary, the diff and the footer', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: string[] = []
+    const loadGitDiff: typeof readWorkingTreeDiff = async (cwd) => {
+      seen.push(cwd)
+      return sampleDiff()
+    }
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 20 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    const frame = stdout.lastFrame()
+    expect(seen).toEqual(['/tmp'])
+    // Header: branch, file count, totals and the active `All` tab.
+    expect(frame).toContain('Diff · main · 2 files +1 −1')
+    expect(frame).toContain('[All]')
+    // Body: the changed-files summary, the diff rows and the untracked section.
+    expect(frame).toContain('Changed files')
+    expect(frame).toContain('src/a.ts')
+    expect(frame).toContain('notes.md')
+    expect(frame).toContain('Unstaged changes')
+    expect(frame).toContain('const add = 1')
+    expect(frame).toContain('Untracked files')
+    // Footer: the key hints and the visible range.
+    expect(frame).toContain('↑↓/jk scroll · PgUp/PgDn page · Tab switch · r refresh · Esc/q close')
+    expect(frame).toContain('L1-14/14')
+    // Fullscreen paints exactly `rows` lines: header, `rows - 2` body rows (empty rows pad
+    // a diff shorter than the screen) and the footer. The 14-row diff fits a 20-row screen,
+    // so the four leftover body rows are blanks.
+    const painted = plainFrame(stdout.lastFrame()).split('\n')
+    expect(painted).toHaveLength(20)
+    // The overlay never sent anything to the session.
+    expect(sent).toEqual([])
+    app.unmount()
+  }, 20_000)
+
+  it('scrolls with j/k, pages with PgDn and jumps with G/g, reporting the range', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => tallDiff(60)
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 10 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    // 1 summary title + 1 file row + 1 blank + 1 section title + 4 diff headers + 60 context
+    // lines = 68 rows; a 10-row screen gives the body 8 of them.
+    expect(stdout.lastFrame()).toContain('L1-8/68')
+    stdin.write('j')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L2-9/68')
+    stdin.write('k')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L1-8/68')
+    stdin.write('\x1b[6~')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L9-16/68')
+    stdin.write('G')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L61-68/68')
+    stdin.write('g')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L1-8/68')
+    app.unmount()
+  }, 20_000)
+
+  it('cycles tabs with Tab, resetting scroll and the header indicator', async () => {
+    const staged = sampleDiff({
+      files: [{ path: 'src/a.ts', added: 1, removed: 1, staged: true, unstaged: false }],
+      stagedDiff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const sum = 1\n+const add = 1\n',
+      unstagedDiff: '',
+      untrackedFiles: [],
+    })
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => staged
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 12 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    expect(stdout.lastFrame()).toContain('[All]')
+    stdin.write('\t')
+    await tick()
+    expect(stdout.lastFrame()).toContain('[Unstaged]')
+    stdin.write('\t')
+    await tick()
+    const framed = stdout.lastFrame()
+    expect(framed).toContain('[Staged]')
+    expect(framed).toContain('const add = 1')
+    stdin.write('\t')
+    await tick()
+    expect(stdout.lastFrame()).toContain('[All]')
+    app.unmount()
+  }, 20_000)
+
+  it('refreshes with r, clamping the scroll to the new content', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => {
+      calls += 1
+      return calls === 1 ? tallDiff(60) : sampleDiff()
+    }
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 10 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    stdin.write('G')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L61-68/68')
+    // The refreshed diff is short: the scroll is clamped back to the top of its range.
+    stdin.write('r')
+    await tick()
+    await tick()
+    expect(calls).toBe(2)
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('L7-14/14')
+    expect(frame).not.toContain('L61-')
+    app.unmount()
+  }, 20_000)
+
+  it('closes with r when the refreshed working tree is clean', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => {
+      calls += 1
+      return calls === 1 ? sampleDiff() : cleanDiff('main')
+    }
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 12 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    expect(stdout.lastFrame()).toContain('Changed files')
+    stdin.write('r')
+    await tick()
+    await tick()
+    expect(calls).toBe(2)
+    expect(notices).toContainEqual(['Working tree clean (main)', 'dim'])
+    expect(stdout.lastFrame()).not.toContain('Changed files')
+    app.unmount()
+  }, 20_000)
+
+  it('closes with q and with Esc', async () => {
+    for (const [name, close] of [['q', 'q'], ['Esc', '\x1b']] as const) {
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const loadGitDiff: typeof readWorkingTreeDiff = async () => sampleDiff()
+      const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 100, rows: 12 })
+      await tick()
+      await runDiff(stdin, '/diff')
+      expect(stdout.lastFrame(), `${name} opens the overlay`).toContain('Changed files')
+      stdin.write(close)
+      if (close === '\x1b') await escSettle()
+      await tick()
+      const frame = stdout.lastFrame()
+      expect(frame, `${name} closes the overlay`).not.toContain('Changed files')
+      expect(frame, `${name} returns to the composer`).toContain('Ask anything')
+      app.unmount()
+      await tick()
+    }
+  }, 30_000)
+
+  it('reports a clean working tree without opening the overlay', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => cleanDiff('trunk')
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff)
+    await tick()
+    await runDiff(stdin, '/diff')
+    expect(notices).toContainEqual(['Working tree clean (trunk)', 'dim'])
+    expect(stdout.text()).toContain('Working tree clean (trunk)')
+    expect(stdout.text()).not.toContain('↑↓/jk scroll')
+    app.unmount()
+  }, 20_000)
+
+  it('reports a non-git directory without opening the overlay', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => ({ ok: false, notRepo: true, error: 'Not a git repository' })
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff)
+    await tick()
+    await runDiff(stdin, '/diff')
+    expect(notices).toContainEqual(['Not a git repository', 'dim'])
+    expect(stdout.text()).not.toContain('↑↓/jk scroll')
+    app.unmount()
+  }, 20_000)
+
+  it('rejects an unknown tab argument with the usage notice and opens the staged tab directly', async () => {
+    const staged = sampleDiff({
+      files: [{ path: 'src/a.ts', added: 1, removed: 1, staged: true, unstaged: false }],
+      stagedDiff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const sum = 1\n+const add = 1\n',
+      unstagedDiff: '',
+      untrackedFiles: [],
+    })
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => {
+      calls += 1
+      return staged
+    }
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff)
+    await tick()
+    await runDiff(stdin, '/diff weird')
+    expect(notices).toContainEqual(['Usage: /diff [all|unstaged|staged]', 'dim'])
+    expect(calls).toBe(0)
+    await runDiff(stdin, '/diff staged')
+    expect(calls).toBe(1)
+    // Inline mode paints the same header, a bounded body slice and the footer.
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Diff · main')
+    expect(frame).toContain('[Staged]')
+    expect(frame).toContain('↑↓/jk scroll')
+    app.unmount()
   }, 20_000)
 })

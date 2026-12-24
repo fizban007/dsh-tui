@@ -14,6 +14,7 @@ import {
   type RenderedLine,
   type Span,
 } from './text.js'
+import type { WorkingTreeDiffOk } from '../core/gitDiff.js'
 
 /** One run of a diff line: `changed` marks the words worth emphasising. */
 export interface DiffSegment {
@@ -393,4 +394,199 @@ export function renderUnifiedDiff(
     index += 1
   }
   return rows
+}
+
+// ---- the `/diff` overlay ------------------------------------------------------------------ //
+
+/** The `/diff` overlay's tabs: everything changed, the working tree, or the index. */
+export type DiffTab = 'all' | 'unstaged' | 'staged'
+
+/** Tab order: the `Tab` cycle and the header indicator walk this list. */
+export const DIFF_TABS: readonly DiffTab[] = ['all', 'unstaged', 'staged']
+
+/** Short labels of {@link DIFF_TABS}, as the header shows them. */
+const DIFF_TAB_LABELS: Record<DiffTab, string> = { all: 'All', unstaged: 'Unstaged', staged: 'Staged' }
+
+/** Slim gutter of the overlay's diff rows: the diff is the content, the chrome is two rows. */
+const OVERLAY_INDENT = ' '
+
+/** Notice shown when a diff stream hit the reader's byte cap. */
+const OVERLAY_TRUNCATED_NOTE = '[diff truncated at 512 KiB]'
+
+/** The keys the overlay's footer advertises. */
+const OVERLAY_FOOTER_HINT = '↑↓/jk scroll · PgUp/PgDn page · Tab switch · r refresh · Esc/q close'
+
+/** Normalize a width to whole cells (a non-finite width falls back to a safe narrow value). */
+function overlayWidth(width: number): number {
+  const cells = Number.isFinite(width) ? Math.floor(width) : 8
+  return Math.max(0, cells)
+}
+
+/**
+ * Clamp styled spans to strictly `width` terminal cells on one row: every span is
+ * sanitized (a newline becomes a space), a clipped tail carries a `…` inside the budget,
+ * and nothing past the edge is emitted. The header, footer and summary rows all go
+ * through this, so the one-row-per-line width invariant holds at any terminal size.
+ */
+function clampSpans(spans: readonly Span[], width: number): Span[] {
+  const limit = overlayWidth(width)
+  if (limit <= 0) return []
+  const out: Span[] = []
+  let used = 0
+  for (const span of spans) {
+    const clean = sanitizeTerminalText(span.text).replace(/\n/g, ' ')
+    if (clean.length === 0) continue
+    const room = limit - used
+    if (room <= 0) break
+    const cells = cellWidth(clean)
+    if (cells <= room) {
+      out.push({ ...span, text: clean })
+      used += cells
+      continue
+    }
+    out.push({ ...span, text: fitText(clean, room) })
+    break
+  }
+  return mergeSpans(out)
+}
+
+/**
+ * The rows of the `/diff` overlay for one tab: a compact changed-files summary (path,
+ * `+A −R`, `staged`/`unstaged`/`untracked` tags), then the staged, unstaged and untracked
+ * sections as unified diffs rendered with intra-line word highlights (`renderUnifiedDiff`
+ * behind the slim one-cell indent).
+ *
+ * `all` covers staged + unstaged + untracked, `unstaged` the working tree plus untracked
+ * files, `staged` the index alone. A tab with nothing to show gets its empty-state row
+ * (`No staged changes` / `No unstaged changes` / `Working tree clean`) instead of a blank
+ * screen, and a byte-capped read carries a dim `[diff truncated at 512 KiB]` notice.
+ */
+export function buildDiffOverlayLines(diff: WorkingTreeDiffOk, tab: DiffTab, width: number): RenderedLine[] {
+  const w = overlayWidth(width)
+  const rows: RenderedLine[] = []
+  const showStaged = tab === 'all' || tab === 'staged'
+  const showUnstaged = tab === 'all' || tab === 'unstaged'
+  // A diff stream ends in a newline; dropping it keeps `renderUnifiedDiff` from emitting a
+  // blank row for the trailing newline.
+  const stagedDiff = showStaged ? diff.stagedDiff.replace(/\n+$/, '') : ''
+  const unstagedDiff = showUnstaged ? diff.unstagedDiff.replace(/\n+$/, '') : ''
+  const untrackedFiles = showUnstaged ? diff.untrackedFiles : []
+  const hasStaged = stagedDiff.trim().length > 0
+  const hasUnstaged = unstagedDiff.trim().length > 0
+  const hasUntracked = untrackedFiles.length > 0
+  const files = diff.files.filter(file => (tab === 'all'
+    ? true
+    : tab === 'staged' ? file.staged : file.unstaged || file.untracked === true))
+
+  if (files.length > 0) {
+    rows.push({ spans: clampSpans([{ text: '  Changed files', color: 'accent', bold: true }], w), decor: 2 })
+    for (const file of files) {
+      const spans: Span[] = [{ text: `  ${sanitizeTerminalText(file.path)}` }]
+      if (file.added > 0 || file.removed > 0) {
+        spans.push({ text: ` +${file.added}`, color: 'ok' }, { text: ` −${file.removed}`, color: 'err' })
+      }
+      const tags: string[] = []
+      if (file.staged) tags.push('staged')
+      if (file.unstaged) tags.push('unstaged')
+      if (file.untracked === true) tags.push('untracked')
+      if (tags.length > 0) spans.push({ text: `  ${tags.join(' · ')}`, dim: true })
+      rows.push({ spans: clampSpans(spans, w), decor: 2 })
+    }
+    rows.push({ spans: [] })
+  }
+
+  const pushSection = (title: string, body: string): void => {
+    rows.push({ spans: clampSpans([{ text: `  ${title}`, color: 'accent', bold: true }], w), decor: 2 })
+    rows.push(...renderUnifiedDiff(body, w, { indent: OVERLAY_INDENT }))
+    rows.push({ spans: [] })
+  }
+
+  if (hasStaged) pushSection('Staged changes', stagedDiff)
+  if (hasUnstaged) pushSection('Unstaged changes', unstagedDiff)
+  if (hasUntracked) {
+    rows.push({ spans: clampSpans([{ text: '  Untracked files', color: 'accent', bold: true }], w), decor: 2 })
+    for (const path of untrackedFiles) {
+      rows.push({ spans: clampSpans([{ text: `  ${sanitizeTerminalText(path)}` }], w), decor: 2 })
+    }
+    rows.push({ spans: [] })
+  }
+
+  if (!hasStaged && !hasUnstaged && !hasUntracked) {
+    const message = tab === 'staged'
+      ? 'No staged changes'
+      : tab === 'unstaged' ? 'No unstaged changes' : 'Working tree clean'
+    rows.push({ spans: clampSpans([{ text: `  ${message}`, dim: true }], w), decor: 2 })
+  }
+  if (diff.truncated && (hasStaged || hasUnstaged)) {
+    rows.push({ spans: clampSpans([{ text: `  ${OVERLAY_TRUNCATED_NOTE}`, dim: true, italic: true }], w), decor: 2 })
+  }
+  // No spacer after the last section: the footer follows the content directly.
+  while (rows.length > 0 && (rows[rows.length - 1]?.spans.length ?? 0) === 0) rows.pop()
+  return rows
+}
+
+/**
+ * The `/diff` overlay's top row: ` Diff · <branch> · <N> files (+A −R)` and the tab
+ * indicator (`[All] Unstaged Staged`), clamped strictly to `width`.
+ */
+export function diffOverlayHeader(diff: WorkingTreeDiffOk, tab: DiffTab, width: number): RenderedLine {
+  const w = overlayWidth(width)
+  const count = diff.files.length
+  const added = diff.files.reduce((sum, file) => sum + file.added, 0)
+  const removed = diff.files.reduce((sum, file) => sum + file.removed, 0)
+  const branch = sanitizeTerminalText(diff.branch).replace(/\n/g, ' ')
+  const left: Span[] = [
+    { text: ' Diff', color: 'accent', bold: true },
+    { text: ' · ', dim: true },
+    { text: branch, bold: true },
+    { text: ' · ', dim: true },
+    { text: `${count} file${count === 1 ? '' : 's'}`, dim: true },
+    { text: ` +${added}`, color: 'ok' },
+    { text: ` −${removed}`, color: 'err' },
+  ]
+  const right: Span[] = []
+  DIFF_TABS.forEach((name, index) => {
+    if (index > 0) right.push({ text: ' ' })
+    const label = DIFF_TAB_LABELS[name]
+    right.push(name === tab ? { text: `[${label}]`, color: 'accent', bold: true } : { text: label, dim: true })
+  })
+  const leftWidth = cellWidth(left.map(span => span.text).join(''))
+  const rightWidth = cellWidth(right.map(span => span.text).join(''))
+  if (leftWidth + 1 + rightWidth <= w) {
+    return {
+      spans: mergeSpans([...left, { text: ' '.repeat(w - leftWidth - rightWidth) }, ...right]),
+      decor: 1,
+    }
+  }
+  return { spans: clampSpans([...left, { text: ' ' }, ...right], w), decor: 1 }
+}
+
+/**
+ * The `/diff` overlay's bottom row: the keys that drive it and the visible line range
+ * (`L1-30/120`), clamped strictly to `width`.
+ */
+export function diffOverlayFooter(
+  scrollTop: number,
+  totalLines: number,
+  viewportHeight: number,
+  width: number,
+): RenderedLine {
+  const w = overlayWidth(width)
+  const lines = Math.max(0, Math.floor(Number.isFinite(totalLines) ? totalLines : 0))
+  const viewport = Math.max(1, Math.floor(Number.isFinite(viewportHeight) ? viewportHeight : 1))
+  const top = Math.max(0, Math.min(Math.floor(Number.isFinite(scrollTop) ? scrollTop : 0), Math.max(0, lines - 1)))
+  const first = lines === 0 ? 0 : top + 1
+  const last = lines === 0 ? 0 : Math.min(lines, top + viewport)
+  const position = `L${first}-${last}/${lines}`
+  const left: Span[] = [{ text: ` ${OVERLAY_FOOTER_HINT}`, dim: true }]
+  const right: Span[] = [{ text: position, color: 'accent', bold: true }]
+  const leftWidth = cellWidth(OVERLAY_FOOTER_HINT) + 1
+  const rightWidth = cellWidth(position)
+  if (leftWidth + 1 + rightWidth <= w) {
+    return {
+      spans: mergeSpans([...left, { text: ' '.repeat(w - leftWidth - rightWidth) }, ...right]),
+      decor: 1,
+    }
+  }
+  return { spans: clampSpans([...left, { text: ' ' }, ...right], w), decor: 1 }
 }

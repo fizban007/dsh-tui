@@ -10,6 +10,8 @@ import {
   formatPastePill, pruneUnusedPills, segmentTextWithPills, shouldFoldPaste,
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
+import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
+import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffTab } from './diff.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
@@ -198,6 +200,7 @@ export function App({
   persistPreferences = updatePreferences, enableHyperlinks,
   runShell = runLocalShell,
   editExternal = editInExternalEditor,
+  loadGitDiff = readWorkingTreeDiff,
 }: {
   controller: SessionController
   targetName: string
@@ -230,6 +233,11 @@ export function App({
    * round-trip; injectable so tests never spawn an editor.
    */
   editExternal?: typeof editInExternalEditor
+  /**
+   * How `/diff` reads the working tree. Defaults to the real git reader; injectable so
+   * tests never spawn a `git` process.
+   */
+  loadGitDiff?: typeof readWorkingTreeDiff
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -266,6 +274,8 @@ export function App({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex, setSearchIndex] = useState(0)
+  /** `/diff`: the working-tree diff overlay, the tab it is showing and its scroll offset. */
+  const [diffOverlay, setDiffOverlay] = useState<{ data: WorkingTreeDiffOk; tab: DiffTab; scroll: number } | undefined>(undefined)
   /** Theme choice (`auto` follows the terminal); `DSH_TUI_THEME` wins over the saved file. */
   const [themePref, setThemePref] = useState<ThemePreference>(() => envThemeOverride() ?? initialPreferences?.theme ?? 'auto')
   /** What the terminal said its background is; fixed for the mount, probed before Ink. */
@@ -353,6 +363,8 @@ export function App({
     press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined; mentionPress.current = undefined
     setRewindChoice(undefined); lastEsc.current = undefined
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
+    // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
+    setDiffOverlay(undefined)
     // Folded pastes belong to the session they were typed in.
     clearPasteStore()
   }, [state.sessionId])
@@ -381,6 +393,14 @@ export function App({
 
   const width = dims.cols
   const rows = dims.rows
+  // `/diff` overlay geometry: the header and footer own one row each, so fullscreen gives
+  // the diff exactly `rows - 2` rows (padded when short, keeping the screen full); inline
+  // shows a bounded slice in the live region. The scroll offset is clamped at render, so a
+  // refresh that shrinks the diff can never leave the view past its end.
+  const overlayViewport = fullscreen ? Math.max(1, rows - 2) : Math.max(8, rows - 6)
+  const overlayLines = diffOverlay === undefined ? [] : buildDiffOverlayLines(diffOverlay.data, diffOverlay.tab, width)
+  const overlayMaxScroll = Math.max(0, overlayLines.length - overlayViewport)
+  const overlayScroll = Math.min(diffOverlay?.scroll ?? 0, overlayMaxScroll)
   const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
 
   /**
@@ -1023,6 +1043,37 @@ export function App({
     flash: (text, seconds) => showFlash(text, seconds),
   })
 
+  /**
+   * `/diff`: read the working tree and open (or refresh) the overlay for `tab`.
+   *
+   * A non-repository, a failed read, or a clean tree never opens an overlay: it is reported
+   * in the transcript (and flashed when it is good news) instead. Refreshing keeps the
+   * current scroll offset, clamped to the new content, so `r` does not jump the view.
+   */
+  const openDiffOverlay = async (tab: DiffTab, keepScroll = false): Promise<void> => {
+    const res = await loadGitDiff(state.cwd)
+    if (!res.ok) {
+      controller.addNotice(
+        res.notRepo === true ? 'Not a git repository' : `diff failed: ${res.error}`,
+        res.notRepo === true ? 'dim' : 'err',
+      )
+      if (keepScroll) setDiffOverlay(undefined)
+      return
+    }
+    if (res.files.length === 0 && res.untrackedFiles.length === 0 && res.stagedDiff.length === 0 && res.unstagedDiff.length === 0) {
+      showFlash(`Working tree clean (${res.branch})`, 3)
+      controller.addNotice(`Working tree clean (${res.branch})`, 'dim')
+      if (keepScroll) setDiffOverlay(undefined)
+      return
+    }
+    const maxScroll = Math.max(0, buildDiffOverlayLines(res, tab, width).length - overlayViewport)
+    setDiffOverlay(current => {
+      // A refresh that lands after the overlay was closed must not reopen it.
+      if (keepScroll && current === undefined) return current
+      return { data: res, tab, scroll: keepScroll ? Math.min(current?.scroll ?? 0, maxScroll) : 0 }
+    })
+  }
+
   const runLocalCommand = async (name: string, raw: string, args: string): Promise<void> => {
     if (name === '/quit') { if (raw.length > 0) controller.addCommand(raw); quit(); return }
     if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
@@ -1113,6 +1164,16 @@ export function App({
         } catch (error) {
           controller.addNotice(`cwd failed: ${typeError(error)}`, 'err')
         }
+        break
+      }
+      case '/diff': {
+        const arg = args.trim().toLowerCase()
+        if (arg.length > 0 && arg !== 'all' && arg !== 'unstaged' && arg !== 'staged') {
+          controller.addNotice('Usage: /diff [all|unstaged|staged]', 'dim')
+          break
+        }
+        const tab: DiffTab = arg === 'unstaged' ? 'unstaged' : arg === 'staged' ? 'staged' : 'all'
+        await openDiffOverlay(tab)
         break
       }
       case '/thinking': openThinkingPicker(); break
@@ -1563,6 +1624,18 @@ export function App({
   const handleMouse = (event: SgrMouseEvent): void => {
     if (!fullscreen || !mouseCapture) return
     const direction = wheelDirection(event.button)
+    if (diffOverlay !== undefined) {
+      // The overlay owns the wheel while it is open: it scrolls the diff, nothing else.
+      if (direction !== undefined) {
+        const step = 3 * ((event.button & 8) !== 0 ? 5 : 1)
+        setDiffOverlay(current => {
+          if (current === undefined) return current
+          const max = Math.max(0, buildDiffOverlayLines(current.data, current.tab, width).length - overlayViewport)
+          return { ...current, scroll: Math.max(0, Math.min(max, current.scroll + direction * step)) }
+        })
+      }
+      return
+    }
     if (direction !== undefined) {
       // The approval prompt keeps the transcript scrollable (wheel scrolls the buffer; Up/Down or click
       // still choose Allow/Reject). List pickers keep wheel-for-selection.
@@ -1757,6 +1830,31 @@ export function App({
 
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
+    if (diffOverlay !== undefined) {
+      // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
+      // all sit behind it, so nothing typed here can leak into the prompt or steer a turn.
+      const plain = !key.ctrl && !key.meta && !key.shift
+      const scrollTo = (next: number): void => {
+        setDiffOverlay(current => current === undefined
+          ? current
+          : { ...current, scroll: Math.max(0, Math.min(overlayMaxScroll, next)) })
+      }
+      if (key.tab) {
+        const nextTab = DIFF_TABS[(DIFF_TABS.indexOf(diffOverlay.tab) + 1) % DIFF_TABS.length] ?? 'all'
+        // A new tab is new content: reading it starts at the top.
+        setDiffOverlay(current => current === undefined ? current : { ...current, tab: nextTab, scroll: 0 })
+        return
+      }
+      if (key.escape || (chunk === 'q' && plain) || (key.ctrl && chunk === 'c')) { setDiffOverlay(undefined); return }
+      if (chunk === 'r' && plain) { void openDiffOverlay(diffOverlay.tab, true); return }
+      if (key.upArrow || (chunk === 'k' && plain)) { scrollTo(overlayScroll - 1); return }
+      if (key.downArrow || (chunk === 'j' && plain)) { scrollTo(overlayScroll + 1); return }
+      if (key.pageUp || (chunk === 'u' && plain)) { scrollTo(overlayScroll - overlayViewport); return }
+      if (key.pageDown || (chunk === ' ' && plain) || (chunk === 'd' && plain)) { scrollTo(overlayScroll + overlayViewport); return }
+      if (key.home || (chunk === 'g' && plain)) { scrollTo(0); return }
+      if (key.end || chunk === 'G') { scrollTo(overlayMaxScroll); return }
+      return
+    }
     if (activePicker !== undefined && pickerView !== undefined) {
       if (fullscreen) {
         const page = Math.max(1, viewportHeight - 2)
@@ -2123,7 +2221,7 @@ export function App({
   // newlines, so it can never be mistaken for Enter/useInput chunks.
   usePaste((text) => {
     const pasted = normalizePaste(text)
-    if (pasted.length === 0 || helpOpen) return
+    if (pasted.length === 0 || helpOpen || diffOverlay !== undefined) return
     if (activePicker !== undefined && pickerView !== undefined) {
       if (activePicker.filterable) {
         const filterText = pasted.replace(/\s+/g, ' ')
@@ -2138,6 +2236,30 @@ export function App({
     }
     insertPastedText(pasted)
   })
+
+  if (diffOverlay !== undefined) {
+    // The `/diff` overlay replaces the whole screen: fullscreen paints exactly `rows` lines
+    // (one header, `rows - 2` diff rows padded with blanks when the diff is shorter, one
+    // footer) so the 1-row invariant and the exact-height contract both hold; inline paints
+    // a bounded slice of the same three parts in the live region.
+    const body = overlayLines.slice(overlayScroll, overlayScroll + overlayViewport)
+    const padding: RenderedLine[] = fullscreen
+      ? Array.from({ length: Math.max(0, overlayViewport - body.length) }, () => ({ spans: [] }))
+      : []
+    const overlayRender = safeRows([
+      diffOverlayHeader(diffOverlay.data, diffOverlay.tab, width),
+      ...body,
+      ...padding,
+      diffOverlayFooter(overlayScroll, overlayLines.length, overlayViewport, width),
+    ], width)
+    return (
+      <Box flexDirection="column" height={fullscreen ? rows : undefined}>
+        {overlayRender.map((line, index) => (
+          <SpanLine key={`d${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />
+        ))}
+      </Box>
+    )
+  }
 
   // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
   // then the search highlights, then the rail appended into the reserved columns. The

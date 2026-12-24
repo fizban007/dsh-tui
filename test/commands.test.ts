@@ -77,6 +77,16 @@ describe('slash commands', () => {
     expect(menuMatches('/con').map(command => command.name)).toEqual(['/config'])
     expect(shownCommands().some(command => command.name === '/config')).toBe(true)
   })
+  it('offers /diff in the Session group', () => {
+    const session = commandGroups().find(group => group.group === 'Session')
+    expect(session?.commands.map(command => command.name)).toContain('/diff')
+    expect(resolveCommand('/diff')?.group).toBe('Session')
+    expect(resolveCommand('/diff')?.kind).toBe('local')
+    expect(isNativeCommand('/diff')).toBe(false)
+    // `/di` matches `/diag` too, so `/diff` only has to appear among the menu rows.
+    expect(menuMatches('/di').map(command => command.name)).toContain('/diff')
+    expect(shownCommands().some(command => command.name === '/diff')).toBe(true)
+  })
   it('gates /preset on the preset/list capability when capabilities are known', () => {
     const withPresets = shownCommands(undefined, undefined, ['preset/list']).map(command => command.name)
     const withoutPresets = shownCommands(undefined, undefined, ['session/list']).map(command => command.name)

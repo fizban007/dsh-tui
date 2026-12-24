@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildDiffOverlayLines,
   computeWordDiff,
+  diffOverlayFooter,
+  diffOverlayHeader,
   pairDiffBlock,
   renderDiffTextSpans,
   renderUnifiedDiff,
   tokenizeDiffLine,
   type DiffSegment,
 } from '../src/ui/diff.js'
+import type { WorkingTreeDiffOk } from '../src/core/gitDiff.js'
 import { cellWidth } from '../src/ui/text.js'
 import { INDENT, PALETTES } from '../src/ui/theme.js'
 import type { RenderedLine } from '../src/ui/lines.js'
@@ -370,5 +374,219 @@ describe('diff palette entries', () => {
     expect(PALETTES.dark.del_word_bg).toBe('#732A35')
     expect(PALETTES.light.add_word_bg).toBe('#AEE5BA')
     expect(PALETTES.light.del_word_bg).toBe('#F4B8B4')
+  })
+})
+
+describe('diff overlay (Wave 3C)', () => {
+  const stagedDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,2 +1,2 @@',
+    '-const sum = 1',
+    '+const add = 1',
+    '',
+  ].join('\n')
+  const unstagedDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -5,1 +5,1 @@',
+    '-return 0',
+    '+return 1',
+    '',
+  ].join('\n')
+
+  function sample(over: Partial<WorkingTreeDiffOk> = {}): WorkingTreeDiffOk {
+    return {
+      ok: true,
+      repoRoot: '/repo',
+      branch: 'main',
+      files: [
+        { path: 'src/a.ts', added: 2, removed: 2, staged: true, unstaged: true },
+        { path: 'notes.txt', added: 0, removed: 0, staged: false, unstaged: false, untracked: true },
+      ],
+      stagedDiff,
+      unstagedDiff,
+      untrackedFiles: ['notes.txt'],
+      truncated: false,
+      ...over,
+    }
+  }
+
+  function allText(rows: readonly RenderedLine[]): string {
+    return rows.map(textOf).join('\n')
+  }
+
+  it('shows the summary block, every section and word highlights on the all tab', () => {
+    const rows = buildDiffOverlayLines(sample(), 'all', 80)
+    const body = allText(rows)
+    // Changed-files summary: path, counts and status tags.
+    expect(body).toContain('Changed files')
+    expect(body).toContain('src/a.ts +2 −2  staged · unstaged')
+    expect(body).toContain('notes.txt  untracked')
+    // Sections in order, with the untracked list last.
+    const stagedAt = body.indexOf('Staged changes')
+    const unstagedAt = body.indexOf('Unstaged changes')
+    const untrackedAt = body.indexOf('Untracked files')
+    expect(stagedAt).toBeGreaterThanOrEqual(0)
+    expect(unstagedAt).toBeGreaterThan(stagedAt)
+    expect(untrackedAt).toBeGreaterThan(unstagedAt)
+    // Both diffs render with intra-line word highlights and the slim overlay indent.
+    expect(rows.some(row => row.spans.some(span => span.bg === 'del_word_bg' && span.text === 'sum'))).toBe(true)
+    expect(rows.some(row => row.spans.some(span => span.bg === 'add_word_bg' && span.text === 'add'))).toBe(true)
+    expect(body).toContain(' + const add = 1')
+    expect(body).toContain(' - return 0')
+    // No blank spacer is left behind at the end.
+    expect(rows.at(-1)?.spans.length).toBeGreaterThan(0)
+  })
+
+  it('filters each tab to its own sections and files', () => {
+    const staged = buildDiffOverlayLines(sample(), 'staged', 80)
+    const stagedText = allText(staged)
+    expect(stagedText).toContain('Staged changes')
+    expect(stagedText).not.toContain('Unstaged changes')
+    expect(stagedText).not.toContain('Untracked files')
+    expect(stagedText).toContain('src/a.ts +2 −2')
+    expect(stagedText).not.toContain('notes.txt')
+    expect(stagedText).toContain('const add = 1')
+    expect(stagedText).not.toContain('return 1')
+
+    const unstaged = buildDiffOverlayLines(sample(), 'unstaged', 80)
+    const unstagedText = allText(unstaged)
+    expect(unstagedText).not.toContain('Staged changes')
+    expect(unstagedText).toContain('Unstaged changes')
+    expect(unstagedText).toContain('Untracked files')
+    expect(unstagedText).toContain('notes.txt')
+    expect(unstagedText).toContain('return 1')
+    expect(unstagedText).not.toContain('const add = 1')
+    // No word highlight leaks over from the staged section.
+    expect(unstaged.some(row => row.spans.some(span => span.bg === 'del_word_bg' && span.text === 'sum'))).toBe(false)
+  })
+
+  it('renders an empty-state row when a tab has nothing to show', () => {
+    const clean: WorkingTreeDiffOk = {
+      ok: true, repoRoot: '/repo', branch: 'main', files: [], stagedDiff: '', unstagedDiff: '', untrackedFiles: [], truncated: false,
+    }
+    expect(buildDiffOverlayLines(clean, 'all', 60).map(textOf)).toEqual(['  Working tree clean'])
+    expect(buildDiffOverlayLines(clean, 'staged', 60).map(textOf)).toEqual(['  No staged changes'])
+    expect(buildDiffOverlayLines(clean, 'unstaged', 60).map(textOf)).toEqual(['  No unstaged changes'])
+
+    // Only unstaged work: the staged tab is empty while the unstaged one has content.
+    const dirty = sample({ stagedDiff: '', files: [{ path: 'src/a.ts', added: 1, removed: 1, staged: false, unstaged: true }] })
+    expect(allText(buildDiffOverlayLines(dirty, 'staged', 60))).toContain('No staged changes')
+    const unstagedText = allText(buildDiffOverlayLines(dirty, 'unstaged', 60))
+    expect(unstagedText).not.toContain('No unstaged changes')
+    expect(unstagedText).toContain('Unstaged changes')
+  })
+
+  it('adds the truncation notice only when a rendered diff was cut at the byte cap', () => {
+    const truncated = buildDiffOverlayLines(sample({ truncated: true }), 'all', 80)
+    const notice = truncated.at(-1)
+    expect(notice).toBeDefined()
+    expect(textOf(notice as RenderedLine)).toBe('  [diff truncated at 512 KiB]')
+    expect(notice?.spans.every(span => span.dim === true && span.italic === true)).toBe(true)
+    expect(allText(buildDiffOverlayLines(sample(), 'all', 80))).not.toContain('[diff truncated')
+
+    // A tab that renders no diff section does not claim the diff was truncated.
+    const stagedEmpty = sample({ truncated: true, stagedDiff: '', files: [] })
+    expect(allText(buildDiffOverlayLines(stagedEmpty, 'staged', 80))).not.toContain('[diff truncated')
+  })
+
+  it('draws the header with branch, file totals and the active tab indicator', () => {
+    const all = diffOverlayHeader(sample(), 'all', 100)
+    expect(textOf(all)).toContain(' Diff · main · 2 files +2 −2')
+    expect(textOf(all)).toContain('[All] Unstaged Staged')
+    expect(cellWidth(textOf(all))).toBe(100)
+    expect(all.spans.find(span => span.text === '[All]')).toMatchObject({ color: 'accent', bold: true })
+
+    const staged = diffOverlayHeader(sample(), 'staged', 100)
+    expect(textOf(staged)).toContain('All Unstaged [Staged]')
+    expect(textOf(staged)).not.toContain('[All]')
+    const unstaged = diffOverlayHeader(sample(), 'unstaged', 100)
+    expect(textOf(unstaged)).toContain('All [Unstaged] Staged')
+
+    // One file reads singular.
+    const one = diffOverlayHeader(sample({ files: [{ path: 'a.ts', added: 1, removed: 0, staged: false, unstaged: true }] }), 'all', 100)
+    expect(textOf(one)).toContain('1 file ')
+  })
+
+  it('draws the footer with the key hints and the visible line range', () => {
+    const top = diffOverlayFooter(0, 120, 30, 100)
+    expect(textOf(top)).toContain('↑↓/jk scroll')
+    expect(textOf(top)).toContain('PgUp/PgDn page')
+    expect(textOf(top)).toContain('Tab switch')
+    expect(textOf(top)).toContain('r refresh')
+    expect(textOf(top)).toContain('Esc/q close')
+    expect(textOf(top)).toContain('L1-30/120')
+    expect(cellWidth(textOf(top))).toBe(100)
+
+    expect(textOf(diffOverlayFooter(60, 120, 30, 100))).toContain('L61-90/120')
+    // A scroll position past the end is clamped to the last page's start.
+    expect(textOf(diffOverlayFooter(500, 120, 30, 100))).toContain('L120-120/120')
+    // A short document clamps the end to its own length, and an empty one reports nothing.
+    expect(textOf(diffOverlayFooter(0, 5, 30, 100))).toContain('L1-5/5')
+    expect(textOf(diffOverlayFooter(0, 0, 30, 100))).toContain('L0-0/0')
+  })
+
+  it('keeps the header and footer to one row inside the width at every size from 24 to 120', () => {
+    const diff = sample({ branch: 'feature/a-very-long-branch-name-that-never-fits' })
+    for (let width = 24; width <= 120; width += 1) {
+      for (const tab of ['all', 'unstaged', 'staged'] as const) {
+        const header = textOf(diffOverlayHeader(diff, tab, width))
+        expect(cellWidth(header), `header ${width}: ${header}`).toBeLessThanOrEqual(width)
+        expect(header).not.toContain('\n')
+      }
+      for (const [scrollTop, total, viewport] of [[0, 120, 30], [90, 120, 30], [0, 0, 30], [3, 4, 30]] as const) {
+        const footer = textOf(diffOverlayFooter(scrollTop, total, viewport, width))
+        expect(cellWidth(footer), `footer ${width}: ${footer}`).toBeLessThanOrEqual(width)
+        expect(footer).not.toContain('\n')
+      }
+    }
+  })
+
+  it('keeps every overlay row inside the width and free of escapes at widths 24 to 120', () => {
+    const nasty: WorkingTreeDiffOk = {
+      ok: true, repoRoot: '/repo', branch: 'main', truncated: true,
+      files: [
+        { path: `src/${'deep/'.repeat(20)}file.ts`, added: 3, removed: 3, staged: true, unstaged: true },
+        { path: 'notes \x1b[31mred\x1b[0m.txt', added: 0, removed: 0, staged: false, unstaged: false, untracked: true },
+      ],
+      stagedDiff: [
+        'diff --git a/file.ts b/file.ts',
+        '--- a/file.ts',
+        '+++ b/file.ts',
+        '@@ -1,3 +1,3 @@',
+        '-\tconst value = "日本語のテキスト" + x',
+        '+\tconst value = "日本語のテキスト" + y',
+        `-const long = ${'x'.repeat(200)}`,
+        `+const long = ${'y'.repeat(200)}`,
+        '-old \x1b[31mred\x1b[0m line',
+        '+new \x07bell line',
+        '... [truncated 99 more lines]',
+      ].join('\n'),
+      unstagedDiff: [
+        '--- a/file.ts',
+        '+++ b/file.ts',
+        '@@ -1 +1 @@',
+        '-a',
+        '+b',
+      ].join('\n'),
+      untrackedFiles: [`notes/${'deep/'.repeat(30)}new file.txt`],
+    }
+    for (let width = 24; width <= 120; width += 1) {
+      for (const tab of ['all', 'unstaged', 'staged'] as const) {
+        const rows = buildDiffOverlayLines(nasty, tab, width)
+        expect(rows.length).toBeGreaterThan(0)
+        for (const row of rows) {
+          const text = textOf(row)
+          expect(cellWidth(text), `width ${width}: ${text}`).toBeLessThanOrEqual(width)
+          expect(text).not.toContain('\x1b')
+          expect(text).not.toContain('\x07')
+          expect(text).not.toContain('\n')
+        }
+      }
+    }
   })
 })
