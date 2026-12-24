@@ -994,6 +994,8 @@ interface LogPrefixBlock {
    * turn closed, e.g. when a cancelled turn's tools settle late) the prefix is stale.
    */
   openCalls: string[]
+  /** Where the prefix's user turns start, so a reused prefix still answers `turnOffsets`. */
+  turnOffsets: TurnOffset[]
 }
 
 /**
@@ -1033,6 +1035,8 @@ export interface LogRenderCache {
   liveLine: number | undefined
   /** The item index that tail began at (identity check for the cached offset). */
   liveItem: number | undefined
+  /** Where each user turn starts in `lines` (the timeline rail's ticks). */
+  turnOffsets: TurnOffset[] | undefined
   /** The finalized prefix: items up to the last `turn-end` and the rows they produced. */
   prefix: LogPrefixBlock | undefined
 }
@@ -1054,6 +1058,7 @@ export function createLogRenderCache(): LogRenderCache {
     lines: undefined,
     liveLine: undefined,
     liveItem: undefined,
+    turnOffsets: undefined,
     prefix: undefined,
   }
 }
@@ -1108,6 +1113,26 @@ function prefixStillValid(
 ): boolean {
   if (prefix.openCalls.some(callId => results.has(callId))) return false
   return prefix.openCalls.length === 0 || progressSame
+}
+
+/**
+ * Where one user turn starts in the rendered transcript: the timeline rail draws a tick
+ * per entry, `Alt+↑/↓` jumps the viewport between them, and the rewind/search UI can
+ * name the prompt. Recorded as the prompt's rows are laid out.
+ */
+export interface TurnOffset {
+  /** The `user` item's id. */
+  id: number
+  /** Line index of the turn's first prompt row in the rendered transcript. */
+  line: number
+  /** The prompt's first line, whitespace collapsed (a label, never rendered as a row). */
+  preview: string
+}
+
+/** A turn's one-line label for the rail and pickers. */
+function turnPreview(text: string): string {
+  const first = (text.split('\n')[0] ?? '').replace(/\s+/g, ' ').trim()
+  return first.length <= 80 ? first : `${first.slice(0, 79)}…`
 }
 
 /** The tool-group class an item belongs to, or undefined when it is not a tool item at all. */
@@ -1180,6 +1205,7 @@ function renderLogItems(
   ctx: LogContext,
   folds: FoldOverrides,
   out: RenderedLine[],
+  turnOffsets: TurnOffset[],
   st: RenderState,
   consumed: Set<number>,
   start: number,
@@ -1230,6 +1256,9 @@ function renderLogItems(
         break
       case 'user': {
         gap('user')
+        // Recorded before the prompt's own rows, so the offset is the row the rail tick
+        // and an `Alt+↑/↓` jump land on.
+        turnOffsets.push({ id: item.id, line: out.length, preview: turnPreview(item.text) })
         const open = turns?.get(item.id) ?? true
         const target: ClickTarget = { kind: 'turn', id: item.id, expanded: open }
         const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
@@ -1420,6 +1449,8 @@ export interface LogRender {
    * (plus the provisional streaming rows) in the live region.
    */
   liveStart: number
+  /** Where each user turn starts in `lines`, in transcript order. */
+  turnOffsets: TurnOffset[]
 }
 
 /**
@@ -1453,13 +1484,18 @@ export function buildLogLinesSplit(
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
   if (keyHit && progressSame && profileStateSame && cache.items === items && cache.lines !== undefined) {
-    return { lines: cache.lines, liveStart: cache.liveLine ?? cache.lines.length }
+    return {
+      lines: cache.lines,
+      liveStart: cache.liveLine ?? cache.lines.length,
+      turnOffsets: cache.turnOffsets ?? [],
+    }
   }
 
   const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
   for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
 
   const out: RenderedLine[] = []
+  const turnOffsets: TurnOffset[] = []
   const consumed = new Set<number>()
   const st: RenderState = { printed: false, inTurn: false, inReply: false, silentTurn: false }
 
@@ -1482,6 +1518,8 @@ export function buildLogLinesSplit(
     }
     if (reusable) {
       for (const line of candidate.lines) out.push(line)
+      // The prefix rows are copied verbatim, so its turns keep the offsets they had.
+      for (const turn of candidate.turnOffsets) turnOffsets.push(turn)
       st.printed = candidate.printed
       for (const id of candidate.consumed) consumed.add(id)
       start = candidate.items.length
@@ -1501,7 +1539,7 @@ export function buildLogLinesSplit(
     splitLine: undefined,
     ...(itemLines === undefined ? {} : { itemLines }),
   }
-  renderLogItems(items, results, state, ctx, folds, out, st, consumed, start, boundary, track)
+  renderLogItems(items, results, state, ctx, folds, out, turnOffsets, st, consumed, start, boundary, track)
 
   // Where the live tail starts: the offset recorded for the live item in this render, or
   // one cached inside the reused prefix, else the end of the transcript (all final).
@@ -1524,13 +1562,16 @@ export function buildLogLinesSplit(
     cache.lines = out
     cache.liveLine = liveStart
     cache.liveItem = liveItem
+    cache.turnOffsets = turnOffsets
     if (boundary !== undefined && boundary.lineCount !== undefined) {
+      const prefixLines = boundary.lineCount
       cache.prefix = {
         items: items.slice(0, cut + 1),
-        lines: out.slice(0, boundary.lineCount),
+        lines: out.slice(0, prefixLines),
         consumed: boundary.consumed,
         printed: boundary.printed,
         itemLines: (itemLines ?? []).slice(0, cut + 1),
+        turnOffsets: turnOffsets.filter(turn => turn.line < prefixLines),
         openCalls: items.slice(0, cut + 1)
           .filter((item): item is Extract<Item, { kind: 'tool-call' }> => item.kind === 'tool-call' && !results.has(item.callId))
           .map(item => item.callId),
@@ -1539,7 +1580,7 @@ export function buildLogLinesSplit(
       cache.prefix = undefined
     }
   }
-  return { lines: out, liveStart }
+  return { lines: out, liveStart, turnOffsets }
 }
 
 /** The rendered transcript (see {@link buildLogLinesSplit}). */

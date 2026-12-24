@@ -335,6 +335,8 @@ describe('core isolation: the core never knows Flare', () => {
     'ui/chrome.ts',
     'ui/lines.ts',
     'ui/controller.ts',
+    'ui/rail.ts',
+    'ui/search.ts',
     'core/commands.ts',
     'core/tools.ts',
   ]

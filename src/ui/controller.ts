@@ -243,6 +243,19 @@ export interface RewindInfo {
   removedFiles?: number
 }
 
+/**
+ * One completed turn as a rewind destination, newest first: what the double-Esc rewind
+ * picker lists. `turnsBack` is the argument `rewindSession` takes, `hasCheckpoint` says
+ * whether the working tree can be put back to that boundary too.
+ */
+export interface RewindTarget {
+  turnsBack: number
+  turn: number
+  /** The prompt that started the turn (empty when the turn had no user message). */
+  text: string
+  hasCheckpoint: boolean
+}
+
 export interface SessionState {
   sessionId: string
   target: string
@@ -1128,8 +1141,15 @@ export class SessionController {
    * conversation: the pre-rewind state recorded on the session a rewind was taken
    * from, or the state after the latest turn when there was none — it undoes the
    * last rewind.
+   *
+   * `options.restoreTree: false` rewinds the conversation alone: no snapshot of the
+   * working tree is taken, no checkpoint is restored, and the files are left exactly
+   * as they are (`treeRestored: false`). That path never needs a checkpoint — only the
+   * turn's `turn/end` event index the fork is cut at — so it works for a turn whose
+   * capture failed, was dropped by the cap, or happened before this TUI session.
    */
-  async rewindSession(turnsBack = 1): Promise<RewindInfo> {
+  async rewindSession(turnsBack = 1, options?: { restoreTree?: boolean }): Promise<RewindInfo> {
+    const restoreTree = options?.restoreTree !== false
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
@@ -1160,7 +1180,7 @@ export class SessionController {
       throw new Error(`nothing to rewind to: the session has ${turns} completed turn${turns === 1 ? '' : 's'}`)
     }
     const checkpoint = checkpoints.find(entry => entry.turn === target)
-    if (checkpoint === undefined) {
+    if (checkpoint === undefined && restoreTree) {
       // Each cause is told apart, so the refusal never reads as the wrong one: the
       // directory may not be a repository at all (nothing is ever captured there); the
       // capture for that turn may have failed (recorded when it happened); the turn may
@@ -1180,23 +1200,33 @@ export class SessionController {
       }
       throw new Error(`no checkpoint for turn ${target} — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to`)
     }
-    const at = typeof checkpoint.seq === 'number' ? checkpoint.seq : await this.turnEndLogIndex(target)
+    // A conversation-only rewind (or a checkpoint whose `seq` never made it into the
+    // store — the baseline recorded on resume) cuts the fork at the turn's `turn/end`
+    // event index, found by walking the session log.
+    const at = checkpoint !== undefined && typeof checkpoint.seq === 'number'
+      ? checkpoint.seq
+      : await this.turnEndLogIndex(target)
     if (at === undefined) throw new Error(`rewind could not find the end of turn ${target} in the session log`)
     // Snapshot the working tree before anything moves. The restore needs it to know
     // which files a later turn created, and it is the recovery point — so the rewind
-    // is refused outright (no fork, no checkout) unless it succeeded.
-    const snapshot = await snapshotWorkingTree(cwd)
-    if (!snapshot.ok || snapshot.tree === undefined) {
-      throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
-    }
-    // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
-    // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
-    // this rewind leaves behind. A snapshot that only lives in memory is no recovery
-    // point at all, so a failed save refuses the rewind here — before the fork, before
-    // any checkout — exactly like a failed snapshot (audit S9).
-    const recorded = saveRewindState(from, this.turnCount, snapshot.tree)
-    if (!recorded.ok) {
-      throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
+    // is refused outright (no fork, no checkout) unless it succeeded. A conversation-only
+    // rewind touches no file, so it takes no snapshot and records no recovery point.
+    let snapshotTree: string | undefined
+    if (restoreTree) {
+      const snapshot = await snapshotWorkingTree(cwd)
+      if (!snapshot.ok || snapshot.tree === undefined) {
+        throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+      }
+      // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
+      // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
+      // this rewind leaves behind. A snapshot that only lives in memory is no recovery
+      // point at all, so a failed save refuses the rewind here — before the fork, before
+      // any checkout — exactly like a failed snapshot (audit S9).
+      const recorded = saveRewindState(from, this.turnCount, snapshot.tree)
+      if (!recorded.ok) {
+        throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
+      }
+      snapshotTree = snapshot.tree
     }
     const fork = await this.connection.client.request('session/fork', {
       sessionId: from,
@@ -1205,7 +1235,9 @@ export class SessionController {
     }) as { sessionId?: unknown }
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
-    const restored = await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshot.tree })
+    const restored = restoreTree && checkpoint !== undefined && snapshotTree !== undefined
+      ? await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshotTree })
+      : undefined
     // As with `/fork`, the child is entered through `resumeSession`, which clears the
     // profile's per-session state and replays the restored log into it.
     const info = await this.resumeSession(childId)
@@ -1216,13 +1248,16 @@ export class SessionController {
     }
     // The child continues from the restored tree, so `/rewind 0` there undoes this
     // very rewind and brings the pre-rewind working tree back. The fork already
-    // happened, so a failure here is reported rather than thrown.
-    const childRecorded = saveRewindState(childId, target, snapshot.tree)
-    if (!childRecorded.ok) {
-      this.addNotice(
-        `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
-        'warn',
-      )
+    // happened, so a failure here is reported rather than thrown. A conversation-only
+    // rewind leaves the tree alone, so it records nothing there either.
+    if (snapshotTree !== undefined) {
+      const childRecorded = saveRewindState(childId, target, snapshotTree)
+      if (!childRecorded.ok) {
+        this.addNotice(
+          `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
+          'warn',
+        )
+      }
     }
     // The child only has `target` turns: drop anything the parent held beyond that
     // (including a baseline `resumeSession` recorded from the child's replayed log).
@@ -1232,12 +1267,13 @@ export class SessionController {
     // that was there, so the notice naming both ids is the only lasting sign of the move.
     const turns = n === 1 ? '1 turn' : `${n} turns`
     this.addNotice(
-      `Rewound ${turns} to ${shortSessionId(childId)} from ${shortSessionId(from)} · turn ${target}`,
+      `Rewound ${turns} to ${shortSessionId(childId)} from ${shortSessionId(from)} · turn ${target}${restoreTree ? '' : ' (conversation only)'}`,
       'dim',
     )
-    if (!restored.ok) {
+    if (restored !== undefined && !restored.ok) {
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
+    const treeRestored = restored !== undefined && restored.ok
     return {
       sessionId: childId,
       title: info.title,
@@ -1245,9 +1281,33 @@ export class SessionController {
       turn: target,
       turnsBack: n,
       at,
-      treeRestored: restored.ok,
-      ...(restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
+      treeRestored,
+      ...(restored !== undefined && restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
     }
+  }
+
+  /**
+   * The completed turns as rewind destinations, newest first — what the double-Esc
+   * picker lists. `turnsBack` is what `rewindSession` takes, `hasCheckpoint` says whether
+   * the working tree can be restored to that boundary, and `text` is the prompt that
+   * started the turn (the prompt a rewind retracts, so the picker can refill the input
+   * with it). A turn with no user message (an empty aborted turn, which still counts)
+   * carries an empty `text`.
+   */
+  rewindTargets(): RewindTarget[] {
+    const targets: RewindTarget[] = []
+    if (this.turnCount < 1) return targets
+    const withCheckpoint = new Set(loadCheckpoints(this.state.sessionId).map(entry => entry.turn))
+    const prompts = this.state.items.filter((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user')
+    for (let turn = this.turnCount; turn >= 1; turn -= 1) {
+      targets.push({
+        turnsBack: this.turnCount - turn + 1,
+        turn,
+        text: prompts[turn - 1]?.text ?? '',
+        hasCheckpoint: withCheckpoint.has(turn),
+      })
+    }
+    return targets
   }
 
   /**

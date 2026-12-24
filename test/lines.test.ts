@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  buildLogLines, cellWidth, commandKind, duration, fitText, inlineSpans, markdownLines, pastTense, plainTranscript,
-  reasoningTitle, sliceViewport, streamingLines, summarySpans, wrapSpans, type RenderedLine, type Span,
+  buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, duration, fitText, inlineSpans,
+  markdownLines, pastTense, plainTranscript, reasoningTitle, sliceViewport, streamingLines, summarySpans, wrapSpans,
+  type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
@@ -1307,5 +1308,57 @@ describe('soft wraps survive the transcript render (Wave 1)', () => {
       endBoundary: false,
     }
     expect(selectionText(reply, replySel)).toBe(`${prompt}\n\nsecond paragraph`)
+  })
+})
+
+describe('turn offsets for the timeline rail (Wave 2)', () => {
+  const turns = (): Item[] => [
+    { id: 1, kind: 'user', text: 'first prompt' },
+    { id: 2, kind: 'assistant', text: 'answer one' },
+    { id: 3, kind: 'turn-end', outcome: 'completed', durationMs: 1000 },
+    { id: 4, kind: 'user', text: 'second prompt\nwith a second line' },
+    { id: 5, kind: 'assistant', text: 'answer two' },
+    { id: 6, kind: 'turn-end', outcome: 'completed', durationMs: 1000 },
+  ]
+
+  it('records where every user turn starts, in transcript order', () => {
+    const split = buildLogLinesSplit(stateWith(turns()), 80, false, p)
+    expect(split.turnOffsets.map(turn => turn.id)).toEqual([1, 4])
+    expect(split.turnOffsets.map(turn => turn.preview)).toEqual(['first prompt', 'second prompt'])
+    for (const [index, turn] of split.turnOffsets.entries()) {
+      const row = textOf([split.lines[turn.line] ?? { spans: [] }])[0] ?? ''
+      expect(row).toContain(index === 0 ? 'first prompt' : 'second prompt')
+    }
+    // The second turn starts after the first receipt, never inside it.
+    expect(split.turnOffsets[1]!.line).toBeGreaterThan(split.turnOffsets[0]!.line)
+  })
+
+  it('keeps the offsets across the cached fast path and a reused prefix', () => {
+    const cache = createLogRenderCache()
+    const first = buildLogLinesSplit(stateWith(turns()), 80, false, p, {}, cache)
+    // Same items: the cache answers with the very same rows and offsets.
+    const again = buildLogLinesSplit(stateWith(turns()), 80, false, p, {}, cache)
+    expect(again.turnOffsets).toEqual(first.turnOffsets)
+
+    // A third turn arrives: the finalized prefix (both earlier turns) is reused, and the
+    // offsets still describe the full transcript exactly like an uncached render.
+    const extended: Item[] = [
+      ...turns(),
+      { id: 7, kind: 'user', text: 'third prompt' },
+      { id: 8, kind: 'assistant', text: 'answer three' },
+      { id: 9, kind: 'turn-end', outcome: 'completed', durationMs: 1000 },
+    ]
+    const cached = buildLogLinesSplit(stateWith(extended), 80, false, p, {}, cache)
+    const fresh = buildLogLinesSplit(stateWith(extended), 80, false, p)
+    expect(cached.turnOffsets).toEqual(fresh.turnOffsets)
+    expect(cached.turnOffsets.map(turn => turn.id)).toEqual([1, 4, 7])
+    for (const turn of cached.turnOffsets) {
+      expect(textOf([cached.lines[turn.line] ?? { spans: [] }])[0]).toContain(turn.preview)
+    }
+  })
+
+  it('collapses a multi-line prompt preview to its first line', () => {
+    const split = buildLogLinesSplit(stateWith([{ id: 1, kind: 'user', text: '  first   line  \nsecond' }]), 80, false, p)
+    expect(split.turnOffsets[0]?.preview).toBe('first line')
   })
 })

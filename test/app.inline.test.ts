@@ -743,3 +743,276 @@ describe('Ctrl+R history picker and @ file mentions (Wave 1)', () => {
     expect(third.stdout.text()).toContain('@assets/logo.svg y')
   })
 })
+
+describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
+  /** Ink buffers a lone ESC until its escape-sequence timeout flushes it. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 60) })
+
+  function mountFull(controller: SessionController, columns: number, rows: number): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  function mountPlain(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  function rewindController(): { controller: SessionController; calls: Array<[number, { restoreTree?: boolean } | undefined]> } {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'first prompt' },
+      { id: 2, kind: 'assistant', text: 'first answer' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+      { id: 4, kind: 'user', text: 'second prompt' },
+      { id: 5, kind: 'assistant', text: 'second answer' },
+      { id: 6, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false }))
+    const calls: Array<[number, { restoreTree?: boolean } | undefined]> = []
+    const stub = controller as unknown as {
+      rewindTargets: () => Array<{ turnsBack: number; turn: number; text: string; hasCheckpoint: boolean }>
+      rewindSession: (turnsBack: number, options?: { restoreTree?: boolean }) => Promise<unknown>
+    }
+    stub.rewindTargets = () => ([
+      { turnsBack: 1, turn: 2, text: 'second prompt', hasCheckpoint: false },
+      { turnsBack: 2, turn: 1, text: 'first prompt', hasCheckpoint: true },
+    ])
+    stub.rewindSession = async (turnsBack, options) => {
+      calls.push([turnsBack, options])
+      return {
+        sessionId: 'child-9', title: 'rewound', from: 's', turn: 1, turnsBack, at: 12,
+        treeRestored: options?.restoreTree !== false, restoredFiles: 1, removedFiles: 0,
+      }
+    }
+    return { controller, calls }
+  }
+
+  const doubleEsc = async (stdin: PassThrough): Promise<void> => {
+    stdin.write('\x1b')
+    await escSettle()
+    stdin.write('\x1b')
+    await escSettle()
+  }
+
+  it('opens the rewind picker on a double Esc, listing the completed turns newest first', async () => {
+    const { controller, calls } = rewindController()
+    const { app, stdin, stdout } = mountPlain(controller)
+    await tick()
+    await doubleEsc(stdin)
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('Rewind to a turn')
+    expect(out).toContain('second prompt')
+    expect(out).toContain('turn 2 · no checkpoint')
+    expect(out).toContain('turn 1 · checkpoint ready')
+    // newest first: inside the picker list the second turn sits above the first
+    const listStart = out.indexOf('Rewind to a turn')
+    expect(out.indexOf('second prompt', listStart)).toBeLessThan(out.indexOf('first prompt', listStart))
+    // opening the picker rewinds nothing
+    expect(calls).toEqual([])
+  })
+
+  it('asks before rewinding: the first Esc is only a prompt, a single Esc never opens the picker', async () => {
+    const { controller } = rewindController()
+    const { app, stdin, stdout } = mountPlain(controller)
+    await tick()
+    stdin.write('\x1b')
+    await escSettle()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('Press Esc again to rewind')
+    expect(out).not.toContain('Rewind to a turn')
+  })
+
+  it('shows the two ways to rewind after choosing a turn, then refills the prompt', async () => {
+    const { controller, calls } = rewindController()
+
+    // Step two: the chosen turn with the file-restoring and conversation-only choices.
+    const confirm = mountPlain(controller)
+    await tick()
+    await doubleEsc(confirm.stdin)
+    confirm.stdin.write('\r')
+    await tick()
+    confirm.app.unmount()
+    await tick()
+    const confirmOut = confirm.stdout.text()
+    expect(confirmOut).toContain('Rewind conversation & restore files')
+    expect(confirmOut).toContain('Rewind conversation only')
+    expect(confirmOut).toContain('second prompt')
+    expect(calls).toEqual([])
+
+    // Step three: the second row rewinds the conversation alone and puts the prompt back.
+    const conversationOnly = mountPlain(controller)
+    await tick()
+    await doubleEsc(conversationOnly.stdin)
+    conversationOnly.stdin.write('\r')
+    await tick()
+    conversationOnly.stdin.write('\x1b[B')
+    await tick()
+    conversationOnly.stdin.write('\r')
+    await tick()
+    conversationOnly.app.unmount()
+    await tick()
+    expect(calls).toEqual([[1, { restoreTree: false }]])
+    const doneOut = conversationOnly.stdout.text()
+    expect(doneOut).toContain('Rewound 1 turn to child-9 · rewound · conversation only')
+    // the prompt the rewind retracted is back in the input, twice: as the picker label
+    // earlier in the transcript is not there, the frame's prompt line carries it
+    expect(doneOut).toContain('second prompt')
+
+    // ... and the first row restores the working tree as an ordinary rewind does.
+    const restore = mountPlain(controller)
+    await tick()
+    await doubleEsc(restore.stdin)
+    restore.stdin.write('\r')
+    await tick()
+    restore.stdin.write('\r')
+    await tick()
+    restore.app.unmount()
+    await tick()
+    expect(calls).toEqual([[1, { restoreTree: false }], [1, { restoreTree: true }]])
+    expect(restore.stdout.text()).toContain('Rewound 1 turn to child-9 · rewound')
+  })
+
+  it('reports a failed rewind from the picker as an error notice', async () => {
+    const { controller } = rewindController()
+    const notices: Array<[string, string | undefined]> = []
+    ;(controller as unknown as { addNotice: (text: string, style?: string) => void }).addNotice = (text, style) => {
+      notices.push([text, style])
+    }
+    ;(controller as unknown as { rewindSession: () => Promise<unknown> }).rewindSession = async () => {
+      throw new Error('nothing to rewind to: the session has 1 completed turn')
+    }
+    const { app, stdin, stdout } = mountPlain(controller)
+    await tick()
+    await doubleEsc(stdin)
+    stdin.write('\r')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(notices).toContainEqual(['rewind failed: nothing to rewind to: the session has 1 completed turn', 'err'])
+    // the picker closed on the failure; the transcript is back
+    expect(stdout.text()).not.toContain('Rewind to a turn')
+  })
+
+  it('draws the timeline rail and jumps between turns on Alt+↑ / Alt+↓', async () => {
+    const filler = Array.from({ length: 14 }, (_, index) => `answer line ${index + 1}`)
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'alpha prompt' },
+      { id: 2, kind: 'assistant', text: filler.join('\n') },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+      { id: 4, kind: 'user', text: 'beta prompt' },
+      { id: 5, kind: 'assistant', text: filler.join('\n') },
+      { id: 6, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false }))
+
+    // At the tail the viewport shows the end of the transcript, with the rail drawn in
+    // its two rightmost columns: an active tick (the turn being read) and the chevrons.
+    const tail = mountFull(controller, 80, 14)
+    await tick()
+    tail.app.unmount()
+    await tick()
+    const tailOut = tail.stdout.text()
+    expect(tailOut).toContain('answer line 14')
+    expect(tailOut).toContain('▴')
+    expect(tailOut).toContain('▾')
+    expect(tailOut).toContain('━')
+
+    // Alt+↑ jumps to the turn above the one being read (the first turn).
+    const up = mountFull(controller, 80, 14)
+    await tick()
+    up.stdin.write('\x1b[1;3A')
+    await tick()
+    up.app.unmount()
+    await tick()
+    const upOut = up.stdout.text()
+    expect(upOut).toContain('alpha prompt')
+    expect(upOut).not.toContain('beta prompt')
+
+    // Alt+↓ then returns to the next turn (the second one).
+    const down = mountFull(controller, 80, 14)
+    await tick()
+    down.stdin.write('\x1b[1;3A')
+    await tick()
+    down.stdin.write('\x1b[1;3B')
+    await tick()
+    down.app.unmount()
+    await tick()
+    const downOut = down.stdout.text()
+    expect(downOut).toContain('beta prompt')
+    expect(downOut).not.toContain('alpha prompt')
+  })
+
+  it('opens the search bar on Ctrl+F, counts the matches and closes on Esc', async () => {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'alpha prompt' },
+      { id: 2, kind: 'assistant', text: 'the needle is here\nand another needle too' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false }))
+
+    const open = mountFull(controller, 100, 20)
+    await tick()
+    open.stdin.write('\x06')
+    await tick()
+    open.stdin.write('needle')
+    await tick()
+    open.app.unmount()
+    await tick()
+    const openOut = open.stdout.text()
+    expect(openOut).toContain('/ needle')
+    expect(openOut).toContain('2/2')
+    expect(openOut).toContain('enter next')
+    expect(openOut).toContain('ctrl+p prev')
+    expect(openOut).toContain('esc close')
+
+    // A query that matches nothing says so, and Esc puts the footer back.
+    const closed = mountFull(controller, 100, 20)
+    await tick()
+    closed.stdin.write('\x06')
+    await tick()
+    closed.stdin.write('zzz')
+    await tick()
+    closed.app.unmount()
+    await tick()
+    expect(closed.stdout.text()).toContain('no matches')
+    expect(closed.stdout.text()).toContain('/ zzz')
+
+    const escaped = mountFull(controller, 100, 20)
+    await tick()
+    escaped.stdin.write('\x06')
+    await tick()
+    escaped.stdin.write('needle')
+    await tick()
+    escaped.stdin.write('\x1b')
+    await escSettle()
+    escaped.app.unmount()
+    await tick()
+    const escapedOut = escaped.stdout.text()
+    expect(escapedOut).not.toContain('/ needle')
+    expect(escapedOut).toContain('? for shortcuts')
+  })
+})

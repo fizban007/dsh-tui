@@ -14,6 +14,8 @@ import {
   activityLines, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
   pickerLines, pickerShown, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
+import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
+import { findMatches, highlightMatches, searchBarLine } from './search.js'
 import type { ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
@@ -78,6 +80,9 @@ const THINKING_ABOUT: Record<ThinkingMode, string> = {
 }
 
 const QUESTION_DONE = 'question:done'
+
+/** Two Esc presses this close together, on an idle empty prompt, open the rewind picker. */
+const DOUBLE_ESC_MS = 500
 
 function whenLabel(ms: number): string {
   const diff = Date.now() - ms
@@ -164,6 +169,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
+  /** The turn the double-Esc picker's second step is confirming. */
+  const [rewindChoice, setRewindChoice] = useState<{ turnsBack: number; text: string } | undefined>(undefined)
+  /** Ctrl+F: transcript search mode, its query and the match the viewport is on. */
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchIndex, setSearchIndex] = useState(0)
   const [expanded, setExpanded] = useState(false)
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
@@ -178,6 +189,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const menuPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
   const mentionPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
+  /** When the last idle Esc landed: a second one inside DOUBLE_ESC_MS rewinds. */
+  const lastEsc = useRef<number | undefined>(undefined)
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
@@ -216,6 +229,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
     setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
     press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined; mentionPress.current = undefined
+    setRewindChoice(undefined); lastEsc.current = undefined
+    setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
   }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])
@@ -426,6 +441,36 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     })
   }
 
+  /** A turn's prompt as one clean picker label. */
+  const promptLabel = (text: string): string => {
+    const first = (text.split('\n')[0] ?? '').replace(/\s+/g, ' ').trim()
+    return first.length === 0 ? '(empty prompt)' : first
+  }
+
+  /**
+   * Esc Esc on an idle, empty prompt: the completed turns newest first, so a rewind
+   * stays a two-key gesture instead of a typed command. Picking one leads to the
+   * second step, where the working tree is restored or left alone.
+   */
+  const openRewindPicker = (): void => {
+    const targets = controller.rewindTargets?.() ?? []
+    if (targets.length === 0) {
+      showFlash('Nothing to rewind yet', 2)
+      return
+    }
+    setRewindChoice(undefined)
+    setPicker({
+      action: 'rewind', title: 'Rewind to a turn',
+      subtitle: 'newest first · the conversation goes back to before that turn',
+      rows: targets.map(target => ({
+        label: promptLabel(target.text),
+        detail: `turn ${target.turn} · ${target.hasCheckpoint ? 'checkpoint ready' : 'no checkpoint'}`,
+        value: String(target.turnsBack),
+      })),
+      index: 0, filter: '', filterable: false,
+    })
+  }
+
   useEffect(() => {
     if (startResumePicker) void openSessionsPicker('Resume a session')
     // only on mount: the CLI asked for the picker before any session is active
@@ -474,6 +519,24 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setPicker(current => current === undefined || current.action !== 'question'
       ? current
       : { ...current, rows: questionRows(question, checked) })
+  }
+
+  /** What `/rewind` flashes: the child id leads, the inherited title follows. */
+  const flashRewind = (
+    info: { sessionId: string; title: string; turnsBack: number; treeRestored: boolean },
+    conversationOnly = false,
+  ): void => {
+    const id = shortSessionId(info.sessionId)
+    if (info.turnsBack === 0) {
+      showFlash(`Restored the latest checkpoint in ${id}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
+      return
+    }
+    const label = info.title.length > 0 ? `${id} · ${info.title}` : id
+    const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
+    const suffix = conversationOnly
+      ? ' · conversation only'
+      : info.treeRestored ? '' : ' (working tree not restored)'
+    showFlash(`Rewound ${turns} to ${label}${suffix}`, 3)
   }
 
   const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
@@ -532,6 +595,45 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       setHistoryIndex(null)
       setMenuDismissed(true)
       setMentionDismissed(true)
+      return
+    }
+    if (current.action === 'rewind') {
+      // Step two: the same turn, with or without putting the working tree back.
+      const turnsBack = Number(row.value)
+      const target = (controller.rewindTargets?.() ?? []).find(entry => entry.turnsBack === turnsBack)
+      setRewindChoice({ turnsBack, text: target?.text ?? '' })
+      setPicker({
+        action: 'rewind-confirm', title: 'Rewind',
+        subtitle: `${row.label}${row.detail === undefined ? '' : `\n${row.detail}`}`,
+        rows: [
+          { label: 'Rewind conversation & restore files', detail: 'the working tree goes back too', value: 'tree' },
+          { label: 'Rewind conversation only', detail: 'the working tree stays as it is', value: 'conversation' },
+        ],
+        index: 0, filter: '', filterable: false,
+      })
+      return
+    }
+    if (current.action === 'rewind-confirm') {
+      const choice = rewindChoice
+      setPicker(undefined)
+      setRewindChoice(undefined)
+      if (choice === undefined) return
+      const restoreTree = row.value === 'tree'
+      try {
+        const info = await controller.rewindSession(choice.turnsBack, { restoreTree })
+        flashRewind(info, !restoreTree)
+        // The prompt the rewind retracted goes back in the input, so it can be edited
+        // and re-sent straight away instead of being retyped.
+        if (choice.text.length > 0) {
+          setInput(choice.text)
+          setCursor(choice.text.length)
+          setHistoryIndex(null)
+          setMenuDismissed(true)
+          setMentionDismissed(true)
+        }
+      } catch (error) {
+        controller.addNotice(`rewind failed: ${typeError(error)}`, 'err')
+      }
       return
     }
     setPicker(undefined)
@@ -614,18 +716,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           break
         }
         try {
-          const info = await controller.rewindSession(count)
           // The child id first, like `/fork`: the replayed log and the inherited title
           // are identical to what was there before the rewind. `/rewind 0` keeps the
           // session and only puts the working tree back.
-          const id = shortSessionId(info.sessionId)
-          if (info.turnsBack === 0) {
-            showFlash(`Restored the latest checkpoint in ${id}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
-            break
-          }
-          const label = info.title.length > 0 ? `${id} · ${info.title}` : id
-          const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
-          showFlash(`Rewound ${turns} to ${label}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
+          flashRewind(await controller.rewindSession(count))
         } catch (error) {
           controller.addNotice(`rewind failed: ${typeError(error)}`, 'err')
         }
@@ -661,6 +755,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setMentionDismissed(false)
     setHistoryIndex(null)
     setAnchor(null)
+    lastEsc.current = undefined
     if (trimmed.startsWith('/')) {
       const parsed = parseSlash(trimmed)
       if (parsed !== undefined) {
@@ -693,6 +788,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setMenuDismissed(false)
     setMentionDismissed(false)
     setHistoryIndex(null)
+    // Typing between two Esc presses means the second one is not a double-Esc rewind.
+    lastEsc.current = undefined
   }
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
@@ -720,20 +817,26 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const pickerBudget = Math.max(4, Math.min(12, rows - 8))
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
+  // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
+  // out one narrower so a rail cell can never push a row onto a second screen line.
+  const contentWidth = fullscreen && width >= 60 ? width - RAIL_WIDTH : width
   // Two halves on purpose: `committedLines` is the part of the transcript that can no
   // longer change — inline mode feeds it to `<Static>`, which prints each row once and can
   // never take it back — and `liveLines` + `streaming` are the rows that are still moving
   // (a running tool call, a worker lane, a `/btw` card that has not settled, the reply
   // text still being streamed), which belong in the live region.
-  const transcript = buildLogLinesSplit(state, width, expanded, palette, folds, renderCache.current, profile)
+  const transcript = buildLogLinesSplit(state, contentWidth, expanded, palette, folds, renderCache.current, profile)
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
   const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
-  const streaming = streamingLines(state, width, folds)
+  const streaming = streamingLines(state, contentWidth, folds)
   const liveTail = liveLines.length === 0 ? streaming : streaming.length === 0 ? liveLines : [...liveLines, ...streaming]
   // No copy when nothing is live: the cached transcript array is used as-is, so a frame
   // that only moved the clock touches no transcript rows at all.
   const logLines = liveLines.length === 0 && streaming.length === 0 ? transcript.lines : [...committedLines, ...liveTail]
+  // Ctrl+F: matches across the whole transcript. The visible window is highlighted, and
+  // the active one is scrolled to the middle by the jump helpers below.
+  const searchMatches = searchOpen && searchQuery.length > 0 ? findMatches(logLines, searchQuery) : []
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
@@ -792,16 +895,83 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
   const bottomLines: RenderedLine[] = activePicker !== undefined
     ? []
-    : menu.length > 0
-      ? menuView
-      : mentionView.length > 0
-        ? mentionView
-        : helpOpen ? helpGrid.lines : footerView
+    : searchOpen
+      // Search owns the bottom row while it is open: the query, the match count and the
+      // keys that move between matches.
+      ? [searchBarLine(searchQuery, searchMatches.length, searchIndex, width)]
+      : menu.length > 0
+        ? menuView
+        : mentionView.length > 0
+          ? mentionView
+          : helpOpen ? helpGrid.lines : footerView
   const fixedLines = activePicker !== undefined && pickerView !== undefined
     ? 1 + pickerView.lines.length
     : activity.length + 1 + inputView.length + 1 + bottomLines.length
   const viewportHeight = Math.max(3, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
+
+  // The timeline rail: only worth its two columns on a terminal wide enough to spare
+  // them, with more than one turn and a transcript that actually scrolls.
+  const rail = fullscreen && railEligible({
+    turnCount: transcript.turnOffsets.length,
+    width,
+    viewportHeight,
+    contentHeight: logLines.length,
+  })
+    ? computeRail(transcript.turnOffsets.map(turn => ({ line: turn.line })), slice.above, viewportHeight, slice.maxTop)
+    : undefined
+
+  /** Scroll so `row` sits in the middle of the viewport (or to the tail when it is there). */
+  const jumpToRow = (row: number): void => {
+    const top = Math.min(slice.maxTop, Math.max(0, row - Math.floor(viewportHeight / 2)))
+    setAnchor(top >= slice.maxTop ? null : top)
+  }
+
+  /**
+   * Alt+↑ / Alt+↓: step between user turns. The turn being read is the one the viewport
+   * top sits in; ↑ goes to the one before it (the top when there is none), ↓ to the one
+   * after it — past the last turn the viewport returns to the tail.
+   */
+  const jumpTurn = (direction: -1 | 1): void => {
+    const turns = transcript.turnOffsets
+    if (turns.length === 0) return
+    const currentTop = anchor ?? slice.maxTop
+    let currentIndex = -1
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index]
+      if (turn !== undefined && turn.line <= currentTop) currentIndex = index
+    }
+    if (direction < 0) {
+      if (currentIndex <= 0) { setAnchor(0); return }
+      const target = turns[currentIndex - 1]
+      if (target === undefined) return
+      setAnchor(target.line >= slice.maxTop ? null : target.line)
+      return
+    }
+    const target = turns[currentIndex + 1]
+    if (target === undefined) { setAnchor(null); return }
+    setAnchor(target.line >= slice.maxTop ? null : target.line)
+  }
+
+  /** Type into the search: the newest match (the one nearest the tail) becomes active. */
+  const updateSearch = (next: string): void => {
+    setSearchQuery(next)
+    const matches = next.length === 0 ? [] : findMatches(logLines, next)
+    const index = Math.max(0, matches.length - 1)
+    setSearchIndex(index)
+    const match = matches[index]
+    if (match !== undefined) jumpToRow(match.row)
+  }
+
+  /** Enter / Ctrl+N / ↓ (step 1) or Ctrl+P / ↑ (step -1) through the matches. */
+  const stepSearch = (step: number): void => {
+    const count = searchMatches.length
+    if (count === 0) return
+    const next = (searchIndex + step + count) % count
+    setSearchIndex(next)
+    const match = searchMatches[next]
+    if (match !== undefined) jumpToRow(match.row)
+  }
 
   const indicator = (below: number): RenderedLine => ({
     spans: [{ text: `  ↓ ${below} newer lines · scroll down, PgDn or End`, dim: true }],
@@ -999,6 +1169,19 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       if (mentionMatches[index] !== undefined) { setMentionIndex(index); mentionPress.current = { x: event.x, y: event.y, index } }
       return
     }
+    if (rail !== undefined && event.x >= width - RAIL_WIDTH) {
+      // The rail is chrome: a click on it jumps turns instead of starting a selection,
+      // so a drag can never pick the rail glyphs up.
+      selectionGesture.current = undefined
+      setSelection(undefined)
+      const cell = rail.cells[event.y]
+      if (cell?.targetLine === 'tail') {
+        setAnchor(null)
+      } else if (typeof cell?.targetLine === 'number') {
+        setAnchor(cell.targetLine >= slice.maxTop ? null : cell.targetLine)
+      }
+      return
+    }
     pickerPress.current = undefined
     menuPress.current = undefined
     mentionPress.current = undefined
@@ -1121,7 +1304,24 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       if (key.escape || key.return || chunk === '?') { setHelpOpen(false); return }
       return
     }
-    if (key.escape && !key.ctrl && !key.meta) {
+    if (searchOpen) {
+      // Search mode owns the keyboard until Esc (or Ctrl+F again) closes it: typing edits
+      // the query, Enter / Ctrl+N / ↓ step forward and Ctrl+P / ↑ back.
+      if (key.escape || (key.ctrl && chunk === 'f')) {
+        setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
+        return
+      }
+      if (key.return || (key.ctrl && chunk === 'n') || key.downArrow) { stepSearch(1); return }
+      if ((key.ctrl && chunk === 'p') || key.upArrow) { stepSearch(-1); return }
+      if (key.backspace || key.delete) { updateSearch([...searchQuery].slice(0, -1).join('')); return }
+      if (!key.ctrl && !key.meta && !key.tab && chunk.length > 0 && !/[\r\n]/.test(chunk)) {
+        updateSearch(searchQuery + chunk)
+        return
+      }
+      return
+    }
+    if (fullscreen && key.meta && (key.upArrow || key.downArrow)) { jumpTurn(key.upArrow ? -1 : 1); return }
+    if (key.escape && !key.ctrl) {
       // Esc over the `@` popup only closes the popup: the prompt being written (and any
       // running turn) is left alone. Typing anything reopens it.
       if (mentionToken !== undefined) { setMentionDismissed(true); return }
@@ -1134,8 +1334,24 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
-        if (busy) { void controller.cancel(); return }
-        if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
+        if (busy) { lastEsc.current = undefined; void controller.cancel(); return }
+        if (input.length > 0) {
+          lastEsc.current = undefined
+          remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
+          return
+        }
+        // Idle with an empty prompt: a second Esc inside the window opens the rewind
+        // picker. The first one only asks for it, so a single Esc never rewinds by accident.
+        // Two ESCs sent within the terminal's escape timeout arrive as one event
+        // (`\x1b\x1b` parses as meta+escape) — that is the double Esc just as much.
+        const now = Date.now()
+        if (key.meta || (lastEsc.current !== undefined && now - lastEsc.current <= DOUBLE_ESC_MS)) {
+          lastEsc.current = undefined
+          openRewindPicker()
+          return
+        }
+        lastEsc.current = now
+        showFlash('Press Esc again to rewind', 1)
       })()
       return
     }
@@ -1175,6 +1391,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.ctrl && chunk === 'r') { openHistoryPicker(); return }
+    if (fullscreen && key.ctrl && chunk === 'f') { setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
     if (chunk === '?' && input.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
 
@@ -1313,10 +1530,21 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       return
     }
+    if (searchOpen) {
+      // A paste joins the query on one line, the same way a picker's filter takes it.
+      updateSearch(searchQuery + pasted.replace(/\s+/g, ' '))
+      return
+    }
     edit((value, position) => insertText(value, position, pasted))
   })
 
-  const displayedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
+  // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
+  // then the search highlights, then the rail appended into the reserved columns.
+  const shapedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
+  const highlightedLines = searchMatches.length > 0
+    ? highlightMatches(shapedLines, searchMatches, searchIndex, slice.above)
+    : shapedLines
+  const displayedLines = rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth)
 
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>
