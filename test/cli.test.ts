@@ -39,6 +39,62 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume', 'raw', 'hi'])).toEqual({ args: ['raw', 'hi'], resumePicker: true })
     expect(extractResume(['--resume', 'probe'])).toEqual({ args: ['probe'], resumePicker: true })
     expect(extractResume(['--resume', 'tui', '--inline'])).toEqual({ args: ['tui', '--inline'], resumePicker: true })
+    expect(extractResume(['--resume', 'update'])).toEqual({ args: ['update'], resumePicker: true })
+    expect(extractResume(['--resume', 'setup', '--only', 'flare'])).toEqual({ args: ['setup', '--only', 'flare'], resumePicker: true })
+  })
+})
+
+describe('dsh-tui update CLI wiring', () => {
+  /** Run `main` with console.log/error captured into strings. */
+  async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const code = await main(argv)
+      return {
+        code,
+        out: log.mock.calls.flat().join('\n'),
+        err: error.mock.calls.flat().join('\n'),
+      }
+    } finally {
+      log.mockRestore()
+      error.mockRestore()
+    }
+  }
+
+  it('advertises update and its options in --help', async () => {
+    const { code, out } = await run(['--help'])
+    expect(code).toBe(0)
+    expect(out).toContain('dsh-tui update [options]')
+    expect(out).toContain('--check')
+    expect(out).toContain('--ref <tag|branch>')
+    expect(out).toContain('--repo <url>')
+  })
+
+  it('keeps --ref and --repo values attached to their flags, not positionals', () => {
+    // `--ref v0.4.0` must not be read as a word after the subcommand.
+    expect(extractResume(['update', '--ref', 'v0.4.0'])).toEqual({ args: ['update', '--ref', 'v0.4.0'], resumePicker: false })
+    expect(extractResume(['update', '--repo', 'git@github.com:x/y.git', '--check']))
+      .toEqual({ args: ['update', '--repo', 'git@github.com:x/y.git', '--check'], resumePicker: false })
+    expect(parseCliArgs(['update', '--check', '--json']).values).toMatchObject({ check: true, json: true })
+  })
+
+  it('rejects a flag-like --ref with exit 2', async () => {
+    // `--ref -bad` is ambiguous to parseArgs: reported cleanly, never handed to git.
+    const spaced = await run(['update', '--ref', '-bad'])
+    expect(spaced.code).toBe(2)
+    expect(spaced.err).toContain('--ref')
+    // The `--ref=-bad` form parses, and the update command itself refuses the leading dash.
+    const joined = await run(['update', '--ref=-bad'])
+    expect(joined.code).toBe(2)
+    expect(joined.err).toContain('must not start with "-"')
+  })
+
+  it('rejects a credentialed --repo without echoing it', async () => {
+    const { code, err } = await run(['update', '--repo', 'https://user:pw-marker-777@host/repo.git', '--check'])
+    expect(code).toBe(2)
+    expect(err).toContain('must not embed credentials')
+    expect(err).not.toContain('pw-marker-777')
   })
 })
 

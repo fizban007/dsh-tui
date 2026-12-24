@@ -9,6 +9,7 @@ import { runProbe } from './commands/probe.js'
 import { runRaw } from './commands/raw.js'
 import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
 import type { SetupProfileName } from './commands/setup.js'
+import { runUpdate } from './commands/update.js'
 import { runTui } from './tui.js'
 import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
@@ -21,6 +22,7 @@ Usage:
   dsh-tui probe [options]             connect, report route/capabilities/diagnostics, exit
   dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
   dsh-tui setup [options]             install the dsh-tui and flare profiles into DSH_HOME
+  dsh-tui update [options]            upgrade dsh-tui to the latest release
 
 Options:
   -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare, freehand)
@@ -45,6 +47,13 @@ Setup options (dsh-tui setup):
   --force               replace a profile that already exists
   --dsh-home <dir>      DSH_HOME to install into (default: $DSH_HOME or ~/.dsh)
   --json                print the install summary as JSON
+
+Update options (dsh-tui update):
+  --check               report whether an update is available without changing anything
+  --ref <tag|branch>    update to a specific tag or branch (default: the latest vX.Y.Z tag)
+  --repo <url>          repository to update from (no user:pass@ on http(s); default: package.json repository)
+  --force               reinstall even when already on the latest version
+  --json                print the result as JSON
 
 Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
@@ -99,12 +108,12 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
 }
 
 /** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
-const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'setup'])
+const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'setup', 'update'])
 
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
-  '--url', '--flare-url', '--only',
+  '--url', '--flare-url', '--only', '--ref', '--repo',
 ])
 
 /**
@@ -113,7 +122,7 @@ const VALUE_FLAGS = new Set([
  */
 const BOOLEAN_FLAGS = new Set([
   '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
-  '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force',
+  '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force', '--check',
 ])
 
 /** The option table `parseArgs` parses. */
@@ -138,6 +147,9 @@ const CLI_OPTIONS = {
   'flare-url': { type: 'string' },
   only: { type: 'string' },
   force: { type: 'boolean', default: false },
+  check: { type: 'boolean', default: false },
+  ref: { type: 'string' },
+  repo: { type: 'string' },
 } as const
 
 /**
@@ -312,7 +324,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.log(USAGE)
     return 0
   }
-  if (command !== 'probe' && command !== 'raw' && command !== 'tui' && command !== 'setup') {
+  if (command !== 'probe' && command !== 'raw' && command !== 'tui' && command !== 'setup' && command !== 'update') {
     console.error(`unknown command "${command}"\n\n${USAGE}`)
     return 2
   }
@@ -334,6 +346,19 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       dshHome,
       ...(profiles === undefined ? {} : { profiles }),
       ...(values['flare-url'] === undefined ? {} : { flareUrl: values['flare-url'] }),
+      force: values.force === true,
+      json: values.json === true,
+    })
+  }
+  if (command === 'update') {
+    // `update` upgrades the package itself: like `setup` it runs before any profile exists
+    // and needs no target (resolveTarget reads profiles and config that may not exist yet).
+    return runUpdate({
+      packageRoot: packageRoot(),
+      currentVersion: VERSION,
+      ...(values.repo === undefined ? {} : { repo: values.repo }),
+      ...(values.ref === undefined ? {} : { ref: values.ref }),
+      check: values.check === true,
       force: values.force === true,
       json: values.json === true,
     })

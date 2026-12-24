@@ -34,6 +34,8 @@ dsh-tui setup --flare-url http://<host>:8001
 
 **`dsh-tui setup`** writes portable profiles under `$DSH_HOME/profiles` (default `~/.dsh`): `dsh-tui` is `@deepseek-ai/dsh-base` plus the bundled progress-updates plugin — no firecrawl bundle — and `flare` is base + headless with the packaged `plugins/flare` plugins inserted by absolute path (no package install, no `node_modules` symlink). Options: `--flare-url <url>`, `--only <dsh-tui|flare>`, `--force` (replace an existing profile; a symlink is removed without touching its target), `--dsh-home <dir>`, `--json`. An existing profile is left untouched unless `--force` is given; the packaged copies under the package root are the source, so your dev checkout's `profiles/` are never read.
 
+**`dsh-tui update`** upgrades dsh-tui itself: `dsh-tui update [--check] [--ref <tag|branch>] [--repo <url>] [--force] [--json]`. By default it picks the highest stable `vX.Y.Z` tag from `repository.url` in `package.json` (override with `--repo` or `DSH_TUI_UPDATE_REPO`), compares it with the running version and, when newer, updates: a linked git checkout fetches tags and fast-forwards `main` (refusing a dirty tree) before installing and building in place, while a global npm install clones the release into a temp dir, installs, builds, packs and installs the tarball globally (so npm's global `prefix` never redirects `devDependencies`). `--check` only reports what would happen, `--ref` pins a tag or branch, and `--force` reinstalls even when already on the latest version.
+
 ## Use
 
 ```sh
@@ -46,6 +48,8 @@ dsh-tui --resume <session-id>     # resume a specific session (replays its histo
 dsh-tui --resume                  # open the resume picker on startup
 dsh-tui probe [-p <name>]         # connect, report route/capabilities/overlay/diagnostics
 dsh-tui raw [--yes] "hi"          # one prompt, print raw notifications
+dsh-tui update --check            # is a newer dsh-tui release available?
+dsh-tui update                    # upgrade dsh-tui in place (latest vX.Y.Z tag)
 dsh-tui --version                 # print the version
 ```
 
