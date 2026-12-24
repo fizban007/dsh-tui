@@ -130,9 +130,8 @@
 - id: session-title-llm
   disabled: true
 
-# dsh-headless disables HMR; re-enable it for config reload and watch the
-# linked plugin sources so edits to dsh-plugins take effect without a restart.
+# Keep HMR disabled on the flare profile: hot-reloading dsh-flare while
+# a session edits packages/flare/ replaces tool definitions mid-step (causing
+# `unknown tool "modify"`) and wipes in-memory batch/continuation/session state.
 - id: hmr
-  disabled: false
-  config:
-    root: ["/home/user/src/dsh-tui/packages", "/home/user/src/dsh-plugins/packages"]
+  disabled: true

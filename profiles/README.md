@@ -25,8 +25,8 @@ ln -s "$PWD/profiles/dsh-tui" ~/.dsh/profiles/dsh-tui
 `pnpm install` resolves the linked package dependencies and writes each
 profile's `pnpm-lock.yaml`; `node_modules/` and `.plugin-manager/` are runtime
 state and ignored by git. The profile `package.json` links, the
-`progress-updates.mjs` plugin path, the Flare endpoint, and the flare HMR root
-in `cordis.patch.yml` are machine-local absolute paths; update them if the
+`progress-updates.mjs` plugin path, and the Flare endpoint in
+`cordis.patch.yml` are machine-local absolute paths; update them if the
 checkout or plugin locations move. `packages/flare` is a workspace package at
 the repo root, so `pnpm install` there installs its test dependencies
 (`pnpm run test:flare`).
