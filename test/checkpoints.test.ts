@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -7,17 +7,22 @@ import {
   captureBaselineCheckpoint,
   captureFailureFor,
   captureTurnCheckpoint,
+  CHECKPOINT_STORE_VERSION,
   checkpointMetaPath,
   checkpointMissReason,
   checkpointsPath,
   GIT_LISTING_MAX_BYTES,
   gitDetail,
+  gitTreeEntriesResult,
   gitTreePaths,
   gitTreePathsResult,
   gitTreeSnapshot,
   inspectGitRepoRoot,
   isGitWorkTree,
+  isLockStale,
+  isProcessAlive,
   loadCheckpoints,
+  readLockPid,
   MAX_CHECKPOINTS_PER_SESSION,
   pruneCheckpoints,
   recordCaptureFailure,
@@ -1173,4 +1178,307 @@ describe('git failure text in notices (audit B25)', () => {
     expect(restored.removed).toBe(0)
     expect(readFileSync(join(repo, 'later.txt'), 'utf8')).toBe('created later\n')
   })
+})
+
+/** A PID that certainly names no running process: a child that has already exited. */
+function deadPid(): number {
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'])
+  return child.pid ?? 999_999
+}
+
+describe('checkpoint store v2 (audit B20)', () => {
+  it('writes a versioned envelope, reads a legacy bare array and upgrades it on the next write', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-v2', env)
+    mkdirSync(dirname(file), { recursive: true })
+    // A store an older build wrote: a bare JSON array.
+    const legacy = [{ sessionId: 's-v2', turn: 1, seq: 3, tree: 'a'.repeat(40), createdAt: 1 }]
+    const legacyText = `${JSON.stringify(legacy, null, 2)}\n`
+    writeFileSync(file, legacyText, 'utf8')
+
+    // It still reads, and a read does not rewrite it.
+    expect(loadCheckpoints('s-v2', env)).toEqual(legacy)
+    expect(readFileSync(file, 'utf8')).toBe(legacyText)
+
+    // The first write upgrades it to the envelope without losing the old entry.
+    expect(saveCheckpoint({ sessionId: 's-v2', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }, env).ok).toBe(true)
+    const upgraded = JSON.parse(readFileSync(file, 'utf8')) as { version: number; entries: Array<{ turn: number }> }
+    expect(CHECKPOINT_STORE_VERSION).toBe(2)
+    expect(upgraded.version).toBe(2)
+    expect(upgraded.entries.map(entry => entry.turn)).toEqual([1, 2])
+    expect(loadCheckpoints('s-v2', env).map(entry => entry.turn)).toEqual([1, 2])
+
+    // A capture writes the envelope too, and a rewind state rides inside it.
+    const captured = await captureTurnCheckpoint({ sessionId: 's-v2-cap', turn: 1, cwd: repo, env })
+    expect(captured.ok).toBe(true)
+    const fresh = JSON.parse(readFileSync(checkpointsPath('s-v2-cap', env), 'utf8')) as { version: number; entries: unknown[] }
+    expect(fresh.version).toBe(2)
+    expect(fresh.entries).toHaveLength(1)
+    expect(saveRewindState('s-v2-cap', 1, 'c'.repeat(40), env).ok).toBe(true)
+    const withRewind = JSON.parse(readFileSync(checkpointsPath('s-v2-cap', env), 'utf8')) as { version: number; entries: Array<{ rewind?: { tree: string } }> }
+    expect(withRewind.version).toBe(2)
+    expect(withRewind.entries[0]?.rewind?.tree).toBe('c'.repeat(40))
+  })
+
+  it('refuses to read or overwrite a store written by a newer build', () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-future', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const future = `${JSON.stringify({
+      version: 99,
+      entries: [{ sessionId: 's-future', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }],
+    }, null, 2)}\n`
+    writeFileSync(file, future, 'utf8')
+
+    // Not read as empty-and-replaced: the store is simply not ours to read.
+    expect(loadCheckpoints('s-future', env)).toEqual([])
+
+    // Every writer refuses, naming the version, instead of clobbering or backing it up.
+    const save = saveCheckpoint({ sessionId: 's-future', turn: 2, tree: 'b'.repeat(40), createdAt: 2 }, env)
+    expect(save.ok).toBe(false)
+    expect(save.error).toContain('checkpoint store version 99 is newer than supported (2)')
+    const rewind = saveRewindState('s-future', 2, 'b'.repeat(40), env)
+    expect(rewind.ok).toBe(false)
+    expect(rewind.error).toContain('version 99')
+    const prune = pruneCheckpoints('s-future', 0, env)
+    expect(prune.ok).toBe(false)
+    expect(prune.error).toContain('version 99')
+
+    // Untouched: byte-identical, no `.bak`, no temp file, no lock left behind.
+    expect(readFileSync(file, 'utf8')).toBe(future)
+    expect(existsSync(`${file}.bak`)).toBe(false)
+    expect(readdirSync(dirname(file))).toEqual(['s-future.json'])
+  })
+})
+
+describe('checkpoint worktree isolation (repoRoot)', () => {
+  it('records the work tree and refuses to restore its tree inside another worktree', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const parent = tempDir('dsh-tui-checkpoint-wt-')
+    const other = join(parent, 'worktree')
+    git(repo, 'worktree', 'add', '-q', '-b', 'other', other)
+
+    const captured = await captureTurnCheckpoint({ sessionId: 's-wt', turn: 1, cwd: repo, env })
+    expect(captured.ok).toBe(true)
+    // The checkpoint names the work tree it was taken in (git's canonical root).
+    expect(captured.checkpoint?.repoRoot).toBe(git(repo, 'rev-parse', '--show-toplevel'))
+    // The store keeps it, so it survives a resume.
+    expect(loadCheckpoints('s-wt', env)[0]?.repoRoot).toBe(captured.checkpoint?.repoRoot)
+
+    // Worktree B's own file must survive a restore aimed at A's checkpoint.
+    writeFileSync(join(other, 'a.txt'), 'B own content\n', 'utf8')
+    const refused = await restoreGitTree(other, captured.checkpoint?.tree as string, {
+      expectedRepoRoot: captured.checkpoint?.repoRoot,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.error).toMatch(/refusing to restore: checkpoint belongs to worktree /)
+    expect(refused.error).toContain('not ')
+    expect(readFileSync(join(other, 'a.txt'), 'utf8')).toBe('B own content\n')
+
+    // Inside the work tree it was captured in, the same restore succeeds.
+    writeFileSync(join(repo, 'a.txt'), 'changed\n', 'utf8')
+    const restored = await restoreGitTree(repo, captured.checkpoint?.tree as string, {
+      expectedRepoRoot: captured.checkpoint?.repoRoot,
+    })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+  }, 30_000)
+})
+
+describe('checkpoint store lock staleness and async wait (audit S19)', () => {
+  it('reads the PID from both lock formats and tells a dead one from a live one', () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-pid', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const dead = deadPid()
+
+    expect(isProcessAlive(process.pid)).toBe(true)
+    expect(isProcessAlive(dead)).toBe(false)
+    expect(isProcessAlive(0)).toBe(false)
+
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    expect(readLockPid(lock)).toBe(dead)
+    expect(isLockStale(lock)).toBe(true)
+
+    // A lock an older build wrote (a bare PID and a newline) reads the same way.
+    writeFileSync(lock, `${dead}\n`, 'utf8')
+    expect(readLockPid(lock)).toBe(dead)
+    expect(isLockStale(lock)).toBe(true)
+
+    // Our own PID is alive, so a lock naming it is not stale however fresh it is.
+    writeFileSync(lock, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`, 'utf8')
+    expect(readLockPid(lock)).toBe(process.pid)
+    expect(isLockStale(lock)).toBe(false)
+
+    // Garbage names no PID: only the age can make it stale.
+    writeFileSync(lock, 'other writer\n', 'utf8')
+    expect(readLockPid(lock)).toBeUndefined()
+    expect(isLockStale(lock)).toBe(false)
+    rmSync(lock, { force: true })
+    // A lock that is gone is not stale (the caller's next attempt creates it).
+    expect(isLockStale(lock)).toBe(false)
+  })
+
+  it('breaks a fresh lock left by a dead process at once, for both writers', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-dead', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const dead = deadPid()
+
+    // Fresh mtime, dead PID: the old code waited STORE_LOCK_STALE_MS (10 s) before
+    // breaking it. It must break immediately.
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    const saveStarted = Date.now()
+    const saved = saveCheckpoint({ sessionId: 's-dead', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env)
+    expect(saved.ok).toBe(true)
+    expect(Date.now() - saveStarted).toBeLessThan(500)
+    expect(existsSync(lock)).toBe(false)
+    expect(loadCheckpoints('s-dead', env).map(entry => entry.turn)).toEqual([1])
+
+    // The background capture path breaks it too — and would have failed with "locked by
+    // another writer" after the 3 s timeout had it waited instead.
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    const captured = await captureTurnCheckpoint({ sessionId: 's-dead', turn: 2, cwd: repo, env })
+    expect(captured.ok).toBe(true)
+    expect(existsSync(lock)).toBe(false)
+
+    // A legacy bare-PID lock is broken the same way.
+    writeFileSync(lock, `${dead}\n`, 'utf8')
+    expect(saveCheckpoint({ sessionId: 's-dead', turn: 3, tree: 'c'.repeat(40), createdAt: 3 }, env).ok).toBe(true)
+  }, 20_000)
+
+  it('waits for a live writer without blocking the event loop', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-async', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    // A live writer (our own PID is alive, so the lock is not stale): it releases the
+    // lock shortly, and the capture has to yield while it waits — a synchronous
+    // `Atomics.wait` would freeze the timer and then give up after the timeout.
+    writeFileSync(lock, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`, 'utf8')
+    let ticks = 0
+    const timer = setInterval(() => { ticks += 1 }, 20)
+    const release = setTimeout(() => { rmSync(lock, { force: true }) }, 150)
+    try {
+      const captured = await captureTurnCheckpoint({ sessionId: 's-async', turn: 1, cwd: repo, env })
+      expect(captured.ok).toBe(true)
+      expect(ticks).toBeGreaterThan(0)
+    } finally {
+      clearInterval(timer)
+      clearTimeout(release)
+      rmSync(lock, { force: true })
+    }
+  }, 20_000)
+})
+
+describe('submodule safety (audit B21)', () => {
+  it('restores around a submodule without deleting or clobbering it', async () => {
+    const upstream = tempDir('dsh-tui-checkpoint-sub-')
+    git(upstream, 'init', '-q')
+    git(upstream, 'config', 'user.email', 'test@example.invalid')
+    git(upstream, 'config', 'user.name', 'Test')
+    writeFileSync(join(upstream, 's.txt'), 'sub\n', 'utf8')
+    git(upstream, 'add', '-A')
+    git(upstream, 'commit', '-qm', 'sub')
+
+    const repo = gitRepo()
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', upstream, 'sub')
+    git(repo, 'commit', '-qm', 'add submodule')
+
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    // The gitlink is a directory in the work tree, not a file: the entry listing keeps
+    // it apart from the tree's regular files.
+    const entries = await gitTreeEntriesResult(repo, turn1.tree as string)
+    expect(entries.ok).toBe(true)
+    if (!entries.ok) return
+    expect(entries.gitlinks.has('sub')).toBe(true)
+    expect(entries.paths).not.toContain('sub')
+    expect(entries.paths).toContain('.gitmodules')
+    expect(entries.paths).toContain('a.txt')
+
+    // A later turn edits both a regular file and the submodule's own contents.
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    writeFileSync(join(repo, 'sub', 'new.txt'), 'inside\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+    // The submodule directory and its plain files are untouched.
+    expect(existsSync(join(repo, 'sub', 's.txt'))).toBe(true)
+    expect(existsSync(join(repo, 'sub', 'new.txt'))).toBe(true)
+    expect(git(repo, 'submodule', 'status')).toMatch(/^[0-9a-f]{40} sub\b/)
+  }, 30_000)
+})
+
+describe('sparse-checkout safety (audit B22)', () => {
+  it('keeps a skip-worktree path in the snapshot and never materialises it on restore', async () => {
+    const repo = tempDir('dsh-tui-checkpoint-sparse-')
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    git(repo, 'config', 'user.name', 'Test')
+    writeFileSync(join(repo, 'in.txt'), 'original\n', 'utf8')
+    writeFileSync(join(repo, 'out.txt'), 'outside the cone\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'init')
+
+    // Sparse checkout: out.txt is tracked but deliberately absent from disk.
+    git(repo, 'update-index', '--skip-worktree', 'out.txt')
+    rmSync(join(repo, 'out.txt'), { force: true })
+
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    const turn1Paths = await gitTreePaths(repo, turn1.tree as string)
+    // The out-of-cone path is still part of the snapshot, with its tracked content —
+    // it must not be recorded as deleted because it is missing from disk.
+    expect(turn1Paths).toContain('out.txt')
+    expect(git(repo, 'show', `${turn1.tree as string}:out.txt`)).toBe('outside the cone')
+
+    writeFileSync(join(repo, 'in.txt'), 'changed\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('out.txt')
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'in.txt'), 'utf8')).toBe('original\n')
+    // out.txt stays out of the cone: the restore neither writes it back nor drops the
+    // skip-worktree bit from the real index.
+    expect(existsSync(join(repo, 'out.txt'))).toBe(false)
+    expect(git(repo, 'ls-files', '-v', 'out.txt')).toBe('S out.txt')
+  }, 30_000)
+})
+
+describe('repository-local excludes (audit S10)', () => {
+  it('leaves a file matched only by .git/info/exclude in place across a rewind', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'local-only.txt\n', 'utf8')
+
+    // Turn 1: the excluded file does not exist yet.
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    // Turn 2: the file is there and even force-added to the index, so the pre-rewind
+    // snapshot does list it — which makes it a deletion candidate for the restore, and
+    // only the exclude rules keep it from being removed.
+    writeFileSync(join(repo, 'local-only.txt'), 'keep me\n', 'utf8')
+    git(repo, 'add', '-f', 'local-only.txt')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('local-only.txt')
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(readFileSync(join(repo, 'local-only.txt'), 'utf8')).toBe('keep me\n')
+  }, 30_000)
 })

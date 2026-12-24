@@ -1350,6 +1350,7 @@ export class SessionController {
     // is refused outright (no fork, no checkout) unless it succeeded. A conversation-only
     // rewind touches no file, so it takes no snapshot and records no recovery point.
     let snapshotTree: string | undefined
+    let snapshotRepoRoot: string | undefined
     if (restoreTree) {
       const snapshot = await snapshotWorkingTree(cwd)
       if (!snapshot.ok || snapshot.tree === undefined) {
@@ -1360,11 +1361,12 @@ export class SessionController {
       // this rewind leaves behind. A snapshot that only lives in memory is no recovery
       // point at all, so a failed save refuses the rewind here — before the fork, before
       // any checkout — exactly like a failed snapshot (audit S9).
-      const recorded = saveRewindState(from, this.turnCount, snapshot.tree)
+      const recorded = saveRewindState(from, this.turnCount, snapshot.tree, undefined, undefined, snapshot.repoRoot)
       if (!recorded.ok) {
         throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
       }
       snapshotTree = snapshot.tree
+      snapshotRepoRoot = snapshot.repoRoot
     }
     const fork = await this.connection.client.request('session/fork', {
       sessionId: from,
@@ -1373,8 +1375,14 @@ export class SessionController {
     }) as { sessionId?: unknown }
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
+    // The checkpoint names the work tree it was captured in: a checkpoint from another
+    // worktree of the same repository would resolve (they share the object store) but
+    // restore that worktree's files over this one's, so the restore refuses instead.
     const restored = restoreTree && checkpoint !== undefined && snapshotTree !== undefined
-      ? await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshotTree })
+      ? await restoreGitTree(cwd, checkpoint.tree, {
+          currentTree: snapshotTree,
+          ...(checkpoint.repoRoot === undefined ? {} : { expectedRepoRoot: checkpoint.repoRoot }),
+        })
       : undefined
     // As with `/fork`, the child is entered through the resume path, which clears the
     // profile's per-session state and replays the restored log into it.
@@ -1389,7 +1397,7 @@ export class SessionController {
     // happened, so a failure here is reported rather than thrown. A conversation-only
     // rewind leaves the tree alone, so it records nothing there either.
     if (snapshotTree !== undefined) {
-      const childRecorded = saveRewindState(childId, target, snapshotTree)
+      const childRecorded = saveRewindState(childId, target, snapshotTree, undefined, undefined, snapshotRepoRoot)
       if (!childRecorded.ok) {
         this.addNotice(
           `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
@@ -1483,11 +1491,18 @@ export class SessionController {
     // from, which is what makes a second `/rewind 0` swap back to the state this one
     // displaced (audit B18). A failed save refuses the restore — nothing is
     // overwritten with no way back (audit S9).
-    const recorded = saveRewindState(from, latest.turn, snapshot.tree)
+    const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot)
     if (!recorded.ok) {
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
-    const restored = await restoreGitTree(cwd, tree, { currentTree: snapshot.tree })
+    // The tree being put back belongs to the work tree it was captured in: `/rewind 0`
+    // inside a different worktree of the same repository refuses rather than overwriting
+    // this one's files with another worktree's state.
+    const expectedRepoRoot = latest.rewind?.repoRoot ?? latest.repoRoot
+    const restored = await restoreGitTree(cwd, tree, {
+      currentTree: snapshot.tree,
+      ...(expectedRepoRoot === undefined ? {} : { expectedRepoRoot }),
+    })
     const label = latest.rewind === undefined
       ? `turn ${latest.turn}`
       : `the state before the rewind at turn ${latest.turn}`

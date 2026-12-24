@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
@@ -42,13 +42,17 @@ import { dirname, join, relative, resolve } from 'node:path'
  * restore) — so a repository config or `.gitattributes` the agent wrote cannot run a
  * hook or filter on every snapshot with no approval.
  *
- * The store is a JSON file per session, written **atomically**: every
- * read-modify-write takes a lock file (`<store>.lock`, broken once stale), reads,
- * writes a temporary file in the same directory and renames it over the store, so a
- * reader never sees a half-written file and two writers (two TUI processes, or a
- * capture racing a rewind's carry-over) cannot wipe each other's entries. A store
- * that cannot be parsed is moved aside to `<store>.bak` before the first write that
- * replaces it, so the unreadable contents are kept rather than overwritten.
+ * The store is a JSON file per session, written **atomically** as a versioned envelope
+ * (`{ "version": 2, "entries": [...] }`; a bare array from an older build still reads and
+ * upgrades on its next write — audit B20): every read-modify-write takes a lock file
+ * (`<store>.lock`, broken once it is old or names a dead PID, and waited for
+ * asynchronously by the background capture — audit S19), reads, writes a temporary file in
+ * the same directory and renames it over the store, so a reader never sees a half-written
+ * file and two writers (two TUI processes, or a capture racing a rewind's carry-over)
+ * cannot wipe each other's entries. A store that cannot be parsed is moved aside to
+ * `<store>.bak` before the first write that replaces it, so the unreadable contents are
+ * kept rather than overwritten; a store written by a newer build is left untouched and
+ * every writer refuses instead.
  *
  * Two reasons a turn has *no* checkpoint are not checkpoints, so they live in a
  * sidecar beside the store (`<session>.meta.json`, written under the same lock and
@@ -87,6 +91,15 @@ import { dirname, join, relative, resolve } from 'node:path'
 const DIR_MODE = 0o700
 /** File mode for a session's checkpoint store: tree ids and turn numbers are private. */
 const FILE_MODE = 0o600
+/**
+ * The store file's format version (audit B20).
+ *
+ * The store used to be a bare JSON array. A versioned envelope lets a newer build
+ * change the shape without an older one silently dropping what it does not understand:
+ * a store whose `version` is above this constant is left completely alone (never read
+ * as empty-and-overwritten, never moved to `.bak`) and writers refuse instead.
+ */
+export const CHECKPOINT_STORE_VERSION = 2
 /** Checkpoints kept per session; older ones are dropped. */
 export const MAX_CHECKPOINTS_PER_SESSION = 50
 /** How long one `git` invocation may take before the capture is abandoned. */
@@ -129,6 +142,24 @@ function isAbortError(error: unknown): boolean {
   return candidate.name === 'AbortError' || candidate.code === 'ABORT_ERR'
 }
 
+/**
+ * One directory path in the form the store compares by: the real path when it exists,
+ * the resolved path otherwise.
+ *
+ * Git reports the real path (`git rev-parse --show-toplevel` resolves symlinks), so a
+ * checkout reached through a symlink has two spellings. Canonicalizing both sides is
+ * what lets a checkpoint record which work tree it belongs to and a restore refuse a
+ * tree captured in a *different* worktree of the same repository.
+ */
+function canonicalRoot(value: string): string {
+  const resolved = resolve(value)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 /** One turn boundary: the tree the repository had when turn `turn` finished. */
 export interface TurnCheckpoint {
   sessionId: string
@@ -140,6 +171,15 @@ export interface TurnCheckpoint {
   tree: string
   /** Wall-clock capture time, ms since the epoch. */
   createdAt: number
+  /**
+   * The work tree (canonical repository root) this tree was captured in.
+   *
+   * Worktrees of one repository share the object store, so the same tree id resolves in
+   * every one of them — restoring a checkpoint captured in worktree A inside worktree B
+   * would silently overwrite B's files. Recording the root lets `restoreGitTree` refuse
+   * that (`options.expectedRepoRoot`). Absent on entries written by older builds.
+   */
+  repoRoot?: string
   /**
    * The working tree as it stood just before a `/rewind` was taken from this
    * session at this turn — the state the rewind left behind. `/rewind 0` restores
@@ -156,6 +196,8 @@ export interface RewindState {
   tree: string
   /** Wall-clock capture time, ms since the epoch. */
   createdAt: number
+  /** The work tree this pre-rewind tree was captured in (see {@link TurnCheckpoint.repoRoot}). */
+  repoRoot?: string
 }
 
 /**
@@ -345,6 +387,26 @@ export function resetCaptureFailures(): void {
  * Record that a turn's capture failed, so a later `/rewind` can name the reason instead
  * of blaming the TUI session's start. Never throws.
  */
+function failureRecord(sessionId: string, turn: number, error: string, now: () => number): CaptureFailure | undefined {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  const at = Math.trunc(turn)
+  if (!Number.isFinite(at) || at < 1) return undefined
+  return { turn: at, error: error.length > 0 ? error : 'unknown error', at: now() }
+}
+
+/** Persist one failure into the sidecar; the store lock is already held. */
+function writeFailure(sessionId: string, failure: CaptureFailure, env: NodeJS.ProcessEnv): void {
+  const meta = readMeta(sessionId, env)
+  const existing = meta.failures.find(entry => entry.turn === failure.turn)
+  // The same failure again (a session in a directory that never becomes a git work
+  // tree) says nothing new: keep the first record rather than rewriting the file.
+  if (existing !== undefined && existing.error === failure.error) return
+  const failures = meta.failures.filter(entry => entry.turn !== failure.turn)
+  failures.push(failure)
+  failures.sort((left, right) => left.turn - right.turn)
+  writeMeta(sessionId, env, { ...meta, failures })
+}
+
 export function recordCaptureFailure(
   sessionId: string,
   turn: number,
@@ -352,23 +414,31 @@ export function recordCaptureFailure(
   env: NodeJS.ProcessEnv = process.env,
   now: () => number = Date.now,
 ): void {
-  if (typeof sessionId !== 'string' || sessionId.length === 0) return
-  const at = Math.trunc(turn)
-  if (!Number.isFinite(at) || at < 1) return
-  const failure: CaptureFailure = { turn: at, error: error.length > 0 ? error : 'unknown error', at: now() }
+  const failure = failureRecord(sessionId, turn, error, now)
+  if (failure === undefined) return
   rememberFailure(sessionId, failure)
   try {
-    withStoreLock(sessionId, env, () => {
-      const meta = readMeta(sessionId, env)
-      const existing = meta.failures.find(entry => entry.turn === at)
-      // The same failure again (a session in a directory that never becomes a git work
-      // tree) says nothing new: keep the first record rather than rewriting the file.
-      if (existing !== undefined && existing.error === failure.error) return
-      const failures = meta.failures.filter(entry => entry.turn !== at)
-      failures.push(failure)
-      failures.sort((left, right) => left.turn - right.turn)
-      writeMeta(sessionId, env, { ...meta, failures })
-    })
+    withStoreLock(sessionId, env, () => { writeFailure(sessionId, failure, env) })
+  } catch { /* the in-memory record still names it */ }
+}
+
+/**
+ * The same record, written without blocking the event loop (audit S19): the capture that
+ * failed ran in the background, so its failure record yields on a held lock instead of
+ * freezing the UI. Never throws, like the synchronous form.
+ */
+async function recordCaptureFailureAsync(
+  sessionId: string,
+  turn: number,
+  error: string,
+  env: NodeJS.ProcessEnv,
+  now: () => number,
+): Promise<void> {
+  const failure = failureRecord(sessionId, turn, error, now)
+  if (failure === undefined) return
+  rememberFailure(sessionId, failure)
+  try {
+    await withStoreLockAsync(sessionId, env, () => { writeFailure(sessionId, failure, env) })
   } catch { /* the in-memory record still names it */ }
 }
 
@@ -595,6 +665,8 @@ export interface SnapshotResult {
   ok: boolean
   /** The tree id, when the snapshot succeeded. */
   tree?: string
+  /** The work tree the snapshot was taken in (the canonical repository root). */
+  repoRoot?: string
   error?: string
   /** The caller's signal aborted the snapshot before it finished (audit S13). */
   aborted?: boolean
@@ -644,6 +716,11 @@ function snapshotFailure(cwd: string, snapshot: SnapshotResult): string {
  * `read-tree HEAD`, and a repository with nothing committed simply seeds nothing.
  */
 async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
+  // Sparse-checkout paths (`skip-worktree`) are tracked yet deliberately absent from disk.
+  // The temporary index has to carry that bit too, or `git add -A` records every one of them
+  // as deleted in the snapshot (audit B22). Read the set from the repository's real index
+  // before the temporary one is seeded over.
+  const skipped = await gitSkipWorktreePaths(root, signal)
   const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, gitEnv(undefined), signal)
   const repoIndex = gitPath === undefined ? undefined : resolve(root, gitPath.trim())
   if (repoIndex !== undefined && existsSync(repoIndex)) {
@@ -653,13 +730,16 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
       // trusts it: an edit that keeps the file size (or lands within the same
       // timestamp tick the index recorded) is taken as unchanged and the snapshot
       // keeps the old blob. Re-enter every entry with no stat data so the add
-      // re-hashes each tracked path.
+      // re-hashes each tracked path. Re-entering the entries also drops the
+      // skip-worktree bit, so it is put back right after.
       await clearStatCache(root, env, signal)
+      await markSkipWorktree(root, env, skipped, signal)
       return
     } catch { /* fall back to HEAD below */ }
   }
   // `read-tree HEAD` fails on an unborn branch (nothing to seed), which is fine.
   await gitChecked(['read-tree', 'HEAD'], root, env, signal === undefined ? {} : { signal })
+  await markSkipWorktree(root, env, skipped, signal)
 }
 
 /**
@@ -718,7 +798,9 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!wrote.ok) return { ok: false, error: `git write-tree: ${gitDetail(wrote.stderr, 'failed')}` }
     const tree = wrote.stdout.trim()
-    return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
+    return isTreeId(tree)
+      ? { ok: true, tree, repoRoot: canonicalRoot(root) }
+      : { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
@@ -734,27 +816,32 @@ export async function gitTreeSnapshot(cwd: string, options: SnapshotOptions = {}
   return (await snapshotWorkingTree(cwd, options)).tree
 }
 
-/** Turn a parsed store into entries; `undefined` when it is not a list at all. */
-function parseStore(parsed: unknown, sessionId: string): TurnCheckpoint[] | undefined {
-  if (!Array.isArray(parsed)) return undefined
+/** Turn a parsed list of entries into checkpoints (ignoring entries without a turn or tree). */
+function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoint[] {
   const out: TurnCheckpoint[] = []
-  for (const entry of parsed) {
+  for (const entry of list) {
     if (entry === null || typeof entry !== 'object') continue
     const candidate = entry as Record<string, unknown>
     if (typeof candidate.turn !== 'number' || !Number.isFinite(candidate.turn)) continue
     if (typeof candidate.tree !== 'string' || candidate.tree.length === 0) continue
     const rewind = candidate.rewind !== null && typeof candidate.rewind === 'object' ? candidate.rewind as Record<string, unknown> : undefined
+    const repoRoot = typeof candidate.repoRoot === 'string' && candidate.repoRoot.length > 0 ? candidate.repoRoot : undefined
+    const rewindRoot = rewind !== undefined && typeof rewind.repoRoot === 'string' && rewind.repoRoot.length > 0
+      ? rewind.repoRoot
+      : undefined
     out.push({
       sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
       turn: Math.trunc(candidate.turn),
       ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: Math.trunc(candidate.seq) } : {}),
       tree: candidate.tree,
       createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
+      ...(repoRoot === undefined ? {} : { repoRoot }),
       ...(rewind !== undefined && typeof rewind.tree === 'string' && rewind.tree.length > 0
         ? {
             rewind: {
               tree: rewind.tree,
               createdAt: typeof rewind.createdAt === 'number' && Number.isFinite(rewind.createdAt) ? rewind.createdAt : 0,
+              ...(rewindRoot === undefined ? {} : { repoRoot: rewindRoot }),
             },
           }
         : {}),
@@ -764,18 +851,49 @@ function parseStore(parsed: unknown, sessionId: string): TurnCheckpoint[] | unde
   return out
 }
 
+/** What a parsed store file said: its entries, or that a newer build wrote it. */
+interface ParsedStore {
+  entries: TurnCheckpoint[]
+  /** A store written by a newer build (`version` above {@link CHECKPOINT_STORE_VERSION}). */
+  unsupportedVersion?: number
+}
+
+/**
+ * Parse a store file's contents.
+ *
+ * Two shapes are read (audit B20): the versioned envelope `{ "version": 2, "entries": [...] }`
+ * written from now on, and the bare JSON array older builds wrote — so an existing store
+ * upgrades itself on its next write without losing a checkpoint. A `version` above
+ * {@link CHECKPOINT_STORE_VERSION} is *not* an error to recover from: the file is newer
+ * than this build, so it is reported as unsupported and left untouched. `undefined` means
+ * the file is not a store at all (corrupt).
+ */
+function parseStore(parsed: unknown, sessionId: string): ParsedStore | undefined {
+  if (Array.isArray(parsed)) return { entries: parseEntries(parsed, sessionId) }
+  if (parsed === null || typeof parsed !== 'object') return undefined
+  const envelope = parsed as { version?: unknown; entries?: unknown }
+  if (typeof envelope.version !== 'number' || !Number.isFinite(envelope.version)) return undefined
+  const version = Math.trunc(envelope.version)
+  if (version > CHECKPOINT_STORE_VERSION) return { entries: [], unsupportedVersion: version }
+  if (!Array.isArray(envelope.entries)) return undefined
+  return { entries: parseEntries(envelope.entries, sessionId) }
+}
+
 interface StoreContents {
   entries: TurnCheckpoint[]
   /** The store file is there but could not be read as a checkpoint list. */
   corrupt: boolean
+  /** The store was written by a newer build: read nothing, write nothing. */
+  unsupportedVersion?: number
 }
 
 /**
  * Read a session's store, saying whether the file was there and unreadable.
  *
- * A missing file is simply empty. A file that is not a JSON list (or is not JSON at
- * all) is `corrupt`: the next write moves it aside to `<store>.bak` instead of
- * overwriting it, so whatever it held is kept.
+ * A missing file is simply empty. A file that is not a store at all is `corrupt`: the
+ * next write moves it aside to `<store>.bak` instead of overwriting it, so whatever it
+ * held is kept. A store from a newer build is neither: it reads as empty and no writer
+ * may touch it ({@link unsupportedStoreError}).
  */
 function readStore(sessionId: string, env: NodeJS.ProcessEnv): StoreContents {
   const file = checkpointsPath(sessionId, env)
@@ -786,14 +904,22 @@ function readStore(sessionId: string, env: NodeJS.ProcessEnv): StoreContents {
     return { entries: [], corrupt: false }
   }
   try {
-    const entries = parseStore(JSON.parse(text), sessionId)
-    return entries === undefined ? { entries: [], corrupt: true } : { entries, corrupt: false }
+    const parsed = parseStore(JSON.parse(text), sessionId)
+    if (parsed === undefined) return { entries: [], corrupt: true }
+    return parsed.unsupportedVersion === undefined
+      ? { entries: parsed.entries, corrupt: false }
+      : { entries: [], corrupt: false, unsupportedVersion: parsed.unsupportedVersion }
   } catch {
     return { entries: [], corrupt: true }
   }
 }
 
-/** Read one session's checkpoints, oldest first. A missing or corrupt store is `[]`. */
+/** Why a write refused a store written by a newer build. */
+function unsupportedStoreError(version: number): string {
+  return `checkpoint store version ${version} is newer than supported (${CHECKPOINT_STORE_VERSION})`
+}
+
+/** Read one session's checkpoints, oldest first. A missing, corrupt or newer-build store is `[]`. */
 export function loadCheckpoints(sessionId: string, env: NodeJS.ProcessEnv = process.env): TurnCheckpoint[] {
   return readStore(sessionId, env).entries
 }
@@ -821,15 +947,98 @@ function storeLockPath(file: string): string {
 }
 
 /**
+ * The PID a lock file names, when it names one.
+ *
+ * The lock carries `{ "pid": …, "createdAt": … }`; an older build wrote the bare PID and
+ * a newline, and both are read so a lock left by either can be recognised as dead.
+ */
+export function readLockPid(lockPath: string): number | undefined {
+  let text: string
+  try {
+    text = readFileSync(lockPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return undefined
+  if (/^[0-9]+$/.test(trimmed)) {
+    const legacy = Number.parseInt(trimmed, 10)
+    return Number.isSafeInteger(legacy) && legacy > 0 ? legacy : undefined
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { pid?: unknown }
+    const pid = parsed?.pid
+    return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether `pid` names a live process.
+ *
+ * `process.kill(pid, 0)` only probes: it throws `ESRCH` when no such process exists and
+ * `EPERM` when one exists but belongs to another user — which is still alive, so only
+ * `ESRCH` answers "dead" (audit S19). Our own PID is alive by definition.
+ */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: unknown } | undefined)?.code !== 'ESRCH'
+  }
+}
+
+/**
+ * Whether an existing lock file may be broken (audit S19).
+ *
+ * A lock is stale when it is older than {@link STORE_LOCK_STALE_MS}, **or** when it names
+ * a PID that is not this process and no longer exists: a writer that crashed leaves its
+ * lock behind, and waiting ten seconds for a dead PID to release it blocked every save
+ * for no reason. A lock that vanished while we looked is not stale — the caller's next
+ * creation attempt wins it.
+ */
+export function isLockStale(lockPath: string): boolean {
+  let mtimeMs: number
+  try {
+    mtimeMs = statSync(lockPath).mtimeMs
+  } catch {
+    return false
+  }
+  if (Date.now() - mtimeMs > STORE_LOCK_STALE_MS) return true
+  const pid = readLockPid(lockPath)
+  return pid !== undefined && pid !== process.pid && !isProcessAlive(pid)
+}
+
+/** Create the lock exclusively, writing this process's identity into it. */
+function tryCreateLock(lock: string): boolean {
+  try {
+    const fd = openSync(lock, 'wx', FILE_MODE)
+    try {
+      writeFileSync(fd, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`, 'utf8')
+    } catch { /* the lock exists either way */ }
+    closeSync(fd)
+    return true
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') return false
+    throw error
+  }
+}
+
+/**
  * Run `fn` while holding the session store's lock, so two read-modify-write cycles
  * cannot interleave and wipe each other's entries.
  *
  * The lock is an exclusively created file (`<store>.lock`) beside the store: created
- * with `wx`, so only one writer wins; a second writer waits (the wait is synchronous,
- * because the store API is) and breaks a lock left behind by a writer that died once
- * it is older than {@link STORE_LOCK_STALE_MS}. If the lock cannot be taken at all —
- * a directory we cannot write, or another live writer holding it past the timeout —
- * this throws, and the save reports `{ ok: false, error }`.
+ * with `wx`, so only one writer wins; a second writer waits and breaks a lock whose
+ * writer is gone ({@link isLockStale} — an old timestamp or a dead PID). The wait is
+ * synchronous, because the public store API is; the background capture path uses
+ * {@link withStoreLockAsync} instead so it never blocks the event loop. If the lock
+ * cannot be taken at all — a directory we cannot write, or another live writer holding
+ * it past the timeout — this throws, and the save reports `{ ok: false, error }`.
  */
 function withStoreLock<T>(sessionId: string, env: NodeJS.ProcessEnv, fn: (file: string) => T): T {
   const file = checkpointsPath(sessionId, env)
@@ -838,21 +1047,8 @@ function withStoreLock<T>(sessionId: string, env: NodeJS.ProcessEnv, fn: (file: 
   const lock = storeLockPath(file)
   const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
   for (;;) {
-    try {
-      const fd = openSync(lock, 'wx', FILE_MODE)
-      try {
-        writeFileSync(fd, `${process.pid}\n`, 'utf8')
-      } catch { /* the lock exists either way */ }
-      closeSync(fd)
-      break
-    } catch (error) {
-      if ((error as { code?: unknown } | undefined)?.code !== 'EEXIST') throw error
-    }
-    let stale = false
-    try {
-      stale = Date.now() - statSync(lock).mtimeMs > STORE_LOCK_STALE_MS
-    } catch { /* released while we looked */ }
-    if (stale) {
+    if (tryCreateLock(lock)) break
+    if (isLockStale(lock)) {
       rmSync(lock, { force: true })
       continue
     }
@@ -861,6 +1057,40 @@ function withStoreLock<T>(sessionId: string, env: NodeJS.ProcessEnv, fn: (file: 
   }
   try {
     return fn(file)
+  } finally {
+    rmSync(lock, { force: true })
+  }
+}
+
+/**
+ * The same lock, waited for asynchronously (audit S19).
+ *
+ * The background checkpoint capture is the one store writer that runs while the TUI is
+ * live, and `Atomics.wait` froze the whole event loop for up to the lock timeout on every
+ * contended save. Yielding with `setTimeout` keeps the UI responsive while still taking
+ * the same lock file and breaking it under the same staleness rules.
+ */
+async function withStoreLockAsync<T>(
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  fn: (file: string) => T | Promise<T>,
+): Promise<T> {
+  const file = checkpointsPath(sessionId, env)
+  const dir = dirname(file)
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+  const lock = storeLockPath(file)
+  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
+  for (;;) {
+    if (tryCreateLock(lock)) break
+    if (isLockStale(lock)) {
+      rmSync(lock, { force: true })
+      continue
+    }
+    if (Date.now() >= deadline) throw new Error(`the checkpoint store is locked by another writer (${lock})`)
+    await new Promise<void>(resolve => { setTimeout(resolve, STORE_LOCK_RETRY_MS) })
+  }
+  try {
+    return await fn(file)
   } finally {
     rmSync(lock, { force: true })
   }
@@ -913,10 +1143,13 @@ function writeAtomic(target: string, text: string): void {
   }
 }
 
-/** Write one session's checkpoint list atomically (see {@link writeAtomic}). */
+/**
+ * Write one session's checkpoint list atomically as a versioned envelope (see
+ * {@link writeAtomic} and {@link CHECKPOINT_STORE_VERSION}).
+ */
 function writeStore(file: string, kept: readonly TurnCheckpoint[]): SaveResult {
   try {
-    writeAtomic(file, `${JSON.stringify(kept, null, 2)}\n`)
+    writeAtomic(file, `${JSON.stringify({ version: CHECKPOINT_STORE_VERSION, entries: kept }, null, 2)}\n`)
     return { ok: true }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -949,36 +1182,58 @@ function applyCap(sorted: readonly TurnCheckpoint[]): { kept: TurnCheckpoint[]; 
  */
 export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
-    return withStoreLock(checkpoint.sessionId, env, (file) => {
-      const { entries: all, corrupt } = readStore(checkpoint.sessionId, env)
-      if (corrupt) preserveCorruptStore(file)
-      const prior = all.find(entry => entry.turn === checkpoint.turn)
-      const merged: TurnCheckpoint = {
-        ...checkpoint,
-        ...(checkpoint.seq === undefined && prior?.seq !== undefined ? { seq: prior.seq } : {}),
-        ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
-      }
-      const kept = all.filter(entry => entry.turn !== checkpoint.turn)
-      kept.push(merged)
-      kept.sort((left, right) => left.turn - right.turn)
-      const { kept: trimmed, droppedThrough } = applyCap(kept)
-      const result = writeStore(file, trimmed)
-      if (!result.ok) return result
-      // This capture succeeded: a failure recorded for the turn no longer applies, and
-      // any turn the cap just dropped is remembered so `/rewind` can name the cap.
-      forgetFailure(checkpoint.sessionId, checkpoint.turn)
-      const meta = readMeta(checkpoint.sessionId, env)
-      const through = Math.max(meta.droppedThrough ?? 0, droppedThrough ?? 0)
-      const next: StoreMeta = {
-        ...(through > 0 ? { droppedThrough: through } : {}),
-        failures: meta.failures.filter(entry => entry.turn !== checkpoint.turn),
-      }
-      if (!sameMeta(meta, next)) writeMeta(checkpoint.sessionId, env, next)
-      return { ok: true }
-    })
+    return withStoreLock(checkpoint.sessionId, env, file => writeCheckpoint(checkpoint, env, file))
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * The same save, waited for without blocking the event loop: the background `turn/end`
+ * capture runs while the TUI is live, so its lock wait yields instead of freezing the
+ * UI (audit S19).
+ */
+async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv): Promise<SaveResult> {
+  try {
+    return await withStoreLockAsync(checkpoint.sessionId, env, file => writeCheckpoint(checkpoint, env, file))
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** The body of a checkpoint save, run while the store lock is held. */
+function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, file: string): SaveResult {
+  const { entries: all, corrupt, unsupportedVersion } = readStore(checkpoint.sessionId, env)
+  // A store a newer build wrote is neither read nor rewritten: refusing leaves it
+  // exactly as it is instead of replacing (or backing up) something we do not understand.
+  if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
+  if (corrupt) preserveCorruptStore(file)
+  const prior = all.find(entry => entry.turn === checkpoint.turn)
+  const merged: TurnCheckpoint = {
+    ...checkpoint,
+    ...(checkpoint.seq === undefined && prior?.seq !== undefined ? { seq: prior.seq } : {}),
+    // A re-capture that did not report its work tree keeps the one the turn was first
+    // captured in, just like `seq`.
+    ...(checkpoint.repoRoot === undefined && prior?.repoRoot !== undefined ? { repoRoot: prior.repoRoot } : {}),
+    ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
+  }
+  const kept = all.filter(entry => entry.turn !== checkpoint.turn)
+  kept.push(merged)
+  kept.sort((left, right) => left.turn - right.turn)
+  const { kept: trimmed, droppedThrough } = applyCap(kept)
+  const result = writeStore(file, trimmed)
+  if (!result.ok) return result
+  // This capture succeeded: a failure recorded for the turn no longer applies, and
+  // any turn the cap just dropped is remembered so `/rewind` can name the cap.
+  forgetFailure(checkpoint.sessionId, checkpoint.turn)
+  const meta = readMeta(checkpoint.sessionId, env)
+  const through = Math.max(meta.droppedThrough ?? 0, droppedThrough ?? 0)
+  const next: StoreMeta = {
+    ...(through > 0 ? { droppedThrough: through } : {}),
+    failures: meta.failures.filter(entry => entry.turn !== checkpoint.turn),
+  }
+  if (!sameMeta(meta, next)) writeMeta(checkpoint.sessionId, env, next)
+  return { ok: true }
 }
 
 /**
@@ -989,6 +1244,9 @@ export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEn
  * targets it); the pre-rewind tree lives in its `rewind` field and is what
  * `/rewind 0` restores. When the turn has no checkpoint yet (a session that was
  * never captured for it) the snapshot itself becomes that turn's checkpoint.
+ *
+ * `repoRoot` is the work tree the snapshot was taken in, recorded so `/rewind 0` can
+ * refuse to restore that tree inside a different worktree of the same repository.
  */
 export function saveRewindState(
   sessionId: string,
@@ -996,18 +1254,32 @@ export function saveRewindState(
   tree: string,
   env: NodeJS.ProcessEnv = process.env,
   now: () => number = Date.now,
+  repoRoot?: string,
 ): SaveResult {
   try {
     const at = Math.trunc(turn)
     if (!isTreeId(tree) || !Number.isFinite(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
+    const root = typeof repoRoot === 'string' && repoRoot.length > 0 ? canonicalRoot(repoRoot) : undefined
     return withStoreLock(sessionId, env, (file) => {
-      const { entries: all, corrupt } = readStore(sessionId, env)
+      const { entries: all, corrupt, unsupportedVersion } = readStore(sessionId, env)
+      if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
       if (corrupt) preserveCorruptStore(file)
       const prior = all.find(entry => entry.turn === at)
-      const rewind: RewindState = { tree, createdAt: now() }
+      const rewind: RewindState = {
+        tree,
+        createdAt: now(),
+        ...(root === undefined ? {} : { repoRoot: root }),
+      }
       const kept = all.filter(entry => entry.turn !== at)
       kept.push(prior === undefined
-        ? { sessionId, turn: at, tree, createdAt: rewind.createdAt, rewind }
+        ? {
+            sessionId,
+            turn: at,
+            tree,
+            createdAt: rewind.createdAt,
+            ...(root === undefined ? {} : { repoRoot: root }),
+            rewind,
+          }
         : { ...prior, rewind })
       kept.sort((left, right) => left.turn - right.turn)
       const { kept: trimmed, droppedThrough } = applyCap(kept)
@@ -1049,11 +1321,12 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   if (!Number.isFinite(turn) || turn < 1) return { ok: false, error: 'turn must be a positive integer' }
   const env = input.env ?? process.env
   const snapshot = await snapshotWorkingTree(input.cwd, input.signal === undefined ? {} : { signal: input.signal })
+  const now = input.now ?? Date.now
   if (snapshot.aborted === true) {
     // Cancelled by the caller (the session closed or was replaced while git was
     // running): the turn has no checkpoint, and the reason is recorded so `/rewind`
     // names the cancellation instead of guessing (audit S13).
-    recordCaptureFailure(sessionId, turn, ABORTED_CAPTURE, env, input.now ?? Date.now)
+    await recordCaptureFailureAsync(sessionId, turn, ABORTED_CAPTURE, env, now)
     return { ok: false, aborted: true, error: ABORTED_CAPTURE }
   }
   if (snapshot.notGitWorkTree === true) {
@@ -1065,7 +1338,7 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   }
   if (snapshot.tree === undefined) {
     const error = snapshotFailure(input.cwd, snapshot)
-    recordCaptureFailure(sessionId, turn, error, env, input.now ?? Date.now)
+    await recordCaptureFailureAsync(sessionId, turn, error, env, now)
     return { ok: false, error }
   }
   const tree = snapshot.tree
@@ -1074,12 +1347,15 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
     turn,
     ...(typeof input.seq === 'number' && Number.isFinite(input.seq) ? { seq: Math.trunc(input.seq) } : {}),
     tree,
-    createdAt: (input.now ?? Date.now)(),
+    createdAt: now(),
+    ...(snapshot.repoRoot === undefined ? {} : { repoRoot: snapshot.repoRoot }),
   }
-  const saved = saveCheckpoint(checkpoint, env)
+  // The capture runs in the background while the TUI is live: taking the store lock
+  // asynchronously keeps a contended save from freezing the event loop (audit S19).
+  const saved = await saveCheckpointAsync(checkpoint, env)
   if (!saved.ok) {
     const error = saved.error ?? 'could not write the checkpoint store'
-    recordCaptureFailure(sessionId, turn, error, env, input.now ?? Date.now)
+    await recordCaptureFailureAsync(sessionId, turn, error, env, now)
     return { ok: false, error }
   }
   return { ok: true, checkpoint }
@@ -1118,7 +1394,8 @@ export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>
 export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
     return withStoreLock(sessionId, env, (file) => {
-      const { entries: existing, corrupt } = readStore(sessionId, env)
+      const { entries: existing, corrupt, unsupportedVersion } = readStore(sessionId, env)
+      if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
       if (corrupt) preserveCorruptStore(file)
       const kept = existing.filter(entry => entry.turn <= maxTurn)
       // A turn past the cut no longer exists in the child, so a failure recorded for it
@@ -1279,6 +1556,113 @@ export async function gitTreePaths(cwd: string, tree: string, options: GitRunOpt
   return result.ok ? result.paths : undefined
 }
 
+export type TreeEntriesResult =
+  | { ok: true; paths: string[]; gitlinks: Set<string> }
+  | { ok: false; error: string }
+
+/**
+ * What a git tree holds, keeping its submodule gitlinks apart from its files
+ * (`git ls-tree -r -z --full-tree <tree>`).
+ *
+ * A submodule appears in a tree as mode `160000` / type `commit`. It is a directory in the
+ * work tree, not a file: treating it as one would make a restore delete it (or try to write
+ * a file where the submodule stands), so the listing reports those paths in `gitlinks` and
+ * leaves them out of `paths` (audit B21). Same caps and overflow report as
+ * {@link gitTreePathsResult}.
+ */
+export async function gitTreeEntriesResult(cwd: string, tree: string, options: GitRunOptions = {}): Promise<TreeEntriesResult> {
+  if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
+  if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
+  const root = (await gitRepoRoot(cwd)) ?? cwd
+  const maxBytes = options.maxBuffer ?? GIT_LISTING_MAX_BYTES
+  const overflow = (): TreeEntriesResult => ({
+    ok: false,
+    error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call`,
+  })
+  // Ask for the mode and the path only (`--format`, git 2.38+): the listing keeps the
+  // size it had when it carried paths alone, so an existing cap means what it did.
+  // An older git has no `--format`: fall back to the full `ls-tree` record.
+  const formatted = await gitChecked(
+    ['ls-tree', '-r', '-z', '--full-tree', '--format=%(objectmode)%x09%(path)', tree],
+    root,
+    gitEnv(undefined),
+    { maxBuffer: maxBytes },
+  )
+  if (formatted.ok) {
+    const paths: string[] = []
+    const gitlinks = new Set<string>()
+    for (const entry of formatted.stdout.split('\0')) {
+      if (entry.length === 0) continue
+      const tab = entry.indexOf('\t')
+      if (tab < 0) continue
+      const mode = entry.slice(0, tab)
+      const rel = entry.slice(tab + 1)
+      if (rel.length === 0) continue
+      if (mode === '160000') gitlinks.add(rel)
+      else paths.push(rel)
+    }
+    return { ok: true, paths, gitlinks }
+  }
+  if (formatted.overflow === true) return overflow()
+  const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, gitEnv(undefined), { maxBuffer: maxBytes })
+  if (!plain.ok) {
+    if (plain.overflow === true) return overflow()
+    return { ok: false, error: `git ls-tree could not list tree ${tree}: ${gitDetail(plain.stderr, 'failed')}` }
+  }
+  const paths: string[] = []
+  const gitlinks = new Set<string>()
+  for (const entry of plain.stdout.split('\0')) {
+    if (entry.length === 0) continue
+    const tab = entry.indexOf('\t')
+    if (tab < 0) continue
+    const meta = entry.slice(0, tab).split(' ')
+    const rel = entry.slice(tab + 1)
+    if (rel.length === 0) continue
+    if (meta[0] === '160000' || meta[1] === 'commit') gitlinks.add(rel)
+    else paths.push(rel)
+  }
+  return { ok: true, paths, gitlinks }
+}
+
+/**
+ * The repository's sparse-checkout set: every path whose `git ls-files -v` status line
+ * carries the skip-worktree bit (`S`, or `s` when assume-unchanged marks it lowercase),
+ * read from the **real** index.
+ *
+ * Those paths are outside the cone: they are listed by git but deliberately absent from
+ * disk. A temporary index that lost the bit would make `git add -A` record them as deleted
+ * and a restore materialise them, so both the snapshot and the restore re-apply it
+ * (audit B22). Returns `[]` when git cannot answer.
+ */
+async function gitSkipWorktreePaths(root: string, signal?: AbortSignal): Promise<string[]> {
+  const result = await gitChecked(['ls-files', '-v', '-z'], root, gitEnv(undefined), signal === undefined ? {} : { signal })
+  if (!result.ok) return []
+  const out: string[] = []
+  for (const entry of result.stdout.split('\0')) {
+    if (entry.length < 2) continue
+    const tag = entry[0]
+    if (tag !== 'S' && tag !== 's') continue
+    const rel = entry[1] === ' ' ? entry.slice(2) : entry.slice(1)
+    if (rel.length > 0) out.push(rel)
+  }
+  return out
+}
+
+/**
+ * Set the skip-worktree bit on `relPaths` in the index `env` points at (the temporary
+ * capture/restore index), keeping only paths the index actually holds — `update-index
+ * --skip-worktree` refuses a path it does not know.
+ */
+async function markSkipWorktree(root: string, env: NodeJS.ProcessEnv, relPaths: readonly string[], signal?: AbortSignal): Promise<void> {
+  if (relPaths.length === 0) return
+  const listed = await gitChecked(['ls-files', '-z'], root, env, signal === undefined ? {} : { signal })
+  if (!listed.ok) return
+  const present = new Set(listed.stdout.split('\0').filter(entry => entry.length > 0))
+  const wanted = relPaths.filter(rel => present.has(rel))
+  if (wanted.length === 0) return
+  await gitWithInput(['update-index', '--skip-worktree', '-z', '--stdin'], root, env, `${wanted.join('\0')}\0`, signal)
+}
+
 interface GitRunCode extends GitRun {
   code: number | null
   /** stdout outgrew the call's cap: the command did not fail, its output did not fit. */
@@ -1401,6 +1785,15 @@ export interface RestoreOptions {
    * a test (or a very large repository) can lower or raise it.
    */
   listingMaxBytes?: number
+  /**
+   * The work tree the checkpoint was captured in (`TurnCheckpoint.repoRoot`).
+   *
+   * Worktrees of one repository share the object store, so a tree id captured in worktree
+   * A resolves in worktree B too — restoring it there would silently overwrite B's files
+   * with A's old state. When this is given and does not name the work tree `cwd` is in,
+   * the restore refuses before touching anything.
+   */
+  expectedRepoRoot?: string
 }
 
 export interface RestoreResult {
@@ -1550,6 +1943,17 @@ async function restoreHazards(
  * (`options.currentTree`) cannot bring it back — the restore then refuses with the
  * paths named, and nothing is written.
  *
+ * A checkpoint also belongs to one work tree: `options.expectedRepoRoot` names the
+ * work tree it was captured in, and a restore that would run in a different worktree of
+ * the same repository refuses before touching anything (worktrees share the object
+ * store, so the tree id would resolve there perfectly well).
+ *
+ * Submodules and sparse checkouts are left alone (audit B21/B22): a gitlink (`160000`
+ * `commit`) is a directory in the work tree, so it is taken out of the temporary index
+ * before `checkout-index` and out of the paths the removals consider; a path carrying the
+ * skip-worktree bit is absent from disk on purpose, so the restore neither materialises it
+ * nor treats it as a file a later turn created.
+ *
  * Best-effort like the capture: failures come back as `{ ok: false, error }`, never as
  * an exception.
  */
@@ -1559,8 +1963,18 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   if (!isTreeId(tree)) return fail(`not a git tree id: ${String(tree)}`)
   const root = await gitRepoRoot(cwd)
   if (root === undefined) return fail(`${cwd} is not a git work tree`)
+  // A checkpoint belongs to the work tree it was captured in: worktrees share the object
+  // store, so restoring another worktree's tree here would write that tree's files over
+  // this one's. Refuse before listing, checking out or deleting anything.
+  if (typeof options.expectedRepoRoot === 'string' && options.expectedRepoRoot.length > 0) {
+    const expected = canonicalRoot(options.expectedRepoRoot)
+    const actual = canonicalRoot(root)
+    if (expected !== actual) {
+      return fail(`refusing to restore: checkpoint belongs to worktree ${expected}, not ${actual}`)
+    }
+  }
   const listing = options.listingMaxBytes === undefined ? {} : { maxBuffer: options.listingMaxBytes }
-  const listed = await gitTreePathsResult(root, tree, listing)
+  const listed = await gitTreeEntriesResult(root, tree, listing)
   if (!listed.ok) {
     // Say which failure it was: a listing that outgrew its cap is not a missing
     // tree, and reporting it as one sends the user hunting for an object that is
@@ -1569,7 +1983,11 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     if (!known.ok) return fail(`git tree ${tree} is not in this repository`)
     return fail(listed.error)
   }
+  // Submodule gitlinks are directories in the work tree, never files this restore may
+  // write or delete (audit B21): they stay out of `target`, and their paths are removed
+  // from the temporary index below so `checkout-index` cannot clobber the submodule.
   const target = listed.paths
+  const targetGitlinks = listed.gitlinks
   // The pre-rewind tree's listing decides which files a later turn created, so it has
   // to be readable before anything is written: an overflowing or unreadable listing
   // used to skip the removals and still report success, leaving those files behind
@@ -1577,12 +1995,19 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   // nothing is checked out and nothing is deleted.
   let current: string[] | undefined
   if (options.currentTree !== undefined) {
-    const currentListing = await gitTreePathsResult(root, options.currentTree, listing)
+    const currentListing = await gitTreeEntriesResult(root, options.currentTree, listing)
     if (!currentListing.ok) {
       return fail(`the pre-rewind tree could not be listed, so files a later turn created would be left behind: ${currentListing.error}`)
     }
     current = currentListing.paths
   }
+
+  // Sparse-checkout paths (`skip-worktree`) are tracked but deliberately absent from disk:
+  // the restore must leave them out of the hazards it considers, out of the files it
+  // deletes, and out of what it checks out (audit B22).
+  const skipped = new Set(await gitSkipWorktreePaths(root))
+  const targetSet = new Set(target)
+  const skippedInTarget = [...skipped].filter(rel => targetSet.has(rel))
 
   let dir: string
   try {
@@ -1594,11 +2019,34 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     const env = gitEnv(join(dir, 'index'))
     const read = await gitChecked(['read-tree', tree], root, env)
     if (!read.ok) return fail(`git read-tree ${tree}: ${gitDetail(read.stderr, 'failed')}`)
+    // The fresh index has no skip-worktree bits: put them back for the target's
+    // out-of-cone paths so `checkout-index` does not materialise files the user chose to
+    // leave out of their sparse checkout.
+    await markSkipWorktree(root, env, skippedInTarget)
+    // A submodule is a gitlink, not a file: remove its path from the temporary index so
+    // `checkout-index` neither writes a file over the submodule nor empties its directory
+    // (audit B21).
+    if (targetGitlinks.size > 0) {
+      const dropped = await gitWithInput(
+        ['update-index', '--force-remove', '-z', '--stdin'],
+        root,
+        env,
+        `${[...targetGitlinks].join('\0')}\0`,
+      )
+      if (!dropped.ok) return fail(`git update-index: ${gitDetail(dropped.stderr, 'failed')}`)
+    }
     // Before anything is written: an ignored file the checkout would overwrite or
     // delete is in no checkpoint (captures leave ignored output out), so losing it is
     // permanent. Refuse here, naming the files, instead of destroying them and calling
     // the restore a success (audit S18). Nothing is checked out when this refuses.
-    const hazard = await restoreHazards(root, tree, target, current, env)
+    // Skip-worktree paths are excluded: they are not on disk and not ours to touch.
+    const hazard = await restoreHazards(
+      root,
+      tree,
+      target.filter(rel => !skipped.has(rel)),
+      current?.filter(rel => !skipped.has(rel)),
+      env,
+    )
     if (!hazard.ok) return fail(hazard.error)
     const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
     if (!checkout.ok) return fail(`git checkout-index: ${gitDetail(checkout.stderr, 'failed')}`)
@@ -1610,7 +2058,10 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
 
   let removed = 0
   if (current !== undefined) {
-    const keep = new Set(target)
+    // Never delete a submodule directory (a gitlink in either tree) or an out-of-cone
+    // sparse-checkout path: neither is a file a later turn created in the work tree
+    // (audit B21/B22).
+    const keep = new Set([...target, ...targetGitlinks, ...skipped])
     const candidates = current.filter(rel => !keep.has(rel))
     // The target's `.gitignore` files are on disk now (just checked out), so git can
     // say which of these paths the target itself would ignore: a file a later turn
