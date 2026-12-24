@@ -31,12 +31,16 @@ import { dirname, join, relative, resolve } from 'node:path'
  * later turn created except those the target's own `.gitignore` ignores (asked of
  * `git check-ignore` after the target's ignore files are checked out).
  *
- * Neither half runs a repository-configured command: every git call passes
- * `-c core.fsmonitor=false` and nulls each configured `filter.<driver>` that
+ * Neither half runs a repository-configured command: every git call sets
+ * `core.fsmonitor=false` and nulls each configured `filter.<driver>` that
  * `git config --get-regexp '^filter\.'` reports (`clean`, `smudge`, `process`,
- * `required=false`), and the git environment drops `GIT_CONFIG*` and
- * `GIT_ALTERNATE_OBJECT_DIRECTORIES` — so a repository config or `.gitattributes`
- * the agent wrote cannot run a hook or filter on every snapshot with no approval.
+ * `required=false`) — through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/
+ * `GIT_CONFIG_VALUE_<n>`, not `-c`, because `-c` splits at the first `=` and a
+ * driver named `a=b` would escape it — and the git environment drops `GIT_CONFIG*`
+ * and `GIT_ALTERNATE_OBJECT_DIRECTORIES` and sets `GIT_NO_LAZY_FETCH=1` (so a
+ * partial clone cannot fetch, and run its promisor remote's `uploadpack`, during a
+ * restore) — so a repository config or `.gitattributes` the agent wrote cannot run a
+ * hook or filter on every snapshot with no approval.
  *
  * The store is a JSON file per session, written **atomically**: every
  * read-modify-write takes a lock file (`<store>.lock`, broken once stale), reads,
@@ -397,39 +401,81 @@ function gitEnv(indexPath: string | undefined): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
     if (GIT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) delete env[key]
   }
+  // A partial clone would otherwise fetch a missing object from its promisor
+  // remote during a restore (`checkout-index`), running that remote's
+  // `uploadpack` — a repository-configured command, and a network call, from a
+  // background checkpoint operation (audit S11).
+  env.GIT_NO_LAZY_FETCH = '1'
   if (indexPath !== undefined) env.GIT_INDEX_FILE = indexPath
   return env
 }
 
+/** One git configuration entry: a key and a value, kept apart (see {@link gitNeutralConfig}). */
+interface GitConfigEntry {
+  key: string
+  value: string
+}
+
 /**
- * Config arguments that stop repository configuration from running a command.
+ * Config that stops repository configuration from running a command.
  *
  * `git add -A` and `git checkout-index` honour `.gitattributes` filters, and
  * `core.fsmonitor` runs a hook on worktree operations — so a repository whose
  * `.git/config` (or `.gitattributes`) the agent can write would run its own
  * command on every snapshot and restore, with no approval prompt. Every git call
- * here passes `-c core.fsmonitor=false` and nulls every configured
- * `filter.<driver>` (`clean`, `smudge`, `process`, `required=false`).
+ * here sets `core.fsmonitor=false` and nulls every configured `filter.<driver>`
+ * (`clean`, `smudge`, `process`, `required=false`).
+ *
+ * The entries are returned as key/value pairs, not as `-c` arguments: git parses
+ * `-c` as `key=value` at the **first** `=`, so a driver whose name contains one
+ * (`[filter "a=b"]`) written as `-c filter.a=b.clean=` is read as the key
+ * `filter.a` with the value `b.clean=` — the override would silently not apply
+ * and the driver would run after all. `GIT_CONFIG_COUNT` +
+ * `GIT_CONFIG_KEY_<n>` + `GIT_CONFIG_VALUE_<n>` take the key and the value
+ * separately and reach the same command scope (audit S11).
  */
-async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string[]> {
-  const args: string[] = ['-c', 'core.fsmonitor=false']
+async function gitNeutralConfig(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<GitConfigEntry[]> {
+  const entries: GitConfigEntry[] = [{ key: 'core.fsmonitor', value: 'false' }]
   // `--get-regexp` exits 1 when nothing matches, which is the common case.
   const listed = await rawGitChecked(['config', '--get-regexp', '--name-only', '^filter\\.'], cwd, env, signal === undefined ? {} : { signal })
-  if (!listed.ok) return args
+  if (!listed.ok) return entries
   const drivers = new Set<string>()
   for (const line of listed.stdout.split('\n')) {
     const match = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(line.trim())
     if (match?.[1] !== undefined && match[1].length > 0) drivers.add(match[1])
   }
   for (const driver of [...drivers].sort()) {
-    args.push(
-      '-c', `filter.${driver}.clean=`,
-      '-c', `filter.${driver}.smudge=`,
-      '-c', `filter.${driver}.process=`,
-      '-c', `filter.${driver}.required=false`,
+    entries.push(
+      { key: `filter.${driver}.clean`, value: '' },
+      { key: `filter.${driver}.smudge`, value: '' },
+      { key: `filter.${driver}.process`, value: '' },
+      { key: `filter.${driver}.required`, value: 'false' },
     )
   }
-  return args
+  return entries
+}
+
+/**
+ * The environment for a neutralised git call: any inherited command-scope config
+ * (`GIT_CONFIG_PARAMETERS`, …) is scrubbed and the neutralising entries are set in
+ * its place through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`.
+ */
+function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitConfigEntry[]): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env }
+  for (const key of Object.keys(out)) {
+    if (key.startsWith('GIT_CONFIG')) delete out[key]
+  }
+  entries.forEach((entry, index) => {
+    out[`GIT_CONFIG_KEY_${index}`] = entry.key
+    out[`GIT_CONFIG_VALUE_${index}`] = entry.value
+  })
+  out.GIT_CONFIG_COUNT = String(entries.length)
+  return out
+}
+
+/** The environment a neutralised git call runs with (see {@link gitNeutralConfig}). */
+async function neutralEnv(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<NodeJS.ProcessEnv> {
+  return withNeutralConfig(env, await gitNeutralConfig(cwd, env, signal))
 }
 
 /** Options a git call can carry beyond its arguments. */
@@ -440,9 +486,14 @@ interface GitRunOptions {
   signal?: AbortSignal
 }
 
-/** Run a git command with {@link gitNeutralisers} prepended to its arguments. */
+/** Run a git command in the neutralised environment ({@link gitNeutralConfig}). */
 async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
-  return await rawGitChecked([...await gitNeutralisers(cwd, env, options.signal), ...args], cwd, env, options)
+  return await rawGitChecked(args, cwd, await neutralEnv(cwd, env, options.signal), options)
+}
+
+/** Run a git command with stdin in the neutralised environment. */
+async function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string, signal?: AbortSignal): Promise<GitRunCode> {
+  return await runGitWithInput(args, cwd, await neutralEnv(cwd, env, signal), input, signal)
 }
 
 /** Stdout of a neutralised git command (trimmed), or `undefined` when it failed. */
@@ -553,13 +604,7 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
 async function clearStatCache(root: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
   const listed = await gitChecked(['ls-files', '-s', '-z'], root, env, signal === undefined ? {} : { signal })
   if (!listed.ok || listed.stdout.length === 0) return
-  await runGitWithInput(
-    [...await gitNeutralisers(root, env, signal), 'update-index', '-z', '--index-info'],
-    root,
-    env,
-    listed.stdout,
-    signal,
-  )
+  await gitWithInput(['update-index', '-z', '--index-info'], root, env, listed.stdout, signal)
 }
 
 /**
@@ -1200,12 +1245,7 @@ function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, in
 async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promise<Set<string> | undefined> {
   if (relPaths.length === 0) return new Set<string>()
   const env = gitEnv(undefined)
-  const run = await runGitWithInput(
-    [...await gitNeutralisers(root, env), 'check-ignore', '-z', '--stdin'],
-    root,
-    env,
-    `${relPaths.join('\0')}\0`,
-  )
+  const run = await gitWithInput(['check-ignore', '-z', '--stdin'], root, env, `${relPaths.join('\0')}\0`)
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
   if (run.code !== 0 && run.code !== 1) return undefined
   const ignored = new Set<string>()

@@ -725,6 +725,67 @@ describe('repository-configured commands (audit S11)', () => {
     expect(readFileSync(join(repo, 'filtered.txt'), 'utf8')).toBe('turn 1\n')
     expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
   })
+
+  it('neutralises a filter driver whose name contains "=" (git splits -c at the first =)', async () => {
+    // `-c filter.a=b.clean=` is read by git as the key `filter.a` with the value
+    // `b.clean=`, so the override never applies and a driver named `a=b` runs. The
+    // neutralising config therefore goes through GIT_CONFIG_KEY_<n>/VALUE_<n>.
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-checkpoint-eq-markers-')
+    const clean = join(repo, 'clean.sh')
+    const smudge = join(repo, 'smudge.sh')
+    markerScript(clean, join(markers, 'clean'), true)
+    markerScript(smudge, join(markers, 'smudge'), true)
+
+    writeFileSync(join(repo, '.gitattributes'), 'eq.txt filter=a=b\n', 'utf8')
+    writeFileSync(join(repo, 'eq.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    // The "agent" configures the driver and the attributes that select it.
+    git(repo, 'config', 'filter.a=b.clean', clean)
+    git(repo, 'config', 'filter.a=b.smudge', smudge)
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+
+    // Capture: `git add -A` would run the clean filter.
+    writeFileSync(join(repo, 'eq.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(seen()).toEqual([])
+
+    // Restore: `checkout-index` would run the smudge filter.
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(seen()).toEqual([])
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(seen()).toEqual([])
+    expect(readFileSync(join(repo, 'eq.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
+  it('sets GIT_NO_LAZY_FETCH so a partial clone cannot fetch during a restore', async () => {
+    const repo = gitRepo()
+    const blob = git(repo, 'rev-parse', 'HEAD:a.txt')
+    const tree = git(repo, 'write-tree')
+    // The blob is gone from the object store: restoring the tree has to reach for
+    // it, and a partial clone would fetch it from its promisor remote — running
+    // that remote's `uploadpack` command from a background operation.
+    rmSync(join(repo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true })
+    const marker = join(repo, 'promisor.marker')
+    const uploadpack = join(repo, 'upload-pack.sh')
+    writeFileSync(uploadpack, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { encoding: 'utf8', mode: 0o755 })
+    chmodSync(uploadpack, 0o755)
+    git(repo, 'config', 'extensions.partialClone', 'origin')
+    git(repo, 'config', 'remote.origin.url', `file://${repo}`)
+    git(repo, 'config', 'remote.origin.promisor', 'true')
+    git(repo, 'config', 'remote.origin.uploadpack', uploadpack)
+    rmSync(join(repo, 'a.txt'), { force: true })
+
+    await restoreGitTree(repo, tree)
+    expect(existsSync(marker)).toBe(false)
+  })
 })
 
 describe('tree path listings (audit S13)', () => {
