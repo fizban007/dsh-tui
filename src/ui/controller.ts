@@ -15,8 +15,16 @@ export type ThinkingMode = 'titles' | 'full' | 'off'
 export const BRIDGE_PROTOCOL_VERSION = 1
 export { VERSION }
 
-/** Events requested for a resume replay; the bridge slices this many from the end of the persisted log. */
-const REPLAY_EVENT_LIMIT = 20_000
+/**
+ * Events requested per `session/history` page. A resume walks the pages back to the
+ * start of the log, so this is a round-trip size, not a depth limit.
+ */
+const REPLAY_PAGE_SIZE = 5_000
+/**
+ * Safety cap on pages walked for one resume: a bridge that never reports the start
+ * of the log must not hang startup. Reaching it is noted as truncated replay.
+ */
+const REPLAY_MAX_PAGES = 200
 
 /** Steps retained for a running worker's rolling activity view (tool calls, newest last). */
 const WORKER_ROLL_LIMIT = 24
@@ -930,23 +938,54 @@ export class SessionController {
     if (liveCwd !== undefined) cwd = liveCwd
     if (this.state.bridgeMethods.includes('session/history')) {
       try {
-        const history = await this.connection.client.request('session/history', { sessionId, limit: REPLAY_EVENT_LIMIT }) as {
-          header?: { cwd?: unknown }
-          events?: unknown[]
-          total?: number
-        }
-        // Fallback only: the header records where the session was created, and the
-        // live working-directory answer above is what the agent is actually in now.
-        if (liveCwd === undefined && typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) {
-          cwd = history.header.cwd
-        }
-        if (typeof history?.total === 'number') eventTotal = history.total
-        if (Array.isArray(history?.events)) {
-          events = history.events
-          for (const event of events as Array<Record<string, any>>) {
-            if (event?.type === 'permission/preset' && typeof event.data?.preset === 'string') permissionPreset = event.data.preset
-            if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') preset = event.data.agentPreset
+        // Walk the log backwards from the newest page: the bridge answers with a
+        // window of events plus `nextCursor` (the `before` value for the page before
+        // it, `null` once the page reaches the start of the log). Older pages are
+        // prepended, so `events` is the whole log in order and a single
+        // `replayEvents` pass below assigns every item its id — an id never depends
+        // on where a page boundary fell.
+        // A bridge that does not page omits `nextCursor`; the loop then stops after
+        // the newest page, which is exactly the single slice this used to request.
+        let before: number | undefined
+        const pages: unknown[][] = []
+        for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
+          let history: {
+            header?: { cwd?: unknown }
+            events?: unknown[]
+            total?: number
+            nextCursor?: number | null
           }
+          try {
+            history = await this.connection.client.request('session/history', {
+              sessionId,
+              limit: REPLAY_PAGE_SIZE,
+              ...(before === undefined ? {} : { before }),
+            }) as typeof history
+          } catch (error) {
+            // A page that could not be fetched ends the walk: what was already
+            // loaded is still replayed and `total` below counts the shortfall.
+            replayError = error instanceof Error ? error.message : String(error)
+            break
+          }
+          if (page === 0) {
+            // The header is the session's own metadata — the directory it was
+            // created in (a fallback for the live working-directory answer above)
+            // and the length of the whole log, so a short replay is measured
+            // against every event rather than against one page.
+            if (liveCwd === undefined && typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) {
+              cwd = history.header.cwd
+            }
+            if (typeof history?.total === 'number') eventTotal = history.total
+          }
+          pages.unshift(Array.isArray(history?.events) ? history.events : [])
+          const cursor = history?.nextCursor
+          if (typeof cursor !== 'number' || cursor <= 0) break
+          before = cursor
+        }
+        events = pages.flat()
+        for (const event of events as Array<Record<string, any>>) {
+          if (event?.type === 'permission/preset' && typeof event.data?.preset === 'string') permissionPreset = event.data.preset
+          if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') preset = event.data.agentPreset
         }
       } catch (error) {
         replayError = error instanceof Error ? error.message : String(error)

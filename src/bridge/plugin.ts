@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readSessionHistory } from './history.js'
 import { listSessionsFrom } from './sessions.js'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
@@ -381,21 +382,14 @@ class BridgeServer extends BaseServer {
   }
 
   private async sessionHistory(params: any): Promise<any> {
-    const sessionId = params?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
     const persistence = this.service('sessionPersistence')
     if (persistence === undefined || typeof persistence.open !== 'function') {
       throw new Error('session/history needs the sessionPersistence service in this profile')
     }
-    const handle = await persistence.open(sessionId, 'read')
-    try {
-      const limit = typeof params?.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : 500
-      const result = await handle.read()
-      const events = result?.events ?? []
-      return { sessionId, header: handle.header, total: events.length, events: events.slice(-limit) }
-    } finally {
-      try { await handle.close() } catch { /* already closed */ }
-    }
+    // The paging itself lives in ./history.ts (pure, tested with a fake persistence):
+    // a page is a window over the log plus the total, so a client can walk the whole
+    // session instead of taking one slice from the end.
+    return await readSessionHistory(persistence, params ?? {})
   }
 }
 

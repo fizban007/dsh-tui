@@ -675,22 +675,111 @@ describe('SessionController', () => {
     expect(methods).toContain('session/close')
   })
 
-  it('resumes with a large history slice and notes events the bridge still cut', async () => {
+  it('asks for one page and notes events a non-paging bridge still cut', async () => {
     const events = [
       { type: 'turn/start', time: 1000, data: { turn: 1 } },
       { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hello there' }], source: { kind: 'user' } } },
       { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
     ]
     const { connection, calls } = fakeConnection({
+      // No `nextCursor`: an older bridge answers with one slice from the end.
       'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: 5000, events }),
       'session/working-directory/get': () => ({ cwd: '/work' }),
     })
     const controller = new SessionController(connection)
     const info = await controller.resumeSession('old-session')
     expect(info).toMatchObject({ sessionId: 'old-session', turns: 1, hiddenTurns: 0 })
-    expect(calls.find(call => call[0] === 'session/history')).toEqual(['session/history', { sessionId: 'old-session', limit: 20000 }])
+    expect(calls.filter(call => call[0] === 'session/history')).toEqual([['session/history', { sessionId: 'old-session', limit: 5000 }]])
     const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
     expect(notices).toMatchObject([{ text: '… 4997 earlier events not replayed', style: 'dim' }])
+  })
+
+  it('walks every history page so a 20 001-event session resumes whole, preset and title included', async () => {
+    // One event beyond the old 20 000-event slice, with the only preset selection
+    // and the only title at the very head of the log — the part a single slice from
+    // the end drops.
+    const total = 20_001
+    const log: Array<Record<string, unknown>> = [
+      { type: 'agent-preset/selected', time: 1, data: { agentPreset: 'flare-preset' } },
+      { type: 'permission/preset', time: 2, data: { preset: 'ask' } },
+      { type: 'session/title', time: 3, data: { title: 'Long session' } },
+    ]
+    while (log.length < total) {
+      const turn = Math.floor(log.length / 3) + 1
+      log.push(
+        { type: 'turn/start', time: 1000 + log.length, data: { turn } },
+        { type: 'user/message', time: 1001 + log.length, data: { content: [{ type: 'text', text: `prompt ${turn}` }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 1002 + log.length, data: { reason: { kind: 'completed' } } },
+      )
+    }
+    const log_ = log.slice(0, total)
+    const { connection, calls } = fakeConnection({
+      'session/history': (params: { before?: number; limit?: number }) => {
+        const limit = typeof params.limit === 'number' && params.limit > 0 ? params.limit : 500
+        const end = typeof params.before === 'number' ? Math.min(params.before, total) : total
+        const start = Math.max(0, end - limit)
+        return {
+          sessionId: 'huge',
+          header: { cwd: '/work' },
+          total,
+          events: log_.slice(start, end),
+          nextCursor: start > 0 ? start : null,
+        }
+      },
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+    })
+    const controller = new SessionController(connection)
+    const info = await controller.resumeSession('huge')
+    const pages = calls.filter(call => call[0] === 'session/history').map(call => call[1] as { before?: number; limit?: number })
+    expect(pages[0]).toEqual({ sessionId: 'huge', limit: 5000 })
+    expect(pages.slice(1).every(page => page.limit === 5000 && typeof page.before === 'number')).toBe(true)
+    // 5 000-event pages: 20 001 events is five requests (4 full pages + the head).
+    expect(pages).toHaveLength(5)
+    expect(info).toMatchObject({ sessionId: 'huge', title: 'Long session', hiddenTurns: 0 })
+    const state = controller.getSnapshot()
+    // Metadata from the head of the log, not from the last page.
+    expect(state.preset).toBe('flare-preset')
+    expect(state.permissionPreset).toBe('ask')
+    expect(state.title).toBe('Long session')
+    // Nothing was cut, so no shortfall notice — only the transcript itself.
+    expect(state.items.some(item => item.kind === 'notice')).toBe(false)
+    // Every turn replayed.
+    expect(state.items.filter(item => item.kind === 'user')).toHaveLength(log_.filter(event => event.type === 'user/message').length)
+    // Item ids come from one replay pass over the merged log, so they do not depend
+    // on where the page boundaries fell: the same log in one piece yields the very
+    // same ids.
+    const whole = fakeConnection({
+      'session/history': () => ({ sessionId: 'huge', header: { cwd: '/work' }, total, events: log_ }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+    })
+    const single = new SessionController(whole.connection)
+    await single.resumeSession('huge')
+    const shape = (items: typeof state.items): Array<[number, string]> => items.map(item => [item.id, item.kind])
+    expect(shape(state.items)).toEqual(shape(single.getSnapshot().items))
+  })
+
+  it('keeps the pages it loaded when an older history page cannot be fetched', async () => {
+    const total = 9000
+    const log: Array<Record<string, unknown>> = []
+    while (log.length < total) {
+      log.push({ type: 'user/message', time: 1000 + log.length, data: { content: [{ type: 'text', text: `prompt ${log.length}` }], source: { kind: 'user' } } })
+    }
+    const { connection, calls } = fakeConnection({
+      'session/history': (params: { before?: number; limit?: number }) => {
+        if (typeof params.before === 'number') throw new Error('history page failed')
+        return { sessionId: 'partial', header: { cwd: '/work' }, total, events: log.slice(total - 5000), nextCursor: total - 5000 }
+      },
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+    })
+    const controller = new SessionController(connection)
+    const info = await controller.resumeSession('partial')
+    expect(calls.filter(call => call[0] === 'session/history')).toHaveLength(2)
+    // The newest page still replays, and the shortfall is noted rather than hidden.
+    expect(info).toMatchObject({ sessionId: 'partial', replayed: true })
+    expect(controller.getSnapshot().items.filter(item => item.kind === 'user')).toHaveLength(5000)
+    const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice').map(item => item.text)
+    expect(notices).toContain('… 4000 earlier events not replayed')
+    expect(notices.some(text => text.includes('replay unavailable: history page failed'))).toBe(true)
   })
 
   it('resumes into the live working directory, not the directory the session was created in', async () => {
