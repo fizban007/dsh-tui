@@ -90,6 +90,10 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'flare/allow-session', needs: 'flare' },
   { method: 'flare/btw', needs: 'flare' },
   { method: 'flare/btw-cancel', needs: 'flare' },
+  // Endpoint discovery and switching need the Flare provider, but no session: a fresh
+  // TUI can pick a server before its first prompt.
+  { method: 'flare/discover-servers', needs: 'flare' },
+  { method: 'flare/set-endpoint', needs: 'flare' },
 ]
 
 /** One notification channel and the service it needs (if any). */

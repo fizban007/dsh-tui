@@ -2,6 +2,7 @@
 import { importHostDsh } from './src/host-dsh.js';
 import { FlareAdapter } from './src/adapter.js';
 import { followParallelBudget } from './src/budget.js';
+import { discoverServers as discoverFlareServers } from './src/discovery.js';
 import { allowUnsafe } from './src/state.js';
 
 const { default: z } = await importHostDsh('@deepseek-ai/schemastery');
@@ -44,7 +45,10 @@ export function apply(ctx, config) {
   const progressListeners = new Set();
   ctx.provide('flare', {
     adapter,
-    client: adapter.client,
+    /** The live Flare client: a getter, so a `/servers` endpoint switch is seen everywhere. */
+    get client() {
+      return adapter.client;
+    },
     provider: config.provider,
     catalog: config.catalog,
     /** Subscribe to live worker progress events (scout/audit/modify rounds and tools). */
@@ -70,6 +74,30 @@ export function apply(ctx, config) {
           /* a broken observer never interrupts a worker */
         }
       }
+    },
+    /**
+     * Every Flare endpoint this machine can see (mDNS gateways, saved URLs and the
+     * current one), each probed for capabilities and ranked. Returns
+     * `{ currentUrl, servers }`; never throws on an unreachable network.
+     */
+    async discoverServers(options = {}) {
+      return await discoverFlareServers({
+        currentUrl: adapter.client.baseURL,
+        apiKey: config.apiKey,
+        apiKeyEnv: config.apiKeyEnv,
+        ...(options?.saved === undefined ? {} : { saved: options.saved }),
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(options?.probeTimeoutMs === undefined ? {} : { probeTimeoutMs: options.probeTimeoutMs }),
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      });
+    },
+    /**
+     * Switch the live Flare endpoint: `adapter.setBaseURL` probes the candidate first
+     * and only commits when it answers, so a failed switch leaves the old server live.
+     * Resolves `{ url, capabilities }` for the new endpoint.
+     */
+    async setEndpoint(url, signal) {
+      return await adapter.setBaseURL(url, signal);
     },
   });
   // flare-code fans workers out to the server's `max_concurrency`; the host agent

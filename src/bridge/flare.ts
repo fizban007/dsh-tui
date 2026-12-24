@@ -27,7 +27,13 @@ export interface FlareBridgeHost {
 }
 
 /** The Flare verbs this module serves, in advertisement order. */
-export const FLARE_METHODS = ['flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
+export const FLARE_METHODS = [
+  'flare/allow-session',
+  'flare/btw',
+  'flare/btw-cancel',
+  'flare/discover-servers',
+  'flare/set-endpoint',
+] as const
 
 /** Whether a method name belongs to the Flare provider's surface. */
 export function isFlareMethod(method: string): boolean {
@@ -36,13 +42,15 @@ export function isFlareMethod(method: string): boolean {
 
 /**
  * Dispatch a `flare/*` request. Unknown methods are rejected loudly: the plugin only
- * routes the three verbs above here.
+ * routes the verbs above here.
  */
 export async function flareRequest(host: FlareBridgeHost, method: string, params: any): Promise<any> {
   switch (method) {
     case 'flare/allow-session': return await allowSession(host, params)
     case 'flare/btw': return await runBtw(host, params)
     case 'flare/btw-cancel': return await cancelBtw(host, params)
+    case 'flare/discover-servers': return await discoverServers(host, params)
+    case 'flare/set-endpoint': return await setEndpoint(host, params)
     default: throw new Error(`unhandled flare method ${method}`)
   }
 }
@@ -92,6 +100,71 @@ export async function cancelBtw(host: FlareBridgeHost, params: any): Promise<any
   if (!host.hasSession(sessionId)) return { cancelled: 0 }
   const result = flare.cancelBtw({ sessionId, ...(callId === undefined ? {} : { callId }) })
   return { cancelled: typeof result?.cancelled === 'number' ? result.cancelled : 0 }
+}
+
+/**
+ * `flare/discover-servers`: every Flare endpoint this machine can see — mDNS gateways,
+ * previously saved URLs and the current one — each probed for its capabilities and
+ * ranked. Needs no session: it works before the first prompt of a fresh TUI session.
+ */
+export async function discoverServers(host: FlareBridgeHost, params: any): Promise<any> {
+  const flare = host.flare()
+  if (flare === undefined || typeof flare.discoverServers !== 'function') {
+    throw new Error('flare/discover-servers needs the flare provider in this profile')
+  }
+  const options: { saved?: Array<{ url: string; name?: string }>; timeoutMs?: number } = {}
+  if (Array.isArray(params?.saved)) {
+    const saved: Array<{ url: string; name?: string }> = []
+    for (const entry of params.saved) {
+      const url = typeof entry?.url === 'string' ? entry.url.trim() : ''
+      if (url.length === 0) continue
+      const name = typeof entry?.name === 'string' && entry.name.length > 0 ? entry.name : undefined
+      saved.push(name === undefined ? { url } : { url, name })
+    }
+    if (saved.length > 0) options.saved = saved
+  }
+  const timeoutMs = Number(params?.timeoutMs)
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) options.timeoutMs = timeoutMs
+  const result = await flare.discoverServers(options)
+  return {
+    currentUrl: typeof result?.currentUrl === 'string' ? result.currentUrl : '',
+    servers: Array.isArray(result?.servers) ? result.servers : [],
+  }
+}
+
+/**
+ * `flare/set-endpoint`: switch the live Flare endpoint to another server. The provider
+ * probes the candidate first and only commits when it answers, so a typo or an offline
+ * host leaves the current endpoint working. Needs no session.
+ */
+export async function setEndpoint(host: FlareBridgeHost, params: any): Promise<any> {
+  const url = typeof params?.url === 'string' ? params.url.trim() : ''
+  if (url.length === 0) throw new TypeError('flare/set-endpoint requires a non-empty url')
+  const flare = host.flare()
+  if (flare === undefined || typeof flare.setEndpoint !== 'function') {
+    throw new Error('flare/set-endpoint needs the flare provider in this profile')
+  }
+  const result = await flare.setEndpoint(url)
+  const capabilities = result?.capabilities !== null && typeof result?.capabilities === 'object'
+    ? result.capabilities
+    : {}
+  const modelId = typeof capabilities.model_id === 'string' ? capabilities.model_id : ''
+  const servedNames: string[] = []
+  for (const name of Array.isArray(capabilities.served_names) ? capabilities.served_names : []) {
+    if (typeof name === 'string' && name.length > 0 && !servedNames.includes(name)) servedNames.push(name)
+  }
+  // The adapter lists `model_id` among the served models too; keep both views identical.
+  if (modelId.length > 0 && !servedNames.includes(modelId)) servedNames.push(modelId)
+  const maxModelLen = Number(capabilities.max_model_len)
+  const maxConcurrency = Number(capabilities.max_concurrency)
+  return {
+    url: typeof result?.url === 'string' && result.url.length > 0 ? result.url : url,
+    modelId,
+    servedNames,
+    maxModelLen: Number.isFinite(maxModelLen) ? maxModelLen : 0,
+    maxConcurrency: Number.isFinite(maxConcurrency) ? maxConcurrency : 0,
+    supportsVision: capabilities.supports_vision === true,
+  }
 }
 
 /**

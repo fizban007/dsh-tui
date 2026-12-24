@@ -11,6 +11,7 @@ import {
   strictToolsEnabled,
 } from './catalog.js';
 import { LoopGuard } from './loop-guard.js';
+import { normalizeServerUrl } from './discovery.js';
 import {
   recordPromptTokens,
   recordTrunkLeaf,
@@ -153,12 +154,55 @@ export class FlareAdapter extends LlmAdapter {
     this.trunkSeq = 0;
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
-    this.client = new FlareClient({
+    this.client = this.createClient(config);
+  }
+
+  /** Build the Flare client for a config; an overridable seam so tests can fake an endpoint. */
+  createClient(config) {
+    return new FlareClient({
       baseURL: config.baseURL,
       apiKey: config.apiKey,
       apiKeyEnv: config.apiKeyEnv,
       timeoutMs: config.timeoutMs,
     });
+  }
+
+  /**
+   * Switch the active Flare endpoint at runtime (`/servers`, Wave 1B).
+   *
+   * The candidate is probed before anything is committed: a client is built for the
+   * new URL and `GetCapabilities` must answer before it becomes the live client. An
+   * unreachable or invalid endpoint closes the candidate and throws, leaving the
+   * current client working. On success the capability cache is refreshed and
+   * `emitCapabilities` fires, so `followParallelBudget` re-syncs `maxParallelToolCalls`
+   * for the new server, then the superseded client is closed.
+   */
+  async setBaseURL(rawUrl, signal) {
+    const baseURL = normalizeServerUrl(rawUrl);
+    const nextClient = this.createClient({ ...this.config, baseURL });
+    let capabilities;
+    try {
+      capabilities = await nextClient.getCapabilities(signal);
+    } catch (error) {
+      try {
+        nextClient.close();
+      } catch {
+        /* closing a rejected candidate is best effort */
+      }
+      throw error;
+    }
+    const previous = this.client;
+    this.client = nextClient;
+    this.config = { ...this.config, baseURL };
+    // Replace the cache with the probe result: the old server's capabilities never apply.
+    this.capabilitiesCache = { at: Date.now(), value: capabilities };
+    this.emitCapabilities(capabilities);
+    try {
+      previous.close();
+    } catch {
+      /* retiring the old endpoint never fails a switch */
+    }
+    return { url: this.client.baseURL, capabilities };
   }
 
   providerInfo(provider) {
@@ -417,7 +461,11 @@ export class FlareAdapter extends LlmAdapter {
       || typeof state.continuationId !== 'string'
       || state.continuationId.length === 0
       || state.toolsHash !== toolsHash
-      || (state.reasoningEffort ?? null) !== (options.reasoningEffort ?? null)) {
+      || (state.reasoningEffort ?? null) !== (options.reasoningEffort ?? null)
+      // A continuation id only exists on the server that minted it: after an endpoint
+      // switch (`/servers`) an old replayState can never be resumed (older states
+      // predate the field and are trusted as before).
+      || (state.baseURL !== undefined && state.baseURL !== this.client.baseURL)) {
       return undefined;
     }
     const prefix = await this.mapMessages(input.slice(0, index), false, new Map());
@@ -494,6 +542,8 @@ export class FlareAdapter extends LlmAdapter {
     let reasoning;
     const calls = new Map();
     let completed;
+    // The endpoint that answers this turn; a switch mid-turn must not relabel its replay.
+    const clientBaseURL = this.client.baseURL;
     for await (const event of this.client.sessionTurn(start, options.signal)) {
       if (event.reasoning_delta) {
         if (reasoning === undefined) {
@@ -594,6 +644,7 @@ export class FlareAdapter extends LlmAdapter {
             reasoningEffort: options.reasoningEffort ?? null,
             assistantHash: hashBlocks(blocks),
             promptTokens,
+            baseURL: clientBaseURL,
           },
         }
       : undefined;

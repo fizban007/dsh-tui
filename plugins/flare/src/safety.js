@@ -32,10 +32,22 @@ function buildSystemonePrompt(action) {
 }
 
 export class SafetyScreener {
-  constructor({ baseURL, apiKey, threshold = DEFAULT_SAFE_THRESHOLD }) {
+  /**
+   * `getBaseURL` (optional) is read on every screening, so a live endpoint switch
+   * (`/servers`) re-points `/v1/systemone` at the new server without rebuilding the
+   * screener; the static `baseURL` stays as the fallback for existing callers.
+   */
+  constructor({ baseURL, getBaseURL, apiKey, threshold = DEFAULT_SAFE_THRESHOLD }) {
     this.baseURL = String(baseURL ?? '').replace(/\/+$/, '');
+    this.getBaseURL = typeof getBaseURL === 'function' ? getBaseURL : undefined;
     this.apiKey = apiKey;
     this.threshold = threshold;
+  }
+
+  /** The endpoint in use right now, normalized without a trailing slash. */
+  currentBaseURL() {
+    const raw = this.getBaseURL !== undefined ? this.getBaseURL() : this.baseURL;
+    return String(raw ?? '').replace(/\/+$/, '');
   }
 
   async screen(action, capabilities, signal) {
@@ -66,7 +78,7 @@ export class SafetyScreener {
       if (this.apiKey !== undefined && String(this.apiKey).length > 0) {
         headers.Authorization = `Bearer ${this.apiKey}`;
       }
-      const response = await fetch(`${this.baseURL}/v1/systemone`, {
+      const response = await fetch(`${this.currentBaseURL()}/v1/systemone`, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),

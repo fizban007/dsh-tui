@@ -134,7 +134,10 @@ function linkSignals(signal, controller) {
 export function apply(ctx, config) {
   const workingDirectory = ctx.get('workingDirectory');
   const screener = new SafetyScreener({
+    // Read through `ctx.get('flare')` on every screen: a `/servers` endpoint switch
+    // re-points screening at the new server without rebuilding this shared screener.
     baseURL: ctx.get('flare')?.client?.baseURL ?? '',
+    getBaseURL: () => ctx.get('flare')?.client?.baseURL ?? '',
     apiKey: ctx.get('flare')?.client?.apiKey,
     threshold: config.safetyThreshold,
   });

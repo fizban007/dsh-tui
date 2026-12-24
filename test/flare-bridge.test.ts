@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   cancelBtw,
+  discoverServers,
   FLARE_METHODS,
   flareRequest,
   isFlareMethod,
   runBtw,
+  setEndpoint,
   subscribeTrunkProgress,
   subscribeWorkerProgress,
   type FlareBridgeHost,
@@ -43,8 +45,16 @@ function lazyHost(flare: any): FlareBridgeHost {
 
 describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
   it('routes only the three Flare verbs', async () => {
-    expect([...FLARE_METHODS]).toEqual(['flare/allow-session', 'flare/btw', 'flare/btw-cancel'])
+    expect([...FLARE_METHODS]).toEqual([
+      'flare/allow-session',
+      'flare/btw',
+      'flare/btw-cancel',
+      'flare/discover-servers',
+      'flare/set-endpoint',
+    ])
     expect(isFlareMethod('flare/btw')).toBe(true)
+    expect(isFlareMethod('flare/discover-servers')).toBe(true)
+    expect(isFlareMethod('flare/set-endpoint')).toBe(true)
     expect(isFlareMethod('session/fork')).toBe(false)
     expect(isFlareMethod('flare/other')).toBe(false)
     await expect(flareRequest(host({}), 'flare/unknown', {})).rejects.toThrow('unhandled flare method flare/unknown')
@@ -166,5 +176,100 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
     const nonFunction = subscribeWorkerProgress({ onWorkerProgress: () => 'nope' }, () => {})
     expect(() => nonFunction()).not.toThrow()
     expect(subscribeTrunkProgress({}, () => {})).toBeTypeOf('function')
+  })
+})
+
+describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discovery)', () => {
+  /** A host that must never be asked for a session: both verbs work before the first prompt. */
+  function sessionlessHost(flare: any): FlareBridgeHost {
+    return {
+      flare: () => flare,
+      agentFor: () => { throw new Error('sessionless verb must not provision a session') },
+      hasSession: () => false,
+    }
+  }
+
+  it('discovers servers with no session, forwarding cleaned saved urls and a timeout', async () => {
+    const discoverServersSpy = vi.fn(async () => ({
+      currentUrl: 'http://127.0.0.1:8001',
+      servers: [{ url: 'http://127.0.0.1:8001', reachable: true, current: true }],
+    }))
+    const h = sessionlessHost({ discoverServers: discoverServersSpy })
+    await expect(flareRequest(h, 'flare/discover-servers', {
+      saved: [{ url: ' http://box.local:8001 ', name: 'box' }, { url: '   ' }, { name: 'no-url' }],
+      timeoutMs: 250,
+    })).resolves.toEqual({
+      currentUrl: 'http://127.0.0.1:8001',
+      servers: [{ url: 'http://127.0.0.1:8001', reachable: true, current: true }],
+    })
+    expect(discoverServersSpy).toHaveBeenCalledWith({
+      saved: [{ url: 'http://box.local:8001', name: 'box' }],
+      timeoutMs: 250,
+    })
+    // Nothing to forward: the provider is called with no overrides at all.
+    discoverServersSpy.mockClear()
+    await expect(discoverServers(h, { saved: 'nope', timeoutMs: -1 })).resolves.toEqual({
+      currentUrl: 'http://127.0.0.1:8001',
+      servers: [{ url: 'http://127.0.0.1:8001', reachable: true, current: true }],
+    })
+    expect(discoverServersSpy).toHaveBeenCalledWith({})
+  })
+
+  it('reports an empty discovery result instead of throwing on a malformed provider reply', async () => {
+    const h = host({ discoverServers: async () => undefined })
+    await expect(flareRequest(h, 'flare/discover-servers', {})).resolves.toEqual({ currentUrl: '', servers: [] })
+  })
+
+  it('fails loudly for discovery and switching when the profile has no Flare provider or hook', async () => {
+    await expect(flareRequest(host(undefined), 'flare/discover-servers', {}))
+      .rejects.toThrow('flare/discover-servers needs the flare provider in this profile')
+    await expect(flareRequest(host({}), 'flare/discover-servers', {}))
+      .rejects.toThrow('flare/discover-servers needs the flare provider in this profile')
+    await expect(flareRequest(host(undefined), 'flare/set-endpoint', { url: 'http://x:1' }))
+      .rejects.toThrow('flare/set-endpoint needs the flare provider in this profile')
+    await expect(flareRequest(host({}), 'flare/set-endpoint', { url: 'http://x:1' }))
+      .rejects.toThrow('flare/set-endpoint needs the flare provider in this profile')
+  })
+
+  it('switches the endpoint with no session and summarises the new server capabilities', async () => {
+    const setEndpointSpy = vi.fn(async () => ({
+      url: 'http://127.0.0.1:8002',
+      capabilities: {
+        model_id: 'flare-1',
+        served_names: ['flare-1', 'flare-1-mini'],
+        max_model_len: 65536,
+        max_concurrency: 4,
+        supports_vision: true,
+      },
+    }))
+    const h = sessionlessHost({ setEndpoint: setEndpointSpy })
+    await expect(flareRequest(h, 'flare/set-endpoint', { url: '  http://127.0.0.1:8002  ' })).resolves.toEqual({
+      url: 'http://127.0.0.1:8002',
+      modelId: 'flare-1',
+      servedNames: ['flare-1', 'flare-1-mini'],
+      maxModelLen: 65536,
+      maxConcurrency: 4,
+      supportsVision: true,
+    })
+    expect(setEndpointSpy).toHaveBeenCalledWith('http://127.0.0.1:8002')
+  })
+
+  it('validates the endpoint url before touching the provider and tolerates a bare provider reply', async () => {
+    const setEndpointSpy = vi.fn()
+    await expect(flareRequest(host({ setEndpoint: setEndpointSpy }), 'flare/set-endpoint', { url: '   ' }))
+      .rejects.toThrow('flare/set-endpoint requires a non-empty url')
+    await expect(flareRequest(host(undefined), 'flare/set-endpoint', {}))
+      .rejects.toThrow('flare/set-endpoint requires a non-empty url')
+    expect(setEndpointSpy).not.toHaveBeenCalled()
+    // A provider that commits without echoing a url or capabilities still yields a usable summary.
+    const plain = host({ setEndpoint: async () => ({}) })
+    await expect(setEndpoint(plain, { url: 'http://127.0.0.1:8003' })).resolves.toEqual({
+      url: 'http://127.0.0.1:8003',
+      modelId: '',
+      servedNames: [],
+      maxModelLen: 0,
+      maxConcurrency: 0,
+      supportsVision: false,
+    })
   })
 })

@@ -25,7 +25,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   sessionData: ['session/fork'],
   permissionPresets: ['permission/catalog'],
   agentPresets: ['preset/list', 'preset/select'],
-  flare: ['flare/allow-session', 'flare/btw', 'flare/btw-cancel'],
+  flare: ['flare/allow-session', 'flare/btw', 'flare/btw-cancel', 'flare/discover-servers', 'flare/set-endpoint'],
   // The subagent runner gates a notification channel, not a verb.
   subagents: [],
 }
@@ -56,6 +56,8 @@ const ALL_METHODS = [
   'flare/allow-session',
   'flare/btw',
   'flare/btw-cancel',
+  'flare/discover-servers',
+  'flare/set-endpoint',
 ]
 
 const SERVICES = Object.keys(SERVICE_METHODS) as Array<keyof BridgeServiceAvailability>
@@ -102,7 +104,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(15)
+    expect(advertisedMethods(all)).toHaveLength(17)
   })
 
   it('each optional service unlocks exactly its own notification channels', () => {
