@@ -4,6 +4,7 @@ import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } fr
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
+import { editInExternalEditor } from '../core/editor.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
@@ -129,6 +130,12 @@ const DOUBLE_ESC_MS = 500
 /** Terminal mouse reporting: click/drag (1000), drag motion (1002), SGR coordinates (1006). */
 const MOUSE_TRACKING_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 const MOUSE_TRACKING_OFF = '\x1b[?1006l\x1b[?1002l\x1b[?1000l'
+/** Bracketed paste: an external editor (Ctrl+G) must own the terminal without it. */
+const PASTE_MODE_ON = '\x1b[?2004h'
+const PASTE_MODE_OFF = '\x1b[?2004l'
+/** Leaving the alternate screen for the editor, and re-entering it with a cleared screen. */
+const EDITOR_LEAVE_SCREEN = '\x1b[?1049l\x1b[?25h'
+const EDITOR_ENTER_SCREEN = '\x1b[?1049h\x1b[2J\x1b[H'
 
 function whenLabel(ms: number): string {
   const diff = Date.now() - ms
@@ -185,6 +192,7 @@ export function App({
   initialPreferences, initialDetectedTheme, onThemeChange,
   persistPreferences = updatePreferences, enableHyperlinks,
   runShell = runLocalShell,
+  editExternal = editInExternalEditor,
 }: {
   controller: SessionController
   targetName: string
@@ -212,6 +220,11 @@ export function App({
    * injectable so tests never spawn a process.
    */
   runShell?: typeof runLocalShell
+  /**
+   * How Ctrl+G hands the draft to `$VISUAL`/`$EDITOR`. Defaults to the real editor
+   * round-trip; injectable so tests never spawn an editor.
+   */
+  editExternal?: typeof editInExternalEditor
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -274,13 +287,15 @@ export function App({
   const lastEsc = useRef<number | undefined>(undefined)
   /** Local `!<command>` runs in flight, keyed by shell item id, so Esc can abort the group. */
   const runningShells = useRef(new Map<number, AbortController>())
+  /** True while the external editor (Ctrl+G) owns the terminal: Ctrl+G is ignored meanwhile. */
+  const editorOpen = useRef(false)
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
   renderCache.current ??= createLogRenderCache()
   const { exit } = useApp()
   const { stdout } = useStdout()
-  const { stdin } = useStdin()
+  const { stdin, setRawMode, isRawModeSupported } = useStdin()
   const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
   const palette = PALETTES[resolvedTheme]
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
@@ -380,6 +395,63 @@ export function App({
     // is killed by the abort, and the card still settles once the app has gone.
     abortRunningShells()
     void controller.close().finally(() => { exit() })
+  }
+
+  /**
+   * Ctrl+G: hand the prompt draft to `$VISUAL`/`$EDITOR` and read the result back.
+   *
+   * The terminal is handed over in `suspend` and taken back in `resume`: mouse reporting,
+   * bracketed paste, the alternate screen and raw mode all belong to the TUI, and the
+   * editor must start from a normal cooked terminal or its keystrokes would be swallowed.
+   * `mouseTracking.current` is deliberately left alone — `resume` needs it to turn mouse
+   * reporting back on.
+   */
+  const openExternalEditor = (): void => {
+    if (editorOpen.current) return
+    editorOpen.current = true
+    let suspended = false
+    const suspend = (): void => {
+      suspended = true
+      if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_OFF)
+      process.stdout.write(PASTE_MODE_OFF)
+      if (fullscreen) process.stdout.write(EDITOR_LEAVE_SCREEN)
+      if (isRawModeSupported === true) setRawMode(false)
+    }
+    const resume = (): void => {
+      if (!suspended) return
+      suspended = false
+      if (fullscreen) process.stdout.write(EDITOR_ENTER_SCREEN)
+      if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_ON)
+      process.stdout.write(PASTE_MODE_ON)
+      if (isRawModeSupported === true) setRawMode(true)
+      // A crisp repaint: the editor painted over everything this screen owned.
+      setTick(value => value + 1)
+    }
+    try {
+      const result = editExternal(input, { cwd: state.cwd, suspend, resume })
+      if (!result.ok) {
+        // The draft stays exactly as it was: a failed editor must never eat what was typed.
+        controller.addNotice(`Editor failed (${result.editor ?? 'editor'}): ${result.error}`, 'err')
+        return
+      }
+      if (!result.changed) {
+        showFlash(`Unchanged (${result.editor})`, 2)
+        return
+      }
+      setInput(result.text)
+      setCursor(result.text.length)
+      setMenuDismissed(false)
+      setMentionDismissed(false)
+      setHistoryIndex(null)
+      setAnchor(null)
+      lastEsc.current = undefined
+      clearHint()
+      showFlash(`Edited in ${result.editor}`, 2)
+    } finally {
+      // A runner that threw past its own guarantees still hands the terminal back.
+      resume()
+      editorOpen.current = false
+    }
   }
 
   const remember = (text: string): void => {
@@ -1771,6 +1843,7 @@ export function App({
       return
     }
     if (key.ctrl && chunk === 'l') { setTick(value => value + 1); return }
+    if (key.ctrl && chunk === 'g') { openExternalEditor(); return }
     if (key.ctrl && chunk === 'o') {
       setToolOpen(new Map())
       setReasoningOpen(new Map())

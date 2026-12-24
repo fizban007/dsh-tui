@@ -9,6 +9,7 @@ import { App } from '../src/ui/App.js'
 import type { SessionController, SessionState, ShellItem } from '../src/ui/controller.js'
 import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
+import { editInExternalEditor } from '../src/core/editor.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -2389,4 +2390,156 @@ describe('local shell passthrough ! (Wave 2A)', () => {
     await tick()
     expect(stdout.text()).toContain('Shell command cancelled')
   })
+})
+
+describe('Ctrl+G external editor composer (Wave 2B)', () => {
+  let previousStateHome: string | undefined
+  let stateHome = ''
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-editor-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  /** Mount the App with an injected editor, so no test ever spawns a real editor. */
+  function mountEditor(
+    controller: SessionController,
+    editExternal: typeof editInExternalEditor,
+    fullscreen = false,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen, editExternal,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('hands the draft to the editor, loads the edit back and leaves the cursor at the end', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: Array<{ text: string; cwd: string | undefined }> = []
+    const editExternal: typeof editInExternalEditor = (initialText, opts) => {
+      seen.push({ text: initialText, cwd: opts.cwd })
+      return { ok: true, text: `${initialText} and more`, changed: true, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('draft')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    expect(seen).toEqual([{ text: 'draft', cwd: '/tmp' }])
+    // The cursor lands after the edited text: the next keystroke appends to its end.
+    stdin.write('X')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    const out = stdout.text()
+    expect(out).toContain('draft and moreX')
+    expect(out).toContain('Edited in vim')
+  }, 20_000)
+
+  it('keeps the draft and flashes when the editor changed nothing', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const editExternal: typeof editInExternalEditor = initialText => ({
+      ok: true, text: initialText, changed: false, editor: 'nano',
+    })
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('unchanged draft')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('Unchanged (nano)')
+    expect(out).toContain('unchanged draft')
+  }, 20_000)
+
+  it('preserves the draft and reports an editor failure without throwing', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const editExternal: typeof editInExternalEditor = () => ({ ok: false, error: 'exit 1', editor: 'vim' })
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('keep me')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    stdin.write('!')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(notices).toContainEqual(['Editor failed (vim): exit 1', 'err'])
+    // The draft was never replaced: the next keystroke still appends to what was typed.
+    expect(stdout.text()).toContain('keep me!')
+  }, 20_000)
+
+  it('ignores Ctrl+G while the help overlay is open', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const editExternal: typeof editInExternalEditor = () => {
+      calls += 1
+      return { ok: true, text: 'x', changed: true, editor: 'vim' }
+    }
+    const { app, stdin } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('?')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toBe(0)
+  }, 20_000)
+
+  it('suspends mouse, paste, alt screen and raw mode around the editor and restores them', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    let duringEditor = ''
+    let afterEditor = ''
+    const editExternal: typeof editInExternalEditor = (_initialText, opts) => {
+      opts.suspend?.()
+      duringEditor = written.join('')
+      opts.resume?.()
+      afterEditor = written.join('')
+      return { ok: true, text: 'x', changed: true, editor: 'vim' }
+    }
+    try {
+      const { app, stdin } = mountEditor(controller, editExternal, true)
+      await tick()
+      stdin.write('\x07')
+      await tick()
+      app.unmount()
+      await tick()
+    } finally {
+      spy.mockRestore()
+    }
+    // While the editor runs, mouse reporting, paste mode and the alt screen are all off.
+    expect(duringEditor).toContain('\x1b[?1006l')
+    expect(duringEditor).toContain('\x1b[?2004l')
+    expect(duringEditor).toContain('\x1b[?1049l')
+    // Coming back re-enters the alt screen and restores paste and mouse reporting.
+    const restored = afterEditor.slice(duringEditor.length)
+    expect(restored).toContain('\x1b[?1049h')
+    expect(restored).toContain('\x1b[?2004h')
+    expect(restored).toContain('\x1b[?1000h')
+  }, 20_000)
 })

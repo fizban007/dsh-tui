@@ -1,0 +1,240 @@
+/**
+ * External `$EDITOR` composer (Ctrl+G): hand the prompt draft to the user's editor and
+ * read the result back into the input.
+ *
+ * The module is deliberately self-contained and defensive. It knows nothing about the UI
+ * (the caller supplies `suspend`/`resume` hooks for the terminal) and never throws: a
+ * missing editor binary, an editor that exits non-zero, a signal, or a draft deleted from
+ * under it all come back as `{ ok: false, error }`, leaving the caller's draft untouched.
+ *
+ * Ordering matters more than it looks. The draft is read back BEFORE `resume` runs, so a
+ * keystroke arriving the instant the editor exits cannot race the read or the input state
+ * the caller restores; and the private temp directory is always removed, even on failure.
+ */
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { normalizePaste } from './input.js'
+
+/** Characters a backslash escapes inside double quotes (mirrors the shell there). */
+const DOUBLE_QUOTE_ESCAPES = new Set(['"', '\\', '$', '`'])
+
+/**
+ * Split a shell-style command line into argv (`$EDITOR="code --wait"`).
+ *
+ * Honours single quotes (fully literal, backslashes included), double quotes (backslash
+ * escapes `"`, `\`, `$` and a backtick; anything else keeps its backslash, so a Windows
+ * path survives), and backslash escapes outside single quotes. An unterminated quote is
+ * lenient: what was parsed so far is returned rather than an error.
+ */
+export function splitCommandLine(commandLine: string): string[] {
+  const argv: string[] = []
+  let current = ''
+  let started = false
+  let quote: '"' | "'" | undefined
+  for (let index = 0; index < commandLine.length; index += 1) {
+    const ch = commandLine[index] ?? ''
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = undefined
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = undefined
+        continue
+      }
+      if (ch === '\\') {
+        const next = commandLine[index + 1]
+        if (next !== undefined && DOUBLE_QUOTE_ESCAPES.has(next)) {
+          current += next
+          index += 1
+          continue
+        }
+      }
+      current += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      started = true
+      continue
+    }
+    if (ch === '\\') {
+      const next = commandLine[index + 1]
+      started = true
+      if (next === undefined) {
+        // A trailing backslash names a literal backslash rather than swallowing the end.
+        current += '\\'
+        continue
+      }
+      current += next
+      index += 1
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        argv.push(current)
+        current = ''
+        started = false
+      }
+      continue
+    }
+    current += ch
+    started = true
+  }
+  if (started) argv.push(current)
+  return argv
+}
+
+/**
+ * The editor command to run: `$VISUAL`, then `$EDITOR`, then `vi`. A blank value (or one
+ * that parses to nothing — `""`) falls through to the next candidate.
+ */
+export function resolveEditor(env: NodeJS.ProcessEnv = process.env): string[] {
+  for (const key of ['VISUAL', 'EDITOR'] as const) {
+    const raw = env[key]
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue
+    const argv = splitCommandLine(raw)
+    const command = argv[0]
+    if (command !== undefined && command.length > 0) return argv
+  }
+  return ['vi']
+}
+
+/** What {@link editInExternalEditor} reports back to the composer. */
+export type EditorResult =
+  | { ok: true; text: string; changed: boolean; editor: string }
+  | { ok: false; error: string; editor?: string }
+
+/** Options for the injected editor runner: where it runs and with which environment. */
+export interface EditorRunOptions {
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+}
+
+/** What one editor invocation produced, mirroring `spawnSync`'s outcome fields. */
+export interface EditorRunResult {
+  status: number | null
+  signal: string | null
+  error?: Error
+}
+
+export interface EditInEditorOptions {
+  /** Working directory the editor is started in (the session's cwd). */
+  cwd?: string
+  /** Environment used to resolve `$VISUAL`/`$EDITOR` and passed to the editor. */
+  env?: NodeJS.ProcessEnv
+  /** Called right before the editor takes the terminal (leave the alt screen, raw mode…). */
+  suspend?: () => void
+  /** Called once the draft has been read back and the temp dir removed. */
+  resume?: () => void
+  /** Startup seam: tests inject a fake editor instead of spawning one. */
+  run?: (command: string, args: string[], opts: EditorRunOptions) => EditorRunResult
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** The default runner: the editor owns the terminal (`stdio: 'inherit'`). */
+function defaultRun(command: string, args: string[], opts: EditorRunOptions): EditorRunResult {
+  const result = spawnSync(command, args, {
+    stdio: 'inherit',
+    ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+    ...(opts.env === undefined ? {} : { env: opts.env }),
+  })
+  return {
+    status: result.status,
+    signal: result.signal ?? null,
+    ...(result.error === undefined ? {} : { error: result.error }),
+  }
+}
+
+/**
+ * Drop the ONE trailing newline editors append on save.
+ *
+ * vim and nano finish the file with `\n` whether or not the draft ended in one; keeping
+ * it would leave a stray empty line in the prompt. The newline is only dropped when the
+ * draft did not end in one (or was empty, where the editor's own final newline is never
+ * the user's intent): every other newline, including an intentionally added blank line
+ * (`hello\n\n` → `hello\n`), stays intact.
+ */
+function trimEditorNewline(text: string, initialText: string): string {
+  if (!text.endsWith('\n')) return text
+  if (initialText.length === 0 || !initialText.endsWith('\n')) return text.slice(0, -1)
+  return text
+}
+
+/**
+ * Open `initialText` in the user's editor and return the edited draft.
+ *
+ * Never throws: any failure (editor missing, non-zero exit, killed by a signal, a draft
+ * that vanished) comes back as `{ ok: false, error, editor }`. `suspend` and `resume` are
+ * always paired — `resume` runs in `finally`, after the draft has been read back and the
+ * private temp directory removed — so the terminal is never left suspended.
+ */
+export function editInExternalEditor(initialText: string, opts: EditInEditorOptions = {}): EditorResult {
+  const [command, ...args] = resolveEditor(opts.env)
+  const editor = basename(command ?? '') || 'editor'
+  let dir: string | undefined
+  let suspended = false
+  let edited: string | undefined
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dsh-tui-edit-'))
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      /* best effort: mkdtemp already makes a private directory under a sane umask */
+    }
+    const file = join(dir, 'draft.md')
+    writeFileSync(file, initialText, { encoding: 'utf8', mode: 0o600 })
+    opts.suspend?.()
+    suspended = true
+    const run = opts.run ?? defaultRun
+    const outcome = run(command ?? 'vi', [...args, file], {
+      ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+      ...(opts.env === undefined ? {} : { env: opts.env }),
+    })
+    if (outcome.error !== undefined) {
+      return { ok: false, error: messageOf(outcome.error), editor }
+    }
+    if (typeof outcome.signal === 'string' && outcome.signal.length > 0) {
+      return { ok: false, error: `editor terminated by ${outcome.signal}`, editor }
+    }
+    if (outcome.status !== 0) {
+      return {
+        ok: false,
+        error: outcome.status === null ? 'editor did not exit cleanly' : `editor exited with status ${outcome.status}`,
+        editor,
+      }
+    }
+    // Read back BEFORE `resume` (in `finally`): the screen comes back only once the new
+    // draft is in hand, so a keystroke typed the instant the editor exits cannot race it.
+    edited = readFileSync(file, 'utf8')
+  } catch (error) {
+    return { ok: false, error: messageOf(error), editor }
+  } finally {
+    if (dir !== undefined) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        /* a temp dir that will not delete must not hide the edit's result */
+      }
+    }
+    if (suspended) {
+      try {
+        opts.resume?.()
+      } catch {
+        /* the terminal restore is the caller's problem; never lose the draft over it */
+      }
+    }
+  }
+  const before = normalizePaste(initialText)
+  const text = trimEditorNewline(normalizePaste(edited ?? ''), before)
+  return { ok: true, text, changed: text !== before, editor }
+}
