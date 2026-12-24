@@ -1,0 +1,409 @@
+/**
+ * Transcript rendering for the DST profile: the todo checklist, the plan-mode exit card,
+ * subagent lanes, footer badges and the activity line.
+ *
+ * Every row this module returns obeys the fullscreen invariant: no row carries a `\n`
+ * and no row is wider than `width` cells, because the viewport paints one rendered row
+ * per screen row. Rows are built from the shared primitives in `src/ui/lines.ts` and
+ * clamped as a last resort, so a narrow terminal can never make one row wrap into two.
+ */
+import { parseArgs } from '../../core/tools.js'
+import {
+  cellWidth, clampRow, diffViewLines, fitText, headerSpans, markdownLines, mergeSpans, plain, statusText, wrapParagraphs,
+  type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
+} from '../../ui/lines.js'
+import { BRANCH, INDENT } from '../../ui/theme.js'
+import type { SessionState } from '../../ui/controller.js'
+import type { ActivityStatus, ToolCallItem, ToolEntry } from '../types.js'
+import { dstState, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
+
+/** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
+const LANE_GUTTER = ' │'
+/** Child tool rows shown on a running subagent lane by default. */
+const LANE_ROLL_ROWS = 3
+/** Child tool rows shown when the lane is expanded (click it or ctrl+o). */
+const LANE_ROLL_ROWS_EXPANDED = 6
+/** Markdown rows a finished lane or a plan card shows before it truncates. */
+const BODY_ROW_LIMIT = 200
+/** Widths below which the footer drops its optional badges (the identity spans keep the room). */
+const GOAL_BADGE_MIN_WIDTH = 90
+const TODO_BADGE_MIN_WIDTH = 105
+const PERM_BADGE_MIN_WIDTH = 115
+
+/** Merge a row's spans and guarantee it is one screen row no wider than `width`. */
+function rowOf(spans: Span[], width: number): Span[] {
+  const merged = mergeSpans(spans)
+  return cellWidth(plain(merged)) <= width ? merged : clampRow(merged, width)
+}
+
+/** Append one rendered row: merged, clamped to `width`, with its decoration count. */
+function pushRow(
+  out: RenderedLine[],
+  spans: Span[],
+  decor: number,
+  width: number,
+  click?: ClickTarget,
+): void {
+  out.push({
+    spans: rowOf(spans, width),
+    decor: Math.max(0, Math.min(decor, width)),
+    ...(click === undefined ? {} : { click }),
+  })
+}
+
+/** One line of text: newlines collapsed so a raw tool string can never split a row. */
+function oneLine(text: string): string {
+  return text.replace(/\s*\n\s*/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+// ---- todo checklist ---------------------------------------------------------------------------------------------- //
+
+/** The glyph and colour for one todo status. */
+function todoMark(status: DstTodo['status']): { text: string; color: string } {
+  if (status === 'completed') return { text: '✓ ', color: 'ok' }
+  if (status === 'in_progress') return { text: '◐ ', color: 'accent' }
+  return { text: '○ ', color: 'dim' }
+}
+
+/**
+ * The session's todo checklist as a card: `✓` done, `◐` in progress, `○` pending.
+ * Used both for the `/todos` command's info card (no indent) and for a `todo_write`
+ * tool result (behind the tool gutter). The glyph is decoration, so a drag-select over
+ * the card copies the item text alone.
+ */
+export function todoListLines(todos: readonly DstTodo[], width: number, indent = ''): RenderedLine[] {
+  const out: RenderedLine[] = []
+  const indentWidth = cellWidth(indent)
+  const markWidth = 2
+  const room = Math.max(4, width - indentWidth - markWidth)
+  for (const todo of todos) {
+    const mark = todoMark(todo.status)
+    const body: Span = { text: todo.content, ...(todo.status === 'completed' ? { dim: true } : {}) }
+    for (const row of wrapParagraphs([body], room)) {
+      const spans: Span[] = [
+        ...(indent.length === 0 ? [] : [{ text: indent, color: 'rule' }]),
+        { text: mark.text, color: mark.color },
+        ...row.spans,
+      ]
+      pushRow(out, spans, indentWidth + markWidth, width)
+    }
+  }
+  return out
+}
+
+/** The checklist a `todo_write` call carried in its own arguments (fallback for a result with no event). */
+function todosFromCall(argsJson: string): DstTodo[] {
+  const args = parseArgs(argsJson)
+  return args === undefined ? [] : normalizeTodos(args.todos)
+}
+
+/** A `todo_write` result as a checklist (when expanded) or a one-line count. */
+export function renderTodoResult(entry: ToolEntry, ctx: LogContext, open: boolean, target: ClickTarget): RenderedLine[] | undefined {
+  if (entry.call.name !== 'todo_write') return undefined
+  // A failed write changed nothing: the core's own error card says more than a checklist.
+  if (entry.result !== undefined && entry.result.status === 'error') return undefined
+  const fromState = dstState({ profileState: ctx.profileState }).todos
+  const todos = fromState.length > 0 ? fromState : todosFromCall(entry.call.args)
+  if (todos.length === 0) return undefined
+  if (open) {
+    return todoListLines(todos, ctx.width, INDENT).map(line => ({ ...line, click: target }))
+  }
+  const done = todos.filter(todo => todo.status === 'completed').length
+  const active = todos.some(todo => todo.status === 'in_progress')
+  const out: RenderedLine[] = []
+  pushRow(out, [
+    { text: INDENT, color: 'rule' },
+    { text: `${done}/${todos.length} done`, ...(active ? { color: 'accent' } : { dim: true }) },
+  ], cellWidth(INDENT), ctx.width, target)
+  return out
+}
+
+// ---- plan mode --------------------------------------------------------------------------------------------------- //
+
+/** The plan markdown an `exit_plan_mode` call submitted (its argument, else its result). */
+export function planMarkdown(entry: ToolEntry): string | undefined {
+  const args = parseArgs(entry.call.args)
+  const fromArgs = typeof args?.plan === 'string' ? args.plan : undefined
+  if (fromArgs !== undefined && fromArgs.trim().length > 0) return fromArgs
+  const output = (entry.result?.output ?? '').replace(/\n+$/, '')
+  if (output.trim().length === 0) return undefined
+  try {
+    const parsed: unknown = JSON.parse(output)
+    if (parsed !== null && typeof parsed === 'object' && typeof (parsed as { plan?: unknown }).plan === 'string') {
+      return (parsed as { plan: string }).plan
+    }
+  } catch { /* not JSON: the output is the plan itself */ }
+  return output
+}
+
+/**
+ * An `exit_plan_mode` result rendered as the plan it submitted — markdown behind the
+ * tool gutter instead of a raw JSON blob. Collapsed it shows the plan's first lines.
+ */
+export function renderPlanExitResult(entry: ToolEntry, ctx: LogContext, open: boolean, target: ClickTarget): RenderedLine[] | undefined {
+  if (entry.call.name !== 'exit_plan_mode') return undefined
+  const plan = planMarkdown(entry)
+  if (plan === undefined) return undefined
+  const failed = entry.result?.status === 'error'
+  const lines = markdownLines(plan, Math.max(10, ctx.width - cellWidth(INDENT)))
+  const limit = open ? BODY_ROW_LIMIT : 4
+  const shown: RenderedLine[] = lines.length > limit
+    ? [...lines.slice(0, limit), { spans: [{ text: `… +${lines.length - limit} lines`, dim: true }] }]
+    : lines
+  const out: RenderedLine[] = []
+  for (const line of shown) {
+    const body = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
+    pushRow(out, [{ text: INDENT, color: 'rule' }, ...body], cellWidth(INDENT), ctx.width, target)
+  }
+  return out
+}
+
+// ---- subagent lanes ---------------------------------------------------------------------------------------------- //
+
+/**
+ * The child a running `subagent` lane follows. The progress stream carries no parent
+ * `callId`, so a lane whose arguments name an agent follows the running child of that
+ * provider, and any other lane follows the newest running child. Finished lanes never
+ * read live state: they render from their own tool result.
+ */
+function liveChildFor(call: ToolCallItem, dst: DstState): DstSubagentProgress | undefined {
+  const running = Object.values(dst.subagents)
+    .filter(entry => entry.status === 'running')
+    .sort((left, right) => left.startedAt - right.startedAt)
+  if (running.length === 0) return undefined
+  const args = parseArgs(call.args)
+  const wanted = typeof args?.agent === 'string'
+    ? args.agent
+    : typeof args?.provider === 'string' ? args.provider : undefined
+  if (wanted !== undefined) {
+    const matched = running.find(entry => entry.provider !== undefined && entry.provider === wanted)
+    if (matched !== undefined) return matched
+  }
+  return running[running.length - 1]
+}
+
+/** One child tool call as a row in the main-thread tool-call format. */
+function childStepSpans(step: DstSubagentStep, width: number): Span[] {
+  const room = Math.max(8, width - cellWidth(INDENT) - cellWidth(BRANCH))
+  const gutter: Span[] = [{ text: INDENT, color: 'rule' }, { text: BRANCH, color: 'rule' }]
+  if (step.tool === undefined) {
+    return [...gutter, { text: `↳ ${fitText(step.text, room)}`, dim: true }]
+  }
+  const shell = step.tool === 'bash' || step.tool === 'shell'
+  if (shell) {
+    return [...gutter, { text: '$ ', color: 'shell' }, { text: fitText(step.args ?? '', Math.max(8, room - 2)) }]
+  }
+  const args = step.args ?? ''
+  return [
+    ...gutter,
+    { text: step.tool, bold: true },
+    { text: `(${fitText(args, Math.max(8, room - step.tool.length - 2))})` },
+  ]
+}
+
+/**
+ * One `subagent` lane: a branch header naming the agent and its mission with the live
+ * status (or the finished duration), a fixed-height rolling view of the child's recent
+ * tool calls while it runs, and the markdown-rendered result when expanded (or a two
+ * line error preview when it failed and is folded).
+ */
+export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] | undefined {
+  const call = entry.call
+  if (call.name !== 'subagent') return undefined
+  const { width } = ctx
+  const result = entry.result
+  const running = result === undefined
+  const key = call.callId.length > 0 ? call.callId : `subagent-${call.id}`
+  const override = folds.tools?.get(key)
+  const open = override ?? ctx.expanded
+  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
+  const out: RenderedLine[] = []
+  const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
+  const active = running ? liveChildFor(call, dstState({ profileState: ctx.profileState })) : undefined
+  const newest = active?.steps[active.steps.length - 1]
+  const meta: Span[] = running
+    ? [{
+        text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
+        color: 'accent',
+      }]
+    : [{ text: statusText(result), ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }]
+  // The shared main-thread tool-call header, given the room the branch arm leaves, with
+  // the DST argument summary (agent · mission) and the lane's own status meta.
+  const headerWidth = Math.max(24, width - cellWidth(BRANCH))
+  push(
+    [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, headerWidth, meta, dstArgSummary)],
+    cellWidth(BRANCH),
+  )
+  if (running) {
+    // Clicking a running lane folds the rolling view away entirely (override === false);
+    // otherwise it rolls by default and shows more rows once expanded.
+    if (override === false) return out
+    // Fixed-height window: one row per child tool call, padded with empty gutter rows, so
+    // a running lane keeps the same height as calls arrive and the viewport never jumps.
+    const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
+    const shown = (active?.steps ?? []).slice(-rollCount)
+    for (let index = shown.length; index < rollCount; index += 1) {
+      push([{ text: LANE_GUTTER, color: 'rule' }], cellWidth(LANE_GUTTER))
+    }
+    for (const step of shown) {
+      const decor = cellWidth(INDENT) + (step.tool === undefined ? 2 : cellWidth(BRANCH))
+      push(childStepSpans(step, width), decor)
+    }
+    return out
+  }
+  const failed = result.status === 'error'
+  if (open) {
+    const body = result.output.replace(/\n+$/, '')
+    if (body.trim().length > 0) {
+      const lines = markdownLines(body, Math.max(10, width - cellWidth(INDENT)))
+      const shown: RenderedLine[] = lines.length > BODY_ROW_LIMIT
+        ? [...lines.slice(0, BODY_ROW_LIMIT), { spans: [{ text: `… +${lines.length - BODY_ROW_LIMIT} lines`, dim: true }] }]
+        : lines
+      for (const line of shown) {
+        const spans = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
+        push([{ text: INDENT, color: 'rule' }, ...spans], cellWidth(INDENT))
+      }
+    }
+    if (result.diffs !== undefined) {
+      for (const line of diffViewLines(result.diffs, width, open)) {
+        push(line.spans, line.decor ?? 0)
+      }
+    }
+  } else if (failed) {
+    // A folded failure still says why, in two lines, rather than only in the header.
+    const tail = result.output.replace(/\n+$/, '').split('\n').map(oneLine).filter(line => line.length > 0).slice(-2)
+    for (const line of tail) {
+      push([{ text: INDENT, color: 'rule' }, { text: fitText(line, Math.max(12, width - cellWidth(INDENT))), color: 'err', dim: true }], cellWidth(INDENT))
+    }
+  }
+  return out
+}
+
+// ---- footer badges and activity line ------------------------------------------------------------------------------ //
+
+/**
+ * Whether a permission preset only narrows what the agent may do (`dim`) or widens it
+ * (`warn`): a read-only or plan-ish preset is information, anything else is worth a
+ * flag in the footer.
+ */
+function permissionTone(preset: string): 'warn' | 'dim' {
+  return /(default|read|plan|safe|restrict|manual|ask|none)/i.test(preset) ? 'dim' : 'warn'
+}
+
+/** The goal part of the footer: round counter while active, the state when paused/blocked. */
+function goalBadge(goal: DstGoal): Span | undefined {
+  if (goal.status === 'completed' || goal.status === 'cleared') return undefined
+  if (goal.status === 'paused' || goal.status === 'blocked') {
+    return { text: ` · goal (${goal.status})`, color: 'warn' }
+  }
+  return { text: ` · goal r${goal.roundsStarted}`, color: 'code' }
+}
+
+/**
+ * The DST badges appended after the footer's core identity spans: plan mode, the active
+ * goal, todo progress and a non-default permission preset. Each optional badge has its
+ * own width floor, so a narrow terminal degrades to the identity spans alone rather than
+ * pushing the footer off the screen.
+ */
+export function dstFooterBadges(state: SessionState, width: number): Span[] {
+  const dst = dstState(state)
+  const badges: Span[] = []
+  if (dst.planActive) badges.push({ text: ' · PLAN', color: 'accent', bold: true })
+  if (dst.goal !== undefined && width >= GOAL_BADGE_MIN_WIDTH) {
+    const badge = goalBadge(dst.goal)
+    if (badge !== undefined) badges.push(badge)
+  }
+  if (dst.todos.length > 0 && width >= TODO_BADGE_MIN_WIDTH) {
+    const done = dst.todos.filter(todo => todo.status === 'completed').length
+    const active = dst.todos.some(todo => todo.status === 'in_progress')
+    if (done < dst.todos.length || active) {
+      badges.push({ text: ` · todos ${done}/${dst.todos.length}`, ...(active ? { color: 'accent' } : { dim: true }) })
+    }
+  }
+  const preset = state.permissionPreset
+  if (preset !== undefined && preset.length > 0 && preset !== 'default' && width >= PERM_BADGE_MIN_WIDTH) {
+    badges.push({ text: ` · perm ${preset}`, color: permissionTone(preset) })
+  }
+  return badges
+}
+
+/**
+ * What the activity line should say while a `subagent` call is the running tool: the
+ * newest child tool step when the subagent stream has reported one, else the plain
+ * `Running subagent`. Anything else (no live progress, another tool, plan mode while
+ * the model writes) answers `undefined`, so the core keeps its own phrase.
+ */
+export function dstActivityStatus(
+  state: SessionState,
+  runningTool: ToolCallItem | undefined,
+  _nowMs: number,
+): ActivityStatus | undefined {
+  if (runningTool === undefined || runningTool.name !== 'subagent') return undefined
+  const active = liveChildFor(runningTool, dstState(state))
+  if (active === undefined) return undefined
+  const newest = active.steps[active.steps.length - 1]
+  if (newest === undefined) return { doing: 'Running subagent' }
+  const summary = oneLine(newest.text)
+  return { doing: summary.length === 0 ? 'Running subagent' : `Subagent · ${summary}` }
+}
+
+// ---- tool argument summaries ------------------------------------------------------------------------------------- //
+
+function firstString(args: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = args[key]
+    if (typeof value === 'string') {
+      const one = value.replace(/\s+/g, ' ').trim()
+      if (one.length > 0) return one
+    }
+  }
+  return undefined
+}
+
+/** The DSH-base and custom-web tools whose arguments deserve a short summary. */
+export function dstArgSummary(name: string, args: Record<string, unknown>): string | undefined {
+  switch (name) {
+    case 'web_search':
+    case 'firecrawl_search':
+      return firstString(args, 'query', 'q')
+    case 'web_fetch':
+    case 'firecrawl_scrape':
+      return firstString(args, 'url', 'uri')
+    case 'subagent': {
+      const who = firstString(args, 'agent', 'name', 'type')
+      const what = firstString(args, 'description', 'task', 'prompt')
+      return [who, what].filter((part): part is string => part !== undefined).join(' · ') || undefined
+    }
+    case 'list_agents':
+    case 'list_subagent_models':
+      return firstString(args, 'query', 'filter') ?? 'available'
+    case 'wait_agent':
+    case 'interrupt_agent':
+    case 'send_message':
+      return firstString(args, 'agent', 'target', 'runId', 'id')
+    case 'todo_write': {
+      const todos = args.todos
+      if (Array.isArray(todos)) return `${todos.length} item${todos.length === 1 ? '' : 's'}`
+      return firstString(args, 'todos', 'content')
+    }
+    case 'exit_plan_mode': {
+      const plan = typeof args.plan === 'string' ? args.plan.replace(/\s+/g, ' ').trim() : ''
+      if (plan.length === 0) return undefined
+      return plan.length > 60 ? `${plan.slice(0, 59)}…` : plan
+    }
+    case 'create_goal':
+    case 'update_goal':
+      return firstString(args, 'objective', 'goal', 'operation', 'action', 'status')
+    case 'get_goal':
+      return undefined
+    case 'job_output':
+    case 'job_kill':
+      return firstString(args, 'jobId', 'job_id', 'id', 'signal')
+    case 'job_list':
+      return firstString(args, 'status', 'filter') ?? 'jobs'
+    case 'skill':
+      return firstString(args, 'skill', 'name')
+    default:
+      return undefined
+  }
+}

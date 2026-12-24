@@ -1,0 +1,318 @@
+/**
+ * DST state: the profile's own view of a DSH-base session, folded out of its durable
+ * session events (`plan/mode`, `goal/change`, `todo/write`) and its live subagent stream
+ * (`dsh-tui/subagent-progress`).
+ *
+ * Everything here works on `ProfileNotificationHost` (the core's session-state surface)
+ * and stores its result in `SessionState.profileState` — the core never reads the shape,
+ * so no part of plan mode, goals, todos or subagents leaks into `src/ui/` or `src/core/`.
+ *
+ * Folding is idempotent: the same events replayed from a session log produce the same
+ * state, which is what lets a resumed, forked or rewound session show what the live one
+ * did.
+ */
+import type { ProfileNotificationHost } from '../types.js'
+
+/** The status values `dsh-tool-todo` writes for one checklist entry. */
+export type DstTodoStatus = 'pending' | 'in_progress' | 'completed'
+
+/** One entry of the session's todo list (`todo/write`). */
+export interface DstTodo {
+  content: string
+  status: DstTodoStatus
+}
+
+/** The session's current goal (`goal/change`), as the footer badge and `/goal` see it. */
+export interface DstGoal {
+  objective: string
+  /** The runner's status string (`active`, `paused`, `blocked`, `completed`, ...). */
+  status: string
+  /** Model steps the goal has used so far. */
+  roundsStarted: number
+  maxRounds?: number
+}
+
+/** One child tool call on a running subagent's lane. */
+export interface DstSubagentStep {
+  tool?: string
+  args?: string
+  text: string
+}
+
+/** Live progress of one subagent child run, keyed by the child session id. */
+export interface DstSubagentProgress {
+  childId: string
+  runId: string
+  /** The subagent provider / agent the runner named, when it named one. */
+  provider?: string
+  status: 'running' | 'done' | 'error'
+  stopReason?: string
+  /** Recent child tool calls, oldest first (a bounded ring). */
+  steps: DstSubagentStep[]
+  /** Child model steps started so far. */
+  round: number
+  startedAt: number
+  durationMs?: number
+}
+
+/** Everything the DST profile keeps for one session. */
+export interface DstState {
+  /** Plan mode is on (`plan/mode` active). */
+  planActive: boolean
+  goal?: DstGoal
+  todos: DstTodo[]
+  subagents: Record<string, DstSubagentProgress>
+}
+
+/** Child tool calls kept per running subagent (newest last). */
+const SUBAGENT_STEP_LIMIT = 12
+/** Characters kept of one child tool call's argument summary. */
+const SUBAGENT_ARGS_LIMIT = 80
+
+/** A fresh, empty DST state: no plan, no goal, no todos, no subagents. */
+export function emptyDstState(): DstState {
+  return { planActive: false, todos: [], subagents: {} }
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** The DST state carried by a session state, or an empty one when it has none yet. */
+export function dstState(state: { profileState?: unknown } | undefined): DstState {
+  const raw = state?.profileState
+  if (!isRecord(raw)) return emptyDstState()
+  return {
+    planActive: raw.planActive === true,
+    ...(isRecord(raw.goal) ? { goal: raw.goal as DstGoal } : {}),
+    todos: Array.isArray(raw.todos) ? raw.todos as DstTodo[] : [],
+    subagents: isRecord(raw.subagents) ? raw.subagents as Record<string, DstSubagentProgress> : {},
+  }
+}
+
+function sameGoal(left: DstGoal | undefined, right: DstGoal | undefined): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  return left.objective === right.objective
+    && left.status === right.status
+    && left.roundsStarted === right.roundsStarted
+    && left.maxRounds === right.maxRounds
+}
+
+function sameTodos(left: readonly DstTodo[], right: readonly DstTodo[]): boolean {
+  if (left.length !== right.length) return false
+  return left.every((todo, index) => todo.content === right[index]?.content && todo.status === right[index]?.status)
+}
+
+function sameSubagent(left: DstSubagentProgress | undefined, right: DstSubagentProgress): boolean {
+  if (left === undefined) return false
+  if (left.runId !== right.runId || left.status !== right.status || left.round !== right.round) return false
+  if (left.stopReason !== right.stopReason || left.durationMs !== right.durationMs) return false
+  if (left.steps.length !== right.steps.length) return false
+  return left.steps.every((step, index) => {
+    const other = right.steps[index]
+    return other !== undefined && step.text === other.text && step.tool === other.tool && step.args === other.args
+  })
+}
+
+/** A status a goal's `operation` names, when the event's own `goal.status` does not. */
+function goalStatusFor(operation: string, reported: string | undefined, previous: string | undefined): string {
+  switch (operation) {
+    case 'resume': return 'active'
+    case 'pause': return 'paused'
+    case 'block': return 'blocked'
+    case 'complete': return 'completed'
+    case 'create':
+    case 'edit': return reported ?? previous ?? 'active'
+    default: return reported ?? previous ?? 'active'
+  }
+}
+
+/** The validated todo list from a `todo/write` payload (a whole-list snapshot). */
+export function normalizeTodos(raw: unknown): DstTodo[] {
+  if (!Array.isArray(raw)) return []
+  const todos: DstTodo[] = []
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue
+    const content = typeof entry.content === 'string' ? entry.content.replace(/\s+/g, ' ').trim() : ''
+    if (content.length === 0) continue
+    const status: DstTodoStatus = entry.status === 'completed'
+      ? 'completed'
+      : entry.status === 'in_progress' ? 'in_progress' : 'pending'
+    todos.push({ content, status })
+  }
+  return todos
+}
+
+/**
+ * Fold one raw session event into the profile's state.
+ *
+ * `plan/mode` sets plan mode, `goal/change` creates, edits, pauses, resumes, completes,
+ * blocks or clears the goal, `todo/write` replaces the checklist (whole-list last-wins),
+ * and `turn/end` drops the finished subagent entries of the turn that just closed. Live
+ * events and the replayed log of a resumed session go through the same code, so a
+ * resumed session shows the same plan, goal and todo list the live one did.
+ */
+export function applyDstSessionEvent(
+  event: { type?: string; data?: Record<string, any> } | undefined,
+  host: ProfileNotificationHost,
+  _options: { replaying?: boolean } = {},
+): void {
+  const type = typeof event?.type === 'string' ? event.type : ''
+  // Every session event reaches this hook, and most of them (`step/start`, `tool/call`,
+  // stream chunks, messages) say nothing about the profile's projections: reject them
+  // before touching the state at all.
+  if (type !== 'plan/mode' && type !== 'goal/change' && type !== 'todo/write' && type !== 'turn/end') return
+  const data = isRecord(event?.data) ? event.data : {}
+  const current = dstState(host.state)
+  switch (type) {
+    case 'plan/mode': {
+      const active = data.active === true
+      if (active === current.planActive) return
+      host.set({ profileState: { ...current, planActive: active } })
+      return
+    }
+    case 'goal/change': {
+      const operation = typeof data.operation === 'string' ? data.operation : ''
+      if (operation === 'clear') {
+        if (current.goal === undefined) return
+        const { goal: _cleared, ...rest } = current
+        host.set({ profileState: rest })
+        return
+      }
+      const raw = isRecord(data.goal) ? data.goal : {}
+      const objective = typeof raw.objective === 'string' && raw.objective.trim().length > 0
+        ? raw.objective.trim()
+        : current.goal?.objective
+      // Nothing to show without an objective (a change event for a goal this session
+      // never created).
+      if (objective === undefined) return
+      const reportedStatus = typeof raw.status === 'string' && raw.status.length > 0 ? raw.status : undefined
+      const status = goalStatusFor(operation, reportedStatus, current.goal?.status)
+      const roundsStarted = typeof data.roundsStarted === 'number' && Number.isFinite(data.roundsStarted)
+        ? Math.max(0, Math.trunc(data.roundsStarted))
+        : typeof raw.roundsStarted === 'number' && Number.isFinite(raw.roundsStarted)
+          ? Math.max(0, Math.trunc(raw.roundsStarted))
+          : current.goal?.roundsStarted ?? 0
+      // An edit that does not restate the round budget keeps the one already set.
+      const maxRounds = typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)
+        ? Math.max(0, Math.trunc(raw.maxRounds))
+        : current.goal?.maxRounds
+      const goal: DstGoal = {
+        objective: objective.replace(/\s+/g, ' ').trim(),
+        status,
+        roundsStarted,
+        ...(maxRounds === undefined ? {} : { maxRounds }),
+      }
+      if (sameGoal(current.goal, goal)) return
+      host.set({ profileState: { ...current, goal } })
+      return
+    }
+    case 'todo/write': {
+      const todos = normalizeTodos(data.todos)
+      if (sameTodos(current.todos, todos)) return
+      host.set({ profileState: { ...current, todos } })
+      return
+    }
+    case 'turn/end': {
+      // Finished children belong to the turn that just closed; a still-running child is
+      // kept so an open lane keeps its steps until its tool result lands.
+      const entries = Object.entries(current.subagents)
+      if (!entries.some(([, entry]) => entry.status !== 'running')) return
+      const subagents: Record<string, DstSubagentProgress> = {}
+      for (const [childId, entry] of entries) {
+        if (entry.status === 'running') subagents[childId] = entry
+      }
+      host.set({ profileState: { ...current, subagents } })
+      return
+    }
+    default:
+      return
+  }
+}
+
+/** One child's tool call as a bounded, one-line step row. */
+function subagentStep(params: Record<string, any>): DstSubagentStep | undefined {
+  const tool = typeof params.tool === 'string' && params.tool.length > 0 ? params.tool : undefined
+  const raw = typeof params.summary === 'string' ? params.summary.replace(/\s+/g, ' ').trim() : ''
+  const args = raw.length > SUBAGENT_ARGS_LIMIT ? `${raw.slice(0, SUBAGENT_ARGS_LIMIT - 1)}…` : raw
+  const text = tool === undefined ? args : args.length === 0 ? tool : `${tool} ${args}`
+  if (text.length === 0) return undefined
+  return { ...(tool === undefined ? {} : { tool }), ...(args.length === 0 ? {} : { args }), text }
+}
+
+/**
+ * Apply one `dsh-tui/subagent-progress` notification: the child's start/step/tool/end
+ * lifecycle folded into `DstState.subagents`.
+ *
+ * Returns true for its own channel (whatever the payload) and false for anything else,
+ * so the core's dispatch never second-guesses the profile.
+ */
+export function applyDstNotification(
+  method: string,
+  params: Record<string, any>,
+  host: ProfileNotificationHost,
+): boolean {
+  if (method !== 'dsh-tui/subagent-progress') return false
+  const childId = typeof params?.childId === 'string' ? params.childId : ''
+  if (childId.length === 0) return true
+  const phase = typeof params.phase === 'string' ? params.phase : ''
+  const current = dstState(host.state)
+  const previous = current.subagents[childId]
+  // Only a `start` opens a lane: a step, tool or end for a child this session never saw
+  // start belongs to a run it is not following, and inventing a lane for it would leave
+  // an entry nothing ever retires.
+  if (previous === undefined && phase !== 'start') return true
+  const base = previous ?? {
+    childId,
+    runId: typeof params.runId === 'string' ? params.runId : childId,
+    status: 'running' as const,
+    steps: [],
+    round: 0,
+    startedAt: Date.now(),
+  }
+  let next: DstSubagentProgress
+  switch (phase) {
+    case 'start':
+      next = {
+        childId,
+        runId: typeof params.runId === 'string' && params.runId.length > 0 ? params.runId : childId,
+        ...(typeof params.provider === 'string' && params.provider.length > 0 ? { provider: params.provider } : {}),
+        status: 'running',
+        steps: previous?.steps ?? [],
+        round: previous?.round ?? 0,
+        startedAt: Date.now(),
+      }
+      break
+    case 'step':
+      next = { ...base, status: 'running', round: base.round + 1 }
+      break
+    case 'tool': {
+      const step = subagentStep(params)
+      if (step === undefined) return true
+      const steps = [...base.steps, step]
+      while (steps.length > SUBAGENT_STEP_LIMIT) steps.shift()
+      next = { ...base, status: 'running', steps }
+      break
+    }
+    case 'end': {
+      const stopReason = typeof params.stopReason === 'string' && params.stopReason.length > 0 ? params.stopReason : undefined
+      const failed = stopReason !== undefined && /error|fail|timeout|abort/i.test(stopReason)
+      const durationMs = typeof params.durationMs === 'number' && Number.isFinite(params.durationMs)
+        ? Math.max(0, Math.trunc(params.durationMs))
+        : Math.max(0, Date.now() - base.startedAt)
+      next = {
+        ...base,
+        status: failed ? 'error' : 'done',
+        ...(stopReason === undefined ? {} : { stopReason }),
+        durationMs,
+      }
+      break
+    }
+    default:
+      return true
+  }
+  if (sameSubagent(previous, next)) return true
+  host.set({ profileState: { ...current, subagents: { ...current.subagents, [childId]: next } } })
+  return true
+}

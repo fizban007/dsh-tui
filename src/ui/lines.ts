@@ -601,6 +601,11 @@ export interface LogContext {
   palette: Palette
   /** The active profile extension: owns lanes, custom items and tool summaries. */
   profile?: ProfileExtension
+  /**
+   * The active profile's own per-session state (DST's plan mode, goal, todos and live
+   * subagent lanes). Passed through untouched: the core has no idea what is in it.
+   */
+  profileState?: unknown
 }
 
 function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: Palette): RenderedLine[] {
@@ -912,6 +917,12 @@ export interface LogRenderCache {
    * only re-renders the open turn instead of the whole transcript.
    */
   workerProgress: SessionState['workerProgress']
+  /**
+   * The active profile's own per-session state, kept beside `workerProgress` for the
+   * same reason: a live subagent step changes only the running lane in the open turn,
+   * so the finalized prefix stays reusable.
+   */
+  profileState: SessionState['profileState']
   palette: Palette | undefined
   /** The profile extension the rows were rendered for (identity check: lanes and item kinds). */
   profile: ProfileExtension | undefined
@@ -936,6 +947,7 @@ export function createLogRenderCache(): LogRenderCache {
     expanded: false,
     thinking: 'titles',
     workerProgress: undefined,
+    profileState: undefined,
     palette: undefined,
     profile: undefined,
     reasoning: undefined,
@@ -1314,16 +1326,21 @@ export function buildLogLinesSplit(
 ): LogRender {
   const activeProfile = profile ?? profileOf(state)
   const w = Math.max(24, width)
-  const ctx: LogContext = { width: w, thinking: state.thinking, expanded, palette, profile: activeProfile }
+  const ctx: LogContext = {
+    width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,
+    ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
+  }
   const items = state.items
   const liveItem = mutableTailStart(state, activeProfile)
   const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds, activeProfile)
   // Live worker progress is compared apart from the structural key: it only ever changes
-  // a running lane, which lives in the open turn.
+  // a running lane, which lives in the open turn. The profile's own per-session state
+  // (a live subagent lane's steps) rides with it for the same reason.
   const progressSame = cache !== undefined && cache.workerProgress === state.workerProgress
+  const profileStateSame = cache !== undefined && cache.profileState === state.profileState
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
-  if (keyHit && progressSame && cache.items === items && cache.lines !== undefined) {
+  if (keyHit && progressSame && profileStateSame && cache.items === items && cache.lines !== undefined) {
     return { lines: cache.lines, liveStart: cache.liveLine ?? cache.lines.length }
   }
 
@@ -1343,7 +1360,7 @@ export function buildLogLinesSplit(
   // its result, and only a result-less call reads progress), so the open turn is the
   // only thing re-rendered. A prefix holding a still-running call re-renders whole, as
   // does one where such a call has since been answered.
-  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, progressSame)
+  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, progressSame && profileStateSame)
     ? cache.prefix
     : undefined
   if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
@@ -1385,6 +1402,7 @@ export function buildLogLinesSplit(
     cache.expanded = expanded
     cache.thinking = state.thinking
     cache.workerProgress = state.workerProgress
+    cache.profileState = state.profileState
     cache.palette = palette
     cache.profile = activeProfile
     cache.reasoning = folds.reasoning

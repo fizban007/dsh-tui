@@ -257,6 +257,13 @@ export interface SessionState {
   live: LiveState
   /** Parent tool-call id -> latest progress from its running flare worker. */
   workerProgress?: Record<string, WorkerProgress>
+  /**
+   * The active profile's own per-session state, owned entirely by the profile (DST's
+   * plan mode, active goal, todo list and live subagent lanes). The core never reads
+   * its shape: it only clears it when the session is replaced and tracks its identity
+   * in the render cache.
+   */
+  profileState?: unknown
   /** Live main-thread text/reasoning preview from the flare adapter before official chunks. */
   draft?: TrunkDraft
   /** OSC 7501 status left behind after a turn stops (done/error/idle/blocked). */
@@ -772,9 +779,11 @@ export class SessionController {
       // A brand-new agent is built from the original connection options, so show that
       // route (and no stale context window) until the selection is reapplied below.
       route: this.connection.route, contextWindow: undefined,
-      live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+      live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
+    // The profile's own per-session state belonged to the session that just closed.
+    this.profile.onSessionReset?.(this.profileHost)
     await this.reapplyRoute(sessionId, selection)
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
@@ -1013,7 +1022,7 @@ export class SessionController {
     // bridge cannot report it. The banner, `/status` and the agent then agree.
     const route = (await this.readSessionRoute(sessionId)) ?? this.connection.route
     this.set({
-      sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined,
+      sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
       usage: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
@@ -1039,6 +1048,14 @@ export class SessionController {
       items.push({ id: this.nextId++, kind: 'notice', text: `replay unavailable: ${replayError}`, style: 'dim' })
     }
     this.set({ items })
+    // A resumed session's profile state is derived from its own log: fold the raw events
+    // into the profile, so plan mode, the active goal, the todo list and any subagent
+    // run come back exactly as the live session showed them. A fork and a rewind both
+    // end here too, so they restore the child's state the same way.
+    this.profile.onSessionReset?.(this.profileHost)
+    for (const event of events as Array<Record<string, any>>) {
+      this.profile.onSessionEvent?.(event, this.profileHost, { replaying: true })
+    }
     // A session opened or resumed here may already have turns whose `turn/end` this
     // TUI never saw, so it has no checkpoints for them. The working tree as it is
     // right now is the boundary *before the next turn*: recording it for the turn
@@ -1089,6 +1106,9 @@ export class SessionController {
     // own turn count first; the parent's entries — with their trees and fork points —
     // replace it, and `pruneCheckpoints` drops anything the child does not reach).
     const carried = loadCheckpoints(from)
+    // The child is picked up through `resumeSession`, which is also what clears the
+    // profile's per-session state (plan mode, goal, todos) and replays the child's log
+    // into it — a fork taken before the switch keeps its state if the fork itself fails.
     const info = await this.resumeSession(childId)
     for (const entry of carried) {
       if (entry.turn <= this.turnCount) saveCheckpoint({ ...entry, sessionId: childId })
@@ -1194,6 +1214,8 @@ export class SessionController {
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
     const restored = await restoreGitTree(cwd, checkpoint.tree, { currentTree: snapshot.tree })
+    // As with `/fork`, the child is entered through `resumeSession`, which clears the
+    // profile's per-session state and replays the restored log into it.
     const info = await this.resumeSession(childId)
     // Turns at or before the restored boundary carry into the fork, so the child can
     // rewind again; the checkpoint the child starts from is the one just restored.
@@ -1485,10 +1507,11 @@ export class SessionController {
       if (p.sessionId === this.state.sessionId) this.onStream((p.chunk ?? {}) as Record<string, any>)
       return
     }
-    if (method === 'dsh-tui/worker-progress' || method === 'dsh-tui/trunk-progress') {
-      // Progress streams belong to the profile that emits them: the Flare provider
-      // relays its workers and trunk drafts, a plain DST profile emits neither. The
-      // trace records every raw event before the session filter, whatever the profile.
+    if (method.startsWith('dsh-tui/') && method !== 'dsh-tui/stream') {
+      // Every other `dsh-tui/*` channel is a profile's own progress stream (a provider's
+      // worker rolls, a subagent runner's child activity): the bridge advertises one
+      // only when the service that emits it is mounted, and the active profile decides
+      // what to do with it. The trace records the raw event before the session filter.
       if (method === 'dsh-tui/worker-progress') traceWorkerProgress(p)
       if (p.sessionId === this.state.sessionId) this.profile.onNotification?.(method, p, this.profileHost)
       return
@@ -1580,6 +1603,10 @@ export class SessionController {
   private onEvent(event: Record<string, any>): void {
     const data = (event.data ?? {}) as Record<string, any>
     const time = typeof event.time === 'number' ? event.time : Date.now()
+    // The active profile folds every raw session event into its own state first (DST's
+    // plan mode, goal, todo list and live subagent lanes); nothing below knows about
+    // those projections.
+    this.profile.onSessionEvent?.(event, this.profileHost, { replaying: false })
     switch (event.type) {
       case 'step/start': {
         this.stepStartedAt = time

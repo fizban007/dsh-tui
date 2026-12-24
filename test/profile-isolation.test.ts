@@ -83,14 +83,16 @@ describe('profile resolution (capability first, never the name alone)', () => {
 })
 
 describe('dst profile: no Flare surface', () => {
-  it('owns no commands or shortcut overrides, so /btw never appears', () => {
+  it('owns only its own /todos command and no shortcut overrides, so /btw never appears', () => {
     expect(dstProfile.id).toBe('dst')
-    expect(dstProfile.commands).toBeUndefined()
+    // Phase 3 adds the DSH-base `/todos` checklist; nothing Flare-shaped joins it.
+    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/todos'])
     expect(dstProfile.shortcutOverrides).toBeUndefined()
     expect(menuMatches('/b', undefined, dstProfile.commands).map(command => command.name)).not.toContain('/btw')
     expect(menuMatches('/btw', undefined, dstProfile.commands)).toEqual([])
     const names = shownCommands(undefined, dstProfile.commands, ['session/cancel', 'preset/list']).map(c => c.name)
     expect(names).not.toContain('/btw')
+    expect(names).toContain('/todos')
   })
 
   it('shows the core placeholder and core shortcut wording, never a /btw hint', () => {
@@ -110,8 +112,12 @@ describe('dst profile: no Flare surface', () => {
     expect(dstProfile.approval?.customizeApproval?.(approval, stateWith({ bridgeMethods: ['flare/allow-session'] }))).toBeUndefined()
   })
 
-  it('has no lane tools, no worker failure predicate and no /btw activity state', () => {
-    expect(dstProfile.tools?.isLaneTool?.('scout')).toBeUndefined()
+  it('has no worker lane tools, no worker failure predicate and no /btw activity state', () => {
+    // Its only lane tool is the DSH-base `subagent` call; a Flare worker is never one.
+    expect(dstProfile.tools?.isLaneTool?.('subagent')).toBe(true)
+    expect(dstProfile.tools?.isLaneTool?.('scout')).toBe(false)
+    expect(dstProfile.tools?.isLaneTool?.('audit')).toBe(false)
+    expect(dstProfile.tools?.isLaneTool?.('modify')).toBe(false)
     expect(dstProfile.tools?.isToolResultFailure).toBeUndefined()
     expect(dstProfile.items).toBeUndefined()
     expect(dstProfile.isActivityAnimating).toBeUndefined()
@@ -120,7 +126,7 @@ describe('dst profile: no Flare surface', () => {
       status: 'running', inFlight: true,
     })
     expect(dstProfile.chrome?.activityStatus?.(state, undefined, 1000)).toBeUndefined()
-    expect(dstProfile.handleCommand?.('/btw', '/btw q', 'q', {} as never)).toBeUndefined()
+    expect(dstProfile.handleCommand?.('/btw', '/btw q', 'q', {} as never)).toBe(false)
   })
 
   it('keeps DSH-base tool argument summaries (web_search, subagent, todo_write)', () => {
@@ -357,6 +363,32 @@ describe('core isolation: the core never knows Flare', () => {
     }
   })
 
+  it('imports nothing from src/profiles/dst/ in the same core modules', () => {
+    for (const file of CORE_FILES) {
+      const source = readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8')
+      const imports = source.split('\n').filter(line => /^\s*(import|export)\b/.test(line) || line.includes('from \''))
+      for (const line of imports) {
+        expect(line, `${file} must not import the DST profile`).not.toMatch(/profiles\/dst/)
+      }
+      expect(codeOnly(source), `${file} must not reference the DST profile module`).not.toMatch(/profiles\/dst/)
+    }
+  })
+
+  it('hardcodes no DST tool names, /todos command or subagent channel', () => {
+    // The core carries the DST seam (`profileState`, `onSessionEvent`, `onSessionReset`)
+    // but none of what the DST profile does with it.
+    const forbidden = [
+      /\bdstProfile\b/, /\bdstState\b/, /\bapplyDst/, /\brenderSubagentLane\b/, /\bdstFooterBadges\b/,
+      /\/todos\b/, /\btodo_write\b/, /\bexit_plan_mode\b/, /\bsubagent-progress\b/,
+    ]
+    for (const file of CORE_FILES) {
+      const code = codeOnly(srcOf(file))
+      for (const pattern of forbidden) {
+        expect(code, `${file} must not hardcode ${String(pattern)}`).not.toMatch(pattern)
+      }
+    }
+  })
+
   it('reaches profile behaviour only through the ProfileExtension hooks', () => {
     const app = srcOf('ui/App.tsx')
     const chrome = srcOf('ui/chrome.ts')
@@ -371,6 +403,11 @@ describe('core isolation: the core never knows Flare', () => {
     expect(lines).toContain('renderToolResult')
     expect(controller).toContain('resolveProfile')
     expect(controller).toContain('profile.onNotification')
+    // The Phase 3 seam: session events and session resets reach a profile through its
+    // hooks, never through a core-side branch on the profile's id.
+    expect(controller).toContain('profile.onSessionEvent')
+    expect(controller).toContain('profile.onSessionReset')
+    expect(lines).toContain('profileState')
   })
 
   it('keeps the profile seam types free of runtime imports', () => {

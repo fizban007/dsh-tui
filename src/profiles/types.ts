@@ -143,4 +143,18 @@ export interface ProfileExtension {
   isActivityAnimating?(state: SessionState): boolean
   /** Handle a bridge notification; return true when the profile consumed it. */
   onNotification?(method: string, params: Record<string, any>, host: ProfileNotificationHost): boolean
+  /**
+   * Fold one raw session event into the profile's own per-session state
+   * (`SessionState.profileState`) — e.g. DST's plan mode, active goal, todo list and
+   * live subagent lanes. Called for every live event, and again with
+   * `{ replaying: true }` for the raw log of a resumed, forked or rewound session, so a
+   * resumed session shows what the live one did.
+   */
+  onSessionEvent?(event: { type?: string; data?: Record<string, any> }, host: ProfileNotificationHost, options?: { replaying?: boolean }): void
+  /**
+   * Drop the profile's per-session projections: the session that produced them is gone
+   * (`/new`, resume, fork, rewind). The controller has already cleared
+   * `profileState`; a profile that keeps state elsewhere clears it here.
+   */
+  onSessionReset?(host: ProfileNotificationHost): void
 }
