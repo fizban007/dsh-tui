@@ -488,13 +488,13 @@ describe('log grammar', () => {
     expect(text).toContain('dsh-tui')
     // The banner carries no slogan line (it used to read "Give the model a freehand!").
     expect(text).not.toContain('freehand')
-    expect(text).toContain('target flare')
+    expect(text).toContain('profile flare')
     expect(text).toContain('local-model · high · flare')
     expect(text).toContain('██████╗')
     expect(text).toContain('╚══════╝')
     expect(text).not.toContain('⢰⠋⢳')
     const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
-    expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('target fast · profile flare')
+    expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('profile fast · dsh profile flare')
   })
   it('prints command echoes and info answers under the thread lead', () => {
     const items: Item[] = [

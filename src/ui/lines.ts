@@ -697,12 +697,14 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
   const beside: Span[][] = [
     [],
     [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
-    // Blank row: one line of breathing room between the wordmark block and the target.
+    // Blank row: one line of breathing room between the wordmark block and the profile.
     [],
     [
-      { text: 'target ', dim: true },
+      { text: 'profile ', dim: true },
       { text: item.target, bold: true, color: 'accent' },
-      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · profile ${item.profile}`, dim: true }] : []),
+      // An alias target that points at another dsh profile names it as the dsh profile, so
+      // the row does not read `profile fast · profile flare`.
+      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · dsh profile ${item.profile}`, dim: true }] : []),
     ],
     [{ text: [item.model, item.effort ?? 'default', item.provider].filter(part => part.length > 0).join(' · '), dim: true }],
     [{ text: shortPath(item.cwd), dim: true }],
