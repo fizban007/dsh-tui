@@ -13,6 +13,7 @@ import {
 import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../ui/controller.js'
 import type { ToolEntry, ToolResultItem } from '../types.js'
+import { flareWorkerRecordFor, type FlareWorkerRecord, type FlareWorkerStep } from './state.js'
 import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorkerResult } from './tools.js'
 
 interface FlareResultStyle {
@@ -255,6 +256,132 @@ function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
 
 /** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
 const LANE_GUTTER = ' │'
+/** The lane's body gutter (` │    `): decoration, not text. */
+const BODY_GUTTER = ' │    '
+
+/**
+ * The status label of a finished lane. A persisted record knows how the run really
+ * ended — a capped worker that still applied its edits, a loop-guard stop, a cancel —
+ * where a bare tool result only carries a duration or `worker failed`.
+ */
+function laneStatusSpans(
+  result: ToolResultItem,
+  flare: FlareWorkerResult | undefined,
+  record: FlareWorkerRecord | undefined,
+  failed: boolean,
+): Span[] {
+  if (record !== undefined) {
+    if ((flare?.conflicts.length ?? 0) > 0 || (record.conflicts?.length ?? 0) > 0) {
+      return [{ text: 'merge conflicts', color: 'err' }]
+    }
+    if (record.outcome === 'round-limit') {
+      // Partial edits that reached the repository are worth a warning; a cap that got
+      // nothing out is an error.
+      const applied = (flare?.files.length ?? 0) > 0 || record.filesChanged !== undefined
+      return [{ text: 'round limit', ...(applied ? { color: 'warn' } : { color: 'err' }) }]
+    }
+    if (record.outcome === 'loop-detected') return [{ text: 'loop detected', color: 'err' }]
+    if (record.outcome === 'cancelled') return [{ text: 'cancelled', dim: true }]
+  }
+  const label = statusTextFor(result, flare)
+  if (label.length === 0) return []
+  return [{ text: label, ...(failed ? { color: 'err' } : { dim: true }) }]
+}
+
+/** The record's round counter: `r5`, or `r128/128` when the run was capped. */
+function laneRoundLabel(record: FlareWorkerRecord): string | undefined {
+  if (record.rounds <= 0) return undefined
+  if (record.outcome === 'round-limit' && record.maxRounds !== undefined) return `r${record.rounds}/${record.maxRounds}`
+  return `r${record.rounds}`
+}
+
+/**
+ * The header segments a finished lane takes from its record: the round count, plus the
+ * duration when the transcript has none (a resumed session replays the tool result
+ * without the timing it originally carried).
+ */
+function laneMetaSpans(
+  result: ToolResultItem,
+  flare: FlareWorkerResult | undefined,
+  record: FlareWorkerRecord,
+  failed: boolean,
+): Span[] {
+  const segments: Span[][] = []
+  const status = laneStatusSpans(result, flare, record, failed)
+  if (status.length > 0) segments.push(status)
+  const rounds = laneRoundLabel(record)
+  if (rounds !== undefined) segments.push([{ text: rounds, dim: true }])
+  if (result.durationMs === undefined && record.durationMs > 0) {
+    segments.push([{ text: `${(record.durationMs / 1000).toFixed(1)}s`, dim: true }])
+  }
+  const out: Span[] = []
+  for (const [index, segment] of segments.entries()) {
+    if (index > 0) out.push({ text: ' · ', dim: true })
+    out.push(...segment)
+  }
+  return out
+}
+
+/** One recorded worker step in the main-thread tool-call format the live lane uses. */
+function traceStepSpans(step: FlareWorkerStep, room: number): Span[] {
+  const round: Span = { text: `r${step.round} `, dim: true }
+  if (step.kind === 'tool') {
+    return [
+      round,
+      ...headerSpans(
+        workerToolDisplayName(step.tool),
+        step.summary ?? '',
+        Math.max(8, room - cellWidth(round.text)),
+        undefined,
+        flareToolArgSummary,
+      ),
+    ]
+  }
+  return [round, { text: `nudge: ${step.message}`, color: 'warn' }]
+}
+
+/**
+ * The trace a finished worker left in the session log: its recorded steps, and — when
+ * the result body does not already say it — why it stopped. Every row is one screen
+ * row (gutter is decoration, text is clamped to the terminal width, nothing carries a
+ * newline), so the fullscreen viewport never overflows.
+ */
+function pushWorkerTrace(
+  record: FlareWorkerRecord,
+  flare: FlareWorkerResult | undefined,
+  width: number,
+  push: (spans: Span[], decor?: number) => void,
+): void {
+  if (record.steps.length === 0 && record.stepsDropped === undefined && record.reason === undefined) return
+  const gutter = BODY_GUTTER
+  const gutterWidth = cellWidth(gutter)
+  const room = Math.max(8, width - gutterWidth)
+  const row = (spans: Span[]): void => {
+    push(clampRow([{ text: gutter, color: 'rule' }, ...spans], width), gutterWidth)
+  }
+  const details: string[] = []
+  if (record.steps.length > 0) details.push(`${record.steps.length} ${record.steps.length === 1 ? 'step' : 'steps'}`)
+  if (record.stepsDropped !== undefined && record.stepsDropped > 0) details.push(`+${record.stepsDropped} earlier dropped`)
+  const rounds = laneRoundLabel(record)
+  if (rounds !== undefined) details.push(rounds)
+  row([
+    { text: 'Trace', bold: true },
+    ...(details.length === 0 ? [] : [{ text: ` (${details.join(' · ')})`, dim: true }]),
+  ])
+  if (record.outcome !== 'succeeded' && record.reason !== undefined && record.reason.length > 0) {
+    // The summary above already names the failure for most outcomes; only a reason it
+    // does not carry (a loop-guard detection, a cancel, a cap) is worth its own row.
+    if (!(flare?.summary ?? '').includes(record.reason)) {
+      const color = record.outcome === 'cancelled' ? undefined : record.outcome === 'round-limit' ? 'warn' : 'err'
+      const reasonSpan: Span = {
+        text: `reason: ${record.reason}`,
+        ...(color === undefined ? { dim: true } : { color }),
+      }
+      for (const line of wrapParagraphs([reasonSpan], room)) row(line.spans)
+    }
+  }
+  for (const step of record.steps) row(traceStepSpans(step, room))
+}
 
 /** One Flare worker lane: header (round + newest activity), rolling tool rows, and the result body. */
 export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
@@ -265,6 +392,9 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const running = result === undefined
   const flare = result === undefined ? undefined : flareWorkerResult(call.name, result.output)
   const failed = result !== undefined && (result.status === 'error' || flare?.success === false)
+  // The record this run left in the session log (a finished lane only): it carries the
+  // outcome, the round count and the trace that a bare tool result never had.
+  const record = call.callId.length > 0 ? flareWorkerRecordFor(ctx.profileState, call.callId) : undefined
   const key = call.callId.length > 0 ? call.callId : `worker-${call.id}`
   const override = folds.tools?.get(key)
   const open = override ?? ctx.expanded
@@ -275,8 +405,6 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const push = (spans: Span[], decor = 0): void => {
     out.push({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) })
   }
-  /** The lane's body gutter (` │    `): decoration, not text. */
-  const BODY_GUTTER = ' │    '
   // The header names the round and the newest activity, never a `round N` counter.
   const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
   const meta: Span[] = running
@@ -284,7 +412,9 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
         text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${newestActivity !== undefined && newestActivity.length > 0 ? ` · ${fitText(newestActivity, 34)}` : ''}`,
         color: 'accent',
       }]
-    : [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
+    : record === undefined
+      ? [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
+      : laneMetaSpans(result, flare, record, failed)
   if (!running && flare !== undefined) {
     if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
     if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
@@ -321,6 +451,8 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
         push([{ text: BODY_GUTTER, color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }], cellWidth(BODY_GUTTER))
       }
     }
+    // The trace the run left in the session log follows the result body.
+    if (record !== undefined) pushWorkerTrace(record, flare, width, push)
   } else if (failed) {
     if (flare !== undefined) {
       for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {

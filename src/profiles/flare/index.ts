@@ -10,7 +10,9 @@ import type { SessionState } from '../../ui/controller.js'
 import { duration } from '../../ui/lines.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
-import { applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, grantFlareSession } from './state.js'
+import {
+  applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, grantFlareSession, resetFlareState,
+} from './state.js'
 import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './tools.js'
 
 function busyState(state: SessionState): boolean {
@@ -156,5 +158,13 @@ export const flareProfile: ProfileExtension = {
       return true
     }
     return false
+  },
+  // The durable `plugin:flare/worker` records ride in the session log: folding them here
+  // is what lets a resumed, forked or rewound session still show what its workers did.
+  onSessionEvent(event, host) {
+    applyFlareSessionEvent(event, host)
+  },
+  onSessionReset(host) {
+    resetFlareState(host)
   },
 }

@@ -1,0 +1,518 @@
+import { describe, expect, it } from 'vitest'
+import { flareProfile } from '../src/profiles/flare/index.js'
+import { workerLaneLines } from '../src/profiles/flare/render.js'
+import {
+  FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, emptyFlareState, flareState, flareWorkerRecordFor,
+  parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
+} from '../src/profiles/flare/state.js'
+import type { ProfileNotificationHost, ToolEntry } from '../src/profiles/types.js'
+import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
+import {
+  buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine,
+} from '../src/ui/lines.js'
+import { PALETTES } from '../src/ui/theme.js'
+import type { Connection } from '../src/dsh/connection.js'
+
+const PALETTE = PALETTES.dark
+
+/** Every row a renderer returns must be exactly one screen row. */
+function expectRowsFit(lines: RenderedLine[], width: number, label = 'rows'): void {
+  for (const line of lines) {
+    const text = plain(line.spans)
+    expect(text, `${label}: a row carries an embedded newline: ${JSON.stringify(text)}`).not.toContain('\n')
+    expect(cellWidth(text), `${label}: a row is wider than ${width}: ${JSON.stringify(text)}`).toBeLessThanOrEqual(width)
+    if (line.decor !== undefined) {
+      expect(line.decor, `${label}: decor exceeds the terminal width`).toBeLessThanOrEqual(width)
+    }
+  }
+}
+
+function rowTexts(lines: RenderedLine[]): string[] {
+  return lines.map(line => plain(line.spans))
+}
+
+function stateWith(extra: Partial<SessionState> = {}): SessionState {
+  return {
+    sessionId: 's1', target: 'flare', profile: 'flare', cwd: '/tmp', title: '',
+    route: { provider: 'flare', model: 'local-model' },
+    status: 'idle', inFlight: false, items: [], live: { reasoning: '', text: '', tools: {} },
+    hint: '', thinking: 'titles', bridgeMethods: ['flare/btw', 'session/cancel', 'session/history'],
+    stepChars: 0, streamChars: 0, stopping: false,
+    ...extra,
+  }
+}
+
+/** A host for the profile's session-event hooks. */
+function fakeHost(state: SessionState): {
+  host: ProfileNotificationHost
+  patches: Array<Partial<SessionState>>
+  snapshot: () => SessionState
+} {
+  let current = state
+  const patches: Array<Partial<SessionState>> = []
+  const host: ProfileNotificationHost = {
+    get state() { return current },
+    set(patch) { patches.push(patch); current = { ...current, ...patch } },
+    addNotice() { /* not needed here */ },
+    append() { /* not needed here */ },
+    nextItemId: () => 1,
+    request: async () => ({}),
+  }
+  return { host, patches, snapshot: () => current }
+}
+
+/** One worker record as `packages/flare/src/worker-log.js` writes it. */
+function record(overrides: Partial<FlareWorkerRecord> = {}): FlareWorkerRecord {
+  return {
+    version: 1,
+    callId: 'w1',
+    kind: 'scout',
+    task: 'find the retry helper',
+    startedAt: 1_700_000_000_000,
+    durationMs: 3200,
+    outcome: 'succeeded',
+    rounds: 5,
+    steps: [],
+    ...overrides,
+  }
+}
+
+const SCOUT_OUTPUT = [
+  'success: true',
+  'Summary: Two files matched.',
+  '',
+  'Pins (verbatim from disk):',
+  '',
+  '--- src/a.ts:1-2 (entry) ---',
+  'L1: one',
+  'L2: two',
+].join('\n')
+
+function workerEntry(
+  call: Partial<Extract<Item, { kind: 'tool-call' }>> = {},
+  result: Partial<Extract<Item, { kind: 'tool-result' }>> = {},
+): ToolEntry {
+  return {
+    call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Find two files"}', startedAt: 0, ...call },
+    result: { id: 2, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: SCOUT_OUTPUT, durationMs: 1200, ...result },
+  }
+}
+
+function logCtx(width: number, expanded = false, profileState?: unknown): LogContext {
+  return {
+    width, thinking: 'titles', expanded, palette: PALETTE, profile: flareProfile,
+    ...(profileState === undefined ? {} : { profileState }),
+  }
+}
+
+function renderLane(entry: ToolEntry, width: number, expanded = false, profileState?: unknown): RenderedLine[] {
+  return workerLaneLines(entry, logCtx(width, expanded, profileState), {})
+}
+
+// ---- record parsing ------------------------------------------------------------------------------------------------ //
+
+describe('parseFlareWorkerRecord', () => {
+  it('accepts a valid v1 record and keeps every field', () => {
+    const full = record({
+      outcome: 'round-limit',
+      maxRounds: 128,
+      rounds: 128,
+      reason: 'worker reached 128-round limit without calling finish',
+      steps: [
+        { round: 1, kind: 'tool', tool: 'read', summary: 'src/a.ts:1-20' },
+        { round: 2, kind: 'nudge', message: 'Repeated identical tool call detected.' },
+      ],
+      stepsDropped: 4,
+      filesChanged: { created: ['src/new.ts'], modified: ['src/a.ts'], deleted: [] },
+      filesDropped: 2,
+      conflicts: ['src/b.ts'],
+    })
+    expect(parseFlareWorkerRecord(full)).toEqual(full)
+  })
+
+  it('omits optional fields that are absent rather than inventing them', () => {
+    const parsed = parseFlareWorkerRecord({
+      version: 1, callId: 'c1', kind: 'audit', startedAt: 10, durationMs: 20, outcome: 'succeeded', rounds: 1,
+    })
+    expect(parsed).toEqual({
+      version: 1, callId: 'c1', kind: 'audit', task: '', startedAt: 10, durationMs: 20, outcome: 'succeeded', rounds: 1, steps: [],
+    })
+    expect(Object.keys(parsed ?? {})).not.toContain('maxRounds')
+    expect(Object.keys(parsed ?? {})).not.toContain('reason')
+    expect(Object.keys(parsed ?? {})).not.toContain('filesChanged')
+    expect(Object.keys(parsed ?? {})).not.toContain('conflicts')
+  })
+
+  it('drops malformed payloads without throwing', () => {
+    const good = record()
+    expect(parseFlareWorkerRecord(undefined)).toBeUndefined()
+    expect(parseFlareWorkerRecord(null)).toBeUndefined()
+    expect(parseFlareWorkerRecord('plugin:flare/worker')).toBeUndefined()
+    expect(parseFlareWorkerRecord([])).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, version: 2 })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, version: undefined })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, callId: '' })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, kind: '  ' })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, outcome: 'exploded' })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, outcome: undefined })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, startedAt: Number.NaN })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, durationMs: Number.POSITIVE_INFINITY })).toBeUndefined()
+    expect(parseFlareWorkerRecord({ ...good, rounds: 'many' })).toBeUndefined()
+  })
+
+  it('sanitizes steps and optional fields, clipping long text to one line', () => {
+    const parsed = parseFlareWorkerRecord({
+      ...record(),
+      task: `  one   two\nthree  `.repeat(80),
+      reason: 'why '.repeat(120),
+      maxRounds: Number.POSITIVE_INFINITY,
+      filesDropped: -3,
+      steps: [
+        { round: 1, kind: 'tool', tool: 'read', summary: 'src/a.ts\nline two' },
+        { round: 1, kind: 'tool', tool: '' },
+        { round: 2, kind: 'nudge', message: 'undefined' },
+        { round: 2, kind: 'nudge', message: '  ' },
+        { round: 'x', kind: 'weird', text: 'ignored' },
+        'not an object',
+        { round: 3, kind: 'nudge', message: 'loop\nbroken' },
+      ],
+      filesChanged: { created: ['a.ts', '', '   '], modified: 'nope', deleted: [`b${'x'.repeat(400)}.ts`] },
+      conflicts: ['src/a.ts', 'src/a.ts', ''],
+    })
+    expect(parsed).toBeDefined()
+    expect(parsed?.task.length).toBeLessThanOrEqual(500)
+    expect(parsed?.task).not.toContain('\n')
+    expect(parsed?.reason?.length).toBeLessThanOrEqual(240)
+    // Infinity is not a round budget: the key is omitted entirely.
+    expect(parsed && 'maxRounds' in parsed).toBe(false)
+    expect(parsed && 'filesDropped' in parsed).toBe(false)
+    expect(parsed?.steps).toEqual([
+      { round: 1, kind: 'tool', tool: 'read', summary: 'src/a.ts line two' },
+      { round: 3, kind: 'nudge', message: 'loop broken' },
+    ])
+    expect(parsed?.filesChanged?.created).toEqual(['a.ts'])
+    expect(parsed?.filesChanged?.modified).toEqual([])
+    const deleted = parsed?.filesChanged?.deleted ?? []
+    expect(deleted).toHaveLength(1)
+    expect(deleted[0]?.startsWith('b')).toBe(true)
+    expect(deleted[0]?.endsWith('…')).toBe(true)
+    expect(deleted[0]?.length).toBeLessThanOrEqual(240)
+    expect(parsed?.conflicts).toEqual(['src/a.ts'])
+  })
+
+  it('caps the recorded steps and changed files at the writer limits', () => {
+    const steps = Array.from({ length: 80 }, (_, index) => ({ round: index + 1, kind: 'tool' as const, tool: 'read', summary: `f${index}.ts` }))
+    const files = Array.from({ length: 70 }, (_, index) => `f${index}.ts`)
+    const parsed = parseFlareWorkerRecord({
+      ...record(),
+      steps,
+      filesChanged: { created: files, modified: [], deleted: [] },
+      filesDropped: 5,
+    })
+    expect(parsed?.steps).toHaveLength(64)
+    expect(parsed?.steps[0]?.round).toBe(1)
+    expect(parsed?.steps.at(-1)?.round).toBe(64)
+    expect(parsed?.filesChanged?.created).toHaveLength(64)
+    expect(parsed?.filesDropped).toBe(11)
+  })
+})
+
+// ---- state folding ------------------------------------------------------------------------------------------------- //
+
+describe('flareProfile session-state folding', () => {
+  it('keeps a plugin:flare/worker record by callId and ignores everything else', () => {
+    const { host, patches, snapshot } = fakeHost(stateWith())
+    expect(flareState(snapshot())).toEqual(emptyFlareState())
+    flareProfile.onSessionEvent?.({ type: FLARE_WORKER_RECORD_TYPE, data: record() }, host, { replaying: false })
+    expect(flareWorkerRecordFor(snapshot().profileState, 'w1')?.outcome).toBe('succeeded')
+    expect(patches).toHaveLength(1)
+
+    // A second call id joins the map instead of replacing it.
+    flareProfile.onSessionEvent?.(
+      { type: FLARE_WORKER_RECORD_TYPE, data: record({ callId: 'w2', kind: 'modify', outcome: 'failed', rounds: 3 }) },
+      host,
+      { replaying: false },
+    )
+    const folded = flareState(snapshot())
+    expect(Object.keys(folded.workerRecords).sort()).toEqual(['w1', 'w2'])
+    expect(folded.workerRecords['w2']?.kind).toBe('modify')
+
+    // The same record replayed changes nothing at all (no invalidation, no patch).
+    const before = patches.length
+    flareProfile.onSessionEvent?.({ type: FLARE_WORKER_RECORD_TYPE, data: record() }, host, { replaying: true })
+    expect(patches).toHaveLength(before)
+
+    // DST's events and a malformed record are not Flare's business.
+    flareProfile.onSessionEvent?.({ type: 'plan/mode', data: { active: true } }, host, { replaying: false })
+    flareProfile.onSessionEvent?.({ type: FLARE_WORKER_RECORD_TYPE, data: { ...record(), version: 9 } }, host, { replaying: false })
+    expect(patches).toHaveLength(before)
+    expect(Object.keys(flareState(snapshot()).workerRecords).sort()).toEqual(['w1', 'w2'])
+  })
+
+  it('clears the projections on reset', () => {
+    const { host, snapshot } = fakeHost(stateWith())
+    applyFlareSessionEvent({ type: FLARE_WORKER_RECORD_TYPE, data: record() }, host)
+    expect(flareState(snapshot()).workerRecords['w1']).toBeDefined()
+    flareProfile.onSessionReset?.(host)
+    expect(snapshot().profileState).toBeUndefined()
+    expect(flareState(snapshot())).toEqual(emptyFlareState())
+    // Resetting an already-empty state does not patch it.
+    const { host: clean, patches } = fakeHost(stateWith())
+    resetFlareState(clean)
+    expect(patches).toHaveLength(0)
+  })
+
+  it('folds live events through the controller and replays a resumed log', async () => {
+    const log = [
+      { type: FLARE_WORKER_RECORD_TYPE, data: record({ callId: 'old-call', outcome: 'round-limit', rounds: 128, maxRounds: 128, filesChanged: { created: [], modified: ['src/a.ts'], deleted: [] } }) },
+      { type: FLARE_WORKER_RECORD_TYPE, data: record({ callId: 'other-call', outcome: 'loop-detected', rounds: 7, reason: 'worker repeated identical tool calls' }) },
+    ]
+    const { connection, notify } = fakeBridge({
+      'session/resume': () => ({}),
+      'session/working-directory/get': () => ({ cwd: '/tmp' }),
+      'session/history': () => ({ header: { cwd: '/tmp' }, events: log, total: log.length, nextCursor: null }),
+    })
+    const controller = new SessionController(connection)
+    expect(controller.profile.id).toBe('flare')
+    notify('session.event', { sessionId: controller.getSnapshot().sessionId, event: { type: FLARE_WORKER_RECORD_TYPE, data: record({ callId: 'live-call' }) } })
+    expect(flareWorkerRecordFor(controller.getSnapshot().profileState, 'live-call')?.callId).toBe('live-call')
+    // The record rides in the core's opaque slot, never as core fields.
+    expect(Object.keys(controller.getSnapshot())).not.toContain('workerRecords')
+
+    // Resuming replays the stored log: the new session's records replace the old ones.
+    await controller.resumeSession('earlier-session')
+    const resumed = flareState(controller.getSnapshot())
+    expect(resumed.workerRecords['old-call']).toMatchObject({ outcome: 'round-limit', rounds: 128, maxRounds: 128 })
+    expect(resumed.workerRecords['other-call']).toMatchObject({ outcome: 'loop-detected', rounds: 7 })
+    expect(resumed.workerRecords['live-call']).toBeUndefined()
+
+    // `/new` drops every projection.
+    await controller.newSession()
+    expect(controller.getSnapshot().profileState).toBeUndefined()
+  })
+})
+
+// ---- rendering ----------------------------------------------------------------------------------------------------- //
+
+describe('worker lanes from persisted records', () => {
+  const profileState = (overrides: Partial<FlareWorkerRecord>): unknown => ({ workerRecords: { w1: record(overrides) } })
+
+  it('shows the recorded outcome, round count and duration on a folded finished lane', () => {
+    const succeeded = renderLane(workerEntry(), 100, false, profileState({ rounds: 5, durationMs: 3200 }))
+    expect(rowTexts(succeeded)[0]).toContain('r5')
+    expect(rowTexts(succeeded)[0]).toContain('1.2s')
+    expect(succeeded[0]?.click).toEqual({ kind: 'tool', key: 'w1', expanded: false })
+
+    // A resumed transcript replays the tool result without its timing: the record fills it in.
+    const resumed = renderLane(workerEntry({}, { durationMs: undefined }), 100, false, profileState({ rounds: 5, durationMs: 3200 }))
+    expect(rowTexts(resumed)[0]).toContain('3.2s')
+    expect(rowTexts(resumed)[0]).toContain('r5')
+
+    // A capped worker that still applied its edits is a warning, not an error.
+    const capped = profileState({
+      outcome: 'round-limit', rounds: 128, maxRounds: 128,
+      filesChanged: { created: ['src/new.ts'], modified: ['src/a.ts'], deleted: [] },
+    })
+    const cappedLines = renderLane(workerEntry({}, { status: 'ok' }), 100, false, capped)
+    const cappedRow = rowTexts(cappedLines)[0] ?? ''
+    expect(cappedRow).toContain('round limit')
+    expect(cappedRow).toContain('r128/128')
+    expect(cappedLines[0]?.spans.find(span => span.text === 'round limit')?.color).toBe('warn')
+
+    // The same cap with nothing applied is an error.
+    const cappedBare = renderLane(
+      workerEntry({}, { status: 'error', output: 'success: false\nSummary: worker reached 128-round limit without calling finish' }),
+      100,
+      false,
+      profileState({ outcome: 'round-limit', rounds: 128, maxRounds: 128 }),
+    )
+    expect(cappedBare[0]?.spans.find(span => span.text === 'round limit')?.color).toBe('err')
+
+    const looped = renderLane(
+      workerEntry({}, { status: 'error', output: 'success: false\nSummary: worker entered a repetition loop after 2 breaks (shell repeated)' }),
+      100,
+      false,
+      profileState({ outcome: 'loop-detected', rounds: 7, reason: 'worker entered a repetition loop after 2 breaks (shell repeated)' }),
+    )
+    expect(rowTexts(looped)[0]).toContain('loop detected')
+    expect(looped[0]?.spans.find(span => span.text === 'loop detected')?.color).toBe('err')
+
+    const cancelled = renderLane(
+      workerEntry({}, { status: 'error', output: 'success: false\nSummary: cancelled', durationMs: undefined }),
+      100,
+      false,
+      profileState({ outcome: 'cancelled', rounds: 3, durationMs: 800 }),
+    )
+    expect(rowTexts(cancelled)[0]).toContain('cancelled')
+    expect(rowTexts(cancelled)[0]).toContain('0.8s')
+    // The label and its trailing meta share the dim style, so they merge into one span.
+    expect(cancelled[0]?.spans.find(span => span.text.startsWith('cancelled'))?.dim).toBe(true)
+
+    // Merge conflicts stay the headline whatever the record's outcome says.
+    const conflicted = renderLane(
+      workerEntry({ name: 'modify', args: '{"task":"Rename it"}' }, {
+        name: 'modify',
+        status: 'ok',
+        output: 'success: false\nSummary: conflict\n\nConflicts (1): src/a.ts\n  src/a.ts — overlapping change\n    candidates: w2',
+      }),
+      100,
+      false,
+      profileState({ callId: 'w1', outcome: 'failed', kind: 'modify', rounds: 4, conflicts: ['src/a.ts'] }),
+    )
+    expect(rowTexts(conflicted)[0]).toContain('merge conflicts')
+    expect(conflicted[0]?.spans.find(span => span.text === 'merge conflicts')?.color).toBe('err')
+  })
+
+  it('renders the recorded trace when the lane is expanded', () => {
+    const withSteps = profileState({
+      outcome: 'loop-detected',
+      rounds: 5,
+      steps: [
+        { round: 1, kind: 'tool', tool: 'read', summary: 'src/a.ts:1-40' },
+        { round: 2, kind: 'tool', tool: 'shell', summary: 'pnpm test' },
+        { round: 2, kind: 'nudge', message: 'Repeated identical tool call detected.' },
+        { round: 3, kind: 'tool', tool: 'edit', summary: 'src/a.ts' },
+      ],
+      stepsDropped: 12,
+      reason: 'worker repeated identical tool calls across 4 consecutive rounds',
+    })
+    const expanded = renderLane(
+      workerEntry({}, { status: 'error', output: 'success: false\nSummary: worker repeated identical tool calls across 4 consecutive rounds' }),
+      100,
+      true,
+      withSteps,
+    )
+    const rows = rowTexts(expanded)
+    const text = rows.join('\n')
+    // The result body is still there, and the trace follows it.
+    expect(text).toContain('worker repeated identical tool calls across 4 consecutive rounds')
+    const heading = rows.find(row => row.includes('Trace ('))
+    expect(heading).toBeDefined()
+    expect(heading).toContain('4 steps')
+    expect(heading).toContain('+12 earlier dropped')
+    expect(heading).toContain('r5')
+    // The loop-guard reason is not duplicated: the summary above already carries it.
+    expect(rows.some(row => row.includes('reason:'))).toBe(false)
+
+    const readRow = rows.find(row => row.includes('read(src/a.ts:1-40)'))
+    expect(readRow).toBeDefined()
+    expect(readRow).toContain('r1 ')
+    const shellRow = rows.find(row => row.includes('$ pnpm test'))
+    expect(shellRow).toBeDefined()
+    expect(shellRow).toContain('r2 ')
+    const nudgeRow = expanded.find(line => plain(line.spans).includes('nudge: Repeated identical tool call detected.'))
+    expect(nudgeRow).toBeDefined()
+    expect(nudgeRow?.spans.find(span => span.text.includes('nudge:'))?.color).toBe('warn')
+    expect(rows.some(row => row.includes('edit(src/a.ts)'))).toBe(true)
+
+    // Trace rows carry the body gutter as decoration, so a drag-copy skips it.
+    const readLine = expanded.find(line => plain(line.spans).includes('read(src/a.ts:1-40)'))
+    expect(readLine?.decor).toBe(cellWidth(' │    '))
+    // Every trace row is clickable like the rest of the lane.
+    expect(readLine?.click).toEqual({ kind: 'tool', key: 'w1', expanded: true })
+
+    // A reason the summary does not carry gets its own row.
+    const withReason = renderLane(
+      workerEntry({}, { status: 'ok', output: 'success: true\nSummary: Two files matched.' }),
+      100,
+      true,
+      profileState({ outcome: 'cancelled', rounds: 2, reason: 'user cancelled the worker', durationMs: 900 }),
+    )
+    const reasonRow = withReason.find(line => plain(line.spans).includes('reason: user cancelled the worker'))
+    expect(reasonRow).toBeDefined()
+    expect(reasonRow?.spans.find(span => span.text.startsWith('reason:'))?.dim).toBe(true)
+  })
+
+  it('keeps every row a single screen row at narrow and wide widths', () => {
+    const pathological = profileState({
+      outcome: 'round-limit',
+      rounds: 128,
+      maxRounds: 128,
+      stepsDropped: 40,
+      reason: `worker reached 128-round limit without calling finish ${'and kept going '.repeat(12)}`,
+      filesChanged: { created: ['src/'.concat('deep/'.repeat(20)) + 'new.ts'], modified: [], deleted: [] },
+      steps: [
+        { round: 1, kind: 'tool', tool: 'shell', summary: `rg --pcre2 ${'--glob=**/*.ts '.repeat(12)}pattern src/` },
+        { round: 2, kind: 'tool', tool: 'read', summary: `src/${'nested/'.repeat(24)}file.ts:1-400` },
+        { round: 3, kind: 'nudge', message: `Repeated identical tool call detected. ${'Do NOT repeat the same call. '.repeat(8)}` },
+      ],
+    })
+    const longOutput = `success: false\nSummary: ${'a very long failure summary that keeps going '.repeat(6)}\n\nChanged files (1, +1 −1): src/a.ts`
+    for (const width of [50, 63, 100]) {
+      for (const expanded of [false, true]) {
+        const lines = renderLane(workerEntry({ args: '{"question":"'.concat('q'.repeat(400)) + '"}' }, { status: 'error', output: longOutput }), width, expanded, pathological)
+        expectRowsFit(lines, width, `lane w=${width} expanded=${expanded}`)
+        expect(lines.length).toBeGreaterThan(0)
+      }
+    }
+  })
+
+  it('renders a persisted record through the transcript builder and its render cache', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Find two files"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: SCOUT_OUTPUT },
+    ]
+    const state = stateWith({
+      items,
+      profileState: {
+        workerRecords: {
+          w1: record({
+            outcome: 'round-limit', rounds: 4, maxRounds: 4,
+            filesChanged: { created: [], modified: ['src/a.ts'], deleted: [] },
+            steps: [{ round: 1, kind: 'tool', tool: 'read', summary: 'src/a.ts' }],
+          }),
+        },
+      },
+    })
+    const folded = buildLogLines(state, 100, false, PALETTE)
+    expect(rowTexts(folded)[0]).toContain('round limit')
+    expect(rowTexts(folded)[0]).toContain('r4/4')
+
+    // The expanded lane goes through the cached fast path: the record's trace survives it.
+    const cache = createLogRenderCache()
+    const first = buildLogLines(state, 100, true, PALETTE, {}, cache)
+    const second = buildLogLines(state, 100, true, PALETTE, {}, cache)
+    expect(rowTexts(second)).toEqual(rowTexts(first))
+    expect(rowTexts(second).some(row => row.includes('read(src/a.ts)'))).toBe(true)
+    expectRowsFit(first, 100)
+  })
+
+  it('leaves a record-less lane exactly as it was', () => {
+    const plainLane = renderLane(workerEntry(), 100, false)
+    expect(rowTexts(plainLane)[0]).toContain('1.2s')
+    expect(rowTexts(plainLane)[0]).not.toContain('r5')
+    expect(rowTexts(plainLane)[0]).not.toContain('Trace')
+    const expandedPlain = renderLane(workerEntry(), 100, true)
+    expect(rowTexts(expandedPlain).some(row => row.includes('Trace'))).toBe(false)
+  })
+})
+
+// ---- fake bridge --------------------------------------------------------------------------------------------------- //
+
+function fakeBridge(handlers: Record<string, (params: any) => unknown> = {}): {
+  connection: Connection
+  notify: (method: string, params: unknown) => void
+} {
+  let onNotification: (method: string, params: unknown) => void = () => {}
+  let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
+  const connection = {
+    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
+    route: { provider: 'flare', model: 'local-model' },
+    capabilities: { dshTui: { version: 1, methods: ['flare/btw', 'session/cancel', 'session/close', 'session/history', 'session/list'] } },
+    serverInfo: { name: 'dsh', version: '0.0.0' },
+    overlaySummary: { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] },
+    stderrLines: [],
+    diagnostics: () => [],
+    close: async () => { /* nothing to shut down in a fake */ },
+    onExit() { /* no child process */ },
+    client: {
+      onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
+      onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
+      request(method: string, params: unknown) {
+        const handler = handlers[method]
+        return Promise.resolve(handler === undefined ? {} : handler(params))
+      },
+    },
+  } as unknown as Connection
+  return { connection, notify: (method, params) => onNotification(method, params) }
+}

@@ -542,10 +542,16 @@ describe('dstProfile session state (live, replay, reset)', () => {
 
   it('leaves the Flare profile untouched: same id, its own lanes, none of the DST hooks', () => {
     expect(flareProfile.id).toBe('flare')
-    // The DST session-state hooks are the DST profile's own: Flare never folds session
-    // events, keeps its own selector, and its worker tools are still its lane tools.
-    expect(flareProfile.onSessionEvent).toBeUndefined()
-    expect(flareProfile.onSessionReset).toBeUndefined()
+    // Flare folds its own durable `plugin:flare/worker` records but none of the DST
+    // projections: a DST event leaves the Flare state empty, and Flare keeps its own
+    // selector and lane tools.
+    const { host: flareHost, snapshot: flareSnapshot } = fakeHost(stateWith())
+    flareProfile.onSessionEvent?.({ type: 'plan/mode', data: { active: true } }, flareHost, { replaying: false })
+    flareProfile.onSessionEvent?.({
+      type: 'todo/write',
+      data: { todos: [{ content: 'not Flare business', status: 'pending' }] },
+    }, flareHost, { replaying: false })
+    expect(flareSnapshot().profileState).toBeUndefined()
     expect(flareProfile.chrome?.footerBadges).toBeUndefined()
     expect(flareProfile.tools?.isLaneTool?.('scout')).toBe(true)
     expect(flareProfile.tools?.isLaneTool?.('subagent')).toBeFalsy()

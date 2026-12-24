@@ -1,6 +1,7 @@
 /**
- * Flare state handling: the worker-progress and trunk-draft notifications, plus the
- * `/btw` and `flare/allow-session` actions.
+ * Flare state handling: the worker-progress and trunk-draft notifications, the durable
+ * `plugin:flare/worker` records folded out of the session log, plus the `/btw` and
+ * `flare/allow-session` actions.
  *
  * Everything here works on `ProfileNotificationHost` (the core's session-state
  * surface) instead of reaching into the controller, so the core carries no Flare
@@ -295,4 +296,230 @@ export async function grantFlareSession(host: ProfileNotificationHost): Promise<
     const message = error instanceof Error ? error.message : String(error)
     host.addNotice(`allow session failed: ${message}`, 'warn')
   }
+}
+
+// ---- durable worker records (`plugin:flare/worker`) --------------------------------------------------------------
+
+/** The plugin record type Flare's bridge writes into a DSH session log, one per worker run. */
+export const FLARE_WORKER_RECORD_TYPE = 'plugin:flare/worker'
+
+/** How a worker run ended, as the record stores it. */
+export type FlareWorkerOutcome = 'succeeded' | 'failed' | 'round-limit' | 'loop-detected' | 'cancelled'
+
+/** One recorded worker step: a tool call, or a loop-guard nudge. */
+export type FlareWorkerStep =
+  | { round: number; kind: 'tool'; tool: string; summary?: string }
+  | { round: number; kind: 'nudge'; message: string }
+
+/** A `modify` worker's changed files, grouped by what happened to each. */
+export interface FlareWorkerFilesChanged {
+  created: string[]
+  modified: string[]
+  deleted: string[]
+}
+
+/** One persisted worker record (`plugin:flare/worker`, version 1). */
+export interface FlareWorkerRecord {
+  version: 1
+  callId: string
+  kind: string
+  task: string
+  startedAt: number
+  durationMs: number
+  outcome: FlareWorkerOutcome
+  rounds: number
+  maxRounds?: number
+  reason?: string
+  steps: FlareWorkerStep[]
+  stepsDropped?: number
+  filesChanged?: FlareWorkerFilesChanged
+  filesDropped?: number
+  conflicts?: string[]
+}
+
+/** Everything the Flare profile keeps for one session. */
+export interface FlareProfileState {
+  /** Worker records by the tool call id (or the `/btw` card id) that produced them. */
+  workerRecords: Record<string, FlareWorkerRecord>
+}
+
+const WORKER_OUTCOMES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'round-limit', 'loop-detected', 'cancelled'])
+/** Bounds the mirror the writer in `packages/flare/src/worker-log.js` enforces. */
+const RECORD_TASK_CHARS = 500
+const RECORD_REASON_CHARS = 240
+const RECORD_STEP_CHARS = 160
+const RECORD_TOOL_CHARS = 64
+const RECORD_STEPS = 64
+const RECORD_FILES = 64
+const RECORD_PATH_CHARS = 240
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Whitespace collapsed to one line and clipped: every rendered field stays a single row. */
+function oneLine(value: unknown, maxChars: number): string {
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : undefined
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.trunc(value) : undefined
+}
+
+/** A fresh, empty Flare state: no worker records yet. */
+export function emptyFlareState(): FlareProfileState {
+  return { workerRecords: {} }
+}
+
+/** The Flare state carried by a session state, or an empty one when it has none yet. */
+export function flareState(source: { profileState?: unknown } | undefined): FlareProfileState {
+  const raw = source?.profileState
+  if (!isRecord(raw) || !isRecord(raw.workerRecords)) return emptyFlareState()
+  return { workerRecords: raw.workerRecords as Record<string, FlareWorkerRecord> }
+}
+
+/** The persisted record for one worker call, when the session log carried one. */
+export function flareWorkerRecordFor(profileState: unknown, callId: string): FlareWorkerRecord | undefined {
+  if (callId.length === 0) return undefined
+  const record = flareState({ profileState }).workerRecords[callId]
+  return isRecord(record) ? record as FlareWorkerRecord : undefined
+}
+
+/** The recorded steps of a record, with anything malformed filtered out (never throws). */
+function parseWorkerSteps(raw: unknown): FlareWorkerStep[] {
+  if (!Array.isArray(raw)) return []
+  const steps: FlareWorkerStep[] = []
+  for (const entry of raw) {
+    if (steps.length >= RECORD_STEPS) break
+    if (!isRecord(entry)) continue
+    const round = nonNegativeInt(entry.round) ?? 0
+    if (entry.kind === 'tool') {
+      const tool = oneLine(entry.tool, RECORD_TOOL_CHARS)
+      if (tool.length === 0) continue
+      const summary = oneLine(entry.summary, RECORD_STEP_CHARS)
+      steps.push({ round, kind: 'tool', tool, ...(summary.length === 0 ? {} : { summary }) })
+      continue
+    }
+    if (entry.kind === 'nudge') {
+      const message = oneLine(entry.message, RECORD_STEP_CHARS)
+      // A verdict without text would render as `nudge: undefined` — never keep one.
+      if (message.length === 0 || message === 'undefined' || message === 'null') continue
+      steps.push({ round, kind: 'nudge', message })
+    }
+  }
+  return steps
+}
+
+/** The record's changed-file buckets, re-capped at the writer's limit. */
+function parseFilesChanged(raw: unknown): { filesChanged?: FlareWorkerFilesChanged; filesDropped?: number } {
+  if (!isRecord(raw)) return {}
+  const buckets: FlareWorkerFilesChanged = { created: [], modified: [], deleted: [] }
+  let kept = 0
+  let overflow = 0
+  for (const key of ['created', 'modified', 'deleted'] as const) {
+    for (const entry of Array.isArray(raw[key]) ? raw[key] : []) {
+      const rel = oneLine(entry, RECORD_PATH_CHARS)
+      if (rel.length === 0) continue
+      if (kept >= RECORD_FILES) { overflow += 1; continue }
+      buckets[key].push(rel)
+      kept += 1
+    }
+  }
+  if (kept === 0) return {}
+  return { filesChanged: buckets, ...(overflow > 0 ? { filesDropped: overflow } : {}) }
+}
+
+function parseConflicts(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: string[] = []
+  for (const entry of raw) {
+    const rel = oneLine(entry, RECORD_PATH_CHARS)
+    if (rel.length > 0 && !out.includes(rel)) out.push(rel)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * Validate one raw `plugin:flare/worker` payload.
+ *
+ * A record read from a session log was written by whatever Flare build ran there, so
+ * every field is re-checked: a record that does not carry the essentials (version 1,
+ * a callId, a kind, a known outcome, finite timestamps/rounds) is dropped rather than
+ * rendered, and everything optional is clipped to the writer's own bounds. Never throws.
+ */
+export function parseFlareWorkerRecord(raw: unknown): FlareWorkerRecord | undefined {
+  if (!isRecord(raw)) return undefined
+  if (raw.version !== 1) return undefined
+  const callId = oneLine(raw.callId, 200)
+  if (callId.length === 0) return undefined
+  const kind = oneLine(raw.kind, 32)
+  if (kind.length === 0) return undefined
+  if (typeof raw.outcome !== 'string' || !WORKER_OUTCOMES.has(raw.outcome)) return undefined
+  const outcome = raw.outcome as FlareWorkerOutcome
+  const startedAt = nonNegativeInt(raw.startedAt)
+  const durationMs = nonNegativeInt(raw.durationMs)
+  const rounds = nonNegativeInt(raw.rounds)
+  if (startedAt === undefined || durationMs === undefined || rounds === undefined) return undefined
+  const maxRounds = positiveInt(raw.maxRounds)
+  const reason = oneLine(raw.reason, RECORD_REASON_CHARS)
+  const stepsDropped = positiveInt(raw.stepsDropped)
+  const files = parseFilesChanged(raw.filesChanged)
+  const filesDropped = (nonNegativeInt(raw.filesDropped) ?? 0) + (files.filesDropped ?? 0)
+  const conflicts = parseConflicts(raw.conflicts)
+  return {
+    version: 1,
+    callId,
+    kind,
+    task: oneLine(raw.task, RECORD_TASK_CHARS),
+    startedAt,
+    durationMs,
+    outcome,
+    rounds,
+    ...(maxRounds === undefined ? {} : { maxRounds }),
+    ...(reason.length === 0 ? {} : { reason }),
+    steps: parseWorkerSteps(raw.steps),
+    ...(stepsDropped === undefined ? {} : { stepsDropped }),
+    ...(files.filesChanged === undefined ? {} : { filesChanged: files.filesChanged }),
+    ...(filesDropped > 0 ? { filesDropped } : {}),
+    ...(conflicts === undefined ? {} : { conflicts }),
+  }
+}
+
+/** Whether two records say exactly the same thing, so a replayed event changes nothing. */
+function sameWorkerRecord(left: FlareWorkerRecord, right: FlareWorkerRecord): boolean {
+  return left === right || JSON.stringify(left) === JSON.stringify(right)
+}
+
+/**
+ * Fold one raw session event into the Flare state: a `plugin:flare/worker` record is
+ * kept by its callId, so a finished worker lane can render the rounds, outcome and
+ * trace it recorded even after the session was resumed, forked or rewound. Every other
+ * event (and any malformed record) is ignored without touching the state.
+ */
+export function applyFlareSessionEvent(
+  event: { type?: string; data?: Record<string, any> } | undefined,
+  host: ProfileNotificationHost,
+): void {
+  if (event?.type !== FLARE_WORKER_RECORD_TYPE) return
+  const record = parseFlareWorkerRecord(event.data)
+  if (record === undefined) return
+  const current = flareState(host.state)
+  const previous = current.workerRecords[record.callId]
+  if (previous !== undefined && sameWorkerRecord(previous, record)) return
+  host.set({
+    profileState: {
+      ...current,
+      workerRecords: { ...current.workerRecords, [record.callId]: record },
+    },
+  })
+}
+
+/** Drop the Flare projections: the session that produced them is gone. */
+export function resetFlareState(host: ProfileNotificationHost): void {
+  if (host.state.profileState !== undefined) host.set({ profileState: undefined })
 }
