@@ -1285,3 +1285,34 @@ describe('Wave B2: /mouse is fullscreen-only', () => {
     }
   })
 })
+
+describe('Ctrl+D deletes a whole code point (v0.3.1 part 2)', () => {
+  it('deletes a whole emoji at the cursor without leaving a lone surrogate', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('😀b')
+    await tick()
+    // Ctrl+A puts the cursor on the emoji (position 0), then Ctrl+D deletes forward: it has
+    // to remove the whole surrogate pair, so what is left is `b` — never a lone `\ude00`.
+    stdin.write('\x01')
+    await tick()
+    stdin.write('\x04')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(sent).toEqual(['b'])
+    expect(sent[0]).not.toMatch(/[\ud800-\udfff]/)
+    app.unmount()
+    await tick()
+  })
+})

@@ -10,7 +10,7 @@ import {
   nextCodePoint, normalizePaste, prevCodePoint,
 } from '../core/input.js'
 import {
-  buildLogLinesSplit, cellWidth, createLogRenderCache, sanitizeRow, sliceViewport, streamingLines, wrapParagraphs,
+  buildLogLinesSplit, cellWidth, createLogRenderCache, sanitizeRow, sanitizeRowCached, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
@@ -66,8 +66,20 @@ function SpanLine({ line, palette }: { line: RenderedLine; palette: Palette }): 
  * Fullscreen paints exactly `viewportHeight` rows, so a row carrying a `\n` (or an escape
  * sequence that moves the cursor) would corrupt every row above it.
  */
-function safeRows(lines: RenderedLine[], width: number): RenderedLine[] {
-  return lines.map(line => sanitizeRow(line, width))
+export function safeRows(lines: RenderedLine[], width: number): RenderedLine[] {
+  // Memoised per row object: `LogRenderCache` hands the same `RenderedLine`s back every
+  // frame, so an unchanged row is a `WeakMap` hit rather than a re-sanitize.
+  return lines.map(line => sanitizeRowCached(line, width))
+}
+
+/**
+ * The inline-only views — `<Static>`'s committed rows and the live tail above the activity
+ * line. Fullscreen paints its viewport from `logLines` instead, so neither array is
+ * sanitized there: doing it unconditionally cost ~66 ms per 50 ms activity tick on a
+ * 17k-row transcript and defeated `LogRenderCache` entirely.
+ */
+export function inlineView(fullscreen: boolean, lines: RenderedLine[], width: number): RenderedLine[] {
+  return fullscreen ? [] : safeRows(lines, width)
 }
 
 function effortLabel(effort: string, offered: string[]): string {
@@ -1448,7 +1460,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
     if (key.ctrl && chunk === 'd') {
       if (input.length > 0) {
-        edit((value, position) => position >= value.length ? { value, position } : { value: value.slice(0, position) + value.slice(position + 1), position })
+        // `deleteForward` removes one whole code point and snaps off a surrogate boundary,
+        // so Ctrl+D on `😀b` deletes the emoji instead of leaving a lone surrogate behind.
+        edit((value, position) => deleteForward(value, position))
         return
       }
       quit()
@@ -1628,8 +1642,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth),
     width,
   )
-  const committedView = safeRows(committedLines, width)
-  const liveTailView = safeRows(liveTail, width)
+  const committedView = inlineView(fullscreen, committedLines, width)
+  const liveTailView = inlineView(fullscreen, liveTail, width)
   const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
   const activityView = safeRows(activity, width)
   const inputRender = safeRows(inputView, width)

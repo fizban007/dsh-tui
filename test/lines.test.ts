@@ -1377,8 +1377,9 @@ describe('terminal sanitization and cell width (Wave B1)', () => {
     expect(sanitizeTerminalText('a\x1b_private\x1b\\b')).toBe('ab')
     // A stray two-byte escape and a lone ESC are removed; tabs become two spaces.
     expect(sanitizeTerminalText('\x1bMtab\there\x1b')).toBe('tab  here')
-    // C0/C1 controls go, but line structure (`\n`) is the wrapping layer's business.
-    expect(sanitizeTerminalText('a\rb\x07c\x9bd\ne')).toBe('abcd\ne')
+    // C0/C1 controls go, and a carriage return is a line break (a lone `\r` becomes `\n`
+    // instead of gluing two words together); `\n` itself is the wrapping layer's business.
+    expect(sanitizeTerminalText('a\rb\x07c\x9bd\ne')).toBe('a\nbcd\ne')
   })
 
   it('sanitizeRow keeps one terminal-safe row within the width and preserves styling', () => {

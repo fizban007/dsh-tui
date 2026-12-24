@@ -19,7 +19,7 @@
 import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
 import { highlightCodeBlock } from './highlight.js'
 import {
-  cellWidth, fitText, mergeSpans, plain, sanitizeTerminalText, wrapParagraphs, type RenderedLine, type Span,
+  cellWidth, fitText, mergeSpans, plain, stripTerminalControls, wrapParagraphs, type RenderedLine, type Span,
 } from './text.js'
 
 // ---- marked: one configured instance, plus the CJK-adjacent strong emphasis fix ------------- //
@@ -129,27 +129,16 @@ const NAMED_ENTITIES: Record<string, string> = {
 }
 
 /**
- * Shield a control-character numeric reference from `marked`: the lexer decodes
- * `&#x1b;` / `&#27;` / `&#x9b;` into a live control byte of its own before our decoder
- * ever sees it, so escaping the `&` keeps the reference literal text instead of handing
- * the terminal an ESC. Non-control references pass through untouched.
- */
-function shieldControlReferences(source: string): string {
-  if (!source.includes('&')) return source
-  return source.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+);/g, (whole, body: string) => {
-    const hex = body[1] === 'x' || body[1] === 'X'
-    const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10)
-    if (!Number.isFinite(code)) return whole
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return `&amp;${body};`
-    return whole
-  })
-}
-
-/**
  * Decode the character references `marked` (or a model writing literal HTML) leaves in text:
  * `&amp; &lt; &gt; &quot; &#39;` and the numeric forms. Terminal text must never show
  * `&lt;` where the model wrote `<`, or `&amp;&amp;` where it wrote `&&`. Unknown names are
  * left alone rather than mangled.
+ *
+ * This is applied to the **raw** source of a text token (`token.raw`), never to the
+ * `token.text` marked already decoded: marked turns a numeric reference such as `&#10;` or
+ * `&#x1b;` into the live character while lexing, so reading `text` would hand a real newline
+ * (or an ESC) to the terminal from text the model only wrote. Decoding `raw` keeps a
+ * control-character reference literal (the rule below) and a plain one (`&#65;`) decoded.
  */
 function decodeEntities(text: string): string {
   if (!text.includes('&')) return text
@@ -196,9 +185,10 @@ function inlineToken(src: string): readonly Token[] {
 
 /** Render a fragment of inline markdown to styled spans. */
 export function inlineSpans(line: string): Span[] {
-  // Sanitize before the lexer: a terminal escape or a tab in the source would otherwise be
-  // split across spans (and a tab would widen a cell the width math never counted).
-  return tokensToSpans(inlineToken(shieldControlReferences(sanitizeTerminalText(line))))
+  // Strip terminal escapes before the lexer: an escape sequence split across spans would
+  // come out as `]8;;url` junk that still reads as text. A tab stays a tab here — the
+  // wrapping layer (`wrapSpans`/`wrapParagraphs`) expands it before measuring a cell.
+  return tokensToSpans(inlineToken(stripTerminalControls(line)))
 }
 
 /**
@@ -277,7 +267,11 @@ function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle 
       case 'text': {
         const text = token as Tokens.Text
         if (Array.isArray(text.tokens) && text.tokens.length > 0) out.push(...tokensToSpans(text.tokens, style))
-        else out.push({ text: decodeEntities(text.text ?? ''), ...style })
+        // `raw`, not `text`: marked already turned a numeric reference (`&#10;`, `&#x1b;`)
+        // into the live character in `text`, and `decodeEntities` must see the reference to
+        // keep a control one literal. Every other inline construct is its own token, so the
+        // raw text of a text token is exactly the source the model wrote.
+        else out.push({ text: decodeEntities(text.raw ?? text.text ?? ''), ...style })
         break
       }
       default: {
@@ -828,8 +822,11 @@ export function markdownLines(text: string, width: number, options: MarkdownOpti
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
   // Terminal-safe before the lexer runs: an escape sequence stripped afterwards could have
   // been split across two spans (an OSC 8 link becomes `]8;;url` junk that still reads as
-  // text), and a tab would occupy cells the width math never counted.
-  const source = shieldControlReferences(sanitizeTerminalText(text)).replace(/\r\n?/g, '\n')
+  // text). A lone `\r` becomes a line break here too. Tabs are deliberately kept verbatim
+  // for the lexer: CommonMark reads a leading `\t` as a four-column indent (an indented code
+  // block, a nested list), so expanding them first would change the parse. They are
+  // expanded once the spans are rendered, in the wrapping layer that measures cells.
+  const source = stripTerminalControls(text)
   if (source.trim().length === 0) return []
   if (looksPlain(source)) {
     // Plain prose still honours a hard break's two trailing spaces: they are markup, not text
@@ -907,7 +904,9 @@ export function splitStreamingMarkdown(source: string): { prefix: string; tail: 
  * single-shot render would have put between the two blocks put back in.
  */
 export function streamingMarkdownLines(text: string, width: number): RenderedLine[] {
-  const source = shieldControlReferences(sanitizeTerminalText(text)).replace(/\r\n?/g, '\n')
+  // Same pre-lex strip as `markdownLines`: escapes gone, lone `\r` broken, tabs verbatim for
+  // the block parser (they are expanded when the spans wrap).
+  const source = stripTerminalControls(text)
   if (source.trim().length === 0) return []
   const { prefix, tail } = splitStreamingMarkdown(source)
   const rows: RenderedLine[] = []

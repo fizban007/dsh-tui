@@ -8,7 +8,7 @@ import type { LogContext, ProfileExtension, ToolEntry } from '../profiles/types.
 import { markdownLines, streamingMarkdownLines } from './markdown.js'
 
 import {
-  cellWidth, clampRow, decorOf, duration, fitText, gutter, kfmt, mergeSpans, padText, pastTense, plain,
+  cellWidth, clampRow, decorOf, duration, fitText, graphemeWidth, gutter, kfmt, mergeSpans, padText, pastTense, plain,
   reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
 } from './text.js'
 import type { ClickTarget, FoldOverrides, RenderedLine, Span } from './text.js'
@@ -17,8 +17,8 @@ import type { ClickTarget, FoldOverrides, RenderedLine, Span } from './text.js'
 // measurement, wrapping and sanitization). Re-exported here so every existing importer of
 // this module keeps working untouched.
 export {
-  cellWidth, clampRow, decorOf, duration, fitText, gutter, kfmt, mergeSpans, padText, pastTense, plain,
-  reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
+  cellWidth, clampRow, decorOf, duration, fitText, graphemeWidth, gutter, kfmt, mergeSpans, padText, pastTense, plain,
+  reasoningTitle, sanitizeRow, sanitizeRowCached, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from './text.js'
 /**

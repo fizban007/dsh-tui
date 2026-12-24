@@ -2,7 +2,7 @@
 import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
 import type { FileCandidate } from '../core/files.js'
 import {
-  cellWidth, clampRow, duration, fitText, kfmt, padText, plain, reasoningTitle, wrapParagraphs,
+  cellWidth, clampRow, duration, fitText, kfmt, mergeSpans, padText, plain, reasoningTitle, wrapParagraphs, wrapSpans,
   type RenderedLine, type Span,
 } from './text.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
@@ -401,7 +401,52 @@ export function fileMenuLines(
   return out
 }
 
-/** The `?` overlay: shortcuts in as many columns as fit, paged when taller than the footer allows. */
+/**
+ * One shortcut wrapped to the terminal width under a two-cell indent.
+ *
+ * The aligned columns of the grid are rejected when even a single column does not fit (a
+ * narrow terminal): `sanitizeRow` would cut the description off at the gate and the user
+ * would lose the text the grid exists to show. Wrapping keeps the key and its whole
+ * description, and the continuation rows stay under the same indent.
+ */
+function narrowShortcutLines(key: string, what: string, width: number): RenderedLine[] {
+  const indent = '  '
+  const indentWidth = cellWidth(indent)
+  const bodyWidth = Math.max(4, width - indentWidth)
+  // Words, not characters: the key is one accented run, the description arrives as dim
+  // words each carrying its own leading space, so a wrap lands between words when it can.
+  const words: Span[] = [
+    { text: key, color: 'accent' },
+    ...what.split(' ').filter(word => word.length > 0).map((word): Span => ({ text: ` ${word}`, dim: true })),
+  ]
+  const rows: Span[][] = [[]]
+  let used = 0
+  const push = (span: Span): void => { rows[rows.length - 1]!.push(span); used += cellWidth(span.text) }
+  for (const word of words) {
+    const w = cellWidth(word.text)
+    if (used + w <= bodyWidth) { push(word); continue }
+    if (used > 0) { rows.push([]); used = 0 }
+    if (w <= bodyWidth) { push({ ...word, text: word.text.trimStart() }); continue }
+    // A single word wider than the row is broken across rows (never dropped).
+    for (const line of wrapSpans([{ ...word, text: word.text.trimStart() }], bodyWidth)) {
+      if (used > 0) { rows.push([]); used = 0 }
+      for (const span of line.spans) push(span)
+    }
+  }
+  return rows
+    .filter(row => row.length > 0)
+    .map((row, index) => ({
+      spans: mergeSpans([{ text: indent }, ...row]),
+      decor: indentWidth,
+      ...(index > 0 ? { softWrap: true } : {}),
+    }))
+}
+
+/**
+ * The `?` overlay: shortcuts in as many columns as fit, paged when taller than the footer
+ * allows. When a single aligned column is wider than the terminal the grid falls back to
+ * one wrapped block per shortcut, so every row fits the width and no description is cut.
+ */
 export function helpGridLines(
   p: Palette,
   width: number,
@@ -412,28 +457,46 @@ export function helpGridLines(
 ): { lines: RenderedLine[]; page: number; pages: number } {
   const keyW = Math.max(...shortcuts.map(([key]) => cellWidth(key))) + 1
   const whatW = Math.max(...shortcuts.map(([, what]) => cellWidth(what))) + 1
-  const cols = Math.max(1, Math.min(3, Math.floor((width - 1) / (2 + keyW + whatW))))
-  const rowCount = Math.ceil(shortcuts.length / cols)
-  const grid: Span[][] = []
-  for (let r = 0; r < rowCount; r++) {
-    const spans: Span[] = []
-    for (let c = 0; c < cols; c++) {
-      const entry = shortcuts[c * rowCount + r]
-      if (entry === undefined) continue
-      spans.push({ text: `  ${padText(entry[0], keyW)}`, color: 'accent' })
-      spans.push({ text: padText(entry[1], whatW), dim: true })
+  const colW = 2 + keyW + whatW
+  // One column of the grid cannot fit: align-and-pad would overflow, so wrap instead.
+  const grid: RenderedLine[][] = []
+  if (colW > width) {
+    for (const [key, what] of shortcuts) grid.push(narrowShortcutLines(key, what, width))
+  } else {
+    const cols = Math.max(1, Math.min(3, Math.floor((width - 1) / colW)))
+    const rowCount = Math.ceil(shortcuts.length / cols)
+    for (let r = 0; r < rowCount; r++) {
+      const spans: Span[] = []
+      for (let c = 0; c < cols; c++) {
+        const entry = shortcuts[c * rowCount + r]
+        if (entry === undefined) continue
+        spans.push({ text: `  ${padText(entry[0], keyW)}`, color: 'accent' })
+        spans.push({ text: padText(entry[1], whatW), dim: true })
+      }
+      grid.push([{ spans }])
     }
-    grid.push(spans)
   }
   const available = Math.max(2, rows - 5 - (busy ? 2 : 0))
-  const paged = grid.length > available
-  const count = paged ? available - 1 : available
-  const pages = Math.max(1, Math.ceil(grid.length / count))
-  const current = Math.min(Math.max(0, page), pages - 1)
-  const shown = grid.slice(current * count, (current + 1) * count)
-  const out: RenderedLine[] = shown.map(spans => ({ spans }))
-  if (paged) out.push({ spans: [{ text: ` ${current + 1}/${pages} · ↑↓ more · esc close`, dim: true }] })
-  return { lines: out, page: current, pages }
+  const totalLines = grid.reduce((sum, block) => sum + block.length, 0)
+  const paged = totalLines > available
+  const count = Math.max(1, paged ? available - 1 : available)
+  // Pack whole blocks into pages: a wrapped shortcut never straddles a page break.
+  const pageLines: RenderedLine[][] = []
+  let current: RenderedLine[] = []
+  for (const block of grid) {
+    if (current.length > 0 && current.length + block.length > count) {
+      pageLines.push(current)
+      current = []
+    }
+    current.push(...block)
+  }
+  if (current.length > 0) pageLines.push(current)
+  if (pageLines.length === 0) pageLines.push([])
+  const pages = pageLines.length
+  const at = Math.min(Math.max(0, page), pages - 1)
+  const out = [...pageLines[at]!]
+  if (paged) out.push({ spans: [{ text: fitText(` ${at + 1}/${pages} · ↑↓ more · esc close`, width), dim: true }] })
+  return { lines: out, page: at, pages }
 }
 
 export interface PickerRow { label: string; detail?: string; value: string }

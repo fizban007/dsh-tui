@@ -183,6 +183,28 @@ describe('shortcut grid (freehand _help)', () => {
     // Without a profile the grid is the core one.
     expect(profileShortcuts()).toEqual(SHORTCUTS)
   })
+  it('wraps to one column at a narrow width so every row fits and keeps its whole description', () => {
+    // One aligned column (`  ` + the widest key + the widest description) is 29 cells, so a
+    // 24-cell terminal cannot hold it: the padded grid used to emit 29-cell rows that
+    // `sanitizeRow` cut off at the gate, losing the description. The grid wraps instead.
+    const width = 24
+    const first = helpGridLines(p, width, 12, 0, false)
+    expect(first.pages).toBeGreaterThan(1)
+    const rows: string[] = []
+    for (let page = 0; page < first.pages; page += 1) {
+      const grid = helpGridLines(p, width, 12, page, false)
+      expect(grid.page).toBe(page)
+      const lines = text(grid.lines)
+      for (const line of lines) expect(cellWidth(line), `${JSON.stringify(line)} fits ${width}`).toBeLessThanOrEqual(width)
+      rows.push(...lines)
+    }
+    // Wrapped, not truncated: rows break between words, so removing the two-cell indent and
+    // joining the rows with a space still holds each shortcut's key and its whole description.
+    const body = rows.map(row => row.slice(2).trim()).join(' ')
+    for (const [key, what] of SHORTCUTS) {
+      expect(body, `${key} keeps its description`).toContain(`${key} ${what}`)
+    }
+  })
 })
 
 describe('picker (freehand picker_body)', () => {

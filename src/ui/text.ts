@@ -65,75 +65,134 @@ const ANSI_OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
 const ANSI_STRING = /\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07)/g
 const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 const ANSI_TWO_BYTE = /\x1b[@-Z\\-_]/g
-/** C0/C1 controls that survive the sequence strips: everything except `\n` (line structure). */
+/** C0/C1 controls that survive the sequence strips: everything except `\n` and `\t`. */
 const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g
+/** Any control byte: a string with none of them is already terminal-safe (fast path). */
+const ANY_CONTROL = /[\x00-\x1f\x7f-\x9f]/
+/** A carriage return: `\r\n` and a lone `\r` are both line breaks. */
+const CARRIAGE_RETURN = /\r\n?/g
 
 /**
- * Plain terminal-safe text: CSI, OSC, DCS/APC/PM/SOS and stray two-byte escapes are removed,
- * tabs expand to two spaces (a tab would jump to the next 8-cell stop and overflow a row),
- * and the remaining C0/C1 controls are dropped. `\n` is kept — line structure belongs to the
- * wrapping layer, which splits on it.
+ * Terminal-unsafe text with its control bytes removed: CSI, OSC, DCS/APC/PM/SOS and stray
+ * two-byte escapes go, `\r\n` and a lone `\r` both become a line break (`\n`) — a CR is a
+ * line break in tool output and prompts, not a character to glue two words together with —
+ * and the remaining C0/C1 controls are dropped.
+ *
+ * `\t` and `\n` are kept: a tab is the wrapping layer's to expand (a tab-indented code block
+ * stays a block until it is rendered), and line structure belongs to whoever splits the text.
  */
-export function sanitizeTerminalText(text: string): string {
-  if (text.length === 0) return text
+export function stripTerminalControls(text: string): string {
+  if (text.length === 0 || !ANY_CONTROL.test(text)) return text
   return text
     .replace(ANSI_OSC, '')
     .replace(ANSI_STRING, '')
     .replace(ANSI_CSI, '')
     .replace(ANSI_TWO_BYTE, '')
-    .replace(/\t/g, '  ')
+    .replace(CARRIAGE_RETURN, '\n')
     .replace(CONTROL_CHARS, '')
 }
 
-// ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
+/**
+ * Plain terminal-safe text: `stripTerminalControls` plus tabs expanded to two spaces (a tab
+ * would jump to the next 8-cell stop and overflow a row). `\n` is kept — line structure
+ * belongs to the wrapping layer, which splits on it.
+ */
+export function sanitizeTerminalText(text: string): string {
+  const stripped = stripTerminalControls(text)
+  return stripped.includes('\t') ? stripped.replace(/\t/g, '  ') : stripped
+}
+
+// ---- text measurement (terminal cells; grapheme clusters, matching Ink's string-width) --------------------------- //
 const COMBINING_MARK = /\p{Mark}/u
-/** Code points a terminal draws as an emoji glyph (✅ ❌ ⚡ ⭐ …), two cells wide. */
+/** Code points a terminal draws as an emoji glyph by default (✅ ❌ ⚡ ⭐ …), two cells wide. */
 const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u
+/** A keycap sequence: its base digit/symbol, an optional VS16, and U+20E3. */
+const KEYCAP_SEQUENCE = /[0-9#*]\uFE0F?\u20E3/
+/** A regional-indicator pair — a flag (`🇺🇸`). */
+const REGIONAL_INDICATOR_PAIR = /[\u{1F1E6}-\u{1F1FF}]{2}/u
+const VARIATION_SELECTOR_TEXT = '\uFE0E'
+const VARIATION_SELECTOR_EMOJI = '\uFE0F'
+const ZERO_WIDTH_JOINER = '\u200D'
+/** Printable ASCII (0x20–0x7E): one cell per character, no segmenter or glyph table needed. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
+/** Grapheme clusters: the same segmentation Ink's `string-width` uses to measure a terminal row. */
+const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' })
 
 /**
- * Terminal cells one code point occupies: 0 for combining marks, zero-width joiners/spaces,
- * variation selectors and controls (they attach to the glyph before them instead of taking
- * a cell of their own); 2 for CJK/fullwidth and the emoji a terminal draws double-width
- * (✅ ❌ ⚡ ⭐ …, plus ⚠ which is text-default but rendered wide); 1 otherwise.
- *
- * `\p{Emoji_Presentation}` is the exact set of code points that are emoji by default, so
- * box drawing, arrows and the checklist glyphs (`☐ ☑ ✓`) stay one cell — only the symbols a
- * terminal actually widens are counted as two.
+ * Whether one code point takes no cell of its own: controls, zero-width spaces/joiners,
+ * variation selectors and combining marks (they attach to the glyph before them).
  */
-function charWidth(ch: string): number {
-  const code = ch.codePointAt(0) ?? 0
-  if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return 0
-  if (code === 0x200b || (code >= 0x200c && code <= 0x200f) || code === 0x2060 || code === 0xfeff) return 0
-  if ((code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef)) return 0
-  if (code >= 0x300 && COMBINING_MARK.test(ch)) return 0
-  if (code >= 0x231a && EMOJI_PRESENTATION.test(ch)) return 2
-  if (code === 0x26a0) return 2
-  if (code >= 0x1100 && (
+function isZeroWidthCodePoint(code: number, ch: string): boolean {
+  if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
+  if (code === 0x200b || (code >= 0x200c && code <= 0x200f) || code === 0x2060 || code === 0xfeff) return true
+  if ((code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef)) return true
+  if (code >= 0x300 && COMBINING_MARK.test(ch)) return true
+  return false
+}
+
+/** Whether a base code point is East Asian Wide / Fullwidth (CJK, Hangul, fullwidth forms). */
+function isWideCodePoint(code: number): boolean {
+  return code >= 0x1100 && (
     code <= 0x115f || code === 0x2329 || code === 0x232a ||
     (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
     (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) ||
     (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
     (code >= 0x1f000 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)
-  )) return 2
-  return 1
+  )
+}
+
+/**
+ * Terminal cells one **grapheme cluster** occupies, matching Ink's `string-width` (which is
+ * what actually decides whether a row overflows):
+ *
+ * - a cluster with no visible code point (controls, lone combining marks) is 0;
+ * - a keycap (`1️⃣`, `#️⃣`), a regional-indicator flag (`🇺🇸`), or a cluster carrying VS16
+ *   (`❤️` `✔️` `☀️` `▶️`), a ZWJ (`👨‍👩‍👧‍👦`), or an emoji-by-default base (`👍🏽`) is 2;
+ * - a cluster carrying VS15 (text presentation) is 1;
+ * - otherwise the base code point decides: East Asian Wide / Fullwidth is 2, anything else
+ *   (including a bare `⚠`, which has no emoji presentation by default) is 1.
+ */
+export function graphemeWidth(segment: string): number {
+  if (segment.length === 0) return 0
+  let baseCode = -1
+  for (const ch of segment) {
+    const code = ch.codePointAt(0) ?? 0
+    if (isZeroWidthCodePoint(code, ch)) continue
+    baseCode = code
+    break
+  }
+  if (baseCode === -1) return 0
+  if (KEYCAP_SEQUENCE.test(segment)) return 2
+  if (REGIONAL_INDICATOR_PAIR.test(segment)) return 2
+  if (segment.includes(VARIATION_SELECTOR_TEXT)) return 1
+  if (segment.includes(VARIATION_SELECTOR_EMOJI) || segment.includes(ZERO_WIDTH_JOINER) || EMOJI_PRESENTATION.test(segment)) return 2
+  return isWideCodePoint(baseCode) ? 2 : 1
 }
 
 export function cellWidth(text: string): number {
+  if (text.length === 0) return 0
+  if (PRINTABLE_ASCII.test(text)) return text.length
   let width = 0
-  for (const ch of text) width += charWidth(ch)
+  for (const { segment } of graphemeSegmenter.segment(text)) width += graphemeWidth(segment)
   return width
 }
 
 export function fitText(text: string, width: number): string {
-  if (cellWidth(text) <= width) return text
+  // Sanitize before measuring: a label that arrived with ANSI codes, tabs or a carriage
+  // return has to be measured by what will actually be printed. A newline is a row break,
+  // never part of a single-line fit, so it becomes a space here.
+  const clean = sanitizeTerminalText(text).replace(/\n/g, ' ')
+  if (cellWidth(clean) <= width) return clean
+  if (PRINTABLE_ASCII.test(clean)) return `${clean.slice(0, Math.max(0, width - 1))}…`
   let out = ''
   let used = 0
-  for (const ch of text) {
-    const w = charWidth(ch)
-    // Zero-width code points ride along with their base glyph: a combining mark or a
-    // variation selector must not be dropped because the base filled the last cell.
+  for (const { segment } of graphemeSegmenter.segment(clean)) {
+    const w = graphemeWidth(segment)
+    // Zero-width clusters ride along with their base glyph: a combining mark or a variation
+    // selector must not be dropped because the base filled the last cell. A cluster is
+    // never split, so a flag or an emoji is either kept whole or dropped whole.
     if (w > 0 && used + w > width - 1) break
-    out += ch
+    out += segment
     used += w
   }
   return out + '…'
@@ -159,18 +218,35 @@ export function mergeSpans(spans: Span[]): Span[] {
   return out
 }
 
-/** Wrap styled spans to at most `width` cells. */
+/** Wrap styled spans to at most `width` cells, one grapheme cluster at a time. */
 export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
   const w = Math.max(4, width)
   const lines: Span[][] = [[]]
   let used = 0
   for (const span of spans) {
-    for (const ch of span.text) {
-      const cw = charWidth(ch)
-      // A zero-width code point (combining mark, variation selector, ZWJ) belongs to the
-      // glyph before it: wrapping there would put the accent on the next row by itself.
+    // Sanitize (strip terminal codes, expand tabs to two cells, a lone `\r` → newline)
+    // BEFORE measuring: a tab that measured 0 cells used to wrap as if it were not there,
+    // and the gate then expanded it to two cells and truncated the tail of the row. A
+    // newline that survived is a row break, and `wrapSpans` wraps one logical line, so it
+    // becomes a space — `wrapParagraphs` is the one that splits lines.
+    const text = sanitizeTerminalText(span.text).replace(/\n/g, ' ')
+    if (text.length === 0) continue
+    // Printable ASCII wraps one character per cell, with no segmentation.
+    if (PRINTABLE_ASCII.test(text)) {
+      for (const ch of text) {
+        if (used + 1 > w && used > 0) { lines.push([]); used = 0 }
+        lines[lines.length - 1]!.push({ ...span, text: ch })
+        used += 1
+      }
+      continue
+    }
+    for (const { segment } of graphemeSegmenter.segment(text)) {
+      const cw = graphemeWidth(segment)
+      // A zero-width cluster (a lone combining mark) belongs to the glyph before it:
+      // wrapping there would put the accent on the next row by itself. A cluster is never
+      // split, so a flag, keycap or ZWJ emoji is either kept whole or broken before it.
       if (cw > 0 && used + cw > w && used > 0) { lines.push([]); used = 0 }
-      lines[lines.length - 1]!.push({ ...span, text: ch })
+      lines[lines.length - 1]!.push({ ...span, text: segment })
       used += cw
     }
   }
@@ -184,7 +260,10 @@ export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
   let current: Span[] = []
   const flush = (): void => { out.push(...wrapSpans(current, width)); current = [] }
   for (const span of spans) {
-    const parts = span.text.split('\n')
+    // Sanitize BEFORE splitting on `\n`: a carriage return (`\r\n` or a lone `\r`) is a line
+    // break, tabs expand to their two printed cells so they wrap like the text they render,
+    // and terminal control sequences are gone before anything is measured.
+    const parts = sanitizeTerminalText(span.text).split('\n')
     parts.forEach((part, index) => {
       if (index > 0) flush()
       if (part.length > 0) current.push({ ...span, text: part })
@@ -221,6 +300,9 @@ export function clampRow(spans: Span[], width: number): Span[] {
  */
 export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
   const limit = Math.max(1, Math.floor(width))
+  // Fast path: a row of printable ASCII only, already inside the width, with nothing for
+  // the gate to do — return it untouched instead of rebuilding its spans every frame.
+  if (rowNeedsNoSanitizing(row, limit)) return row
   const spans: Span[] = []
   let used = 0
   let truncated = false
@@ -228,11 +310,27 @@ export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
     const text = sanitizeTerminalText(span.text).replace(/[\r\n]/g, ' ')
     if (text.length === 0) continue
     let kept = ''
-    for (const ch of text) {
-      const cw = charWidth(ch)
-      if (cw > 0 && used + cw > limit) { truncated = true; break }
-      kept += ch
-      used += cw
+    // Printable ASCII is one cell per character: no segmentation needed, and Ink measures it
+    // the same way (`string-width` fast path).
+    if (PRINTABLE_ASCII.test(text)) {
+      const room = limit - used
+      if (text.length <= room) {
+        kept = text
+        used += text.length
+      } else {
+        kept = room > 0 ? text.slice(0, room) : ''
+        used = limit
+        truncated = true
+      }
+    } else {
+      // Truncate a cluster at a time: a row never splits a flag, keycap or ZWJ emoji in half
+      // (Ink would then measure the halves as two wider glyphs and overflow the row).
+      for (const { segment } of graphemeSegmenter.segment(text)) {
+        const cw = graphemeWidth(segment)
+        if (cw > 0 && used + cw > limit) { truncated = true; break }
+        kept += segment
+        used += cw
+      }
     }
     if (kept.length > 0) spans.push({ ...span, text: kept })
     if (truncated) break
@@ -244,6 +342,40 @@ export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
     spans: merged,
     ...(decor === undefined ? {} : { decor }),
   }
+}
+
+/**
+ * Whether `sanitizeRow` has nothing to do to a row: every span is non-empty printable ASCII
+ * (one cell per character, so no segmentation or control scrub is needed), the row fits in
+ * `limit` cells, and its decoration does not exceed what survived.
+ */
+function rowNeedsNoSanitizing(row: RenderedLine, limit: number): boolean {
+  let used = 0
+  for (const span of row.spans) {
+    if (span.text.length === 0 || !PRINTABLE_ASCII.test(span.text)) return false
+    used += span.text.length
+    if (used > limit) return false
+  }
+  return row.decor === undefined || row.decor <= used
+}
+
+/**
+ * Per-row memo for the paint gate. `LogRenderCache` hands the very same `RenderedLine`
+ * objects back on every frame, so an unchanged row at an unchanged width is an identity hit
+ * (one `WeakMap` lookup) instead of a re-sanitize — a 17k-row transcript then costs nothing
+ * per 50 ms tick while nothing changed. The row object is the key, so it is collected with
+ * the render that produced it.
+ */
+const sanitizedRowCache = new WeakMap<RenderedLine, { width: number; row: RenderedLine }>()
+
+/** `sanitizeRow` memoised per row object and width (see {@link sanitizedRowCache}). */
+export function sanitizeRowCached(row: RenderedLine, width: number): RenderedLine {
+  const limit = Math.max(1, Math.floor(width))
+  const hit = sanitizedRowCache.get(row)
+  if (hit !== undefined && hit.width === limit) return hit.row
+  const result = sanitizeRow(row, limit)
+  sanitizedRowCache.set(row, { width: limit, row: result })
+  return result
 }
 
 /** Body beside *mark* on its first line and *rest* on the others (freehand's gutter); body wraps inside. */

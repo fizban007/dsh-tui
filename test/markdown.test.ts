@@ -570,6 +570,66 @@ describe('entities and code spans (Wave B1)', () => {
     // Outside a code span the same references still decode.
     expect(joined(inlineSpans('&lt;div&gt;'))).toBe('<div>')
   })
+
+  it('keeps character references inside fenced code and inline code verbatim', () => {
+    // Entity shielding is no longer applied to the raw source before lexing, so a fence's
+    // content reaches the renderer exactly as the model wrote it.
+    const fenced = markdownLines('```\n<p>a&#10;b</p>\n```', 60)
+    const fencedText = textOf(fenced).join('\n')
+    expect(fencedText).toContain('<p>a&#10;b</p>')
+    expect(fencedText).not.toContain('&amp;#10;')
+    expectRowsFit(fenced, 60)
+
+    // The same inside a code span, inline and inside a paragraph.
+    expect(joined(inlineSpans('`&#9;`'))).toBe('&#9;')
+    expect(joined(inlineSpans('`<p>a&#10;b</p>`'))).toBe('<p>a&#10;b</p>')
+    const prose = textOf(markdownLines('see `<p>a&#10;b</p>` here', 60)).join('\n')
+    expect(prose).toContain('<p>a&#10;b</p>')
+    expect(prose).not.toContain('&amp;#10;')
+
+    // A plain (non-control) reference in prose still decodes.
+    expect(joined(inlineSpans('a &#x2014; b'))).toBe('a — b')
+  })
+
+  it('keeps control-character references literal in every inline and block context', () => {
+    // `decodeEntities` now runs over a text token's raw source, so marked never turns the
+    // reference into a live control byte first.
+    const cases: Array<[string, string]> = [
+      ['a&#x1b;b', '&#x1b;'],
+      ['# a&#x1b;b', '&#x1b;'],
+      ['- a&#x9b;b', '&#x9b;'],
+      ['> a&#27;b', '&#27;'],
+      ['**a&#x1b;b**', '&#x1b;'],
+      ['a&#0;b', '&#0;'],
+    ]
+    for (const [source, literal] of cases) {
+      for (const width of [24, 80]) {
+        const rows = markdownLines(source, width)
+        const text = textOf(rows).join('\n')
+        expect(text, `${source} keeps ${literal} literal`).toContain(literal)
+        expect(text.includes('\x1b') || text.includes('\x9b'), `${source} emits no control byte`).toBe(false)
+        expectRowsFit(rows, width)
+      }
+    }
+    // A link label is a text token too: the reference stays literal there as well.
+    expect(joined(inlineSpans('[a&#x1b;b](https://example.test)'))).toContain('a&#x1b;b')
+  })
+
+  it('parses tab-indented code blocks and nested lists like their space-indented forms', () => {
+    // Tabs are kept for the lexer (CommonMark reads a leading tab as a four-column indent);
+    // expanding them before lexing would turn these into ordinary paragraphs.
+    const tabbedCode = markdownLines('\tconst x = 1', 60)
+    const spacedCode = markdownLines('    const x = 1', 60)
+    expect(textOf(tabbedCode)).toEqual(textOf(spacedCode))
+    expect(textOf(tabbedCode).join('\n')).toContain('const x = 1')
+    expectRowsFit(tabbedCode, 60)
+
+    const tabbedList = markdownLines('1. a\n\t- nested', 60)
+    const spacedList = markdownLines('1. a\n   - nested', 60)
+    expect(textOf(tabbedList)).toEqual(textOf(spacedList))
+    expect(textOf(tabbedList).join('\n')).toContain('- nested')
+    expectRowsFit(tabbedList, 60)
+  })
 })
 
 describe('module wiring', () => {
