@@ -39,17 +39,34 @@ function conflictMarkers(_base, ours, theirs) {
   return `<<<<<<< ours\n${oursText}${lineEnding(oursText)}=======\n${theirsText}${lineEnding(theirsText)}>>>>>>> theirs\n`;
 }
 
+/** How many numbered suffixes to try before giving up on a candidate name. */
+const CANDIDATE_SUFFIX_LIMIT = 100;
+
 /**
  * Write one merge candidate beside the conflicted path (`<rel>.base`, `<rel>.theirs`)
- * so binary bytes survive the merge untouched. Returns the candidate's relative path.
+ * so binary bytes survive the merge untouched.
+ *
+ * A candidate never overwrites a file that is already there — an earlier merge's
+ * `logo.png.base`, or a real repository file of that name. The first free name wins
+ * (`<rel>.<suffix>`, then `<rel>.<suffix>.1`, `.2`, …); `wx` makes the creation
+ * exclusive, so a concurrent writer cannot be clobbered either. Returns the
+ * candidate's relative path, or `undefined` when nothing was written.
  */
 async function writeCandidate(repoRoot, rel, suffix, bytes) {
   if (bytes === undefined) return undefined;
-  const candidateRel = `${rel}.${suffix}`;
-  const dest = path.join(repoRoot, candidateRel);
-  await fs.mkdir(path.dirname(dest), { recursive: true });
-  await fs.writeFile(dest, bytes);
-  return candidateRel;
+  const first = `${rel}.${suffix}`;
+  await fs.mkdir(path.dirname(path.join(repoRoot, first)), { recursive: true });
+  for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
+    const candidateRel = attempt === 0 ? first : `${first}.${attempt}`;
+    const dest = path.join(repoRoot, candidateRel);
+    try {
+      await fs.writeFile(dest, bytes, { flag: 'wx' });
+      return candidateRel;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+  }
+  return undefined;
 }
 
 async function gitMergeFile(base, ours, theirs) {
@@ -96,7 +113,9 @@ async function writeRepoFile(dest, content, mode) {
  * merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
  * conflicts never touch the bytes in the repository — `ours` stays in place and
  * the base plus the incoming candidate are written beside it as `<rel>.base` and
- * `<rel>.theirs`, listed in `candidates` and in `modified_paths`.
+ * `<rel>.theirs`, listed in `candidates` and in `modified_paths`. Candidate names
+ * never overwrite an existing file: a taken name gets a numbered suffix
+ * (`<rel>.base.1`), and `candidates` carries the names actually written.
  */
 export async function mergeModifyWorkspaces(repoRoot, workspaces) {
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));

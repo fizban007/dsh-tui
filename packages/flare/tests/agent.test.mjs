@@ -409,6 +409,40 @@ test('binary merge conflicts keep both candidates and never write markers into t
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('merge candidates never overwrite an existing file', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-candidate-taken-'));
+  const base = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+  const ours = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0a, 0x0b, 0x0c]);
+  const theirs = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0e, 0x0f]);
+  await fs.writeFile(path.join(repo, 'logo.png'), base);
+  // A file the repository already has under the candidate name (an earlier merge's
+  // candidate, or real content) must survive untouched.
+  await fs.writeFile(path.join(repo, 'logo.png.base'), 'pre-existing\n');
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await fs.writeFile(path.join(first.upper, 'logo.png'), ours);
+  await fs.writeFile(path.join(second.upper, 'logo.png'), theirs);
+
+  const merged = await mergeModifyWorkspaces(repo, [first, second]);
+  assert.equal(merged.conflicts.length, 1);
+  const conflict = merged.conflicts[0];
+  assert.equal(conflict.kind, 'binary');
+  // The taken name is skipped; the next free one is reported as the candidate.
+  assert.deepEqual(conflict.candidates, ['logo.png.base.1', 'logo.png.theirs']);
+  assert.equal(await fs.readFile(path.join(repo, 'logo.png.base'), 'utf8'), 'pre-existing\n');
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png.base.1')), base);
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png.theirs')), theirs);
+  assert.deepEqual(await fs.readFile(path.join(repo, 'logo.png')), ours);
+  assert.deepEqual(
+    merged.modified_paths,
+    ['logo.png', 'logo.png.base.1', 'logo.png.theirs'],
+  );
+
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('identical binary changes from two siblings merge cleanly', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-binary-same-'));
   const base = Buffer.from([0x00, 0x01, 0x02]);

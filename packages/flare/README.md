@@ -120,7 +120,10 @@ thread registers only `scout`, `audit`, and `modify`:
   **binary** conflict (any side contains a NUL byte) never gets UTF-8 markers
   written into it — the sibling already in place (`ours`) stays untouched and the
   original bytes and the incoming candidate are preserved beside it as
-  `<path>.base` and `<path>.theirs`. Sibling edits that reach identical bytes are
+  `<path>.base` and `<path>.theirs`. A candidate name never overwrites a file that
+  is already there: a taken name gets a numbered suffix (`<path>.base.1`, `.2`, …,
+  created with an exclusive open) and `candidates` lists the names actually
+  written. Sibling edits that reach identical bytes are
   not conflicts at all. `mergeModifyWorkspaces` returns structured
   `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates }`), the last
   joiner's `modify` tool result carries a `Conflicts (N):` section and reports
