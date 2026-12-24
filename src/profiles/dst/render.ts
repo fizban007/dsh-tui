@@ -79,14 +79,14 @@ export function todoListLines(todos: readonly DstTodo[], width: number, indent =
   for (const todo of todos) {
     const mark = todoMark(todo.status)
     const body: Span = { text: todo.content, ...(todo.status === 'completed' ? { dim: true } : {}) }
-    for (const row of wrapParagraphs([body], room)) {
+    wrapParagraphs([body], room).forEach((row, rowIndex) => {
       const spans: Span[] = [
         ...(indent.length === 0 ? [] : [{ text: indent, color: 'rule' }]),
-        { text: mark.text, color: mark.color },
+        rowIndex === 0 ? { text: mark.text, color: mark.color } : { text: '  ' },
         ...row.spans,
       ]
       pushRow(out, spans, indentWidth + markWidth, width)
-    }
+    })
   }
   return out
 }
@@ -102,8 +102,8 @@ export function renderTodoResult(entry: ToolEntry, ctx: LogContext, open: boolea
   if (entry.call.name !== 'todo_write') return undefined
   // A failed write changed nothing: the core's own error card says more than a checklist.
   if (entry.result !== undefined && entry.result.status === 'error') return undefined
-  const fromState = dstState({ profileState: ctx.profileState }).todos
-  const todos = fromState.length > 0 ? fromState : todosFromCall(entry.call.args)
+  const fromCall = todosFromCall(entry.call.args)
+  const todos = fromCall.length > 0 ? fromCall : dstState({ profileState: ctx.profileState }).todos
   if (todos.length === 0) return undefined
   if (open) {
     return todoListLines(todos, ctx.width, INDENT).map(line => ({ ...line, click: target }))

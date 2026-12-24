@@ -701,7 +701,8 @@ describe('/todos command', () => {
     const todos: DstTodo[] = [{ content: 'a '.repeat(40).trim(), status: 'pending' }]
     const lines = todoListLines(todos, 60, ' │    ')
     expect(lines).toHaveLength(2)
-    for (const line of lines) expect(plain(line.spans).startsWith(' │    ○ ')).toBe(true)
+    expect(plain(lines[0]!.spans).startsWith(' │    ○ ')).toBe(true)
+    expect(plain(lines[1]!.spans).startsWith(' │      ')).toBe(true)
     expectRowsFit(lines, 60, 'todoListLines')
   })
 })
@@ -917,10 +918,10 @@ describe('tool result rendering (todo_write, exit_plan_mode)', () => {
     // Collapsed: one summary row.
     const folded = renderTodoResult(entry, logCtx(100, true, dst), false, target)!
     expect(rowTexts(folded)).toEqual([' │    1/3 done'])
-    // A call whose event has not folded yet falls back to the call's own arguments.
+    // A call with its own todos keeps its snapshot even when a later turn updates state.
     const fromArgs = renderTodoResult(
       entryFor('todo_write', { todos: [{ content: 'from args', status: 'pending' }] }, 'ok'),
-      logCtx(100, true),
+      logCtx(100, true, dst),
       true,
       target,
     )!
@@ -981,7 +982,7 @@ describe('dst rendering keeps the fullscreen row invariant', () => {
       },
       {
         id: 3, kind: 'tool-call', callId: 'todo-1', name: 'todo_write', startedAt: 0,
-        args: JSON.stringify({ todos: [{ content: 'x', status: 'pending' }] }),
+        args: JSON.stringify({ todos: dstStateForTranscript().todos }),
       },
       { id: 4, kind: 'tool-result', callId: 'todo-1', name: 'todo_write', status: 'ok', output: 'ok', durationMs: 10 },
       {
