@@ -22,7 +22,6 @@ const ROLE = {
   tool: 'ROLE_TOOL',
 };
 
-const MAX_ROUNDS = 128;
 const MAX_PREMATURE_FINISH_RETRIES = 2;
 const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
@@ -504,11 +503,16 @@ export async function runWorker({
   sessionId,
   authorizer,
   onProgress,
-  maxRounds = MAX_ROUNDS,
+  maxRounds,
 }) {
-  // The round budget, as a positive integer: tests pass a small value to exercise the
-  // round-limit path without mocking MAX_ROUNDS rounds of the continuation protocol.
-  const roundLimit = Number.isFinite(maxRounds) && Number(maxRounds) >= 1 ? Math.trunc(Number(maxRounds)) : MAX_ROUNDS;
+  // No round cap by default: a worker runs for as long as its mission takes, and what
+  // stops a runaway is the loop guard (a repetition loop breaks twice then terminates,
+  // and the progress guard terminates identical calls and redundant reads), the output
+  // token limit, a model stop, or a user abort. Tests pass a small finite `maxRounds` to
+  // exercise the round-limit path without mocking hundreds of continuation rounds.
+  const roundLimit = Number.isFinite(maxRounds) && Number(maxRounds) >= 1
+    ? Math.trunc(Number(maxRounds))
+    : Number.POSITIVE_INFINITY;
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
   if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
@@ -616,6 +620,8 @@ export async function runWorker({
 
   try {
     emitProgress({ phase: 'start', round: 0 });
+    // `roundLimit` is `Infinity` unless a caller passed a finite budget, so the loop runs
+    // until the worker returns (every exit below is a `break` that sets `workerReturn`).
     for (let round = 0; round < roundLimit; round += 1) {
       if (signal?.aborted) {
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
@@ -955,9 +961,10 @@ export async function runWorker({
       deltaMessages = usedAppended ? [] : nextDeltas;
     }
     if (workerReturn === undefined) {
-      // The loop ran out of rounds; that is not a repetition loop — the loop guard
-      // (which reports its own `WorkerLoopDetected` above) never fired. Saying so keeps
-      // the failure summary honest about which limit was hit.
+      // Only an explicit finite `maxRounds` reaches this: with the default unbounded budget
+      // the loop leaves through a `break` that sets `workerReturn`. Running out of rounds is
+      // not a repetition loop — the loop guard (which reports its own `WorkerLoopDetected`
+      // above) never fired — so the summary names the limit that was actually hit.
       workerReturn = {
         success: false,
         summary: `worker reached ${roundLimit}-round limit without calling finish`,

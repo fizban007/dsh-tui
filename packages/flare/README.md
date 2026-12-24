@@ -192,8 +192,11 @@ thread registers only `scout`, `audit`, and `modify`:
   EACCES and aborted the whole apply), and any other `.git` path that cannot be
   written (`EACCES`/`EPERM`/`EEXIST`/`EROFS`) is skipped instead of failing the
   accepted change. A working-tree file that cannot be copied still throws.
-- Worker tool calls (up to 128 rounds) stay on their forked continuation,
-  passing tool results back as `ROLE_TOOL` deltas. The fork uses
+- Worker tool calls stay on their forked continuation, passing tool results
+  back as `ROLE_TOOL` deltas. There is no round cap: a worker runs until it
+  calls `finish`, the loop guard ends a repetition or no-progress loop, the
+  output token limit trips, or the user aborts (a test-only `maxRounds`
+  option supplies a finite budget). The fork uses
   `require_exact_prefix` on the first round when anchored to a parent
   transcript, matching flare-code. Temporary worker continuations are deleted
   after the worker completes.

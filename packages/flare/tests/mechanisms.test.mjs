@@ -919,3 +919,113 @@ test('worker round-limit exhaustion is reported as a round limit, not a repetiti
   assert.doesNotMatch(result, /repetition loop/);
   await fs.rm(repo, { recursive: true, force: true });
 });
+
+test('a worker with no maxRounds runs past the old 128-round cap until it calls finish', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-uncapped-'));
+  // One distinct file per round, so every read is fresh progress: the progress guard's
+  // repeated-call and redundant-read rules never fire, and only a round cap could stop
+  // the worker before it calls `finish`.
+  const files = Array.from({ length: 130 }, (_, index) => `f${index}.txt`);
+  for (const name of files) {
+    await fs.writeFile(path.join(repo, name), `${name} line one\n${name} line two\n`);
+  }
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      const index = starts.length;
+      starts.push(start);
+      const call = index < files.length
+        ? { name: 'read', arguments: JSON.stringify({ path: files[index] }) }
+        : { name: 'finish', arguments: JSON.stringify({ success: true, summary: 'read every file', pins: [] }) };
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-${index}`,
+          name: call.name,
+          arguments_delta: call.arguments,
+          completed: true,
+          arguments_json: call.arguments,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: false, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  // No `maxRounds`: the worker is uncapped, so round 131 (the `finish` call) is the end.
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read every file',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.equal(starts.length, files.length + 1);
+  assert.match(result, /^success: true\nSummary: read every file/);
+  assert.doesNotMatch(result, /round limit/);
+  assert.doesNotMatch(result, /repetition loop/);
+  assert.equal(progress.filter(event => event.phase === 'nudge').length, 0);
+  const rounds = progress.filter(event => event.phase === 'round');
+  assert.equal(rounds.length, files.length + 1);
+  assert.equal(rounds[rounds.length - 1]?.round, files.length + 1);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('without a maxRounds budget the loop guard is what stops a varying-free repetition loop', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-uncapped-loop-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'line 1\nline 2\n');
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      const index = starts.length;
+      starts.push(start);
+      const args = JSON.stringify({ path: 'a.txt' });
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-${index}`,
+          name: 'read',
+          arguments_delta: args,
+          completed: true,
+          arguments_json: args,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: false, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read the same file forever',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: () => {},
+  });
+  // Four identical one-call rounds in a row terminate via the progress guard, not a cap.
+  assert.equal(starts.length, 4);
+  assert.match(result, /^success: false\nSummary: worker repeated identical tool calls/);
+  assert.doesNotMatch(result, /round limit/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
