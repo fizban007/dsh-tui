@@ -52,6 +52,12 @@ export interface RenderedLine {
    * A row whose whole width is decoration (a bare ` │` spacer) contributes an empty line.
    */
   decor?: number
+  /**
+   * True when this row is a continuation of the row above: the same logical line, wrapped
+   * to the terminal width by `wrapSpans`, not a hard break. Copying across such a pair
+   * joins them back into one line instead of inserting a newline mid-sentence.
+   */
+  softWrap?: boolean
 }
 
 export interface FoldOverrides {
@@ -125,7 +131,9 @@ export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
       used += cw
     }
   }
-  return lines.map(line => ({ spans: mergeSpans(line) }))
+  // Every row after the first is a soft wrap of the same logical line: a copy that spans
+  // the break must join it back rather than turn the width into a newline.
+  return lines.map((line, index) => ({ spans: mergeSpans(line), ...(index > 0 ? { softWrap: true } : {}) }))
 }
 
 export function wrapParagraphs(spans: Span[], width: number): RenderedLine[] {
@@ -171,6 +179,8 @@ export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[])
   return wrapped.map((line, index) => ({
     spans: mergeSpans([...(index === 0 ? mark : restSpans).map(s => ({ ...s })), ...line.spans]),
     decor: index === 0 ? markWidth : restWidth,
+    // The gutter only changes the mark; a wrapped row is still the same logical line.
+    ...(line.softWrap === true ? { softWrap: true } : {}),
   }))
 }
 
@@ -776,7 +786,11 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
           for (const step of entry.progress.steps.slice(-3)) {
             const stepMark: Span[] = [{ text: ' │    ', color: 'rule' }]
             const rendered = wrapSpans([...stepMark, { text: `↳ ${step}`, dim: true }], width)
-            rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...stepMark, ...row.spans] }), decor: decorOf(stepMark) }))
+            rendered.forEach((row, i) => out.push({
+              ...(i === 0 ? row : { spans: [...stepMark, ...row.spans] }),
+              decor: decorOf(stepMark),
+              ...(row.softWrap === true ? { softWrap: true } : {}),
+            }))
           }
         }
         return
@@ -800,7 +814,11 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       const bodyMark: Span[] = [{ text: ' │    ', color: 'rule' }]
       for (const line of shown) {
         const rendered = wrapSpans([...bodyMark, { text: line, ...color }], width)
-        rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...bodyMark, ...row.spans] }), decor: decorOf(bodyMark) }))
+        rendered.forEach((row, i) => out.push({
+          ...(i === 0 ? row : { spans: [...bodyMark, ...row.spans] }),
+          decor: decorOf(bodyMark),
+          ...(row.softWrap === true ? { softWrap: true } : {}),
+        }))
       }
       if (!shell && result.diffs !== undefined) {
         for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
@@ -849,7 +867,11 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
     const tailMark: Span[] = [{ text: ' │      ', color: 'rule' }]
     for (const line of shown) {
       const rendered = wrapSpans([...tailMark, { text: line, dim: true }], width)
-      rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...tailMark, ...row.spans] }), decor: decorOf(tailMark) }))
+      rendered.forEach((row, i) => out.push({
+        ...(i === 0 ? row : { spans: [...tailMark, ...row.spans] }),
+        decor: decorOf(tailMark),
+        ...(row.softWrap === true ? { softWrap: true } : {}),
+      }))
     }
   }
   if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }], decor: cellWidth(' │    ') })
@@ -1141,7 +1163,11 @@ function renderLogItems(
           const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
           const used = cellWidth(plain(spans))
           if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
-          const rendered: RenderedLine = { spans: mergeSpans(spans), decor: decorOf(mark) }
+          const rendered: RenderedLine = {
+            spans: mergeSpans(spans),
+            decor: decorOf(mark),
+            ...(line.softWrap === true ? { softWrap: true } : {}),
+          }
           if (index === 0) {
             rendered.click = target
             rendered.clickCols = [0, 3]
@@ -1163,7 +1189,11 @@ function renderLogItems(
         const room = Math.max(10, w - markW)
         for (const line of item.lines) {
           for (const row of wrapSpans(line, room)) {
-            out.push({ spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]), decor: markW })
+            out.push({
+              spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]),
+              decor: markW,
+              ...(row.softWrap === true ? { softWrap: true } : {}),
+            })
           }
         }
         st.printed = true
@@ -1174,7 +1204,11 @@ function renderLogItems(
         const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
         const rest = [{ text: ' │  ', color: 'rule' }]
         markdownLines(item.text, w - 4).forEach((line, index) => {
-          out.push({ spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]), decor: decorOf(index === 0 ? mark : rest) })
+          out.push({
+            spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]),
+            decor: decorOf(index === 0 ? mark : rest),
+            ...(line.softWrap === true ? { softWrap: true } : {}),
+          })
         })
         st.inReply = true
         break
@@ -1476,7 +1510,11 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
   const out: RenderedLine[] = []
   wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
     const lead = index === 0 ? mark : rest
-    out.push({ spans: mergeSpans([...lead, ...line.spans]), decor: decorOf(lead) })
+    out.push({
+      spans: mergeSpans([...lead, ...line.spans]),
+      decor: decorOf(lead),
+      ...(line.softWrap === true ? { softWrap: true } : {}),
+    })
   })
   return out
 }

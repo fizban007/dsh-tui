@@ -43,11 +43,13 @@ function pushRow(
   decor: number,
   width: number,
   click?: ClickTarget,
+  softWrap = false,
 ): void {
   out.push({
     spans: rowOf(spans, width),
     decor: Math.max(0, Math.min(decor, width)),
     ...(click === undefined ? {} : { click }),
+    ...(softWrap ? { softWrap: true } : {}),
   })
 }
 
@@ -85,7 +87,7 @@ export function todoListLines(todos: readonly DstTodo[], width: number, indent =
         rowIndex === 0 ? { text: mark.text, color: mark.color } : { text: '  ' },
         ...row.spans,
       ]
-      pushRow(out, spans, indentWidth + markWidth, width)
+      pushRow(out, spans, indentWidth + markWidth, width, undefined, row.softWrap === true)
     })
   }
   return out
@@ -153,7 +155,7 @@ export function renderPlanExitResult(entry: ToolEntry, ctx: LogContext, open: bo
   const out: RenderedLine[] = []
   for (const line of shown) {
     const body = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
-    pushRow(out, [{ text: INDENT, color: 'rule' }, ...body], cellWidth(INDENT), ctx.width, target)
+    pushRow(out, [{ text: INDENT, color: 'rule' }, ...body], cellWidth(INDENT), ctx.width, target, line.softWrap === true)
   }
   return out
 }
@@ -261,7 +263,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
         : lines
       for (const line of shown) {
         const spans = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
-        push([{ text: INDENT, color: 'rule' }, ...spans], cellWidth(INDENT))
+        pushRow(out, [{ text: INDENT, color: 'rule' }, ...spans], cellWidth(INDENT), width, target, line.softWrap === true)
       }
     }
     if (result.diffs !== undefined) {

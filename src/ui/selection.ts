@@ -112,20 +112,40 @@ export function textInColumns(text: string, start: number, end: number): string 
 }
 
 /**
- * What a drag selects: rows joined with newlines, each trimmed at the end (pi's
- * getActiveSelectionText). A row's leading decoration (its gutter) is never copied, and a
- * row that is nothing but decoration — a bare ` │` spacer — contributes an empty line.
+ * What a drag selects: the rows joined the way they were written: hard breaks become
+ * newlines, each line trimmed at the end (pi's getActiveSelectionText), while a soft-wrapped
+ * continuation joins onto the row above with nothing between them — the break was only the
+ * terminal's width, so a copied URL or sentence comes out whole.
+ *
+ * A row's leading decoration (its gutter) is never copied, and a row that is nothing but
+ * decoration — a bare ` │` spacer — contributes an empty line.
  */
 export function selectionText(lines: RenderedLine[], selection: TextSelection): string | undefined {
   if (selection.start.row === selection.end.row && selection.start.col === selection.end.col) return undefined
-  const parts: string[] = []
+  const chunks: string[] = []
+  /** Whether the row before this one was selected all the way to its last cell. */
+  let previousToEnd = false
   for (let row = selection.start.row; row <= selection.end.row; row++) {
     const line = lines[row]
     const text = lineText(line)
-    const columns = selectionColumns(cellWidth(text), row, selection, decorWidth(line))
-    parts.push(columns === undefined ? '' : textInColumns(text, columns.start, columns.end).trimEnd())
+    const lineWidth = cellWidth(text)
+    const columns = selectionColumns(lineWidth, row, selection, decorWidth(line))
+    const piece = columns === undefined ? '' : textInColumns(text, columns.start, columns.end)
+    // A wrapped continuation of a row that was selected to its end is the same logical
+    // line: glue it on and keep the previous row's trailing space (the word break).
+    const continues = row > selection.start.row && line?.softWrap === true && previousToEnd
+    if (continues && chunks.length > 0) {
+      chunks[chunks.length - 1] += piece
+    } else {
+      const last = chunks.length - 1
+      if (last >= 0) chunks[last] = chunks[last]!.trimEnd()
+      chunks.push(piece)
+    }
+    previousToEnd = columns !== undefined && columns.end >= lineWidth
   }
-  const text = parts.join('\n')
+  const last = chunks.length - 1
+  if (last >= 0) chunks[last] = chunks[last]!.trimEnd()
+  const text = chunks.join('\n')
   return text.length === 0 ? undefined : text
 }
 

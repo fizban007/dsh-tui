@@ -4,6 +4,7 @@ import {
   reasoningTitle, sliceViewport, streamingLines, summarySpans, wrapSpans, type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
+import { selectionText } from '../src/ui/selection.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import { btwLines, flareResultLines } from '../src/profiles/flare/render.js'
 import { flareWorkerResult } from '../src/profiles/flare/tools.js'
@@ -1114,5 +1115,44 @@ describe('row decoration (mouse selection skips the gutter)', () => {
     // the rows reserved to keep the lane's height are nothing but gutter
     expect(lines[1]?.decor).toBe(cellWidth(' │'))
     expect(lines[3]?.decor).toBe(cellWidth(' │    ') + cellWidth(' ├─ '))
+  })
+})
+
+describe('soft wraps survive the transcript render (Wave 1)', () => {
+  it('flags wrapped rows of a prompt, a reply, info and a notice, and copies them back as one line', () => {
+    const prompt = 'please explain why the retry helper never fires when the stream ends silently in production'
+    const promptLines = buildLogLines(stateWith([{ id: 1, kind: 'user', text: prompt }]), 40, false, p)
+    expect(promptLines.length).toBeGreaterThan(1)
+    expect(promptLines[0]?.softWrap).toBeUndefined()
+    for (const line of promptLines.slice(1)) expect(line.softWrap).toBe(true)
+    // dragging over the whole band gives the prompt back with no inserted newlines
+    const width = cellWidth(textOf(promptLines).at(-1) ?? '')
+    const sel = { start: { row: 0, col: 0 }, end: { row: promptLines.length - 1, col: width - 1 }, endBoundary: false }
+    expect(selectionText(promptLines, sel)).toBe(prompt)
+
+    // a streamed reply wraps inside its branch gutter, an info row and a notice inside theirs
+    const streaming = streamingLines(stateWith([], { live: { reasoning: '', text: prompt, tools: {} } }), 40)
+    expect(streaming[0]?.softWrap).toBeUndefined()
+    expect(streaming.slice(1).every(line => line.softWrap === true)).toBe(true)
+
+    const info = buildLogLines(stateWith([{ id: 1, kind: 'info', lines: [[{ text: prompt }]] }]), 40, false, p)
+    expect(info.length).toBeGreaterThan(1)
+    expect(info.slice(1).every(line => line.softWrap === true)).toBe(true)
+
+    const notice = buildLogLines(stateWith([{ id: 1, kind: 'notice', text: prompt, style: 'warn' }]), 40, false, p)
+    expect(notice.length).toBeGreaterThan(1)
+    expect(notice.slice(1).every(line => line.softWrap === true)).toBe(true)
+
+    // markdown (a reply) keeps its own soft wraps, and a hard paragraph break keeps a newline
+    const reply = buildLogLines(stateWith([{ id: 1, kind: 'assistant', text: `${prompt}\n\nsecond paragraph` }]), 40, false, p)
+    const wrapped = reply.filter(line => line.softWrap === true)
+    expect(wrapped.length).toBeGreaterThan(0)
+    const replyWidth = cellWidth(textOf(reply).at(-1) ?? '')
+    const replySel = {
+      start: { row: 0, col: 0 },
+      end: { row: reply.length - 1, col: Math.max(0, replyWidth - 1) },
+      endBoundary: false,
+    }
+    expect(selectionText(reply, replySel)).toBe(`${prompt}\n\nsecond paragraph`)
   })
 })

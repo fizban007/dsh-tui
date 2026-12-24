@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   applySelection, decorWidth, lineContent, lineRangeAt, selectionColumns, selectionFromPoints, selectionText,
-  textInColumns, wordRangeAt,
+  textInColumns, wordRangeAt, type TextSelection,
 } from '../src/ui/selection.js'
-import type { RenderedLine } from '../src/ui/lines.js'
+import { cellWidth, gutter, wrapParagraphs, wrapSpans, type RenderedLine } from '../src/ui/lines.js'
 
 const lines: RenderedLine[] = [
   { spans: [{ text: 'first line', color: 'accent' }] },
@@ -112,5 +112,84 @@ describe('leading decoration is not selectable', () => {
     expect(selectionColumns(13, 1, sel, 6)).toEqual({ start: 6, end: 13 })
     // row 2 is decoration only: none of it is selected
     expect(selectionColumns(2, 2, sel, 2)).toBeUndefined()
+  })
+})
+
+describe('soft-wrapped rows join on copy (Wave 1)', () => {
+  const textOf = (line: RenderedLine | undefined): string => (line?.spans ?? []).map(span => span.text).join('')
+  /** A selection running from the first row's start to the last row's last character. */
+  const whole = (rows: RenderedLine[]): TextSelection => {
+    const last = Math.max(0, rows.length - 1)
+    const width = cellWidth(textOf(rows[last]))
+    return { start: { row: 0, col: 0 }, end: { row: last, col: Math.max(0, width - 1) }, endBoundary: false }
+  }
+
+  it('marks continuation rows from wrapSpans and wrapParagraphs, and keeps the flag through a gutter', () => {
+    const wrapped = wrapSpans([{ text: 'hello world foo bar' }], 12)
+    expect(wrapped.map(textOf)).toEqual(['hello world ', 'foo bar'])
+    expect(wrapped[0]?.softWrap).toBeUndefined()
+    expect(wrapped[1]?.softWrap).toBe(true)
+
+    // a hard newline starts a fresh paragraph: its first row is not a soft wrap
+    const paragraphs = wrapParagraphs([{ text: 'one\ntwo' }], 40)
+    expect(paragraphs.map(textOf)).toEqual(['one', 'two'])
+    expect(paragraphs.map(line => line.softWrap === true)).toEqual([false, false])
+
+    // a gutter only changes the mark: the wrapped row is still the same logical line
+    const gutted = gutter([{ text: ' │  ', color: 'rule' }], [{ text: 'hello world foo' }], 14)
+    expect(gutted.length).toBe(2)
+    expect(gutted.map(line => line.softWrap === true)).toEqual([false, true])
+  })
+
+  it('copies a URL that wrapped across rows as one string', () => {
+    const rows: RenderedLine[] = [
+      { spans: [{ text: 'see https://example.com/' }] },
+      { spans: [{ text: 'very/long/path' }], softWrap: true },
+    ]
+    expect(selectionText(rows, whole(rows))).toBe('see https://example.com/very/long/path')
+  })
+
+  it('keeps the space at a word wrap instead of turning the width into a newline', () => {
+    const rows = wrapSpans([{ text: 'hello world foo bar' }], 12)
+    expect(selectionText(rows, whole(rows))).toBe('hello world foo bar')
+  })
+
+  it('joins a selection that starts or ends part-way through the wrapped line', () => {
+    const rows = wrapSpans([{ text: 'hello world foo bar' }], 12)
+    // starting mid first row, ending mid second row: the wrap still disappears
+    expect(selectionText(rows, { start: { row: 0, col: 6 }, end: { row: 1, col: 2 }, endBoundary: false }))
+      .toBe('world foo')
+    // a selection that stops on the first row never picks up the continuation
+    expect(selectionText(rows, { start: { row: 0, col: 6 }, end: { row: 0, col: 11 }, endBoundary: false }))
+      .toBe('world')
+    // starting inside the continuation row does not glue it onto the row above
+    expect(selectionText(rows, { start: { row: 1, col: 0 }, end: { row: 1, col: 6 }, endBoundary: false }))
+      .toBe('foo bar')
+  })
+
+  it('only joins when the row above was selected to its end', () => {
+    const rows: RenderedLine[] = [
+      { spans: [{ text: 'alpha beta' }] },
+      { spans: [{ text: 'gamma' }], softWrap: true },
+    ]
+    // rows 0 is covered to its last cell, so the continuation glues straight on
+    expect(selectionText(rows, { start: { row: 0, col: 0 }, end: { row: 1, col: 4 }, endBoundary: false }))
+      .toBe('alpha betagamma')
+    // an empty row never reaches an end: the continuation stays its own line
+    const blankAbove: RenderedLine[] = [
+      { spans: [] },
+      { spans: [{ text: 'gamma' }], softWrap: true },
+    ]
+    expect(selectionText(blankAbove, { start: { row: 0, col: 0 }, end: { row: 1, col: 4 }, endBoundary: false }))
+      .toBe('\ngamma')
+  })
+
+  it('keeps hard line breaks and strips each row’s decoration while joining wraps', () => {
+    // width 14 with a 4-cell gutter leaves 10 for the body: both paragraphs wrap
+    const gutted = gutter([{ text: ' │  ', color: 'rule' }], [{ text: 'hello world foo bar\nsecond line' }], 14)
+    expect(gutted.map(line => line.softWrap === true)).toEqual([false, true, false, true])
+    // the first row carries the mark, the continuation rows the alignment spaces
+    expect(gutted.map(textOf)).toEqual([' │  hello worl', '    d foo bar', '    second lin', '    e'])
+    expect(selectionText(gutted, whole(gutted))).toBe('hello world foo bar\nsecond line')
   })
 })

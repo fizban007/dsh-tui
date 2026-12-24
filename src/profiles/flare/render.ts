@@ -67,11 +67,12 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
   const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
   const indentWidth = cellWidth(indent)
-  const push = (spans: Span[], click: ClickTarget | undefined = target): void => {
+  const push = (spans: Span[], click: ClickTarget | undefined = target, softWrap = false): void => {
     out.push({
       spans: mergeSpans(spans),
       decor: indentWidth,
       ...(click === undefined ? {} : { click }),
+      ...(softWrap ? { softWrap: true } : {}),
     })
   }
   const bodyWidth = Math.max(4, width - indentWidth)
@@ -81,12 +82,12 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
     const room = Math.max(4, width - indentWidth - prefixWidth)
     const lead: Span[] = prefix.length === 0 ? [] : [{ text: prefix }]
     for (const row of wrapParagraphs(body, room)) {
-      push([{ text: indent, color: 'rule' }, ...lead.map(span => ({ ...span })), ...row.spans], click)
+      push([{ text: indent, color: 'rule' }, ...lead.map(span => ({ ...span })), ...row.spans], click, row.softWrap === true)
     }
   }
   for (const line of markdownLines(flare.summary, bodyWidth)) {
     const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
-    push([{ text: indent, color: 'rule' }, ...styled])
+    push([{ text: indent, color: 'rule' }, ...styled], target, line.softWrap === true)
   }
   const pinsFold = style.pinsFold
   const hasPinBlock = flare.pins.length > 0 || flare.droppedPins > 0 || flare.imagePins.length > 0
@@ -121,7 +122,7 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
         // fold toggle the snippet is dimmed, so the answer above stays the card's voice.
         const snippet: Span = pinsFold === undefined ? { text: pin.snippet, ...quiet } : { text: pin.snippet, dim: true }
         for (const row of wrapParagraphs([snippet], Math.max(4, width - indentWidth - 2))) {
-          push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans], pinClick)
+          push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans], pinClick, row.softWrap === true)
         }
       }
       if (flare.imagePins.length > 0) {
@@ -360,15 +361,20 @@ export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number, fo
   /** One body row behind the card's pipe gutter, wrapped to the terminal width. */
   const pushBody = (body: Span[]): void => {
     for (const row of wrapParagraphs(body, Math.max(4, width - gutterWidth))) {
-      out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...row.spans]), decor: gutterWidth })
+      out.push({
+        spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...row.spans]),
+        decor: gutterWidth,
+        ...(row.softWrap === true ? { softWrap: true } : {}),
+      })
     }
   }
   /** A frame row: never wider than the terminal, its leading glyph/pipe column decoration. */
-  const pushFrame = (spans: Span[], decor: number): void => {
+  const pushFrame = (spans: Span[], decor: number, softWrap = false): void => {
     const merged = mergeSpans(spans)
     out.push({
       spans: cellWidth(plain(merged)) <= width ? merged : [{ text: fitText(plain(merged), Math.max(4, width)) }],
       decor: Math.min(decor, width),
+      ...(softWrap ? { softWrap: true } : {}),
     })
   }
   // ---- header: ` ╭─ ◇ btw · <question>`, long questions hanging off the card's pipe ---- //
@@ -379,7 +385,7 @@ export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number, fo
     if (index === 0) {
       pushFrame([{ text: BTW_TOP, color: 'rule' }, { text: tag, color: 'accent', bold: true }, ...row.spans], cellWidth(BTW_TOP))
     } else {
-      pushFrame([{ text: BTW_CONT, color: 'rule' }, ...row.spans], cellWidth(BTW_CONT))
+      pushFrame([{ text: BTW_CONT, color: 'rule' }, ...row.spans], cellWidth(BTW_CONT), row.softWrap === true)
     }
   })
 
