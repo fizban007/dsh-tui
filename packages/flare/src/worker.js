@@ -22,7 +22,7 @@ const ROLE = {
   tool: 'ROLE_TOOL',
 };
 
-const MAX_ROUNDS = 64;
+const MAX_ROUNDS = 128;
 const MAX_PREMATURE_FINISH_RETRIES = 2;
 const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
@@ -507,7 +507,7 @@ export async function runWorker({
   maxRounds = MAX_ROUNDS,
 }) {
   // The round budget, as a positive integer: tests pass a small value to exercise the
-  // round-limit path without mocking 64 rounds of the continuation protocol.
+  // round-limit path without mocking MAX_ROUNDS rounds of the continuation protocol.
   const roundLimit = Number.isFinite(maxRounds) && Number(maxRounds) >= 1 ? Math.trunc(Number(maxRounds)) : MAX_ROUNDS;
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
