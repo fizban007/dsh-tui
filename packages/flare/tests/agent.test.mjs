@@ -351,6 +351,47 @@ test('a tracked file named like an ignored directory keeps its change', async ()
   await fs.rm(dirRepo, { recursive: true, force: true });
 });
 
+test('creating a new file named like an ignored directory keeps its change', async () => {
+  const repo = await makeGitRepo('flare-target-created-', 'node_modules/\ntarget/\n');
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
+  gitSync(repo, 'add', '-A');
+  gitSync(repo, 'commit', '-qm', 'init');
+
+  // A brand-new file whose *name* is an always-ignored directory name is a real
+  // change: `.gitignore`'s `node_modules/` and `target/` match directories only, and
+  // the always-ignored rule is applied to directories, not to files.
+  const creating = new OverlayWorkspace(repo);
+  await creating.write('target', 'a new file called target\n');
+  await creating.write('node_modules', 'a new file called node_modules\n');
+  await creating.edit('app.js', 'one', 'ONE');
+  const created = await creating.diff();
+  assert.deepEqual(
+    created.files.map(file => [file.rel_path, file.kind]),
+    [['app.js', 'modified'], ['node_modules', 'created'], ['target', 'created']],
+  );
+  const applied = await creating.applyToRepo();
+  assert.deepEqual(applied.modified_paths, ['app.js', 'node_modules', 'target']);
+  assert.equal(await fs.readFile(path.join(repo, 'target'), 'utf8'), 'a new file called target\n');
+  assert.equal(await fs.readFile(path.join(repo, 'node_modules'), 'utf8'), 'a new file called node_modules\n');
+  await creating.dispose();
+
+  // A *directory* of either name is still ignored for the whole tree (fresh repo, so
+  // the files created above cannot shadow the directories).
+  const dirRepo = await makeGitRepo('flare-target-created-dir-', 'node_modules/\ntarget/\n');
+  await fs.writeFile(path.join(dirRepo, 'app.js'), 'one\n');
+  gitSync(dirRepo, 'add', '-A');
+  gitSync(dirRepo, 'commit', '-qm', 'init');
+  const scratch = new OverlayWorkspace(dirRepo);
+  await scratch.write('target/debug/out', 'build\n');
+  await scratch.write('node_modules/pkg/index.js', 'dep\n');
+  await scratch.edit('app.js', 'one', 'ONE');
+  assert.deepEqual((await scratch.diff()).files.map(file => file.rel_path), ['app.js']);
+  await scratch.dispose();
+
+  await fs.rm(repo, { recursive: true, force: true });
+  await fs.rm(dirRepo, { recursive: true, force: true });
+});
+
 test('parallel modify workspaces merge disjoint edits and mark conflicts', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-'));
   await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\nfour\n');

@@ -337,6 +337,91 @@ test('a flagged action with no turn open is allowed only for /btw, everything el
   clearSessionState('session-idle');
 });
 
+test('a turn that closes while screening is in flight never runs an action unapproved', async () => {
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  // `openTurnStartSeq` is read from this live boundary, so the turn can close while
+  // SystemOne is still scoring the command.
+  const turn = { open: true };
+  const calls = { screens: 0, prompts: 0 };
+  const boundary = () => ({
+    openTurnStartSeq: turn.open ? 7 : null,
+    lastStepStartSeq: turn.open ? 9 : null,
+    lastStepBoundary: turn.open ? 'step' : null,
+    lastTurn: 2,
+  });
+  const makeAuthorizer = (allowIdleTurn = false) => createWorkerAuthorizer({
+    ctx: {
+      get: name => {
+        if (name === 'agents') return { turnBoundaryOf: () => boundary() };
+        if (name === 'approval') {
+          return {
+            request: async () => {
+              calls.prompts += 1;
+              // DSH's approval service throws outside an open turn: reaching it here is
+              // the failure the gate exists to prevent, so make that loud.
+              if (!turn.open) throw new Error('approval.request() outside an open turn');
+              return 'allowed-once';
+            },
+          };
+        }
+        return undefined;
+      },
+    },
+    agent: { id: 'agent', session: { id: 'session-screening-close' } },
+    sessionId: 'session-screening-close',
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      screen: async () => {
+        calls.screens += 1;
+        // The turn ends while the screener is in flight.
+        turn.open = false;
+        return { verdict: 'requires_approval', reason: 'low score' };
+      },
+    },
+    config: {},
+    allowIdleTurn,
+  });
+
+  // An ordinary worker (scout/audit/modify) is denied with an explanation, and no
+  // impossible prompt is attempted.
+  const denied = await makeAuthorizer()(action);
+  assert.equal(denied.ok, false);
+  assert.match(denied.reason, /unsafe action denied \(low score; no turn is open to ask for approval\)/);
+  assert.equal(calls.screens, 1);
+  assert.equal(calls.prompts, 0);
+
+  // A `/btw` side question keeps the documented idle allowance: screening ran and the
+  // screened action is allowed without a prompt it could never make.
+  turn.open = true;
+  const btw = await makeAuthorizer(true)(action);
+  assert.deepEqual(btw, { ok: true });
+  assert.equal(calls.screens, 2);
+  assert.equal(calls.prompts, 0);
+
+  // Sanity: while the turn stays open, the prompt path is unchanged.
+  turn.open = true;
+  const prompted = await createWorkerAuthorizer({
+    ctx: {
+      get: name => {
+        if (name === 'agents') return { turnBoundaryOf: () => boundary() };
+        if (name === 'approval') return { request: async () => { calls.prompts += 1; return 'allowed-once'; } };
+        return undefined;
+      },
+    },
+    agent: { id: 'agent', session: { id: 'session-screening-open' } },
+    sessionId: 'session-screening-open',
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: { screen: async () => { calls.screens += 1; return { verdict: 'requires_approval', reason: 'low score' }; } },
+    config: {},
+  })(action);
+  assert.deepEqual(prompted, { ok: true });
+  assert.equal(calls.prompts, 1);
+  assert.equal(calls.screens, 3);
+
+  clearSessionState('session-screening-close');
+  clearSessionState('session-screening-open');
+});
+
 test('compaction schema and handoff formatting follow flare-code', () => {
   const empty = JSON.parse(buildCompactionSchema(new Set()));
   assert.equal(empty.properties.touched_files.maxItems, 0);

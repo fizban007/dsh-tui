@@ -168,8 +168,9 @@ thread registers only `scout`, `audit`, and `modify`:
 - Change accounting mirrors flare-code's `collect_changes`:
   `OverlayWorkspace.changedFiles()` skips the always-ignored directories
   (`.git`, `node_modules`, `target`, `.venv`, `__pycache__` — by directory, so a
-  tracked *file* of that name keeps its change, and a deletion counts unless the
-  deleted entry was an ignored directory) plus anything the repository ignores — one batched
+  tracked *file* of that name keeps its change, whether it is edited, deleted or
+  created fresh, and a deletion counts unless the deleted entry was an ignored
+  directory) plus anything the repository ignores — one batched
   `git check-ignore -z --stdin` per call, index-aware so a tracked file a
   `.gitignore` pattern matches still counts, with the user's global excludes
   file disabled to match `load_repo_gitignores` (`.git_ignore(true)`,
@@ -225,7 +226,10 @@ thread registers only `scout`, `audit`, and `modify`:
   instead of prompted when `openTurnStartSeq === null` (screening still runs).
   Every other worker — a scout/audit/modify that outlives its turn — fails closed
   with `no turn is open to ask for approval` rather than running unapproved, and
-  a profile without an `agents` service keeps failing closed. The authorizer's `signal` is also passed into
+  a profile without an `agents` service keeps failing closed. Turn openness is
+  read after screening, so a turn that closes while the screener is in flight is
+  caught as well: the ordinary worker is denied with no prompt attempted, and a
+  `/btw` run takes the idle allowance. The authorizer's `signal` is also passed into
   `approval.request`, so a pending modal is withdrawn on Esc or a `/btw` cancel
   rather than leaving the worker blocked.
 - Worker progress events (`onProgress` → `dsh-tui/worker-progress`) are `start`,
