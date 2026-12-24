@@ -241,37 +241,13 @@ export function footerLine(
 ): RenderedLine {
   const busy = busyState(state)
   const badgeFg = isDark(p) ? '#0B0B0C' : '#F5F5F2'
-  const left: Span[] = [
-    { text: ' DSH ', bg: 'code', color: badgeFg, bold: true },
-    { text: ` / ${fitText(state.target, 16)} `, color: 'code' },
-    { text: fitText(state.route.model, 26), color: 'text' },
-  ]
   const effort = state.route.reasoningEffort
-  if (effort !== undefined && effort.length > 0) left.push({ text: ` · effort ${effort}`, color: 'code' })
-  if (width >= 100) {
-    const repo = pathBase(state.cwd)
-    if (repo.length > 0) left.push({ text: ` · ${fitText(repo, 18)}`, dim: true })
-  }
-  // Profile badges (e.g. DST's plan/goal/permission state) join the left group after the
-  // core identity spans; the core itself contributes none.
-  for (const badge of profile?.chrome?.footerBadges?.(state, width) ?? []) left.push(badge)
+  const effortText = effort !== undefined && effort.length > 0 ? effort : undefined
+  const repo = pathBase(state.cwd)
+  const badges = profile?.chrome?.footerBadges?.(state, width) ?? []
+  const frame = FOOTER_SPINNER[Math.floor(nowMs / 100) % FOOTER_SPINNER.length] ?? '⠋'
+  const secs = state.runStartedAt === undefined ? 0 : Math.max(0, Math.floor((nowMs - state.runStartedAt) / 1000))
 
-  const right: Span[] = []
-  if (busy) {
-    const frame = FOOTER_SPINNER[Math.floor(nowMs / 100) % FOOTER_SPINNER.length] ?? '⠋'
-    const secs = state.runStartedAt === undefined ? 0 : Math.max(0, Math.floor((nowMs - state.runStartedAt) / 1000))
-    right.push({ text: `${frame} ${state.stopping ? 'Stopping' : 'Working'}… ${secs}s`, color: 'code', bold: true })
-    if (width >= 96) right.push({ text: ` · ${state.stopping ? 'Esc again' : 'Esc abort'}`, dim: true })
-  }
-  if (hint.flash) {
-    if (right.length > 0) right.push({ text: '   ' })
-    right.push({ text: hint.text, color: 'warn' })
-  } else if (!busy) {
-    if (right.length > 0) right.push({ text: '   ' })
-    right.push({ text: hint.text, dim: true })
-  }
-
-  const telemetry: Span[][] = []
   // Live rate counts only time the model spent streaming this step, not tool execution/waits in the turn;
   // once the step's stream is finished, keep showing that step's rate instead of decaying.
   const draftChars = state.draft === undefined ? 0 : state.draft.text.length + state.draft.reasoning.length
@@ -281,45 +257,156 @@ export function footerLine(
   const liveChars = state.draft !== undefined ? draftChars : state.stepChars
   const liveRate = busy && liveChars > 0 && streamElapsed > 0.05 ? (liveChars / 4) / streamElapsed : undefined
   const rate = liveRate ?? state.tokensPerSec
-  if (rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
   const cache = state.usage?.cacheReadTokens ?? 0
   const contextTokens = state.usage === undefined ? undefined : (state.usage.inputTokens ?? 0) + cache
-  if (contextTokens !== undefined) {
-    const window = state.contextWindow
-    if (window !== undefined && window > 0) {
-      const level = Math.min(1, contextTokens / window)
-      const label = `context ${Math.round(level * 100)}% ${kfmt(contextTokens)}/${kfmt(window)}`
-      // A nearly full context window is the one thing in the telemetry worth looking at:
-      // it turns warn-coloured with a marker at 80%, and err-bold at 95%.
-      if (level >= CONTEXT_CRITICAL_LEVEL) telemetry.push([{ text: `⚠ ${label}`, color: 'err', bold: true }])
-      else if (level >= CONTEXT_WARN_LEVEL) telemetry.push([{ text: `⚠ ${label}`, color: 'warn' }])
-      else telemetry.push([{ text: label }])
-    } else {
-      telemetry.push([{ text: `ctx ${kfmt(contextTokens)}` }])
+
+  // The readout in both widths: full carries the token counts, compact is just the percentage.
+  // The pressure colour belongs to the readout, never to the layout: a narrow footer keeps it.
+  const contextReadout = ((): { full: Span[]; compact: Span[] } | undefined => {
+    if (contextTokens === undefined) return undefined
+    const ctxWindow = state.contextWindow
+    if (ctxWindow === undefined || ctxWindow <= 0) {
+      const text = `ctx ${kfmt(contextTokens)}`
+      return { full: [{ text }], compact: [{ text }] }
     }
-    if (cache > 0 && contextTokens > 0) telemetry.push([{ text: `hit ${Math.min(100, Math.round(100 * cache / contextTokens))}%` }])
-  }
-  if (telemetry.length > 0) {
-    if (right.length > 0) right.push({ text: '  │  ', color: 'rule' })
-    telemetry.forEach((part, index) => {
-      if (index > 0) right.push({ text: ' · ', dim: true })
-      for (const span of part) {
-        right.push(span.color === undefined && span.bg === undefined && span.dim !== true ? { ...span, dim: true } : span)
-      }
-    })
+    const level = Math.min(1, contextTokens / ctxWindow)
+    const pct = Math.round(level * 100)
+    // A nearly full context window is the one thing in the telemetry worth looking at:
+    // it turns warn-coloured with a marker at 80%, and err-bold at 95%.
+    const label = (body: string): Span[] => {
+      if (level >= CONTEXT_CRITICAL_LEVEL) return [{ text: `⚠ ${body}`, color: 'err', bold: true }]
+      if (level >= CONTEXT_WARN_LEVEL) return [{ text: `⚠ ${body}`, color: 'warn' }]
+      return [{ text: body }]
+    }
+    return {
+      full: label(`context ${pct}% ${kfmt(contextTokens)}/${kfmt(ctxWindow)}`),
+      compact: label(`ctx ${pct}%`),
+    }
+  })()
+  const hitPart: Span[] | undefined = cache > 0 && contextTokens !== undefined && contextTokens > 0
+    ? [{ text: `hit ${Math.min(100, Math.round(100 * cache / contextTokens))}%` }]
+    : undefined
+
+  // The optional segments. They start at the full wide layout and are shed — lowest priority
+  // first — only when the row does not fit, so every span keeps its colour on a phone.
+  const cfg = {
+    repo: width >= 100 && repo.length > 0,
+    idleHint: !busy && !hint.flash,
+    esc: width >= 96,
+    hit: true,
+    rate: true,
+    compactContext: false,
+    compactDivider: false,
+    showEffort: effortText !== undefined,
+    effortLong: true,
+    badges: true,
+    compactSpinner: false,
+    modelWidth: 26,
+    targetWidth: 16,
+    showModel: true,
+    showTarget: true,
+    flashWidth: undefined as number | undefined,
   }
 
-  const leftWidth = cellWidth(flattenSpans(left))
-  const rightWidth = cellWidth(flattenSpans(right))
-  if (right.length === 0) return { spans: clipSpans(left, width) }
-  if (leftWidth + rightWidth + 2 <= width) {
-    return { spans: [...left, { text: ' '.repeat(width - leftWidth - rightWidth) }, ...right] }
+  const build = (): { left: Span[]; right: Span[] } => {
+    const left: Span[] = [{ text: ' DSH ', bg: 'code', color: badgeFg, bold: true }]
+    if (cfg.showTarget) left.push({ text: ` / ${fitText(state.target, cfg.targetWidth)} `, color: 'code' })
+    if (cfg.showModel) left.push({ text: fitText(state.route.model, cfg.modelWidth), color: 'text' })
+    if (cfg.showEffort && effortText !== undefined) {
+      left.push({ text: cfg.effortLong ? ` · effort ${effortText}` : ` · ${effortText}`, color: 'code' })
+    }
+    if (cfg.repo) left.push({ text: ` · ${fitText(repo, 18)}`, dim: true })
+    // Profile badges (e.g. DST's plan/goal/permission state) join the left group after the
+    // core identity spans; the core itself contributes none.
+    if (cfg.badges) for (const badge of badges) left.push(badge)
+
+    const right: Span[] = []
+    if (busy) {
+      const label = state.stopping ? 'Stopping' : 'Working'
+      right.push({
+        text: cfg.compactSpinner
+          ? `${frame} ${state.stopping ? 'stop ' : ''}${secs}s`
+          : `${frame} ${label}… ${secs}s`,
+        color: 'code', bold: true,
+      })
+      if (cfg.esc) right.push({ text: ` · ${state.stopping ? 'Esc again' : 'Esc abort'}`, dim: true })
+    }
+    if (hint.flash) {
+      if (right.length > 0) right.push({ text: '   ' })
+      right.push({
+        text: cfg.flashWidth === undefined ? hint.text : fitText(hint.text, cfg.flashWidth),
+        color: 'warn',
+      })
+    } else if (cfg.idleHint) {
+      if (right.length > 0) right.push({ text: '   ' })
+      right.push({ text: hint.text, dim: true })
+    }
+
+    const telemetry: Span[][] = []
+    if (cfg.rate && rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
+    if (contextReadout !== undefined) telemetry.push(cfg.compactContext ? contextReadout.compact : contextReadout.full)
+    if (cfg.hit && hitPart !== undefined) telemetry.push(hitPart)
+    if (telemetry.length > 0) {
+      if (right.length > 0) right.push({ text: cfg.compactDivider ? ' │ ' : '  │  ', color: 'rule' })
+      telemetry.forEach((part, index) => {
+        if (index > 0) right.push({ text: ' · ', dim: true })
+        for (const span of part) {
+          right.push(span.color === undefined && span.bg === undefined && span.dim !== true ? { ...span, dim: true } : span)
+        }
+      })
+    }
+    return { left, right }
   }
-  if (leftWidth + 2 < width) {
-    const room = width - leftWidth - 1
-    return { spans: clipSpans([...left, { text: ' ' }, { text: fitText(flattenSpans(right), room), dim: true }], width) }
+
+  const fits = (row: { left: Span[]; right: Span[] }): boolean => {
+    const leftWidth = cellWidth(flattenSpans(row.left))
+    if (row.right.length === 0) return leftWidth <= width
+    return leftWidth + cellWidth(flattenSpans(row.right)) + 2 <= width
   }
-  return { spans: clipSpans(left, width) }
+
+  // Shed in priority order: repo, idle hint, Esc hint, cache hit, tok/s, compact the context
+  // readout and divider, shorten then drop the effort (and profile badges), compact the
+  // spinner, tighten then drop the model, then the target.
+  const degradations: Array<() => void> = [
+    () => { cfg.repo = false },
+    () => { cfg.idleHint = false },
+    () => { cfg.esc = false },
+    () => { cfg.hit = false },
+    () => { cfg.rate = false },
+    () => { cfg.compactContext = true; cfg.compactDivider = true },
+    () => { cfg.effortLong = false },
+    () => { cfg.showEffort = false; cfg.badges = false },
+    () => { cfg.compactSpinner = true },
+    () => { cfg.modelWidth = 14; cfg.targetWidth = 10 },
+    () => { cfg.showModel = false },
+    () => { cfg.showTarget = false },
+  ]
+  let row = build()
+  for (const step of degradations) {
+    if (fits(row)) break
+    step()
+    row = build()
+  }
+
+  // A flash longer than the whole line gives up its own text, not its colour, and never
+  // pushes the context readout or the spinner off the row.
+  if (!fits(row) && hint.flash) {
+    const flashWidth = cellWidth(hint.text)
+    const otherRight = cellWidth(flattenSpans(row.right)) - flashWidth
+    const room = width - cellWidth(flattenSpans(row.left)) - otherRight - 2
+    if (room > 0) {
+      cfg.flashWidth = room
+      row = build()
+    }
+  }
+
+  const leftWidth = cellWidth(flattenSpans(row.left))
+  const spans: Span[] = row.right.length === 0
+    ? row.left
+    : [...row.left, { text: ' '.repeat(Math.max(0, width - leftWidth - cellWidth(flattenSpans(row.right)))) }, ...row.right]
+  // The last resort (a terminal too narrow for even ` DSH ` plus the spinning clock) clips the
+  // composed spans, which keeps every surviving span's colour instead of flattening to dim.
+  return { spans: cellWidth(flattenSpans(spans)) <= width ? spans : clipSpans(spans, width) }
 }
 
 /** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */

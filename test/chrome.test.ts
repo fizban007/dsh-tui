@@ -6,6 +6,7 @@ import {
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { FileCandidate } from '../src/core/files.js'
+import type { SessionState } from '../src/ui/controller.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
 import { stateWith } from './support/fixtures.js'
 
@@ -116,6 +117,107 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(line.spans.some(span => span.text.includes('Copied 12 characters') && span.color === 'warn')).toBe(true)
     const longText = footerLine(stateWith(), p, 40, { text: 'x'.repeat(200), flash: true }).spans.map(span => span.text).join('')
     expect(longText.length).toBeLessThanOrEqual(40)
+  })
+})
+
+describe('footer degradation ladder (phone / narrow terminals)', () => {
+  const now = 5000
+  const hint = { text: '? for shortcuts', flash: false }
+  /** A phone-width session: Flare route with effort, 62% of a 200K window, a 32% cache hit and a live rate. */
+  const phone = (extra: Partial<SessionState> = {}): SessionState => stateWith({
+    route: { provider: 'flare', model: 'local-model', reasoningEffort: 'high' },
+    usage: { inputTokens: 84_000, outputTokens: 0, cacheReadTokens: 40_000 },
+    contextWindow: 200_000,
+    tokensPerSec: 12.3,
+    ...extra,
+  })
+  const lineText = (line: { spans: Array<{ text: string }> }): string => line.spans.map(span => span.text).join('')
+  const lineWidth = (line: { spans: Array<{ text: string }> }): number => cellWidth(lineText(line))
+
+  it('keeps the context readout on a phone and sheds the hint, the cache hit and the rate', () => {
+    for (const width of [45, 50, 60]) {
+      const line = footerLine(phone(), p, width, hint, now)
+      const row = lineText(line)
+      expect(row.startsWith(' DSH  / flare local-model'), `@${width}: ${row}`).toBe(true)
+      expect(row).toContain('ctx 62%')
+      expect(row).not.toContain('context 62%')
+      expect(row).not.toContain('? for shortcuts')
+      expect(row).not.toContain('hit 32%')
+      expect(row).not.toContain('tok/s')
+      expect(lineWidth(line), `@${width}: ${row}`).toBeLessThanOrEqual(width)
+    }
+  })
+  it('shows the compact spinner and the context readout side by side while busy', () => {
+    const line = footerLine(phone({ status: 'running', inFlight: true, runStartedAt: now - 12_000 }), p, 46, hint, now)
+    const row = lineText(line)
+    expect(row).toContain('⠋ 12s')
+    expect(row).toContain('ctx 62%')
+    expect(row).toContain('│')
+    expect(row).not.toContain('Working…')
+    expect(row).not.toContain('Esc abort')
+    expect(line.spans.find(span => span.text.includes('⠋ 12s'))).toMatchObject({ color: 'code', bold: true })
+    expect(lineWidth(line), `@46: ${row}`).toBeLessThanOrEqual(46)
+    // A stopping turn compacts the same way, keeping its own label.
+    const stopping = lineText(footerLine(
+      phone({ status: 'running', inFlight: true, stopping: true, runStartedAt: now - 12_000 }), p, 46, hint, now,
+    ))
+    expect(stopping).toContain('⠋ stop 12s')
+    expect(stopping).toContain('ctx 62%')
+  })
+  it('keeps the warn and err context pressure colours at phone widths', () => {
+    const warning = phone({ usage: { inputTokens: 170_000, outputTokens: 0, cacheReadTokens: 0 } })
+    const critical = phone({ usage: { inputTokens: 192_000, outputTokens: 0, cacheReadTokens: 0 } })
+    for (const width of [44, 36]) {
+      const warnLine = footerLine(warning, p, width, hint, now)
+      expect(warnLine.spans.find(span => span.text.includes('ctx 85%'))).toMatchObject({ text: '⚠ ctx 85%', color: 'warn' })
+      expect(lineWidth(warnLine), `warn@${width}`).toBeLessThanOrEqual(width)
+      const critLine = footerLine(critical, p, width, hint, now)
+      expect(critLine.spans.find(span => span.text.includes('ctx 96%'))).toMatchObject({ text: '⚠ ctx 96%', color: 'err', bold: true })
+      expect(lineWidth(critLine), `crit@${width}`).toBeLessThanOrEqual(width)
+    }
+  })
+  it('keeps an active flash in warn colour beside the context readout', () => {
+    const line = footerLine(phone(), p, 48, { text: 'Copied 12 characters', flash: true }, now)
+    const row = lineText(line)
+    expect(row).toContain('Copied 12 characters')
+    expect(row).toContain('ctx 62%')
+    expect(line.spans.find(span => span.text.includes('Copied 12 characters'))).toMatchObject({ color: 'warn' })
+    expect(lineWidth(line), `@48: ${row}`).toBeLessThanOrEqual(48)
+    // A flash longer than the line gives up its own text — never its colour, never the readout.
+    const long = footerLine(phone(), p, 40, { text: 'x'.repeat(200), flash: true }, now)
+    const flashSpan = long.spans.find(span => span.text.startsWith('x'))
+    expect(flashSpan).toMatchObject({ color: 'warn' })
+    expect(flashSpan?.text.endsWith('…')).toBe(true)
+    expect(lineText(long)).toContain('ctx 62%')
+    expect(lineWidth(long), `long@40: ${lineText(long)}`).toBeLessThanOrEqual(40)
+  })
+  it('keeps the context readout on very narrow terminals and never overflows them', () => {
+    const states = [phone(), phone({ status: 'running', inFlight: true, runStartedAt: now - 12_000 })]
+    for (const width of [24, 28, 32]) {
+      for (const state of states) {
+        const line = footerLine(state, p, width, hint, now)
+        expect(lineText(line), `@${width}: ${lineText(line)}`).toContain('ctx 62%')
+        expect(lineWidth(line), `@${width}: ${lineText(line)}`).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+  it('holds the one-row invariant from 16 to 200 columns', () => {
+    const states = [
+      phone(),
+      phone({ status: 'running', inFlight: true, runStartedAt: now - 12_000 }),
+      phone({ status: 'running', inFlight: true, stopping: true, runStartedAt: now - 12_000 }),
+      phone({ usage: { inputTokens: 192_000, outputTokens: 0, cacheReadTokens: 0 } }),
+      stateWith(),
+    ]
+    const hints = [hint, { text: 'Copied 12 characters', flash: true }, { text: 'x'.repeat(200), flash: true }]
+    for (const state of states) {
+      for (const h of hints) {
+        for (let width = 16; width <= 200; width += 1) {
+          const line = footerLine(state, p, width, h, now)
+          expect(lineWidth(line), `@${width}: ${JSON.stringify(lineText(line))}`).toBeLessThanOrEqual(width)
+        }
+      }
+    }
   })
 })
 
