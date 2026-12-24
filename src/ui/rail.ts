@@ -90,7 +90,7 @@ export function computeRail(
   for (let row = 0; row < inner; row += 1) {
     const turn = turns[windowStart + row]
     if (turn === undefined) {
-      cells.push({ text: TICK_IDLE, color: 'rule', targetLine: undefined })
+      cells.push({ text: BLANK, color: 'rule', targetLine: undefined })
       continue
     }
     const active = windowStart + row === activeIndex

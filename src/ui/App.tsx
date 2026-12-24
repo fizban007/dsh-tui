@@ -1169,7 +1169,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       if (mentionMatches[index] !== undefined) { setMentionIndex(index); mentionPress.current = { x: event.x, y: event.y, index } }
       return
     }
-    if (rail !== undefined && event.x >= width - RAIL_WIDTH) {
+    if (rail !== undefined && event.y >= 0 && event.y < rail.cells.length && event.x >= width - RAIL_WIDTH) {
       // The rail is chrome: a click on it jumps turns instead of starting a selection,
       // so a drag can never pick the rail glyphs up.
       selectionGesture.current = undefined

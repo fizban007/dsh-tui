@@ -1287,24 +1287,24 @@ export class SessionController {
   }
 
   /**
-   * The completed turns as rewind destinations, newest first — what the double-Esc
-   * picker lists. `turnsBack` is what `rewindSession` takes, `hasCheckpoint` says whether
-   * the working tree can be restored to that boundary, and `text` is the prompt that
-   * started the turn (the prompt a rewind retracts, so the picker can refill the input
-   * with it). A turn with no user message (an empty aborted turn, which still counts)
-   * carries an empty `text`.
+   * The completed turns that can be rewound past, newest first — what the double-Esc
+   * picker lists. `turnsBack` is what `rewindSession` takes (retracting `turn` and
+   * landing at `turn - 1`), `hasCheckpoint` says whether the working tree can be restored
+   * to that landing boundary (`turn - 1`), and `text` is the prompt that started `turn`
+   * (so the picker can refill the input with it). Turn 1 is omitted because `rewindSession`
+   * requires a completed turn (`target >= 1`) to fork at.
    */
   rewindTargets(): RewindTarget[] {
     const targets: RewindTarget[] = []
-    if (this.turnCount < 1) return targets
+    if (this.turnCount < 2) return targets
     const withCheckpoint = new Set(loadCheckpoints(this.state.sessionId).map(entry => entry.turn))
     const prompts = this.state.items.filter((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user')
-    for (let turn = this.turnCount; turn >= 1; turn -= 1) {
+    for (let turn = this.turnCount; turn >= 2; turn -= 1) {
       targets.push({
         turnsBack: this.turnCount - turn + 1,
         turn,
         text: prompts[turn - 1]?.text ?? '',
-        hasCheckpoint: withCheckpoint.has(turn),
+        hasCheckpoint: withCheckpoint.has(turn - 1),
       })
     }
     return targets

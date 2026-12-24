@@ -1621,14 +1621,19 @@ describe('SessionController', () => {
         notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
       }
       await completeTurn('first prompt')
+      // One completed turn cannot be rewound past (target = 0 is not a valid fork point).
+      expect(controller.rewindTargets()).toEqual([])
       await completeTurn('second prompt')
+      await completeTurn('third prompt')
       // A prompt with no completed turn behind it is not a rewind destination.
       await controller.submit('still running')
+      // Rewinding turn 2 (turnsBack: 2) restores turn 1's checkpoint; rewinding turn 3
+      // (turnsBack: 1) restores turn 2's checkpoint (missing here).
       saveCheckpoint({ sessionId, turn: 1, tree: 'a'.repeat(40), createdAt: 1 })
 
       expect(controller.rewindTargets()).toEqual([
-        { turnsBack: 1, turn: 2, text: 'second prompt', hasCheckpoint: false },
-        { turnsBack: 2, turn: 1, text: 'first prompt', hasCheckpoint: true },
+        { turnsBack: 1, turn: 3, text: 'third prompt', hasCheckpoint: false },
+        { turnsBack: 2, turn: 2, text: 'second prompt', hasCheckpoint: true },
       ])
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME

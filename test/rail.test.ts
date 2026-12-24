@@ -94,10 +94,10 @@ describe('computeRail', () => {
     for (const cell of computeRail([], 0, 5, 10).cells) expect(cell.targetLine).toBeUndefined()
   })
 
-  it('leaves idle ticks unpainted in the gap past the last turn', () => {
-    // Two turns but three inner rows: the spare row is an unclickable idle tick.
+  it('leaves empty rows blank in the gap past the last turn', () => {
+    // Two turns across three inner rows: the spare row is blank and unclickable.
     const rail = computeRail(turnsAt(0, 10), 0, 5, 100)
-    expect(rail.cells.slice(1, 4).map(cell => cell.text)).toEqual(['━━', ' ─', ' ─'])
+    expect(rail.cells.slice(1, 4).map(cell => cell.text)).toEqual(['━━', ' ─', '  '])
     expect(rail.cells[3]?.targetLine).toBeUndefined()
   })
 })
