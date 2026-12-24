@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
@@ -1918,10 +1918,124 @@ describe('SessionController', () => {
       expect(parentUndone).toMatchObject({ sessionId: parent, turnsBack: 0, treeRestored: true })
       expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
       expect(readFileSync(join(repo, 'c.txt'), 'utf8')).toBe('made in turn 2\n')
-      // The recorded state is still the recovered one: another `/rewind 0` is idempotent.
+      // A second `/rewind 0` swaps back to the state the first one displaced: the
+      // hand edit was recorded as the entry's `rewind` state before the restore, so
+      // nothing it deleted or reverted is lost (audit B18).
       const again = await controller.rewindSession(0)
       expect(again.treeRestored).toBe(true)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('hand edit\n')
+      // And a third one swaps forward again — the two states toggle.
+      const third = await controller.rewindSession(0)
+      expect(third.treeRestored).toBe(true)
       expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a rewind when the pre-rewind recovery point cannot be recorded (audit S9)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-s9-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-s9-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, calls } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      // Turn 1 leaves a.txt at 'two'; turn 2 at 'three' and adds c.txt.
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1 })
+      writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
+      writeFileSync(join(repo, 'c.txt'), 'made in turn 2\n', 'utf8')
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+
+      // The store cannot be written: a directory sits where the store's lock file
+      // belongs and looks stale, so `withStoreLock` fails at once (no 3 s wait) and
+      // `saveRewindState` reports the same failure an unwritable state dir would.
+      const lock = `${checkpointsPath(parent)}.lock`
+      mkdirSync(lock)
+      const past = new Date(Date.now() - 60_000)
+      utimesSync(lock, past, past)
+
+      await expect(controller.rewindSession(1)).rejects.toThrow('could not record the pre-rewind state:')
+      // Nothing forked, nothing checked out: what turn 2 produced is still on disk and
+      // the session is still the parent's.
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
+      expect(readFileSync(join(repo, 'c.txt'), 'utf8')).toBe('made in turn 2\n')
+      expect(controller.getSnapshot().sessionId).toBe(parent)
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('records the snapshot /rewind 0 takes, so a hand-made file survives two calls (audit B18)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b18-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b18-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId: parent, turn: 1, tree: tree1 ?? '', createdAt: 1 })
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+
+      // Uncommitted work no turn ever recorded: a file made by hand.
+      writeFileSync(join(repo, 'hand.txt'), 'made by hand\n', 'utf8')
+
+      const first = await controller.rewindSession(0)
+      expect(first).toMatchObject({ turnsBack: 0, treeRestored: true })
+      // The restore removed the hand-made file, as restoring turn 1 must …
+      expect(existsSync(join(repo, 'hand.txt'))).toBe(false)
+      // … but the snapshot it took was recorded as the entry's own rewind state, so it
+      // is a recovery point and not just the list of what to remove.
+      const entry = loadCheckpoints(parent).find(item => item.turn === 1)
+      expect(entry?.rewind?.tree).toMatch(/^[0-9a-f]{40,64}$/)
+
+      // A second `/rewind 0` swaps back: the hand-made file returns with its content.
+      const second = await controller.rewindSession(0)
+      expect(second.treeRestored).toBe(true)
+      expect(readFileSync(join(repo, 'hand.txt'), 'utf8')).toBe('made by hand\n')
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+
+      // The same guard covers this path: when the pre-restore state cannot be
+      // recorded, nothing is restored (audit S9).
+      const lock = `${checkpointsPath(parent)}.lock`
+      mkdirSync(lock)
+      const past = new Date(Date.now() - 60_000)
+      utimesSync(lock, past, past)
+      await expect(controller.rewindSession(0)).rejects.toThrow('could not record the pre-restore state:')
+      expect(readFileSync(join(repo, 'hand.txt'), 'utf8')).toBe('made by hand\n')
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState

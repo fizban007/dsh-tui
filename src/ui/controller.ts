@@ -1335,8 +1335,13 @@ export class SessionController {
     }
     // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
     // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
-    // this rewind leaves behind.
-    saveRewindState(from, this.turnCount, snapshot.tree)
+    // this rewind leaves behind. A snapshot that only lives in memory is no recovery
+    // point at all, so a failed save refuses the rewind here — before the fork, before
+    // any checkout — exactly like a failed snapshot (audit S9).
+    const recorded = saveRewindState(from, this.turnCount, snapshot.tree)
+    if (!recorded.ok) {
+      throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
+    }
     const fork = await this.connection.client.request('session/fork', {
       sessionId: from,
       at,
@@ -1352,8 +1357,15 @@ export class SessionController {
       if (entry.turn <= target) saveCheckpoint({ ...entry, sessionId: childId })
     }
     // The child continues from the restored tree, so `/rewind 0` there undoes this
-    // very rewind and brings the pre-rewind working tree back.
-    saveRewindState(childId, target, snapshot.tree)
+    // very rewind and brings the pre-rewind working tree back. The fork already
+    // happened, so a failure here is reported rather than thrown.
+    const childRecorded = saveRewindState(childId, target, snapshot.tree)
+    if (!childRecorded.ok) {
+      this.addNotice(
+        `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
+        'warn',
+      )
+    }
     // The child only has `target` turns: drop anything the parent held beyond that
     // (including a baseline `resumeSession` recorded from the child's replayed log).
     pruneCheckpoints(childId, target)
@@ -1386,9 +1398,11 @@ export class SessionController {
    * The tree restored is the latest checkpoint's: the pre-rewind state a `/rewind`
    * recorded there (`entry.rewind`) when there is one — undoing that rewind from the
    * session it left behind, or from the child that continued it — and otherwise the
-   * state after the latest completed turn. A snapshot of the current tree decides
-   * which files to remove, and a failed snapshot refuses the restore rather than
-   * overwriting anything with no way back.
+   * state after the latest completed turn. A snapshot of the current tree both
+   * decides which files to remove and is recorded as that entry's new `rewind` state,
+   * so the state this restore displaces survives and a second `/rewind 0` swaps back
+   * to it. A failed snapshot — or a snapshot that cannot be recorded — refuses the
+   * restore rather than overwriting anything with no way back.
    */
   private async restoreLatestCheckpoint(from: string, cwd: string, checkpoints: readonly TurnCheckpoint[]): Promise<RewindInfo> {
     const latest = [...checkpoints].reverse().find(entry => entry.turn <= this.turnCount) ?? checkpoints[checkpoints.length - 1]
@@ -1405,6 +1419,16 @@ export class SessionController {
     const snapshot = await snapshotWorkingTree(cwd)
     if (!snapshot.ok || snapshot.tree === undefined) {
       throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+    }
+    // `/rewind 0` deletes files and reverts edits just like `/rewind n`, so its own
+    // snapshot has to be *recorded* before the restore, not merely used to decide
+    // which files to remove: it becomes the `rewind` state of the entry the tree came
+    // from, which is what makes a second `/rewind 0` swap back to the state this one
+    // displaced (audit B18). A failed save refuses the restore — nothing is
+    // overwritten with no way back (audit S9).
+    const recorded = saveRewindState(from, latest.turn, snapshot.tree)
+    if (!recorded.ok) {
+      throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
     const restored = await restoreGitTree(cwd, tree, { currentTree: snapshot.tree })
     const label = latest.rewind === undefined
