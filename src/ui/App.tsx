@@ -540,6 +540,15 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       case '/resume': await openSessionsPicker('Resume a session'); break
       case '/sessions': await openSessionsPicker('Sessions'); break
+      case '/fork': {
+        try {
+          const info = await controller.forkSession(args)
+          showFlash(info.title.length > 0 ? `Forked to ${info.title}` : `Forked to ${info.sessionId.slice(0, 8)}`, 3)
+        } catch (error) {
+          controller.addNotice(`fork failed: ${typeError(error)}`, 'err')
+        }
+        break
+      }
       case '/preset': await openPresetPicker(); break
       case '/cwd': {
         if (args.length === 0) {

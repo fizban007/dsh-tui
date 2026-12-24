@@ -13,6 +13,10 @@ describe('slash commands', () => {
     expect(resolveCommand('/exit')?.name).toBe('/quit')
     expect(resolveCommand('/clear')?.name).toBe('/new')
     expect(resolveCommand('/cd')?.name).toBe('/cwd')
+    expect(resolveCommand('/fork')?.name).toBe('/fork')
+    expect(resolveCommand('/branch')?.name).toBe('/fork')
+    expect(isNativeCommand('/fork')).toBe(false)
+    expect(isNativeCommand('/branch')).toBe(false)
     expect(resolveCommand('/resume')?.name).toBe('/resume')
     expect(resolveCommand('/sessions')?.name).toBe('/sessions')
     expect(resolveCommand('/preset')?.name).toBe('/preset')
@@ -24,6 +28,7 @@ describe('slash commands', () => {
   it('offers slash-menu matches for an unfinished token only', () => {
     expect(menuMatches('/').map(command => command.name)).toContain('/model')
     expect(menuMatches('/mo').map(command => command.name)).toEqual(['/model', '/mouse'])
+    expect(menuMatches('/fork').map(command => command.name)).toEqual(['/fork'])
     expect(menuMatches('/mod').map(command => command.name)).toEqual(['/model'])
     expect(menuMatches('/model ')).toEqual([])
     expect(menuMatches('hello /model')).toEqual([])

@@ -1092,6 +1092,31 @@ export class SessionController {
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
   }
 
+  /**
+   * `/fork [name]`: save an independent forked session at the current point and keep
+   * working in it. The bridge's `session/fork` forks the current session's log into a
+   * seeded child (optionally titled, `origin: 'side'`) and releases the child's write
+   * handle; the child is then picked up through the ordinary `resumeSession` flow, so
+   * the transcript, directory, route and preset are the fork's own.
+   */
+  async forkSession(name?: string): Promise<ResumeInfo> {
+    if (this.state.inFlight || this.state.status === 'running') {
+      this.set({ hint: 'still running' })
+      throw new Error('session is still running')
+    }
+    if (!this.state.bridgeMethods.includes('session/fork')) {
+      throw new Error('fork needs the sessionData service in this profile')
+    }
+    const title = typeof name === 'string' ? name.trim() : ''
+    const result = await this.connection.client.request('session/fork', {
+      sessionId: this.state.sessionId,
+      ...(title.length > 0 ? { name: title } : {}),
+    }) as { sessionId?: unknown }
+    const childId = typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : ''
+    if (childId.length === 0) throw new Error('session/fork returned no session id')
+    return await this.resumeSession(childId)
+  }
+
   async listPresets(): Promise<PresetList> {
     const raw = await this.connection.client.request('preset/list', { sessionId: this.state.sessionId }) as {
       presets?: Array<Record<string, unknown>>

@@ -216,6 +216,61 @@ describe('inline mode (audit B8)', () => {
     expect(output.split('btw · where is it?').length - 1).toBe(1)
   })
 
+  it('dispatches /fork to the controller and notices a failure', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const { controller } = fakeController(state)
+    const forked: Array<string | undefined> = []
+    const notices: Array<[string, string | undefined]> = []
+    const stub = controller as unknown as {
+      forkSession: (name?: string) => Promise<unknown>
+      addNotice: (text: string, style?: string) => void
+    }
+    stub.forkSession = async (name?: string) => {
+      forked.push(name)
+      return { sessionId: 'child-1', title: 'my branch', turns: 0, hiddenTurns: 0, replayed: false }
+    }
+    stub.addNotice = (text, style) => { notices.push([text, style]) }
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('/fork my branch')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // The whole argument string becomes the fork name.
+    expect(forked).toEqual(['my branch'])
+    app.unmount()
+    await tick()
+    // The footer flashes the fork's title (the live frame is painted at unmount here).
+    expect(stdout.text()).toContain('Forked to my branch')
+
+    // A failing fork is reported as an error notice, not swallowed.
+    stub.forkSession = async () => { throw new Error('fork point 9 is not an event of session s') }
+    const second = fakeStdin()
+    const again = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: new Capture() as unknown as NodeJS.WritableStream,
+      stdin: second as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    second.write('/fork')
+    await tick()
+    second.write('\r')
+    await tick()
+    again.unmount()
+    await tick()
+    expect(notices).toEqual([['fork failed: fork point 9 is not an event of session s', 'err']])
+  })
+
   it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
     const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
       live: { reasoning: '', text: 'still writing', tools: {} }, streamChars: 13,

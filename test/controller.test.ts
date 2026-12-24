@@ -1084,4 +1084,65 @@ describe('SessionController', () => {
     await expect(request('user-question/ask', { sessionId: 'other', questions: [{ id: 'q', question: '?' }] })).resolves.toEqual({ cancelled: true })
     expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
   })
+
+  it('forks the session into a named child and resumes it', async () => {
+    const events = [
+      { type: 'session/title', time: 1, data: { title: 'branch name' } },
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first prompt' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, calls, notify } = fakeConnection({
+      'session/fork': () => ({ sessionId: 'child-session', at: 3, title: 'branch name' }),
+      'session/history': () => ({ sessionId: 'child-session', header: { cwd: '/work' }, total: events.length, events, nextCursor: null }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
+    }
+    const controller = new SessionController(connection)
+    const parent = controller.getSnapshot().sessionId
+    const info = await controller.forkSession('branch name')
+    expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, name: 'branch name' }])
+    expect(info).toMatchObject({ sessionId: 'child-session', title: 'branch name', turns: 1, replayed: true })
+    // The child goes through the ordinary resume flow: resume the new id, close the parent.
+    expect(calls.find(call => call[0] === 'session/resume')).toEqual(['session/resume', { sessionId: 'child-session' }])
+    expect(calls.find(call => call[0] === 'session/close')).toEqual(['session/close', { sessionId: parent }])
+    const state = controller.getSnapshot()
+    expect(state.sessionId).toBe('child-session')
+    expect(state.title).toBe('branch name')
+    expect(state.cwd).toBe('/work')
+    expect(state.items.map(item => item.kind)).toEqual(['banner', 'user', 'turn-end'])
+
+    // A blank name is not sent at all.
+    const bare = fakeConnection({
+      'session/fork': () => ({ sessionId: 'child-2', at: 0 }),
+      'session/history': () => ({ sessionId: 'child-2', header: { cwd: '/work' }, total: 0, events: [], nextCursor: null }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(bare.connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['session/set-config', 'session/history', 'session/fork'] } }
+    const second = new SessionController(bare.connection)
+    const secondParent = second.getSnapshot().sessionId
+    await second.forkSession('   ')
+    const forkCall = bare.calls.find(call => call[0] === 'session/fork')
+    expect(forkCall?.[1]).toEqual({ sessionId: secondParent })
+    expect((forkCall?.[1] as { name?: string }).name).toBeUndefined()
+    void notify
+  })
+
+  it('refuses to fork without the bridge capability or while a turn runs', async () => {
+    const { connection } = fakeConnection()
+    const controller = new SessionController(connection)
+    await expect(controller.forkSession('x')).rejects.toThrow('fork needs the sessionData service in this profile')
+
+    const capable = fakeConnection({ 'session/fork': () => ({ sessionId: 'child-3', at: 0 }) })
+    ;(capable.connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['session/fork'] } }
+    const busy = new SessionController(capable.connection)
+    capable.notify('session.status', { sessionId: busy.getSnapshot().sessionId, status: 'running' })
+    await expect(busy.forkSession('x')).rejects.toThrow('session is still running')
+    expect(busy.getSnapshot().hint).toBe('still running')
+    expect(capable.calls.some(call => call[0] === 'session/fork')).toBe(false)
+  })
 })

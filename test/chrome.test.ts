@@ -100,7 +100,7 @@ describe('menu (freehand _menu)', () => {
   it('pages long matches with "N of M · ↑↓ for more"', () => {
     const lines = menuLines('/', p, 100, 0)
     expect(lines.length).toBeGreaterThan(8)
-    expect(text(lines).at(-1)).toBe('   1 of 19 · ↑↓ for more')
+    expect(text(lines).at(-1)).toBe('   1 of 20 · ↑↓ for more')
   })
   it('shows inside matches after starts-with matches', () => {
     expect(text(menuLines('/del', p, 100, 0))[0]).toContain('/model')
