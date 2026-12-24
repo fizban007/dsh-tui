@@ -339,9 +339,12 @@ export class LoopGuard {
     );
     if (hit === undefined) return undefined;
     const [period, repeats, prefixIdx] = hit;
+    // Name the tool whose arguments looped (`finish`, `shell`, `edit`, `write`, …): the
+    // same substring shape means different things for a summary JSON and a file write.
+    const toolLabel = typeof toolName === 'string' && toolName.length > 0 ? `${toolName} ` : '';
     return {
       inReasoning: false,
-      reason: `consecutive ${period}-char substring repeated ${repeats} times in tool arguments`,
+      reason: `consecutive ${period}-char substring repeated ${repeats} times in ${toolLabel}tool arguments`,
       preLoopPrefix: tracker.buf.slice(0, prefixIdx).trimEnd(),
     };
   }

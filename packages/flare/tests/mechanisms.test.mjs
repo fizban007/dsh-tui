@@ -797,3 +797,125 @@ test('/btw cancel aborts an in-flight side question for the session', async () =
   assert.deepEqual(flareService.cancelBtw({ sessionId: 'sess-btw' }), { cancelled: 0 });
   await fs.rm(repo, { recursive: true, force: true });
 });
+
+test('tool-argument loop reasons name the tool that looped', () => {
+  const segment = 'checked src/lib.rs line 42 and confirmed it matches; ';
+  for (const toolName of ['finish', 'shell']) {
+    const guard = new LoopGuard();
+    let hit;
+    for (let i = 0; i < 12 && hit === undefined; i += 1) hit = guard.pushToolArgs(0, toolName, segment);
+    assert.ok(hit, `${toolName} arguments loop detected`);
+    assert.match(
+      hit.reason,
+      new RegExp(`^consecutive \\d+-char substring repeated \\d+ times in ${toolName} tool arguments$`),
+    );
+  }
+  // No tool name: the plain wording, which still ends in "tool arguments".
+  const bare = new LoopGuard();
+  let bareHit;
+  for (let i = 0; i < 12 && bareHit === undefined; i += 1) bareHit = bare.pushToolArgs(0, '', segment);
+  assert.ok(bareHit);
+  assert.match(bareHit.reason, /substring repeated \d+ times in tool arguments$/);
+});
+
+test('worker loop breaks surface the detection reason in the nudge and the final summary', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-loop-'));
+  const repeated = 'Let me check the same file again and again before editing it. ';
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      for (let i = 0; i < 8; i += 1) yield { reasoning_delta: { text: repeated } };
+      yield { completed: { continuation: { continuation_id: 'loop-cont' }, finish_reason: 'stop', prompt_tokens: 10, reused_tokens: 0, output_tokens: 10 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: false, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read the files',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  // Two broken rounds (each nudged), then the third detection ends the worker.
+  assert.equal(starts.length, 3);
+  const nudges = progress.filter(event => event.phase === 'nudge');
+  assert.equal(nudges.length, 2);
+  for (const nudge of nudges) {
+    assert.match(
+      nudge.message,
+      /^repetition loop \(consecutive \d+-char substring repeated \d+ times in reasoning\) — restarting worker$/,
+    );
+  }
+  assert.match(
+    result,
+    /^success: false\nSummary: worker entered a repetition loop after 2 breaks \(consecutive \d+-char substring repeated \d+ times in reasoning\)/,
+  );
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('worker round-limit exhaustion is reported as a round limit, not a repetition loop', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-rounds-'));
+  await fs.writeFile(
+    path.join(repo, 'a.txt'),
+    `${Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join('\n')}\n`,
+  );
+  const starts = [];
+  const client = {
+    async *sessionTurn(start) {
+      const index = starts.length;
+      starts.push(start);
+      const args = JSON.stringify({ path: 'a.txt', start_line: index + 1, end_line: index + 2 });
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-${index}`,
+          name: 'read',
+          arguments_delta: args,
+          completed: true,
+          arguments_json: args,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: false, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read the files',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    // A fractional budget: the limit is truncated to a positive integer, and the
+    // summary names that integer rather than the internal constant.
+    maxRounds: 2.9,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.equal(starts.length, 2);
+  assert.match(result, /^success: false\nSummary: worker reached 2-round limit without calling finish/);
+  assert.doesNotMatch(result, /repetition loop/);
+  await fs.rm(repo, { recursive: true, force: true });
+});

@@ -504,7 +504,11 @@ export async function runWorker({
   sessionId,
   authorizer,
   onProgress,
+  maxRounds = MAX_ROUNDS,
 }) {
+  // The round budget, as a positive integer: tests pass a small value to exercise the
+  // round-limit path without mocking 64 rounds of the continuation protocol.
+  const roundLimit = Number.isFinite(maxRounds) && Number(maxRounds) >= 1 ? Math.trunc(Number(maxRounds)) : MAX_ROUNDS;
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
   if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
@@ -612,7 +616,7 @@ export async function runWorker({
 
   try {
     emitProgress({ phase: 'start', round: 0 });
-    for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    for (let round = 0; round < roundLimit; round += 1) {
       if (signal?.aborted) {
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
         break;
@@ -643,9 +647,19 @@ export async function runWorker({
         done = await streamWorkerTurn(client, start, signal, loopGuard, emitReasoning);
       } catch (error) {
         if (error instanceof WorkerLoopDetected) {
+          // `detection.reason` says what looped (a `finish` JSON summary, a `shell`
+          // command, an `edit`/`write` payload, its period and repeats): surface it in
+          // both the nudge and the terminal summary instead of the bare label.
+          const detectionReason = typeof error.detection?.reason === 'string' ? error.detection.reason.trim() : '';
           if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
             loopBreaksUsed += 1;
-            emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('repetition loop — restarting worker') });
+            emitProgress({
+              phase: 'nudge',
+              round: round + 1,
+              message: nudgeText(detectionReason.length > 0
+                ? `repetition loop (${detectionReason}) — restarting worker`
+                : 'repetition loop — restarting worker'),
+            });
             if (loopBreakBaseLen === undefined) loopBreakBaseLen = deltaMessages.length;
             else deltaMessages = deltaMessages.slice(0, loopBreakBaseLen);
             deltaMessages.push(textMessage(
@@ -656,7 +670,9 @@ export async function runWorker({
           }
           workerReturn = {
             success: false,
-            summary: 'worker entered a repetition loop',
+            summary: detectionReason.length > 0
+              ? `worker entered a repetition loop after ${MAX_LOOP_BREAKS_PER_WORKER} breaks (${detectionReason})`
+              : `worker entered a repetition loop after ${MAX_LOOP_BREAKS_PER_WORKER} breaks`,
             pins: [],
             image_pins: [],
           };
@@ -939,9 +955,12 @@ export async function runWorker({
       deltaMessages = usedAppended ? [] : nextDeltas;
     }
     if (workerReturn === undefined) {
+      // The loop ran out of rounds; that is not a repetition loop — the loop guard
+      // (which reports its own `WorkerLoopDetected` above) never fired. Saying so keeps
+      // the failure summary honest about which limit was hit.
       workerReturn = {
         success: false,
-        summary: 'worker entered a repetition loop',
+        summary: `worker reached ${roundLimit}-round limit without calling finish`,
         pins: [],
         image_pins: [],
       };
