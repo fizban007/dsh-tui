@@ -29,6 +29,25 @@ function lastAssistantContinuation(session) {
   return undefined;
 }
 
+/**
+ * Whether a compaction stream failure means the parent continuation is not usable
+ * (`NOT_FOUND` / `FAILED_PRECONDITION`) — in which case ordinary basic compaction can still
+ * do the job.
+ *
+ * The Flare protocol reports the lowercase string form through `event.error.code`, while a
+ * gRPC `ServiceError` carries the numeric status (5 = `NOT_FOUND`, 9 = `FAILED_PRECONDITION`)
+ * and some paths pass the uppercase enum name — so all three shapes are recognised.
+ */
+export function isContinuationUnavailableError(error) {
+  const code = error?.code;
+  if (typeof code === 'number') return code === 5 || code === 9;
+  if (typeof code === 'string') {
+    const normalized = code.trim().toLowerCase();
+    return normalized === 'not_found' || normalized === 'failed_precondition';
+  }
+  return false;
+}
+
 export class FlareCompactionEngine extends BasicCompactionEngine {
   static inject = ['flare', 'llm', 'tokenMeter', 'sessions', 'sessionProjections'];
   static Config = BasicCompactionEngine.Config;
@@ -133,7 +152,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
         }
       }
     } catch (error) {
-      if (error?.code === 'not_found' || error?.code === 'failed_precondition') {
+      if (isContinuationUnavailableError(error)) {
         return super.summarize(input, agent, signal);
       }
       throw error;

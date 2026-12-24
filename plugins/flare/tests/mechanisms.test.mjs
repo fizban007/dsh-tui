@@ -1339,3 +1339,189 @@ test('without a maxRounds budget the loop guard is what stops a varying-free rep
   assert.doesNotMatch(result, /round limit/);
   await fs.rm(repo, { recursive: true, force: true });
 });
+
+test('a single-shell round that stops before executing deletes the eagerly appended continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-leak-'));
+  await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
+  const appended = [];
+  const deleted = [];
+  const starts = [];
+  let appends = 0;
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      // One no-op shell call every round, with a distinct argument so the repeated-call
+      // signature guard stays out of it: the no-op guard allows the first, nudges the second
+      // and terminates the third — so rounds 2 and 3 break out before the shell (and the
+      // eager append that went with it) is ever consumed.
+      const args = JSON.stringify({ command: `echo something ${starts.length}`, cwd: '.' });
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: `call-shell-${starts.length}`,
+          name: 'shell',
+          arguments_delta: args,
+          completed: true,
+          arguments_json: args,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: `worker-${starts.length}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async append(header, chunks) {
+      const texts = [];
+      for await (const chunk of chunks) texts.push(chunk.text);
+      appends += 1;
+      const id = `append-cont-${appends}`;
+      appended.push({ header, text: texts.join(''), id });
+      return { continuation: { continuation_id: id } };
+    },
+    async deleteContinuation(id) { deleted.push(id); },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service: scoutService(client),
+    kind: 'scout',
+    assignment: 'check the no-op guard',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.equal(starts.length, 3, 'allowed, nudged then terminated');
+  assert.equal(appended.length, 3, 'every single-shell round opened its own continuation');
+  assert.match(result, /^success: false\nSummary: read-only scout transaction issued consecutive no-op shell commands/);
+  assert.equal(starts[1].parent_continuation_id, 'append-cont-1', 'round 1 continued from its appended continuation');
+  // Rounds 2 and 3 never reached the shell: their eagerly appended continuations are
+  // deleted instead of leaking on the server (round 1's is continued from, and the worker's
+  // own per-round continuations are cleaned up as it moves on).
+  assert.deepEqual(
+    deleted.filter(id => id.startsWith('append-cont-')).sort(),
+    ['append-cont-1', 'append-cont-2', 'append-cont-3'],
+  );
+  assert.equal(deleted.includes('trunk-cont'), false);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('an aborted single-shell round deletes the eagerly appended continuation', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-abort-'));
+  await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
+  const controller = new AbortController();
+  const deleted = [];
+  const client = {
+    async *sessionTurn() {
+      const args = JSON.stringify({ command: 'cat hello.txt', cwd: '.' });
+      yield {
+        tool_call_delta: {
+          call_index: 0,
+          id: 'call-shell',
+          name: 'shell',
+          arguments_delta: args,
+          completed: true,
+          arguments_json: args,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: 'worker-1' }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async append(header, chunks) {
+      for await (const chunk of chunks) { /* drained when the round closes the queue */ }
+      // Abort while the append is closing: the round breaks before the shell runs.
+      controller.abort();
+      return { continuation: { continuation_id: 'append-abort-cont' } };
+    },
+    async deleteContinuation(id) { deleted.push(id); },
+  };
+  const result = await runWorker({
+    service: scoutService(client),
+    kind: 'scout',
+    assignment: 'read hello',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: controller.signal,
+    onProgress: () => {},
+  });
+  assert.match(result, /^success: false\nSummary: cancelled/);
+  // The eagerly appended continuation is cleaned up first (the worker's own is deleted at
+  // the end of the run); the trunk continuation is never touched.
+  assert.equal(deleted[0], 'append-abort-cont');
+  assert.equal(deleted.includes('trunk-cont'), false);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('pins of a queued modify worker are labelled as pre-batch disk', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-pins-queued-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'line 1\nline 2\nline 3\n');
+  await fs.writeFile(path.join(repo, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const writeArgs = JSON.stringify({ path: 'a.txt', content: 'line 1\nchanged\nline 3\n' });
+  const finishArgs = JSON.stringify({
+    success: true,
+    summary: 'updated a.txt',
+    pins: [{ path: 'a.txt', start_line: 1, end_line: 2, note: 'context' }],
+    image_pins: [{ path: 'shot.png', note: 'visual' }],
+  });
+  const makeClient = () => {
+    let round = 0;
+    return {
+      async *sessionTurn() {
+        round += 1;
+        const call = round === 1 ? { name: 'write', args: writeArgs } : { name: 'finish', args: finishArgs };
+        yield {
+          tool_call_delta: {
+            call_index: 0,
+            id: `call-${round}`,
+            name: call.name,
+            arguments_delta: call.args,
+            completed: true,
+            arguments_json: call.args,
+          },
+        };
+        yield { completed: { continuation: { continuation_id: `worker-cont-${round}` }, finish_reason: 'tool_calls', prompt_tokens: 12, reused_tokens: 8, output_tokens: 2 } };
+      },
+      async deleteContinuation() {},
+    };
+  };
+  const service = {
+    client: undefined,
+    adapter: {
+      async capabilities() {
+        return {
+          strict_tools: true,
+          speculative_grammar_delivery: true,
+          supports_vision: true,
+          allow_logprobs: true,
+          max_image_bytes: 1024 * 1024,
+          max_model_len: 1000000,
+        };
+      },
+    },
+  };
+  const run = (onModifyResult) => {
+    service.client = makeClient();
+    return runWorker({
+      service,
+      kind: 'modify',
+      assignment: 'Change a.txt',
+      allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-modify',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+      onModifyResult,
+    });
+  };
+
+  // An early joiner of a parallel batch: its edits are queued, not in the repository yet, so
+  // the pinned snippets came from the pre-batch tree and the label has to say so.
+  const queuedResult = await run(async () => undefined);
+  assert.match(queuedResult, /Pins \(verbatim from pre-batch disk; this worker's edits are queued\):/);
+  assert.match(queuedResult, /Image pins \(attached visually in order from pre-batch disk; this worker's edits are queued\):/);
+  assert.match(queuedResult, /--- a\.txt:1-2 \(context\) ---\nL1: line 1\nL2: line 2/);
+  assert.match(queuedResult, /\[image 1\] shot\.png \(image\/png, 4 B\) — visual/);
+
+  // A single modify applies as it reports: the pins see the disk as it stands.
+  const appliedResult = await run(async () => ({ modified_paths: ['a.txt'], conflicts: [] }));
+  assert.match(appliedResult, /Pins \(verbatim from disk\):/);
+  assert.match(appliedResult, /Image pins \(attached visually in order from disk\):/);
+  assert.equal(appliedResult.includes('pre-batch disk'), false);
+  await fs.rm(repo, { recursive: true, force: true });
+});

@@ -158,11 +158,20 @@ function parseArgs(raw) {
   }
 }
 
-function formatPinsBlock(pins, dropped) {
+/**
+ * The pins a worker asked for, read verbatim from `repoRoot`.
+ *
+ * `queued` says the worker's own edits were NOT applied to `repoRoot` yet (an early joiner
+ * of a parallel `modify` batch): the snippets were read from the pre-batch tree, so the
+ * label has to say so instead of promising a view that already includes this worker's work.
+ */
+function formatPinsBlock(pins, dropped, queued = false) {
   if (pins.length === 0 && dropped === 0) return '';
   let out = '';
   if (pins.length > 0) {
-    out += '\n\nPins (verbatim from disk):';
+    out += queued
+      ? "\n\nPins (verbatim from pre-batch disk; this worker's edits are queued):"
+      : '\n\nPins (verbatim from disk):';
     for (const pin of pins) {
       const header = pin.note.length > 0
         ? `\n--- ${pin.path}:${pin.start_line}-${pin.end_line} (${pin.note}) ---\n`
@@ -174,11 +183,14 @@ function formatPinsBlock(pins, dropped) {
   return out;
 }
 
-function formatImagePinsBlock(pins, dropped) {
+/** The image pins, attached in order; the same `queued` caveat as {@link formatPinsBlock}. */
+function formatImagePinsBlock(pins, dropped, queued = false) {
   if (pins.length === 0 && dropped === 0) return '';
   let out = '';
   if (pins.length > 0) {
-    out += '\n\nImage pins (attached visually in order from disk):';
+    out += queued
+      ? "\n\nImage pins (attached visually in order from pre-batch disk; this worker's edits are queued):"
+      : '\n\nImage pins (attached visually in order from disk):';
     for (let index = 0; index < pins.length; index += 1) {
       const pin = pins[index];
       const dims = pin.width !== undefined && pin.height !== undefined ? `${pin.width}x${pin.height}, ` : '';
@@ -1047,9 +1059,17 @@ export async function runWorker({
         if (readonlyTerminate !== undefined) break;
       }
       if (appendQueue !== undefined) {
+        // The round left before the consumption block above ran (an abort, or a guard that
+        // terminated or nudged the shell before it executed). The eager append already
+        // opened a server-side continuation we will never continue from: delete it, the
+        // same way the error branch inside the loop does, so it does not leak.
         appendQueue.end();
-        await appendPromise;
+        const appendResponse = await appendPromise;
         appendQueue = undefined;
+        const appendedId = appendResponse?.continuation?.continuation_id;
+        if (typeof appendedId === 'string' && appendedId.length > 0 && appendedId !== currentContinuationId) {
+          await deleteWorkerContinuation(appendedId);
+        }
       }
       if (signal?.aborted) {
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
@@ -1137,8 +1157,10 @@ export async function runWorker({
           ? partialRoundLimitSummary(workerReturn.summary, diff)
           : workerReturn.summary.trim();
         let content = `success: ${succeeded ? 'true' : 'false'}\nSummary: ${summary}`;
-        content += formatPinsBlock(hydrated.pins, hydrated.dropped);
-        content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
+        // Pins are hydrated from the repository: when this worker's work is still queued in
+        // the batch, that repository is the pre-batch tree and the label says so.
+        content += formatPinsBlock(hydrated.pins, hydrated.dropped, queued);
+        content += formatImagePinsBlock(imagePins.pins, imagePins.dropped, queued);
         content += formatDiffSection(diff);
         content += formatConflictsBlock(conflicts);
         content += formatSiblingConflictsBlock(siblingConflicts);
