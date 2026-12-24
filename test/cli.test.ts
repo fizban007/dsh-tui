@@ -41,6 +41,17 @@ describe('config override flags', () => {
       error.mockRestore()
     }
   })
+  it('rejects a --url that embeds credentials, without echoing it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(await main(['--url', 'http://operator:pw-marker-999@host:8001'])).toBe(2)
+      const printed = error.mock.calls.flat().join('\n')
+      expect(printed).toContain('must not embed credentials')
+      expect(printed).not.toContain('pw-marker-999')
+    } finally {
+      error.mockRestore()
+    }
+  })
 })
 
 describe('CLI help', () => {

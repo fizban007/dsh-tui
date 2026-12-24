@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { appRunnerRows, hasBridgeRow, hasSdkStartup, presetRegistryRowsWithoutPresets, sdkServerRows } from '../dsh/profile.js'
+import { redactSecrets, urlHasCredentials } from '../core/redact.js'
 import type { ConfigOverrides, DshRow, ResolvedTarget } from '../types.js'
 
 export type OverlayMode = 'bridge' | 'stock'
@@ -62,6 +63,13 @@ export function resolveConfigOverrides(rows: DshRow[], options: OverlayOptions):
   for (const id of Object.keys(requested).sort()) {
     const config = requested[id] ?? {}
     if (Object.keys(config).length === 0) continue
+    // The override lands in a temporary overlay file and in the `/diag` + `probe`
+    // summary, so a password embedded in an endpoint URL has to go via the env.
+    for (const [key, value] of Object.entries(config)) {
+      if (typeof value === 'string' && urlHasCredentials(value)) {
+        throw new Error(`config override ${id}.${key} must not embed credentials in a URL: pass them through the target environment instead`)
+      }
+    }
     if (!ids.has(id)) {
       ignored.push(id)
       continue
@@ -86,7 +94,8 @@ export function summarizeOverlay(rows: DshRow[], options: OverlayOptions): Overl
   return {
     disabled: disabled.map(row => row.name.length > 0 ? `${row.id} (${row.name})` : row.id),
     inserted,
-    overridden: applied.map(entry => `${entry.id} (${Object.entries(entry.config).map(([key, value]) => `${key}=${String(value)}`).join(', ')})`),
+    // Printed by `/diag` and `probe`, so values are scrubbed of token shapes.
+    overridden: applied.map(entry => `${entry.id} (${Object.entries(entry.config).map(([key, value]) => `${key}=${redactSecrets(String(value), [])}`).join(', ')})`),
     ignoredOverrides: ignored,
   }
 }

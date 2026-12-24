@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { rmSync } from 'node:fs'
 import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
-import { redactSecrets, secretValues } from '../core/redact.js'
+import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDump } from './profile.js'
 import { dshBin, dshProcessEnv } from './spawn.js'
 import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
@@ -99,9 +99,14 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const args = ['--profile', target.profile]
   for (const patch of target.patches) args.push('--patch', patch)
   args.push('--patch', overlay.path)
+  const childEnv = dshProcessEnv(target)
+  // Diagnostics are collected and displayed in several places (`/diag`, `probe`, `raw`,
+  // startup errors), so redact at this one boundary: the secrets come from the same
+  // effective environment the child receives — inherited values included.
+  const secrets = effectiveSecretValues(target.env ?? {})
   const child = spawn(dshBin(), args, {
     cwd: target.cwd,
-    env: dshProcessEnv(target),
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   const stderrLines: string[] = []
@@ -114,7 +119,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
       if (index < 0) break
       const line = stderrPartial.slice(0, index).trimEnd()
       stderrPartial = stderrPartial.slice(index + 1)
-      if (line.length > 0 && stderrLines.length < 500) stderrLines.push(line)
+      if (line.length > 0 && stderrLines.length < 500) stderrLines.push(redactSecrets(line, secrets))
     }
   })
   let spawnError: Error | undefined
@@ -138,7 +143,6 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   const client = new JsonRpcClient(child.stdout, child.stdin)
   client.start()
-  const secrets = secretValues(target.env ?? {})
   client.onProtocolError((line) => {
     if (protocolWarnings.length < 50) {
       protocolWarnings.push(redactSecrets(line, secrets).slice(0, 200))

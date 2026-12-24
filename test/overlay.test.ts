@@ -132,4 +132,16 @@ describe('config overrides', () => {
   it('applies no overrides when none were requested', () => {
     expect(summarizeOverlay(parseDump(ROWS), { mode: 'stock' })).toMatchObject({ overridden: [], ignoredOverrides: [] })
   })
+  it('rejects a credential-bearing endpoint URL in an override', () => {
+    const rows = parseDump(WITH_AGENT)
+    const options = { mode: 'stock' as const, configOverrides: { 'flare-agent': { baseURL: 'http://operator:pw-marker-999@host:8001' } } }
+    expect(() => resolveConfigOverrides(rows, options)).toThrow(/must not embed credentials/)
+    expect(() => buildOverlayText(target, rows, options)).toThrow(/must not embed credentials/)
+  })
+  it('scrubs token shapes out of the override summary shown by /diag and probe', () => {
+    const rows = parseDump(WITH_AGENT)
+    const options = { mode: 'stock' as const, configOverrides: { 'flare-agent': { apiKey: 'sk-marker-1234567890' } } }
+    const overridden = summarizeOverlay(rows, options).overridden
+    expect(overridden).toEqual(['flare-agent (apiKey=[redacted])'])
+  })
 })

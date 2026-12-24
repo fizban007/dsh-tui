@@ -8,6 +8,7 @@ import { VERSION } from './version.js'
 import { runProbe } from './commands/probe.js'
 import { runRaw } from './commands/raw.js'
 import { runTui } from './tui.js'
+import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
 
@@ -35,7 +36,7 @@ Options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
   --no-agents-md        skip repository AGENTS.md in the flare prompt (flare-agent.loadAgentsMd)
   --progress-updates    keep flare-agent's "Progress updates" prompt block (the flare profile turns it off)
-  --url <url>           flare server endpoint (llm-flare.baseURL)
+  --url <url>           flare server endpoint (llm-flare.baseURL; no user:pass@)
   -V, --version         print the version
   --help                show this help
 
@@ -161,6 +162,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   if (values.url !== undefined && values.url.trim().length === 0) {
     console.error('--url needs a value: dsh-tui --url http://host:port')
+    return 2
+  }
+  // The value is written into the overlay patch and shown by `/diag` and `probe`,
+  // so a password embedded in the URL is rejected rather than echoed.
+  if (values.url !== undefined && urlHasCredentials(values.url.trim())) {
+    console.error('--url must not embed credentials (scheme://user:pass@host): pass them through the target environment instead')
     return 2
   }
   let target
