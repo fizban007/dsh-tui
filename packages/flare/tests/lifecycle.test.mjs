@@ -6,9 +6,12 @@ import {
   getTrunkLeaf,
   isContinuationPinned,
   pinContinuation,
+  recordTrunkLeaf,
   retireContinuation,
   unpinContinuation,
 } from '../src/state.js';
+import { apply as applyAgent } from '../agent.js';
+import { Config as LlmFlareConfig } from '../index.js';
 
 const CAPS = {
   model_id: 'local/model',
@@ -208,6 +211,55 @@ test('the trunk leaf is recorded per session and dropped with the session state'
   assert.equal(getTrunkLeaf('sess-leaf'), 'leaf-recorded');
   clearSessionState('sess-leaf');
   assert.equal(getTrunkLeaf('sess-leaf'), undefined);
+});
+
+/** A fake plugin context that captures the `agent/disposed` handler agent.js registers. */
+function disposedHarness(adapter) {
+  let disposed;
+  const ctx = {
+    get(name) { return name === 'flare' ? { adapter } : undefined; },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on(name, handler) { if (name === 'agent/disposed') disposed = handler; },
+  };
+  applyAgent(ctx, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  return disposed;
+}
+
+test('llm-flare keeps the trunk leaf on session close by default (flare-code parity)', () => {
+  assert.equal(LlmFlareConfig({}).retireTrunkOnSessionClose, false);
+});
+
+test('a disposed session keeps its residual trunk leaf unless retiring is switched on', () => {
+  const deleted = [];
+  const adapter = { config: {}, retireContinuation(id) { deleted.push(id); } };
+  const disposed = disposedHarness(adapter);
+  recordTrunkLeaf('sess-keep', 'leaf-keep');
+
+  disposed({ agent: { session: { id: 'sess-keep' } } });
+  assert.deepEqual(deleted, [], 'the persisted leaf survives a dispose by default');
+  assert.equal(getTrunkLeaf('sess-keep'), undefined, 'per-session state is still cleared');
+});
+
+test('retireTrunkOnSessionClose retires the residual trunk leaf when switched on', () => {
+  const deleted = [];
+  const adapter = {
+    config: { retireTrunkOnSessionClose: true },
+    retireContinuation(id) { deleted.push(id); },
+  };
+  const disposed = disposedHarness(adapter);
+  recordTrunkLeaf('sess-drop', 'leaf-drop');
+
+  disposed({ agent: { session: { id: 'sess-drop' } } });
+  assert.deepEqual(deleted, ['leaf-drop']);
+  assert.equal(getTrunkLeaf('sess-drop'), undefined);
 });
 
 test('a non-persistent turn (no sessionId) never retires or records anything', async () => {

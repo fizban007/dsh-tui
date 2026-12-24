@@ -24,10 +24,12 @@ export const Config = z.object({
   followMaxConcurrency: z.boolean().default(true),
   /**
    * Delete the session's residual trunk continuation when the agent is disposed.
-   * Keeps O(1) live trunk records per session, but the first turn of a resumed
-   * session then rebuilds from the transcript (one full re-prefill).
+   * Off by default, matching flare-code: the persisted leaf stays, so a resumed
+   * session reuses the continuation instead of rebuilding from the transcript
+   * (one full re-prefill). Turning it on keeps O(1) live trunk records per
+   * session at the cost of that re-prefill.
    */
-  retireTrunkOnSessionClose: z.boolean().default(true),
+  retireTrunkOnSessionClose: z.boolean().default(false),
 });
 
 /**

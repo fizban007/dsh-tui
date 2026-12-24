@@ -334,14 +334,14 @@ export function apply(ctx, config) {
 
   ctx.on('agent/disposed', ({ agent }) => {
     const sessionId = agent.session.id;
-    // Retire the session's residual trunk leaf (flare-code keeps O(1) live trunk
-    // records). Deleting it costs one full re-prefill on the first turn of a resumed
-    // session (the `not_found` rebuild path), so `llm-flare.retireTrunkOnSessionClose`
-    // can switch it off. A fork still pinning the id defers the delete until it ends.
+    // Retire the session's residual trunk leaf when asked to (`llm-flare.retireTrunkOnSessionClose`,
+    // off by default like flare-code: keeping the leaf lets a resumed session reuse the
+    // continuation instead of paying one full re-prefill via the `not_found` rebuild path).
+    // A fork still pinning the id defers the delete until it ends.
     const adapter = ctx.get('flare')?.adapter;
     const leaf = getTrunkLeaf(sessionId);
     if (leaf !== undefined
-      && adapter?.config?.retireTrunkOnSessionClose !== false
+      && adapter?.config?.retireTrunkOnSessionClose === true
       && typeof adapter?.retireContinuation === 'function') {
       adapter.retireContinuation(leaf);
     }

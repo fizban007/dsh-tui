@@ -43,7 +43,7 @@ Config fields for `llm-flare`:
 | `timeoutMs` | `120000` | deadline for unary capability/continuation RPCs |
 | `catalog` | `dsh` | `dsh` sends the request's DSH tool schemas; `flare` declares flare-code's full immutable catalog once at token 0 and restricts main-thread turns to the visible DSH tools |
 | `followMaxConcurrency` | `true` | Size the host agent loop's parallel tool-call budget from the server's `max_concurrency` |
-| `retireTrunkOnSessionClose` | `true` | Delete the session's residual trunk continuation when the agent is disposed; the first turn of a resumed session then rebuilds from the transcript (one full re-prefill) |
+| `retireTrunkOnSessionClose` | `false` | Delete the session's residual trunk continuation when the agent is disposed (off by default, matching flare-code): keeping it lets a resumed session reuse the continuation, deleting it keeps O(1) live trunk records per session at the cost of one full re-prefill on the next resumed turn |
 
 Config fields for `flare-agent`:
 
@@ -209,9 +209,10 @@ Verification of the migration:
   every fork reuses), and it happens only after the replacement continuation
   exists. Three sites: a rejected anchor's id once the fresh continuation is
   minted, the parent orphaned by a rebuild retry once the rebuilt one exists,
-  and the session's residual leaf on `agent/disposed`
-  (`retireTrunkOnSessionClose: false` keeps it, which saves the re-prefill a
-  resumed session would otherwise pay on its first turn). A missing record
+  and, only when asked, the session's residual leaf on `agent/disposed`
+  (`retireTrunkOnSessionClose` defaults to `false` — like flare-code the leaf is
+  kept, which saves the re-prefill a resumed session would otherwise pay on its
+  first turn; `true` retires it and keeps O(1) live trunk records). A missing record
   (`not_found`) is swallowed, and a fork still naming an id — a worker's first
   round, `/btw`, or compaction — pins it, so the delete waits for the fork's
   last round to finish instead of aborting it. A server restart or LRU eviction
