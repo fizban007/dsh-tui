@@ -1292,8 +1292,10 @@ export interface RestoreResult {
  * — the files a later turn created — except those the target's own `.gitignore`
  * ignores (asked of `git check-ignore` once the target's ignore files are on disk),
  * and anything neither tree knows about (build output, `node_modules`) is untouched.
- * Best-effort like the capture: failures come back as `{ ok: false, error }`, never
- * as an exception.
+ * A pre-rewind tree whose own listing cannot be read (an `ls-tree` that outgrew its
+ * cap, say) refuses the restore before anything is written, rather than skipping the
+ * removals and calling the result a success (audit S17). Best-effort like the
+ * capture: failures come back as `{ ok: false, error }`, never as an exception.
  */
 export async function restoreGitTree(cwd: string, tree: string, options: RestoreOptions = {}): Promise<RestoreResult> {
   const fail = (error: string): RestoreResult => ({ ok: false, restored: 0, removed: 0, error })
@@ -1312,6 +1314,19 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     return fail(listed.error)
   }
   const target = listed.paths
+  // The pre-rewind tree's listing decides which files a later turn created, so it has
+  // to be readable before anything is written: an overflowing or unreadable listing
+  // used to skip the removals and still report success, leaving those files behind
+  // while the UI said the rewind worked (audit S17). Refuse the restore instead —
+  // nothing is checked out and nothing is deleted.
+  let current: string[] | undefined
+  if (options.currentTree !== undefined) {
+    const currentListing = await gitTreePathsResult(root, options.currentTree, listing)
+    if (!currentListing.ok) {
+      return fail(`the pre-rewind tree could not be listed, so files a later turn created would be left behind: ${currentListing.error}`)
+    }
+    current = currentListing.paths
+  }
 
   let dir: string
   try {
@@ -1332,7 +1347,6 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   }
 
   let removed = 0
-  const current = options.currentTree === undefined ? undefined : await gitTreePaths(root, options.currentTree, listing)
   if (current !== undefined) {
     const keep = new Set(target)
     const candidates = current.filter(rel => !keep.has(rel))

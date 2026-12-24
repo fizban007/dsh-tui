@@ -842,6 +842,40 @@ describe('tree path listings (audit S13)', () => {
     expect(missing.ok).toBe(false)
     expect(missing.error).toMatch(/is not in this repository/)
   })
+
+  it('refuses the restore when the pre-rewind tree cannot be listed (audit S17)', async () => {
+    const repo = gitRepo()
+    // Turn 1 holds only a.txt; turn 2 adds a dozen files, so its own path listing
+    // outgrows a small cap while the target's still fits.
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    for (let index = 0; index < 12; index += 1) {
+      writeFileSync(join(repo, `created-${String(index).padStart(2, '0')}.txt`), 'later\n', 'utf8')
+    }
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    const cap = 40
+    expect((await gitTreePathsResult(repo, turn1.tree as string, { maxBuffer: cap })).ok).toBe(true)
+    expect((await gitTreePathsResult(repo, turn2.tree as string, { maxBuffer: cap })).ok).toBe(false)
+
+    // The pre-rewind listing is what decides which files a later turn created. It used
+    // to overflow, skip the removals and still report ok — the files stayed behind
+    // while the UI said the rewind worked.
+    const restored = await restoreGitTree(repo, turn1.tree as string, {
+      currentTree: turn2.tree as string,
+      listingMaxBytes: cap,
+    })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/pre-rewind tree could not be listed/)
+    expect(restored.error).toMatch(/exceeded 40 bytes/)
+    // Nothing was checked out and nothing was removed: the restore refused before it
+    // touched the working tree.
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+    expect(existsSync(join(repo, 'created-00.txt'))).toBe(true)
+    expect(existsSync(join(repo, 'created-11.txt'))).toBe(true)
+  })
 })
 
 describe('cancelled captures (audit S13)', () => {
