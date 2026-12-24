@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,6 +203,110 @@ test('scout worker forks the trunk continuation, executes tools, and hydrates pi
   assert.equal(starts[1].parent_continuation_id, 'worker-cont-1');
   assert.ok(deleted.includes('worker-cont-1'));
   assert.ok(deleted.includes('worker-cont-2'));
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+function gitSync(cwd, ...args) {
+  return execFileSync('git', ['-c', 'user.email=flare@example.com', '-c', 'user.name=Flare Test', ...args], { cwd, encoding: 'utf8' });
+}
+
+async function makeGitRepo(prefix, gitignore) {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  gitSync(repo, 'init', '-q', '.');
+  await fs.writeFile(path.join(repo, '.gitignore'), gitignore);
+  return repo;
+}
+
+test('gitignored churn stays out of a worker diff but is still applied as-is', async () => {
+  const repo = await makeGitRepo('flare-ignore-', 'node_modules/\ndist/\n*.log\n');
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\ntwo\n');
+  await fs.writeFile(path.join(repo, 'kept.log'), 'tracked but ignored\n');
+  gitSync(repo, 'add', '-A');
+  gitSync(repo, 'add', '-f', 'kept.log');
+  gitSync(repo, 'commit', '-qm', 'init');
+
+  const workspace = new OverlayWorkspace(repo);
+  // Builder churn: a dependency cache, a vitest results file and a build output.
+  await workspace.write('node_modules/.vitest-cache/entry.js', 'cache\n'.repeat(400));
+  await workspace.write('node_modules/.vite/results.json', '{"version":1}\n');
+  await workspace.write('dist/bundle.js', 'built\n');
+  await workspace.write('dist/nested/chunk.js', 'chunk\n');
+  // Real source changes, including a tracked file a pattern also matches.
+  await workspace.edit('app.js', 'one', 'ONE');
+  await workspace.write('new.js', 'fresh\n');
+  await workspace.write('kept.log', 'tracked but ignored, edited\n');
+
+  const diff = await workspace.diff();
+  assert.deepEqual(diff.files.map(file => file.rel_path), ['app.js', 'kept.log', 'new.js']);
+  assert.doesNotMatch(diff.combined_diff, /vitest-cache|bundle\.js|results\.json|chunk\.js/);
+  const added = diff.files.reduce((sum, file) => sum + file.added_lines, 0);
+  const removed = diff.files.reduce((sum, file) => sum + file.removed_lines, 0);
+  assert.equal(diff.total_added, added);
+  assert.equal(diff.total_removed, removed);
+  assert.ok(diff.total_added < 20, `cache churn leaked into the total (+${diff.total_added})`);
+
+  // A single accepted modify still applies the worktree as-is, build outputs included,
+  // while the reported touched paths stay filtered.
+  const applied = await workspace.applyToRepo();
+  assert.deepEqual(applied.changes.map(change => change.rel), ['app.js', 'kept.log', 'new.js']);
+  assert.deepEqual(applied.modified_paths, ['app.js', 'kept.log', 'new.js']);
+  assert.equal(await fs.readFile(path.join(repo, 'app.js'), 'utf8'), 'ONE\ntwo\n');
+  assert.equal(await fs.readFile(path.join(repo, 'new.js'), 'utf8'), 'fresh\n');
+  assert.equal(await fs.readFile(path.join(repo, 'kept.log'), 'utf8'), 'tracked but ignored, edited\n');
+  assert.equal(await fs.readFile(path.join(repo, 'dist/bundle.js'), 'utf8'), 'built\n');
+  assert.equal(await fs.readFile(path.join(repo, 'node_modules/.vite/results.json'), 'utf8'), '{"version":1}\n');
+
+  await workspace.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('parallel modify merge discards gitignored outputs from every sibling', async () => {
+  const repo = await makeGitRepo('flare-merge-ignore-', 'node_modules/\ndist/\n');
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\ntwo\nthree\n');
+  gitSync(repo, 'add', '-A');
+  gitSync(repo, 'commit', '-qm', 'init');
+
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await first.write('dist/a.js', 'a\n');
+  await first.write('node_modules/.cache/a.js', 'cache\n');
+  await first.edit('app.js', 'one', 'ONE');
+  await second.write('dist/b.js', 'b\n');
+  await second.write('node_modules/.cache/b.js', 'cache\n');
+  await second.write('other.js', 'second\n');
+
+  const merged = await mergeModifyWorkspaces(repo, [first, second]);
+  assert.deepEqual(merged.conflicts, []);
+  assert.deepEqual(merged.modified_paths, ['app.js', 'other.js']);
+  assert.equal(await fs.readFile(path.join(repo, 'app.js'), 'utf8'), 'ONE\ntwo\nthree\n');
+  assert.equal(await fs.readFile(path.join(repo, 'other.js'), 'utf8'), 'second\n');
+  await assert.rejects(fs.stat(path.join(repo, 'dist/a.js')));
+  await assert.rejects(fs.stat(path.join(repo, 'dist/b.js')));
+  await assert.rejects(fs.stat(path.join(repo, 'node_modules/.cache/a.js')));
+  await assert.rejects(fs.stat(path.join(repo, 'node_modules/.cache/b.js')));
+
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('without git, the always-ignored directory names still filter the change set', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-nogit-'));
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
+  const workspace = new OverlayWorkspace(repo);
+  await workspace.write('node_modules/pkg/index.js', 'dep\n');
+  await workspace.write('target/debug/out', 'build\n');
+  await workspace.write('dist/bundle.js', 'built\n');
+  await workspace.write('src/new.js', 'fresh\n');
+  await workspace.edit('app.js', 'one', 'ONE');
+
+  const diff = await workspace.diff();
+  assert.deepEqual(diff.files.map(file => file.rel_path), ['app.js', 'dist/bundle.js', 'src/new.js']);
+  const applied = await workspace.applyToRepo();
+  assert.deepEqual(applied.modified_paths, ['app.js', 'dist/bundle.js', 'src/new.js']);
+  assert.equal(await fs.readFile(path.join(repo, 'node_modules/pkg/index.js'), 'utf8'), 'dep\n');
+
+  await workspace.dispose();
   await fs.rm(repo, { recursive: true, force: true });
 });
 

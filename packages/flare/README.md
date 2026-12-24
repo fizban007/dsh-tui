@@ -115,6 +115,18 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- Change accounting mirrors flare-code's `collect_changes`:
+  `OverlayWorkspace.changedFiles()` skips `.git`, `node_modules`, `target`,
+  `.venv`, `__pycache__`, and anything the repository ignores — one batched
+  `git check-ignore -z --stdin` per call, index-aware so a tracked file a
+  `.gitignore` pattern matches still counts, with the user's global excludes
+  file disabled to match `load_repo_gitignores` (`.git_ignore(true)`,
+  `.git_exclude(true)`, `.git_global(false)`); without git it falls back to the
+  always-ignored directory names. Build output and dependency churn therefore
+  stay out of the `Changed files (N, +A -R)` summary, `modified_paths`, and the
+  parallel merge. A single accepted modify still applies its upper layer as-is
+  (gitignored outputs and build caches included), like flare-code's
+  `apply_accepted_overlay`.
 - Worker tool calls (up to 64 rounds) stay on their forked continuation,
   passing tool results back as `ROLE_TOOL` deltas. The fork uses
   `require_exact_prefix` on the first round when anchored to a parent

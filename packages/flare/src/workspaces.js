@@ -28,6 +28,80 @@ function hasGitComponent(rel) {
   return rel.split(/[\\/]+/).some(part => part.toLowerCase() === '.git');
 }
 
+/** Directory names that are never part of a worker's change set (flare-code's is_always_ignored_dir_name). */
+const ALWAYS_IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', '.venv', '__pycache__']);
+const CHECK_IGNORE_TIMEOUT_MS = 10_000;
+
+function hasAlwaysIgnoredComponent(rel) {
+  return rel.split('/').some(part => ALWAYS_IGNORED_DIRS.has(part));
+}
+
+/**
+ * Which of `relPaths` git ignores, from one batched `git check-ignore`.
+ *
+ * Default (index-aware) mode: a tracked file stays in the change set even when a
+ * `.gitignore` pattern matches it. The user's global excludes file is disabled
+ * (`core.excludesFile=/dev/null`), so only the repository's own rules apply —
+ * `.gitignore` files and `.git/info/exclude` — mirroring flare-code's
+ * `load_repo_gitignores` (`.git_ignore(true)`, `.git_exclude(true)`,
+ * `.git_global(false)`).
+ *
+ * Resolves `undefined` when git cannot answer (not a git repository, git missing,
+ * timed out) so the caller can fall back to the always-ignored directory names.
+ */
+function gitIgnoredRelPaths(repoRoot, relPaths) {
+  if (relPaths.length === 0) return Promise.resolve(new Set());
+  return new Promise((resolve) => {
+    let child;
+    try {
+      // Ignore any repository the host process may have pinned through the environment
+      // (a dsh spawned from a git hook, say) so the answer describes `repoRoot`.
+      const env = { ...process.env };
+      for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) {
+        delete env[key];
+      }
+      child = spawn('git', ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '-z', '--stdin'], {
+        cwd: repoRoot,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve(undefined);
+      return;
+    }
+    let settled = false;
+    let timer;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      settle(undefined);
+    }, CHECK_IGNORE_TIMEOUT_MS);
+    const chunks = [];
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.stderr.on('data', () => {});
+    child.on('error', () => settle(undefined));
+    child.on('close', (code) => {
+      // check-ignore exits 0 when something matched, 1 when nothing did, 128 on error.
+      if (code !== 0 && code !== 1) {
+        settle(undefined);
+        return;
+      }
+      const ignored = new Set();
+      for (const entry of Buffer.concat(chunks).toString('utf8').split('\0')) {
+        if (entry.length > 0) ignored.add(entry);
+      }
+      settle(ignored);
+    });
+    child.stdin.on('error', () => { /* child exited before reading stdin */ });
+    child.stdin.end(`${relPaths.join('\0')}\0`);
+  });
+}
+
 function normalizeRel(rel, repoRoot) {
   const raw = String(rel ?? '').trim();
   if (raw.length === 0) throw new Error('path must not be empty');
@@ -463,6 +537,12 @@ export class OverlayWorkspace {
     };
   }
 
+  /**
+   * File creations, modifications and deletions in the upper layer that are part of
+   * the repository's change set: always-ignored directories and gitignored paths
+   * (`.gitignore`, `.git/info/exclude`, minus tracked-but-ignored files) are left
+   * out, so build caches and dependency churn do not pollute the diff or the merge.
+   */
   async changedFiles() {
     const changes = [];
     const walk = async (dir, relDir) => {
@@ -474,7 +554,7 @@ export class OverlayWorkspace {
       }
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-        if (entry.name === '.git') continue;
+        if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
         const upperPath = path.join(dir, entry.name);
         const stat = await lstatOrUndefined(upperPath);
         if (stat === undefined) continue;
@@ -511,8 +591,14 @@ export class OverlayWorkspace {
       }
     };
     await walk(this.upper, '');
-    changes.sort((a, b) => a.rel.localeCompare(b.rel));
-    return changes;
+    // Always-ignored directory names (node_modules, target, .venv, __pycache__) hold
+    // for the whole tree; anything else the repository ignores is asked of git once,
+    // in a single batch.
+    const candidates = changes.filter(change => !hasAlwaysIgnoredComponent(change.rel));
+    const ignored = await gitIgnoredRelPaths(this.repoRoot, candidates.map(change => change.rel));
+    const kept = ignored === undefined ? candidates : candidates.filter(change => !ignored.has(change.rel));
+    kept.sort((a, b) => a.rel.localeCompare(b.rel));
+    return kept;
   }
 
   async diff() {
@@ -562,9 +648,14 @@ export class OverlayWorkspace {
     };
   }
 
+  /**
+   * Apply the accepted upper layer to the repository as-is — gitignored outputs,
+   * build caches, `.git/`, symlinks and permissions included, matching flare-code's
+   * `apply_accepted_overlay`. The reported `modified_paths` stay filtered to the
+   * non-ignored change set, so touched-file tracking never lists caches.
+   */
   async applyToRepo() {
     const changes = await this.changedFiles();
-    const modifiedPaths = [];
     const walkUpper = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
@@ -575,13 +666,11 @@ export class OverlayWorkspace {
         if (stat === undefined) continue;
         if (stat.isCharacterDevice()) {
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-          if (!rel.split('/').includes('.git')) modifiedPaths.push(rel);
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
           const targetRel = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
           await fsp.rm(path.join(this.repoRoot, targetRel), { recursive: true, force: true }).catch(() => {});
-          if (!targetRel.split('/').includes('.git')) modifiedPaths.push(targetRel);
           continue;
         }
         if (stat.isDirectory()) {
@@ -605,11 +694,10 @@ export class OverlayWorkspace {
           await fsp.copyFile(upperPath, dest);
           await fsp.chmod(dest, stat.mode).catch(() => {});
         }
-        if (!rel.split('/').includes('.git')) modifiedPaths.push(rel);
       }
     };
     await walkUpper(this.upper, '');
-    return { changes, modified_paths: [...new Set(modifiedPaths)].sort() };
+    return { changes, modified_paths: [...new Set(changes.map(change => change.rel))].sort() };
   }
 }
 
