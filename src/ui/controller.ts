@@ -364,6 +364,13 @@ export class SessionController {
    */
   private captureAbort = new AbortController()
   /**
+   * The checkpoint capture this session started for its latest `turn/end`, while it
+   * is still running. A rewind waits for it before choosing a checkpoint: a capture
+   * that lands after the restore would record the *restored* files as that turn's
+   * checkpoint, losing the turn's own work from disk and from the store (audit S16).
+   */
+  private captureInFlight: Promise<void> | undefined
+  /**
    * The last capture failure a notice was already shown for: a failure that repeats
    * (a directory that is not a git work tree fails on every turn) warns once.
    */
@@ -437,6 +444,39 @@ export class SessionController {
     this.captureAbort.abort()
     this.captureAbort = new AbortController()
     this.captureWarned = undefined
+    // The old session's capture is aborted and belongs to a session that is gone: no
+    // new session waits for it.
+    this.captureInFlight = undefined
+  }
+
+  /**
+   * Remember the session's latest checkpoint capture while it runs, so a rewind can
+   * wait for it (`settleCapture`). The promise never rejects — `captureCheckpoint`
+   * catches everything — but the guard is kept so a broken capture cannot wedge a
+   * rewind.
+   */
+  private trackCapture(capture: Promise<void>): void {
+    this.captureInFlight = capture
+    void capture.catch(() => {}).then(() => {
+      if (this.captureInFlight === capture) this.captureInFlight = undefined
+    })
+  }
+
+  /**
+   * Wait for this session's in-flight checkpoint capture to finish before a rewind
+   * picks a checkpoint (audit S16).
+   *
+   * The `turn/end` capture snapshots the working tree in the background. A rewind
+   * that chose its checkpoint before that capture finished would restore an older
+   * tree and then let the capture write the *restored* files as the just-finished
+   * turn's checkpoint — the turn's own work would be gone from disk and from the
+   * store, with `/rewind 0` pointing at the wrong tree. Awaiting the capture first
+   * means the checkpoint list a rewind reads already holds that turn's real tree.
+   */
+  private async settleCapture(): Promise<void> {
+    const pending = this.captureInFlight
+    if (pending === undefined) return
+    await pending.catch(() => {})
   }
 
   /**
@@ -1296,6 +1336,12 @@ export class SessionController {
     if (!Number.isFinite(n) || n < 0) throw new Error('rewind needs a number of turns (/rewind [n])')
     const from = this.state.sessionId
     const cwd = this.state.cwd
+    // The just-finished turn's checkpoint may still be capturing in the background.
+    // Wait for it before choosing anything: both `/rewind n` and `/rewind 0` restore
+    // from the checkpoint list, and a capture that landed after the restore would
+    // record the *restored* files as that turn's checkpoint — its real tree would be
+    // gone from disk and from the store (audit S16).
+    await this.settleCapture()
     const checkpoints = loadCheckpoints(from)
     if (n === 0) return await this.restoreLatestCheckpoint(from, cwd, checkpoints)
     const target = this.turnCount - n
@@ -1861,10 +1907,11 @@ export class SessionController {
         this.turnCount += 1
         // Background, cancellable with the session, and a failure shows up once as a
         // warn notice (`captureCheckpoint`) rather than a turn with no rewind point.
-        void this.captureCheckpoint(
+        // Tracked so a `/rewind` issued before it finishes waits for it (audit S16).
+        this.trackCapture(this.captureCheckpoint(
           this.turnCount,
           typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : undefined,
-        )
+        ))
         const rawReason = data.reason
         const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
         const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined
