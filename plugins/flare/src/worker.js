@@ -486,9 +486,11 @@ async function streamWorkerTurn(client, start, signal, loopGuard, onReasoning) {
       }
       callMap.set(index, entry);
     } else if (event.error) {
-      const error = new Error(`Flare worker turn failed (${event.error.code}): ${event.error.message}`);
-      error.code = event.error.code;
-      throw error;
+      // `Object.assign` rather than assigning `.code` afterwards: the error vocabulary is
+      // carried on the thrown value, and this keeps its type visible to `checkJs`.
+      throw Object.assign(new Error(`Flare worker turn failed (${event.error.code}): ${event.error.message}`), {
+        code: event.error.code,
+      });
     } else if (event.completed) {
       completed = event.completed;
       break;
@@ -558,11 +560,11 @@ export async function runWorker({
   assignment,
   allTurnCalls,
   activeCallId,
-  parentContinuationId,
+  parentContinuationId = undefined,
   repoRoot,
   signal,
   reasoningEffort,
-  onModifyResult,
+  onModifyResult = undefined,
   sessionId,
   authorizer,
   onProgress,

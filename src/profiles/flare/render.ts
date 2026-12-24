@@ -7,7 +7,7 @@
  */
 import {
   cellWidth, clampRow, diffViewLines, fitText, gutter, headerSpans, markdownLines, mergeSpans, plain, reasoningTitle,
-  statusText, toolDisplayName, unifiedDiffLines, wrapParagraphs,
+  statusText, unifiedDiffLines, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
 } from '../../ui/lines.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
@@ -232,7 +232,7 @@ export function workerThinkingTitle(reasoning: string | undefined): string {
 
 /** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
 function workerToolDisplayName(tool: string): string {
-  return tool === 'shell' ? 'bash' : toolDisplayName(tool)
+  return tool === 'shell' ? 'bash' : tool
 }
 
 /**

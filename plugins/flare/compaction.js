@@ -142,9 +142,11 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
           const detection = loopGuard.pushText(event.text_delta.text ?? '');
           if (detection !== undefined) throw new Error(`compaction loop: ${detection.reason}`);
         } else if (event.error) {
-          const error = new Error(`Flare compaction failed (${event.error.code}): ${event.error.message}`);
-          error.code = event.error.code;
-          throw error;
+          // The stream's error code rides on the thrown error (`Object.assign` keeps it
+          // typed for `checkJs`); `isContinuationUnavailableError` decides the fallback.
+          throw Object.assign(new Error(`Flare compaction failed (${event.error.code}): ${event.error.message}`), {
+            code: event.error.code,
+          });
         } else if (event.completed) {
           completed = event.completed;
           compactionContinuationId = event.completed.continuation?.continuation_id;

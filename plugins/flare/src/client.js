@@ -19,7 +19,10 @@ function continuationService() {
       defaults: true,
       oneofs: true,
     });
-    service = grpc.loadPackageDefinition(definition).flare.continuations.v1.ContinuationService;
+    // `loadPackageDefinition` returns a namespace tree the generated proto types cannot
+    // describe, so the service constructor is read through an explicit `any` view.
+    const loaded = /** @type {any} */ (grpc.loadPackageDefinition(definition));
+    service = loaded.flare.continuations.v1.ContinuationService;
   }
   return service;
 }
@@ -44,11 +47,11 @@ function transportError(error, where) {
 
 export class FlareClient {
   /**
-   * @param options connection configuration.
-   * @param options.baseURL Flare host URL, with or without a scheme.
-   * @param options.apiKey literal bearer token.
-   * @param options.apiKeyEnv environment variable holding the bearer token.
-   * @param options.timeoutMs unary RPC deadline.
+   * @param {object} options connection configuration.
+   * @param {string} options.baseURL Flare host URL, with or without a scheme.
+   * @param {string} [options.apiKey] literal bearer token.
+   * @param {string} [options.apiKeyEnv] environment variable holding the bearer token.
+   * @param {number} [options.timeoutMs] unary RPC deadline.
    */
   constructor({ baseURL, apiKey, apiKeyEnv, timeoutMs }) {
     const raw = /^[a-z][a-z0-9+.-]*:\/\//i.test(baseURL) ? baseURL : `http://${baseURL}`;
@@ -165,7 +168,7 @@ export class FlareClient {
       await new Promise((resolve, reject) => {
         call.write({ header }, (error) => {
           if (error) reject(transportError(error, 'Flare append'));
-          else resolve();
+          else resolve(undefined);
         });
       });
       for await (const chunk of chunks) {
@@ -173,7 +176,7 @@ export class FlareClient {
         await new Promise((resolve, reject) => {
           call.write({ chunk }, (error) => {
             if (error) reject(transportError(error, 'Flare append'));
-            else resolve();
+            else resolve(undefined);
           });
         });
       }
@@ -238,7 +241,7 @@ export class FlareClient {
       await new Promise((resolve, reject) => {
         call.write({ start }, (error) => {
           if (error) reject(transportError(error, 'Flare StartTurn'));
-          else resolve();
+          else resolve(undefined);
         });
       });
       while (true) {

@@ -490,7 +490,10 @@ export function apply(ctx, config) {
         releaseContinuation();
       }
     };
-    /** Abort in-flight `/btw` runs: every one in the session, or the single `callId`. */
+    /**
+     * Abort in-flight `/btw` runs: every one in the session, or the single `callId`.
+     * @param {{ sessionId?: string, callId?: string }} [options]
+     */
     flareService.cancelBtw = ({ sessionId, callId } = {}) => {
       let cancelled = 0;
       for (const run of [...btwRuns.values()]) {

@@ -35,7 +35,6 @@ export const PIPE = ' │'
 export const BRANCH = ' ├─ '
 export const CLOSE = ' ╰─ '
 export const INDENT = ' │    '
-export const ELBOW = INDENT
 
 /** Dark unless the terminal's background (COLORFGBG) says light — freehand's fallback without an OSC 11 reply. */
 export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {

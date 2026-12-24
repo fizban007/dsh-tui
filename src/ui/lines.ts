@@ -420,8 +420,6 @@ export function toolSummarySpans(names: string[], active: boolean): Span[] {
   return countSpans(names.map(toolKind), active)
 }
 
-export function toolDisplayName(name: string): string { return name }
-
 // ---- log items ---------------------------------------------------------------------------------------------------- //
 export interface LogContext {
   width: number

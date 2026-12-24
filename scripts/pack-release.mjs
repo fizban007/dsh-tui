@@ -7,8 +7,9 @@
  * else's machine. This script therefore does three things and refuses to print install
  * instructions unless all three hold:
  *
- *   1. builds `dist/` (tsc for the CLI, esbuild for the bridge bundle) so the tarball never
- *      ships stale JavaScript;
+ *   1. builds `dist/` from scratch (`tsc -p tsconfig.build.json` for the CLI — `src/bridge`
+ *      is excluded because the bridge only ever ships as the esbuild bundle — then
+ *      `scripts/build-bridge.mjs`), so the tarball never ships stale JavaScript;
  *   2. runs `npm pack --ignore-scripts --pack-destination release --json` (the build above
  *      already ran, so no lifecycle scripts may run again);
  *   3. verifies the tarball: every file a profile install needs is present, nothing local
@@ -18,7 +19,7 @@
  *      package name (Flare ships as `plugins/flare/`, mounted by path).
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -47,6 +48,7 @@ const FORBIDDEN_ENTRIES = [
   { pattern: /^package\/profiles\/dsh-tui\/package\.json$/, why: "the dev checkout's firecrawl-enabled dsh-tui profile manifest" },
   { pattern: /^package\/profiles\/flare\/package\.json$/, why: "the dev checkout's machine-linked flare profile manifest" },
   { pattern: /(^|\/)plugins\/flare\/tests\//, why: 'flare worker tests' },
+  { pattern: /(^|\/)dist\/bridge\//, why: 'dead per-file bridge output (the bridge ships as dist/dsh-tui-bridge.mjs)' },
 ]
 
 /** Text a packaged `profiles/` file must never contain: local paths and removed names. */
@@ -84,7 +86,17 @@ function humanSize(bytes) {
 console.log('pack-release: building dist/')
 const tsc = join(root, 'node_modules', '.bin', 'tsc')
 if (!existsSync(tsc)) fail(`missing ${tsc} (install dependencies first)`)
-const build = run(tsc, ['-p', 'tsconfig.json'])
+// Never pack a dist/ left over from an earlier build: the per-file bridge output
+// (`dist/bridge/`) is dead now that `scripts/build-bridge.mjs` bundles the plugin, and a
+// stale directory would ship beside the fresh bundle. A filesystem that refuses the
+// recursive delete (an overlayfs mounted without `userxattr`, say) must not abort the
+// build: the tarball verification below still rejects any stale `dist/bridge/` entry.
+try {
+  rmSync(join(root, 'dist'), { recursive: true, force: true })
+} catch (error) {
+  console.warn(`pack-release: could not clear dist/ (${error?.message ?? String(error)}); verifying the tarball for stale output instead`)
+}
+const build = run(tsc, ['-p', 'tsconfig.build.json'])
 if (build.status !== 0) {
   process.stderr.write(build.stdout)
   process.stderr.write(build.stderr)

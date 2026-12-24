@@ -33,7 +33,7 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  *   dispose) — `missing` is how many expected siblings never reported
  * @param {number} [options.deadlineMs] bounded-completion window (tests shrink it)
  */
-export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = {}) {
+export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = /** @type {any} */ ({})) {
   const batches = new Map();
   /**
    * Keys whose batch already settled, each with the call ids it counted and how
