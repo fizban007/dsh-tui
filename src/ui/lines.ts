@@ -858,7 +858,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
 }
 
 /** Tool-call rows shown on a running lane by default — one line per call the worker made. */
-const LANE_ROLL_ROWS = 4
+const LANE_ROLL_ROWS = 3
 /** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
 const LANE_ROLL_ROWS_EXPANDED = 10
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */

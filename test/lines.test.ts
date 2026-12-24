@@ -369,10 +369,10 @@ describe('flare worker tools', () => {
     ]
     const runningLines = textOf(buildLogLines(stateWith(running), 80, false, p))
     // a running lane reserves its window even before the first progress event arrives
-    expect(runningLines).toHaveLength(1 + 4)
+    expect(runningLines).toHaveLength(1 + 3)
     expect(runningLines[0]).toContain('audit(Check invariants)')
     expect(runningLines[0]).toContain('running')
-    expect(runningLines.slice(1)).toEqual(Array.from({ length: 4 }, () => ' │'))
+    expect(runningLines.slice(1)).toEqual(Array.from({ length: 3 }, () => ' │'))
     const failedItems: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'm2', name: 'modify', args: '{"task":"Boom task"}', startedAt: 0 },
       {
@@ -399,15 +399,14 @@ describe('flare worker live progress', () => {
     const rollingText = textOf(rolling)
     expect(rollingText[0]).toContain('modify(Fix it)')
     expect(rollingText[0]).toContain('running · r2 · edit src/a.ts')
-    // header + the fixed 4-row activity window (no prose rows: the lane rolls tool calls only)
-    expect(rollingText).toHaveLength(1 + 4)
+    // header + the fixed 3-row activity window (no prose rows: the lane rolls tool calls only)
+    expect(rollingText).toHaveLength(1 + 3)
     // round counters are bookkeeping, not activity: the two real steps roll, the rest
     // of the window is reserved so the lane's height does not change as they arrive
     expect(rollingText[1]).toBe(' │')
-    expect(rollingText[2]).toBe(' │')
     // tool calls render in the main-thread format: branch gutter + `name(args)`
-    expect(rollingText[3]).toContain(' │     ├─ read(src/a.ts)')
-    expect(rollingText[4]).toContain(' │     ├─ edit(src/a.ts)')
+    expect(rollingText[2]).toContain(' │     ├─ read(src/a.ts)')
+    expect(rollingText[3]).toContain(' │     ├─ edit(src/a.ts)')
     // the round lives in the header as `r2`, never as a `round 2` activity row
     expect(rollingText.some(line => line.includes('round 2'))).toBe(false)
     expect(rolling.every(line => line.click?.kind === 'tool' && line.click.expanded === true)).toBe(true)
@@ -430,10 +429,10 @@ describe('flare worker live progress', () => {
       workerProgress: { w1: { kind: 'modify', phase: 'round', round: 3, steps: ['round 3'], roll: [{ kind: 'step', text: 'round 3' }] } },
     })
     const startedText = textOf(buildLogLines(justStarted, 100, false, p))
-    expect(startedText).toHaveLength(1 + 4)
+    expect(startedText).toHaveLength(1 + 3)
     expect(startedText[0]).toContain('running · r3')
     expect(startedText[0]).not.toContain('· round 3')
-    expect(startedText.slice(1)).toEqual(Array.from({ length: 4 }, () => ' │'))
+    expect(startedText.slice(1)).toEqual(Array.from({ length: 3 }, () => ' │'))
   })
 
   it('keeps a running lane the same height as activity arrives', () => {
@@ -451,7 +450,7 @@ describe('flare worker live progress', () => {
       },
     })
     const heights = [idle, starting, busy].map(state => textOf(buildLogLines(state, 100, false, p)).length)
-    expect(heights).toEqual([5, 5, 5])
+    expect(heights).toEqual([4, 4, 4])
     expect(new Set(heights).size).toBe(1)
     // the expanded window is fixed too
     expect([idle, starting, busy].map(state => textOf(buildLogLines(state, 100, false, p, { tools: new Map([['w1', true]]) })).length))
@@ -485,15 +484,14 @@ describe('flare worker live progress', () => {
       },
     })
     const rolling = textOf(buildLogLines(state, 100, false, p))
-    expect(rolling).toHaveLength(1 + 4)
+    expect(rolling).toHaveLength(1 + 3)
     expect(rolling[0]).toContain('scout(Where x)')
     // One row per tool call: the shell step renders like a main-thread bash call
     // (`$ command`) and the read like `read(args)`. Shell output and round counters
     // never take a row of their own.
     expect(rolling[1]).toBe(' │')
-    expect(rolling[2]).toBe(' │')
-    expect(rolling[3]).toContain('├─ $ rg x')
-    expect(rolling[4]).toContain('├─ read(src/a.ts)')
+    expect(rolling[2]).toContain('├─ $ rg x')
+    expect(rolling[3]).toContain('├─ read(src/a.ts)')
     expect(rolling.join('\n')).not.toContain('src/a.ts:1:x')
     // the `round 1` counter never rolls, folded or expanded
     expect(rolling.some(line => line.includes('round 1'))).toBe(false)
@@ -508,10 +506,10 @@ describe('flare worker live progress', () => {
       workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 2, steps: [], roll: longRoll } },
     })
     const windowed = textOf(buildLogLines(longState, 100, false, p))
-    expect(windowed).toHaveLength(1 + 4)
-    expect(windowed.some(line => line.includes('entry 7'))).toBe(false)
-    expect(windowed[1]).toContain('entry 8')
-    expect(windowed[4]).toContain('entry 11')
+    expect(windowed).toHaveLength(1 + 3)
+    expect(windowed.some(line => line.includes('entry 8'))).toBe(false)
+    expect(windowed[1]).toContain('entry 9')
+    expect(windowed[3]).toContain('entry 11')
     const full = textOf(buildLogLines(longState, 100, false, p, { tools: new Map([['w1', true]]) }))
     expect(full).toHaveLength(1 + 10)
     expect(full[1]).toContain('entry 2')
@@ -530,14 +528,13 @@ describe('flare worker live progress', () => {
     })
     const rollingLines = buildLogLines(state, 110, false, p)
     const rolling = textOf(rollingLines)
-    // header + the fixed 4-row window: one row for the one tool call, the rest reserved
-    expect(rolling).toHaveLength(1 + 4)
+    // header + the fixed 3-row window: one row for the one tool call, the rest reserved
+    expect(rolling).toHaveLength(1 + 3)
     expect(rolling[0]).toContain('scout(Where x)')
     expect(rolling[0]).toContain('running · r3')
     expect(rolling[1]).toBe(' │')
     expect(rolling[2]).toBe(' │')
-    expect(rolling[3]).toBe(' │')
-    expect(rolling[4]).toContain('├─ $ pnpm test')
+    expect(rolling[3]).toContain('├─ $ pnpm test')
     const joined = rolling.join('\n')
     // no prose row of any kind, and the shell output never takes a row of its own
     expect(joined).not.toContain('~')
@@ -561,8 +558,8 @@ describe('flare worker live progress', () => {
       },
     })
     const quietRows = textOf(buildLogLines(quietState, 110, false, p))
-    expect(quietRows).toHaveLength(1 + 4)
-    expect(quietRows.slice(1)).toEqual([' │', ' │', ' │', ' │'])
+    expect(quietRows).toHaveLength(1 + 3)
+    expect(quietRows.slice(1)).toEqual([' │', ' │', ' │'])
     expect(quietRows[0]).toContain('running · r2')
   })
 
@@ -583,17 +580,16 @@ describe('flare worker live progress', () => {
     })
     const lines = buildLogLines(state, 100, false, p)
     const text = textOf(lines)
-    expect(text).toHaveLength(1 + 4)
+    expect(text).toHaveLength(1 + 3)
     // two tool calls, two rows, bottom-aligned in the window; the round counter and the
     // loop-guard nudge are not tool calls, so neither takes a row
     expect(text[1]).toBe(' │')
-    expect(text[2]).toBe(' │')
     // the shell tool displays like the main thread's bash call: branch arm + coloured `$ `
-    expect(text[3]).toBe(' │     ├─ $ pnpm test')
-    expect(lines[3]?.spans.some(span => span.text === '$ ' && span.color === 'shell')).toBe(true)
+    expect(text[2]).toBe(' │     ├─ $ pnpm test')
+    expect(lines[2]?.spans.some(span => span.text === '$ ' && span.color === 'shell')).toBe(true)
     // other tools render as `name(args)` with the bold name the main thread uses
-    expect(text[4]).toBe(' │     ├─ read(src/a.ts:1-20)')
-    expect(lines[4]?.spans.some(span => span.text === 'read' && span.bold === true)).toBe(true)
+    expect(text[3]).toBe(' │     ├─ read(src/a.ts:1-20)')
+    expect(lines[3]?.spans.some(span => span.text === 'read' && span.bold === true)).toBe(true)
     expect(text.join('\n')).not.toContain('nudge')
 
     // the same format applies when only the text step exists (a `steps`-ring fallback)
@@ -601,8 +597,8 @@ describe('flare worker live progress', () => {
       workerProgress: { w1: { kind: 'modify', phase: 'tool', round: 3, steps: ['shell pnpm test'] } },
     })
     const fallbackText = textOf(buildLogLines(fallback, 100, false, p))
-    expect(fallbackText).toHaveLength(1 + 4)
-    expect(fallbackText[4]).toBe(' │     ├─ $ pnpm test')
+    expect(fallbackText).toHaveLength(1 + 3)
+    expect(fallbackText[3]).toBe(' │     ├─ $ pnpm test')
   })
 })
 
@@ -620,29 +616,27 @@ describe('flare worker lanes', () => {
     })
     // Each lane rolls one row per tool call, with the round shown once, in the header,
     // instead of as its own row. Shell output never takes a row. Every running lane
-    // keeps a fixed height: header + 4 rows.
+    // keeps a fixed height: header + 3 rows.
     const rolling = textOf(buildLogLines(state, 110, false, p))
-    expect(rolling).toHaveLength((1 + 4) * 2)
+    expect(rolling).toHaveLength((1 + 3) * 2)
     expect(rolling[0]).toContain('scout(Locate x)')
     expect(rolling[0]).toContain('running · r3')
     expect(rolling[1]).toBe(' │')
     expect(rolling[2]).toBe(' │')
-    expect(rolling[3]).toBe(' │')
-    expect(rolling[4]).toContain('├─ $ rg x')
-    expect(rolling[5]).toContain('modify(Fix y)')
+    expect(rolling[3]).toContain('├─ $ rg x')
+    expect(rolling[4]).toContain('modify(Fix y)')
+    expect(rolling[5]).toBe(' │')
     expect(rolling[6]).toBe(' │')
-    expect(rolling[7]).toBe(' │')
-    expect(rolling[8]).toBe(' │')
-    expect(rolling[9]).toContain('├─ edit(src/c.ts)')
+    expect(rolling[7]).toContain('├─ edit(src/c.ts)')
     expect(rolling.join('\n')).not.toContain('src/a.ts:1:x')
     expect(rolling.some(line => line.includes('round 3') && !line.includes('running'))).toBe(false)
     expect(rolling.some(line => line.includes('round 2') && !line.includes('running'))).toBe(false)
     // Clicking one lane folds just that lane to its header; the other keeps rolling.
     const clicked = textOf(buildLogLines(state, 110, false, p, { tools: new Map([['s1', false]]) }))
-    expect(clicked).toHaveLength(1 + (1 + 4))
+    expect(clicked).toHaveLength(1 + (1 + 3))
     expect(clicked[0]).toContain('scout(Locate x)')
     expect(clicked[1]).toContain('modify(Fix y)')
-    expect(clicked[5]).toContain('├─ edit(src/c.ts)')
+    expect(clicked[4]).toContain('├─ edit(src/c.ts)')
     // the folded lane keeps only its header (which still names the newest call); no row
     expect(clicked.filter(line => line.includes('├─ $ rg x'))).toHaveLength(0)
     const open = textOf(buildLogLines(state, 110, false, p, { tools: new Map([['s1', true]]) }))
@@ -663,9 +657,9 @@ describe('flare worker lanes', () => {
     })
     for (const width of [120, 80, 40, 24]) {
       const lines = buildLogLines(state, width, false, p)
-      expect(lines).toHaveLength(1 + 4)
+      expect(lines).toHaveLength(1 + 3)
       // one row per tool call, and never a wrapped continuation row
-      const row = lines[4]!
+      const row = lines[3]!
       const text = row.spans.map(span => span.text).join('')
       expect(text).toContain('├─ $ ')
       // the header and the call row both fit the width, so nothing can wrap
