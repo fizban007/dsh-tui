@@ -1233,24 +1233,46 @@ function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, in
   })
 }
 
+/** The answer of {@link gitCheckIgnored}: the ignored subset, or why git could not say. */
+interface CheckIgnoredResult {
+  ok: boolean
+  ignored: Set<string>
+  /** Why git could not answer; only present when `ok` is false. */
+  error?: string
+}
+
 /**
- * Which of `relPaths` the repository's ignore rules ignore, asked of git at the
- * repository root (`git check-ignore -z --stdin`).
+ * Which of `relPaths` the target tree's ignore rules ignore, asked of git at the
+ * repository root (`git check-ignore --no-index -z --stdin`).
  *
- * Index-aware (no `--no-index`), so a tracked file that a `.gitignore` pattern also
- * matches is not reported as ignored. Resolves `undefined` when git cannot answer
- * (no repository, git missing, timed out) — the caller then deletes nothing rather
- * than guess, because a wrong guess removes a file the user still needs.
+ * `--no-index` makes the *ignore rules* (the `.gitignore` files just checked out)
+ * the only thing that decides: the live index is not consulted, so a path the
+ * target tree ignored is still reported as ignored when it was force-added to the
+ * index afterwards (`build.log` as ignored build output, force-added in a later
+ * turn). Index-aware mode answered "not ignored" for those, and the restore then
+ * deleted them (audit B19).
+ *
+ * A git that cannot answer (no repository, git missing, timed out, a fatal error)
+ * comes back as `ok: false` with the reason: the caller then deletes nothing rather
+ * than guess — a wrong guess removes a file the user still needs — and it reports
+ * that instead of a clean restore (audit S17).
  */
-async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promise<Set<string> | undefined> {
-  if (relPaths.length === 0) return new Set<string>()
+async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promise<CheckIgnoredResult> {
+  if (relPaths.length === 0) return { ok: true, ignored: new Set<string>() }
   const env = gitEnv(undefined)
-  const run = await gitWithInput(['check-ignore', '-z', '--stdin'], root, env, `${relPaths.join('\0')}\0`)
+  const run = await gitWithInput(['check-ignore', '--no-index', '-z', '--stdin'], root, env, `${relPaths.join('\0')}\0`)
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
-  if (run.code !== 0 && run.code !== 1) return undefined
+  if (run.code !== 0 && run.code !== 1) {
+    const detail = (run.stderr ?? '').split('\n').map(line => line.trim()).find(line => line.length > 0)
+    return {
+      ok: false,
+      ignored: new Set<string>(),
+      error: detail ?? `git check-ignore exited ${run.code === null ? 'without a status' : String(run.code)}`,
+    }
+  }
   const ignored = new Set<string>()
   for (const entry of run.stdout.split('\0')) if (entry.length > 0) ignored.add(entry)
-  return ignored
+  return { ok: true, ignored }
 }
 
 export interface RestoreOptions {
@@ -1258,8 +1280,10 @@ export interface RestoreOptions {
    * The tree the working tree had before the restore (the pre-rewind snapshot).
    * Files it held that the target tree lacks are removed — the files a later turn
    * created — unless the target's own `.gitignore` ignores them (asked of
-   * `git check-ignore` once the target's ignore files are checked out). Everything
-   * neither snapshot holds (build output such as `node_modules`) is left alone.
+   * `git check-ignore --no-index` once the target's ignore files are checked out, so
+   * the ignore rules decide and a force-added path is still recognised as ignored).
+   * Everything neither snapshot holds (build output such as `node_modules`) is left
+   * alone.
    */
   currentTree?: string
   /**
@@ -1290,12 +1314,16 @@ export interface RestoreResult {
  * (`GIT_INDEX_FILE`), so the repository's own index — whatever the user has staged —
  * is left exactly as it was. Files that only `options.currentTree` holds are removed
  * — the files a later turn created — except those the target's own `.gitignore`
- * ignores (asked of `git check-ignore` once the target's ignore files are on disk),
- * and anything neither tree knows about (build output, `node_modules`) is untouched.
- * A pre-rewind tree whose own listing cannot be read (an `ls-tree` that outgrew its
- * cap, say) refuses the restore before anything is written, rather than skipping the
- * removals and calling the result a success (audit S17). Best-effort like the
- * capture: failures come back as `{ ok: false, error }`, never as an exception.
+ * ignores (asked of `git check-ignore --no-index` once the target's ignore files are
+ * on disk, so the ignore rules decide rather than the live index: a path force-added
+ * later is still recognised as ignored), and anything neither tree knows about
+ * (build output, `node_modules`) is untouched. A pre-rewind tree whose own listing
+ * cannot be read (an `ls-tree` that outgrew its cap, say) refuses the restore before
+ * anything is written, rather than skipping the removals and calling the result a
+ * success; and a `git check-ignore` that cannot answer deletes nothing *and* reports
+ * `{ ok: false }` with the reason instead of a clean restore (audit S17). Best-effort
+ * like the capture: failures come back as `{ ok: false, error }`, never as an
+ * exception.
  */
 export async function restoreGitTree(cwd: string, tree: string, options: RestoreOptions = {}): Promise<RestoreResult> {
   const fail = (error: string): RestoreResult => ({ ok: false, restored: 0, removed: 0, error })
@@ -1353,29 +1381,37 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     // The target's `.gitignore` files are on disk now (just checked out), so git can
     // say which of these paths the target itself would ignore: a file a later turn
     // stopped ignoring was never part of the target's change set and must survive.
-    const ignored = await gitCheckIgnored(root, candidates)
-    // When git cannot answer, delete nothing rather than guess: leaving a file behind
-    // is recoverable, removing one the user still needs may not be.
-    if (ignored !== undefined) {
-      for (const rel of candidates) {
-        if (ignored.has(rel)) continue
-        const absolute = resolve(root, rel)
-        const within = relative(root, absolute)
-        if (within.length === 0 || within.startsWith('..')) continue
-        if (!existsSync(absolute)) continue
+    const checked = await gitCheckIgnored(root, candidates)
+    if (!checked.ok) {
+      // When git cannot answer, delete nothing rather than guess: leaving a file
+      // behind is recoverable, removing one the user still needs may not be. Say so
+      // rather than report a clean restore — the files are still on disk, so the UI
+      // must not claim the rewind finished (audit S17).
+      return {
+        ok: false,
+        restored: target.length,
+        removed: 0,
+        error: `could not ask git which paths the target tree ignores, so the files a later turn created were left in place: ${checked.error ?? 'git check-ignore failed'}`,
+      }
+    }
+    for (const rel of candidates) {
+      if (checked.ignored.has(rel)) continue
+      const absolute = resolve(root, rel)
+      const within = relative(root, absolute)
+      if (within.length === 0 || within.startsWith('..')) continue
+      if (!existsSync(absolute)) continue
+      try {
+        rmSync(absolute, { force: true })
+        removed += 1
+      } catch { /* best effort: a file we cannot remove is left in place */ continue }
+      // Prune directories the removal emptied, stopping at the repository root.
+      let parent = dirname(absolute)
+      while (parent !== root && parent.startsWith(root) && existsSync(parent)) {
         try {
-          rmSync(absolute, { force: true })
-          removed += 1
-        } catch { /* best effort: a file we cannot remove is left in place */ continue }
-        // Prune directories the removal emptied, stopping at the repository root.
-        let parent = dirname(absolute)
-        while (parent !== root && parent.startsWith(root) && existsSync(parent)) {
-          try {
-            if (readdirSync(parent).length > 0) break
-            rmSync(parent, { recursive: false, force: true })
-          } catch { break }
-          parent = dirname(parent)
-        }
+          if (readdirSync(parent).length > 0) break
+          rmSync(parent, { recursive: false, force: true })
+        } catch { break }
+        parent = dirname(parent)
       }
     }
   }

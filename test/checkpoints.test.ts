@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -930,5 +930,65 @@ describe('cancelled captures (audit S13)', () => {
     })
     expect(baseline).toEqual({ ok: false, aborted: true, error: 'the capture was aborted before it finished' })
     expect(loadCheckpoints('s-baseline-abort', env)).toEqual([])
+  })
+})
+
+describe('the ignore check during a restore (audit S17, B19)', () => {
+  it('keeps a file the target tree ignored even when it was force-added afterwards', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.gitignore'), 'build.log\n', 'utf8')
+    git(repo, 'add', '.gitignore')
+    git(repo, 'commit', '-qm', 'ignore build.log')
+
+    // Turn 1: build.log exists as ignored output, so the snapshot has no entry for it.
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    writeFileSync(join(repo, 'build.log'), 'ignored output\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).not.toContain('build.log')
+
+    // Turn 2: the agent force-adds it — it is tracked now — and creates a plain file.
+    git(repo, 'add', '-f', 'build.log')
+    writeFileSync(join(repo, 'plain.txt'), 'created in turn 2\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('build.log')
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    // The target turn's ignore rules decide — not the live index, where the path is
+    // tracked now: `git check-ignore` without `--no-index` answered "not ignored" and
+    // the restore deleted the file (audit B19).
+    expect(readFileSync(join(repo, 'build.log'), 'utf8')).toBe('ignored output\n')
+    // A file that was never ignored is still removed.
+    expect(existsSync(join(repo, 'plain.txt'))).toBe(false)
+    expect(restored.removed).toBe(1)
+  })
+
+  it('refuses the restore when git check-ignore cannot answer (audit S17)', async () => {
+    const repo = gitRepo()
+    // Turn 1: `d` is a symlink.
+    symlinkSync('elsewhere', join(repo, 'd'))
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    // Turn 2: `d` is a real directory holding a file a later turn created.
+    rmSync(join(repo, 'd'), { force: true })
+    mkdirSync(join(repo, 'd'))
+    writeFileSync(join(repo, 'd', 'inner.txt'), 'made in turn 2\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('d/inner.txt')
+
+    // Restoring turn 1 puts the symlink back, so `d/inner.txt` now walks through it:
+    // `git check-ignore` refuses with "is beyond a symbolic link" (exit 128). The
+    // restore deletes nothing — it cannot know what to keep — and has to say so
+    // instead of reporting success (audit S17).
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/could not ask git which paths the target tree ignores/)
+    expect(restored.error).toMatch(/beyond a symbolic link/)
+    expect(restored.removed).toBe(0)
+    // The checkout itself did happen before the ignore check: `d` is the symlink again.
+    expect(lstatSync(join(repo, 'd')).isSymbolicLink()).toBe(true)
   })
 })
