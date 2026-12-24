@@ -12,6 +12,13 @@ import { dirname, join, relative, resolve } from 'node:path'
  * id of the repository at the moment a turn finished, keyed by the session and the
  * turn it ended.
  *
+ * A session that is opened or resumed after turns have already happened has no
+ * checkpoints for them (this TUI never saw their `turn/end`), so the tree as it
+ * stands at that moment is recorded as a *baseline* for the turn count so far —
+ * the boundary before the next turn. That is what makes `/rewind 1` work after one
+ * more turn on a resumed session; earlier turns stay unreachable and `/rewind`
+ * says so.
+ *
  * The tree is taken through a **temporary git index** (`GIT_INDEX_FILE`), so the
  * user's own index — what they have staged — is never touched: the snapshot is
  * `git add -A` into a throwaway index followed by `git write-tree`. The objects it
@@ -106,6 +113,17 @@ function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<st
 }
 
 /**
+ * Whether `cwd` is inside a git work tree — the check `/rewind` needs to tell
+ * "this directory has no checkpoints because it is not a repository" apart from
+ * "this turn was never captured".
+ */
+export async function isGitWorkTree(cwd: string): Promise<boolean> {
+  if (typeof cwd !== 'string' || cwd.length === 0) return false
+  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
+  return inside === 'true'
+}
+
+/**
  * A git tree id of the working tree at `cwd`, or `undefined` when `cwd` is not a
  * git work tree, `git` is unavailable, or the snapshot fails.
  *
@@ -114,8 +132,7 @@ function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<st
  */
 export async function gitTreeSnapshot(cwd: string): Promise<string | undefined> {
   if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
-  if (inside !== 'true') return undefined
+  if (!(await isGitWorkTree(cwd))) return undefined
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
@@ -178,8 +195,16 @@ export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEn
     const existing = loadCheckpoints(checkpoint.sessionId, env).filter(entry => entry.turn !== checkpoint.turn)
     existing.push(checkpoint)
     existing.sort((left, right) => left.turn - right.turn)
-    const kept = existing.slice(-MAX_CHECKPOINTS_PER_SESSION)
-    const file = checkpointsPath(checkpoint.sessionId, env)
+    return writeStore(checkpoint.sessionId, existing.slice(-MAX_CHECKPOINTS_PER_SESSION), env)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Write one session's checkpoint list (already ordered and capped) to its store. */
+function writeStore(sessionId: string, kept: readonly TurnCheckpoint[], env: NodeJS.ProcessEnv): SaveResult {
+  try {
+    const file = checkpointsPath(sessionId, env)
     const dir = dirname(file)
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
     writeFileSync(file, `${JSON.stringify(kept, null, 2)}\n`, { encoding: 'utf8', mode: FILE_MODE })
@@ -218,6 +243,49 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   const saved = saveCheckpoint(checkpoint, input.env ?? process.env)
   if (!saved.ok) return { ok: false, error: saved.error ?? 'could not write the checkpoint store' }
   return { ok: true, checkpoint }
+}
+
+/**
+ * Record the working tree as the checkpoint of `turn` for a turn whose `turn/end`
+ * this TUI never saw — a session opened or resumed after that turn completed.
+ *
+ * The tree as it stands now is the boundary *before the next turn*, so capturing
+ * it makes `/rewind 1` after one more turn work: it restores what the working tree
+ * looked like when the session was opened. An existing checkpoint for the same
+ * turn keeps its `seq` (the `turn/end` event it names is still that turn's), so a
+ * baseline refresh never loses the fork point.
+ */
+export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>): Promise<CheckpointResult> {
+  const turn = Math.trunc(input.turn)
+  const existing = Number.isFinite(turn) && turn >= 1
+    ? loadCheckpoints(input.sessionId, input.env ?? process.env).find(entry => entry.turn === turn)
+    : undefined
+  return await captureTurnCheckpoint({
+    ...input,
+    ...(existing?.seq === undefined ? {} : { seq: existing.seq }),
+  })
+}
+
+/**
+ * Drop every checkpoint of `sessionId` whose turn is greater than `maxTurn`.
+ *
+ * `/rewind` cuts the conversation back to turn `target`; the forked child only has
+ * that many turns, so checkpoints the parent held beyond it (including a baseline
+ * captured while resuming the child) no longer describe anything.
+ */
+export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS.ProcessEnv = process.env): SaveResult {
+  try {
+    const existing = loadCheckpoints(sessionId, env)
+    const kept = existing.filter(entry => entry.turn <= maxTurn)
+    if (kept.length === existing.length) return { ok: true }
+    if (kept.length === 0) {
+      rmSync(checkpointsPath(sessionId, env), { force: true })
+      return { ok: true }
+    }
+    return writeStore(sessionId, kept, env)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 interface GitRun {

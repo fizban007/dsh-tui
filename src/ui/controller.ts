@@ -8,7 +8,15 @@ import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, replayEvents } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
-import { captureTurnCheckpoint, loadCheckpoints, restoreGitTree, saveCheckpoint } from '../state/checkpoints.js'
+import {
+  captureBaselineCheckpoint,
+  captureTurnCheckpoint,
+  isGitWorkTree,
+  loadCheckpoints,
+  pruneCheckpoints,
+  restoreGitTree,
+  saveCheckpoint,
+} from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
 
@@ -1135,6 +1143,16 @@ export class SessionController {
       items.push({ id: this.nextId++, kind: 'notice', text: `replay unavailable: ${replayError}`, style: 'dim' })
     }
     this.set({ items })
+    // A session opened or resumed here may already have turns whose `turn/end` this
+    // TUI never saw, so it has no checkpoints for them. The working tree as it is
+    // right now is the boundary *before the next turn*: recording it for the turn
+    // count so far is what lets `/rewind 1` work after one more turn. Awaited so
+    // that anything the caller writes afterwards (a rewind's carried-over
+    // checkpoints) lands on top of it.
+    if (this.turnCount >= 1) {
+      await captureBaselineCheckpoint({ sessionId, turn: this.turnCount, cwd })
+        .catch(() => { /* a baseline checkpoint never disturbs a resume */ })
+    }
     void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
@@ -1205,7 +1223,15 @@ export class SessionController {
     }
     const checkpoint = checkpoints.find(entry => entry.turn === target)
     if (checkpoint === undefined) {
-      throw new Error(`no checkpoint for turn ${target} — rewind needs a git work tree with a checkpoint recorded at that turn`)
+      // Two different reasons, told apart: the directory may not be a repository at
+      // all (nothing is ever captured there), or a turn simply happened before this
+      // TUI session started — checkpoints are only recorded from the moment a turn
+      // completes, or as a baseline when a session is opened, so earlier turns of a
+      // resumed session stay out of reach.
+      if (!(await isGitWorkTree(cwd))) {
+        throw new Error(`rewind needs the working directory to be a git work tree: ${cwd} is not one`)
+      }
+      throw new Error(`no checkpoint for turn ${target} — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to`)
     }
     const at = typeof checkpoint.seq === 'number' ? checkpoint.seq : await this.turnEndLogIndex(target)
     if (at === undefined) throw new Error(`rewind could not find the end of turn ${target} in the session log`)
@@ -1228,6 +1254,9 @@ export class SessionController {
     for (const entry of checkpoints) {
       if (entry.turn <= target) saveCheckpoint({ ...entry, sessionId: childId })
     }
+    // The child only has `target` turns: drop anything the parent held beyond that
+    // (including a baseline `resumeSession` recorded from the child's replayed log).
+    pruneCheckpoints(childId, target)
     this.turnCount = Math.min(this.turnCount, target)
     // Same reason `/fork` gets one: the child's replayed log looks exactly like the one
     // that was there, so the notice naming both ids is the only lasting sign of the move.

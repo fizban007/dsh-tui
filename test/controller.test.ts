@@ -1312,6 +1312,78 @@ describe('SessionController', () => {
     }
   })
 
+  it('records a baseline checkpoint when a session is resumed, so the next turn rewinds', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-baseline-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-baseline-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      // The resumed session already has two turns, none of whose `turn/end` this TUI
+      // ever saw — so it starts with no checkpoints at all.
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 1500, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 2000, data: { turn: 2 } },
+        { type: 'user/message', time: 2001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 2500, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection, notify, calls } = fakeConnection({
+        'session/fork': (params: any) => ({ sessionId: 'child-baseline', at: params.at }),
+        'session/history': (params: any) => ({
+          sessionId: params?.sessionId, header: { cwd: repo }, total: log.length, events: log, nextCursor: null,
+        }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      // The working tree as it stands when the session is opened.
+      writeFileSync(join(repo, 'a.txt'), 'before turn 3\n', 'utf8')
+      await controller.resumeSession('old-session')
+      // Opening the session recorded the baseline for the turn count it already had.
+      const afterResume = loadCheckpoints('old-session')
+      expect(afterResume.map(entry => entry.turn)).toEqual([2])
+      expect(afterResume[0]?.seq).toBeUndefined()
+      expect(execFileSync('git', ['-C', repo, 'show', `${afterResume[0]?.tree ?? ''}:a.txt`], { encoding: 'utf8' })).toBe('before turn 3\n')
+
+      // Turn 3 runs and ends: its own checkpoint is captured, so there are two.
+      writeFileSync(join(repo, 'a.txt'), 'after turn 3\n', 'utf8')
+      writeFileSync(join(repo, 'b.txt'), 'made in turn 3\n', 'utf8')
+      notify('session.event', { sessionId: 'old-session', event: { type: 'turn/end', seq: 12, data: { reason: { kind: 'completed' } } } })
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline && loadCheckpoints('old-session').length < 2) {
+        await new Promise(resolve => { setTimeout(resolve, 25) })
+      }
+      expect(loadCheckpoints('old-session').map(entry => entry.turn)).toEqual([2, 3])
+
+      // `/rewind 1` goes back to the baseline: the state before turn 3.
+      const info = await controller.rewindSession(1)
+      // Turn 2's `turn/end` is event index 5 of the log (the baseline carries no seq).
+      expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: 'old-session', at: 5, origin: 'rewind' }])
+      expect(info).toMatchObject({ sessionId: 'child-baseline', turn: 2, at: 5, treeRestored: true })
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('before turn 3\n')
+      expect(existsSync(join(repo, 'b.txt'))).toBe(false)
+      // The child carries the checkpoints up to the restored boundary, and nothing past it.
+      expect(loadCheckpoints('child-baseline').map(entry => entry.turn)).toEqual([2])
+      expect(controller.getSnapshot().sessionId).toBe('child-baseline')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
   it('derives the fork point from the session log when the checkpoint has no seq', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-seq-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-seq-state-'))
@@ -1375,12 +1447,26 @@ describe('SessionController', () => {
       const controller = new SessionController(connection)
       // No completed turns yet.
       await expect(controller.rewindSession(1)).rejects.toThrow('nothing to rewind to')
-      // A session with turns but no checkpoint (its directory is not a git work tree).
+      // A session with turns but no checkpoint: the default cwd (`/tmp`) is not a git
+      // work tree at all, and that is what the refusal names.
       ;(controller as unknown as { turnCount: number }).turnCount = 3
-      await expect(controller.rewindSession(1)).rejects.toThrow('no checkpoint for turn 2')
+      await expect(controller.rewindSession(1)).rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
       await expect(controller.rewindSession(9)).rejects.toThrow('nothing to rewind to')
       await expect(controller.rewindSession(0)).rejects.toThrow('rewind needs a positive number of turns')
       expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+
+      // Inside a git work tree the refusal says the other thing: the turn predates
+      // this TUI session, so it was never captured.
+      const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-nockpt-'))
+      try {
+        execFileSync('git', ['-C', repo, 'init', '-q'])
+        ;(controller as unknown as { state: { cwd: string } }).state.cwd = repo
+        await expect(controller.rewindSession(1)).rejects.toThrow(
+          'no checkpoint for turn 2 — checkpoints are recorded from when this TUI session opened, so earlier turns cannot be rewound to',
+        )
+      } finally {
+        rmSync(repo, { recursive: true, force: true })
+      }
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState

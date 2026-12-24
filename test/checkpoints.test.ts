@@ -4,12 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  captureBaselineCheckpoint,
   captureTurnCheckpoint,
   checkpointsPath,
   gitTreePaths,
   gitTreeSnapshot,
+  isGitWorkTree,
   loadCheckpoints,
   MAX_CHECKPOINTS_PER_SESSION,
+  pruneCheckpoints,
   restoreGitTree,
   saveCheckpoint,
 } from '../src/state/checkpoints.js'
@@ -185,6 +188,60 @@ describe('rewind checkpoints', () => {
     expect(result.checkpoint).toBeUndefined()
     expect(typeof result.error).toBe('string')
     expect(loadCheckpoints('s-ro', env)).toEqual([])
+  })
+})
+
+describe('baseline checkpoints and pruning', () => {
+  it('answers whether a directory is a git work tree', async () => {
+    const repo = gitRepo()
+    const plain = tempDir('dsh-tui-checkpoint-isgit-plain-')
+    expect(await isGitWorkTree(repo)).toBe(true)
+    expect(await isGitWorkTree(plain)).toBe(false)
+    expect(await isGitWorkTree('')).toBe(false)
+  })
+
+  it('records the tree as it stands now for a session opened after its turns', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    // The resumed session has 44 turns behind it and no checkpoints for them.
+    writeFileSync(join(repo, 'a.txt'), 'as resumed\n', 'utf8')
+    const baseline = await captureBaselineCheckpoint({ sessionId: 's-resumed', turn: 44, cwd: repo, env, now: () => 77 })
+    expect(baseline.ok).toBe(true)
+    expect(baseline.checkpoint).toMatchObject({ sessionId: 's-resumed', turn: 44, createdAt: 77 })
+    // No `turn/end` was seen for that turn, so there is no seq to record.
+    expect(baseline.checkpoint?.seq).toBeUndefined()
+    // The snapshot really is the working tree at the moment the session was opened.
+    expect(git(repo, 'show', `${baseline.checkpoint?.tree ?? ''}:a.txt`).trim()).toBe('as resumed')
+    expect(loadCheckpoints('s-resumed', env).map(entry => entry.turn)).toEqual([44])
+  })
+
+  it('keeps the seq of a checkpoint already recorded for that turn', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    await captureTurnCheckpoint({ sessionId: 's-seq', turn: 3, seq: 12, cwd: repo, env, now: () => 1 })
+    // Re-opening the session refreshes the tree (the boundary before the next turn)
+    // but must not lose the fork point the original capture knew.
+    writeFileSync(join(repo, 'a.txt'), 'changed by hand\n', 'utf8')
+    const baseline = await captureBaselineCheckpoint({ sessionId: 's-seq', turn: 3, cwd: repo, env, now: () => 2 })
+    expect(baseline.ok).toBe(true)
+    expect(baseline.checkpoint?.seq).toBe(12)
+    const stored = loadCheckpoints('s-seq', env)
+    expect(stored).toHaveLength(1)
+    expect(stored[0]).toMatchObject({ turn: 3, seq: 12 })
+    expect(git(repo, 'show', `${stored[0]?.tree ?? ''}:a.txt`).trim()).toBe('changed by hand')
+  })
+
+  it('prunes checkpoints beyond the turn a rewind cut back to', () => {
+    const { env } = stateEnv()
+    for (const turn of [1, 2, 3]) {
+      saveCheckpoint({ sessionId: 's-cut', turn, tree: 'a'.repeat(40), createdAt: turn }, env)
+    }
+    expect(pruneCheckpoints('s-cut', 1, env).ok).toBe(true)
+    expect(loadCheckpoints('s-cut', env).map(entry => entry.turn)).toEqual([1])
+    // Pruning everything left removes the store file rather than leaving it empty.
+    expect(pruneCheckpoints('s-cut', 0, env).ok).toBe(true)
+    expect(existsSync(checkpointsPath('s-cut', env))).toBe(false)
+    expect(loadCheckpoints('s-cut', env)).toEqual([])
   })
 })
 
