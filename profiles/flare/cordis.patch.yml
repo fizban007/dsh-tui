@@ -23,8 +23,16 @@
     catalog: flare
 
 # Mount flare-code's system prompt and scout/audit/modify worker tools.
+# progressUpdates off: flare-code has no Freehand "Progress updates" block, so
+# the trunk prompt matches flare-code exactly.
 - id: flare-agent
   disabled: false
+  config:
+    progressUpdates: false
+    # Deliberate divergence from flare-code: a read-only worker action (an
+    # out-of-repo `read`) never prompts for approval. Set true to screen reads
+    # through SystemOne the way flare-code does.
+    screenReadOnly: false
 
 # Use flare-code's 85% schema-constrained context-anchor compaction instead of
 # DSH's retained-tail compactor.
@@ -111,11 +119,11 @@
 - id: repeat-tool-reminder
   disabled: true
 
-# flare-code allows a batch of parallel scout/audit/modify forks; keep DSH's
-# tool scheduler from serializing beyond 10 concurrent calls.
-- id: agent-loop
-  config:
-    maxParallelToolCalls: 32
+# No `agent-loop.maxParallelToolCalls` here: the flare provider sizes the host's
+# parallel tool-call budget from the server's GetCapabilities `max_concurrency`
+# (flare-code parity), rewriting the agent loop's volatile live whenever it
+# learns a new value. Set `llm-flare.followMaxConcurrency: false` to keep a
+# fixed budget of your own.
 
 # Session titles otherwise follow the home layer's example-provider route. Keep the
 # profile local: the deterministic first-prompt title fallback still runs.
