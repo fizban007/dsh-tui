@@ -12,7 +12,7 @@ const [{ default: z }, { defineTool }] = await Promise.all([
 ]);
 import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
-import { mergeModifyWorkspaces } from './src/merge.js';
+import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
@@ -117,9 +117,23 @@ export function apply(ctx, config) {
   // is applied, several are merged, and only the last joiner waits for it, so a
   // batch never holds a scheduler slot for a sibling that cannot start yet.
   const modifyBatches = createModifyBatcher({
-    apply: workspace => workspace.applyToRepo(),
+    apply: async (workspace, context, meta) => {
+      // A parallel batch that flushes with one accepted sibling applies it straight to the
+      // repository. Capture the pre-batch bytes/modes first, so a straggler that merges
+      // later three-way merges against what the siblings all started from instead of the
+      // already-edited file (which would let it overwrite the sibling with no conflict).
+      if (meta?.baseSnapshot !== undefined) {
+        await captureBaseSnapshot(context.repoRoot, [workspace], meta.baseSnapshot);
+      }
+      return workspace.applyToRepo();
+    },
     merge: async (workspaces, context, meta) => {
-      const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, { owners: meta?.owners });
+      const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, {
+        owners: meta?.owners,
+        ...(meta?.baseSnapshot === undefined
+          ? {}
+          : { baseBytes: meta.baseSnapshot.bytes, baseModes: meta.baseSnapshot.modes }),
+      });
       // Conflicts are attributed to the sibling whose change could not be applied.
       // The awaiting last joiner reports its own in its tool result; every other
       // conflict belongs to a sibling that already returned `success: true`, so it

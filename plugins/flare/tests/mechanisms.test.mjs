@@ -1210,6 +1210,88 @@ test('a modify worker that calls finish(success: false) still rolls back with no
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('a modify worker whose apply fails mid-way does not claim zero files were written', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-modify-apply-fail-'));
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+  const writeArgs = JSON.stringify({ path: 'a.txt', content: 'two\n' });
+  const succeededFinish = JSON.stringify({ success: true, summary: 'changed a.txt', pins: [] });
+  const failedFinish = JSON.stringify({ success: false, summary: 'could not finish the edit', pins: [] });
+  const makeClient = (finishArgs) => {
+    const starts = [];
+    return {
+      starts,
+      client: {
+        async *sessionTurn(request) {
+          const index = starts.length;
+          starts.push(request);
+          const call = index === 0
+            ? { name: 'write', arguments: writeArgs }
+            : { name: 'finish', arguments: finishArgs };
+          yield {
+            tool_call_delta: {
+              call_index: 0,
+              id: `call-${index}`,
+              name: call.name,
+              arguments_delta: call.arguments,
+              completed: true,
+              arguments_json: call.arguments,
+            },
+          };
+          yield { completed: { continuation: { continuation_id: `cont-${index}` }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 2 } };
+        },
+        async deleteContinuation() {},
+      },
+    };
+  };
+  const run = (extra, finishArgs = succeededFinish) => {
+    const { client, starts } = makeClient(finishArgs);
+    return Promise.resolve(runWorker({
+      service: scoutService(client),
+      kind: 'modify',
+      assignment: 'Change a.txt',
+      allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-modify',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+      ...extra,
+    })).then(result => ({ result, starts }));
+  };
+
+  // The worker finished successfully, but the apply/merge step blew up: by then the batch
+  // has been entered (a copy, a chmod or a partial merge may already be on disk), so the
+  // result must not promise that nothing was written — a trunk that believed `0 file
+  // changes` would retry over half-applied work. The join is told exactly once.
+  const joins = [];
+  const failed = await run({
+    onModifyResult: async (workspace, diff, success) => {
+      joins.push({ files: diff.files.map(file => file.rel_path), success });
+      // The batch would own the worktree from here; this one never settles, so clean up.
+      await workspace.dispose();
+      throw new Error('merge exploded');
+    },
+  });
+  assert.equal(failed.starts.length, 2);
+  assert.deepEqual(joins, [{ files: ['a.txt'], success: true }]);
+  assert.match(failed.result, /^success: false\nSummary: worker error: merge exploded/);
+  assert.match(failed.result, /\[apply\/merge failed after writing began; some repository changes may already be on disk — inspect git status before retrying\]/);
+  assert.equal(failed.result.includes('0 file changes were applied'), false);
+
+  // A failure before the apply begins — the worker itself reported failure and the batch
+  // refused the rollback join — keeps the original wording: nothing was ever handed to
+  // the repository, so the trunk can safely retry the whole task.
+  const rolledBack = await run({
+    onModifyResult: async (workspace, diff, success) => {
+      assert.equal(diff, undefined);
+      assert.equal(success, false);
+      await workspace.dispose();
+      throw new Error('batch unavailable');
+    },
+  }, failedFinish);
+  assert.match(rolledBack.result, /^success: false\nSummary: worker error: batch unavailable/);
+  assert.match(rolledBack.result, /\[worker reported failure; 0 file changes were applied to the repository\]/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('without a maxRounds budget the loop guard is what stops a varying-free repetition loop', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-uncapped-loop-'));
   await fs.writeFile(path.join(repo, 'a.txt'), 'line 1\nline 2\n');

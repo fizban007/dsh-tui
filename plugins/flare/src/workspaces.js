@@ -362,6 +362,19 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
   }
 }
 
+/**
+ * Give an upper-layer copy of an existing repository file the repository's own permission
+ * bits. Writing the copy would otherwise create it 0644, silently clearing an executable
+ * bit — and the change set (which compares modes) would then report a `chmod` nobody
+ * asked for.
+ */
+async function preserveLowerMode(repoRoot, relative, upperPath) {
+  if (path.isAbsolute(relative)) return;
+  const lower = await lstatOrUndefined(path.join(repoRoot, relative));
+  if (lower === undefined || !lower.isFile()) return;
+  await fsp.chmod(upperPath, lower.mode & 0o777).catch(() => {});
+}
+
 export class OverlayWorkspace {
   constructor(repoRoot, { readOnly = false } = {}) {
     // Canonical from the start: every containment check compares against real paths, and a
@@ -631,6 +644,7 @@ export class OverlayWorkspace {
     const after = before.slice(0, offset) + replacement + before.slice(offset + target.length);
     await fsp.mkdir(path.dirname(upperPath), { recursive: true });
     await fsp.writeFile(upperPath, after, 'utf8');
+    await preserveLowerMode(this.repoRoot, relative, upperPath);
     const diff = unifiedDiff(relative, before, after);
     const changed = after.split('\n').length - before.split('\n').length;
     const added = diff.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).length;
@@ -669,6 +683,7 @@ export class OverlayWorkspace {
     }
     await fsp.mkdir(path.dirname(upperPath), { recursive: true });
     await fsp.writeFile(upperPath, String(content ?? ''), 'utf8');
+    await preserveLowerMode(this.repoRoot, relative, upperPath);
     const lines = String(content ?? '').split('\n').length;
     const size = formatSize(Buffer.byteLength(String(content ?? ''), 'utf8'));
     return {
@@ -825,7 +840,11 @@ export class OverlayWorkspace {
         }
         if (stat.isFile() && lowerStat.isFile()) {
           const [upperBytes, lowerBytes] = await Promise.all([fsp.readFile(upperPath), fsp.readFile(lowerPath)]);
-          if (!upperBytes.equals(lowerBytes)) {
+          // A `chmod` is a real change of its own: an executable bit the worker set (or
+          // cleared) has to reach the repository and survive a sibling's text merge, even
+          // when the bytes are identical.
+          const modeChanged = (stat.mode & 0o777) !== (lowerStat.mode & 0o777);
+          if (!upperBytes.equals(lowerBytes) || modeChanged) {
             changes.push({ rel, kind: 'modified', before: lowerBytes, after: upperPath });
           }
         }

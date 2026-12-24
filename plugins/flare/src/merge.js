@@ -12,15 +12,70 @@ async function lstatOrUndefined(target) {
   }
 }
 
-async function readMaybe(target) {
-  const stat = await lstatOrUndefined(target);
-  if (stat === undefined || !stat.isFile()) return undefined;
-  return fs.readFile(target);
-}
-
 function bytesEqual(a, b) {
   if (a === undefined || b === undefined) return a === b;
   return a.equals(b);
+}
+
+/** Permission bits only: `lstat().mode` carries the file type in its high bits. */
+function permissionBits(mode) {
+  if (mode === undefined || mode === null) return undefined;
+  const value = Number(mode);
+  return Number.isFinite(value) ? value & 0o777 : undefined;
+}
+
+/**
+ * Whether two permission-bit values differ. Absent on either side is *not* a change:
+ * a file that did not exist at the base has no mode to compare against.
+ */
+function modeChanged(a, b) {
+  const left = permissionBits(a);
+  const right = permissionBits(b);
+  return left !== undefined && right !== undefined && left !== right;
+}
+
+/**
+ * The mode a merged write should leave behind: the incoming sibling's `chmod` when it
+ * actually changed the mode from the pre-batch base, otherwise the mode already in the
+ * repository — so a text-only edit by a later sibling never undoes an earlier sibling's
+ * `chmod +x`.
+ */
+function mergedMode(theirsStat, oursMode, baseMode) {
+  if (modeChanged(theirsStat?.mode, baseMode)) return permissionBits(theirsStat?.mode);
+  return oursMode ?? permissionBits(theirsStat?.mode);
+}
+
+/**
+ * Record the pre-batch bytes and mode of every file the given workspaces changed, into
+ * `snapshot` (`{ bytes: Map<rel, Buffer|undefined>, modes: Map<rel, number|undefined> }`).
+ *
+ * A parallel batch can flush with only one accepted sibling, which then applies straight
+ * to the repository. Once it has, the live repository no longer holds the state the
+ * remaining sibling edited *from* — so the base is captured before that apply, and a
+ * straggler that merges later reads it instead of the already-edited file (which would
+ * make `base === ours` and let it overwrite the sibling with no conflict).
+ *
+ * Entries already in the snapshot are kept: they were captured earlier and are the true
+ * pre-batch state.
+ */
+export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
+  if (snapshot === undefined || snapshot === null) return snapshot;
+  const bytes = snapshot.bytes instanceof Map ? snapshot.bytes : (snapshot.bytes = new Map());
+  const modes = snapshot.modes instanceof Map ? snapshot.modes : (snapshot.modes = new Map());
+  const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
+  for (const workspace of workspaces) {
+    if (typeof workspace?.changedFiles !== 'function') continue;
+    const changes = await workspace.changedFiles();
+    for (const change of changes) {
+      if (bytes.has(change.rel)) continue;
+      const dest = path.join(canonicalRoot, change.rel);
+      const stat = await lstatOrUndefined(dest);
+      const file = stat !== undefined && stat.isFile();
+      bytes.set(change.rel, file ? await fs.readFile(dest) : undefined);
+      modes.set(change.rel, file ? permissionBits(stat.mode) : undefined);
+    }
+  }
+  return snapshot;
 }
 
 function looksBinary(buffer) {
@@ -122,10 +177,26 @@ async function writeRepoFile(dest, content, mode) {
  * be applied cleanly (the incoming side of the merge, i.e. `workspaces[index]`):
  * a `Map` keyed by workspace, or an array parallel to `workspaces`. Without it no
  * conflict carries an owner, which reads as "the reporting worker's own".
+ *
+ * `options.baseBytes` / `options.baseModes` are the **pre-batch** base for each path
+ * (`Map<rel, Buffer|undefined>` and `Map<rel, number|undefined>`), captured before the
+ * batch's first sibling landed. Entries already present are reused as-is; missing ones
+ * are read from the live repository and recorded back into the maps, so a straggler
+ * merging after its siblings applied still sees the base they all started from.
+ *
+ * Permissions are merged alongside bytes: a sibling's `chmod` (a mode that differs from
+ * the base) is applied even when its bytes are unchanged, and a later sibling's
+ * text-only edit keeps the mode already in the repository.
  */
 export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) {
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const base = new Map();
+  const baseModes = new Map();
+  // A pre-batch base handed in by the batch coordinator wins over the live repository: by
+  // the time a straggler merges, an earlier sibling's edit is already on disk, so reading
+  // the live file would make `base === ours` and let the straggler overwrite it silently.
+  const providedBytes = options?.baseBytes instanceof Map ? options.baseBytes : undefined;
+  const providedModes = options?.baseModes instanceof Map ? options.baseModes : undefined;
   const changedByWorkspace = [];
   const ownerAt = (index) => {
     const owners = options?.owners;
@@ -139,7 +210,21 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     changedByWorkspace.push(changes);
     for (const change of changes) {
       if (base.has(change.rel)) continue;
-      base.set(change.rel, await readMaybe(path.join(canonicalRoot, change.rel)));
+      if (providedBytes !== undefined && providedBytes.has(change.rel)) {
+        base.set(change.rel, providedBytes.get(change.rel));
+        baseModes.set(change.rel, providedModes?.get(change.rel));
+        continue;
+      }
+      const dest = path.join(canonicalRoot, change.rel);
+      const stat = await lstatOrUndefined(dest);
+      const file = stat !== undefined && stat.isFile();
+      const bytes = file ? await fs.readFile(dest) : undefined;
+      const mode = file ? permissionBits(stat.mode) : undefined;
+      base.set(change.rel, bytes);
+      baseModes.set(change.rel, mode);
+      // Remember the base for a straggler merge that runs after this batch has landed.
+      if (providedBytes !== undefined && !providedBytes.has(change.rel)) providedBytes.set(change.rel, bytes);
+      if (providedModes !== undefined && !providedModes.has(change.rel)) providedModes.set(change.rel, mode);
     }
   }
   const modifiedPaths = new Set();
@@ -153,7 +238,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     for (const change of changedByWorkspace[index]) {
       const dest = path.join(canonicalRoot, change.rel);
       const baseBytes = base.get(change.rel);
-      const ours = await readMaybe(dest);
+      const baseMode = baseModes.get(change.rel);
+      const oursStat = await lstatOrUndefined(dest);
+      const ours = oursStat !== undefined && oursStat.isFile() ? await fs.readFile(dest) : undefined;
+      // What the repository holds right now, permissions included: a `chmod` an earlier
+      // sibling already made stays unless this sibling changed the mode from the base.
+      const oursMode = oursStat !== undefined && oursStat.isFile() ? permissionBits(oursStat.mode) : undefined;
       let theirs;
       let theirsStat;
       if (change.kind !== 'deleted') {
@@ -178,17 +268,27 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       }
       if (bytesEqual(ours, baseBytes)) {
         if (theirs === undefined) await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        else await writeRepoFile(dest, theirs, theirsStat?.mode);
+        else await writeRepoFile(dest, theirs, mergedMode(theirsStat, oursMode, baseMode));
         modifiedPaths.add(change.rel);
         continue;
       }
       if (bytesEqual(theirs, baseBytes)) {
-        // An earlier sibling already applied the same result or this worker kept the current state.
+        // An earlier sibling already applied the same result or this worker kept the current
+        // state — but a `chmod` this worker made is a real change of its own and must land.
+        if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
+          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
+          modifiedPaths.add(change.rel);
+        }
         continue;
       }
       if (bytesEqual(ours, theirs)) {
         // Two siblings reached identical bytes (a text or binary edit both made the
-        // same way): the first already wrote them, so this is not a conflict.
+        // same way): the first already wrote them, so this is not a conflict — but the
+        // mode still has to follow the incoming sibling's `chmod`.
+        if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
+          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
+          modifiedPaths.add(change.rel);
+        }
         continue;
       }
       if (looksBinary(ours) || looksBinary(baseBytes) || looksBinary(theirs)) {
@@ -199,6 +299,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         for (const [suffix, bytes] of [['base', baseBytes], ['theirs', theirs]]) {
           const written = await writeCandidate(canonicalRoot, change.rel, suffix, bytes);
           if (written !== undefined) candidates.push(written);
+        }
+        // A `chmod` this sibling made still belongs to the file, even when its bytes
+        // conflict: the modes are independent of the content merge.
+        if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
+          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
         }
         conflicts.push({
           rel: change.rel,
@@ -218,7 +323,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       );
       if (result === undefined) {
         const merged = conflictMarkers(baseBytes, ours, theirs);
-        await writeRepoFile(dest, Buffer.from(merged), theirsStat?.mode);
+        await writeRepoFile(dest, Buffer.from(merged), mergedMode(theirsStat, oursMode, baseMode));
         conflicts.push({
           rel: change.rel,
           kind: 'text',
@@ -227,7 +332,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           ...owned,
         });
       } else {
-        await writeRepoFile(dest, result.content, theirsStat?.mode);
+        // The merged text keeps the mode already in the repository unless this sibling
+        // changed it from the base — a text-only edit must not clear an earlier `chmod +x`.
+        await writeRepoFile(dest, result.content, mergedMode(theirsStat, oursMode, baseMode));
         if (result.conflicts > 0) {
           conflicts.push({
             rel: change.rel,

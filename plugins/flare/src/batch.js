@@ -25,8 +25,8 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
 
 /**
  * @param {object} options
- * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any }) => Promise<any>} options.apply apply one accepted worktree
- * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any }) => Promise<any>} options.merge 3-way merge several
+ * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: { bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined> } }) => Promise<any>} options.apply apply one accepted worktree (capturing `meta.baseSnapshot` before it writes)
+ * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: { bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined> } }) => Promise<any>} options.merge 3-way merge several
  * @param {(applied: any, context: any) => void} [options.onApplied] notified once per batch
  * @param {(outcome: { applied?: any, error?: any, missing: number }, context: any) => void} [options.onLateSettled]
  *   called when a batch settles with no awaiting caller (deadline, turn end, session
@@ -47,12 +47,18 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
   const inflight = new Map();
 
   /** Apply one accepted worktree or merge several; `undefined` when none was accepted. */
-  const settle = async (workspaces, context, lastJoiner, batch, forceMerge = false) => {
+  const settle = async (workspaces, context, lastJoiner, batch, forceMerge = false, baseSnapshot = undefined) => {
     if (workspaces.length === 0) return undefined;
     // `meta` tells the apply/merge who owns which worktree and which owner is
     // awaiting this result: only that sibling reports its own conflicts in its
-    // tool result, everything else goes to the notice channel.
-    const meta = { owners: batch.owners, lastJoiner };
+    // tool result, everything else goes to the notice channel. `baseSnapshot` is
+    // the pre-batch bytes/modes of a parallel batch, so a merge that runs after an
+    // earlier sibling landed still knows the state everyone started from.
+    const meta = {
+      owners: batch.owners,
+      lastJoiner,
+      ...(baseSnapshot === undefined ? {} : { baseSnapshot }),
+    };
     const applied = forceMerge || workspaces.length !== 1
       ? await merge(workspaces, context, meta)
       : await apply(workspaces[0], context, meta);
@@ -95,9 +101,17 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     // A straggler's own one-sibling batch reuses the key: keep every id counted
     // so far, and the expected count of the parallel batch it arrived late for.
     const counted = settled.get(key);
+    const expectedCount = Math.max(counted?.expected ?? 1, batch.expected);
+    // A parallel batch (or a straggler of one) needs the pre-batch bytes and modes:
+    // its first flush may land only one sibling, after which the live repository no
+    // longer holds the state the remaining sibling edited from. The snapshot is
+    // created once and reused by every later flush of this key.
+    const baseSnapshot = counted?.baseSnapshot
+      ?? (expectedCount > 1 || batch.forceMerge === true ? { bytes: new Map(), modes: new Map() } : undefined);
     settled.set(key, {
       joined: counted === undefined ? batch.joined : new Set([...counted.joined, ...batch.joined]),
-      expected: Math.max(counted?.expected ?? 1, batch.expected),
+      expected: expectedCount,
+      ...(baseSnapshot === undefined ? {} : { baseSnapshot }),
     });
     // Bounded memory: a long session settles many keys.
     if (settled.size > 256) settled.delete(settled.keys().next().value);
@@ -105,7 +119,7 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     batch.done = (async () => {
       const { workspaces, context } = batch;
       try {
-        return await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true);
+        return await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot);
       } finally {
         // The batch owns every worktree handed to it (a worker that returned early
         // must not dispose its upper layer before the merge reads it): release them
@@ -172,7 +186,15 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    *   deadline is armed immediately (a caller that cannot name its siblings).
    */
   const arm = ({ key, expected, context = {}, callId }) => {
-    const batch = ensure(key, expected, context);
+    // A sibling that arms AFTER its batch already settled (the deadline fired, the turn
+    // ended) is a straggler: its worktree must merge against the batch it missed, never
+    // apply raw. Arming it as a fresh `expected`-sibling batch would leave it pending
+    // until a deadline and then apply it on its own — clobbering the siblings that
+    // already landed. So it arms a one-sibling batch that forces the merge.
+    const previous = settled.get(key);
+    const lateStraggler = previous !== undefined && !batches.has(key);
+    const batch = ensure(key, lateStraggler ? 1 : expected, context);
+    if (lateStraggler && previous.expected > 1) batch.forceMerge = true;
     const id = typeof callId === 'string' && callId.length > 0 ? callId : undefined;
     if (id !== undefined && !batch.joined.has(id)) batch.active.add(id);
     syncTimer(key, batch);

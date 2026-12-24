@@ -604,6 +604,13 @@ export async function runWorker({
   /** True once a loop-guard verdict (repetition, redundant read, no-op shell) stopped the run. */
   let loopDetected = false;
   /**
+   * True once the accepted change has been handed to the repository (or to the batch that
+   * will write it). A failure after that point may have left files on disk, so the catch
+   * must not claim `0 file changes were applied` — nor report the sibling failure a second
+   * time, since the apply/merge path has already been entered.
+   */
+  let applyStarted = false;
+  /**
    * How this run ended, for the host's worker-log record. The reporting tail sets it
    * before returning and the catch before rethrowing; `reportSummary` reads it once in
    * `finally`, so every exit — success, failure, cancellation, an unexpected throw —
@@ -1104,6 +1111,9 @@ export async function runWorker({
         // joiner returns before the merge reads its upper layer, so only the batch
         // may dispose it (see `finally` below).
         if (onModifyResult !== undefined) workspaceHandedOff = true;
+        // From here on the repository (or the batch that writes it) is being touched: a
+        // failure now may leave files behind, so the catch tells the truth about that.
+        applyStarted = true;
         const applied = onModifyResult !== undefined
           ? await onModifyResult(workspace, diff, true)
           : await workspace.applyToRepo();
@@ -1200,6 +1210,14 @@ export async function runWorker({
     };
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
     if (kind === 'modify') {
+      // A failure once the apply/merge has begun must not claim the repository is untouched:
+      // files may already be on disk (a copy, a chmod, a partial merge), and a retry that
+      // believed `0 file changes` would redo work that is half applied. The batch has
+      // already been told about this sibling when the apply started, so it is not reported
+      // a second time here.
+      if (applyStarted) {
+        return `success: false\nSummary: worker error: ${error?.message ?? String(error)}\n\n[apply/merge failed after writing began; some repository changes may already be on disk — inspect git status before retrying]`;
+      }
       if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false).catch(() => {});
       return `success: false\nSummary: worker error: ${error?.message ?? String(error)}\n\n[worker reported failure; 0 file changes were applied to the repository]`;
     }

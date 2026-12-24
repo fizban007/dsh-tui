@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { createModifyBatcher, createModifyJoin, MODIFY_BATCH_DEADLINE_MS } from '../src/batch.js';
+import { captureBaseSnapshot, mergeModifyWorkspaces } from '../src/merge.js';
+import { OverlayWorkspace } from '../src/workspaces.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -492,6 +497,90 @@ test('a straggler of a single-sibling batch still applies on its own', async (t)
   assert.deepEqual(straggler.modified_paths, ['w1']);
   assert.deepEqual(applied, ['w1']);
   assert.deepEqual(merges, []);
+});
+
+test('a sibling that arms after its batch settled is a straggler, never a raw apply', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const applied = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => { applied.push(workspace); return { modified_paths: [workspace] }; },
+    merge: async (workspaces, context, meta) => {
+      merges.push({ workspaces, meta });
+      return { modified_paths: workspaces };
+    },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's35' };
+  batcher.arm({ key: 's35:c', expected: 2, context, callId: 'a' });
+  await batcher.join({ key: 's35:c', expected: 2, workspace: 'w1', context, callId: 'a' });
+  // The turn ends before the second sibling was ever dispatched: the batch settles late.
+  batcher.flushPrefix('s35:');
+  await tick();
+  assert.deepEqual(applied, ['w1']);
+
+  // The late sibling now arms. Arming it as a fresh two-sibling batch would leave it
+  // pending until a deadline and then apply its worktree raw — clobbering `w1`. It is a
+  // straggler of the parallel batch it missed, so it arms a one-sibling batch that
+  // forces the 3-way merge.
+  batcher.arm({ key: 's35:c', expected: 2, context, callId: 'b' });
+  assert.equal(batcher.pending(), 1);
+  const straggler = await batcher.join({ key: 's35:c', expected: 2, workspace: 'w2', context, callId: 'b' });
+  assert.deepEqual(straggler.modified_paths, ['w2']);
+  assert.equal(merges.length, 1, 'the late sibling merged instead of applying raw');
+  assert.deepEqual(merges[0].workspaces, ['w2']);
+  assert.ok(merges[0].meta.baseSnapshot, 'the straggler merge carries the pre-batch base');
+  assert.deepEqual(applied, ['w1'], 'the late sibling never bypassed the merge');
+});
+
+test('a late sibling merges against the pre-batch base and reports a real conflict', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-base-'));
+  await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await first.edit('lines.txt', 'two', 'TWO first');
+  await second.edit('lines.txt', 'two', 'TWO second');
+
+  const snapshotAtApply = [];
+  const batcher = createModifyBatcher({
+    apply: async (workspace, context, meta) => {
+      if (meta?.baseSnapshot !== undefined) await captureBaseSnapshot(context.repoRoot, [workspace], meta.baseSnapshot);
+      snapshotAtApply.push(meta?.baseSnapshot);
+      return workspace.applyToRepo();
+    },
+    merge: async (workspaces, context, meta) => mergeModifyWorkspaces(context.repoRoot, workspaces, {
+      owners: meta?.owners,
+      ...(meta?.baseSnapshot === undefined
+        ? {}
+        : { baseBytes: meta.baseSnapshot.bytes, baseModes: meta.baseSnapshot.modes }),
+    }),
+  });
+  const context = { repoRoot: repo, sessionId: 's36' };
+  batcher.arm({ key: 's36:c', expected: 2, context, callId: 'a' });
+  await batcher.join({
+    key: 's36:c', expected: 2, workspace: first, context, callId: 'a', owner: { callId: 'a', task: 'first' },
+  });
+  // Turn end: only the first sibling landed, and the pre-batch base was captured before
+  // its apply, so the repository's edited file is not mistaken for the base later.
+  batcher.flushPrefix('s36:');
+  await batcher.whenSettled('s36:');
+  assert.equal(await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'), 'one\nTWO first\nthree\n');
+  assert.ok(snapshotAtApply[0], 'the single-sibling apply of a parallel batch captures the base');
+  assert.equal(snapshotAtApply[0].bytes.get('lines.txt').toString('utf8'), 'one\ntwo\nthree\n');
+
+  // The straggler arms late and merges. Against the live repository its edit would look
+  // like a clean replacement (`base === ours`) and silently overwrite `TWO first`; the
+  // pre-batch base makes it the conflict it really is.
+  batcher.arm({ key: 's36:c', expected: 2, context, callId: 'b' });
+  const straggler = await batcher.join({
+    key: 's36:c', expected: 2, workspace: second, context, callId: 'b', owner: { callId: 'b', task: 'second' },
+  });
+  assert.equal(straggler.conflicts.length, 1, 'the late sibling sees the conflict it caused');
+  assert.equal(straggler.conflicts[0].rel, 'lines.txt');
+  assert.equal(straggler.conflicts[0].kind, 'text');
+  const merged = await fs.readFile(path.join(repo, 'lines.txt'), 'utf8');
+  assert.match(merged, /<<<<<<< ours\nTWO first\n=======\nTWO second\n>>>>>>> theirs/m);
+  await fs.rm(repo, { recursive: true, force: true });
 });
 
 test('whenSettled waits for a batch that nobody awaits, and never rejects', async () => {

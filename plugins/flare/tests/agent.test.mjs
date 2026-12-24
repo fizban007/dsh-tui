@@ -558,6 +558,85 @@ test('identical binary changes from two siblings merge cleanly', async () => {
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('merge keeps a sibling chmod +x when the other sibling only edited the text', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-chmod-a-'));
+  await fs.writeFile(path.join(repo, 'run.sh'), 'echo hi\n');
+  await fs.chmod(path.join(repo, 'run.sh'), 0o644);
+  const editor = new OverlayWorkspace(repo);
+  const chmodder = new OverlayWorkspace(repo);
+  await editor.edit('run.sh', 'hi', 'HELLO');
+  // A worker's `chmod +x` leaves the upper copy with the same bytes under a new mode.
+  await fs.mkdir(path.dirname(path.join(chmodder.upper, 'run.sh')), { recursive: true });
+  await fs.copyFile(path.join(repo, 'run.sh'), path.join(chmodder.upper, 'run.sh'));
+  await fs.chmod(path.join(chmodder.upper, 'run.sh'), 0o755);
+  assert.deepEqual(
+    (await chmodder.changedFiles()).map(change => change.rel),
+    ['run.sh'],
+    'a chmod is a change of its own even with identical bytes',
+  );
+
+  const merged = await mergeModifyWorkspaces(repo, [editor, chmodder]);
+  assert.deepEqual(merged.conflicts, []);
+  assert.equal(await fs.readFile(path.join(repo, 'run.sh'), 'utf8'), 'echo HELLO\n');
+  assert.equal((await fs.lstat(path.join(repo, 'run.sh'))).mode & 0o777, 0o755, 'the +x survived the text edit');
+
+  await editor.dispose();
+  await chmodder.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('merge keeps an earlier sibling chmod +x when a later sibling edits the text', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-chmod-b-'));
+  await fs.writeFile(path.join(repo, 'run.sh'), 'echo hi\n');
+  await fs.chmod(path.join(repo, 'run.sh'), 0o644);
+  const chmodder = new OverlayWorkspace(repo);
+  const editor = new OverlayWorkspace(repo);
+  await fs.mkdir(path.dirname(path.join(chmodder.upper, 'run.sh')), { recursive: true });
+  await fs.copyFile(path.join(repo, 'run.sh'), path.join(chmodder.upper, 'run.sh'));
+  await fs.chmod(path.join(chmodder.upper, 'run.sh'), 0o755);
+  await editor.edit('run.sh', 'hi', 'HELLO');
+
+  const merged = await mergeModifyWorkspaces(repo, [chmodder, editor]);
+  assert.deepEqual(merged.conflicts, []);
+  assert.equal(await fs.readFile(path.join(repo, 'run.sh'), 'utf8'), 'echo HELLO\n');
+  assert.equal(
+    (await fs.lstat(path.join(repo, 'run.sh'))).mode & 0o777,
+    0o755,
+    'a later text-only edit must not clear the earlier +x',
+  );
+
+  await chmodder.dispose();
+  await editor.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('a supplied pre-batch base exposes a conflict the live repository would hide', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-base-'));
+  await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
+  const first = new OverlayWorkspace(repo);
+  const second = new OverlayWorkspace(repo);
+  await first.edit('lines.txt', 'two', 'TWO first');
+  await second.edit('lines.txt', 'two', 'TWO second');
+
+  // The pre-batch base, captured before any sibling lands.
+  const baseBytes = new Map([['lines.txt', await fs.readFile(path.join(repo, 'lines.txt'))]]);
+  const baseModes = new Map([['lines.txt', (await fs.lstat(path.join(repo, 'lines.txt'))).mode & 0o777]]);
+
+  // Sibling 1 lands first, exactly as an early flush of the batch would have it.
+  await first.applyToRepo();
+  assert.equal(await fs.readFile(path.join(repo, 'lines.txt'), 'utf8'), 'one\nTWO first\nthree\n');
+
+  const merged = await mergeModifyWorkspaces(repo, [second], { baseBytes, baseModes });
+  assert.equal(merged.conflicts.length, 1, 'the pre-batch base turns the overwrite into a conflict');
+  assert.equal(merged.conflicts[0].rel, 'lines.txt');
+  const text = await fs.readFile(path.join(repo, 'lines.txt'), 'utf8');
+  assert.match(text, /<<<<<<< ours\nTWO first\n=======\nTWO second\n>>>>>>> theirs/m);
+
+  await first.dispose();
+  await second.dispose();
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('formatConflictsBlock lists each conflict with its preserved candidates', () => {
   assert.equal(formatConflictsBlock([]), '');
   assert.equal(formatConflictsBlock(undefined), '');
