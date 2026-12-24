@@ -19,7 +19,7 @@
 import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
 import { highlightCodeBlock } from './highlight.js'
 import {
-  cellWidth, fitText, mergeSpans, plain, wrapParagraphs, type RenderedLine, type Span,
+  cellWidth, fitText, mergeSpans, plain, sanitizeTerminalText, wrapParagraphs, type RenderedLine, type Span,
 } from './lines.js'
 
 // ---- marked: one configured instance, plus the CJK-adjacent strong emphasis fix ------------- //
@@ -129,6 +129,23 @@ const NAMED_ENTITIES: Record<string, string> = {
 }
 
 /**
+ * Shield a control-character numeric reference from `marked`: the lexer decodes
+ * `&#x1b;` / `&#27;` / `&#x9b;` into a live control byte of its own before our decoder
+ * ever sees it, so escaping the `&` keeps the reference literal text instead of handing
+ * the terminal an ESC. Non-control references pass through untouched.
+ */
+function shieldControlReferences(source: string): string {
+  if (!source.includes('&')) return source
+  return source.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+);/g, (whole, body: string) => {
+    const hex = body[1] === 'x' || body[1] === 'X'
+    const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10)
+    if (!Number.isFinite(code)) return whole
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return `&amp;${body};`
+    return whole
+  })
+}
+
+/**
  * Decode the character references `marked` (or a model writing literal HTML) leaves in text:
  * `&amp; &lt; &gt; &quot; &#39;` and the numeric forms. Terminal text must never show
  * `&lt;` where the model wrote `<`, or `&amp;&amp;` where it wrote `&&`. Unknown names are
@@ -140,7 +157,10 @@ function decodeEntities(text: string): string {
     if (body.startsWith('#')) {
       const hex = body[1] === 'x' || body[1] === 'X'
       const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10)
+      // A control reference (`&#0;`, `&#27;`, `&#x1b;`, `&#x9b;`…) stays literal: decoding it
+      // would hand a live ESC/C1 byte to the terminal from text the model merely wrote.
       if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return whole
+      if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return whole
       try {
         return String.fromCodePoint(code)
       } catch {
@@ -176,7 +196,9 @@ function inlineToken(src: string): readonly Token[] {
 
 /** Render a fragment of inline markdown to styled spans. */
 export function inlineSpans(line: string): Span[] {
-  return tokensToSpans(inlineToken(line))
+  // Sanitize before the lexer: a terminal escape or a tab in the source would otherwise be
+  // split across spans (and a tab would widen a cell the width math never counted).
+  return tokensToSpans(inlineToken(shieldControlReferences(sanitizeTerminalText(line))))
 }
 
 /**
@@ -202,7 +224,9 @@ function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle 
         break
       }
       case 'codespan': {
-        out.push({ text: decodeEntities((token as Tokens.Codespan).text ?? ''), ...styleWith(style, { color: 'code' }) })
+        // marked already hands over the raw code text: `` `&lt;div&gt;` `` is a literal
+        // `&lt;div&gt;`, not `<div>`, so a code span is never entity-decoded.
+        out.push({ text: (token as Tokens.Codespan).text ?? '', ...styleWith(style, { color: 'code' }) })
         break
       }
       case 'link': {
@@ -802,7 +826,10 @@ export interface MarkdownOptions {
  */
 export function markdownLines(text: string, width: number, options: MarkdownOptions = {}): RenderedLine[] {
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
-  const source = text.replace(/\r\n?/g, '\n')
+  // Terminal-safe before the lexer runs: an escape sequence stripped afterwards could have
+  // been split across two spans (an OSC 8 link becomes `]8;;url` junk that still reads as
+  // text), and a tab would occupy cells the width math never counted.
+  const source = shieldControlReferences(sanitizeTerminalText(text)).replace(/\r\n?/g, '\n')
   if (source.trim().length === 0) return []
   if (looksPlain(source)) {
     // Plain prose still honours a hard break's two trailing spaces: they are markup, not text
@@ -880,7 +907,7 @@ export function splitStreamingMarkdown(source: string): { prefix: string; tail: 
  * single-shot render would have put between the two blocks put back in.
  */
 export function streamingMarkdownLines(text: string, width: number): RenderedLine[] {
-  const source = text.replace(/\r\n?/g, '\n')
+  const source = shieldControlReferences(sanitizeTerminalText(text)).replace(/\r\n?/g, '\n')
   if (source.trim().length === 0) return []
   const { prefix, tail } = splitStreamingMarkdown(source)
   const rows: RenderedLine[] = []

@@ -6,7 +6,7 @@
  * gutters, headers, diffs) stay in `src/ui/lines.ts` and are composed here.
  */
 import {
-  cellWidth, clampRow, diffViewLines, fitText, headerSpans, markdownLines, mergeSpans, plain, reasoningTitle,
+  cellWidth, clampRow, diffViewLines, fitText, gutter, headerSpans, markdownLines, mergeSpans, plain, reasoningTitle,
   statusText, toolDisplayName, unifiedDiffLines, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type LogContext, type RenderedLine, type Span,
 } from '../../ui/lines.js'
@@ -448,7 +448,15 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       const bodyLines = body.length === 0 ? [] : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       for (const line of shown) {
-        push([{ text: BODY_GUTTER, color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }], cellWidth(BODY_GUTTER))
+        // A raw (non-envelope) worker failure can be any line length: wrap it behind the
+        // body gutter instead of emitting a row wider than the terminal.
+        for (const row of gutter(
+          [{ text: BODY_GUTTER, color: 'rule' }],
+          [{ text: line, ...(failed ? { color: 'err' } : { dim: true }) }],
+          width,
+        )) {
+          push(row.spans, row.decor ?? cellWidth(BODY_GUTTER))
+        }
       }
     }
     // The trace the run left in the session log follows the result body.
@@ -456,7 +464,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   } else if (failed) {
     if (flare !== undefined) {
       for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {
-        push([{ text: BODY_GUTTER, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], cellWidth(BODY_GUTTER))
+        push(clampRow([{ text: BODY_GUTTER, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], width), cellWidth(BODY_GUTTER))
       }
     } else {
       const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)

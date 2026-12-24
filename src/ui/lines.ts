@@ -69,15 +69,65 @@ export interface FoldOverrides {
   turns?: ReadonlyMap<number, boolean>
 }
 
+// ---- terminal sanitization -------------------------------------------------------------------------------------- //
+//
+// Everything a row prints came from somewhere else: a model's answer, a tool's output, a
+// file's bytes, a session log. Any of those can carry terminal control sequences, so a row
+// is filtered before Ink ever sees it — otherwise a tool result could move the cursor,
+// recolour the screen, or (with OSC 8) draw a hyperlink that is not there.
+const ANSI_OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+const ANSI_STRING = /\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07)/g
+const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
+const ANSI_TWO_BYTE = /\x1b[@-Z\\-_]/g
+/** C0/C1 controls that survive the sequence strips: everything except `\n` (line structure). */
+const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g
+
+/**
+ * Plain terminal-safe text: CSI, OSC, DCS/APC/PM/SOS and stray two-byte escapes are removed,
+ * tabs expand to two spaces (a tab would jump to the next 8-cell stop and overflow a row),
+ * and the remaining C0/C1 controls are dropped. `\n` is kept — line structure belongs to the
+ * wrapping layer, which splits on it.
+ */
+export function sanitizeTerminalText(text: string): string {
+  if (text.length === 0) return text
+  return text
+    .replace(ANSI_OSC, '')
+    .replace(ANSI_STRING, '')
+    .replace(ANSI_CSI, '')
+    .replace(ANSI_TWO_BYTE, '')
+    .replace(/\t/g, '  ')
+    .replace(CONTROL_CHARS, '')
+}
+
 // ---- text measurement (terminal cells; CJK wide, as freehand's get_cwidth) --------------------------------------- //
+const COMBINING_MARK = /\p{Mark}/u
+/** Code points a terminal draws as an emoji glyph (✅ ❌ ⚡ ⭐ …), two cells wide. */
+const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u
+
+/**
+ * Terminal cells one code point occupies: 0 for combining marks, zero-width joiners/spaces,
+ * variation selectors and controls (they attach to the glyph before them instead of taking
+ * a cell of their own); 2 for CJK/fullwidth and the emoji a terminal draws double-width
+ * (✅ ❌ ⚡ ⭐ …, plus ⚠ which is text-default but rendered wide); 1 otherwise.
+ *
+ * `\p{Emoji_Presentation}` is the exact set of code points that are emoji by default, so
+ * box drawing, arrows and the checklist glyphs (`☐ ☑ ✓`) stay one cell — only the symbols a
+ * terminal actually widens are counted as two.
+ */
 function charWidth(ch: string): number {
   const code = ch.codePointAt(0) ?? 0
+  if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return 0
+  if (code === 0x200b || (code >= 0x200c && code <= 0x200f) || code === 0x2060 || code === 0xfeff) return 0
+  if ((code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef)) return 0
+  if (code >= 0x300 && COMBINING_MARK.test(ch)) return 0
+  if (code >= 0x231a && EMOJI_PRESENTATION.test(ch)) return 2
+  if (code === 0x26a0) return 2
   if (code >= 0x1100 && (
     code <= 0x115f || code === 0x2329 || code === 0x232a ||
     (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
     (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) ||
     (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f300 && code <= 0x1faff)
+    (code >= 0x1f000 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)
   )) return 2
   return 1
 }
@@ -94,7 +144,9 @@ export function fitText(text: string, width: number): string {
   let used = 0
   for (const ch of text) {
     const w = charWidth(ch)
-    if (used + w > width - 1) break
+    // Zero-width code points ride along with their base glyph: a combining mark or a
+    // variation selector must not be dropped because the base filled the last cell.
+    if (w > 0 && used + w > width - 1) break
     out += ch
     used += w
   }
@@ -129,7 +181,9 @@ export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
   for (const span of spans) {
     for (const ch of span.text) {
       const cw = charWidth(ch)
-      if (used + cw > w && used > 0) { lines.push([]); used = 0 }
+      // A zero-width code point (combining mark, variation selector, ZWJ) belongs to the
+      // glyph before it: wrapping there would put the accent on the next row by itself.
+      if (cw > 0 && used + cw > w && used > 0) { lines.push([]); used = 0 }
       lines[lines.length - 1]!.push({ ...span, text: ch })
       used += cw
     }
@@ -168,6 +222,42 @@ export function clampRow(spans: Span[], width: number): Span[] {
   const text = plain(spans)
   if (cellWidth(text) <= width) return spans
   return [{ text: fitText(text, Math.max(4, width)) }]
+}
+
+/**
+ * The last gate before Ink: one row, terminal-safe, and never wider than the terminal.
+ *
+ * Fullscreen mode paints exactly `viewportHeight` rows, so a single row carrying a newline
+ * (or a control sequence that moves the cursor) corrupts every row above it. This sanitizes
+ * each span's text (`sanitizeTerminalText`, then any surviving `\r`/`\n` becomes a space) and
+ * clamps the total cell width to `width`, keeping span styling intact and shrinking `decor`
+ * to what actually survived.
+ */
+export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
+  const limit = Math.max(1, Math.floor(width))
+  const spans: Span[] = []
+  let used = 0
+  let truncated = false
+  for (const span of row.spans) {
+    const text = sanitizeTerminalText(span.text).replace(/[\r\n]/g, ' ')
+    if (text.length === 0) continue
+    let kept = ''
+    for (const ch of text) {
+      const cw = charWidth(ch)
+      if (cw > 0 && used + cw > limit) { truncated = true; break }
+      kept += ch
+      used += cw
+    }
+    if (kept.length > 0) spans.push({ ...span, text: kept })
+    if (truncated) break
+  }
+  const merged = mergeSpans(spans)
+  const decor = row.decor === undefined ? undefined : Math.min(row.decor, cellWidth(plain(merged)))
+  return {
+    ...row,
+    spans: merged,
+    ...(decor === undefined ? {} : { decor }),
+  }
 }
 
 
@@ -255,13 +345,15 @@ export function shortPath(path: string, home: string = process.env.HOME ?? ''): 
 /** Extract the reasoning step's title the way freehand does: "**Title**" or the first line. */
 export function reasoningTitle(text: string): { title: string; body: string } {
   const match = /^\s*\*\*(.+?)\*\*\s*/s.exec(text)
-  if (match !== null) return { title: (match[1] ?? '').trim(), body: text.slice(match[0].length).trim() }
+  // The label lands on the one-line activity row, so every whitespace run (a multi-line
+  // `**…\n…**` heading included) collapses to a single space.
+  if (match !== null) return { title: (match[1] ?? '').replace(/\s+/g, ' ').trim(), body: text.slice(match[0].length).trim() }
   const trimmed = text.trim()
   if (trimmed.length === 0) return { title: '', body: '' }
   const first = trimmed.split('\n')[0] ?? ''
   const rest = trimmed.slice(first.length).trim()
   // dsh reasoning has no bold title: the first line is the label, the whole text is what expands under it.
-  return { title: first.slice(0, 100).trim(), body: rest.length > 0 ? rest : trimmed }
+  return { title: first.slice(0, 100).replace(/\s+/g, ' ').trim(), body: rest.length > 0 ? rest : trimmed }
 }
 
 // ---- bash runs: freehand's command kinds and summary line -------------------------------------------------------- //
@@ -362,7 +454,11 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
     [{ text: shortPath(item.cwd), dim: true }],
   ]
   const drawn = width >= LOGO_WIDTH + 24
-  if (!drawn) return beside.slice(1).map(spans => wrapSpans([{ text: '  ' }, ...spans], width)[0] ?? { spans: [] })
+  // Every banner row is clamped to the terminal: a long cwd or model name beside the
+  // wordmark must not push a row past the right edge (which wraps it in fullscreen).
+  if (!drawn) {
+    return beside.slice(1).map(spans => sanitizeRow(wrapSpans([{ text: '  ' }, ...spans], width)[0] ?? { spans: [] }, width))
+  }
   const logo = logoRows(p)
   const rows = Math.max(logo.length, beside.length)
   const out: RenderedLine[] = []
@@ -373,7 +469,7 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
     else spans.push({ text: ' '.repeat(LOGO_WIDTH) })
     const text = beside[i]
     if (text !== undefined && text.length > 0) spans.push({ text: '   ' }, ...text)
-    out.push({ spans: mergeSpans(spans) })
+    out.push(sanitizeRow({ spans: mergeSpans(spans) }, width))
   }
   return out
 }
@@ -427,19 +523,23 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
   for (const file of files) {
     const diff = diffLines(file.oldText, file.newText)
     const counts = diffCounts(diff)
-    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(file.path, Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: cellWidth(INDENT) })
+    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: cellWidth(INDENT) })
     const cap = expanded ? 400 : 24
+    const diffRoom = Math.max(8, width - cellWidth(INDENT) - 2)
     for (const line of diff.slice(0, cap)) {
       const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
       const bg = line.type === 'add' ? 'add_bg' : line.type === 'del' ? 'del_bg' : undefined
       const color = line.type === 'add' ? 'add' : line.type === 'del' ? 'del' : undefined
-      const text = `${sign} ${line.text}`
+      // One long source line would otherwise widen the row past the terminal: clamp it the
+      // way `unifiedDiffLines` does, and neutralize any escape it carries.
+      const shown = fitText(sanitizeTerminalText(line.text), diffRoom)
+      const text = `${sign} ${shown}`
       const used = cellWidth(INDENT) + cellWidth(text)
       const spans: Span[] = [
         { text: INDENT, color: 'rule', ...(bg === undefined ? {} : { bg }) },
         { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
         { text: ' ', ...(bg === undefined ? {} : { bg }) },
-        { text: line.text, ...(color === undefined ? { dim: true } : { color }), ...(bg === undefined ? {} : { bg }) },
+        { text: shown, ...(color === undefined ? { dim: true } : { color }), ...(bg === undefined ? {} : { bg }) },
       ]
       if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
       out.push({ spans, decor: cellWidth(INDENT) })
@@ -503,7 +603,13 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       const meta: Span[] = result === undefined
         ? [{ text: 'running', color: 'accent' }]
         : [{ text: statusFor(result), ...(bad ? { color: 'err' } : { dim: true }) }]
-      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)], decor: cellWidth(BRANCH) })
+      // `headerSpans` sizes itself to the width it is given, while the branch gutter the row
+      // prepends is 4 more cells: the room it gets is what the gutter leaves behind.
+      const branchRoom = Math.max(8, width - cellWidth(BRANCH))
+      out.push({
+        spans: clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, branchRoom, meta, profile?.tools?.toolArgSummary)], width),
+        decor: cellWidth(BRANCH),
+      })
       if (shell) {
         const lines = bashArgs(entry.call).trim().split('\n')
         for (const extra of lines.slice(1)) {
@@ -513,13 +619,11 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       if (result === undefined) {
         if (!shell && entry.progress !== undefined) {
           for (const step of entry.progress.steps.slice(-3)) {
+            // `gutter` accounts for the mark on BOTH the first row and its continuations;
+            // wrapping the already-marked spans and prepending the mark again overflowed the
+            // terminal by the mark's width on every wrapped row.
             const stepMark: Span[] = [{ text: ' │    ', color: 'rule' }]
-            const rendered = wrapSpans([...stepMark, { text: `↳ ${step}`, dim: true }], width)
-            rendered.forEach((row, i) => out.push({
-              ...(i === 0 ? row : { spans: [...stepMark, ...row.spans] }),
-              decor: decorOf(stepMark),
-              ...(row.softWrap === true ? { softWrap: true } : {}),
-            }))
+            out.push(...gutter(stepMark, [{ text: `↳ ${step}`, dim: true }], width))
           }
         }
         return
@@ -542,12 +646,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       const color = result.status === 'error' && !shell ? { color: 'err' } : { dim: true }
       const bodyMark: Span[] = [{ text: ' │    ', color: 'rule' }]
       for (const line of shown) {
-        const rendered = wrapSpans([...bodyMark, { text: line, ...color }], width)
-        rendered.forEach((row, i) => out.push({
-          ...(i === 0 ? row : { spans: [...bodyMark, ...row.spans] }),
-          decor: decorOf(bodyMark),
-          ...(row.softWrap === true ? { softWrap: true } : {}),
-        }))
+        out.push(...gutter(bodyMark, [{ text: line, ...color }], width))
       }
       if (!shell && result.diffs !== undefined) {
         for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
@@ -590,17 +689,19 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
     const meta: Span[] = [{ text: statusFor(result), color: 'err' }]
-    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)], decor: cellWidth(' │    ') })
+    // The six-cell gutter is part of the row: give `headerSpans` only the room that is left,
+    // then clamp as a belt so a long argument summary can never spill past the terminal.
+    const failureGutter: Span[] = [{ text: ' │    ', color: 'rule' }]
+    const failureRoom = Math.max(8, width - cellWidth(' │    '))
+    out.push({
+      spans: clampRow([...failureGutter, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, failureRoom, meta, profile?.tools?.toolArgSummary)], width),
+      decor: cellWidth(' │    '),
+    })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
     const tailMark: Span[] = [{ text: ' │      ', color: 'rule' }]
     for (const line of shown) {
-      const rendered = wrapSpans([...tailMark, { text: line, dim: true }], width)
-      rendered.forEach((row, i) => out.push({
-        ...(i === 0 ? row : { spans: [...tailMark, ...row.spans] }),
-        decor: decorOf(tailMark),
-        ...(row.softWrap === true ? { softWrap: true } : {}),
-      }))
+      out.push(...gutter(tailMark, [{ text: line, dim: true }], width))
     }
   }
   if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }], decor: cellWidth(' │    ') })
@@ -1065,9 +1166,20 @@ function renderLogItems(
         } else if (item.outcome === 'interrupted') {
           receipt = [{ text: 'Interrupted', color: 'err' }, { text: ' · tell the model what to do instead', dim: true }]
         } else {
-          receipt = [{ text: `${item.outcome}${item.reason === undefined ? '' : `: ${item.reason}`}`, color: 'err' }]
+          // A failure reason can be a whole multi-line error: flatten it onto one line and
+          // sanitize it, then let `gutter` wrap it under the closing mark instead of letting
+          // a raw newline or an over-long line overflow the receipt row.
+          const detail = item.reason === undefined
+            ? ''
+            : sanitizeTerminalText(item.reason).replace(/\s+/g, ' ').trim()
+          receipt = [{ text: `${item.outcome}${detail.length === 0 ? '' : `: ${detail}`}`, color: 'err' }]
         }
-        out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt], decor: cellWidth(CLOSE) })
+        out.push(...gutter(
+          [{ text: CLOSE, color: 'rule' }],
+          receipt,
+          w,
+          [{ text: ' '.repeat(cellWidth(CLOSE)) }],
+        ))
         st.inTurn = false
         st.inReply = false
         break

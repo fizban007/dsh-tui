@@ -462,8 +462,20 @@ function wrapWords(text: string, width: number): string[] {
   const lines: string[] = []
   let line = ''
   for (const word of text.split(' ')) {
-    if (line.length > 0 && cellWidth(line) + 1 + cellWidth(word) > width) { lines.push(line); line = word }
-    else line = line.length > 0 ? `${line} ${word}` : word
+    if (line.length > 0 && cellWidth(line) + 1 + cellWidth(word) > width) {
+      lines.push(line)
+      line = ''
+    }
+    if (line.length > 0) { line = `${line} ${word}`; continue }
+    if (cellWidth(word) <= width) { line = word; continue }
+    // A single word wider than the row (a pasted URL, a long hash) is broken by cell
+    // width rather than allowed to overflow the terminal.
+    let chunk = ''
+    for (const ch of word) {
+      if (chunk.length > 0 && cellWidth(chunk) + cellWidth(ch) > width) { lines.push(chunk); chunk = '' }
+      chunk += ch
+    }
+    line = chunk
   }
   if (line.length > 0 || lines.length === 0) lines.push(line)
   return lines

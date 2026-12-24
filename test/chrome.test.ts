@@ -541,3 +541,24 @@ describe('fileMenuLines (the @ mention menu, Wave 1)', () => {
     expect(fileMenuLines([], '', p, 100, 0)).toEqual([])
   })
 })
+
+describe('unbreakable words (Wave B1)', () => {
+  it('breaks an over-long word in a picker subtitle to the width', () => {
+    const url = `https://example.com/${'segment'.repeat(9)}`
+    const picker: Picker = {
+      action: 'session', title: 'Sessions', subtitle: `source ${url}`,
+      rows: [{ label: 'one', value: 'one' }], index: 0, filter: '', filterable: false,
+    }
+    for (const width of [40, 24]) {
+      const { lines } = pickerLines(picker, p, width, 6)
+      for (const row of text(lines)) {
+        expect(row).not.toContain('\n')
+        expect(cellWidth(row), `row is wider than ${width}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+      }
+    }
+    // The URL is broken across rows instead of overflowing the terminal.
+    const rows = text(pickerLines(picker, p, 24, 6).lines)
+    expect(rows.some(row => row.includes('https://'))).toBe(true)
+    expect(rows.length).toBeGreaterThan(2)
+  })
+})

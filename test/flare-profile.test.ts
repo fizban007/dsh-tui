@@ -477,6 +477,19 @@ describe('worker lanes from persisted records', () => {
     expectRowsFit(first, 100)
   })
 
+  it('wraps a raw worker error line behind the lane gutter and stays inside the width', () => {
+    const entry = workerEntry({}, { status: 'error', output: `raw failure ${'w'.repeat(220)}\nsecond ${'v'.repeat(140)}` })
+    for (const width of [60, 40]) {
+      const lines = renderLane(entry, width, true)
+      expectRowsFit(lines, width, 'raw lane body')
+      // The long line wrapped: one gutter row per source line plus indented continuations.
+      const rows = rowTexts(lines)
+      expect(rows.filter(row => row.startsWith(' │    raw failure'))).toHaveLength(1)
+      expect(rows.filter(row => row.startsWith('      w')).length).toBeGreaterThan(1)
+      expect(rows.filter(row => row.startsWith('      v')).length).toBeGreaterThan(1)
+    }
+  })
+
   it('leaves a record-less lane exactly as it was', () => {
     const plainLane = renderLane(workerEntry(), 100, false)
     expect(rowTexts(plainLane)[0]).toContain('1.2s')

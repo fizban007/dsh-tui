@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, duration, fitText, inlineSpans,
-  markdownLines, pastTense, plainTranscript, reasoningTitle, sliceViewport, streamingLines, summarySpans, wrapSpans,
+  buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, diffViewLines, duration, fitText,
+  inlineSpans, markdownLines, pastTense, plainTranscript, reasoningTitle, sanitizeRow, sanitizeTerminalText, sliceViewport,
+  streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
@@ -1368,5 +1369,190 @@ describe('turn offsets for the timeline rail (Wave 2)', () => {
   it('collapses a multi-line prompt preview to its first line', () => {
     const split = buildLogLinesSplit(stateWith([{ id: 1, kind: 'user', text: '  first   line  \nsecond' }]), 80, false, p)
     expect(split.turnOffsets[0]?.preview).toBe('first line')
+  })
+})
+
+describe('terminal sanitization and cell width (Wave B1)', () => {
+  it('strips ANSI CSI, OSC, DCS and stray escapes, expands tabs and drops C0/C1 controls', () => {
+    // SGR colour and a cursor move: neither may reach the terminal.
+    expect(sanitizeTerminalText('\x1b[31mred\x1b[0m\x1b[2J!')).toBe('red!')
+    // OSC 8 hyperlink (BEL-terminated and ST-terminated) is removed whole, label kept.
+    expect(sanitizeTerminalText('\x1b]8;;https://evil.example\x07click\x1b]8;;\x07')).toBe('click')
+    expect(sanitizeTerminalText('\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\')).toBe('click')
+    // DCS / APC / PM / SOS payloads vanish.
+    expect(sanitizeTerminalText('a\x1bPq#0;2;0;0;0\x1b\\b')).toBe('ab')
+    expect(sanitizeTerminalText('a\x1b_private\x1b\\b')).toBe('ab')
+    // A stray two-byte escape and a lone ESC are removed; tabs become two spaces.
+    expect(sanitizeTerminalText('\x1bMtab\there\x1b')).toBe('tab  here')
+    // C0/C1 controls go, but line structure (`\n`) is the wrapping layer's business.
+    expect(sanitizeTerminalText('a\rb\x07c\x9bd\ne')).toBe('abcd\ne')
+  })
+
+  it('sanitizeRow keeps one terminal-safe row within the width and preserves styling', () => {
+    const row: RenderedLine = {
+      spans: [
+        { text: '\x1b[1mhello\x1b[0m', color: 'accent', bold: true },
+        { text: ' line\nbreak\t', dim: true },
+      ],
+      decor: 2,
+      softWrap: true,
+      click: { kind: 'tail' },
+    }
+    const safe = sanitizeRow(row, 80)
+    const text = textOf([safe])[0] ?? ''
+    expect(text).toBe('hello line break  ')
+    expect(text.includes('\n')).toBe(false)
+    expect(text.includes('\x1b')).toBe(false)
+    expect(text.includes('\t')).toBe(false)
+    const spans = spansOf([safe])
+    expect(spans[0]).toMatchObject({ text: 'hello', color: 'accent', bold: true })
+    expect(safe.decor).toBe(2)
+    expect(safe.softWrap).toBe(true)
+    expect(safe.click).toEqual({ kind: 'tail' })
+
+    // Clamping keeps span styling and shrinks decor to what survived.
+    const wide = sanitizeRow({
+      spans: [{ text: 'ab', color: 'accent' }, { text: 'cdefgh', color: 'ok' }],
+      decor: 5,
+    }, 4)
+    expect(textOf([wide])[0] ?? '').toBe('abcd')
+    expect(cellWidth(textOf([wide])[0] ?? '')).toBeLessThanOrEqual(4)
+    expect(spansOf([wide])[0]).toMatchObject({ text: 'ab', color: 'accent' })
+    expect(spansOf([wide])[1]).toMatchObject({ text: 'cd', color: 'ok' })
+    expect(wide.decor).toBe(4)
+
+    // Wide glyphs are never cut in half: a double-width char that does not fit is dropped.
+    const emoji = sanitizeRow({ spans: [{ text: 'a✅b' }] }, 2)
+    expect(textOf([emoji])[0] ?? '').toBe('a')
+    expect(emoji.spans).toHaveLength(1)
+  })
+
+  it('measures combining marks as zero-width and wide emoji as two cells', () => {
+    // `e` + combining acute is one cell, not two.
+    expect(cellWidth('e\u0301')).toBe(1)
+    expect(cellWidth('cafe\u0301')).toBe(4)
+    // Zero-width joiners/spaces and variation selectors take no cell.
+    expect(cellWidth('a\u200bb\u2060c\ufeff')).toBe(3)
+    expect(cellWidth('\ufe0f')).toBe(0)
+    // Emoji a terminal draws double-width.
+    expect(cellWidth('✅')).toBe(2)
+    expect(cellWidth('❌')).toBe(2)
+    expect(cellWidth('⚡')).toBe(2)
+    // CJK is still wide; plain ASCII is still one cell each.
+    expect(cellWidth('日本')).toBe(4)
+    expect(cellWidth('plain')).toBe(5)
+  })
+
+  it('never detaches a combining mark onto the next row when wrapping', () => {
+    // Five cells exactly: the accent rides the last base character.
+    const exact = wrapSpans([{ text: 'abcde\u0301' }], 5)
+    expect(textOf(exact)).toEqual(['abcde\u0301'])
+    // The mark belongs to `d`, so the wrap happens after it, not before.
+    const wrapped = wrapSpans([{ text: 'abcd\u0301ef' }], 4)
+    expect(textOf(wrapped)).toEqual(['abcd\u0301', 'ef'])
+    expect(wrapped[0]?.softWrap).toBeUndefined()
+    expect(wrapped[1]?.softWrap).toBe(true)
+    // fitText keeps the mark with its base too, and never emits a row wider than asked.
+    expect(fitText('abc\u0301def', 5)).toBe('abc\u0301d…')
+    for (const line of wrapSpans([{ text: '日本語e\u0301abc✅' }], 6)) {
+      expect(cellWidth(textOf([line])[0] ?? '')).toBeLessThanOrEqual(6)
+    }
+  })
+})
+
+/** One screen row per row: no newline, no escape, never wider than the terminal. */
+function expectCleanRows(rows: RenderedLine[], width: number): void {
+  expectRowsFit(rows, width)
+  for (const row of rows) expect(textOf([row])[0] ?? '').not.toContain('\x1b')
+}
+
+describe('one-row invariant at the root (Wave B1 part 2)', () => {
+  it('wraps tool output behind its gutter without widening the row', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"path":"src/a.ts"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: `first ${'x'.repeat(160)}\nsecond ${'y'.repeat(120)}`, durationMs: 10 },
+    ]
+    for (const width of [40, 30]) {
+      const lines = buildLogLines(stateWith(items), width, true, p)
+      expectCleanRows(lines, width)
+      // The long output really did wrap into continuation rows behind the same gutter: one
+      // gutter row per source line, the rest indented under the gutter at full row width.
+      const rows = textOf(lines)
+      expect(rows.filter(row => row.startsWith(' │    ')).length).toBe(2)
+      expect(rows.filter(row => row.startsWith('      ')).length).toBeGreaterThan(1)
+      // No row carries the gutter twice.
+      for (const row of rows) expect(row.startsWith(' │     │')).toBe(false)
+    }
+  })
+
+  it('wraps a running progress step behind its gutter', () => {
+    const items: Item[] = [{ id: 1, kind: 'tool-call', callId: 'p1', name: 'read', args: '{"path":"src/a.ts"}', startedAt: 0 }]
+    const progress = {
+      p1: { kind: 'scout' as const, phase: 'tool' as const, round: 1, steps: [`Searching ${'z'.repeat(120)}`], roll: [] },
+    }
+    const lines = buildLogLines(stateWith(items, { workerProgress: progress }), 40, true, p)
+    expectRowsFit(lines, 40)
+    expect(textOf(lines).some(row => row.includes('↳ Searching'))).toBe(true)
+  })
+
+  it('clamps long diff lines and paths to the width', () => {
+    const files = [{
+      path: `src/${'deep/'.repeat(30)}file.ts`,
+      oldText: `old ${'a'.repeat(140)}`,
+      newText: `new ${'b'.repeat(180)}`,
+    }]
+    for (const width of [60, 32]) {
+      const lines = diffViewLines(files, width, false)
+      expectCleanRows(lines, width)
+      // The added line is a change line, so there is at least one add row behind the gutter.
+      expect(textOf(lines).some(row => row.includes('+'))).toBe(true)
+    }
+  })
+
+  it('keeps a folded failed-tool header inside the width', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'f1', name: 'edit', args: `{"path":"${'deep/'.repeat(30)}file.ts"}`, startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'f1', name: 'edit', status: 'error', output: 'failed to apply the edit. '.repeat(20), errorText: 'failed' },
+    ]
+    for (const width of [60, 40]) {
+      const lines = buildLogLines(stateWith(items), width, false, p)
+      expectCleanRows(lines, width)
+      expect(textOf(lines).some(row => row.includes('│'))).toBe(true)
+    }
+  })
+
+  it('clamps every banner row to the width', () => {
+    const banner: Item = {
+      id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: `a-very-long-model-name-${'m'.repeat(40)}`,
+      effort: 'high', provider: 'flare', cwd: `/${'deep/'.repeat(30)}project`, version: '0.2.0',
+    }
+    for (const width of [100, 60, 40]) {
+      const lines = buildLogLines(stateWith([banner]), width, false, p)
+      expectCleanRows(lines, width)
+    }
+  })
+
+  it('flattens and wraps a multi-line turn-end failure reason', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'turn-end', outcome: 'failed', reason: `first line\nsecond ${'q'.repeat(140)}\nthird`, durationMs: 100 },
+    ]
+    for (const width of [80, 40]) {
+      const lines = buildLogLines(stateWith(items), width, false, p)
+      expectCleanRows(lines, width)
+      const rows = textOf(lines).filter(row => row.includes('failed'))
+      expect(rows.length).toBeGreaterThan(0)
+      expect(rows[0]).toContain('first line second')
+    }
+  })
+
+  it('collapses a multi-line reasoning title onto one line', () => {
+    const extracted = reasoningTitle('**Planning the\nfix**\n\nBody text')
+    expect(extracted.title).toBe('Planning the fix')
+    expect(extracted.title).not.toContain('\n')
+    expect(extracted.body).toBe('Body text')
+    // The activity line built from it is one row.
+    const items: Item[] = [{ id: 1, kind: 'reasoning', text: '**Planning the\nfix**' }]
+    const lines = buildLogLines(stateWith(items), 60, false, p)
+    expectCleanRows(lines, 60)
   })
 })

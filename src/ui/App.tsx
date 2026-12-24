@@ -7,7 +7,7 @@ import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandida
 import { appendHistory, loadHistory } from '../state/history.js'
 import { insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp, normalizePaste } from '../core/input.js'
 import {
-  buildLogLinesSplit, cellWidth, createLogRenderCache, sliceViewport, streamingLines, wrapParagraphs,
+  buildLogLinesSplit, cellWidth, createLogRenderCache, sanitizeRow, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
@@ -55,6 +55,16 @@ function SpanLine({ line, palette }: { line: RenderedLine; palette: Palette }): 
       ))}
     </Text>
   )
+}
+
+/**
+ * The last gate before Ink: every row this component paints — transcript, streaming tail,
+ * picker, activity line, input and footer — is sanitized and clamped to the terminal width.
+ * Fullscreen paints exactly `viewportHeight` rows, so a row carrying a `\n` (or an escape
+ * sequence that moves the cursor) would corrupt every row above it.
+ */
+function safeRows(lines: RenderedLine[], width: number): RenderedLine[] {
+  return lines.map(line => sanitizeRow(line, width))
 }
 
 function effortLabel(effort: string, offered: string[]): string {
@@ -1578,12 +1588,24 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   })
 
   // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
-  // then the search highlights, then the rail appended into the reserved columns.
+  // then the search highlights, then the rail appended into the reserved columns. The
+  // finished rows go through `sanitizeRow` at the paint site: one terminal-safe screen row
+  // each, never wider than the terminal, so nothing upstream can break the 1-row invariant.
   const shapedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
   const highlightedLines = searchMatches.length > 0
     ? highlightMatches(shapedLines, searchMatches, searchIndex, slice.above)
     : shapedLines
-  const displayedLines = rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth)
+  const displayedLines = safeRows(
+    rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth),
+    width,
+  )
+  const committedView = safeRows(committedLines, width)
+  const liveTailView = safeRows(liveTail, width)
+  const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
+  const activityView = safeRows(activity, width)
+  const inputRender = safeRows(inputView, width)
+  const bottomRender = safeRows(bottomLines, width)
+  const ruleView = sanitizeRow(rule, width)
 
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>
@@ -1594,11 +1616,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           </Box>
         )
         : (
-          <Static key={state.sessionId} items={committedLines}>
+          <Static key={state.sessionId} items={committedView}>
             {(line, index) => <SpanLine key={index} line={line} palette={palette} />}
           </Static>
         )}
-      {!fullscreen && liveTail.length > 0
+      {!fullscreen && liveTailView.length > 0
         ? (
           // Inline mode only: the fullscreen viewport already paints `logLines`, which is
           // committed + live. Here `<Static>` owns the final rows only, so everything that
@@ -1606,7 +1628,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           // not settled, the streaming reply text — is its own live block above the
           // activity line, re-painted every frame instead of printed once.
           <Box flexDirection="column">
-            {liveTail.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
+            {liveTailView.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
           </Box>
         )
         : null}
@@ -1614,16 +1636,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         ? (
           <>
             <Text> </Text>
-            {pickerView.lines.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} />)}
+            {pickerRender.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} />)}
           </>
         )
         : (
           <>
-            {activity.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} />)}
-            <SpanLine line={rule} palette={palette} />
-            {inputView.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} />)}
-            <SpanLine line={rule} palette={palette} />
-            {bottomLines.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} />)}
+            {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} />)}
+            <SpanLine line={ruleView} palette={palette} />
+            {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} />)}
+            <SpanLine line={ruleView} palette={palette} />
+            {bottomRender.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} />)}
           </>
         )}
     </Box>

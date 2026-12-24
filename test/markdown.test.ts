@@ -549,6 +549,29 @@ describe('streaming markdown (Part 1 B)', () => {
   })
 })
 
+describe('entities and code spans (Wave B1)', () => {
+  it('never decodes a control-character reference into a live escape', () => {
+    const evil = '&#x1b;]8;;https://evil.example\x07click&#x1b;]8;;\x07'
+    for (const width of [40, 100]) {
+      const rows = markdownLines(evil, width)
+      expect(textOf(rows).join('')).not.toContain('\x1b')
+      expectRowsFit(rows, width)
+    }
+    // The reference stays literal text rather than turning into an ESC byte.
+    expect(joined(inlineSpans('&#x1b;]8;;x'))).toContain('&#x1b;')
+    expect(joined(inlineSpans('&#27;'))).toBe('&#27;')
+    expect(joined(inlineSpans('&#x9b;'))).toBe('&#x9b;')
+    expect(joined(inlineSpans('&#0;'))).toBe('&#0;')
+  })
+
+  it('keeps a code span verbatim instead of entity-decoding it', () => {
+    expect(joined(inlineSpans('`&lt;div&gt;`'))).toBe('&lt;div&gt;')
+    expect(joined(inlineSpans('`a < b & c`'))).toBe('a < b & c')
+    // Outside a code span the same references still decode.
+    expect(joined(inlineSpans('&lt;div&gt;'))).toBe('<div>')
+  })
+})
+
 describe('module wiring', () => {
   it('re-exports the renderer from lines.ts so existing importers are unchanged', () => {
     expect(linesMarkdownLines).toBe(markdownLines)

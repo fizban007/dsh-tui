@@ -1183,3 +1183,29 @@ describe('Wave A2: session-switch lock and hint surfacing', () => {
     expect(out).toContain('hello')
   })
 })
+
+describe('Wave B1: every painted row is sanitized', () => {
+  it('strips an OSC 8 hyperlink a model wrote into its reply before Ink paints it', async () => {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'see \x1b]8;;https://evil.example\x07click\x1b]8;;\x07 now' },
+    ], { status: 'idle', inFlight: false }))
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    // The label survives; the hyperlink target and the escape sequence do not.
+    expect(out).toContain('click')
+    expect(out).not.toContain('evil.example')
+    expect(out).not.toContain('\x1b]8;;')
+  })
+})
