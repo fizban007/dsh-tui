@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Connection } from '../src/dsh/connection.js'
+import { makeFakeConnection } from './support/fixtures.js'
 
 /**
  * Audit S16: a `/rewind` issued while the `turn/end` checkpoint capture is still
@@ -38,40 +38,8 @@ vi.mock('../src/state/checkpoints.js', async (importOriginal) => {
 const { SessionController } = await import('../src/ui/controller.js')
 const { loadCheckpoints } = await import('../src/state/checkpoints.js')
 
-function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
-  connection: Connection
-  notify: (method: string, params: unknown) => void
-  calls: Array<[string, unknown]>
-} {
-  let onNotification: (method: string, params: unknown) => void = () => {}
-  const calls: Array<[string, unknown]> = []
-  const connection = {
-    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
-    route: { provider: 'flare', model: 'local-model' },
-    capabilities: {
-      dshTui: {
-        version: 1,
-        methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'],
-      },
-    },
-    serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
-    overlaySummary: { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] },
-    stderrLines: [],
-    diagnostics: () => [],
-    close: async () => { /* nothing to shut down */ },
-    onExit() { /* no child in a fake */ },
-    client: {
-      onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
-      onRequest() { /* no server requests in these tests */ },
-      request(method: string, params: unknown) {
-        calls.push([method, params])
-        const handler = handlers[method]
-        return Promise.resolve(handler === undefined ? {} : handler(params))
-      },
-    },
-  } as unknown as Connection
-  return { connection, notify: (method, params) => onNotification(method, params), calls }
-}
+/** The bridge a rewind test runs against: the session verbs plus `session/fork`. */
+const REWIND_METHODS = ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork']
 
 interface Harness {
   controller: InstanceType<typeof SessionController>
@@ -94,7 +62,11 @@ function harness(handlers: Record<string, (params: any) => unknown> = {}): Harne
   execFileSync('git', ['-C', repo, 'add', '-A'])
   execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
   process.env.XDG_STATE_HOME = join(state, 'state')
-  const { connection, notify, calls } = fakeConnection(handlers)
+  const { connection, notify, calls } = makeFakeConnection(handlers, {
+    methods: REWIND_METHODS,
+    target: { env: {} },
+    overlaySummary: { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] },
+  })
   ;(connection.target as unknown as { cwd: string }).cwd = repo
   const controller = new SessionController(connection)
   return {

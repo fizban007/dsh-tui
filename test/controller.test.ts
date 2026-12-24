@@ -7,54 +7,7 @@ import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
-import type { Connection } from '../src/dsh/connection.js'
-
-function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
-  connection: Connection
-  notify: (method: string, params: unknown) => void
-  request: (method: string, params: unknown) => Promise<unknown>
-  answer: (params: unknown) => Promise<unknown>
-  calls: Array<[string, unknown]>
-} {
-  let onNotification: (method: string, params: unknown) => void = () => {}
-  let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
-  let exitHandler: ((exit: { code: number | null; signal: NodeJS.Signals | null }) => void) | undefined
-  const calls: Array<[string, unknown]> = []
-  const stderrLines: string[] = []
-  const connection = {
-    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: { API_KEY: 'sk-secret-12345678' } },
-    route: { provider: 'flare', model: 'local-model' },
-    // A Flare-profile bridge: the advertised `flare/*` verb is what resolves the Flare
-    // profile extension (`src/profiles/resolve.ts`), and the worker/trunk progress
-    // notifications below are handled by that profile. `flare/btw-cancel` and
-    // `flare/allow-session` stay unadvertised so the fallback paths remain covered.
-    capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'flare/btw'] } },
-    serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
-    overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'], overridden: [], ignoredOverrides: [] },
-    stderrLines,
-    diagnostics: () => stderrLines,
-    close: async () => { /* nothing to shut down in a fake */ },
-    onExit(handler: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void) { exitHandler = handler },
-    client: {
-      onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
-      onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
-      request(method: string, params: unknown) {
-        calls.push([method, params])
-        const handler = handlers[method]
-        return Promise.resolve(handler === undefined ? {} : handler(params))
-      },
-    },
-  } as unknown as Connection
-  return {
-    connection,
-    notify: (method, params) => onNotification(method, params),
-    request: (method, params) => onRequest(method, params),
-    answer: params => onRequest(params),
-    calls,
-    stderrLines,
-    exit: (info: { code: number | null; signal: NodeJS.Signals | null }) => exitHandler?.(info),
-  }
-}
+import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
 describe('SessionController', () => {
   it('turns a prompt and stream deltas into transcript items', async () => {

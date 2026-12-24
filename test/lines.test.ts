@@ -7,20 +7,12 @@ import {
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
-import type { Item, SessionState } from '../src/ui/controller.js'
+import type { Item } from '../src/ui/controller.js'
 import { btwLines, flareResultLines } from '../src/profiles/flare/render.js'
 import { flareWorkerResult } from '../src/profiles/flare/tools.js'
-import { flareProfile } from '../src/profiles/flare/index.js'
+import { stateWith } from './support/fixtures.js'
 
 const p = PALETTES.dark
-
-function stateWith(items: Item[], extra: Partial<SessionState> = {}): SessionState {
-  return {
-    sessionId: 's', target: 'flare', profile: 'flare', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
-    status: 'idle', inFlight: false, switching: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
-    thinking: 'titles', bridgeMethods: [], streamChars: 0, stopping: false, profileExtension: flareProfile, ...extra,
-  }
-}
 
 function textOf(lines: RenderedLine[]): string[] {
   return lines.map(line => line.spans.map(span => span.text).join(''))

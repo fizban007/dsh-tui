@@ -5,12 +5,13 @@ import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstActivityStatus, dstFooterBadges, renderPlanExitResult, renderSubagentLane, renderTodoResult, todoListLines } from '../src/profiles/dst/render.js'
 import { applyDstNotification, applyDstSessionEvent, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstTodo } from '../src/profiles/dst/state.js'
-import type { ProfileExtension, ProfileNotificationHost, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
+import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
 import { activityLines, footerLine } from '../src/ui/chrome.js'
 import { buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine, type Span } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Connection } from '../src/dsh/connection.js'
+import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
 
 const PALETTE = PALETTES.dark
 
@@ -30,43 +31,18 @@ function rowTexts(lines: RenderedLine[]): string[] {
   return lines.map(line => plain(line.spans))
 }
 
-function stateWith(extra: Partial<SessionState> = {}): SessionState {
-  return {
-    sessionId: 's1', target: 'dsh-base', profile: 'dsh-tui', cwd: '/tmp', title: '',
-    route: { provider: 'deepseek', model: 'deepseek-chat' },
-    status: 'idle', inFlight: false, switching: false, items: [], live: { reasoning: '', text: '', tools: {} },
-    hint: '', thinking: 'titles', bridgeMethods: ['session/cancel', 'session/history'], stepChars: 0, streamChars: 0, stopping: false,
-    ...extra,
-  }
-}
+const stateWith = sessionStateFactory({
+  sessionId: 's1', target: 'dsh-base', profile: 'dsh-tui',
+  route: { provider: 'deepseek', model: 'deepseek-chat' },
+  bridgeMethods: ['session/cancel', 'session/history'],
+  profileExtension: undefined,
+})
 
 function logCtx(width: number, expanded = false, profileState?: DstState): LogContext {
   return {
     width, thinking: 'titles', expanded, palette: PALETTE, profile: dstProfile,
     ...(profileState === undefined ? {} : { profileState }),
   }
-}
-
-/** A host for the profile's session-event / notification hooks. */
-function fakeHost(state: SessionState): {
-  host: ProfileNotificationHost
-  notices: Array<{ text: string; style?: string }>
-  patches: Array<Partial<SessionState>>
-  snapshot: () => SessionState
-} {
-  let current = state
-  const notices: Array<{ text: string; style?: string }> = []
-  const patches: Array<Partial<SessionState>> = []
-  let id = 100
-  const host: ProfileNotificationHost = {
-    get state() { return current },
-    set(patch) { patches.push(patch); current = { ...current, ...patch } },
-    addNotice(text, style) { notices.push({ text, ...(style === undefined ? {} : { style }) }) },
-    append() { /* not needed here */ },
-    nextItemId: () => id++,
-    request: async () => ({}),
-  }
-  return { host, notices, patches, snapshot: () => current }
 }
 
 function foldEvents(

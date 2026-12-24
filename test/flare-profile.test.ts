@@ -5,13 +5,14 @@ import {
   FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, emptyFlareState, flareState, flareWorkerRecordFor,
   parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
 } from '../src/profiles/flare/state.js'
-import type { ProfileNotificationHost, ToolEntry } from '../src/profiles/types.js'
-import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
+import type { ToolEntry } from '../src/profiles/types.js'
+import { SessionController, type Item } from '../src/ui/controller.js'
 import {
   buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Connection } from '../src/dsh/connection.js'
+import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
 
 const PALETTE = PALETTES.dark
 
@@ -31,35 +32,10 @@ function rowTexts(lines: RenderedLine[]): string[] {
   return lines.map(line => plain(line.spans))
 }
 
-function stateWith(extra: Partial<SessionState> = {}): SessionState {
-  return {
-    sessionId: 's1', target: 'flare', profile: 'flare', cwd: '/tmp', title: '',
-    route: { provider: 'flare', model: 'local-model' },
-    status: 'idle', inFlight: false, switching: false, items: [], live: { reasoning: '', text: '', tools: {} },
-    hint: '', thinking: 'titles', bridgeMethods: ['flare/btw', 'session/cancel', 'session/history'],
-    stepChars: 0, streamChars: 0, stopping: false, profileExtension: flareProfile,
-    ...extra,
-  }
-}
-
-/** A host for the profile's session-event hooks. */
-function fakeHost(state: SessionState): {
-  host: ProfileNotificationHost
-  patches: Array<Partial<SessionState>>
-  snapshot: () => SessionState
-} {
-  let current = state
-  const patches: Array<Partial<SessionState>> = []
-  const host: ProfileNotificationHost = {
-    get state() { return current },
-    set(patch) { patches.push(patch); current = { ...current, ...patch } },
-    addNotice() { /* not needed here */ },
-    append() { /* not needed here */ },
-    nextItemId: () => 1,
-    request: async () => ({}),
-  }
-  return { host, patches, snapshot: () => current }
-}
+const stateWith = sessionStateFactory({
+  sessionId: 's1',
+  bridgeMethods: ['flare/btw', 'session/cancel', 'session/history'],
+})
 
 /** One worker record as `plugins/flare/src/worker-log.js` writes it. */
 function record(overrides: Partial<FlareWorkerRecord> = {}): FlareWorkerRecord {

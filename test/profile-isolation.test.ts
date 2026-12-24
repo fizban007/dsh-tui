@@ -11,42 +11,18 @@ import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { resolveProfile } from '../src/profiles/resolve.js'
 import type { ProfileExtension, ProfileNotificationHost } from '../src/profiles/types.js'
+import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
 
 const PALETTE = PALETTES.dark
 
-function stateWith(extra: Partial<SessionState> = {}): SessionState {
-  return {
-    sessionId: 's', target: 'target', profile: 'dst', cwd: '/tmp', title: '',
-    route: { provider: 'flare', model: 'local-model' },
-    status: 'idle', inFlight: false, switching: false, items: [], live: { reasoning: '', text: '', tools: {} },
-    hint: '', thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false,
-    ...extra,
-  }
-}
+const stateWith = sessionStateFactory({
+  target: 'target', profile: 'dst',
+  bridgeMethods: [],
+  profileExtension: undefined,
+})
 
 function row(id: string, name: string, disabled = false): DshRow {
   return { id, name, disabled, config: {} }
-}
-
-/** A minimal host for profile notification hooks: records notices and patches. */
-function fakeHost(state: SessionState): {
-  host: ProfileNotificationHost
-  notices: Array<{ text: string; style?: string }>
-  patches: Array<Partial<SessionState>>
-} {
-  const notices: Array<{ text: string; style?: string }> = []
-  const patches: Array<Partial<SessionState>> = []
-  let current = state
-  let id = 100
-  const host: ProfileNotificationHost = {
-    get state() { return current },
-    set(patch) { patches.push(patch); current = { ...current, ...patch } },
-    addNotice(text, style) { notices.push({ text, ...(style === undefined ? {} : { style }) }) },
-    append() { /* not needed here */ },
-    nextItemId: () => id++,
-    request: async () => ({}),
-  }
-  return { host, notices, patches }
 }
 
 function flatLines(lines: Array<{ spans: Array<{ text: string }> }>): string {
