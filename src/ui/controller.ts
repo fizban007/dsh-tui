@@ -8,6 +8,7 @@ import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, replayEvents } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
+import { captureTurnCheckpoint } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
 
@@ -298,6 +299,11 @@ export class SessionController {
   private approvalQueue: PendingApproval[] = []
   private approvalSeq = 0
   private readonly nativeCommands: ReadonlySet<string> | undefined
+  /**
+   * Completed turns in the current session: a rewind checkpoint is keyed by it.
+   * Seeded from a replayed log on resume, reset by `/new`.
+   */
+  private turnCount = 0
 
   constructor(private readonly connection: Connection) {
     this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
@@ -811,6 +817,7 @@ export class SessionController {
     // Prompts belong to the session that raised them: settle them rather than
     // dropping the resolvers on the floor.
     this.cancelApprovals()
+    this.turnCount = 0
     const sessionId = randomUUID()
     this.set({
       sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
@@ -1052,6 +1059,9 @@ export class SessionController {
     }
     const replayed = replayEvents(events, () => this.nextId++)
     const title = replayed.title ?? ''
+    // Checkpoints are keyed by turn: a resumed session continues the count the log
+    // already has, so turn N always names the same boundary for `/rewind`.
+    this.turnCount = replayed.turns
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
@@ -1474,6 +1484,16 @@ export class SessionController {
         break
       }
       case 'turn/end': {
+        // A completed turn is a rewind point: snapshot the working tree in the
+        // background (never blocking the UI, never failing the turn) so `/rewind`
+        // has a tree to restore for this turn.
+        this.turnCount += 1
+        void captureTurnCheckpoint({
+          sessionId: this.state.sessionId,
+          turn: this.turnCount,
+          ...(typeof event.seq === 'number' && Number.isFinite(event.seq) ? { seq: event.seq } : {}),
+          cwd: this.state.cwd,
+        }).catch(() => { /* a checkpoint never disturbs a turn */ })
         const rawReason = data.reason
         const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
         const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined

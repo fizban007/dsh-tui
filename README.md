@@ -43,6 +43,8 @@ Prompt history lives in `$XDG_STATE_HOME/dsh-tui/history-<target>.jsonl` with a 
 
 ### Sessions and cross-target resume
 
+Each completed turn also records a rewind checkpoint (`$XDG_STATE_HOME/dsh-tui/checkpoints/<session>.json`, private `0700`/`0600`, last 50 turns): the git tree of the working directory at that turn boundary — taken through a temporary index, so your own staged index is untouched — plus the turn's event seq when the bridge reports one. It is the workspace half of `/rewind` (the conversation half is the bridge's `session/fork`); capturing it is best-effort and a directory that is not a git work tree simply records nothing. `dsh-tui` does not rewrite the working tree yet.
+
 All targets share the dsh session store under `$DSH_HOME/sessions`, so a session can be left and continued from another target:
 
 ```sh

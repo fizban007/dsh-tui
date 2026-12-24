@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
+import { checkpointsPath, loadCheckpoints } from '../src/state/checkpoints.js'
 import type { Connection } from '../src/dsh/connection.js'
 
 function fakeConnection(handlers: Record<string, (params: any) => unknown> = {}): {
@@ -1144,5 +1146,66 @@ describe('SessionController', () => {
     await expect(busy.forkSession('x')).rejects.toThrow('session is still running')
     expect(busy.getSnapshot().hint).toBe('still running')
     expect(capable.calls.some(call => call[0] === 'session/fork')).toBe(false)
+  })
+
+  it('captures a rewind checkpoint when a turn ends, keyed by turn and seq', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-ctl-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    writeFileSync(join(repo, 'note.md'), 'first\n', 'utf8')
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, notify } = fakeConnection()
+      ;(connection.target as { cwd: string }).cwd = repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      // The capture runs in the background, so wait for each one before changing the
+      // working tree again (otherwise the two trees could race).
+      const waitFor = async (count: number): Promise<void> => {
+        const deadline = Date.now() + 10_000
+        while (Date.now() < deadline && loadCheckpoints(sessionId).length < count) {
+          await new Promise(resolve => { setTimeout(resolve, 25) })
+        }
+      }
+      // Two completed turns: the tree each time is what `/rewind` would restore.
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      await waitFor(1)
+      writeFileSync(join(repo, 'note.md'), 'second\n', 'utf8')
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 9, data: { reason: { kind: 'completed' } } } })
+      await waitFor(2)
+      const stored = loadCheckpoints(sessionId)
+      expect(stored).toHaveLength(2)
+      expect(stored[0]).toMatchObject({ sessionId, turn: 1, seq: 4 })
+      expect(stored[1]).toMatchObject({ sessionId, turn: 2, seq: 9 })
+      expect(stored[0]?.tree).toMatch(/^[0-9a-f]{40,64}$/)
+      // Turn 2's tree holds the tree as it stood after turn 2, turn 1's the first one.
+      expect(execFileSync('git', ['-C', repo, 'show', `${stored[0]?.tree ?? ''}:note.md`], { encoding: 'utf8' }).trim()).toBe('first')
+      expect(execFileSync('git', ['-C', repo, 'show', `${stored[1]?.tree ?? ''}:note.md`], { encoding: 'utf8' }).trim()).toBe('second')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('writes no checkpoint when the session directory is not a git work tree', async () => {
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, notify } = fakeConnection()
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+      await new Promise(resolve => { setTimeout(resolve, 200) })
+      expect(existsSync(checkpointsPath(sessionId))).toBe(false)
+      expect(loadCheckpoints(sessionId)).toEqual([])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+    }
   })
 })
