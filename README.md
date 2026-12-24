@@ -20,6 +20,15 @@ pnpm install && pnpm build && npm link
 
 The default target is `dsh-tui`. If `~/.dsh/profiles/dsh-tui` does not exist, `dsh-tui` reports which profile is missing; pick another with `-p flare` / `--profile <name>`. `--profile` (short `-p`) selects a configured target when its name matches one, otherwise it is an ad-hoc target for that dsh profile.
 
+From a release tarball, the installed package can also write the profiles for you. On the build machine `npm run pack:release` builds `dist/`, packs `release/dsh-tui-<version>.tgz` and verifies the tarball (every file a profile needs is present; no firecrawl bundle, lockfile, `node_modules` or machine-local path leaked in). On the target machine:
+
+```sh
+npm install -g ./dsh-tui-0.2.0.tgz
+dsh-tui setup --flare-url http://<host>:8001   # writes $DSH_HOME/profiles/{dsh-tui,flare}
+```
+
+`dsh-tui setup` generates portable profiles under `$DSH_HOME/profiles` (default `~/.dsh`): `dsh-tui` is `@deepseek-ai/dsh-base` plus the bundled progress-updates plugin — **no firecrawl bundle** — and `flare` is base + headless + the bundled `dsh-flare`, symlinked from the installed package. `--only <dsh-tui|flare>` installs just one, `--force` replaces an existing profile (a symlink is removed without touching its target), and `--flare-url` points `llm-flare` at a flare server; an existing profile is left untouched unless `--force` is given. Your own dev checkout's `profiles/` are never read by it — the packaged copies under the package root are the source.
+
 ## Use
 
 ```sh

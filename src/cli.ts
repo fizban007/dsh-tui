@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { resolveTarget } from './config.js'
+import { envHome, expandHome, resolveTarget } from './config.js'
 import { VERSION } from './version.js'
 import { runProbe } from './commands/probe.js'
 import { runRaw } from './commands/raw.js'
+import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
+import type { SetupProfileName } from './commands/setup.js'
 import { runTui } from './tui.js'
 import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
@@ -18,6 +20,7 @@ Usage:
   dsh-tui [tui] [options]             interactive UI
   dsh-tui probe [options]             connect, report route/capabilities/diagnostics, exit
   dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
+  dsh-tui setup [options]             install the dsh-tui and flare profiles into DSH_HOME
 
 Options:
   -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare, freehand)
@@ -35,6 +38,13 @@ Options:
   --resume [id]         resume a session by id; with no id, open the resume picker
   -V, --version         print the version
   --help                show this help
+
+Setup options (dsh-tui setup):
+  --flare-url <url>     flare server endpoint written into the generated flare profile (no user:pass@)
+  --only <name>         install only one profile: dsh-tui or flare
+  --force               replace a profile that already exists
+  --dsh-home <dir>      DSH_HOME to install into (default: $DSH_HOME or ~/.dsh)
+  --json                print the install summary as JSON
 
 Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
@@ -143,6 +153,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       'no-agents-md': { type: 'boolean', default: false },
       'progress-updates': { type: 'boolean', default: false },
       url: { type: 'string' },
+      'flare-url': { type: 'string' },
+      only: { type: 'string' },
+      force: { type: 'boolean', default: false },
     },
   })
   if (values.version === true) {
@@ -158,9 +171,31 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.log(USAGE)
     return 0
   }
-  if (command !== 'probe' && command !== 'raw' && command !== 'tui') {
+  if (command !== 'probe' && command !== 'raw' && command !== 'tui' && command !== 'setup') {
     console.error(`unknown command "${command}"\n\n${USAGE}`)
     return 2
+  }
+  if (command === 'setup') {
+    // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
+    // target (resolveTarget reads profiles and config that may not exist yet).
+    const only = values.only
+    let profiles: SetupProfileName[] | undefined
+    if (only !== undefined) {
+      if (!SETUP_PROFILE_NAMES.includes(only as SetupProfileName)) {
+        console.error(`unknown --only profile "${only}" (choose from: ${SETUP_PROFILE_NAMES.join(', ')})`)
+        return 2
+      }
+      profiles = [only as SetupProfileName]
+    }
+    const dshHome = resolve(expandHome(values['dsh-home'] ?? process.env.DSH_HOME ?? join(envHome(process.env), '.dsh')))
+    return runSetup({
+      packageRoot: packageRoot(),
+      dshHome,
+      ...(profiles === undefined ? {} : { profiles }),
+      ...(values['flare-url'] === undefined ? {} : { flareUrl: values['flare-url'] }),
+      force: values.force === true,
+      json: values.json === true,
+    })
   }
   if (values.url !== undefined && values.url.trim().length === 0) {
     console.error('--url needs a value: dsh-tui --url http://host:port')
