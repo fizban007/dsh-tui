@@ -51,6 +51,13 @@ function traceWorkerProgress(payload: unknown): void {
   }
 }
 
+/** Whether two model routes name the same provider, model and reasoning effort. */
+function sameRoute(left: ModelRoute, right: ModelRoute): boolean {
+  return left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null)
+}
+
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
   const lines: string[] = []
@@ -356,11 +363,51 @@ export class SessionController {
     }
   }
 
+  /**
+   * Ask the model catalog for the context window of the route in effect.
+   *
+   * The answer is only applied when the session and the route it was asked about are
+   * still the ones in effect: `/new`, a resume, or a model/effort switch can all land
+   * while the request is in flight, and a slow answer for the old session or model
+   * must not overwrite the new one's window.
+   */
   private async refreshContextWindow(): Promise<void> {
+    const sessionId = this.state.sessionId
+    const route = this.state.route
     try {
       const info = await this.modelInfo()
+      if (this.state.sessionId !== sessionId || !sameRoute(this.state.route, route)) return
       if (typeof info.contextWindow === 'number') this.set({ contextWindow: info.contextWindow })
     } catch { /* model metadata is optional */ }
+  }
+
+  /**
+   * Read the model selection the attached agent is actually using.
+   *
+   * `session/set-config` with only a session id is a read-back: the bridge answers
+   * with the agent's current selection and selects nothing. Returns `undefined` when
+   * the bridge cannot report it (no method, no model control, an error), so the
+   * caller can fall back to the connection route.
+   */
+  private async readSessionRoute(sessionId: string): Promise<ModelRoute | undefined> {
+    if (!this.state.bridgeMethods.includes('session/set-config')) return undefined
+    try {
+      const result = await this.connection.client.request('session/set-config', { sessionId }) as {
+        selection?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
+      }
+      const provider = result?.selection?.provider
+      const model = result?.selection?.model
+      if (typeof provider !== 'string' || provider.length === 0) return undefined
+      if (typeof model !== 'string' || model.length === 0) return undefined
+      const effort = result?.selection?.reasoningEffort
+      return {
+        provider,
+        model,
+        ...(typeof effort === 'string' && effort.length > 0 ? { reasoningEffort: effort } : {}),
+      }
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -1006,8 +1053,13 @@ export class SessionController {
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
+    // The selection of the session we are leaving says nothing about the resumed
+    // agent, which the SDK built elsewhere: read its own back (a read-only
+    // `session/set-config` call) and fall back to the connection route when the
+    // bridge cannot report it. The banner, `/status` and the agent then agree.
+    const route = (await this.readSessionRoute(sessionId)) ?? this.connection.route
     this.set({
-      sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined,
+      sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined,
       usage: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,

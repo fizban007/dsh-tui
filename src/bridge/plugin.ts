@@ -234,6 +234,18 @@ class BridgeServer extends BaseServer {
       throw new Error('this agent does not support model selection')
     }
     const current = typeof modelControl.current === 'function' ? modelControl.current() : undefined
+    // Neither key names a route: this is a read-back of the agent's current
+    // selection (a resumed session's agent was built elsewhere, so the caller has no
+    // way to know what it is using). Nothing is selected; the choice comes back as-is.
+    if (typeof params?.provider !== 'string' && typeof params?.model !== 'string') {
+      const currentProvider = current?.provider
+      const currentModel = current?.model
+      if (typeof currentProvider !== 'string' || currentProvider.length === 0
+        || typeof currentModel !== 'string' || currentModel.length === 0) {
+        throw new Error('this agent has no model selection to read back')
+      }
+      return { selection: current }
+    }
     const provider = typeof params?.provider === 'string' ? params.provider : current?.provider
     const model = typeof params?.model === 'string' ? params.model : current?.model
     if (provider === undefined || model === undefined) throw new Error('session/set-config needs provider and model')

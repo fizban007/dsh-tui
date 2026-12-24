@@ -338,6 +338,100 @@ describe('SessionController', () => {
     expect(calls.filter(call => call[0] === 'session/set-config')).toEqual([])
   })
 
+  it('reads the resumed agent route back instead of keeping the previous selection', async () => {
+    const events = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hi' }] } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, calls } = fakeConnection({
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: events.length, events }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/set-config': (params: any) => {
+        // No provider/model: a read-back, answered with the resumed agent's own choice.
+        if (params.provider === undefined && params.model === undefined) {
+          return { selection: { provider: 'flare', model: 'resumed-model', reasoningEffort: 'low' } }
+        }
+        return { selection: { provider: params.provider, model: params.model } }
+      },
+    })
+    const controller = new SessionController(connection)
+    await controller.setModel('flare', 'big')
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'big' })
+    await controller.resumeSession('old-session')
+    const state = controller.getSnapshot()
+    // The previous session's selection does not leak into the resumed one.
+    expect(state.route).toEqual({ provider: 'flare', model: 'resumed-model', reasoningEffort: 'low' })
+    expect(state.items.find(item => item.kind === 'banner')).toMatchObject({ model: 'resumed-model', effort: 'low' })
+    expect(Object.fromEntries(controller.statusRows()).Model).toContain('resumed-model')
+    expect(calls.filter(call => call[0] === 'session/set-config').at(-1))
+      .toEqual(['session/set-config', { sessionId: 'old-session' }])
+  })
+
+  it('falls back to the connection route when the resumed selection cannot be read back', async () => {
+    const { connection } = fakeConnection({
+      'session/history': () => ({ sessionId: 'old-session', header: {}, total: 0, events: [] }),
+      'session/set-config': (params: any) => {
+        if (params.provider === undefined && params.model === undefined) throw new Error('this agent has no model selection to read back')
+        return { selection: { provider: params.provider, model: params.model } }
+      },
+    })
+    const controller = new SessionController(connection)
+    await controller.setModel('flare', 'big')
+    await controller.resumeSession('old-session')
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'local-model' })
+    expect(controller.getSnapshot().items.find(item => item.kind === 'banner')).toMatchObject({ model: 'local-model' })
+  })
+
+  it('ignores a context-window answer for a model that was replaced while it was pending', async () => {
+    const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    const pending: Array<() => void> = []
+    const { connection } = fakeConnection({
+      'llm/model': (params: any) => new Promise(resolve => {
+        const contextWindow = params.model === 'big' ? 200000 : 100000
+        pending.push(() => resolve({ provider: params.provider, id: params.model, name: params.model, contextWindow, reasoningEfforts: [] }))
+      }),
+      'session/set-config': (params: any) => ({ selection: { provider: params.provider, model: params.model } }),
+    })
+    const controller = new SessionController(connection)
+    // The constructor asked about the connection route.
+    expect(pending).toHaveLength(1)
+    await controller.setModel('flare', 'big')
+    expect(pending).toHaveLength(2)
+    // The stale answer (for the replaced model) lands first and is dropped.
+    pending[0]?.()
+    await tick()
+    expect(controller.getSnapshot().contextWindow).toBeUndefined()
+    pending[1]?.()
+    await tick()
+    expect(controller.getSnapshot().contextWindow).toBe(200000)
+  })
+
+  it('ignores a context-window answer for a session that was replaced while it was pending', async () => {
+    const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    const pending: Array<() => void> = []
+    let asked = 0
+    const { connection } = fakeConnection({
+      'llm/model': (params: any) => {
+        const contextWindow = 100000 + (asked++) * 1000
+        return new Promise(resolve => {
+          pending.push(() => resolve({ provider: params.provider, id: params.model, name: params.model, contextWindow, reasoningEfforts: [] }))
+        })
+      },
+    })
+    const controller = new SessionController(connection)
+    expect(pending).toHaveLength(1)
+    await controller.newSession()
+    expect(pending).toHaveLength(2)
+    // The answer asked for the previous session is dropped; the new one's is kept.
+    pending[0]?.()
+    await tick()
+    expect(controller.getSnapshot().contextWindow).toBeUndefined()
+    pending[1]?.()
+    await tick()
+    expect(controller.getSnapshot().contextWindow).toBe(101000)
+  })
+
   it('computes tokens per second from a step timing and usage', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
