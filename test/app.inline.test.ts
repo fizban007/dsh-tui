@@ -271,6 +271,100 @@ describe('inline mode (audit B8)', () => {
     expect(notices).toEqual([['fork failed: fork point 9 is not an event of session s', 'err']])
   })
 
+  it('dispatches /rewind to the controller and notices a failure', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const { controller } = fakeController(state)
+    const rewound: number[] = []
+    const notices: Array<[string, string | undefined]> = []
+    const stub = controller as unknown as {
+      rewindSession: (turnsBack?: number) => Promise<unknown>
+      addNotice: (text: string, style?: string) => void
+    }
+    stub.rewindSession = async (turnsBack?: number) => {
+      rewound.push(turnsBack ?? 1)
+      return {
+        sessionId: 'child-1', title: 'rewound branch', from: 'parent', turn: 2, turnsBack: turnsBack ?? 1,
+        at: 12, treeRestored: true, restoredFiles: 3, removedFiles: 1,
+      }
+    }
+    stub.addNotice = (text, style) => { notices.push([text, style]) }
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('/rewind')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // Bare /rewind goes back one turn.
+    expect(rewound).toEqual([1])
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('Rewound 1 turn to rewound branch')
+
+    // An explicit count is passed through.
+    const third = fakeStdin()
+    const more = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: new Capture() as unknown as NodeJS.WritableStream,
+      stdin: third as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    third.write('/rewind 3')
+    await tick()
+    third.write('\r')
+    await tick()
+    more.unmount()
+    await tick()
+    expect(rewound).toEqual([1, 3])
+
+    // A count that is not a positive integer is reported, not sent.
+    const fourth = fakeStdin()
+    const bad = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: new Capture() as unknown as NodeJS.WritableStream,
+      stdin: fourth as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    fourth.write('/rewind zero')
+    await tick()
+    fourth.write('\r')
+    await tick()
+    bad.unmount()
+    await tick()
+    expect(rewound).toEqual([1, 3])
+    expect(notices).toContainEqual(['rewind needs a positive number of turns (/rewind [n])', 'err'])
+
+    // A failing rewind is reported as an error notice.
+    stub.rewindSession = async () => { throw new Error('nothing to rewind to: the session has 1 completed turn') }
+    const fifth = fakeStdin()
+    const failing = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: new Capture() as unknown as NodeJS.WritableStream,
+      stdin: fifth as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    fifth.write('/rewind')
+    await tick()
+    fifth.write('\r')
+    await tick()
+    failing.unmount()
+    await tick()
+    expect(notices).toContainEqual(['rewind failed: nothing to rewind to: the session has 1 completed turn', 'err'])
+  })
+
   it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
     const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
       live: { reasoning: '', text: 'still writing', tools: {} }, streamChars: 13,

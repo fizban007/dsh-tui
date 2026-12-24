@@ -1,14 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   captureTurnCheckpoint,
   checkpointsPath,
+  gitTreePaths,
   gitTreeSnapshot,
   loadCheckpoints,
   MAX_CHECKPOINTS_PER_SESSION,
+  restoreGitTree,
   saveCheckpoint,
 } from '../src/state/checkpoints.js'
 
@@ -183,5 +185,74 @@ describe('rewind checkpoints', () => {
     expect(result.checkpoint).toBeUndefined()
     expect(typeof result.error).toBe('string')
     expect(loadCheckpoints('s-ro', env)).toEqual([])
+  })
+})
+
+describe('restoring a checkpoint tree', () => {
+  it('puts the working tree back and drops the files a later turn created', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    // The user stages something of their own: the restore must leave the index alone
+    // and the staged file itself in place (it is part of both snapshots).
+    writeFileSync(join(repo, 'staged.txt'), 'staged by the user\n', 'utf8')
+    git(repo, 'add', 'staged.txt')
+    // Turn 1: a.txt changed, b.txt created.
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    writeFileSync(join(repo, 'b.txt'), 'created in turn 1\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(turn1).toBeDefined()
+    const indexBefore = readFileSync(join(repo, '.git', 'index'))
+    // Turn 2: a.txt changed again, b.txt deleted, c.txt created in a subdirectory.
+    writeFileSync(join(repo, 'a.txt'), 'after turn 2\n', 'utf8')
+    rmSync(join(repo, 'b.txt'))
+    mkdirSync(join(repo, 'nested'), { recursive: true })
+    writeFileSync(join(repo, 'nested', 'c.txt'), 'created in turn 2\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(turn2).toBeDefined()
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored).toEqual({ ok: true, restored: 3, removed: 1 })
+    // a.txt is back to its turn-1 content, b.txt is back, c.txt is gone.
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('after turn 1\n')
+    expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('created in turn 1\n')
+    expect(existsSync(join(repo, 'nested', 'c.txt'))).toBe(false)
+    // The user's index is byte-for-byte unchanged, and what they staged is still staged.
+    expect(readFileSync(join(repo, '.git', 'index')).equals(indexBefore)).toBe(true)
+    expect(git(repo, 'diff', '--cached', '--name-only')).toBe('staged.txt')
+    expect(readFileSync(join(repo, 'staged.txt'), 'utf8')).toBe('staged by the user\n')
+    // The restored tree is really the checkpoint's: its paths match turn 1's.
+    expect((await gitTreePaths(repo, turn1 as string))?.sort()).toEqual(['a.txt', 'b.txt', 'staged.txt'])
+  })
+
+  it('leaves files no snapshot holds alone (gitignored output is not deleted)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.gitignore'), 'ignored/\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    // Ignored build output plus a user file that was never snapshotted.
+    mkdirSync(join(repo, 'ignored'), { recursive: true })
+    writeFileSync(join(repo, 'ignored', 'out.bin'), 'cache\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(await gitTreePaths(repo, turn1 as string)).not.toContain('ignored/out.bin')
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'ignored', 'out.bin'), 'utf8')).toBe('cache\n')
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('after turn 1\n')
+  })
+
+  it('reports a non-git directory and an unknown tree instead of throwing', async () => {
+    const dir = tempDir('dsh-tui-restore-nogit-')
+    const unknown = 'a'.repeat(40)
+    const notGit = await restoreGitTree(dir, unknown)
+    expect(notGit.ok).toBe(false)
+    expect(notGit.error).toContain('not a git work tree')
+    const repo = gitRepo()
+    const missing = await restoreGitTree(repo, unknown)
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toContain(unknown)
+    expect((await restoreGitTree(repo, 'not-a-tree')).ok).toBe(false)
+    // The repository is untouched by a failed restore.
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
   })
 })

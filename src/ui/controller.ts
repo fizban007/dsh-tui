@@ -8,7 +8,7 @@ import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
 import { COMPACTION_NOTICE, replayEvents } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
-import { captureTurnCheckpoint } from '../state/checkpoints.js'
+import { captureTurnCheckpoint, loadCheckpoints, restoreGitTree, saveCheckpoint } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
 
@@ -235,6 +235,27 @@ export interface ResumeInfo {
   turns: number
   hiddenTurns: number
   replayed: boolean
+}
+
+/** What `/rewind [n]` did: the forked session now active and the boundary it restored. */
+export interface RewindInfo {
+  /** The new session id (the forked child now active). */
+  sessionId: string
+  title: string
+  /** The session rewound from (left intact on disk, checkpoints included). */
+  from: string
+  /** Completed-turn boundary restored: the state after this turn. */
+  turn: number
+  /** How many turns were retracted. */
+  turnsBack: number
+  /** The inclusive event index the fork was cut at (the target turn's `turn/end`). */
+  at: number
+  /** Whether the working tree was put back to the checkpoint's tree. */
+  treeRestored: boolean
+  /** Number of files written from the tree, when it was restored. */
+  restoredFiles?: number
+  /** Number of files removed (created after the target turn), when it was restored. */
+  removedFiles?: number
 }
 
 export interface SessionState {
@@ -1125,6 +1146,122 @@ export class SessionController {
     const childId = typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
     return await this.resumeSession(childId)
+  }
+
+  /**
+   * `/rewind [n]`: go back `n` turns (default one). The working tree is snapshotted
+   * first — recorded as the current turn's checkpoint so the state the rewind left
+   * behind is recoverable from the session it left — then the conversation is cut
+   * back through `session/fork` (`origin: 'rewind'`) at the target turn's
+   * `turn/end`, the working tree is put back to that turn's checkpoint tree, and the
+   * forked child is resumed. The session rewound from stays on disk untouched.
+   */
+  async rewindSession(turnsBack = 1): Promise<RewindInfo> {
+    if (this.state.inFlight || this.state.status === 'running') {
+      this.set({ hint: 'still running' })
+      throw new Error('session is still running')
+    }
+    if (!this.state.bridgeMethods.includes('session/fork')) {
+      throw new Error('rewind needs the sessionData service in this profile')
+    }
+    const n = Number.isFinite(turnsBack) ? Math.trunc(turnsBack) : Number.NaN
+    if (!Number.isFinite(n) || n < 1) throw new Error('rewind needs a positive number of turns (/rewind [n])')
+    const from = this.state.sessionId
+    const cwd = this.state.cwd
+    const checkpoints = loadCheckpoints(from)
+    const target = this.turnCount - n
+    if (target < 1) {
+      const turns = this.turnCount
+      throw new Error(`nothing to rewind to: the session has ${turns} completed turn${turns === 1 ? '' : 's'}`)
+    }
+    const checkpoint = checkpoints.find(entry => entry.turn === target)
+    if (checkpoint === undefined) {
+      throw new Error(`no checkpoint for turn ${target} — rewind needs a git work tree with a checkpoint recorded at that turn`)
+    }
+    const at = typeof checkpoint.seq === 'number' ? checkpoint.seq : await this.turnEndLogIndex(target)
+    if (at === undefined) throw new Error(`rewind could not find the end of turn ${target} in the session log`)
+    // Snapshot what the working tree holds right now before anything moves: recorded
+    // as the current turn's checkpoint, so a rewind's own result is recoverable.
+    const before = await captureTurnCheckpoint({ sessionId: from, turn: this.turnCount, cwd })
+    const fork = await this.connection.client.request('session/fork', {
+      sessionId: from,
+      at,
+      origin: 'rewind',
+    }) as { sessionId?: unknown }
+    const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
+    if (childId.length === 0) throw new Error('session/fork returned no session id')
+    const restored = await restoreGitTree(cwd, checkpoint.tree, {
+      ...(before.checkpoint?.tree === undefined ? {} : { currentTree: before.checkpoint.tree }),
+    })
+    const info = await this.resumeSession(childId)
+    // Turns at or before the restored boundary carry into the fork, so the child can
+    // rewind again; the checkpoint the child starts from is the one just restored.
+    for (const entry of checkpoints) {
+      if (entry.turn <= target) saveCheckpoint({ ...entry, sessionId: childId })
+    }
+    this.turnCount = Math.min(this.turnCount, target)
+    if (!restored.ok) {
+      this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
+    }
+    return {
+      sessionId: childId,
+      title: info.title,
+      from,
+      turn: target,
+      turnsBack: n,
+      at,
+      treeRestored: restored.ok,
+      ...(restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
+    }
+  }
+
+  /**
+   * The log index of a completed turn's `turn/end` event — the `at` a rewind's
+   * `session/fork` needs. Used when the checkpoint itself carries no `seq` (an older
+   * store, or a live event that arrived without one). Walks `session/history` back
+   * to the start of the log, like the resume replay does, and answers the event's
+   * own `seq` when it has one, else its index in the log.
+   */
+  private async turnEndLogIndex(turn: number): Promise<number | undefined> {
+    if (!this.state.bridgeMethods.includes('session/history')) return undefined
+    const sessionId = this.state.sessionId
+    let before: number | undefined
+    // Pages newest-first: each entry is `[absoluteStartIndex, events]`.
+    const pages: Array<{ start: number; events: unknown[] }> = []
+    let total: number | undefined
+    for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
+      let history: { events?: unknown[]; total?: number; nextCursor?: number | null }
+      try {
+        history = await this.connection.client.request('session/history', {
+          sessionId,
+          limit: REPLAY_PAGE_SIZE,
+          ...(before === undefined ? {} : { before }),
+        }) as typeof history
+      } catch {
+        return undefined
+      }
+      const events = Array.isArray(history?.events) ? history.events : []
+      if (page === 0 && typeof history?.total === 'number') total = history.total
+      const end = before ?? total
+      const start = end === undefined ? 0 : Math.max(0, end - events.length)
+      pages.unshift({ start, events })
+      const cursor = history?.nextCursor
+      if (typeof cursor !== 'number' || cursor <= 0) break
+      before = cursor
+    }
+    // Forward through the merged log: the Nth `turn/end` is the boundary of turn N.
+    let seen = 0
+    for (const page of pages) {
+      for (let offset = 0; offset < page.events.length; offset += 1) {
+        const event = page.events[offset] as { type?: unknown; seq?: unknown } | undefined
+        if (event?.type !== 'turn/end') continue
+        seen += 1
+        if (seen !== turn) continue
+        if (typeof event.seq === 'number' && Number.isFinite(event.seq)) return Math.trunc(event.seq)
+        return page.start + offset
+      }
+    }
+    return undefined
   }
 
   async listPresets(): Promise<PresetList> {

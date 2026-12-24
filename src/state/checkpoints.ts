@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 
 /**
  * Per-turn rewind checkpoints.
@@ -218,4 +218,129 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   const saved = saveCheckpoint(checkpoint, input.env ?? process.env)
   if (!saved.ok) return { ok: false, error: saved.error ?? 'could not write the checkpoint store' }
   return { ok: true, checkpoint }
+}
+
+interface GitRun {
+  ok: boolean
+  stdout: string
+  stderr: string
+}
+
+/** Like {@link runGit}, but keeps stdout verbatim and reports why it failed. */
+function runGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRun> {
+  return new Promise((resolve) => {
+    try {
+      execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+        const out = String(stdout ?? '')
+        const err = String(stderr ?? '')
+        if (error !== null) {
+          resolve({ ok: false, stdout: out, stderr: err.length > 0 ? err : error.message })
+          return
+        }
+        resolve({ ok: true, stdout: out, stderr: err })
+      })
+    } catch (error) {
+      resolve({ ok: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
+    }
+  })
+}
+
+function isTreeId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value)
+}
+
+/**
+ * The paths a git tree holds (`git ls-tree -r --name-only`), or `undefined` when the
+ * tree is unknown to the repository or git cannot read it.
+ */
+export async function gitTreePaths(cwd: string, tree: string): Promise<string[] | undefined> {
+  if (typeof cwd !== 'string' || cwd.length === 0 || !isTreeId(tree)) return undefined
+  const result = await runGitChecked(['ls-tree', '-r', '-z', '--name-only', tree], cwd, gitEnv(undefined))
+  if (!result.ok) return undefined
+  return result.stdout.split('\0').filter(entry => entry.length > 0)
+}
+
+export interface RestoreOptions {
+  /**
+   * The tree the working directory had before the restore (the pre-rewind snapshot).
+   * Files it held that the target tree lacks are removed from the working tree —
+   * the files a later turn created. Everything neither snapshot holds (gitignored
+   * output such as `node_modules`) is left alone.
+   */
+  currentTree?: string
+}
+
+export interface RestoreResult {
+  ok: boolean
+  /** Files written from the target tree. */
+  restored: number
+  /** Files removed because the pre-restore snapshot had them and the target does not. */
+  removed: number
+  error?: string
+}
+
+/**
+ * Put the working tree at `cwd` back into the state `tree` records.
+ *
+ * The files of `tree` are checked out through a **temporary git index**
+ * (`GIT_INDEX_FILE`), so the repository's own index — whatever the user has staged —
+ * is left exactly as it was. Files that only `options.currentTree` holds are
+ * removed, and anything neither tree knows about (gitignored build output,
+ * `node_modules`) is untouched. Best-effort like the capture: failures come back as
+ * `{ ok: false, error }`, never as an exception.
+ */
+export async function restoreGitTree(cwd: string, tree: string, options: RestoreOptions = {}): Promise<RestoreResult> {
+  const fail = (error: string): RestoreResult => ({ ok: false, restored: 0, removed: 0, error })
+  if (typeof cwd !== 'string' || cwd.length === 0) return fail('cwd must not be empty')
+  if (!isTreeId(tree)) return fail(`not a git tree id: ${String(tree)}`)
+  const inside = await runGitChecked(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
+  if (!inside.ok || inside.stdout.trim() !== 'true') return fail(`${cwd} is not a git work tree`)
+  const target = await gitTreePaths(cwd, tree)
+  if (target === undefined) return fail(`git tree ${tree} is not in this repository`)
+
+  let dir: string
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dsh-tui-restore-'))
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error))
+  }
+  try {
+    const env = gitEnv(join(dir, 'index'))
+    const read = await runGitChecked(['read-tree', tree], cwd, env)
+    if (!read.ok) return fail(`git read-tree ${tree}: ${read.stderr.trim() || 'failed'}`)
+    const checkout = await runGitChecked(['checkout-index', '-a', '-f'], cwd, env)
+    if (!checkout.ok) return fail(`git checkout-index: ${checkout.stderr.trim() || 'failed'}`)
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch { /* best effort */ }
+  }
+
+  let removed = 0
+  const current = options.currentTree === undefined ? undefined : await gitTreePaths(cwd, options.currentTree)
+  if (current !== undefined) {
+    const keep = new Set(target)
+    const root = resolve(cwd)
+    for (const rel of current) {
+      if (keep.has(rel)) continue
+      const absolute = resolve(root, rel)
+      const within = relative(root, absolute)
+      if (within.length === 0 || within.startsWith('..')) continue
+      if (!existsSync(absolute)) continue
+      try {
+        rmSync(absolute, { force: true })
+        removed += 1
+      } catch { /* best effort: a file we cannot remove is left in place */ continue }
+      // Prune directories the removal emptied, stopping at the repository root.
+      let parent = dirname(absolute)
+      while (parent !== root && parent.startsWith(root) && existsSync(parent)) {
+        try {
+          if (readdirSync(parent).length > 0) break
+          rmSync(parent, { recursive: false, force: true })
+        } catch { break }
+        parent = dirname(parent)
+      }
+    }
+  }
+  return { ok: true, restored: target.length, removed }
 }

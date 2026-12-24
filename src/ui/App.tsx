@@ -549,6 +549,22 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         }
         break
       }
+      case '/rewind': {
+        const count = args.length === 0 ? 1 : Number(args)
+        if (!Number.isInteger(count) || count < 1) {
+          controller.addNotice('rewind needs a positive number of turns (/rewind [n])', 'err')
+          break
+        }
+        try {
+          const info = await controller.rewindSession(count)
+          const label = info.title.length > 0 ? info.title : info.sessionId.slice(0, 8)
+          const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
+          showFlash(`Rewound ${turns} to ${label}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
+        } catch (error) {
+          controller.addNotice(`rewind failed: ${typeError(error)}`, 'err')
+        }
+        break
+      }
       case '/preset': await openPresetPicker(); break
       case '/cwd': {
         if (args.length === 0) {
