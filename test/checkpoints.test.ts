@@ -992,3 +992,75 @@ describe('the ignore check during a restore (audit S17, B19)', () => {
     expect(lstatSync(join(repo, 'd')).isSymbolicLink()).toBe(true)
   })
 })
+
+describe('ignored files the restore would destroy (audit S18)', () => {
+  it('refuses to overwrite an ignored file whose current content is in no checkpoint', async () => {
+    const repo = gitRepo()
+    // Turn 1: `.env` is an ordinary tracked file, part of the tree.
+    writeFileSync(join(repo, '.env'), 'SECRET=one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'track the env file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).toContain('.env')
+
+    // Turn 2: the agent stops tracking it, ignores it, and edits it. The capture leaves
+    // ignored output out, so that edit reaches no checkpoint.
+    git(repo, 'rm', '--cached', '-q', '.env')
+    writeFileSync(join(repo, '.gitignore'), '.env\n', 'utf8')
+    writeFileSync(join(repo, '.env'), 'SECRET=edited by hand\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).not.toContain('.env')
+
+    // `checkout-index -f` used to put the tree's `.env` back over the hand edit, and no
+    // checkpoint could bring the edit back.
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/would overwrite or delete 1 ignored file/)
+    expect(restored.error).toContain('.env')
+    // Refused before anything was written: the hand edit is still there, nothing removed.
+    expect(restored.restored).toBe(0)
+    expect(restored.removed).toBe(0)
+    expect(readFileSync(join(repo, '.env'), 'utf8')).toBe('SECRET=edited by hand\n')
+
+    // An ignored file that already holds the tree's content loses nothing, so the same
+    // restore goes ahead once the edit is gone.
+    writeFileSync(join(repo, '.env'), 'SECRET=one\n', 'utf8')
+    const again = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(again.ok).toBe(true)
+    expect(readFileSync(join(repo, '.env'), 'utf8')).toBe('SECRET=one\n')
+  })
+
+  it('refuses to delete an ignored file inside a directory the tree replaces with a file', async () => {
+    const repo = gitRepo()
+    // Turn 1: `build` is a plain file in the tree.
+    writeFileSync(join(repo, 'build'), 'the build script\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'build is a file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).toContain('build')
+
+    // Turn 2: a directory took its place and holds ignored output.
+    rmSync(join(repo, 'build'), { force: true })
+    mkdirSync(join(repo, 'build'))
+    writeFileSync(join(repo, '.gitignore'), 'build/\n', 'utf8')
+    writeFileSync(join(repo, 'build', 'huge.o'), 'object code\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).not.toContain('build/huge.o')
+
+    // Writing the `build` file back takes the directory with it — and `build/huge.o`
+    // with it — while no checkpoint has that file.
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/would overwrite or delete 1 ignored file/)
+    expect(restored.error).toContain('build/huge.o')
+    // Nothing was checked out or deleted: the directory and its ignored file are intact.
+    expect(restored.restored).toBe(0)
+    expect(restored.removed).toBe(0)
+    expect(lstatSync(join(repo, 'build')).isDirectory()).toBe(true)
+    expect(readFileSync(join(repo, 'build', 'huge.o'), 'utf8')).toBe('object code\n')
+  })
+})

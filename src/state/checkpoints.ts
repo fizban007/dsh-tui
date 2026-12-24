@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
@@ -1284,6 +1284,10 @@ export interface RestoreOptions {
    * the ignore rules decide and a force-added path is still recognised as ignored).
    * Everything neither snapshot holds (build output such as `node_modules`) is left
    * alone.
+   *
+   * It is also the recovery point: a path it lists is one a checkpoint can bring
+   * back, so an ignored file the checkout would overwrite is only a hazard when this
+   * listing does *not* hold it (audit S18).
    */
   currentTree?: string
   /**
@@ -1300,6 +1304,117 @@ export interface RestoreResult {
   /** Files removed because the pre-restore snapshot had them and the target does not. */
   removed: number
   error?: string
+}
+
+/** Collect every file a directory holds, as paths relative to the repository root. */
+function listFilesUnder(dir: string, relDir: string, out: string[]): void {
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const rel = `${relDir}/${entry.name}`
+    const absolute = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      listFilesUnder(absolute, rel, out)
+      continue
+    }
+    out.push(rel)
+  }
+}
+
+/**
+ * Which of `paths` hold different content on disk than `tree` records, compared
+ * against the restore's own temporary index (`git diff <tree>` — tree against working
+ * tree, with the index read from `tree` and its stat cache empty, so the comparison
+ * is by content).
+ */
+async function differingFromTree(
+  root: string,
+  tree: string,
+  paths: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+  const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...paths], root, env)
+  if (!result.ok) {
+    return { ok: false, error: `could not compare the working tree with tree ${tree}: ${result.stderr.trim() || 'git diff failed'}` }
+  }
+  return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
+}
+
+/**
+ * Files the restore's checkout would overwrite or delete that no checkpoint holds
+ * (audit S18).
+ *
+ * `checkout-index -f` writes every path of the target tree and removes whatever sits
+ * where it wants a file, so two kinds of file are lost for good:
+ *
+ * - a target path that is ignored *today* (the ignore rules on disk, which is what
+ *   the capture saw) and whose on-disk content differs from the tree — an ignored
+ *   `.env` that was in the tree and was edited afterwards: the capture skipped it, so
+ *   no checkpoint has that edit;
+ * - an ignored file inside a directory that a target path replaces with a file (a
+ *   `build/huge.o` under an ignored `build/` where the target tree had a plain
+ *   `build` file).
+ *
+ * A path the recovery point (`options.currentTree`) already lists is *not* a hazard:
+ * a tracked file that matches `.gitignore` reaches the snapshot (audit B14), so
+ * overwriting it is reversible — which is what keeps `dist/bundle.js`-style rewinds
+ * working. A file whose content already equals the tree loses nothing either, so the
+ * candidates are compared by content before anything is refused.
+ */
+async function restoreHazards(
+  root: string,
+  tree: string,
+  target: readonly string[],
+  current: readonly string[] | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const targetSet = new Set(target)
+  const recovery = new Set(current ?? [])
+  const candidates = new Set<string>()
+  for (const rel of target) {
+    let stat
+    try {
+      stat = lstatSync(resolve(root, rel))
+    } catch {
+      continue // nothing on disk to lose
+    }
+    if (!stat.isDirectory()) {
+      candidates.add(rel)
+      continue
+    }
+    // The checkout puts a file where a directory stands, taking its contents with it.
+    const under: string[] = []
+    listFilesUnder(resolve(root, rel), rel, under)
+    for (const inner of under) candidates.add(inner)
+  }
+  if (candidates.size === 0) return { ok: true }
+  const ignored = await gitCheckIgnored(root, [...candidates])
+  if (!ignored.ok) {
+    return { ok: false, error: `could not ask git which files the restore would overwrite: ${ignored.error ?? 'git check-ignore failed'}` }
+  }
+  const atRisk = [...ignored.ignored].filter(rel => !recovery.has(rel)).sort()
+  if (atRisk.length === 0) return { ok: true }
+  // Paths the target tree does not hold are deleted outright; the rest are only lost
+  // when their content differs from what the tree records.
+  const doomed = atRisk.filter(rel => !targetSet.has(rel))
+  const overwritten = atRisk.filter(rel => targetSet.has(rel))
+  let differing: string[] = []
+  if (overwritten.length > 0) {
+    const compared = await differingFromTree(root, tree, overwritten, env)
+    if (!compared.ok) return { ok: false, error: compared.error }
+    differing = compared.paths
+  }
+  const lost = [...doomed, ...differing].sort()
+  if (lost.length === 0) return { ok: true }
+  const count = lost.length
+  return {
+    ok: false,
+    error: `refusing to restore: the target tree would overwrite or delete ${count} ignored file${count === 1 ? '' : 's'} whose current content is in no checkpoint (${lost.join(', ')}) — move them aside or stop ignoring them, then rewind again`,
+  }
 }
 
 /**
@@ -1321,9 +1436,16 @@ export interface RestoreResult {
  * cannot be read (an `ls-tree` that outgrew its cap, say) refuses the restore before
  * anything is written, rather than skipping the removals and calling the result a
  * success; and a `git check-ignore` that cannot answer deletes nothing *and* reports
- * `{ ok: false }` with the reason instead of a clean restore (audit S17). Best-effort
- * like the capture: failures come back as `{ ok: false, error }`, never as an
- * exception.
+ * `{ ok: false }` with the reason instead of a clean restore (audit S17).
+ *
+ * Nothing an ignore rule covers is destroyed silently either (audit S18): before the
+ * checkout, a target path whose on-disk file differs from the tree, or an ignored file
+ * inside a directory the tree replaces with a file, is a hazard when the recovery point
+ * (`options.currentTree`) cannot bring it back — the restore then refuses with the
+ * paths named, and nothing is written.
+ *
+ * Best-effort like the capture: failures come back as `{ ok: false, error }`, never as
+ * an exception.
  */
 export async function restoreGitTree(cwd: string, tree: string, options: RestoreOptions = {}): Promise<RestoreResult> {
   const fail = (error: string): RestoreResult => ({ ok: false, restored: 0, removed: 0, error })
@@ -1366,6 +1488,12 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     const env = gitEnv(join(dir, 'index'))
     const read = await gitChecked(['read-tree', tree], root, env)
     if (!read.ok) return fail(`git read-tree ${tree}: ${read.stderr.trim() || 'failed'}`)
+    // Before anything is written: an ignored file the checkout would overwrite or
+    // delete is in no checkpoint (captures leave ignored output out), so losing it is
+    // permanent. Refuse here, naming the files, instead of destroying them and calling
+    // the restore a success (audit S18). Nothing is checked out when this refuses.
+    const hazard = await restoreHazards(root, tree, target, current, env)
+    if (!hazard.ok) return fail(hazard.error)
     const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
     if (!checkout.ok) return fail(`git checkout-index: ${checkout.stderr.trim() || 'failed'}`)
   } finally {
