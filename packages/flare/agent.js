@@ -146,7 +146,7 @@ export function apply(ctx, config) {
       if (paths.length === 0 && missing === 0) return;
       const detail = paths.length > 0 ? `: ${paths.join(', ')}` : '';
       message = missing > 0
-        ? `modify batch settled at turn end after ${missing} sibling(s) never reported${detail}`
+        ? `modify batch settled after ${missing} sibling(s) never reported${detail}`
         : `modify batch settled${detail}`;
       emitBatchNotice(sessionId, message, missing > 0 ? 'warn' : 'dim');
     },
@@ -168,14 +168,45 @@ export function apply(ctx, config) {
       });
     } catch { /* a notice never interrupts a batch */ }
   };
-  // A turn that ends with modify siblings still counted (refused before dispatch, or
-  // cancelled) settles its batch there and then instead of holding it to the deadline.
   ctx.on('session/event', (session, event) => {
-    if (event?.type !== 'turn/end') return;
     const sessionId = session?.id;
     if (typeof sessionId !== 'string' || sessionId.length === 0) return;
-    modifyBatches.flushPrefix(`${sessionId}:`);
+    if (event?.type === 'tool/result') {
+      // DSH records a `tool/result` for every call of the step, including the ones it
+      // never dispatched (a denied approval, a policy refusal, an abort before
+      // dispatch). Counting a `modify` sibling here means the batch settles as soon as
+      // the step's last call does, instead of at turn end or the deadline. A worker
+      // that ran has already joined before its result is recorded, so this is a no-op
+      // for it.
+      const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId;
+      if (typeof callId !== 'string' || callId.length === 0) return;
+      const anchor = lastAssistantContinuation(session);
+      if (anchor === undefined) return;
+      const modifyCalls = anchor.calls.filter(call => call.name === 'modify');
+      if (modifyCalls.length < 2 || !modifyCalls.some(call => call.id === callId)) return;
+      void modifyBatches.join({
+        key: `${sessionId}:${anchor.continuationId}`,
+        expected: modifyCalls.length,
+        success: false,
+        callId,
+        context: { repoRoot: currentRepoRoot(ctx, session), sessionId },
+      }).catch(() => {});
+      return;
+    }
+    // Backstop: a turn that ends with modify siblings still counted settles its batch
+    // there and then instead of holding it to the deadline.
+    if (event?.type === 'turn/end') modifyBatches.flushPrefix(`${sessionId}:`);
   });
+  // The next model request for a session waits for that session's batch to land, so
+  // the model never reads the repository while a merge it was told about is running —
+  // even when the sibling that completed the batch was one DSH refused to dispatch.
+  ctx.on('agent/request', async ({ agent }, next) => {
+    const sessionId = agent?.session?.id;
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      await modifyBatches.whenSettled(`${sessionId}:`);
+    }
+    return next();
+  }, { global: true });
   ctx.systemPrompt.section({
     name: 'flare:system-prompt',
     order: 0,
@@ -237,8 +268,8 @@ export function apply(ctx, config) {
           ...(owner === undefined ? {} : { owner }),
         });
         // Arm the batch at dispatch, not at the first report: the deadline then starts
-        // when the modify calls are actually dispatched, and a sibling DSH refused to
-        // dispatch or a cancelled turn settles at turn end instead of 30 s later.
+        // when the modify calls are actually dispatched. A sibling DSH refuses to
+        // dispatch is counted from its `tool/result` (see the session/event listener).
         if (kind === 'modify' && expectedModify > 1) {
           modifyBatches.arm({ key: batchKey, expected: expectedModify, context: batchContext });
         }

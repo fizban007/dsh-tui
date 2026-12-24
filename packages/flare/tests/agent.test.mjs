@@ -661,7 +661,7 @@ test('a modify worker reports merge conflicts instead of clean success', async (
     onModifyResult: async () => undefined,
   });
   assert.match(queuedResult, /^success: true\nSummary: updated a\.txt/);
-  assert.match(queuedResult, /Batch: this change is queued with the sibling modify workers/);
+  assert.match(queuedResult, /Batch: this change is merged with the sibling modify workers' changes before your next step/);
 
   await fs.rm(repo, { recursive: true, force: true });
 });

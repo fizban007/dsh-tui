@@ -334,3 +334,44 @@ test('a late flush has no awaiting joiner and still carries the owners', async (
   assert.equal(seen[0].lastJoiner, undefined);
   assert.deepEqual([...seen[0].owners.entries()], [['w1', first], ['w2', second]]);
 });
+
+test('a second join for the same call id is not counted again', async () => {
+  const merges = [];
+  const batcher = createModifyBatcher({
+    apply: async () => ({ modified_paths: [] }),
+    merge: async (workspaces) => { merges.push(workspaces); return { modified_paths: [], conflicts: [] }; },
+  });
+  const context = { repoRoot: '/repo', sessionId: 's20' };
+  // The worker joins, then its own `tool/result` reaches the session listener, which
+  // joins the same call again: that must not stand in for the missing sibling.
+  assert.equal(await batcher.join({ key: 's20:c', expected: 2, workspace: 'w1', context, callId: 'a' }), undefined);
+  assert.equal(await batcher.join({ key: 's20:c', expected: 2, success: false, context, callId: 'a' }), undefined);
+  assert.equal(batcher.pending(), 1);
+  assert.deepEqual(merges, []);
+  // The refused sibling's `tool/result` is what completes the batch.
+  await batcher.join({ key: 's20:c', expected: 2, success: false, context, callId: 'b' });
+  assert.equal(batcher.pending(), 0);
+  // …and a report for a call the settled batch already counted stays a no-op.
+  assert.equal(await batcher.join({ key: 's20:c', expected: 2, success: false, context, callId: 'b' }), undefined);
+});
+
+test('whenSettled waits for a batch that nobody awaits, and never rejects', async () => {
+  const merger = deferred();
+  const batcher = createModifyBatcher({
+    apply: async () => ({ modified_paths: [] }),
+    merge: async () => merger.promise,
+  });
+  const context = { repoRoot: '/repo', sessionId: 's21' };
+  await batcher.join({ key: 's21:c', expected: 2, workspace: 'w1', context, callId: 'a' });
+  // The last joiner's own promise would await the merge; the gate must not need it.
+  void batcher.join({ key: 's21:c', expected: 2, workspace: 'w2', context, callId: 'b' }).catch(() => {});
+  let done = false;
+  const waiting = batcher.whenSettled('s21:').then(() => { done = true; });
+  await tick();
+  assert.equal(done, false, 'the merge is still running');
+  // Another session's gate does not wait on this batch.
+  await batcher.whenSettled('other:');
+  merger.reject(new Error('merge failed'));
+  await waiting;
+  assert.equal(done, true);
+});

@@ -152,19 +152,26 @@ thread registers only `scout`, `audit`, and `modify`:
   `onModifyResult` threw), and a batch that never sees all its expected siblings
   still completes at a deadline (`MODIFY_BATCH_DEADLINE_MS`, 30 s) or when the
   session disposes, applying whatever was accepted.
-  The batch is **armed at dispatch** (`arm()`): the count of `modify` calls in the
-  turn is registered when the calls are dispatched, so the deadline starts there
-  rather than at the first report, and a sibling DSH refused to dispatch (or a
-  turn cancelled before it) no longer leaves the batch to wait 30 s — a
-  `turn/end` for the session flushes its pending batches at once
+  The batch is **armed at dispatch** (`arm()`), so the deadline starts when the
+  calls are dispatched rather than at the first report. A sibling DSH never
+  dispatches (a denied approval, a policy refusal, an abort before dispatch) is
+  counted from the `tool/result` DSH records for it: `agent.js` joins every
+  `modify` call of the step from its `tool/result`, and joins are idempotent per
+  call id, so the batch settles as soon as the step's last call does. The next
+  model request for the session (`agent/request`) waits on `whenSettled()`, so
+  the model never reads the repository while a batch it was told about is still
+  landing. A `turn/end` still flushes a session's pending batches as a backstop
   (`flushPrefix`). A flush with no awaiting sibling is reported through
   `onLateSettled({ applied, error, missing })` instead of being discarded;
   `agent.js` turns that into a `phase: 'notice'` worker-progress event that the TUI
   renders as a transcript notice (`missing` is how many expected siblings never
   reported). A straggler that reports *after* the batch settled has its worktree
-  applied on its own (also reported as late), and an early joiner's result now
-  says so: `BATCH_QUEUED_NOTE` marks a `success: true` whose worktree is queued
-  with the batch and not yet in the repository.
+  applied on its own (also reported as late). An early joiner's result carries
+  `BATCH_QUEUED_NOTE`: its change is merged with its siblings' before the next
+  step, and a conflict it causes is listed on the sibling that finished last.
+  A worker that joins a batch hands its worktree to it: the batch disposes every
+  worktree it holds once the apply/merge settles, because an early joiner returns
+  (and would otherwise delete its upper layer) before the merge reads it.
 - Change accounting mirrors flare-code's `collect_changes`:
   `OverlayWorkspace.changedFiles()` skips the always-ignored directories
   (`.git`, `node_modules`, `target`, `.venv`, `__pycache__` — by directory, so a

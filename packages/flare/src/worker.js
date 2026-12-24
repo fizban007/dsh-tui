@@ -247,10 +247,11 @@ export function formatSiblingConflictsBlock(conflicts) {
 
 /**
  * Appended to a batched `modify` result when this worker was an early joiner: the
- * batch applies or merges once the last sibling reports, so the change is queued,
- * not applied. Stating that keeps an early `success: true` honest.
+ * batch applies or merges once the last sibling of the step settles, and the next
+ * model request waits for it, so the change is in the repository before the model
+ * acts on this result. A conflict it causes is reported on the last sibling.
  */
-export const BATCH_QUEUED_NOTE = "\n\nBatch: this change is queued with the sibling modify workers — it is applied or merged into the repository once the last of them reports, so the repository may not hold it yet.";
+export const BATCH_QUEUED_NOTE = "\n\nBatch: this change is merged with the sibling modify workers' changes before your next step; a conflict it causes is listed under \"Sibling conflicts\" in the result of the sibling that finished last.";
 
 async function hydratePins(repoRoot, requested) {
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
@@ -533,6 +534,8 @@ export async function runWorker({
   } else {
     deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
   }
+  /** Set once a batch owns the worktree: it is disposed when the batch settles, not here. */
+  let workspaceHandedOff = false;
   let currentContinuationId = parentContinuationId ?? allTurnCalls[0]?.continuationId ?? '';
   if (currentContinuationId.length === 0) {
     if (kind === 'modify' && onModifyResult !== undefined) {
@@ -949,6 +952,10 @@ export async function runWorker({
         if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         // The batch merge reports its conflicts back through the join; only the last
         // joiner awaits it, so only that sibling sees them.
+        // Handing the worktree to the batch hands over its lifetime too: an early
+        // joiner returns before the merge reads its upper layer, so only the batch
+        // may dispose it (see `finally` below).
+        if (onModifyResult !== undefined) workspaceHandedOff = true;
         const applied = onModifyResult !== undefined
           ? await onModifyResult(workspace, diff, true)
           : await workspace.applyToRepo();
@@ -1002,6 +1009,6 @@ export async function runWorker({
   } finally {
     flushReasoning();
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
-    await workspace.dispose();
+    if (!workspaceHandedOff) await workspace.dispose();
   }
 }

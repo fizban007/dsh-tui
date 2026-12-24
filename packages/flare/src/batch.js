@@ -29,8 +29,27 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  */
 export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = {}) {
   const batches = new Map();
-  /** Keys whose batch already settled: a straggler that reports afterwards applies alone. */
-  const settled = new Set();
+  /**
+   * Keys whose batch already settled, each with the call ids it counted: a sibling
+   * that reports again is ignored, and a straggler that never joined applies alone.
+   */
+  const settled = new Map();
+  /** Apply/merge promises still running, by key — what {@link whenSettled} waits on. */
+  const inflight = new Map();
+
+  /** Apply one accepted worktree or merge several; `undefined` when none was accepted. */
+  const settle = async (workspaces, context, lastJoiner, batch) => {
+    if (workspaces.length === 0) return undefined;
+    // `meta` tells the apply/merge who owns which worktree and which owner is
+    // awaiting this result: only that sibling reports its own conflicts in its
+    // tool result, everything else goes to the notice channel.
+    const meta = { owners: batch.owners, lastJoiner };
+    const applied = workspaces.length === 1
+      ? await apply(workspaces[0], context, meta)
+      : await merge(workspaces, context, meta);
+    if (typeof onApplied === 'function') onApplied(applied, context);
+    return applied;
+  };
 
   const flush = (key, batch, late = false, lastJoiner = undefined) => {
     if (batch.flushed) return batch.done;
@@ -40,22 +59,23 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
       batch.timer = undefined;
     }
     batches.delete(key);
-    settled.add(key);
+    // A straggler's own one-sibling batch reuses the key: keep every id counted so far.
+    const counted = settled.get(key);
+    settled.set(key, counted === undefined ? batch.joined : new Set([...counted, ...batch.joined]));
     // Bounded memory: a long session settles many keys.
-    if (settled.size > 256) settled.delete(settled.values().next().value);
+    if (settled.size > 256) settled.delete(settled.keys().next().value);
     const missing = Math.max(0, batch.pending);
     batch.done = (async () => {
       const { workspaces, context } = batch;
-      if (workspaces.length === 0) return undefined;
-      // `meta` tells the apply/merge who owns which worktree and which owner is
-      // awaiting this result: only that sibling reports its own conflicts in its
-      // tool result, everything else goes to the notice channel.
-      const meta = { owners: batch.owners, lastJoiner };
-      const applied = workspaces.length === 1
-        ? await apply(workspaces[0], context, meta)
-        : await merge(workspaces, context, meta);
-      if (typeof onApplied === 'function') onApplied(applied, context);
-      return applied;
+      try {
+        return await settle(workspaces, context, lastJoiner, batch);
+      } finally {
+        // The batch owns every worktree handed to it (a worker that returned early
+        // must not dispose its upper layer before the merge reads it): release them
+        // once the apply/merge is over, whatever its outcome.
+        await Promise.all(workspaces.map(workspace =>
+          typeof workspace?.dispose === 'function' ? workspace.dispose().catch(() => {}) : undefined));
+      }
     })();
     if (late && typeof onLateSettled === 'function') {
       // Nobody awaits this flush (deadline, turn end, session dispose), so the
@@ -67,6 +87,9 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     }
     // A late flush has no caller to surface a failure to.
     batch.done.catch(() => {});
+    const tracked = batch.done.then(() => {}, () => {});
+    inflight.set(key, tracked);
+    void tracked.then(() => { if (inflight.get(key) === tracked) inflight.delete(key); });
     return batch.done;
   };
 
@@ -79,6 +102,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
         workspaces: [],
         /** worktree -> owner ({ callId, task }) for the siblings that reported one. */
         owners: new Map(),
+        /** Call ids already counted, so a sibling is never counted twice. */
+        joined: new Set(),
         context,
         timer: undefined,
         flushed: false,
@@ -112,13 +137,20 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    * @param {object} [join.context] `{ repoRoot, sessionId }` for the apply/merge
    * @param {{ callId?: string, task?: string }} [join.owner] the reporting sibling, so
    *   merge conflicts can be attributed to the worker whose change caused them
+   * @param {string} [join.callId] the sibling's tool call id: a second join for the
+   *   same call (its `tool/result` after the worker already reported) is a no-op
    * @returns {Promise<any>} resolves immediately for every joiner except the last
    */
-  const join = ({ key, expected, workspace, success = true, context = {}, owner }) => {
+  const join = ({ key, expected, workspace, success = true, context = {}, owner, callId = owner?.callId }) => {
+    const id = typeof callId === 'string' && callId.length > 0 ? callId : undefined;
+    if (id !== undefined && (batches.get(key)?.joined.has(id) || settled.get(key)?.has(id))) {
+      return Promise.resolve(undefined);
+    }
     // A sibling that reports after the batch already settled (turn end, dispose) has
     // nothing left to wait for: its worktree is applied on its own, reported as late.
     const straggler = settled.has(key) && !batches.has(key);
     const batch = ensure(key, straggler ? 1 : expected, context);
+    if (id !== undefined) batch.joined.add(id);
     if (success && workspace !== undefined) {
       batch.workspaces.push(workspace);
       if (owner !== undefined && owner !== null) batch.owners.set(workspace, owner);
@@ -146,7 +178,17 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     }
   };
 
-  return { arm, join, pending, flushPrefix, dispose: flushPrefix };
+  /**
+   * Resolves once every apply/merge already started for keys under `prefix` has
+   * finished (never rejects). The next model request awaits this, so the model
+   * never reads the repository while a batch it was told about is still landing.
+   */
+  const whenSettled = async (prefix) => {
+    const running = [...inflight].filter(([key]) => prefix === undefined || key.startsWith(prefix));
+    await Promise.all(running.map(([, done]) => done));
+  };
+
+  return { arm, join, pending, flushPrefix, whenSettled, dispose: flushPrefix };
 }
 
 /**
