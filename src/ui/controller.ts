@@ -1300,7 +1300,19 @@ export class SessionController {
     // The bridge reports a title only when it wrote the fork's own `session/title`; a
     // child forked without a name inherits the parent's, which is not a fork marker.
     const forkTitle = typeof result?.title === 'string' && result.title.length > 0 ? result.title : undefined
+    // The child's log is the parent's up to this point, so a turn number names the same
+    // boundary in both: carry the parent's checkpoints into the child, as a rewind does,
+    // so `/rewind` works right after a fork instead of refusing with "checkpoints are
+    // recorded from when this TUI session opened" (audit B23). Read them before the
+    // resume, write them afterwards (`resumeSession` records a baseline for the child's
+    // own turn count first; the parent's entries — with their trees and fork points —
+    // replace it, and `pruneCheckpoints` drops anything the child does not reach).
+    const carried = loadCheckpoints(from)
     const info = await this.resumeSession(childId)
+    for (const entry of carried) {
+      if (entry.turn <= this.turnCount) saveCheckpoint({ ...entry, sessionId: childId })
+    }
+    pruneCheckpoints(childId, this.turnCount)
     // `resumeSession` replaces the transcript with the child's (identical) log, so without
     // this line a fork would be invisible: the only lasting sign is this notice naming
     // both ids.
@@ -1329,9 +1341,6 @@ export class SessionController {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
     }
-    if (!this.state.bridgeMethods.includes('session/fork')) {
-      throw new Error('rewind needs the sessionData service in this profile')
-    }
     const n = Number.isFinite(turnsBack) ? Math.trunc(turnsBack) : Number.NaN
     if (!Number.isFinite(n) || n < 0) throw new Error('rewind needs a number of turns (/rewind [n])')
     const from = this.state.sessionId
@@ -1343,7 +1352,15 @@ export class SessionController {
     // gone from disk and from the store (audit S16).
     await this.settleCapture()
     const checkpoints = loadCheckpoints(from)
+    // `/rewind 0` never forks: it puts the working tree back inside the current
+    // session, so it must not be refused for a missing `sessionData` service — the
+    // capability is checked below, only for the paths that call `session/fork` (audit
+    // B24). The capability itself comes from the bridge's advertisement, so this fires
+    // before anything is snapshotted or forked (audit B16).
     if (n === 0) return await this.restoreLatestCheckpoint(from, cwd, checkpoints)
+    if (!this.state.bridgeMethods.includes('session/fork')) {
+      throw new Error('rewind needs the sessionData service in this profile')
+    }
     const target = this.turnCount - n
     if (target < 1) {
       const turns = this.turnCount

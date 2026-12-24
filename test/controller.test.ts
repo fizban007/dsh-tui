@@ -1148,6 +1148,78 @@ describe('SessionController', () => {
     void notify
   })
 
+  it('carries the parent checkpoints into the fork so /rewind works right after one (audit B23)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-fork-ckpt-repo-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-fork-ckpt-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      // Turn 1 leaves a.txt at 'two'; turn 2 at 'three' and adds c.txt.
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = await gitTreeSnapshot(repo)
+      writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
+      writeFileSync(join(repo, 'c.txt'), 'made in turn 2\n', 'utf8')
+      const tree2 = await gitTreeSnapshot(repo)
+
+      const events = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first prompt' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 3000, data: { turn: 2 } },
+        { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second prompt' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection, calls } = fakeConnection({
+        'session/fork': (params: any) => ({
+          sessionId: params.origin === 'rewind' ? 'child-fork-rewound' : 'child-fork',
+          at: params.at ?? 5,
+        }),
+        'session/history': (params: any) => ({ sessionId: params.sessionId, header: { cwd: repo }, total: events.length, events, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1 ?? '', createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 5, tree: tree2 ?? '', createdAt: 2 })
+
+      await controller.forkSession('side work')
+      // The child's log is the parent's, so its turn numbers name the same boundaries:
+      // the parent's trees and fork points come along (the baseline `resumeSession`
+      // recorded for the child is replaced by the parent's own turn-2 entry).
+      expect(loadCheckpoints('child-fork').map(entry => [entry.turn, entry.tree, entry.seq])).toEqual([
+        [1, tree1, 2],
+        [2, tree2, 5],
+      ])
+
+      // `/rewind 1` right after the fork works instead of refusing with "checkpoints
+      // are recorded from when this TUI session opened".
+      const rewound = await controller.rewindSession(1)
+      expect(rewound).toMatchObject({ turn: 1, turnsBack: 1, treeRestored: true })
+      expect(calls.find(call => call[0] === 'session/fork' && (call[1] as { origin?: string }).origin === 'rewind'))
+        .toEqual(['session/fork', { sessionId: 'child-fork', at: 2, origin: 'rewind' }])
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(existsSync(join(repo, 'c.txt'))).toBe(false)
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
   it('refuses to fork without the bridge capability or while a turn runs', async () => {
     const { connection } = fakeConnection()
     const controller = new SessionController(connection)
@@ -1732,15 +1804,56 @@ describe('SessionController', () => {
       expect(existsSync(checkpointMetaPath(sessionId))).toBe(false)
 
       await expect(controller.rewindSession(1)).rejects.toThrow('rewind needs the sessionData service in this profile')
-      await expect(controller.rewindSession(0)).rejects.toThrow('rewind needs the sessionData service in this profile')
 
       // Byte-identical store, no capture-failure sidecar, no fork request, and the
-      // working tree is exactly as it was.
+      // working tree is exactly as it was. (`/rewind 0` never forks, so it is not
+      // refused here — see the audit B24 case.)
       expect(readFileSync(store).equals(before)).toBe(true)
       expect(existsSync(checkpointMetaPath(sessionId))).toBe(false)
       expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
       expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
       expect(controller.getSnapshot().sessionId).toBe(sessionId)
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('runs /rewind 0 without session/fork, since it never forks (audit B24)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind0-nocap-repo-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind0-nocap-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      const tree = await gitTreeSnapshot(repo)
+      // The default fake bridge advertises no `session/fork`: a profile without the
+      // `sessionData` service. `/rewind 0` restores the working tree inside the session
+      // and never forks, so the missing capability must not refuse it.
+      const { connection, calls } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: tree ?? '', createdAt: 1 })
+      // Uncommitted work that the restore displaces — kept as the entry's rewind state.
+      writeFileSync(join(repo, 'hand.txt'), 'made by hand\n', 'utf8')
+
+      const info = await controller.rewindSession(0)
+      expect(info).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: true, sessionId })
+      expect(existsSync(join(repo, 'hand.txt'))).toBe(false)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      const entry = loadCheckpoints(sessionId).find(item => item.turn === 1)
+      expect(entry?.rewind?.tree).toMatch(/^[0-9a-f]{40,64}$/)
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
