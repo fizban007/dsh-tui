@@ -55,7 +55,6 @@
     "profiles/dsh-tui/plugins/progress-updates.mjs",
     "profiles/flare/cordis.patch.yml",
     "README.md",
-    "docs/foundation.md",
-    "docs/flare-parity.md"
+    "docs/foundation.md"
   ]
 }

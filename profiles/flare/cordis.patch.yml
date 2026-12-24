@@ -13,13 +13,14 @@
         provider: flare
         model: local-model
 
-# Machine-local Flare endpoint for this profile. The adapter registers the
-# `flare` provider route; the model list comes from GetCapabilities. `catalog:
-# flare` declares flare-code's full 8/9-tool worker catalog once at token 0 so
-# scout/audit/modify forks share the live trunk KV prefix.
+# Flare endpoint for this profile (defaults to localhost; pass `--flare-url` to
+# `dsh-tui setup` or `--url` at launch for a remote/Tailscale host). The adapter
+# registers the `flare` provider route; the model list comes from GetCapabilities.
+# `catalog: flare` declares flare-code's full 8/9-tool worker catalog once at
+# token 0 so scout/audit/modify forks share the live trunk KV prefix.
 - id: llm-flare
   config:
-    baseURL: http://192.0.2.10:8001
+    baseURL: http://127.0.0.1:8001
     catalog: flare
 
 # Mount flare-code's system prompt and scout/audit/modify worker tools.
