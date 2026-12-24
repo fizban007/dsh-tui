@@ -14,7 +14,8 @@
  *   3. verifies the tarball: every file a profile install needs is present, nothing local
  *      leaked in (no firecrawl bundle, no node_modules, no lockfiles, no research scratch,
  *      no dev-checkout profile manifests), and no packaged `profiles/` file mentions a
- *      machine-local path or the removed firecrawl bundle.
+ *      machine-local path, the removed firecrawl bundle or the removed `dsh-flare`
+ *      package name (Flare ships as `plugins/flare/`, mounted by path).
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
@@ -28,8 +29,10 @@ const releaseDir = join(root, 'release')
 const REQUIRED_ENTRIES = [
   'package/dist/cli.js',
   'package/dist/dsh-tui-bridge.mjs',
-  'package/packages/flare/index.js',
-  'package/packages/flare/proto/continuations.proto',
+  'package/plugins/flare/index.js',
+  'package/plugins/flare/agent.js',
+  'package/plugins/flare/compaction.js',
+  'package/plugins/flare/proto/continuations.proto',
   'package/profiles/dsh-tui/plugins/progress-updates.mjs',
   'package/profiles/flare/cordis.patch.yml',
 ]
@@ -43,12 +46,13 @@ const FORBIDDEN_ENTRIES = [
   { pattern: /(^|\/)research\//, why: 'local research scratch' },
   { pattern: /^package\/profiles\/dsh-tui\/package\.json$/, why: "the dev checkout's firecrawl-enabled dsh-tui profile manifest" },
   { pattern: /^package\/profiles\/flare\/package\.json$/, why: "the dev checkout's machine-linked flare profile manifest" },
-  { pattern: /(^|\/)packages\/flare\/tests\//, why: 'flare worker tests' },
+  { pattern: /(^|\/)plugins\/flare\/tests\//, why: 'flare worker tests' },
 ]
 
-/** Text a packaged `profiles/` file must never contain: local paths and the removed bundle. */
+/** Text a packaged `profiles/` file must never contain: local paths and removed names. */
 const LEAK_PATTERNS = [
   { pattern: /firecrawl/i, why: 'mentions the removed custom-web bundle' },
+  { pattern: /@alex\/dsh-flare/, why: 'names the removed dsh-flare package (Flare now ships as plugins/flare/)' },
   { pattern: /\/home\//, why: 'embeds a machine-local /home/ path' },
 ]
 

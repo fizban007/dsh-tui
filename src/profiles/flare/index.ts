@@ -1,6 +1,6 @@
 /**
  * The Flare profile: everything the TUI adds for a profile that mounts
- * `dsh-flare` — `/btw`, Esc-cancelling a side question, worker lanes,
+ * the Flare plugins (`plugins/flare/`) — `/btw`, Esc-cancelling a side question, worker lanes,
  * `Allow for session` approvals, worker progress and trunk drafts.
  *
  * The core knows none of this: it resolves the active profile through

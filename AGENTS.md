@@ -8,7 +8,7 @@
 
 ## Architecture invariants
 
-- **Profile isolation:** `src/ui/` and `src/core/` must remain profile-agnostic. Never import from `src/profiles/flare/`, `src/profiles/dst/`, or `packages/flare/`, and never hardcode profile-specific tool names, slash commands, or RPC methods in core (enforced by `test/profile-isolation.test.ts`). Add profile-specific behavior behind `ProfileExtension` in `src/profiles/flare/` or `src/profiles/dst/`.
+- **Profile isolation:** `src/ui/` and `src/core/` must remain profile-agnostic. Never import from `src/profiles/flare/`, `src/profiles/dst/`, or `plugins/flare/`, and never hardcode profile-specific tool names, slash commands, or RPC methods in core (enforced by `test/profile-isolation.test.ts`). Add profile-specific behavior behind `ProfileExtension` in `src/profiles/flare/` or `src/profiles/dst/`.
 - **Bridge capability gating:** Only advertise and register bridge methods/notifications for Cordis services actually mounted in the active profile (`src/bridge/capabilities.ts`, `src/bridge/flare.ts`, `src/bridge/dst.ts`).
 - **Fullscreen 1-row invariant:** Fullscreen mode renders exactly `viewportHeight` rows. Never emit embedded `\n` inside `RenderedLine` spans (use `wrapParagraphs`, not `wrapSpans`, for multi-line text), and always wrap or clamp every row to the available cell width.
 
@@ -20,7 +20,7 @@ Run these checks before finishing code changes (in sandboxes where `pnpm` cannot
 ./node_modules/.bin/tsc -p tsconfig.json --noEmit
 ./node_modules/.bin/tsc -p tsconfig.json && node scripts/build-bridge.mjs
 ./node_modules/.bin/vitest run
-node --test packages/flare/tests/*.test.mjs
+node --test plugins/flare/tests/*.test.mjs
 ```
 
 Commit clean, cohesive changes on `main`. Do not push unless explicitly asked.

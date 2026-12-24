@@ -18,7 +18,7 @@
  *
  * The same honesty applies to the Flare provider's surface: the `flare/*` verbs and
  * the two Flare-only notification channels exist only when the profile mounts
- * `dsh-flare`, so a plain DSH profile advertises neither the commands nor the
+ * `plugins/flare/index.js`, so a plain DSH profile advertises neither the commands nor the
  * streams it would never emit. It applies the other way round to the subagent stream:
  * `dsh-tui/subagent-progress` relays the `subagents` service's lifecycle, which a
  * DSH-base profile mounts and a Flare profile does not.
@@ -46,7 +46,7 @@ export interface BridgeServiceAvailability {
   permissionPresets?: boolean
   /** The profile provides the `agentPresets` service (a preset roster / selector). */
   agentPresets?: boolean
-  /** The profile mounts the Flare provider (`dsh-flare` provides the `flare` service). */
+  /** The profile mounts the Flare provider (`plugins/flare/index.js` provides the `flare` service). */
   flare?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean

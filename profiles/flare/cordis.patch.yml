@@ -130,8 +130,8 @@
 - id: session-title-llm
   disabled: true
 
-# Keep HMR disabled on the flare profile: hot-reloading dsh-flare while
-# a session edits packages/flare/ replaces tool definitions mid-step (causing
+# Keep HMR disabled on the flare profile: hot-reloading the Flare plugin while
+# a session edits plugins/flare/ replaces tool definitions mid-step (causing
 # `unknown tool "modify"`) and wipes in-memory batch/continuation/session state.
 - id: hmr
   disabled: true

@@ -137,7 +137,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
   })
 
   it('advertises only dsh-tui/stream unless a profile service that emits a stream is mounted', () => {
-    // The Flare progress streams exist only with `dsh-flare`, the subagent stream
+    // The Flare progress streams exist only with the Flare plugin, the subagent stream
     // only with the `subagents` service; nothing else adds either.
     expect(advertisedNotifications()).toEqual(['dsh-tui/stream'])
     expect(advertisedNotifications({})).toEqual(['dsh-tui/stream'])

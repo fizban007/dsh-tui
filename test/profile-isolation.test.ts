@@ -60,10 +60,10 @@ describe('profile resolution (capability first, never the name alone)', () => {
   })
 
   it('resolves Flare from an enabled Flare profile row', () => {
-    const rows = [row('session-title', '@deepseek-ai/dsh-session-title'), row('flare-agent', 'dsh-flare/agent')]
+    const rows = [row('session-title', '@deepseek-ai/dsh-session-title'), row('flare-agent', 'plugins/flare/agent.js')]
     expect(resolveProfile({ bridgeMethods: ['session/cancel'], rows }).id).toBe('flare')
     // A disabled Flare row is not a Flare profile.
-    const off = [row('flare-agent', 'dsh-flare/agent', true)]
+    const off = [row('flare-agent', 'plugins/flare/agent.js', true)]
     expect(resolveProfile({ bridgeMethods: ['session/cancel'], rows: off }).id).toBe('dst')
   })
 
@@ -146,7 +146,7 @@ describe('dst profile: no Flare surface', () => {
   })
 })
 
-describe('flare profile: full parity for a profile that mounts dsh-flare', () => {
+describe('flare profile: full parity for a profile that mounts plugins/flare', () => {
   const flareCaps = ['session/cancel', 'flare/btw', 'flare/btw-cancel', 'flare/allow-session']
 
   it('owns /btw in the command list, the menu and /help', () => {

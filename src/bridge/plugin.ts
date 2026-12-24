@@ -128,7 +128,7 @@ class BridgeServer extends BaseServer {
         && (typeof agentPresets.remoteExportList === 'function'
           || typeof agentPresets.list === 'function'
           || typeof agentPresets.select === 'function'),
-      // The Flare provider service (`dsh-flare`): its `flare/*` verbs and the two
+      // The Flare provider service (`plugins/flare/index.js`): its `flare/*` verbs and the two
       // Flare-only notification streams exist only when it is mounted.
       flare: flare !== undefined,
       // The subagent runner (`@deepseek-ai/dsh-subagent`): its lifecycle and child-session
@@ -479,7 +479,7 @@ export function apply(ctx: any, config: any = {}): void {
   ctx.on('llm/stream', tap)
 
   // The Flare provider's progress streams exist only when the profile mounts that
-  // provider (`dsh-flare`): a plain DSH profile gets no subscription, and
+  // provider (`plugins/flare/index.js`): a plain DSH profile gets no subscription, and
   // `./capabilities.ts` advertises neither stream for it either.
   const flare = serviceOf(ctx, 'flare')
   if (flare !== undefined) {

@@ -344,7 +344,7 @@ export interface FlareProfileState {
 }
 
 const WORKER_OUTCOMES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'round-limit', 'loop-detected', 'cancelled'])
-/** Bounds the mirror the writer in `packages/flare/src/worker-log.js` enforces. */
+/** Bounds the mirror the writer in `plugins/flare/src/worker-log.js` enforces. */
 const RECORD_TASK_CHARS = 500
 const RECORD_REASON_CHARS = 240
 const RECORD_STEP_CHARS = 160

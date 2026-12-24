@@ -14,7 +14,7 @@
 
 /** What the Flare bridge handlers need from the bridge server. */
 export interface FlareBridgeHost {
-  /** The profile's `flare` service, or `undefined` when it does not mount dsh-flare. */
+  /** The profile's `flare` service, or `undefined` when it does not mount `plugins/flare/index.js`. */
   flare(): any
   /** The live agent of a session; throws `TypeError`/`unknown session` like the bridge's other verbs. */
   agentFor(sessionId: unknown): any

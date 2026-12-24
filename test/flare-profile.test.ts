@@ -61,7 +61,7 @@ function fakeHost(state: SessionState): {
   return { host, patches, snapshot: () => current }
 }
 
-/** One worker record as `packages/flare/src/worker-log.js` writes it. */
+/** One worker record as `plugins/flare/src/worker-log.js` writes it. */
 function record(overrides: Partial<FlareWorkerRecord> = {}): FlareWorkerRecord {
   return {
     version: 1,

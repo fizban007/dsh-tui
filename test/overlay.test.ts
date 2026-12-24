@@ -13,7 +13,7 @@ const ROWS = `- id: headless-startup
   disabled: false
 `
 const WITH_AGENT = `${ROWS}- id: flare-agent
-  name: 'dsh-flare'
+  name: 'plugins/flare/agent.js'
   disabled: false
 `
 
@@ -87,7 +87,7 @@ describe('config overrides', () => {
   })
   it("keeps the row's other config keys when it overrides one (a row patch replaces the whole config)", () => {
     const rows = parseDump(`- id: llm-flare
-  name: 'dsh-flare'
+  name: 'plugins/flare/index.js'
   disabled: false
   config:
     baseURL: http://192.0.2.10:8001
@@ -109,7 +109,7 @@ describe('config overrides', () => {
   })
   it('preserves typed scalars and nested config verbatim while replacing one key', () => {
     const rows = parseDump(`- id: flare-agent
-  name: 'dsh-flare'
+  name: 'plugins/flare/agent.js'
   disabled: false
   config:
     progressUpdates: false

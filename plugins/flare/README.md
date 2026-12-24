@@ -1,4 +1,4 @@
-# dsh-flare
+# Flare plugin (`plugins/flare/`)
 
 A DSH Host provider and agent profile plugin for a local Flare server over its
 `flare.continuations.v1.ContinuationService` instead of the OpenAI-compatible
@@ -6,20 +6,28 @@ HTTP routes. One DSH session keeps one server-side continuation; tool-result
 turns and `scout`/`audit`/`modify` worker forks extend the exact served prefix,
 and the DSH session log remains the authoritative transcript.
 
-The bundle has two rows:
+Three rows are mounted from this directory:
 
-- `llm-flare` (`dsh-flare`) registers the `flare` provider route and
+- `llm-flare` (`plugins/flare/index.js`) registers the `flare` provider route and
   provides the shared `flare` service.
-- `flare-agent` (`dsh-flare/agent`) is the optional Flare Code agent
+- `flare-agent` (`plugins/flare/agent.js`) is the optional Flare Code agent
   migration: flare-code's trunk system prompt plus `AGENTS.md` composition and
   the `scout`/`audit`/`modify` forked worker system. It starts disabled; a
   profile enables it and disables the DSH tools/prompt contributors it replaces.
+- `flare-compaction` (`plugins/flare/compaction.js`) is flare-code's 85%
+  context-anchor compaction backend, also shipped disabled until a profile
+  enables it.
 
 ## Install and configure
 
 ```sh
-dsh plugin --profile flare add link:/home/user/src/dsh-tui/packages/flare
+dsh-tui setup --flare-url http://192.0.2.10:8001
 ```
+
+`dsh-tui setup` writes `~/.dsh/profiles/flare` with these three plugins
+inserted by absolute path (`llm-flare` → `index.js`, `flare-agent` →
+`agent.js`, `flare-compaction` → `compaction.js`); a dev checkout can also
+insert the same paths by hand.
 
 Point the adapter at the server and select flare-code's fixed catalog:
 
@@ -60,7 +68,7 @@ support, and strict-tool capability all come from the server.
 Concurrency does too. With `followMaxConcurrency` on (the default), every fresh
 `GetCapabilities` read — including the cache warm-up at plugin start — writes
 the server's `max_concurrency` into the agent loop's volatile
-`maxParallelToolCalls` config (`packages/flare/src/budget.js`), so a batch of
+`maxParallelToolCalls` config (`plugins/flare/src/budget.js`), so a batch of
 `scout`/`audit`/`modify` forks fans out to the server's own ceiling the way
 flare-code does, with no hardcoded `agent-loop` row in the profile patch. The
 loop reads that field once per tool batch, so the update is live-only: no
@@ -289,7 +297,7 @@ thread registers only `scout`, `audit`, and `modify`:
   redundant-read, micro-read, no-op-shell, and read-only-write guards in
   workers. Trunk responses are buffered per attempt so a loop-broken attempt
   can restart cleanly without emitting duplicate chunks.
-- 85% context-anchor compaction uses a `dsh-flare/compaction` backend
+- 85% context-anchor compaction uses a `flare-compaction` (`plugins/flare/compaction.js`) backend
   (subclass of `dsh-compaction-basic`): when the last Flare `prompt_tokens /
   max_model_len` reaches `thresholdRatio` (configured 0.85), it asks the live
   continuation for flare-code's schema-constrained compaction handoff

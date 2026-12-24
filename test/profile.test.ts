@@ -94,7 +94,7 @@ describe('parseDump config blocks', () => {
   it('keeps each row config block verbatim, nested values and typed scalars included', () => {
     const rows = parseDump([
       '- id: flare-agent',
-      "  name: 'dsh-flare'",
+      "  name: 'plugins/flare/agent.js'",
       '  disabled: false',
       '  config:',
       '    progressUpdates: false',
