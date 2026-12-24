@@ -2790,3 +2790,153 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().switching).toBe(false)
   })
 })
+
+describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
+  /** Let the drain's `queueMicrotask(() => submit(...))` run to completion. */
+  const flush = async (): Promise<void> => { await new Promise(resolve => { setImmediate(resolve) }) }
+
+  it('enqueues, pops the newest and clears prompts', () => {
+    const { connection } = fakeConnection()
+    const controller = new SessionController(connection)
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(controller.enqueuePrompt('   ')).toBe(false)
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(controller.enqueuePrompt('  one  ')).toBe(true)
+    expect(controller.enqueuePrompt('two')).toBe(true)
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['one', 'two'])
+    // The newest one comes back first: ↑ edits what was just queued.
+    expect(controller.popQueuedPrompt()).toBe('two')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['one'])
+    expect(controller.clearQueuedPrompts()).toBe(1)
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(controller.clearQueuedPrompts()).toBe(0)
+    expect(controller.popQueuedPrompt()).toBeUndefined()
+  })
+
+  it('refuses to queue while a session switch is in flight, with the switching hint', async () => {
+    const releases: Array<() => void> = []
+    const { connection, calls } = fakeConnection({
+      'session/resume': () => new Promise(resolve => { releases.push(() => resolve({})) }),
+      'session/history': () => ({ sessionId: 'old-session', header: {}, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/set-config': (params: any) => ({
+        selection: { provider: params.provider ?? 'flare', model: params.model ?? 'local-model' },
+      }),
+    })
+    const controller = new SessionController(connection)
+    const switching = controller.resumeSession('old-session')
+    expect(controller.getSnapshot().switching).toBe(true)
+    expect(controller.enqueuePrompt('queued during the switch')).toBe(false)
+    expect(controller.getSnapshot().hint).toBe('switching session')
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    for (const release of releases) release()
+    await switching
+    await flush()
+    expect(calls.filter(call => call[0] === 'session/query')).toEqual([])
+    // Once the switch is over the same prompt queues like any other.
+    expect(controller.enqueuePrompt('after the switch')).toBe(true)
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['after the switch'])
+  })
+
+  it('auto-drains the queue FIFO once a completed turn settles', async () => {
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('second')).toBe(true)
+    expect(controller.enqueuePrompt('third')).toBe(true)
+    // Nothing goes out while the turn is still running.
+    await flush()
+    expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+    ])
+
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
+    ])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['third'])
+    expect(controller.getSnapshot().items.some(item => item.kind === 'user' && item.text === 'second')).toBe(true)
+
+    // The drained prompt is a turn of its own: its completion drains the next one.
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'third' }] },
+    ])
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('parks the queue instead of draining after an interrupted or failed turn', async () => {
+    for (const reason of [{ kind: 'aborted' }, { kind: 'error' }, 'failed'] as const) {
+      const { connection, notify, calls } = fakeConnection()
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      await controller.submit('first')
+      notify('session.status', { sessionId, status: 'running' })
+      expect(controller.enqueuePrompt('parked')).toBe(true)
+      notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason } } })
+      notify('session.status', { sessionId, status: 'idle' })
+      await flush()
+      // No surprise follow-up on a turn that did not complete: the prompt stays queued.
+      expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+        { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      ])
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['parked'])
+      // And the user can still pop it back for editing.
+      expect(controller.popQueuedPrompt()).toBe('parked')
+    }
+  })
+
+  it('clears the queue on a session switch without draining it into the new session', async () => {
+    const { connection, notify, calls } = fakeConnection({
+      'session/set-config': (params: any) => ({
+        selection: { provider: params.provider ?? 'flare', model: params.model ?? 'local-model' },
+      }),
+    })
+    const controller = new SessionController(connection)
+    const firstSession = controller.getSnapshot().sessionId
+    await controller.submit('first')
+    notify('session.status', { sessionId: firstSession, status: 'running' })
+    expect(controller.enqueuePrompt('parked for the old session')).toBe(true)
+    // The turn aborts, so the prompt is parked rather than drained.
+    notify('session.event', { sessionId: firstSession, event: { type: 'turn/end', data: { reason: { kind: 'aborted' } } } })
+    notify('session.status', { sessionId: firstSession, status: 'idle' })
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['parked for the old session'])
+
+    await controller.newSession()
+    expect(controller.getSnapshot().sessionId).not.toBe(firstSession)
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    await flush()
+    // The parked prompt belonged to the closed session and must never reach the new one.
+    expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+      { sessionId: firstSession, contentBlocks: [{ type: 'text', text: 'first' }] },
+    ])
+  })
+
+  it('drops the queue when the controller closes', async () => {
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('queued')).toBe(true)
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    await controller.close()
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    // Closing wins the race with the drain: nothing is submitted after the pipe is gone.
+    expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+    ])
+  })
+})

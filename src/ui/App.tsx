@@ -22,7 +22,8 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerLines, pickerShown, previewRowCount, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
+  menuLines, pickerLines, pickerShown, previewRowCount, profileShortcuts, queuedPromptLines, statusInfoLines,
+  type Picker, type PickerRow,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
@@ -1360,7 +1361,8 @@ export function App({
     const placeholder = state.switching
       ? 'Switching session…'
       : busy
-        ? (profile?.chrome?.busyPlaceholder?.(state) ?? 'Steer the active turn')
+        // Enter steers the running turn, Tab queues a follow-up to send once it completes.
+        ? (profile?.chrome?.busyPlaceholder?.(state) ?? 'Steer (Enter) · queue next (Tab)')
         : 'Ask anything · / commands · @ files'
     if (input.length === 0) {
       return [{ spans: [
@@ -1395,6 +1397,9 @@ export function App({
     }))
   })()
 
+  // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
+  // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
+  const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
   const bottomLines: RenderedLine[] = activePicker !== undefined
     ? []
@@ -1409,7 +1414,7 @@ export function App({
           : helpOpen ? helpGrid.lines : footerView
   const fixedLines = activePicker !== undefined && pickerView !== undefined
     ? 1 + pickerView.lines.length
-    : activity.length + 1 + inputView.length + 1 + bottomLines.length
+    : activity.length + queueView.length + 1 + inputView.length + 1 + bottomLines.length
   const viewportHeight = Math.max(3, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
 
@@ -1864,6 +1869,14 @@ export function App({
           setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
           return
         }
+        // Idle with a parked queue (a turn that failed or was interrupted never drains it):
+        // the first Esc drops the queue instead of arming the double-Esc rewind.
+        if (!busy && input.length === 0 && (state.queuedPrompts?.length ?? 0) > 0) {
+          lastEsc.current = undefined
+          controller.clearQueuedPrompts()
+          showFlash('Cleared queued prompts', 2)
+          return
+        }
         // Idle with an empty prompt: a second Esc inside the window opens the rewind
         // picker. The first one only asks for it, so a single Esc never rewinds by accident.
         // Two ESCs sent within the terminal's escape timeout arrive as one event
@@ -1955,6 +1968,35 @@ export function App({
       }
     }
 
+    // Tab while a turn runs queues the draft as the NEXT prompt (Enter still steers the
+    // running one): the queue strip above the input shows it, and its head is submitted
+    // automatically once the turn completes.
+    if (key.tab && !key.ctrl && !key.meta && busy && input.trim().length > 0) {
+      // A folded paste queues its verbatim text: the pill is only what the prompt shows.
+      const expanded = expandPastePills(input, pasteStore.current).trim()
+      if (expanded.startsWith('/') || expanded.startsWith('!')) {
+        // A slash command or a local shell command runs right now with Enter: queueing it
+        // would hold a command back until the turn ends, or run a shell command later than
+        // the user asked. Refuse and leave the draft as it is.
+        showFlash('Commands run immediately with Enter', 2)
+        return
+      }
+      if (controller.enqueuePrompt(expanded)) {
+        remember(expanded)
+        clearPasteStore()
+        setInput('')
+        setCursor(0)
+        setMenuDismissed(false)
+        setMentionDismissed(false)
+        setHistoryIndex(null)
+        setAnchor(null)
+        lastEsc.current = undefined
+        clearHint()
+        showFlash(`Queued (${(state.queuedPrompts?.length ?? 0) + 1}) · ↑ to edit`, 2)
+      }
+      return
+    }
+
     if (fullscreen) {
       const page = Math.max(1, viewportHeight - 2)
       if (key.pageUp) { setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) }); return }
@@ -1979,6 +2021,27 @@ export function App({
         setMenuDismissed(false)
         setMentionDismissed(false)
         return
+      }
+      // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
+      // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
+      // prompt history as before.
+      if (key.upArrow && input.length === 0 && historyIndex === null && mentionToken === undefined
+        && (state.queuedPrompts?.length ?? 0) > 0) {
+        const queued = controller.popQueuedPrompt()
+        if (queued !== undefined) {
+          const remaining = Math.max(0, (state.queuedPrompts?.length ?? 0) - 1)
+          draft.current = ''
+          clearPasteStore()
+          setInput(queued)
+          setCursor(queued.length)
+          setHistoryIndex(null)
+          setMenuDismissed(false)
+          setMentionDismissed(false)
+          lastEsc.current = undefined
+          clearHint()
+          showFlash(remaining > 0 ? `Editing queued prompt (${remaining} more queued)` : 'Editing queued prompt', 2)
+          return
+        }
       }
       if (history.length === 0) return
       if (key.upArrow) {
@@ -2092,6 +2155,7 @@ export function App({
   const liveTailView = inlineView(fullscreen, liveTail, width)
   const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
   const activityView = safeRows(activity, width)
+  const queueRender = safeRows(queueView, width)
   const inputRender = safeRows(inputView, width)
   const bottomRender = safeRows(bottomLines, width)
   const ruleView = sanitizeRow(rule, width)
@@ -2131,6 +2195,7 @@ export function App({
         : (
           <>
             {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            {queueRender.map((line, index) => <SpanLine key={`q${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
             <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
             {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
             <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />

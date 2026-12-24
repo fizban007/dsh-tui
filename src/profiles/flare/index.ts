@@ -97,7 +97,9 @@ export const flareProfile: ProfileExtension = {
     esc: 'stop the model or /btw',
   },
   chrome: {
-    busyPlaceholder: state => (busyState(state) ? 'Steer the active turn · /btw for a side question' : undefined),
+    // Enter steers the running turn, Tab queues a follow-up for the next one, `/btw` asks a
+    // read-only side question — the three things a busy composer can do.
+    busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
     activityStatus(state, runningTool, nowMs): ActivityStatus | undefined {
       const mainBusy = busyState(state)
       const worker = runningTool === undefined ? undefined : state.workerProgress?.[runningTool.callId]

@@ -119,6 +119,29 @@ function fakeController(initial: SessionState): {
       }
       notify()
     },
+    // Prompt queue (`Tab` while busy): the controller owns `state.queuedPrompts`, so the
+    // stub mirrors the real semantics — append newest, pop newest, clear everything.
+    enqueuePrompt: (text: string): boolean => {
+      const clean = text.trim()
+      if (clean.length === 0) return false
+      snapshot = { ...snapshot, queuedPrompts: [...(snapshot.queuedPrompts ?? []), clean] }
+      notify()
+      return true
+    },
+    popQueuedPrompt: (): string | undefined => {
+      const queued = snapshot.queuedPrompts ?? []
+      if (queued.length === 0) return undefined
+      const popped = queued[queued.length - 1]
+      snapshot = { ...snapshot, queuedPrompts: queued.slice(0, -1) }
+      notify()
+      return popped
+    },
+    clearQueuedPrompts: (): number => {
+      const count = snapshot.queuedPrompts?.length ?? 0
+      snapshot = { ...snapshot, queuedPrompts: [] }
+      notify()
+      return count
+    },
   }
   return {
     controller: stub as unknown as SessionController,
@@ -844,7 +867,7 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
       // on Ctrl+C, no quit — the TUI kept running and painted its frame).
       expect(asked).toBe(1)
       expect(cancels).toBe(0)
-      expect(stdout.text()).toContain('Steer the active turn')
+      expect(stdout.text()).toContain('Steer (Enter) · queue next (Tab)')
     })
   }
 
@@ -2711,5 +2734,157 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(sent).toEqual([tenLines])
     // The refused Enter flashed the reason and left the pill in the prompt.
     expect(stdout.text()).toContain('Switching session…')
+  }, 20_000)
+})
+
+describe('prompt queueing: Tab queues while busy (Wave 3A)', () => {
+  let previousStateHome: string | undefined
+  let stateHome = ''
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-queue-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  function mountQueue(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const tenLines = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join('\n')
+  /** Ink holds a lone ESC briefly to see whether an escape sequence follows. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 80) })
+  const queuedOf = (controller: SessionController): readonly string[] =>
+    (controller as unknown as { getSnapshot: () => SessionState }).getSnapshot().queuedPrompts ?? []
+
+  it('queues the draft with Tab while busy, expanding a folded paste, and never steers or submits', async () => {
+    const { controller, sent } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    const { app, stdin, stdout } = mountQueue(controller)
+    await tick()
+    stdin.write(`\x1b[200~${tenLines}\x1b[201~`)
+    await tick()
+    stdin.write('\t')
+    await tick()
+    app.unmount()
+    await tick()
+    // The queue owns the prompt now; the running turn was neither steered nor re-submitted.
+    expect(sent).toEqual([])
+    expect(queuedOf(controller)).toEqual([tenLines])
+    const out = stdout.text()
+    // The queue strip names the queue and its single-line preview; the folded pill's
+    // verbatim text is what got queued (asserted above) and the composer is empty again.
+    expect(out).toContain('Queued (1)')
+    expect(out).toContain('↳ Queued (1): line 1 line 2')
+    expect(out).toContain('Steer (Enter) · queue next (Tab)')
+  }, 20_000)
+
+  it('keeps Enter as steer while busy', async () => {
+    const { controller, sent } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    const { app, stdin } = mountQueue(controller)
+    await tick()
+    stdin.write('follow up')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['follow up'])
+    expect(queuedOf(controller)).toEqual([])
+  }, 20_000)
+
+  it('pops the newest queued prompt back into the composer with ↑ on an empty prompt', async () => {
+    const { controller, sent } = fakeController(baseState(
+      [{ id: 1, kind: 'user', text: 'q' }],
+      { queuedPrompts: ['first queued', 'second queued'] },
+    ))
+    const { app, stdin, stdout } = mountQueue(controller)
+    await tick()
+    stdin.write('\x1b[A')
+    await tick()
+    expect(queuedOf(controller)).toEqual(['first queued'])
+    // The popped text is editable: Enter on the busy turn sends it as a steer, not a queue.
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['second queued'])
+    expect(queuedOf(controller)).toEqual(['first queued'])
+    expect(stdout.text()).toContain('Editing queued prompt (1 more queued)')
+  }, 20_000)
+
+  it('refuses to queue slash commands and local shell commands while busy', async () => {
+    const { controller, sent } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    const { app, stdin, stdout } = mountQueue(controller)
+    await tick()
+    stdin.write('/status ')
+    await tick()
+    stdin.write('\t')
+    await tick()
+    stdin.write('\x7f'.repeat(8))
+    await tick()
+    stdin.write('!ls')
+    await tick()
+    stdin.write('\t')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    expect(queuedOf(controller)).toEqual([])
+    // Both refusals flashed the reason and left the draft in the composer instead of eating it.
+    expect(stdout.text()).toContain('Commands run immediately with Enter')
+    expect(stdout.lastFrame()).toContain('!ls')
+  }, 20_000)
+
+  it('clears a parked queue with Esc on an idle empty prompt instead of arming rewind', async () => {
+    const { controller, sent } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, queuedPrompts: ['parked one', 'parked two'],
+    }))
+    const { app, stdin, stdout } = mountQueue(controller)
+    await tick()
+    stdin.write('\x1b')
+    await escSettle()
+    await tick()
+    expect(queuedOf(controller)).toEqual([])
+    app.unmount()
+    await tick()
+    // One Esc dropped the queue and flashed so; it did not open the rewind picker.
+    expect(stdout.text()).toContain('Cleared queued prompts')
+    expect(stdout.text()).not.toContain('Rewind')
+    expect(sent).toEqual([])
+  }, 20_000)
+
+  it('leaves Tab alone when no turn is running', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountQueue(controller)
+    await tick()
+    stdin.write('hello')
+    await tick()
+    stdin.write('\t')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    // Idle: Tab queues nothing, and Enter submits the untouched draft.
+    expect(queuedOf(controller)).toEqual([])
+    expect(sent).toEqual(['hello'])
   }, 20_000)
 })

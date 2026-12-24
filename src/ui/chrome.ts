@@ -23,7 +23,7 @@ export type { ActivityStatus } from '../profiles/types.js'
 /** The core shortcut grid. A profile may replace entries (`shortcutOverrides`) or add rows. */
 export const SHORTCUTS: Array<[string, string]> = [
   ['/', 'commands'], ['@', 'mention a file'], ['!', 'shell command'],
-  ['enter', 'send'], ['alt+enter', 'new line'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
+  ['enter', 'send'], ['alt+enter', 'new line'], ['tab', 'queue while busy'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
   ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
   ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
   ['ctrl+v', 'paste an image'], ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
@@ -105,6 +105,67 @@ export function listWindow(
     if (!grew) break
   }
   return { start, end }
+}
+
+/** Rows the queued-follow-up strip shows before it summarises the rest. */
+export const QUEUED_PROMPT_ROWS = 3
+
+/** The strip's row marker, in `accent`/`dim`, and the trailing edit hint. */
+const QUEUED_MARKER = '  ↳ Queued ('
+const QUEUED_EDIT_HINT = ' · ↑ to edit'
+/** Cells the preview keeps when the edit hint shares its row: a hint never hides the text. */
+const QUEUED_HINT_MIN_PREVIEW = 8
+
+/** One numbered row of the strip: `  ↳ Queued (2): <single-line preview>[ · ↑ to edit]`. */
+function queuedRow(index: number, prompt: string, hint: boolean, width: number): RenderedLine {
+  const prefix = `${QUEUED_MARKER}${index}): `
+  const preview = prompt.replace(/\s+/g, ' ').trim()
+  const prefixW = cellWidth(prefix)
+  const hintW = cellWidth(QUEUED_EDIT_HINT)
+  const withHint = hint && width - prefixW - hintW >= QUEUED_HINT_MIN_PREVIEW
+  if (prefixW >= width) {
+    // Too narrow for the marker: one clipped dim row is better than an overflowing one.
+    return { spans: [{ text: fitText(`${prefix}${preview}${hint ? QUEUED_EDIT_HINT : ''}`, width), dim: true }] }
+  }
+  const room = Math.max(0, width - prefixW - (withHint ? hintW : 0))
+  const spans: Span[] = [{ text: prefix, color: 'accent', dim: true }]
+  if (room > 0) spans.push({ text: fitText(preview, room) })
+  if (withHint) spans.push({ text: QUEUED_EDIT_HINT, dim: true })
+  return { spans: mergeSpans(spans) }
+}
+
+/** The overflow row: `  … +N more queued[ · ↑ to edit]`. */
+function queuedOverflowRow(more: number, hint: boolean, width: number): RenderedLine {
+  const base = `  … +${more} more queued`
+  const hintW = cellWidth(QUEUED_EDIT_HINT)
+  if (hint && cellWidth(base) + hintW <= width) {
+    return { spans: [{ text: base, color: 'accent', dim: true }, { text: QUEUED_EDIT_HINT, dim: true }] }
+  }
+  return { spans: [{ text: fitText(base, width), color: 'accent', dim: true }] }
+}
+
+/**
+ * The strip above the prompt listing follow-up prompts queued while a turn was busy
+ * (`Tab`). Empty when nothing is queued: an unused strip costs no row.
+ *
+ * At most {@link QUEUED_PROMPT_ROWS} rows. Each queued prompt is flattened onto one row
+ * (its newlines become spaces) and numbered in queue order; when more are waiting than
+ * fit, the last row becomes `… +N more queued` instead of the third prompt. Every row is
+ * clamped to `width` (the 1-row invariant), and the last row carries a dim `↑ to edit`
+ * hint when there is room for it beside the text.
+ */
+export function queuedPromptLines(queued: readonly string[], width: number): RenderedLine[] {
+  if (queued.length === 0) return []
+  const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
+  const overflow = queued.length > QUEUED_PROMPT_ROWS
+  const shown = overflow ? queued.slice(0, QUEUED_PROMPT_ROWS - 1) : queued
+  const out: RenderedLine[] = []
+  shown.forEach((prompt, i) => {
+    const last = !overflow && i === shown.length - 1
+    out.push(queuedRow(i + 1, prompt, last, w))
+  })
+  if (overflow) out.push(queuedOverflowRow(queued.length - shown.length, true, w))
+  return out
 }
 
 export interface FooterHint { text: string; flash: boolean }

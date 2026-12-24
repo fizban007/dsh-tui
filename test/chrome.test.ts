@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   activityLines, approvalPreview, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines,
-  pickerLines, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, SHORTCUTS, statusInfoLines, type Picker,
+  pickerLines, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, QUEUED_PROMPT_ROWS, queuedPromptLines, SHORTCUTS,
+  statusInfoLines, type Picker,
 } from '../src/ui/chrome.js'
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
@@ -306,6 +307,66 @@ describe('shortcut grid (freehand _help)', () => {
     for (const [key, what] of SHORTCUTS) {
       expect(body, `${key} keeps its description`).toContain(`${key} ${what}`)
     }
+  })
+})
+
+describe('queued follow-up strip (Wave 3A)', () => {
+  it('renders nothing when the queue is empty', () => {
+    expect(queuedPromptLines([], 80)).toEqual([])
+  })
+
+  it('numbers queued prompts, flattens newlines and hints ↑ to edit on the last row', () => {
+    const lines = queuedPromptLines(['fix the tests\nand the lints'], 80)
+    expect(lines).toHaveLength(1)
+    expect(text(lines)[0]).toBe('  ↳ Queued (1): fix the tests and the lints · ↑ to edit')
+    expect(lines[0]?.spans[0]).toMatchObject({ text: '  ↳ Queued (1): ', color: 'accent', dim: true })
+    expect(lines[0]?.spans.at(-1)).toEqual({ text: ' · ↑ to edit', dim: true })
+  })
+
+  it('shows up to three numbered rows and summarises the rest', () => {
+    const three = queuedPromptLines(['one', 'two', 'three'], 100)
+    expect(three).toHaveLength(QUEUED_PROMPT_ROWS)
+    expect(text(three)).toEqual([
+      '  ↳ Queued (1): one',
+      '  ↳ Queued (2): two',
+      '  ↳ Queued (3): three · ↑ to edit',
+    ])
+    const five = queuedPromptLines(['one', 'two', 'three', 'four', 'five'], 100)
+    expect(five).toHaveLength(QUEUED_PROMPT_ROWS)
+    expect(text(five)).toEqual([
+      '  ↳ Queued (1): one',
+      '  ↳ Queued (2): two',
+      '  … +3 more queued · ↑ to edit',
+    ])
+    expect(five[2]?.spans[0]).toMatchObject({ text: '  … +3 more queued', color: 'accent', dim: true })
+  })
+
+  it('drops the edit hint when it would crowd out the preview', () => {
+    const lines = queuedPromptLines(['fix the flaky test'], 30)
+    expect(text(lines)).toHaveLength(1)
+    expect(text(lines)[0]).not.toContain('↑ to edit')
+    expect(text(lines)[0]?.startsWith('  ↳ Queued (1): ')).toBe(true)
+  })
+
+  it('clamps every row to the width across narrow terminals (1-row invariant)', () => {
+    const queues = [
+      ['fix the flaky test in test/chrome.test.ts please'],
+      ['one', 'two', 'three'],
+      ['one', 'two', 'three', 'four', 'five'],
+    ]
+    for (const width of [10, 16, 24, 40, 60, 80, 120]) {
+      for (const queued of queues) {
+        for (const line of queuedPromptLines(queued, width)) {
+          const row = text([line])[0] ?? ''
+          expect(cellWidth(row), `${JSON.stringify(row)} fits ${width}`).toBeLessThanOrEqual(width)
+          expect(row).not.toContain('\n')
+        }
+      }
+    }
+  })
+
+  it('advertises Tab in the shortcut grid', () => {
+    expect(SHORTCUTS).toContainEqual(['tab', 'queue while busy'])
   })
 })
 

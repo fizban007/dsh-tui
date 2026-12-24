@@ -304,4 +304,10 @@ export interface SessionState<P = unknown> {
   stopping: boolean
   /** Output tokens per second of the last completed model step. */
   tokensPerSec?: number
+  /**
+   * Follow-up prompts queued while a turn was running (Tab in the composer). The head is
+   * submitted automatically once a completed turn settles; after an interrupted or failed
+   * turn the queue stays parked until the user pops (`↑`) or clears (`Esc`) it.
+   */
+  queuedPrompts?: readonly string[]
 }

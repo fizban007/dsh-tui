@@ -78,7 +78,7 @@ describe('dst profile: no Flare surface', () => {
     expect(shortcuts.some(([, what]) => what.includes('/btw'))).toBe(false)
     expect(dstProfile.chrome?.busyPlaceholder).toBeUndefined()
     // The core falls back to its own neutral placeholder when the profile has no hook.
-    const coreDefault = "Steer the active turn"
+    const coreDefault = "Steer (Enter) · queue next (Tab)"
     expect(srcOf('ui/App.tsx')).toContain(coreDefault)
   })
 

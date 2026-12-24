@@ -115,6 +115,12 @@ export class SessionController {
   private nextId = 1
   private closing = false
   /**
+   * The outcome of the last `turn/end` in this session (`completed`, `interrupted`, `error`…).
+   * Only a completed turn lets the queued follow-up prompts drain automatically; a failed or
+   * cancelled turn leaves the queue parked for the user to inspect.
+   */
+  private lastTurnOutcome: string | undefined
+  /**
    * Nesting depth of the session-switch lock: `/fork` and `/rewind` finish by entering
    * their child through the same resume path, and that inner call belongs to the switch
    * already in flight — it must not refuse itself, and only the outermost finish clears
@@ -209,6 +215,7 @@ export class SessionController {
       stepChars: 0,
       streamChars: 0,
       stopping: false,
+      queuedPrompts: [],
     }
     const self = this
     this.profileHost = {
@@ -250,10 +257,12 @@ export class SessionController {
     // refused forever.
     this.switchDepth = 0
     this.switchingAway = false
+    this.lastTurnOutcome = undefined
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
+      queuedPrompts: [],
     })
     this.addNotice(`dsh child exited unexpectedly (${how}) — restart dsh-tui to continue`, 'err')
   }
@@ -597,6 +606,71 @@ export class SessionController {
     this.set({ thinking })
   }
 
+  /**
+   * Queue a follow-up prompt for the next turn (Tab in the composer while busy).
+   *
+   * The queue is an in-memory list of prompts, not session state: nothing is sent until a
+   * completed turn settles and {@link maybeDrainQueue} submits the head. A blank prompt is
+   * refused, and a prompt raised while a session switch is in flight is refused with the
+   * same `switching session` hint `submit` uses — it would belong to a session going away.
+   */
+  enqueuePrompt(text: string): boolean {
+    const clean = text.trim()
+    if (clean.length === 0) return false
+    if (this.state.switching) {
+      this.set({ hint: 'switching session' })
+      return false
+    }
+    this.set({ queuedPrompts: [...(this.state.queuedPrompts ?? []), clean] })
+    return true
+  }
+
+  /**
+   * Pop the most recently queued prompt (`↑` on an empty prompt), so the user edits the one
+   * they just queued. Returns `undefined` when nothing is queued.
+   */
+  popQueuedPrompt(): string | undefined {
+    const queued = this.state.queuedPrompts ?? []
+    if (queued.length === 0) return undefined
+    const next = queued[queued.length - 1]
+    this.set({ queuedPrompts: queued.slice(0, -1) })
+    return next
+  }
+
+  /** Drop every parked queued prompt (`Esc` on an idle empty prompt). Returns how many went. */
+  clearQueuedPrompts(): number {
+    const queued = this.state.queuedPrompts ?? []
+    if (queued.length === 0) return 0
+    this.set({ queuedPrompts: [] })
+    return queued.length
+  }
+
+  /**
+   * Submit the head of the queue once the previous turn has settled cleanly.
+   *
+   * Only a `completed` turn drains: an interrupted or failed turn leaves the queue parked
+   * on screen so the user sees it (and can pop or clear it) instead of a follow-up firing
+   * onto a turn that just died. The submit runs in a microtask — the idle notification
+   * must finish notifying its listeners first — and re-checks every precondition, because
+   * another turn (or a session switch) can start in between.
+   */
+  private maybeDrainQueue(): void {
+    if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
+    if (this.lastTurnOutcome !== 'completed') return
+    const queued = this.state.queuedPrompts ?? []
+    if (queued.length === 0) return
+    const [next, ...rest] = queued
+    if (next === undefined) return
+    this.lastTurnOutcome = undefined
+    const targetSessionId = this.state.sessionId
+    this.set({ queuedPrompts: rest })
+    queueMicrotask(() => {
+      if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
+      if (this.state.sessionId !== targetSessionId) return
+      void this.submit(next)
+    })
+  }
+
   async submit(text: string, echo = true): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
@@ -615,6 +689,9 @@ export class SessionController {
     // A prompt left over from an earlier turn can no longer be answered: settle it
     // so its worker fails closed instead of waiting on a modal nobody is looking at.
     this.cancelApprovals()
+    // A new turn replaces the outcome of the last one: a stale `completed` must never
+    // drain a follow-up onto the turn that is starting now.
+    this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
     try {
       await this.connection.client.request('session/query', {
@@ -694,7 +771,10 @@ export class SessionController {
         route: this.connection.route, contextWindow: undefined,
         live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
         runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
+        // Queued follow-ups belonged to the session that just closed.
+        queuedPrompts: [],
       })
+      this.lastTurnOutcome = undefined
       // The profile's own per-session state belonged to the session that just closed.
       this.profile.onSessionReset?.(this.profileHost)
       await this.reapplyRoute(sessionId, selection)
@@ -971,7 +1051,10 @@ export class SessionController {
       usage: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
+      // Queued follow-ups belong to the session being left, never to the new one.
+      queuedPrompts: [],
     })
+    this.lastTurnOutcome = undefined
     // The new session is the one on screen from here on: a prompt addressed to it is a
     // genuine prompt and must be shown (the baseline capture below can take a while), while
     // one naming the session we just left is still cancelled by its session id.
@@ -1635,6 +1718,8 @@ export class SessionController {
           status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, stopping: false, workerProgress: {},
           runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
         })
+        // A completed turn releases the queued follow-ups; anything else leaves them parked.
+        this.maybeDrainQueue()
       }
       return
     }
@@ -1649,7 +1734,10 @@ export class SessionController {
       return
     }
     if (method === 'session.query.completed') {
-      if (p.sessionId === this.state.sessionId) this.set({ inFlight: false })
+      if (p.sessionId === this.state.sessionId) {
+        this.set({ inFlight: false })
+        this.maybeDrainQueue()
+      }
     }
   }
 
@@ -1826,6 +1914,8 @@ export class SessionController {
           ? String(typeof rawReason.reason === 'string' ? rawReason.reason : rawReason.reason?.kind ?? '')
           : undefined
         const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
+        // Remembered for the queue: only a completed turn drains the queued follow-ups.
+        this.lastTurnOutcome = outcome
         const durationMs = this.state.runStartedAt === undefined ? undefined : Math.max(0, time - this.state.runStartedAt)
         this.set({
           items: [...this.state.items, {
@@ -1854,6 +1944,9 @@ export class SessionController {
     // A switch still in flight has no session left to finish against: release the lock.
     this.switchDepth = 0
     this.switchingAway = false
+    // Pending follow-ups have no turn left to follow: drop them with the session.
+    this.lastTurnOutcome = undefined
+    if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
     // No modal survives the controller: settle what is queued before the pipe closes.
     this.cancelApprovals()
