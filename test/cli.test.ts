@@ -60,17 +60,25 @@ describe('config override flags', () => {
   it('maps each flag onto its profile row config', () => {
     expect(configOverridesFromFlags({ 'allow-unsafe': true })).toEqual({ 'flare-agent': { allowUnsafe: true } })
     expect(configOverridesFromFlags({ 'no-agents-md': true })).toEqual({ 'flare-agent': { loadAgentsMd: false } })
-    expect(configOverridesFromFlags({ 'progress-updates': true })).toEqual({ 'flare-agent': { progressUpdates: true } })
     expect(configOverridesFromFlags({ url: 'http://host:8001' })).toEqual({ 'llm-flare': { baseURL: 'http://host:8001' } })
   })
   it('combines flags into one bag, trimming the url', () => {
-    expect(configOverridesFromFlags({ 'allow-unsafe': true, 'no-agents-md': true, 'progress-updates': true, url: ' http://host:8001 ' }))
-      .toEqual({ 'flare-agent': { allowUnsafe: true, loadAgentsMd: false, progressUpdates: true }, 'llm-flare': { baseURL: 'http://host:8001' } })
+    expect(configOverridesFromFlags({ 'allow-unsafe': true, 'no-agents-md': true, url: ' http://host:8001 ' }))
+      .toEqual({ 'flare-agent': { allowUnsafe: true, loadAgentsMd: false }, 'llm-flare': { baseURL: 'http://host:8001' } })
   })
   it('yields undefined when nothing was asked for', () => {
     expect(configOverridesFromFlags({})).toBeUndefined()
-    expect(configOverridesFromFlags({ 'allow-unsafe': false, 'no-agents-md': false, 'progress-updates': false })).toBeUndefined()
+    expect(configOverridesFromFlags({ 'allow-unsafe': false, 'no-agents-md': false })).toBeUndefined()
     expect(configOverridesFromFlags({ url: '   ' })).toBeUndefined()
+  })
+  it('rejects the removed --progress-updates flag with exit 2', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await expect(main(['--progress-updates'])).resolves.toBe(2)
+      expect(error.mock.calls.flat().join('\n')).toContain('--progress-updates')
+    } finally {
+      error.mockRestore()
+    }
   })
   it('rejects an empty --url', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -102,7 +110,8 @@ describe('CLI help', () => {
       const help = log.mock.calls.flat().join('\n')
       expect(help).toContain('-p, --profile <name>')
       expect(help).not.toContain('--target')
-      for (const flag of ['--allow-unsafe', '--no-agents-md', '--progress-updates', '--url <url>']) {
+      expect(help).not.toContain('--progress-updates')
+      for (const flag of ['--allow-unsafe', '--no-agents-md', '--url <url>']) {
         expect(help).toContain(flag)
       }
     } finally {

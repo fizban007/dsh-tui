@@ -49,7 +49,6 @@ Setup options (dsh-tui setup):
 Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
   --no-agents-md        skip repository AGENTS.md in the flare prompt (flare-agent.loadAgentsMd)
-  --progress-updates    keep flare-agent's "Progress updates" prompt block (the flare profile turns it off)
   --url <url>           flare server endpoint (llm-flare.baseURL; no user:pass@)
 
 Config overrides are written into the temporary overlay patch, which is applied last,
@@ -79,7 +78,6 @@ function resolveConnectionMode(stock: boolean): { mode: ConnectionMode; bridgePa
 export interface OverrideFlagValues {
   'allow-unsafe'?: boolean
   'no-agents-md'?: boolean
-  'progress-updates'?: boolean
   url?: string
 }
 
@@ -94,7 +92,6 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
   const flareAgent: Record<string, unknown> = {}
   if (values['allow-unsafe'] === true) flareAgent.allowUnsafe = true
   if (values['no-agents-md'] === true) flareAgent.loadAgentsMd = false
-  if (values['progress-updates'] === true) flareAgent.progressUpdates = true
   if (Object.keys(flareAgent).length > 0) overrides['flare-agent'] = flareAgent
   const url = typeof values.url === 'string' ? values.url.trim() : ''
   if (url.length > 0) overrides['llm-flare'] = { baseURL: url }
@@ -116,7 +113,7 @@ const VALUE_FLAGS = new Set([
  */
 const BOOLEAN_FLAGS = new Set([
   '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
-  '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--progress-updates', '--force',
+  '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force',
 ])
 
 /** The option table `parseArgs` parses. */
@@ -137,7 +134,6 @@ const CLI_OPTIONS = {
   continue: { type: 'boolean', short: 'c', default: false },
   'allow-unsafe': { type: 'boolean', default: false },
   'no-agents-md': { type: 'boolean', default: false },
-  'progress-updates': { type: 'boolean', default: false },
   url: { type: 'string' },
   'flare-url': { type: 'string' },
   only: { type: 'string' },

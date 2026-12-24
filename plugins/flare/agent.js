@@ -42,8 +42,8 @@ export const Config = z.object({
   systemPrompt: z.string().default(''),
   /** Append repository AGENTS.md guidance from the session working directory and its ancestors. */
   loadAgentsMd: z.boolean().default(true),
-  /** Insert Freehand's "Progress updates" block into the trunk system prompt. */
-  progressUpdates: z.boolean().default(true),
+  /** Insert Freehand's "Progress updates" block into the trunk system prompt (off by default). */
+  progressUpdates: z.boolean().default(false),
   /** Screen worker shell/external-file actions through /v1/systemone before execution. */
   safetyEnabled: z.boolean().default(true),
   /** Screen read-only worker actions too (off by default: a read never prompts for approval). */
@@ -254,7 +254,7 @@ export function apply(ctx, config) {
     const base = config.systemPrompt.trim().length > 0
       ? config.systemPrompt
       : DEFAULT_MAIN_SYSTEM_PROMPT;
-    const prompt = config.progressUpdates === false ? base : withProgressUpdates(base);
+    const prompt = config.progressUpdates === true ? withProgressUpdates(base) : base;
     const repoRoot = session !== undefined && workingDirectory !== undefined
       ? workingDirectory.get(session)
       : (session?.header?.cwd ?? process.cwd());

@@ -105,10 +105,10 @@ this with `includeHarnessIdentity: false`, `includeRuntimeContext: false`, and
 disabled `agent-instructions`, `working-directory-context`, skill, plan, and
 built-in tool rows.
 
-By default it also inserts Freehand's verbatim `## Progress updates` block
-between the core operating rules and the `Specialists:` section, matching the
-block `dsh-tui` mounts as its `dsh-tui-progress` preset (`progressUpdates:
-false` on `flare-agent` disables it).
+Optionally, setting `progressUpdates: true` on `flare-agent` inserts Freehand's
+verbatim `## Progress updates` block between the core operating rules and the
+`Specialists:` section, matching the block `dsh-tui` mounts as its
+`dsh-tui-progress` preset (off by default).
 
 With `catalog: flare`, the adapter declares flare-code's immutable 8-tool
 (9-tool on vision cores) catalog once on continuation creation and mirrors

@@ -12,7 +12,7 @@ import {
   mainToolSpec,
   parseWorkerReturnJson,
 } from '../src/catalog.js';
-import { apply as applyAgent, mainThreadDisallowedToolReason } from '../agent.js';
+import { Config as AgentConfig, apply as applyAgent, mainThreadDisallowedToolReason } from '../agent.js';
 import {
   DEFAULT_MAIN_SYSTEM_PROMPT,
   PROGRESS_UPDATES,
@@ -950,7 +950,7 @@ test('applying a workspace leaves existing git objects alone and tolerates read-
 });
 
 /** Run agent.js against a fake ctx and capture what it registers. */
-function loadAgentPlugin() {
+function loadAgentPlugin(configOverrides = {}) {
   const tools = new Map();
   const handlers = new Map();
   const promptSections = [];
@@ -963,12 +963,13 @@ function loadAgentPlugin() {
     tools: { register: tool => { tools.set(tool.name, tool); } },
   };
   applyAgent(ctx, {
-    systemPrompt: '',
-    loadAgentsMd: false,
-    progressUpdates: false,
-    safetyEnabled: false,
-    allowUnsafe: true,
-    safetyThreshold: 0.9,
+    ...AgentConfig({
+      loadAgentsMd: false,
+      safetyEnabled: false,
+      allowUnsafe: true,
+      safetyThreshold: 0.9,
+    }),
+    ...configOverrides,
   });
   return { tools, handlers, promptSections };
 }
@@ -1070,4 +1071,21 @@ test('the main thread refuses worker-only tools with flare-code\'s guiding error
   assert.equal(nextCalls, 6);
   assert.equal(mainThreadDisallowedToolReason(undefined), undefined);
   assert.equal(mainThreadDisallowedToolReason(''), undefined);
+});
+
+test('flare-agent progressUpdates defaults to false and stays opt-in via config', () => {
+  assert.equal(AgentConfig({}).progressUpdates, false);
+
+  const defaultLoaded = loadAgentPlugin();
+  const defaultText = defaultLoaded.promptSections[0].text({ session: undefined });
+  assert.ok(!defaultText.includes('## Progress updates'));
+
+  const omittedLoaded = loadAgentPlugin({ progressUpdates: undefined });
+  const omittedText = omittedLoaded.promptSections[0].text({ session: undefined });
+  assert.ok(!omittedText.includes('## Progress updates'));
+
+  const enabledLoaded = loadAgentPlugin({ progressUpdates: true });
+  const enabledText = enabledLoaded.promptSections[0].text({ session: undefined });
+  assert.ok(enabledText.includes('## Progress updates'));
+  assert.equal(enabledText, withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT));
 });
