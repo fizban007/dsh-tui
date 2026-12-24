@@ -541,3 +541,77 @@ describe('profile-owned commands (Phase 2 seam)', () => {
     expect(stdout.text()).toContain('side question')
   })
 })
+
+describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () => {
+  // Ink buffers a lone ESC until its escape-sequence timeout flushes it, so the key needs
+  // longer than the 20 ms `tick` used for plain text.
+  const keySettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 250) })
+  const mountWithStdin = (controller: SessionController, stdin: PassThrough): { app: ReturnType<typeof render>; stdout: Capture } => {
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdout }
+  }
+
+  // A profile that consumed the key returns an object — even `{}` with no flash (the Flare
+  // profile does this for a `/btw` card that is already `cancelling`, or a cancel that
+  // failed). The core must not fall through to `controller.cancel()` (or quitting).
+  for (const [keyName, sequence] of [['Esc', '\x1b'], ['Ctrl+C', '\x03']] as const) {
+    it(`does not abort the main turn when the profile consumes ${keyName} with no flash`, async () => {
+      let cancels = 0
+      let asked = 0
+      const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+      ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+      ;(controller as unknown as { profile?: unknown }).profile = {
+        id: 'flare',
+        onEscape: () => { asked += 1; return {} },
+      }
+      const stdin = fakeStdin()
+      const { app, stdout } = mountWithStdin(controller, stdin)
+      await tick()
+      stdin.write(sequence)
+      await keySettle()
+      app.unmount()
+      await tick()
+      // The profile was asked and its `{}` was taken as consumed: no main-turn abort (and,
+      // on Ctrl+C, no quit — the TUI kept running and painted its frame).
+      expect(asked).toBe(1)
+      expect(cancels).toBe(0)
+      expect(stdout.text()).toContain('Steer the active turn')
+    })
+  }
+
+  it('paints the flash a consuming profile asks for', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { profile?: unknown }).profile = { id: 'flare', onEscape: () => ({ flash: 'btw cancelled' }) }
+    const stdin = fakeStdin()
+    const { app, stdout } = mountWithStdin(controller, stdin)
+    await tick()
+    stdin.write('\x1b')
+    await keySettle()
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('btw cancelled')
+  })
+
+  it('falls through to stopping the main turn when the profile reports no /btw card (undefined)', async () => {
+    let cancels = 0
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    ;(controller as unknown as { profile?: unknown }).profile = { id: 'flare', onEscape: () => undefined }
+    const stdin = fakeStdin()
+    const { app } = mountWithStdin(controller, stdin)
+    await tick()
+    stdin.write('\x1b')
+    await keySettle()
+    app.unmount()
+    await tick()
+    expect(cancels).toBe(1)
+  })
+})

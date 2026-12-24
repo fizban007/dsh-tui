@@ -5,7 +5,7 @@ import { bridgeCapabilities } from '../src/bridge/capabilities.js'
 import { menuMatches, shownCommands } from '../src/core/commands.js'
 import { helpCommandLines, menuLines, profileShortcuts, SHORTCUTS } from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
-import type { SessionState } from '../src/ui/controller.js'
+import type { SessionController, SessionState } from '../src/ui/controller.js'
 import type { DshRow } from '../src/types.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -201,6 +201,60 @@ describe('flare profile: full parity for a profile that mounts dsh-flare', () =>
     expect(flareProfile.isActivityAnimating?.(cancelling)).toBe(true)
     const cancellingStatus = flareProfile.chrome?.activityStatus?.(cancelling, undefined, 5000)
     expect(cancellingStatus?.parts?.[cancellingStatus.parts.length - 1]).toBe('cancelling')
+  })
+
+  it('consumes Esc for a running or cancelling /btw card, even when the cancel fails', async () => {
+    const btw = (status: 'running' | 'cancelling'): SessionState['items'][number] => ({
+      id: 1, kind: 'btw', btwId: 'b1', question: 'why?', status, steps: [], startedAt: 0,
+    })
+    /** A controller whose profile host answers `flare/btw-cancel` with `request`. */
+    const controllerFor = (state: SessionState, request: () => Promise<unknown>): SessionController => {
+      let current = state
+      const host: ProfileNotificationHost = {
+        get state() { return current },
+        set(patch) { current = { ...current, ...patch } },
+        addNotice() { /* not needed */ },
+        append() { /* not needed */ },
+        nextItemId: () => 100,
+        request,
+      }
+      return { profileHost: host } as unknown as SessionController
+    }
+
+    // No `/btw` card: Esc is the core's (stop the turn / clear the input).
+    const idle = stateWith()
+    expect(await flareProfile.onEscape?.(idle, controllerFor(idle, async () => ({ cancelled: 0 }))))
+      .toBeUndefined()
+
+    // A running card whose cancel the bridge acknowledges: consumed, flashing our wording.
+    const running = stateWith({ items: [btw('running')], bridgeMethods: ['flare/btw-cancel'] })
+    expect(await flareProfile.onEscape?.(running, controllerFor(running, async () => ({ cancelled: 1 }))))
+      .toEqual({ flash: 'btw cancelled' })
+
+    // A second Esc while the card is already `cancelling`: `cancelBtw` finds nothing
+    // running and returns false, but the key is still the card's — consumed (`{}`), so the
+    // core never falls through to `controller.cancel()` (before the fix it did).
+    const cancelling = stateWith({ items: [btw('cancelling')], bridgeMethods: ['flare/btw-cancel'] })
+    expect(await flareProfile.onEscape?.(cancelling, controllerFor(cancelling, async () => ({ cancelled: 0 }))))
+      .toEqual({})
+
+    // A cancel the bridge answers with `cancelled: 0` (the worker finished first): the
+    // completion wins and the card is still ours — consumed, no fall-through.
+    const losing = stateWith({ items: [btw('running')], bridgeMethods: ['flare/btw-cancel'] })
+    expect(await flareProfile.onEscape?.(losing, controllerFor(losing, async () => ({ cancelled: 0 }))))
+      .toEqual({})
+
+    // A failed cancel request (the cards go back to `running`): consumed too.
+    const failing = stateWith({ items: [btw('running')], bridgeMethods: ['flare/btw-cancel'] })
+    expect(await flareProfile.onEscape?.(failing, controllerFor(failing, async () => {
+      throw new Error('bridge gone')
+    }))).toEqual({})
+
+    // Without the capability the cancel cannot even be asked: still consumed, never a
+    // main-turn abort.
+    const noCapability = stateWith({ items: [btw('running')] })
+    expect(await flareProfile.onEscape?.(noCapability, controllerFor(noCapability, async () => ({ cancelled: 0 }))))
+      .toEqual({})
   })
 
   it('treats scout/audit/modify as lane tools with worker arg summaries and failure envelopes', () => {

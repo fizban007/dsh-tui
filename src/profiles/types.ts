@@ -69,6 +69,16 @@ export interface ApprovalCustomization {
 }
 
 /**
+ * What a profile's Esc handler reports back: returning an object means the key was
+ * consumed (the core must not fall through to stopping the turn or quitting), with an
+ * optional `flash` for the footer hint.
+ */
+export interface EscapeResult {
+  /** Footer flash text shown when the key was consumed (e.g. `btw cancelled`). */
+  flash?: string
+}
+
+/**
  * A profile's contribution to the TUI. All hooks are optional; the core falls back
  * to its own generic behaviour when a hook is absent or returns `undefined`/`false`.
  */
@@ -122,8 +132,13 @@ export interface ProfileExtension {
   }
   /** Handle a profile-owned slash command (`name` includes the leading `/`). */
   handleCommand?(name: string, raw: string, args: string, controller: SessionController): Promise<boolean> | boolean
-  /** Handle Esc; return true when the profile consumed it (e.g. cancelled a `/btw`). */
-  onEscape?(state: SessionState, controller: SessionController): Promise<boolean> | boolean
+  /**
+   * Handle Esc / Ctrl+C; return an {@link EscapeResult} (even `{}`) when the profile
+   * consumed the key — e.g. a `/btw` card is running or cancelling, so the core must
+   * not fall through to stopping the turn or quitting — or `undefined` to let the core
+   * handle it.
+   */
+  onEscape?(state: SessionState, controller: SessionController): Promise<EscapeResult | undefined> | EscapeResult | undefined
   /** Whether the activity animation must run even though no main turn is busy. */
   isActivityAnimating?(state: SessionState): boolean
   /** Handle a bridge notification; return true when the profile consumed it. */

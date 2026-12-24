@@ -157,7 +157,14 @@ function pathBase(path: string): string {
  * with the Esc hint, and a muted telemetry block (tokens/s, context use, cache hit), degrading by width the way
  * flare's does. Freehand's flash and `? for shortcuts` hint are kept.
  */
-export function footerLine(state: SessionState, p: Palette, width: number, hint: FooterHint, nowMs: number = Date.now()): RenderedLine {
+export function footerLine(
+  state: SessionState,
+  p: Palette,
+  width: number,
+  hint: FooterHint,
+  nowMs: number = Date.now(),
+  profile?: ProfileExtension,
+): RenderedLine {
   const busy = busyState(state)
   const badgeFg = isDark(p) ? '#0B0B0C' : '#F5F5F2'
   const left: Span[] = [
@@ -171,6 +178,9 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
     const repo = pathBase(state.cwd)
     if (repo.length > 0) left.push({ text: ` · ${fitText(repo, 18)}`, dim: true })
   }
+  // Profile badges (e.g. DST's plan/goal/permission state) join the left group after the
+  // core identity spans; the core itself contributes none.
+  for (const badge of profile?.chrome?.footerBadges?.(state, width) ?? []) left.push(badge)
 
   const right: Span[] = []
   if (busy) {

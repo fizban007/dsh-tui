@@ -136,8 +136,14 @@ export const flareProfile: ProfileExtension = {
     return true
   },
   async onEscape(state, controller) {
-    if (runningBtw(state) === undefined) return false
-    return await cancelBtw(controller.profileHost)
+    // Only a `/btw` card of ours (running or already cancelling) takes the key: with
+    // none, Esc belongs to the core (stop the turn, clear the input).
+    if (runningBtw(state) === undefined) return undefined
+    // Ours either way: a second Esc while the cancel is in flight, or a cancel that
+    // fails or loses the race (`cancelled: 0`), must not fall through to aborting the
+    // main turn — the card is still ours.
+    const cancelled = await cancelBtw(controller.profileHost)
+    return cancelled ? { flash: 'btw cancelled' } : {}
   },
   isActivityAnimating: state => runningBtw(state) !== undefined,
   onNotification(method, params, host) {

@@ -5,6 +5,7 @@ import {
 } from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { SessionState } from '../src/ui/controller.js'
+import type { ProfileExtension } from '../src/profiles/types.js'
 
 const p = PALETTES.dark
 
@@ -326,5 +327,35 @@ describe('help command & status info', () => {
     const lines = statusInfoLines([['Model', 'local-model · high · flare'], ['Capabilities', 'stock (no extensions)']])
     expect(lines[0]).toEqual([{ text: 'Model         ', dim: true }, { text: 'local-model · high · flare' }])
     expect(lines[1]).toEqual([{ text: 'Capabilities  ', dim: true }, { text: 'stock (no extensions)' }])
+  })
+})
+
+describe('footer badges through the profile seam (review fix)', () => {
+  it('appends the profile badges to the left group and leaves the core footer bare', () => {
+    const profile = {
+      id: 'probe',
+      chrome: { footerBadges: () => [{ text: ' · plan', color: 'warn' as const }, { text: ' · 2 jobs', dim: true }] },
+    } as unknown as ProfileExtension
+    const hint = { text: '? for shortcuts', flash: false }
+    const withBadges = footerLine(stateWith(), p, 120, hint, 0, profile)
+    const badgesText = withBadges.spans.map(span => span.text).join('')
+    expect(badgesText).toContain(' · plan')
+    expect(badgesText).toContain(' · 2 jobs')
+    // Left side: after the core identity spans (badge target, model, effort, repo) and
+    // before the right-hand hint.
+    expect(badgesText.indexOf(' · plan')).toBeGreaterThan(badgesText.indexOf('local-model'))
+    expect(badgesText.indexOf(' · plan')).toBeLessThan(badgesText.indexOf('? for shortcuts'))
+    expect(withBadges.spans.find(span => span.text === ' · plan')).toMatchObject({ color: 'warn' })
+
+    // No profile (or one without the hook): the core footer carries no badge of its own.
+    const bare = footerLine(stateWith(), p, 120, hint, 0).spans.map(span => span.text).join('')
+    expect(bare).not.toContain(' · plan')
+    const plainProfile = footerLine(stateWith(), p, 120, hint, 0, { id: 'plain' } as unknown as ProfileExtension)
+      .spans.map(span => span.text).join('')
+    expect(plainProfile).toBe(bare)
+
+    // Badges count toward the left group's width, so a narrow footer clips instead of overflowing.
+    const narrow = footerLine(stateWith(), p, 40, hint, 0, profile).spans.map(span => span.text).join('')
+    for (const line of narrow.split('\n')) expect([...line].length).toBeLessThanOrEqual(40)
   })
 })

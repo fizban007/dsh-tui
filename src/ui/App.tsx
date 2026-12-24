@@ -695,7 +695,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
     : { text: '? for shortcuts', flash: false }
-  const footerView = [footerLine(state, palette, width, hint)]
+  const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
 
   const inputView: RenderedLine[] = (() => {
     const placeholder = busy
@@ -1022,9 +1022,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (key.escape && !key.ctrl && !key.meta) {
       void (async () => {
         // The profile may consume Esc for its own work (Flare cancels a running `/btw`
-        // and leaves the main turn alone); otherwise Esc stops the turn or clears input.
-        if (profile?.onEscape !== undefined && await profile.onEscape(state, controller)) {
-          showFlash('cancelled', 2)
+        // and leaves the main turn alone): an object result means consumed, even `{}`,
+        // so it never falls through to stopping the turn or clearing the input.
+        const escaped = await profile?.onEscape?.(state, controller)
+        if (escaped !== undefined) {
+          if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
         if (busy) { void controller.cancel(); return }
@@ -1034,8 +1036,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
     if (key.ctrl && chunk === 'c') {
       void (async () => {
-        if (profile?.onEscape !== undefined && await profile.onEscape(state, controller)) {
-          showFlash('cancelled', 2)
+        // Same contract as Esc: a consumed key never falls through to stopping the turn
+        // or quitting the TUI.
+        const escaped = await profile?.onEscape?.(state, controller)
+        if (escaped !== undefined) {
+          if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
         if (busy) { void controller.cancel(); return }
