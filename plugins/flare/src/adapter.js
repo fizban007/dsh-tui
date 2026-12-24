@@ -362,23 +362,30 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   /**
-   * Mint a root continuation for a session that has no assistant turn yet (a fresh
-   * session's `/btw`). It is the same record the first real trunk turn would create —
-   * the whole composed system prompt as the prefill prefix plus the declared wire tool
-   * catalog, under the session's `cache_salt` — so the trunk's own root mint reuses the
-   * prefix cache and no session state is disturbed. The caller owns the id and must
-   * retire it when its fork ends.
+   * Mint a temporary continuation for a `/btw` side question when the session has no
+   * Flare assistant continuation to fork from (a fresh session, an in-flight first turn,
+   * or a session resumed from a non-Flare profile). Leads with the composed trunk system
+   * prompt plus the declared wire tool catalog under the session's `cache_salt`, and
+   * preserves any prior non-system conversation turns in `messages` so resumed non-Flare
+   * sessions and in-flight turns keep their context. When `messages` is empty, this is
+   * the exact root record the first real trunk turn will create, so the trunk reuses the
+   * prefix cache. The caller owns the id and must retire it when its fork ends.
    */
-  async createRootContinuation({ sessionId, systemText, signal, reasoningEffort }) {
+  async createRootContinuation({ sessionId, systemText, messages = [], signal, reasoningEffort }) {
     const capabilities = await this.capabilities(signal);
     const mappedTools = this.fixedCatalog
       ? buildFlareWireTools(capabilities)
       : mapTools([], capabilities);
-    const input = [{
-      role: 'system',
-      content: [{ type: 'text', text: String(systemText ?? '') }],
-      source: { kind: 'system-prompt' },
-    }];
+    const history = Array.isArray(messages) ? messages : [];
+    const tail = history[0]?.role === 'system' ? history.slice(1) : history;
+    const input = [
+      {
+        role: 'system',
+        content: [{ type: 'text', text: String(systemText ?? '') }],
+        source: { kind: 'system-prompt' },
+      },
+      ...tail,
+    ];
     const request = {
       messages: await this.mapMessages(input, true, new Map()),
       tools: mappedTools,

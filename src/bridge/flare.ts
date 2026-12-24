@@ -50,11 +50,14 @@ export async function flareRequest(host: FlareBridgeHost, method: string, params
 /** `flare/allow-session`: grant every flagged Flare worker action in a session for its lifetime. */
 export async function allowSession(host: FlareBridgeHost, params: any): Promise<any> {
   const sessionId = params?.sessionId
-  const agent = await host.agentFor(sessionId)
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new TypeError('sessionId must be a non-empty string')
+  }
   const flare = host.flare()
   if (flare === undefined || typeof flare.allowSession !== 'function') {
     throw new Error('flare/allow-session needs the flare provider in this profile')
   }
+  const agent = await host.agentFor(sessionId)
   flare.allowSession(agent.session.id)
   return {}
 }
@@ -62,14 +65,17 @@ export async function allowSession(host: FlareBridgeHost, params: any): Promise<
 /** `flare/btw`: run a read-only side-question Flare worker forked from the trunk continuation. */
 export async function runBtw(host: FlareBridgeHost, params: any): Promise<any> {
   const sessionId = params?.sessionId
-  const agent = await host.agentFor(sessionId)
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new TypeError('sessionId must be a non-empty string')
+  }
   const question = typeof params?.question === 'string' ? params.question.trim() : ''
   if (question.length === 0) throw new TypeError('flare/btw requires a non-empty question')
-  const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`
   const flare = host.flare()
   if (flare === undefined || typeof flare.runBtw !== 'function') {
     throw new Error('flare/btw needs the flare provider and flare-agent in this profile')
   }
+  const agent = await host.agentFor(sessionId)
+  const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`
   const result = await flare.runBtw({ agent, question, callId })
   return { output: typeof result?.output === 'string' ? result.output : '' }
 }

@@ -93,6 +93,22 @@ function lastAssistantContinuation(session) {
   return undefined;
 }
 
+/**
+ * Tool calls on the very last message when it is an assistant turn with no following tool
+ * results yet (e.g. a resumed non-Flare session interrupted mid-tool-call).
+ */
+function trailingToolCalls(messages) {
+  const last = Array.isArray(messages) ? messages[messages.length - 1] : undefined;
+  if (last?.role !== 'assistant' || !Array.isArray(last.content)) return [];
+  return last.content
+    .filter(block => block.type === 'tool-call' && typeof block.id === 'string')
+    .map(block => ({
+      id: block.id,
+      name: block.name,
+      arguments: block.arguments,
+    }));
+}
+
 function parseAssignment(kind, args) {
   const key = kind === 'modify' ? 'task' : 'question';
   const value = typeof args?.[key] === 'string' ? args[key].trim() : '';
@@ -462,12 +478,17 @@ export function apply(ctx, config) {
       try {
         const capabilities = await flareService.adapter.capabilities(runSignal);
         let parentContinuationId = anchor === undefined ? undefined : anchor.continuationId;
+        let allTurnCalls = anchor === undefined ? [] : anchor.calls;
         if (parentContinuationId === undefined) {
-          // Fresh session: mint the trunk-equivalent root for this side question alone,
-          // and pin it so nothing retires it while the worker forks from it.
+          // Fresh session, in-flight first turn, or cross-profile resume without a Flare
+          // continuation: mint a temporary continuation from the trunk system prompt plus
+          // any existing derived messages, and pin it until the worker finishes.
+          const history = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+          allTurnCalls = trailingToolCalls(history);
           const rootId = await flareService.adapter.createRootContinuation({
             sessionId: session.id,
             systemText: trunkSystemPrompt(session),
+            messages: history,
             signal: runSignal,
             reasoningEffort: model?.reasoningEffort,
           });
@@ -495,8 +516,7 @@ export function apply(ctx, config) {
           service: flareService,
           kind: 'btw',
           assignment: clean,
-          // A root minted for a fresh session has no main-thread tool calls to close.
-          allTurnCalls: anchor === undefined ? [] : anchor.calls,
+          allTurnCalls,
           parentContinuationId,
           activeCallId: callId,
           repoRoot,

@@ -872,6 +872,85 @@ test('/btw in a fresh session mints and retires its own root continuation', asyn
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('/btw on a non-Flare resumed session forwards derived history and closes trailing tool calls', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-resumed-'));
+  const starts = [];
+  const roots = [];
+  const retired = [];
+  const client = {
+    async *sessionTurn(start) {
+      starts.push(start);
+      const finishArgs = JSON.stringify({ success: true, summary: 'resumed side answer', pins: [] });
+      yield {
+        tool_call_delta: {
+          call_index: 0, id: 'call-finish', name: 'finish',
+          arguments_delta: finishArgs, completed: true, arguments_json: finishArgs,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: 'btw-cont' }, finish_reason: 'tool_calls', prompt_tokens: 5, reused_tokens: 0, output_tokens: 2 } };
+    },
+    async deleteContinuation() {},
+  };
+  const flareService = {
+    client,
+    adapter: {
+      fixedCatalog: true,
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+      async createRootContinuation(request) {
+        roots.push(request);
+        return 'root-resumed';
+      },
+      retireContinuation(id) { retired.push(id); },
+    },
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'flare') return flareService;
+      if (name === 'workingDirectory') return { get: () => repo };
+      return undefined;
+    },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on() {},
+  };
+  applyAgent(ctx, {
+    systemPrompt: 'TRUNK PROMPT',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'check foo.ts' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'non-flare-call-1', name: 'bash', arguments: '{"command":"ls"}' }],
+      source: { kind: 'model' },
+    },
+  ];
+  const session = { id: 'sess-resumed', header: { cwd: repo }, deriveMessages: () => history };
+  const agent = { session, model: { current: () => ({ reasoningEffort: undefined }) } };
+  const result = await flareService.runBtw({
+    agent, question: 'what file were we checking?', callId: 'btw-resumed', signal: new AbortController().signal,
+  });
+  assert.match(result.output, /resumed side answer/);
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].messages, history);
+  // The trailing unclosed tool call is closed with the /btw side-question placeholder before the question.
+  const first = starts[0];
+  assert.equal(first.parent_continuation_id, 'root-resumed');
+  assert.equal(first.delta_messages.length, 2);
+  assert.equal(first.delta_messages[0].role, 'ROLE_TOOL');
+  assert.equal(first.delta_messages[0].parts[0].tool_result.id, 'non-flare-call-1');
+  assert.match(first.delta_messages[0].parts[0].tool_result.content, /SIDE QUESTION \(\/btw\)/);
+  assert.match(first.delta_messages[1].parts[0].text, /what file were we checking\?/);
+  assert.deepEqual(retired, ['root-resumed']);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('/btw without the fixed flare catalog still needs a trunk continuation', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-no-root-'));
   const flareService = {

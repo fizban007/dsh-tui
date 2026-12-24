@@ -162,6 +162,42 @@ test('createRootContinuation mints the trunk-equivalent root for a fresh session
   adapter.close();
 });
 
+test('createRootContinuation preserves prior conversation turns and replaces a leading foreign system message', async () => {
+  const adapter = new FlareAdapter(fakeContext, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 120000,
+    catalog: 'flare',
+  });
+  const requests = [];
+  adapter.client.getCapabilities = async () => ({ strict_tools: true, speculative_grammar_delivery: true, supports_vision: false });
+  adapter.client.createContinuation = async (request) => {
+    requests.push(request);
+    return { continuation_id: 'root-resumed' };
+  };
+  const id = await adapter.createRootContinuation({
+    sessionId: 'sess-resumed',
+    systemText: 'FLARE TRUNK PROMPT',
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'OLD NON-FLARE PROMPT' }] },
+      { role: 'user', content: [{ type: 'text', text: 'we discussed port 4321' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'yes, port 4321' }] },
+    ],
+  });
+  assert.equal(id, 'root-resumed');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(
+    requests[0].messages.map(m => [m.role, m.parts[0].text]),
+    [
+      ['ROLE_SYSTEM', 'FLARE TRUNK PROMPT'],
+      ['ROLE_USER', 'we discussed port 4321'],
+      ['ROLE_ASSISTANT', 'yes, port 4321'],
+    ],
+  );
+  adapter.close();
+});
+
 test('capability refreshes notify observers once per fresh read', async () => {
   const adapter = new FlareAdapter(fakeContext, {
     provider: 'flare',

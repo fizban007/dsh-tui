@@ -50,14 +50,33 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
     await expect(flareRequest(host({}), 'flare/unknown', {})).rejects.toThrow('unhandled flare method flare/unknown')
   })
 
-  it('requires a live session before it looks at the provider', async () => {
-    // The bridge's session lookup runs first, so a bad id is a session error, not a Flare one.
+  it('validates sessionId, question, and provider before provisioning or looking up a session', async () => {
+    // Bad ids fail first, even when no Flare provider is mounted.
     await expect(flareRequest(host(undefined), 'flare/allow-session', { sessionId: '' }))
       .rejects.toThrow('sessionId must be a non-empty string')
-    await expect(flareRequest(host(undefined), 'flare/allow-session', { sessionId: 'nope' }))
+    await expect(flareRequest(host(undefined), 'flare/btw', { sessionId: '', question: 'x' }))
+      .rejects.toThrow('sessionId must be a non-empty string')
+    // On a non-lazy host with a Flare provider, a missing session still surfaces `unknown session`.
+    const withFlare = host({ allowSession: () => {}, runBtw: async () => ({ output: '' }) })
+    await expect(flareRequest(withFlare, 'flare/allow-session', { sessionId: 'nope' }))
       .rejects.toThrow('unknown session nope')
-    await expect(flareRequest(host(undefined), 'flare/btw', { sessionId: 'nope', question: 'x' }))
+    await expect(flareRequest(withFlare, 'flare/btw', { sessionId: 'nope', question: 'x' }))
       .rejects.toThrow('unknown session nope')
+  })
+
+  it('does not lazily provision a session on invalid questions or non-Flare profiles', async () => {
+    const noFlare = lazyHost(undefined)
+    await expect(flareRequest(noFlare, 'flare/allow-session', { sessionId: 'no-flare-1' }))
+      .rejects.toThrow('flare/allow-session needs the flare provider in this profile')
+    await expect(flareRequest(noFlare, 'flare/btw', { sessionId: 'no-flare-2', question: 'why?' }))
+      .rejects.toThrow('flare/btw needs the flare provider and flare-agent in this profile')
+    expect(noFlare.hasSession('no-flare-1')).toBe(false)
+    expect(noFlare.hasSession('no-flare-2')).toBe(false)
+
+    const withFlare = lazyHost({ runBtw: vi.fn(async () => ({ output: 'ok' })) })
+    await expect(flareRequest(withFlare, 'flare/btw', { sessionId: 'empty-q', question: '   ' }))
+      .rejects.toThrow('flare/btw requires a non-empty question')
+    expect(withFlare.hasSession('empty-q')).toBe(false)
   })
 
   it('awaits a lazily provisioned session so a fresh idle session can /btw and /allow', async () => {
