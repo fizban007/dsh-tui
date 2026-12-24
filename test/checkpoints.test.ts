@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -16,6 +16,7 @@ import {
   restoreGitTree,
   saveCheckpoint,
   saveRewindState,
+  snapshotWorkingTree,
 } from '../src/state/checkpoints.js'
 
 const previousUmask = process.umask(0o022)
@@ -420,5 +421,60 @@ describe('restoring a checkpoint tree', () => {
     expect((await restoreGitTree(repo, 'not-a-tree')).ok).toBe(false)
     // The repository is untouched by a failed restore.
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+})
+
+describe('repository-configured commands (audit S11)', () => {
+  /** A script that drops a marker file, then passes stdin through (a filter). */
+  function markerScript(path: string, marker: string, passthrough: boolean): void {
+    const body = `#!/bin/sh\ntouch "${marker}"\n${passthrough ? 'cat\n' : ''}`
+    writeFileSync(path, body, { encoding: 'utf8', mode: 0o755 })
+    chmodSync(path, 0o755)
+  }
+
+  it('never runs the repository fsmonitor hook or configured filters', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-checkpoint-markers-')
+    const fsmonitor = join(repo, 'fsmonitor.sh')
+    const clean = join(repo, 'clean.sh')
+    const smudge = join(repo, 'smudge.sh')
+    markerScript(fsmonitor, join(markers, 'fsmonitor'), false)
+    markerScript(clean, join(markers, 'clean'), true)
+    markerScript(smudge, join(markers, 'smudge'), true)
+
+    // A file that a configured filter would run on, committed before the filter exists.
+    writeFileSync(join(repo, '.gitattributes'), 'filtered.txt filter=marker\n', 'utf8')
+    writeFileSync(join(repo, 'filtered.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+
+    // The "agent" writes the repository config and attributes the snapshot honours.
+    git(repo, 'config', 'core.fsmonitor', fsmonitor)
+    git(repo, 'config', 'filter.marker.clean', clean)
+    git(repo, 'config', 'filter.marker.smudge', smudge)
+    writeFileSync(join(repo, 'filtered.txt'), 'two\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'filtered')
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+    expect(seen()).toEqual([])
+
+    // Capture: `git add -A` would run the fsmonitor hook and the clean filter.
+    writeFileSync(join(repo, 'filtered.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(seen()).toEqual([])
+
+    // A later turn, then a restore: `checkout-index` would run the smudge filter.
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(seen()).toEqual([])
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(seen()).toEqual([])
+    // The restore itself still did its job.
+    expect(readFileSync(join(repo, 'filtered.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
   })
 })

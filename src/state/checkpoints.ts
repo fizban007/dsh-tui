@@ -31,6 +31,13 @@ import { dirname, join, relative, resolve } from 'node:path'
  * later turn created except those the target's own `.gitignore` ignores (asked of
  * `git check-ignore` after the target's ignore files are checked out).
  *
+ * Neither half runs a repository-configured command: every git call passes
+ * `-c core.fsmonitor=false` and nulls each configured `filter.<driver>` that
+ * `git config --get-regexp '^filter\.'` reports (`clean`, `smudge`, `process`,
+ * `required=false`), and the git environment drops `GIT_CONFIG*` and
+ * `GIT_ALTERNATE_OBJECT_DIRECTORIES` — so a repository config or `.gitattributes`
+ * the agent wrote cannot run a hook or filter on every snapshot with no approval.
+ *
  * Everything here is best-effort: a directory that is not a git work tree, a
  * missing `git`, an unwritable state directory or a corrupt store file yield a
  * result object instead of throwing, because a turn must never fail over a
@@ -46,7 +53,16 @@ export const MAX_CHECKPOINTS_PER_SESSION = 50
 /** How long one `git` invocation may take before the capture is abandoned. */
 const GIT_TIMEOUT_MS = 15_000
 /** Environment variables that would point `git` at a different repository or index. */
-const GIT_ENV_KEYS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']
+const GIT_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+]
+/** Environment variable prefixes that inject git configuration (`GIT_CONFIG_PARAMETERS`, …). */
+const GIT_ENV_PREFIXES = ['GIT_CONFIG']
 
 /** One turn boundary: the tree the repository had when turn `turn` finished. */
 export interface TurnCheckpoint {
@@ -110,28 +126,57 @@ export function checkpointsPath(sessionId: string, env: NodeJS.ProcessEnv = proc
   return join(checkpointsDir(env), `${safe}.json`)
 }
 
-/** A clean environment for `git`: no inherited repository or index, plus our index. */
+/** A clean environment for `git`: no inherited repository, index or config injection. */
 function gitEnv(indexPath: string | undefined): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
   for (const key of GIT_ENV_KEYS) delete env[key]
+  for (const key of Object.keys(env)) {
+    if (GIT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) delete env[key]
+  }
   if (indexPath !== undefined) env.GIT_INDEX_FILE = indexPath
   return env
 }
 
-function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    try {
-      execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-        if (error !== null) {
-          resolve(undefined)
-          return
-        }
-        resolve(String(stdout).trim())
-      })
-    } catch {
-      resolve(undefined)
-    }
-  })
+/**
+ * Config arguments that stop repository configuration from running a command.
+ *
+ * `git add -A` and `git checkout-index` honour `.gitattributes` filters, and
+ * `core.fsmonitor` runs a hook on worktree operations — so a repository whose
+ * `.git/config` (or `.gitattributes`) the agent can write would run its own
+ * command on every snapshot and restore, with no approval prompt. Every git call
+ * here passes `-c core.fsmonitor=false` and nulls every configured
+ * `filter.<driver>` (`clean`, `smudge`, `process`, `required=false`).
+ */
+async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const args: string[] = ['-c', 'core.fsmonitor=false']
+  // `--get-regexp` exits 1 when nothing matches, which is the common case.
+  const listed = await rawGitChecked(['config', '--get-regexp', '--name-only', '^filter\\.'], cwd, env)
+  if (!listed.ok) return args
+  const drivers = new Set<string>()
+  for (const line of listed.stdout.split('\n')) {
+    const match = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(line.trim())
+    if (match?.[1] !== undefined && match[1].length > 0) drivers.add(match[1])
+  }
+  for (const driver of [...drivers].sort()) {
+    args.push(
+      '-c', `filter.${driver}.clean=`,
+      '-c', `filter.${driver}.smudge=`,
+      '-c', `filter.${driver}.process=`,
+      '-c', `filter.${driver}.required=false`,
+    )
+  }
+  return args
+}
+
+/** Run a git command with {@link gitNeutralisers} prepended to its arguments. */
+async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRun> {
+  return await rawGitChecked([...await gitNeutralisers(cwd, env), ...args], cwd, env)
+}
+
+/** Stdout of a neutralised git command (trimmed), or `undefined` when it failed. */
+async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const result = await gitChecked(args, cwd, env)
+  return result.ok ? result.stdout.trim() : undefined
 }
 
 /**
@@ -141,7 +186,7 @@ function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<st
  */
 export async function isGitWorkTree(cwd: string): Promise<boolean> {
   if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
+  const inside = await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined))
   return inside === 'true'
 }
 
@@ -156,7 +201,7 @@ export async function isGitWorkTree(cwd: string): Promise<boolean> {
  */
 export async function gitRepoRoot(cwd: string): Promise<string | undefined> {
   if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-  const result = await runGitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined))
+  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined))
   if (!result.ok) return undefined
   const root = result.stdout.trim()
   return root.length > 0 ? resolve(root) : undefined
@@ -189,9 +234,9 @@ export async function snapshotWorkingTree(cwd: string): Promise<SnapshotResult> 
   }
   try {
     const env = gitEnv(join(dir, 'index'))
-    const added = await runGitChecked(['add', '-A'], root, env)
+    const added = await gitChecked(['add', '-A'], root, env)
     if (!added.ok) return { ok: false, error: `git add -A: ${added.stderr.trim() || 'failed'}` }
-    const wrote = await runGitChecked(['write-tree'], root, env)
+    const wrote = await gitChecked(['write-tree'], root, env)
     if (!wrote.ok) return { ok: false, error: `git write-tree: ${wrote.stderr.trim() || 'failed'}` }
     const tree = wrote.stdout.trim()
     return isTreeId(tree) ? { ok: true, tree } : { ok: false, error: `git write-tree returned ${tree || 'nothing'}` }
@@ -406,21 +451,26 @@ interface GitRun {
   stderr: string
 }
 
-/** Like {@link runGit}, but keeps stdout verbatim and reports why it failed. */
-function runGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRun> {
+/**
+ * Run `git` as given (no neutralising config args), keeping stdout verbatim, the
+ * exit code and why it failed. Callers that touch the worktree go through
+ * {@link gitChecked} instead, so repository config cannot run a command.
+ */
+function rawGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRunCode> {
   return new Promise((resolve) => {
     try {
       execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
         const out = String(stdout ?? '')
         const err = String(stderr ?? '')
         if (error !== null) {
-          resolve({ ok: false, stdout: out, stderr: err.length > 0 ? err : error.message })
+          const code = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : null
+          resolve({ ok: false, code, stdout: out, stderr: err.length > 0 ? err : error.message })
           return
         }
-        resolve({ ok: true, stdout: out, stderr: err })
+        resolve({ ok: true, code: 0, stdout: out, stderr: err })
       })
     } catch (error) {
-      resolve({ ok: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
+      resolve({ ok: false, code: null, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
     }
   })
 }
@@ -439,7 +489,7 @@ function isTreeId(value: unknown): value is string {
 export async function gitTreePaths(cwd: string, tree: string): Promise<string[] | undefined> {
   if (typeof cwd !== 'string' || cwd.length === 0 || !isTreeId(tree)) return undefined
   const root = (await gitRepoRoot(cwd)) ?? cwd
-  const result = await runGitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, gitEnv(undefined))
+  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, gitEnv(undefined))
   if (!result.ok) return undefined
   return result.stdout.split('\0').filter(entry => entry.length > 0)
 }
@@ -493,7 +543,13 @@ function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, in
  */
 async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promise<Set<string> | undefined> {
   if (relPaths.length === 0) return new Set<string>()
-  const run = await runGitWithInput(['check-ignore', '-z', '--stdin'], root, gitEnv(undefined), `${relPaths.join('\0')}\0`)
+  const env = gitEnv(undefined)
+  const run = await runGitWithInput(
+    [...await gitNeutralisers(root, env), 'check-ignore', '-z', '--stdin'],
+    root,
+    env,
+    `${relPaths.join('\0')}\0`,
+  )
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
   if (run.code !== 0 && run.code !== 1) return undefined
   const ignored = new Set<string>()
@@ -555,9 +611,9 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   }
   try {
     const env = gitEnv(join(dir, 'index'))
-    const read = await runGitChecked(['read-tree', tree], root, env)
+    const read = await gitChecked(['read-tree', tree], root, env)
     if (!read.ok) return fail(`git read-tree ${tree}: ${read.stderr.trim() || 'failed'}`)
-    const checkout = await runGitChecked(['checkout-index', '-a', '-f'], root, env)
+    const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
     if (!checkout.ok) return fail(`git checkout-index: ${checkout.stderr.trim() || 'failed'}`)
   } finally {
     try {
