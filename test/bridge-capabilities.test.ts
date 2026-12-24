@@ -26,6 +26,17 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   permissionPresets: ['permission/catalog'],
   agentPresets: ['preset/list', 'preset/select'],
   flare: ['flare/allow-session', 'flare/btw', 'flare/btw-cancel'],
+  // The subagent runner gates a notification channel, not a verb.
+  subagents: [],
+}
+
+/** Notification channels each optional service adds (the always-on stream is implicit). */
+const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> = {
+  sessionData: [],
+  permissionPresets: [],
+  agentPresets: [],
+  flare: ['dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
+  subagents: ['dsh-tui/subagent-progress'],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -59,6 +70,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       permissionPresets: false,
       agentPresets: false,
       flare: false,
+      subagents: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -87,9 +99,26 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       permissionPresets: true,
       agentPresets: true,
       flare: true,
+      subagents: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
     expect(advertisedMethods(all)).toHaveLength(15)
+  })
+
+  it('each optional service unlocks exactly its own notification channels', () => {
+    for (const service of SERVICES) {
+      const notifications = advertisedNotifications({ [service]: true })
+      for (const channel of SERVICE_NOTIFICATIONS[service]) {
+        expect(notifications, `${service} adds ${channel}`).toContain(channel)
+      }
+      for (const other of SERVICES) {
+        if (other === service) continue
+        for (const channel of SERVICE_NOTIFICATIONS[other]) {
+          expect(notifications, `${service} must not add ${channel}`).not.toContain(channel)
+        }
+      }
+      expect(notifications.filter(channel => channel !== 'dsh-tui/stream')).toEqual(SERVICE_NOTIFICATIONS[service])
+    }
   })
 
   it('advertises session/fork in its usual place when the profile mounts sessionData', () => {
@@ -107,20 +136,27 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     ])
   })
 
-  it('advertises only dsh-tui/stream unless the Flare provider is mounted', () => {
-    // The Flare progress streams exist only with `dsh-flare`; nothing else adds them.
+  it('advertises only dsh-tui/stream unless a profile service that emits a stream is mounted', () => {
+    // The Flare progress streams exist only with `dsh-flare`, the subagent stream
+    // only with the `subagents` service; nothing else adds either.
     expect(advertisedNotifications()).toEqual(['dsh-tui/stream'])
     expect(advertisedNotifications({})).toEqual(['dsh-tui/stream'])
     expect(advertisedNotifications({ sessionData: true, permissionPresets: true, agentPresets: true }))
       .toEqual(['dsh-tui/stream'])
-    expect(advertisedNotifications({ flare: false })).toEqual(['dsh-tui/stream'])
-    // With the provider: all three, in declaration order.
-    expect(advertisedNotifications({ flare: true })).toEqual([...NOTIFICATIONS])
+    expect(advertisedNotifications({ flare: false, subagents: false })).toEqual(['dsh-tui/stream'])
+    // With the Flare provider: its two streams, in declaration order.
     expect(advertisedNotifications({ flare: true })).toEqual([
       'dsh-tui/stream',
       'dsh-tui/worker-progress',
       'dsh-tui/trunk-progress',
     ])
+    // With the subagent runner (a DSH-base profile): only the subagent stream.
+    expect(advertisedNotifications({ subagents: true })).toEqual([
+      'dsh-tui/stream',
+      'dsh-tui/subagent-progress',
+    ])
+    // Both mounted: every channel, in declaration order.
+    expect(advertisedNotifications({ flare: true, subagents: true })).toEqual([...NOTIFICATIONS])
   })
 
   it('bridgeCapabilities carries the version and the profile-gated methods and notifications', () => {
@@ -134,20 +170,38 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       methods: advertisedMethods({ sessionData: true }),
       notifications: ['dsh-tui/stream'],
     })
-    // A plain DSH profile (all four services off): core verbs only, stream only.
-    expect(bridgeCapabilities({ sessionData: false, permissionPresets: false, agentPresets: false, flare: false }))
-      .toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
-    // A Flare profile (everything mounted): all verbs, all three streams.
+    // A plain DSH profile (all services off): core verbs only, stream only.
+    expect(bridgeCapabilities({
+      sessionData: false, permissionPresets: false, agentPresets: false, flare: false, subagents: false,
+    })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
+    // A Flare profile (everything the Flare provider needs, no subagent runner): all
+    // verbs, and only its own two streams.
     const flareProfile = bridgeCapabilities({
       sessionData: true,
       permissionPresets: true,
       agentPresets: true,
       flare: true,
+      subagents: false,
     })
     expect(flareProfile).toEqual({
       version: PROTOCOL_VERSION,
       methods: ALL_METHODS,
-      notifications: [...NOTIFICATIONS],
+      notifications: ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
     })
+    // A DSH-base profile (`dsh-base` + `custom-web` + `subagents`): the core verbs,
+    // session/fork and the subagent stream.
+    const dstProfile = bridgeCapabilities({
+      sessionData: true,
+      permissionPresets: true,
+      agentPresets: true,
+      flare: false,
+      subagents: true,
+    })
+    expect(dstProfile).toEqual({
+      version: PROTOCOL_VERSION,
+      methods: advertisedMethods({ sessionData: true, permissionPresets: true, agentPresets: true }),
+      notifications: ['dsh-tui/stream', 'dsh-tui/subagent-progress'],
+    })
+    expect(dstProfile.methods).not.toContain('flare/btw')
   })
 })

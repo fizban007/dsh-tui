@@ -19,17 +19,24 @@
  * The same honesty applies to the Flare provider's surface: the `flare/*` verbs and
  * the two Flare-only notification channels exist only when the profile mounts
  * `dsh-flare`, so a plain DSH profile advertises neither the commands nor the
- * streams it would never emit.
+ * streams it would never emit. It applies the other way round to the subagent stream:
+ * `dsh-tui/subagent-progress` relays the `subagents` service's lifecycle, which a
+ * DSH-base profile mounts and a Flare profile does not.
  */
 
 /** Protocol version advertised under `capabilities.dshTui.version`. */
 export const PROTOCOL_VERSION = 1
 
 /** Every notification channel the bridge can emit (a subset is advertised per profile). */
-export const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
+export const NOTIFICATIONS = [
+  'dsh-tui/stream',
+  'dsh-tui/worker-progress',
+  'dsh-tui/trunk-progress',
+  'dsh-tui/subagent-progress',
+] as const
 
 /** Optional profile services an advertised verb or channel can depend on. */
-export type BridgeServiceName = 'sessionData' | 'permissionPresets' | 'agentPresets' | 'flare'
+export type BridgeServiceName = 'sessionData' | 'permissionPresets' | 'agentPresets' | 'flare' | 'subagents'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -41,6 +48,8 @@ export interface BridgeServiceAvailability {
   agentPresets?: boolean
   /** The profile mounts the Flare provider (`dsh-flare` provides the `flare` service). */
   flare?: boolean
+  /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
+  subagents?: boolean
 }
 
 /** One advertised entry and the service it needs (if any). */
@@ -83,13 +92,15 @@ interface NotificationEntry extends GatedEntry {
 
 /**
  * The notification channels the bridge can emit. `dsh-tui/stream` rides the
- * `llm/stream` waterfall and is always wired; the other two relay the Flare
- * provider's own progress, so they exist only when that provider is mounted.
+ * `llm/stream` waterfall and is always wired; the two Flare streams relay that
+ * provider's own progress, so they exist only when it is mounted; the subagent stream
+ * relays the `subagents` service's lifecycle, so it exists only where that is.
  */
 const NOTIFICATION_ENTRIES: readonly NotificationEntry[] = [
   { channel: 'dsh-tui/stream' },
   { channel: 'dsh-tui/worker-progress', needs: 'flare' },
   { channel: 'dsh-tui/trunk-progress', needs: 'flare' },
+  { channel: 'dsh-tui/subagent-progress', needs: 'subagents' },
 ]
 
 /** The `dshTui` capabilities block the bridge returns from `initialize`. */

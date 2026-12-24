@@ -13,6 +13,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
+import { subscribeSubagentProgress } from './dst.js'
 import { flareRequest, isFlareMethod, subscribeTrunkProgress, subscribeWorkerProgress, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
@@ -130,6 +131,9 @@ class BridgeServer extends BaseServer {
       // The Flare provider service (`dsh-flare`): its `flare/*` verbs and the two
       // Flare-only notification streams exist only when it is mounted.
       flare: flare !== undefined,
+      // The subagent runner (`@deepseek-ai/dsh-subagent`): its lifecycle and child-session
+      // activity are relayed on `dsh-tui/subagent-progress` only when it is mounted.
+      subagents: serviceOf(this.ctxRef, 'subagents') !== undefined,
     }
   }
 
@@ -494,6 +498,17 @@ export function apply(ctx: any, config: any = {}): void {
       try { transport.notify('dsh-tui/trunk-progress', event) } catch { /* transport closed */ }
     })
     ctx.effect(() => stopTrunkProgress, 'dsh-tui.trunk-progress')
+  }
+
+  // The subagent runner exists only on a profile that mounts it (`@deepseek-ai/dsh-subagent`):
+  // its child lifecycle and child-session activity are relayed for the DST lane view, and
+  // `./capabilities.ts` advertises the channel only for such a profile.
+  if (serviceOf(ctx, 'subagents') !== undefined) {
+    const stopSubagentProgress = subscribeSubagentProgress(ctx, (event) => {
+      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
+      try { transport.notify('dsh-tui/subagent-progress', event) } catch { /* transport closed */ }
+    })
+    ctx.effect(() => stopSubagentProgress, 'dsh-tui.subagent-progress')
   }
 
   ctx.effect(() => {
