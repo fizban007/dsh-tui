@@ -146,16 +146,24 @@ describe('code block framing (Wave 2)', () => {
     const body = plain[1]?.spans.filter(span => span.text.includes('plain')) ?? []
     expect(body.length).toBeGreaterThan(0)
     expect(body.every(span => span.color === 'code')).toBe(true)
-    // A typed fence is not a plaintext block: its body keeps the terminal's default colour.
+    // A typed fence is highlighted by palette role: keywords accent, numbers num, and
+    // plain identifiers left in the terminal's default colour.
     const typed = markdownLines('```ts\nlet a = 1\n```', 30)
     expect(textOf(typed)[0]).toBe(`┌─ ts ${'─'.repeat(30 - 6)}`)
-    const typedBody = typed[1]?.spans.filter(span => span.text.includes('let')) ?? []
-    expect(typedBody.every(span => span.color === undefined)).toBe(true)
+    const typedBody = typed[1]?.spans.slice(1) ?? []
+    expect(typedBody.find(span => span.text.includes('let'))?.color).toBe('accent')
+    expect(typedBody.find(span => span.text.includes('1'))?.color).toBe('num')
+    const identifier = typedBody.find(span => span.text.includes('a'))
+    expect(identifier?.color).toBeUndefined()
+    // An unknown language is never mis-highlighted: its body keeps the default colour.
+    const unknown = markdownLines('```unknownlang\nlet a = 1\n```', 30)
+    expect(unknown[1]?.spans.slice(1).every(span => span.color === undefined)).toBe(true)
     // `text` is a plaintext fence too.
     const textFence = markdownLines('```text\nbody\n```', 30)
     expect(textFence[1]?.spans.filter(span => span.text.includes('body')).every(span => span.color === 'code')).toBe(true)
     expectRowsFit(plain, 30)
     expectRowsFit(typed, 30)
+    expectRowsFit(unknown, 30)
   })
 
   it('wraps long code rows behind the rail, keeping softWrap and decor', () => {

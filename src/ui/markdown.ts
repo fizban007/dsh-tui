@@ -17,6 +17,7 @@
  * `` `x | y` `` must stay in its cell).
  */
 import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
+import { highlightCodeBlock } from './highlight.js'
 import {
   cellWidth, fitText, mergeSpans, plain, wrapParagraphs, type RenderedLine, type Span,
 } from './lines.js'
@@ -101,8 +102,12 @@ function lexBlocks(source: string): readonly Token[] {
   return tokens
 }
 
-/** Characters that can start a markdown construct; anything else is a plain paragraph. */
-const MARKDOWN_TRIGGER = /[#*`|[>\-_~$\\&]/
+/**
+ * Characters that can start a markdown construct; anything else is a plain paragraph.
+ * `+` (bullet lists), `:`/`<` (autolinks, `<https://…>`) and `=` (`===` setext headings)
+ * are included: prose that carries them must reach the lexer.
+ */
+const MARKDOWN_TRIGGER = /[#*`|[>\-_~$\\&<+:=]/
 
 /**
  * Whether a source cannot contain markdown: no syntax characters, no blank line, no numbered
@@ -567,37 +572,32 @@ function codeFrameHeader(lang: string, width: number): RenderedLine[] {
   return [{ spans: [{ text, color: 'rule', dim: true }], decor: cellWidth(text) }]
 }
 
-/** Fence languages whose body is plain text (coloured `code`) rather than a typed language. */
-const PLAIN_FENCE_LANGS = new Set(['', 'text', 'default', 'plaintext'])
-
 /**
- * The spans of one code-block line: the seam a syntax highlighter plugs into (a typed fence
- * keeps the terminal's default colour; a plaintext one is painted `code`). Nothing here
- * touches the frame or the rail.
+ * Fenced and indented code blocks behind the open-right frame (plain wrap below 16 cells).
+ * The body spans come from `highlightCodeBlock` (keywords, strings, numbers, comments by
+ * palette role; plaintext fences stay `code`, unknown languages keep the default colour),
+ * while the frame and the rail stay ours — the rail is decoration (`decor: 2`), so a
+ * drag-copy over the block still yields pure code.
  */
-function codeLineSpans(line: string, plainCode: boolean): Span[] {
-  return [{ text: line, ...(plainCode ? { color: 'code' } : {}) }]
-}
-
-/** Fenced and indented code blocks behind the open-right frame (plain wrap below 16 cells). */
 function renderCodeBlock(token: Tokens.Code, width: number): RenderedLine[] {
   const lang = (token.lang ?? '').trim()
   const framed = width >= CODE_FRAME_MIN_WIDTH
-  const plainCode = PLAIN_FENCE_LANGS.has(lang.toLowerCase())
+  const highlighted = highlightCodeBlock(token.text, lang)
   const out: RenderedLine[] = []
   if (framed) out.push(...codeFrameHeader(lang, width))
   const body = token.text.length > 0 ? token.text.split('\n') : []
-  for (const raw of body) {
+  for (let index = 0; index < body.length; index += 1) {
+    const raw = body[index] ?? ''
+    const spans = highlighted[index] ?? []
     if (!framed) {
       // Below the frame's minimum width the rail would leave no room for the code itself.
-      out.push(...wrapParagraphs([{ text: raw.length === 0 ? ' ' : raw, ...(plainCode ? { color: 'code' } : {}) }], width))
+      out.push(...wrapParagraphs(spans.length > 0 ? spans : [{ text: ' ' }], width))
       continue
     }
-    // The `│ ` rail is decoration (decor 2): a drag-copy over the block yields pure code,
-    // and an empty line inside the fence still shows the rail.
-    const wrapped = raw.length === 0
+    // An empty line inside the fence still shows the rail; wrapped rows keep `softWrap`.
+    const wrapped = raw.length === 0 || spans.length === 0
       ? [{ spans: [] as Span[] }]
-      : wrapParagraphs(codeLineSpans(raw, plainCode), Math.max(4, width - 2))
+      : wrapParagraphs(spans, Math.max(4, width - 2))
     for (const row of wrapped) {
       out.push({
         spans: mergeSpans([{ text: '│ ', color: 'rule' }, ...row.spans]),

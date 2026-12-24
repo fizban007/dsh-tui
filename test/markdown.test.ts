@@ -340,6 +340,20 @@ describe('plain fast path and the bounded lexer cache', () => {
     expect(markdownLines('just a plain sentence', 40)).toEqual(rows)
   })
 
+  it('sends + bullets, bare autolinks and === setext headings to the parser', () => {
+    // `+` opens a bullet list: the fast path used to leave it literal.
+    expect(textOf(markdownLines('+ item', 40))).toEqual(['- item'])
+    // `:` turns a bare URL into an autolink, without repeating the target as a suffix.
+    const link = markdownLines('see https://example.com now', 60)
+    const linkSpans = link.flatMap(row => row.spans)
+    expect(linkSpans.some(span => span.color === 'accent' && span.text.includes('https://example.com'))).toBe(true)
+    expect(linkSpans.some(span => span.text.includes('(https://example.com)'))).toBe(false)
+    // `=` underlines a setext heading, so the line above it is styled as one.
+    const setext = markdownLines('Title\n===', 40)
+    expect(textOf(setext)).toEqual(['Title'])
+    expect(setext[0]?.spans.every(span => span.bold === true)).toBe(true)
+  })
+
   it('still renders a source larger than the cache ceiling', () => {
     const big = 'x'.repeat(21_000)
     const rows = markdownLines(big, 40)
