@@ -118,3 +118,25 @@ export function hasSdkStartup(rows: DshRow[]): boolean {
 export function hasBridgeRow(rows: DshRow[]): boolean {
   return rows.some(row => !row.disabled && (row.id === 'dsh-tui-bridge' || row.name.includes('dsh-tui-bridge')))
 }
+
+/**
+ * The dsh module that provides each native slash command. A profile that
+ * disables (or never mounts) the row cannot serve the command, so the TUI must
+ * not advertise it (e.g. the flare profile disables plan-mode and command-goal).
+ */
+const NATIVE_COMMAND_MODULES: Record<string, string[]> = {
+  '/compact': ['@deepseek-ai/dsh-command-compact'],
+  '/goal': ['@deepseek-ai/dsh-command-goal'],
+  '/permission': ['@deepseek-ai/dsh-permission-presets'],
+  '/plan': ['@deepseek-ai/dsh-plan-mode'],
+}
+
+/** Native slash commands the composed profile can actually serve. */
+export function availableNativeCommands(rows: DshRow[]): Set<string> {
+  const enabled = new Set(rows.filter(row => !row.disabled).map(row => row.name))
+  const available = new Set<string>()
+  for (const [command, modules] of Object.entries(NATIVE_COMMAND_MODULES)) {
+    if (modules.some(name => enabled.has(name))) available.add(command)
+  }
+  return available
+}

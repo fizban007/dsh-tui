@@ -5,7 +5,11 @@ import type { Item } from '../ui/controller.js'
 
 export const COMPACTION_NOTICE = 'Context compacted · earlier turns summarized for the model'
 
-/** Freehand's resume depth: replay the last 40 turns, note how many earlier ones were left out. */
+/**
+ * Freehand's original resume depth. Kept for callers that want a bounded replay;
+ * a resume now replays the whole persisted log (like flare-code), so the default
+ * `maxTurns` is unbounded and `hiddenTurns` stays 0.
+ */
 export const REPLAY_TURNS = 40
 
 export interface ReplayResult {
@@ -21,7 +25,7 @@ function record(value: unknown): Record<string, any> | undefined {
 
 interface TurnDraft { items: Item[]; startTime?: number }
 
-export function replayEvents(events: unknown[], nextId: () => number, maxTurns: number = REPLAY_TURNS): ReplayResult {
+export function replayEvents(events: unknown[], nextId: () => number, maxTurns: number = Number.POSITIVE_INFINITY): ReplayResult {
   const turns: TurnDraft[] = []
   let current: TurnDraft | undefined
   let explicitTitle: string | undefined

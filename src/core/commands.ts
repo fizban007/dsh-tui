@@ -20,8 +20,8 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     group: 'Session',
     commands: [
       { name: '/new', about: 'start a new session in this directory', group: 'Session', kind: 'local' },
-      { name: '/resume', about: 'resume an earlier session in this directory', group: 'Session', kind: 'local' },
-      { name: '/sessions', about: 'list recent sessions in this directory', group: 'Session', kind: 'local' },
+      { name: '/resume', about: 'resume an earlier session in this directory (opens the picker)', group: 'Session', kind: 'local' },
+      { name: '/sessions', about: 'search and switch sessions in this directory (type to filter)', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
       { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
       { name: '/preset', about: 'agent preset for this session (tools and prompt; fixed after the first turn)', group: 'Session', kind: 'local' },
@@ -82,13 +82,28 @@ export function resolveCommand(name: string): CommandSpec | undefined {
   return COMMANDS.find(command => command.name === resolved)
 }
 
+/**
+ * Whether a command is usable on this profile. Local commands always are; native
+ * ones only when the profile serves their row (`available` undefined means the
+ * profile rows are unknown, so nothing is filtered out).
+ */
+export function commandAvailable(command: CommandSpec, available?: ReadonlySet<string>): boolean {
+  return command.kind !== 'native' || available === undefined || available.has(command.name)
+}
+
+/** The commands the user can actually reach on this profile. */
+export function shownCommands(available?: ReadonlySet<string>): CommandSpec[] {
+  return COMMANDS.filter(command => commandAvailable(command, available))
+}
+
 /** Commands shown while the input is an unfinished /command token (freehand: starts-with, then inside matches). */
-export function menuMatches(input: string): CommandSpec[] {
+export function menuMatches(input: string, available?: ReadonlySet<string>): CommandSpec[] {
   if (!input.startsWith('/') || /\s/.test(input)) return []
   const prefix = input.toLowerCase()
-  const starts = COMMANDS.filter(command => command.name.startsWith(prefix))
+  const candidates = shownCommands(available)
+  const starts = candidates.filter(command => command.name.startsWith(prefix))
   const inside = prefix.length > 1
-    ? COMMANDS.filter(command => command.name.slice(1).includes(prefix.slice(1)) && !starts.includes(command))
+    ? candidates.filter(command => command.name.slice(1).includes(prefix.slice(1)) && !starts.includes(command))
     : []
   return [...starts, ...inside]
 }

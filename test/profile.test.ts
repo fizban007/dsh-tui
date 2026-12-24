@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { appRunnerRows, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, sdkServerRows } from '../src/dsh/profile.js'
+import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, sdkServerRows } from '../src/dsh/profile.js'
 
 const DUMP = `# == @deepseek-ai/dsh-base
 - id: agent-default-model
@@ -59,6 +59,17 @@ describe('overlay disabling rules', () => {
   it('finds enabled stock sdk servers', () => {
     const rows = parseDump("- id: sdk-jsonrpc-server\n  name: '@deepseek-ai/dsh-sdk-jsonrpc-server'\n")
     expect(sdkServerRows(rows).map(row => row.id)).toEqual(['sdk-jsonrpc-server'])
+  })
+  it('offers only the native commands whose host row is enabled', () => {
+    const profile = parseDump([
+      "- id: plan-mode\n  name: '@deepseek-ai/dsh-plan-mode'\n  disabled: true",
+      "- id: command-goal\n  name: '@deepseek-ai/dsh-command-goal'\n  disabled: true",
+      "- id: command-compact\n  name: '@deepseek-ai/dsh-command-compact'",
+      "- id: permission\n  name: '@deepseek-ai/dsh-permission-presets'\n  disabled: false",
+    ].join('\n') + '\n')
+    expect([...availableNativeCommands(profile)].sort()).toEqual(['/compact', '/permission'])
+    // a profile with none of those rows serves none of those commands
+    expect(availableNativeCommands(parseDump(DUMP)).size).toBe(0)
   })
   it('disables every app runner family, leaving startup rows and unrelated plugins alone', () => {
     const rows = parseDump([

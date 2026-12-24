@@ -85,6 +85,20 @@ describe('session replay', () => {
     expect(replayed.items.filter(item => item.kind === 'user').map(item => (item as { text: string }).text)).toEqual(['q2', 'q3'])
   })
 
+  it('replays every turn by default, with no 40-turn cap', () => {
+    const events: unknown[] = []
+    for (let turn = 1; turn <= 60; turn++) {
+      events.push({ type: 'turn/start', time: turn * 1000, data: { turn } })
+      events.push({ type: 'user/message', time: turn * 1000 + 1, data: { content: [{ type: 'text', text: `q${turn}` }], source: { kind: 'user' } } })
+      events.push({ type: 'turn/end', time: turn * 1000 + 2, data: { reason: { kind: 'completed' } } })
+    }
+    const replayed = replayEvents(events, counter())
+    expect(replayed.turns).toBe(60)
+    expect(replayed.hiddenTurns).toBe(0)
+    expect(replayed.items.filter(item => item.kind === 'user')).toHaveLength(60)
+    expect(replayed.title).toBe('q1')
+  })
+
   it('records failed tool results and tolerates malformed events', () => {
     const replayed = replayEvents([
       null,

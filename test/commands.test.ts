@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isNativeCommand, menuMatches, parseSlash, resolveCommand } from '../src/core/commands.js'
+import { isNativeCommand, menuMatches, parseSlash, resolveCommand, shownCommands } from '../src/core/commands.js'
 
 describe('slash commands', () => {
   it('parses a command and its arguments', () => {
@@ -27,5 +27,13 @@ describe('slash commands', () => {
     expect(menuMatches('/mod').map(command => command.name)).toEqual(['/model'])
     expect(menuMatches('/model ')).toEqual([])
     expect(menuMatches('hello /model')).toEqual([])
+  })
+  it('hides native commands the attached profile cannot serve', () => {
+    const available = new Set(['/compact', '/permission'])
+    expect(menuMatches('/pl', available).map(command => command.name)).not.toContain('/plan')
+    expect(menuMatches('/go', available)).toEqual([])
+    expect(menuMatches('/pl').map(command => command.name)).toContain('/plan')
+    expect(shownCommands(available).filter(command => command.kind === 'native').map(command => command.name)).toEqual(['/compact', '/permission'])
+    expect(shownCommands(available).some(command => command.name === '/sessions')).toBe(true)
   })
 })
