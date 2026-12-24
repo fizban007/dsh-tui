@@ -170,16 +170,12 @@ thread registers only `scout`, `audit`, and `modify`:
   `approval.request`, so a pending modal is withdrawn on Esc or a `/btw` cancel
   rather than leaving the worker blocked.
 - Worker progress events (`onProgress` → `dsh-tui/worker-progress`) are `start`,
-  `round`, `tool` (name + argument summary), `output` (throttled shell stdout),
-  `nudge`, and — new — `reasoning` / `text`: the worker's own streaming prose,
-  coalesced in `worker.js` (120 ms or 512 chars, always flushed before the next
-  non-delta event of the round) so a host can show a live streaming preview
-  without one notification per token. A host should prefer `reasoning`: a
-  worker's answer text narrates shell output and ends in the finish JSON, so
-  `dsh-tui` renders reasoning only — and only its prose lines, since a worker
-  continues from the appended shell output and so quotes that output in its
-  reasoning (a host showing a label should skip fenced/quoted blocks and lines
-  echoing the lane's retained `output` lines rather than display them).
+  `round`, `tool` (name + argument summary), `output` (throttled shell stdout)
+  and `nudge`. The worker's own `reasoning_delta`/`text_delta` stream feeds the
+  loop guard only — it is not relayed, so a host renders tool calls plus shell
+  output and no model prose (a worker continues from the appended shell output
+  and quotes it verbatim, so prose previews needed heuristics that never
+  separated the two cleanly).
 - Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
   streaming substring, n-gram, low-novelty, and tool-argument repetition
   detection with up to two restarts/nudges per turn, plus repeated-call,

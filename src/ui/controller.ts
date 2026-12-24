@@ -20,21 +20,6 @@ const REPLAY_EVENT_LIMIT = 20_000
 /** Lines retained for a running worker's rolling activity view (steps and shell output interleaved). */
 const WORKER_ROLL_LIMIT = 24
 
-/** Characters kept from the head of a running worker's prose preview (a `**Title**` line lives here). */
-const WORKER_PREVIEW_HEAD = 400
-/** Characters kept from the tail so a long reasoning turn keeps rolling instead of freezing on its opening. */
-const WORKER_PREVIEW_TAIL = 400
-
-/**
- * Cap a worker prose preview by keeping its head (where a `**Title**` line lives)
- * and its tail (so the rolling one-line label keeps moving as the worker thinks).
- * Head-only caps froze the preview on the first 400 characters of a long turn.
- */
-function capWorkerPreview(text: string): string {
-  if (text.length <= WORKER_PREVIEW_HEAD + WORKER_PREVIEW_TAIL) return text
-  return `${text.slice(0, WORKER_PREVIEW_HEAD)}\n…\n${text.slice(-WORKER_PREVIEW_TAIL)}`
-}
-
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
   const lines: string[] = []
@@ -114,12 +99,6 @@ export interface WorkerActivity {
   args?: string
 }
 
-/** Live prose a running worker is generating: its reasoning or its answer text. */
-export interface WorkerPreview {
-  kind: 'reasoning' | 'text'
-  text: string
-}
-
 /** Live progress reported by a running flare scout/audit/modify worker. */
 export interface WorkerProgress {
   kind: string
@@ -133,13 +112,6 @@ export interface WorkerProgress {
   output?: string[]
   /** Recent live activity in arrival order: steps and shell output interleaved (the rolling view). */
   roll?: WorkerActivity[]
-  /**
-   * The worker's own streaming prose, coalesced in place for a one-line preview.
-   * Reasoning leads: `text` only shows when no reasoning streamed in this step, and
-   * the whole field is cleared at every round/tool/nudge/shell-output boundary so it
-   * only ever describes right now. Head and tail are kept, so a long turn keeps rolling.
-   */
-  preview?: WorkerPreview
 }
 
 export interface TrunkDraft {
@@ -404,12 +376,6 @@ export class SessionController {
       ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
       : undefined
     const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
-    // The worker's own prose streams as `reasoning` / `text` deltas. Coalesce them in
-    // place into one preview; a new round, tool call, nudge or shell output supersedes
-    // it, so the preview only ever describes what the worker is doing right now.
-    const previewKind: WorkerPreview['kind'] | undefined = phase === 'reasoning' || phase === 'text' ? phase : undefined
-    const previewDelta = previewKind === undefined ? '' : (typeof p.text === 'string' ? p.text : '')
-    const clearsPreview = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'output' || phase === 'start'
     const outputLines = (previous: string[]): string[] => {
       if (phase === 'tool' || phase === 'round') return []
       if (phase !== 'output') return previous
@@ -442,16 +408,6 @@ export class SessionController {
     }
     const output = outputLines(previous?.output ?? [])
     const roll = appendWorkerActivity(previous?.roll, clipped, freshOutput, stepTool, stepArgs)
-    const priorPreview = previous?.preview
-    // Reasoning leads: answer text never displaces reasoning that is still streaming in
-    // this step. Worker answer text narrates shell output and ends in the finish JSON, so
-    // letting it take over is what leaked output into the preview during shell rounds.
-    const textYieldsToReasoning = previewKind === 'text' && priorPreview?.kind === 'reasoning'
-    let preview: WorkerPreview | undefined = clearsPreview ? undefined : priorPreview
-    if (!textYieldsToReasoning && previewKind !== undefined && previewDelta.length > 0) {
-      const text = priorPreview !== undefined && priorPreview.kind === previewKind ? priorPreview.text + previewDelta : previewDelta
-      preview = { kind: previewKind, text: capWorkerPreview(text) }
-    }
     const next: WorkerProgress = {
       kind, phase, round, steps,
       ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
@@ -459,7 +415,6 @@ export class SessionController {
       ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
       ...(output.length > 0 ? { output } : {}),
       ...(roll.length > 0 ? { roll } : {}),
-      ...(preview === undefined ? {} : { preview }),
     }
     this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
   }

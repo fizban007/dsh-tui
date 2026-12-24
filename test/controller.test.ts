@@ -102,7 +102,7 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
   })
 
-  it('coalesces a worker live reasoning preview, keeps reasoning over answer text, and clears it at each boundary', async () => {
+  it('ignores worker prose phases entirely: no preview, no steps, no roll rows', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
@@ -110,50 +110,23 @@ describe('SessionController', () => {
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'Look at the ' })
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'parser first.' })
-    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
-      phase: 'reasoning',
-      preview: { kind: 'reasoning', text: 'Look at the parser first.' },
-      steps: ['round 1'],
-    })
-    // reasoning leads: answer text in the same step never displaces it, so the
-    // finish JSON and shell narration cannot leak into the preview
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: 'Found it.' })
-    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toEqual({ kind: 'reasoning', text: 'Look at the parser first.' })
-    // deltas never enter the rolling activity view
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: '{"success": true}' })
+    // A lane renders tool calls only, so prose deltas leave no trace in the state:
+    // no `preview` field, nothing in `steps`, nothing in the rolling view.
+    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({ steps: ['round 1'] })
     expect(controller.getSnapshot().workerProgress?.['w1']?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
-    // a tool call ends the prose preview
+    expect('preview' in (controller.getSnapshot().workerProgress?.['w1'] ?? {})).toBe(false)
+    // a tool call still rolls, and the prose that follows does not disturb it
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'src/a.ts' })
-    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
-    // so does shell output: a stale preview must not sit under live `$` rows
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'reading it' })
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell', text: 'ok\n' })
-    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
-    // and so does the next round
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: 'more' })
-    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toEqual({ kind: 'text', text: 'more' })
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 2 })
-    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
-  })
-
-  it('keeps a long worker reasoning preview rolling instead of freezing on its head', async () => {
-    const { connection, notify } = fakeConnection()
-    const controller = new SessionController(connection)
-    const sessionId = controller.getSnapshot().sessionId
-    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'w1', name: 'scout', arguments: '{"question":"q"}' } } })
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: '**Tracing the parser**\n' })
-    for (let i = 0; i < 80; i += 1) {
-      notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: `step ${i} of the walk\n` })
-    }
-    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'settled on the retry helper\n' })
-    const preview = controller.getSnapshot().workerProgress?.['w1']?.preview
-    expect(preview?.kind).toBe('reasoning')
-    const text = preview?.text ?? ''
-    // the head (where a `**Title**` line lives) survives the cap
-    expect(text.startsWith('**Tracing the parser**')).toBe(true)
-    // the tail keeps moving, so the newest line is still there twice over
-    expect(text).toContain('settled on the retry helper')
-    expect(text).not.toContain('step 40 of the walk')
+    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
+      steps: ['round 1', 'read src/a.ts'],
+      roll: [
+        { kind: 'step', text: 'round 1' },
+        { kind: 'step', text: 'read src/a.ts', tool: 'read', args: 'src/a.ts' },
+      ],
+    })
+    expect('preview' in (controller.getSnapshot().workerProgress?.['w1'] ?? {})).toBe(false)
   })
 
   it('maps completed, aborted, blocked and failed turn ends to program status outcomes', async () => {
