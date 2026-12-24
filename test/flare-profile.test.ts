@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { workerLaneLines } from '../src/profiles/flare/render.js'
+import { btwLines, workerLaneLines } from '../src/profiles/flare/render.js'
 import {
   FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, emptyFlareState, flareState, flareWorkerRecordFor,
   parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
@@ -11,6 +11,7 @@ import {
   buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
+import { selectionText } from '../src/ui/selection.js'
 import type { Connection } from '../src/dsh/connection.js'
 import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
 
@@ -473,6 +474,131 @@ describe('worker lanes from persisted records', () => {
     expect(rowTexts(plainLane)[0]).not.toContain('Trace')
     const expandedPlain = renderLane(workerEntry(), 100, true)
     expect(rowTexts(expandedPlain).some(row => row.includes('Trace'))).toBe(false)
+  })
+})
+
+// ---- /btw cards ---------------------------------------------------------------------------------------------------- //
+
+describe('/btw cards: indented frame and click-to-fold', () => {
+  type BtwItem = Extract<Item, { kind: 'btw' }>
+  const btwItem = (patch: Partial<BtwItem> = {}): BtwItem => ({
+    id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'done', steps: [], startedAt: 0, ...patch,
+  })
+  const PINNED_OUTPUT = [
+    'success: true',
+    'Summary: The parser lives in **src/parser.ts** and reads the token stream.',
+    '',
+    'Pins (verbatim from disk):',
+    '',
+    '--- src/profiles/resolve.ts:24-42 (entry) ---',
+    'L24: const profile = resolveProfile({ profile: state.profile })',
+    'L25: return profile ?? DST_PROFILE',
+    '',
+    '--- src/ui/lines.ts:1-22 ---',
+    "L1: import { describe, expect, it } from 'vitest'",
+  ].join('\n')
+  /** What a click-drag over one row copies: the card's text alone, no indent and no frame glyph. */
+  const copyRow = (row: RenderedLine): string | undefined => selectionText([row], {
+    start: { row: 0, col: 0 }, end: { row: 0, col: cellWidth(plain(row.spans)) - 1 }, endBoundary: false,
+  })
+
+  it('indents every card row past the main-thread gutter and keeps the frame decorative for copy', () => {
+    const item = btwItem({ durationMs: 3200, output: PINNED_OUTPUT })
+    const rows = btwLines(item, 100)
+    // Header, breathing row, summary, pins toggle and footer at least.
+    expect(rows.length).toBeGreaterThan(4)
+    for (const row of rows) {
+      expect(plain(row.spans).startsWith('    '), `row not indented: ${JSON.stringify(plain(row.spans))}`).toBe(true)
+      // The leading indent and the frame glyph are decoration, never copyable content.
+      expect(row.decor).toBeGreaterThanOrEqual(cellWidth('    │'))
+    }
+    const header = rows.find(row => plain(row.spans).includes('◇ btw'))
+    const body = rows.find(row => plain(row.spans).includes('The parser lives'))
+    const pins = rows.find(row => plain(row.spans).includes('2 pins'))
+    const footer = rows.find(row => plain(row.spans).includes('✓ done'))
+    // `decor` spans the whole indent plus the frame, so a row copies back as its text alone.
+    expect(header?.decor).toBe(cellWidth('    ╭─ '))
+    expect(body?.decor).toBe(cellWidth('    │  '))
+    expect(pins?.decor).toBe(cellWidth('    │  '))
+    expect(footer?.decor).toBe(cellWidth('    ╰─ '))
+    expect(copyRow(header!)).toBe('▾ ◇ btw · where is the parser?')
+    expect(copyRow(body!)).toBe('The parser lives in src/parser.ts and reads the token stream.')
+    expect(copyRow(footer!)).toBe('✓ done · 3.2s')
+    // A drag across the whole card yields its text with no indent, pipe or box glyph.
+    const width = Math.max(...rows.map(row => cellWidth(plain(row.spans))))
+    const copied = selectionText(rows, { start: { row: 0, col: 0 }, end: { row: rows.length - 1, col: width - 1 }, endBoundary: false })
+    expect(copied).toBeDefined()
+    for (const glyph of ['╭', '╰', '│', '─']) expect(copied).not.toContain(glyph)
+    expect(copied).toContain('where is the parser?')
+    expect(copied).toContain('The parser lives in src/parser.ts and reads the token stream.')
+    // Nothing in the copied card keeps the leading indent either.
+    for (const line of (copied ?? '').split('\n')) expect(line.startsWith(' ')).toBe(false)
+  })
+
+  it('folds the whole card behind its own click target, apart from the pins toggle', () => {
+    const card = btwLines(btwItem({ durationMs: 3200, output: PINNED_OUTPUT }), 100)
+    const cardRows = card.filter(row => row.click?.key === 'btw-card:btw-1')
+    // Only the frame rows fold the card: the header and the footer.
+    expect(cardRows).toHaveLength(2)
+    for (const row of cardRows) expect(row.click).toEqual({ kind: 'tool', key: 'btw-card:btw-1', expanded: true })
+    expect(plain(cardRows[0]!.spans)).toContain('▾ ◇ btw')
+    expect(plain(cardRows[1]!.spans)).toContain('✓ done · 3.2s')
+    // The answer body does not fold the card, so dragging over it selects text.
+    const body = card.find(row => plain(row.spans).includes('The parser lives'))
+    expect(body?.click).toBeUndefined()
+    // The pins keep their own key, independent of the card fold.
+    const pins = card.find(row => plain(row.spans).includes('2 pins'))
+    expect(pins?.click).toEqual({ kind: 'tool', key: 'btw-1', expanded: false })
+    // A wrapped question keeps the card target on its continuation rows, which hang off the pipe.
+    const wrapped = btwLines(btwItem({ question: 'why '.repeat(40) }), 60)
+    expect(wrapped.length).toBeGreaterThan(2)
+    expect(wrapped.every(row => row.click?.key === 'btw-card:btw-1')).toBe(true)
+    expect(wrapped[1]!.softWrap).toBe(true)
+    expectRowsFit(wrapped, 60, 'wrapped /btw header')
+  })
+
+  it('collapses the card to one compact clickable row when the card fold is closed', () => {
+    const item = btwItem({ durationMs: 3200, output: PINNED_OUTPUT })
+    const folded = btwLines(item, 100, { tools: new Map([['btw-card:btw-1', false]]) })
+    expect(folded).toHaveLength(1)
+    const row = folded[0]!
+    const text = plain(row.spans)
+    expect(text).toBe('    ─ ▸ ◇ btw · where is the parser? · ✓ done · 3.2s')
+    expect(row.click).toEqual({ kind: 'tool', key: 'btw-card:btw-1', expanded: false })
+    expect(row.decor).toBe(cellWidth('    ─ '))
+    // Folded away: the answer body, the pins and the footer row are gone.
+    expect(text).not.toContain('The parser lives')
+    expect(text).not.toContain('pins')
+    expect(text).not.toContain('L24:')
+    // The transcript builder carries the same fold through the Flare profile.
+    const state = stateWith({ items: [item] })
+    const built = buildLogLines(state, 100, false, PALETTE, { tools: new Map([['btw-card:btw-1', false]]) })
+    expect(rowTexts(built)).toEqual([text])
+    // The two folds stay independent: an open pins fold does not open the card.
+    expect(btwLines(item, 100, { tools: new Map([['btw-card:btw-1', false], ['btw-1', true]]) })).toHaveLength(1)
+    expect(rowTexts(btwLines(item, 100, { tools: new Map([['btw-1', true]]) })).join('\n')).toContain('▾ 2 pins')
+    // A folded card fits a phone, dropping the question before the status.
+    for (const width of [32, 24, 16]) {
+      const [compact] = btwLines(item, width, { tools: new Map([['btw-card:btw-1', false]]) })
+      expectRowsFit([compact!], width, `folded /btw w=${width}`)
+    }
+    const [phone] = btwLines(item, 32, { tools: new Map([['btw-card:btw-1', false]]) })
+    expect(plain(phone!.spans)).toBe('    ─ ▸ ◇ btw · ✓ done · 3.2s')
+  })
+
+  it('keeps an expanded card on one screen row per line even on a phone', () => {
+    const item: BtwItem = btwItem({
+      question: 'where does the parser live and how does it handle nested expressions across every module in the tree?',
+      durationMs: 3200,
+      output: PINNED_OUTPUT,
+    })
+    for (const width of [30, 36, 40, 50]) {
+      for (const tools of [new Map<string, boolean>(), new Map([['btw-1', true]]), new Map([['btw-card:btw-1', false]])]) {
+        const rows = btwLines(item, width, { tools })
+        expectRowsFit(rows, width, `btw w=${width}`)
+        expect(rows.length).toBeGreaterThan(0)
+      }
+    }
   })
 })
 

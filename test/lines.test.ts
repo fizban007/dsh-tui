@@ -979,22 +979,22 @@ describe('btw cards', () => {
       btw({ status: 'running', steps: ['round 1', 'read src/parser.ts:1-40'] }),
     ])
     const live = textOf(buildLogLines(running, 100, false, p))
-    expect(live[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    expect(live[0]).toBe('    ╭─ ▾ ◇ btw · where is the parser?')
     // `round N` is bookkeeping, not activity: only the live step streams on the card.
     expect(live.join('\n')).toContain('↳ read src/parser.ts:1-40')
     expect(live.join('\n')).not.toContain('round 1')
-    expect(live.at(-1)).toBe(' ╰─ running · esc to cancel')
+    expect(live.at(-1)).toBe('    ╰─ running · esc to cancel')
 
     const done = stateWith([
       btw({ status: 'done', durationMs: 3200, output: 'success: true\nSummary: It lives in src/parser.ts.' }),
     ])
     const finished = textOf(buildLogLines(done, 100, false, p))
-    expect(finished[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    expect(finished[0]).toBe('    ╭─ ▾ ◇ btw · where is the parser?')
     // A breathing row keeps the answer off the frame's top border.
-    expect(finished[1]).toBe(' │')
+    expect(finished[1]).toBe('    │')
     expect(finished.join('\n')).toContain('It lives in src/parser.ts.')
     expect(finished.join('\n')).not.toContain('success: true')
-    expect(finished.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
+    expect(finished.at(-1)).toBe('    ╰─ ✓ done · 3.2s')
   })
 
   it('prints the body in normal color behind a pipe gutter', () => {
@@ -1006,7 +1006,7 @@ describe('btw cards', () => {
     const body = rows.slice(2, -1)
     expect(body.length).toBeGreaterThan(1)
     // Every body row (wrapped continuations included) carries the card's pipe gutter.
-    for (const line of textOf(body)) expect(line.startsWith(' │  ')).toBe(true)
+    for (const line of textOf(body)) expect(line.startsWith('    │  ')).toBe(true)
     // The answer prints in the normal color: nothing in the body is dim.
     expect(spansOf(body).some(span => span.dim === true)).toBe(false)
     expect(text.join('\n')).toContain('the parser lives in src/parser.ts')
@@ -1015,17 +1015,17 @@ describe('btw cards', () => {
     const running = stateWith([btw({ status: 'running', steps: ['read src/parser.ts:1-40'] })])
     const liveRows = buildLogLines(running, 80, false, p)
     const liveBody = liveRows.slice(1, -1)
-    for (const line of textOf(liveBody)) expect(line.startsWith(' │  ')).toBe(true)
+    for (const line of textOf(liveBody)) expect(line.startsWith('    │  ')).toBe(true)
     expect(spansOf(liveBody).some(span => span.dim === true)).toBe(false)
     expect(textOf(liveBody).join('\n')).toContain('↳ read src/parser.ts:1-40')
-    expect(textOf(liveRows).at(-1)).toBe(' ╰─ running · esc to cancel')
+    expect(textOf(liveRows).at(-1)).toBe('    ╰─ running · esc to cancel')
   })
 
   it('marks a cancelled side question without a failure summary', () => {
     const cancelled = stateWith([btw({ status: 'cancelled', durationMs: 1200 })])
     const lines = textOf(buildLogLines(cancelled, 100, false, p))
     expect(lines[0]).toContain('◇ btw')
-    expect(lines.at(-1)).toBe(' ╰─ cancelled · 1.2s')
+    expect(lines.at(-1)).toBe('    ╰─ cancelled · 1.2s')
     expect(lines.join('\n')).not.toContain('failed')
     // No answer body, so the card is just its frame.
     expect(lines).toHaveLength(2)
@@ -1034,7 +1034,7 @@ describe('btw cards', () => {
   it('keeps a cancelling side question live until the bridge acknowledges', () => {
     const cancelling = stateWith([btw({ status: 'cancelling', steps: ['read src/parser.ts:1-40'] })])
     const lines = textOf(buildLogLines(cancelling, 100, false, p))
-    expect(lines.at(-1)).toBe(' ╰─ cancelling')
+    expect(lines.at(-1)).toBe('    ╰─ cancelling')
     expect(lines.at(-1)).not.toContain('cancelled')
     // The worker is still running: its steps keep streaming on the card.
     expect(lines.slice(1).join('\n')).toContain('↳ read src/parser.ts:1-40')
@@ -1045,7 +1045,7 @@ describe('btw cards', () => {
     const state = stateWith([btw({ output: pinnedOutput, durationMs: 3200 })])
     const folded = buildLogLines(state, 100, false, p)
     const foldedText = textOf(folded)
-    expect(foldedText[0]).toBe(' ╭─ ◇ btw · where is the parser?')
+    expect(foldedText[0]).toBe('    ╭─ ▾ ◇ btw · where is the parser?')
     const summary = folded.find(line => textOf([line])[0]?.includes('pins') === true)
     const summaryText = summary === undefined ? '' : textOf([summary])[0] ?? ''
     expect(summaryText).toContain('▸ 2 pins')
@@ -1054,7 +1054,7 @@ describe('btw cards', () => {
     expect(summary?.click).toEqual({ kind: 'tool', key: 'btw-1', expanded: false })
     // The verbatim snippets stay folded away, so the answer keeps the screen.
     expect(foldedText.join('\n')).not.toContain('L24:')
-    expect(foldedText.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
+    expect(foldedText.at(-1)).toBe('    ╰─ ✓ done · 3.2s')
 
     const clicked = buildLogLines(state, 100, false, p, { tools: new Map([['btw-1', true]]) })
     const clickedText = textOf(clicked)
@@ -1070,7 +1070,7 @@ describe('btw cards', () => {
     const answerRows = clicked.filter(line => textOf([line])[0]?.includes('reads the token stream') === true)
     expect(answerRows.length).toBeGreaterThan(0)
     expect(spansOf(answerRows).some(span => span.dim === true)).toBe(false)
-    expect(clickedText.at(-1)).toBe(' ╰─ ✓ done · 3.2s')
+    expect(clickedText.at(-1)).toBe('    ╰─ ✓ done · 3.2s')
 
     // ctrl+o (the global expanded flag) opens the pins the same way.
     const expandedText = textOf(buildLogLines(state, 100, true, p))

@@ -478,18 +478,20 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
 }
 
 /**
- * The `/btw` card's frame: every glyph sits in column 1 so the card reads as one
- * column, and the body starts in column 4 — aligned with the `◇` and the footer
- * text. Frame glyphs are decoration (`decor`), so drag-select copies the card's
- * text alone.
+ * The `/btw` card's frame: the whole card is indented three columns past the main
+ * thread's ` │` / ` ├─ ` gutters so a side answer never reads as part of the transcript,
+ * and the body starts in column 8 — aligned with the `◇` and the footer text. Frame
+ * glyphs and the leading indent are decoration (`decor`), so drag-select copies the
+ * card's text alone.
  */
-const BTW_GUTTER = ' │  '
-const BTW_TOP = ' ╭─ '
-const BTW_TAG = '◇ btw · '
-const BTW_TAG_BARE = '◇ btw'
-const BTW_CONT = ' │    '
-const BTW_CLOSE = ' ╰─ '
-const BTW_SPACER = ' │'
+const BTW_GUTTER = '    │  '
+const BTW_TOP = '    ╭─ '
+const BTW_TAG = '▾ ◇ btw · '
+const BTW_TAG_BARE = '▾ ◇ btw'
+const BTW_CONT = '    │    '
+const BTW_CLOSE = '    ╰─ '
+const BTW_SPACER = '    │'
+const BTW_FOLD = '    ─ '
 
 /** How many live steps / shell lines a running `/btw` card shows. */
 const BTW_ROLL_ROWS = 3
@@ -499,6 +501,61 @@ export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number, fo
   const out: RenderedLine[] = []
   const gutterWidth = cellWidth(BTW_GUTTER)
   const failed = item.status === 'error'
+  // The whole card folds behind its own click target, keyed apart from the pins toggle
+  // (`item.btwId`) so folding the card and folding its pins stay independent.
+  const cardKey = `btw-card:${item.btwId}`
+  const cardOpen = folds?.tools?.get(cardKey) ?? true
+  const cardTarget: ClickTarget = { kind: 'tool', key: cardKey, expanded: cardOpen }
+  const question = item.question.trim()
+  const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
+  /** The card's status phrase: `✓ done · 3.2s`, `running`, `cancelling`, `cancelled · 1.2s`, `failed · 1.2s`. */
+  const statusSpans = (): Span[] => {
+    if (item.status === 'running') return [{ text: 'running', color: 'accent' }]
+    if (item.status === 'cancelling') return [{ text: 'cancelling', dim: true }]
+    if (item.status === 'cancelled') return [{ text: `cancelled${elapsed}`, dim: true }]
+    if (failed) return [{ text: `failed${elapsed}`, color: 'err' }]
+    return [
+      { text: '✓ ', color: 'ok' },
+      { text: 'done', color: 'ok' },
+      ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
+    ]
+  }
+  /** Clip to the terminal width while keeping every span's styling. */
+  const clipSpans = (spans: Span[], limit: number): Span[] => {
+    const clipped: Span[] = []
+    let used = 0
+    for (const span of spans) {
+      let text = ''
+      for (const ch of span.text) {
+        const cells = cellWidth(ch)
+        if (used + cells > limit) break
+        text += ch
+        used += cells
+      }
+      if (text.length > 0) clipped.push({ ...span, text })
+    }
+    return clipped
+  }
+
+  // ---- folded: one compact clickable row, so a folded card still names its question ---- //
+  if (!cardOpen) {
+    const tagSpans: Span[] = [{ text: BTW_FOLD, color: 'rule' }, { text: '▸ ', color: 'accent' }, { text: '◇ btw', color: 'accent', bold: true }]
+    const status = statusSpans()
+    // The status outranks the question: a long question shortens to `…` instead of pushing it off.
+    const frameWidth = cellWidth(plain(tagSpans)) + 3 + cellWidth(plain(status))
+    const questionRoom = width - frameWidth - 3
+    const spans: Span[] = [...tagSpans]
+    if (question.length > 0 && questionRoom > 1) {
+      spans.push({ text: ' · ', color: 'rule' }, { text: fitText(question, questionRoom), bold: true })
+    }
+    spans.push({ text: ' · ', color: 'rule' }, ...status)
+    return [{
+      spans: clipSpans(mergeSpans(spans), width),
+      decor: Math.min(cellWidth(BTW_FOLD), width),
+      click: cardTarget,
+    }]
+  }
+
   /** One body row behind the card's pipe gutter, wrapped to the terminal width. */
   const pushBody = (body: Span[]): void => {
     for (const row of wrapParagraphs(body, Math.max(4, width - gutterWidth))) {
@@ -510,44 +567,33 @@ export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number, fo
     }
   }
   /** A frame row: never wider than the terminal, its leading glyph/pipe column decoration. */
-  const pushFrame = (spans: Span[], decor: number, softWrap = false): void => {
+  const pushFrame = (spans: Span[], decor: number, opts: { click?: ClickTarget; softWrap?: boolean } = {}): void => {
     const merged = mergeSpans(spans)
     out.push({
       spans: cellWidth(plain(merged)) <= width ? merged : [{ text: fitText(plain(merged), Math.max(4, width)) }],
       decor: Math.min(decor, width),
-      ...(softWrap ? { softWrap: true } : {}),
+      ...(opts.click === undefined ? {} : { click: opts.click }),
+      ...(opts.softWrap === true ? { softWrap: true } : {}),
     })
   }
-  // ---- header: ` ╭─ ◇ btw · <question>`, long questions hanging off the card's pipe ---- //
-  const hasQuestion = item.question.trim().length > 0
+  // ---- header: `    ╭─ ▾ ◇ btw · <question>`, long questions hanging off the card's pipe ---- //
+  const hasQuestion = question.length > 0
   const tag = hasQuestion ? BTW_TAG : BTW_TAG_BARE
   const headRoom = Math.max(4, width - cellWidth(BTW_TOP) - cellWidth(tag))
   wrapParagraphs([{ text: item.question, bold: true }], headRoom).forEach((row, index) => {
     if (index === 0) {
-      pushFrame([{ text: BTW_TOP, color: 'rule' }, { text: tag, color: 'accent', bold: true }, ...row.spans], cellWidth(BTW_TOP))
+      pushFrame([{ text: BTW_TOP, color: 'rule' }, { text: tag, color: 'accent', bold: true }, ...row.spans], cellWidth(BTW_TOP), { click: cardTarget })
     } else {
-      pushFrame([{ text: BTW_CONT, color: 'rule' }, ...row.spans], cellWidth(BTW_CONT), row.softWrap === true)
+      pushFrame([{ text: BTW_CONT, color: 'rule' }, ...row.spans], cellWidth(BTW_CONT), { click: cardTarget, softWrap: row.softWrap === true })
     }
   })
 
   // ---- footer: the card's status, with the elapsed time once the card settled ---- //
-  const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
   const emitFooter = (): void => {
     if (item.status === 'running') {
-      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: 'running', color: 'accent' }, { text: ' · esc to cancel', dim: true }], cellWidth(BTW_CLOSE))
-    } else if (item.status === 'cancelling') {
-      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: 'cancelling', dim: true }], cellWidth(BTW_CLOSE))
-    } else if (item.status === 'cancelled') {
-      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: `cancelled${elapsed}`, dim: true }], cellWidth(BTW_CLOSE))
-    } else if (failed) {
-      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, { text: `failed${elapsed}`, color: 'err' }], cellWidth(BTW_CLOSE))
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, ...statusSpans(), { text: ' · esc to cancel', dim: true }], cellWidth(BTW_CLOSE), { click: cardTarget })
     } else {
-      pushFrame([
-        { text: BTW_CLOSE, color: 'rule' },
-        { text: '✓ ', color: 'ok' },
-        { text: 'done', color: 'ok' },
-        ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
-      ], cellWidth(BTW_CLOSE))
+      pushFrame([{ text: BTW_CLOSE, color: 'rule' }, ...statusSpans()], cellWidth(BTW_CLOSE), { click: cardTarget })
     }
   }
 
