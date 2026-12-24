@@ -258,6 +258,11 @@ describe('activity (freehand activity line)', () => {
     expect(out[1]).toContain('esc to cancel')
     const settled = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelled' as const }] }), p, 100, Date.now()))
     expect(settled).toEqual([])
+    // While the bridge is being asked the line stays, with the hint that says so.
+    const cancelling = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelling' as const }] }), p, 100, Date.now()))
+    expect(cancelling[1]).toContain('btw · read a.ts:1-2')
+    expect(cancelling[1]).toContain('cancelling')
+    expect(cancelling[1]).not.toContain('esc to cancel')
   })
   it('shows the running bash command with its clock', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }]

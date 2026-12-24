@@ -38,7 +38,7 @@ function runningTool(state: SessionState): Extract<Item, { kind: 'tool-call' }> 
 
 /** "While the model works": the blinking dot, shimmering what-it-is-doing, the clock/tokens/esc tail, running $ line. */
 export function activityLines(state: SessionState, p: Palette, width: number, nowMs: number): RenderedLine[] {
-  const btw = [...state.items].reverse().find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
+  const btw = [...state.items].reverse().find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'))
   const mainBusy = busyState(state)
   if (!mainBusy && btw === undefined) return []
   const now = nowMs / 1000
@@ -74,7 +74,7 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
     if (!state.stopping) parts.push('esc to interrupt')
   } else if (btw !== undefined) {
     parts.push(duration(Math.max(0, (nowMs - btw.startedAt) / 1000)))
-    parts.push('esc to cancel')
+    parts.push(btw.status === 'cancelling' ? 'cancelling' : 'esc to cancel')
   }
   while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
   const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''

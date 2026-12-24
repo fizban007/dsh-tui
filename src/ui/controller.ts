@@ -93,7 +93,7 @@ export type Item =
   | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
-  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
+  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'cancelling' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
 
 export interface LiveTool { id?: string; name: string; args: string }
 export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
@@ -106,6 +106,12 @@ export interface Usage {
 }
 
 export interface PendingApproval {
+  /** Stable identity of this request: the host's `callId` when it sent one, else a counter id. */
+  id: string
+  /** The session the request is for (the host sends it); undefined on older servers. */
+  sessionId?: string
+  /** The tool call the request belongs to, when the host sent one. */
+  callId?: string
   toolName: string
   reason?: string
   resolve: (result: { outcome: ApprovalOutcome }) => void
@@ -272,6 +278,9 @@ export class SessionController {
   private nextId = 1
   private closing = false
   private stepStartedAt: number | undefined
+  /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
+  private approvalQueue: PendingApproval[] = []
+  private approvalSeq = 0
   private readonly nativeCommands: ReadonlySet<string> | undefined
 
   constructor(private readonly connection: Connection) {
@@ -318,7 +327,7 @@ export class SessionController {
   }
 
   private onChildExit(exit: ConnectionExit): void {
-    if (this.state.pendingApproval !== undefined) this.answerApproval('cancelled')
+    this.cancelApprovals()
     if (this.state.pendingQuestion !== undefined) this.cancelQuestion()
     this.stepStartedAt = undefined
     const how = exit.signal !== null ? `signal ${exit.signal}` : `code ${exit.code ?? '?'}`
@@ -569,7 +578,10 @@ export class SessionController {
     }
     if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
     if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
-    this.set({ inFlight: true, hint: '', live: emptyLive(), pendingApproval: undefined, programOutcome: undefined })
+    // A prompt left over from an earlier turn can no longer be answered: settle it
+    // so its worker fails closed instead of waiting on a modal nobody is looking at.
+    this.cancelApprovals()
+    this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
     try {
       await this.connection.client.request('session/query', {
         sessionId: this.state.sessionId,
@@ -629,6 +641,8 @@ export class SessionController {
       const parsed = flareWorkerResult('scout', output)
       const status = parsed?.success === true ? 'done' : 'error'
       const durationMs = Math.max(0, Date.now() - startedAt)
+      // A card that is still `cancelling` takes the answer: the worker finished
+      // before the bridge could stop it, so the completion wins the race.
       this.set({
         items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
           ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
@@ -638,15 +652,24 @@ export class SessionController {
       if (this.state.sessionId !== sessionId) return
       const message = error instanceof Error ? error.message : String(error)
       const durationMs = Math.max(0, Date.now() - startedAt)
+      // `btw cancelled` is the expected rejection of a cancel that is still being
+      // acknowledged — the card stays `cancelling` and `cancelBtw` finishes it.
       this.set({
         items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
-          ? (item.status === 'cancelled' ? item : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
+          ? (item.status === 'cancelled' || item.status === 'cancelling'
+              ? item
+              : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
           : item),
       })
     }
   }
 
-  /** Cancel running `/btw` side questions (flare-code: Esc). Returns true when one was running. */
+  /**
+   * Cancel running `/btw` side questions (flare-code: Esc). Returns true when a card
+   * was actually cancelled. The cards go `cancelling` while the bridge is asked —
+   * the worker keeps running until it acknowledges — so a failed request leaves
+   * them running and a completion that arrives first still wins.
+   */
   async cancelBtw(): Promise<boolean> {
     const running = this.state.items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
     if (running.length === 0) return false
@@ -656,18 +679,41 @@ export class SessionController {
     }
     const sessionId = this.state.sessionId
     const ids = new Set(running.map(item => item.btwId))
-    const now = Date.now()
-    this.set({
-      items: this.state.items.map(item => item.kind === 'btw' && ids.has(item.btwId)
-        ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
-        : item),
-    })
-    try {
-      await this.connection.client.request('flare/btw-cancel', { sessionId })
-    } catch (error) {
-      this.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+    const setStatus = (from: 'running' | 'cancelling', to: 'running' | 'cancelling' | 'cancelled'): number => {
+      const now = Date.now()
+      let changed = 0
+      this.set({
+        items: this.state.items.map(item => {
+          if (item.kind !== 'btw' || !ids.has(item.btwId) || item.status !== from) return item
+          changed += 1
+          return to === 'cancelled'
+            ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
+            : { ...item, status: to }
+        }),
+      })
+      return changed
     }
-    return true
+    setStatus('running', 'cancelling')
+    let cancelled = 0
+    try {
+      const result = await this.connection.client.request('flare/btw-cancel', { sessionId }) as { cancelled?: unknown }
+      cancelled = typeof result?.cancelled === 'number' && Number.isFinite(result.cancelled)
+        ? Math.max(0, Math.trunc(result.cancelled))
+        : 0
+    } catch (error) {
+      // The request never reached a worker: nothing was stopped, so put the cards back.
+      setStatus('cancelling', 'running')
+      this.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+      return false
+    }
+    if (cancelled === 0) {
+      // No run was in flight any more — it finished first. Its answer is what the
+      // card should show, so let the completion land instead of forcing `cancelled`.
+      setStatus('cancelling', 'running')
+      this.addNotice('btw cancel: nothing was running', 'dim')
+      return false
+    }
+    return setStatus('cancelling', 'cancelled') > 0
   }
 
   async cancel(): Promise<void> {
@@ -687,9 +733,12 @@ export class SessionController {
     }
     const previous = this.state.sessionId
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
+    // Prompts belong to the session that raised them: settle them rather than
+    // dropping the resolvers on the floor.
+    this.cancelApprovals()
     this.set({
       sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
-      live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+      live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
     this.set({ items: [this.bannerItem()] })
@@ -731,10 +780,38 @@ export class SessionController {
     }) as ModelDetails
   }
 
-  answerApproval(outcome: ApprovalOutcome): void {
-    const pending = this.state.pendingApproval
+  /** The requests waiting for an answer, oldest first (the modal shows the first). */
+  pendingApprovals(): readonly PendingApproval[] {
+    return this.approvalQueue
+  }
+
+  private nextApprovalId(callId?: string): string {
+    this.approvalSeq += 1
+    const base = callId ?? `approval-${this.approvalSeq}`
+    return this.approvalQueue.some(entry => entry.id === base) ? `${base}#${this.approvalSeq}` : base
+  }
+
+  /**
+   * Settle an approval request. Without an id this answers the one the modal is
+   * showing; with an id it answers exactly that request (a stale id is a no-op).
+   */
+  answerApproval(outcome: ApprovalOutcome, id?: string): void {
+    const pending = id === undefined
+      ? this.state.pendingApproval
+      : this.approvalQueue.find(entry => entry.id === id)
     if (pending === undefined) return
     pending.resolve({ outcome })
+  }
+
+  /**
+   * Settle every queued request as `cancelled` so no worker hangs waiting on a
+   * prompt that left the screen (session switch, new session, child exit, close).
+   */
+  private cancelApprovals(): void {
+    const queued = this.approvalQueue
+    this.approvalQueue = []
+    for (const entry of queued) entry.resolve({ outcome: 'cancelled' })
+    if (this.state.pendingApproval !== undefined) this.set({ pendingApproval: undefined })
   }
 
   /** Grant a flare worker action for the rest of the session, then allow this one. */
@@ -742,7 +819,7 @@ export class SessionController {
     const pending = this.state.pendingApproval
     if (pending === undefined) return
     if (!this.state.bridgeMethods.includes('flare/allow-session')) {
-      this.answerApproval('allowed-once')
+      this.answerApproval('allowed-once', pending.id)
       return
     }
     try {
@@ -751,7 +828,9 @@ export class SessionController {
       const message = error instanceof Error ? error.message : String(error)
       this.addNotice(`allow session failed: ${message}`, 'warn')
     }
-    this.answerApproval('allowed-once')
+    // Answer exactly the request the modal was showing: another request may have
+    // arrived, or this one may have been answered, while the grant was in flight.
+    this.answerApproval('allowed-once', pending.id)
   }
 
   answerQuestion(answers: QuestionAnswer[]): void {
@@ -821,9 +900,11 @@ export class SessionController {
     const replayed = replayEvents(events, () => this.nextId++)
     const title = replayed.title ?? ''
     this.stepStartedAt = undefined
+    // Requests from the session we are leaving can no longer be answered.
+    this.cancelApprovals()
     this.set({
       sessionId, title, cwd, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined,
-      usage: undefined, pendingApproval: undefined, pendingQuestion: undefined, permissionPreset,
+      usage: undefined, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
     })
@@ -921,15 +1002,36 @@ export class SessionController {
     const p = (params ?? {}) as Record<string, any>
     if (method === 'approval/request') {
       return new Promise(resolve => {
+        const sessionId = typeof p.sessionId === 'string' && p.sessionId.length > 0 ? p.sessionId : undefined
+        const callId = typeof p.callId === 'string' && p.callId.length > 0 ? p.callId : undefined
+        // A request for another session has no modal this screen could show: settle it
+        // at once so that worker fails closed instead of parking behind an unseen prompt.
+        if (sessionId !== undefined && sessionId !== this.state.sessionId) {
+          resolve({ outcome: 'cancelled' })
+          return
+        }
+        const id = this.nextApprovalId(callId)
+        let settled = false
         const pending: PendingApproval = {
+          id,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(callId === undefined ? {} : { callId }),
           toolName: String(p.toolName ?? 'tool'),
           ...(p.reason === undefined ? {} : { reason: String(p.reason) }),
           resolve: (result) => {
-            this.set({ pendingApproval: undefined })
+            if (settled) return
+            settled = true
+            this.approvalQueue = this.approvalQueue.filter(entry => entry.id !== id)
             resolve(result)
+            // The modal keeps showing whatever is on screen; only advance it when the
+            // request it was showing is the one that just settled.
+            if (this.state.pendingApproval?.id === id) this.set({ pendingApproval: this.approvalQueue[0] })
           },
         }
-        this.set({ pendingApproval: pending })
+        this.approvalQueue = [...this.approvalQueue, pending]
+        // Another request may already be on screen: queue behind it rather than
+        // replacing it, so the prompt the user is reading keeps its identity.
+        if (this.state.pendingApproval === undefined) this.set({ pendingApproval: pending })
       })
     }
     if (method === 'user-question/ask') {
@@ -1220,6 +1322,8 @@ export class SessionController {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    // No modal survives the controller: settle what is queued before the pipe closes.
+    this.cancelApprovals()
     await this.connection.close()
   }
 }

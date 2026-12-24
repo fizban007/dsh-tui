@@ -185,7 +185,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const busy = state.inFlight || state.status === 'running'
   /** A `/btw` side question is running; Esc cancels it before it aborts the main turn. */
-  const btwRunning = state.items.some(item => item.kind === 'btw' && item.status === 'running')
+  // A card being cancelled is still ours: Esc must not fall through to the main turn.
+  const btwRunning = state.items.some(item => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'))
   useEffect(() => {
     if (!busy) { busySince.current = undefined; return }
     busySince.current ??= Date.now()

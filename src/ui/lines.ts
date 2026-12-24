@@ -1035,7 +1035,9 @@ function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): Rendered
   const failed = item.status === 'error'
   const meta = item.status === 'running'
     ? 'running'
-    : item.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'done'
+    : item.status === 'cancelling'
+      ? 'cancelling'
+      : item.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'done'
   out.push(...gutter([{ text: ' ◇ ', color: 'accent', bold: true }], [
     { text: 'btw · ', color: 'accent', bold: true },
     { text: item.question, bold: true },
@@ -1044,7 +1046,8 @@ function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): Rendered
   // The body is the answer the user asked for, so it prints in the normal color —
   // dim is what made the whole card read like a thinking trace.
   const bodyMark: Span[] = [{ text: BTW_GUTTER, color: 'rule' }]
-  if (item.status === 'running') {
+  // Still ours while the cancel is in flight: keep the live steps and shell output.
+  if (item.status === 'running' || item.status === 'cancelling') {
     for (const step of item.steps.slice(-3)) {
       out.push(...gutter(bodyMark, [{ text: `↳ ${step}` }], width, bodyMark))
     }

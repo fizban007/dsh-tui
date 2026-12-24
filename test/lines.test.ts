@@ -777,6 +777,18 @@ describe('btw cards', () => {
     expect(lines).toContain('cancelled')
     expect(lines).not.toContain('failed')
   })
+
+  it('keeps a cancelling side question live until the bridge acknowledges', () => {
+    const cancelling = stateWith([
+      { id: 1, kind: 'btw', btwId: 'btw-1', question: 'where is the parser?', status: 'cancelling', steps: ['read src/parser.ts:1-40'], startedAt: 0 },
+    ])
+    const lines = textOf(buildLogLines(cancelling, 100, false, p))
+    expect(lines[0]).toContain('cancelling')
+    expect(lines[0]).not.toContain('cancelled')
+    // The worker is still running: its steps keep streaming on the card.
+    expect(lines.slice(1).join('\n')).toContain('↳ read src/parser.ts:1-40')
+    expect(lines.join('\n')).not.toContain('failed')
+  })
 })
 
 describe('viewport slicing', () => {

@@ -299,6 +299,74 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
   })
 
+  it('queues concurrent approval requests and settles each with its own outcome', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const first = request('approval/request', { sessionId, callId: 'a', toolName: 'flare_shell', reason: 'run one' })
+    const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell', reason: 'run two' })
+    // The modal the user is reading keeps its identity; the second queues behind it.
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'a', callId: 'a', toolName: 'flare_shell' })
+    expect(controller.pendingApprovals().map(entry => entry.id)).toEqual(['a', 'b'])
+
+    controller.answerApproval('allowed-once')
+    await expect(first).resolves.toEqual({ outcome: 'allowed-once' })
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b', callId: 'b' })
+
+    controller.answerApproval('rejected')
+    await expect(second).resolves.toEqual({ outcome: 'rejected' })
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+    expect(controller.pendingApprovals()).toEqual([])
+
+    // A settled request is settled once: answering again does nothing.
+    controller.answerApproval('cancelled')
+    expect(controller.pendingApprovals()).toEqual([])
+  })
+
+  it('answers exactly the request it was opened for, even when another arrives', async () => {
+    let releaseGrant: () => void = () => {}
+    const grant = new Promise<void>(resolve => { releaseGrant = resolve })
+    const { connection, request } = fakeConnection({ 'flare/allow-session': () => grant })
+    ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['flare/allow-session'] } }
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const first = request('approval/request', { sessionId, callId: 'a', toolName: 'flare_shell' })
+    const granting = controller.approveForSession()
+    // A different request shows up while the session grant is in flight.
+    const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell' })
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'a' })
+    releaseGrant()
+    await granting
+    await expect(first).resolves.toEqual({ outcome: 'allowed-once' })
+    // The late request is untouched: it still needs its own answer.
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b' })
+    controller.answerApproval('rejected')
+    await expect(second).resolves.toEqual({ outcome: 'rejected' })
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+  })
+
+  it('settles queued approvals as cancelled when the session goes away', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const first = request('approval/request', { sessionId, callId: 'a', toolName: 'bash' })
+    const second = request('approval/request', { sessionId, callId: 'b', toolName: 'bash' })
+    await controller.newSession()
+    await expect(first).resolves.toEqual({ outcome: 'cancelled' })
+    await expect(second).resolves.toEqual({ outcome: 'cancelled' })
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+    expect(controller.pendingApprovals()).toEqual([])
+  })
+
+  it('answers an approval request for another session at once instead of parking it', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    await expect(request('approval/request', { sessionId: 'someone-else', callId: 'x', toolName: 'bash' }))
+      .resolves.toEqual({ outcome: 'cancelled' })
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+    expect(controller.pendingApprovals()).toEqual([])
+  })
+
   it('steers a running turn through session/steer, or queues through session/query without it', async () => {
     const first = fakeConnection({ 'session/steer': () => ({ steered: true }) })
     ;(first.connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
@@ -424,6 +492,68 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('btw cancel needs'))).toBe(true)
     resolveBtw({ output: 'success: true\nSummary: ok' })
     await pending
+  })
+
+  it('leaves a /btw card running when the cancel request fails', async () => {
+    let resolveBtw: (value: unknown) => void = () => {}
+    const btwResult = new Promise(resolve => { resolveBtw = resolve })
+    const { connection } = fakeConnection({
+      'flare/btw': () => btwResult,
+      'flare/btw-cancel': () => Promise.reject(new Error('bridge down')),
+    })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
+    const controller = new SessionController(connection)
+    const pending = controller.askBtw('where is the parser?')
+    expect(await controller.cancelBtw()).toBe(false)
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'running' })
+    expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('btw cancel failed'))).toBe(true)
+    // The worker was never stopped, so its answer still lands on the card.
+    resolveBtw({ output: 'success: true\nSummary: The parser lives in src/parser.ts.' })
+    await pending
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'done' })
+  })
+
+  it('does not force a card cancelled when the bridge stopped nothing', async () => {
+    let resolveBtw: (value: unknown) => void = () => {}
+    const btwResult = new Promise(resolve => { resolveBtw = resolve })
+    const { connection } = fakeConnection({
+      'flare/btw': () => btwResult,
+      'flare/btw-cancel': () => ({ cancelled: 0 }),
+    })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
+    const controller = new SessionController(connection)
+    const pending = controller.askBtw('where is the parser?')
+    expect(await controller.cancelBtw()).toBe(false)
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'running' })
+    expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('nothing was running'))).toBe(true)
+    resolveBtw({ output: 'success: true\nSummary: finished first' })
+    await pending
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'done' })
+  })
+
+  it('lets a /btw answer that arrives during the cancel win the race', async () => {
+    let releaseCancel: (value: unknown) => void = () => {}
+    const cancelResult = new Promise(resolve => { releaseCancel = resolve })
+    let resolveBtw: (value: unknown) => void = () => {}
+    const btwResult = new Promise(resolve => { resolveBtw = resolve })
+    const { connection } = fakeConnection({
+      'flare/btw': () => btwResult,
+      'flare/btw-cancel': () => cancelResult,
+    })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
+    const controller = new SessionController(connection)
+    const pending = controller.askBtw('where is the parser?')
+    const cancelling = controller.cancelBtw()
+    // The card is pending, not cancelled: the worker is still running.
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'cancelling' })
+    resolveBtw({ output: 'success: true\nSummary: answered before the cancel landed' })
+    await pending
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({
+      kind: 'btw', status: 'done', output: 'success: true\nSummary: answered before the cancel landed',
+    })
+    releaseCancel({ cancelled: 0 })
+    expect(await cancelling).toBe(false)
+    expect(controller.getSnapshot().items.find(item => item.kind === 'btw')).toMatchObject({ kind: 'btw', status: 'done' })
   })
 
   it('grants a flare approval for the session before allowing the current action', async () => {
