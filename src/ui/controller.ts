@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import type { Connection, ConnectionExit } from '../dsh/connection.js'
-import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
+import { environmentSecretValues, redactSecrets } from '../core/redact.js'
+import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
@@ -618,12 +619,13 @@ export class SessionController {
   /**
    * Last child stderr lines with secret values redacted (for /diag and error
    * reports). `connect()` already redacts on ingest; this second pass covers a
-   * connection that did not, and uses the child's effective environment
-   * (inherited tokens included, not just the target's own env).
+   * connection that did not, and scans the exact environment the child is spawned
+   * with (`dshProcessEnv` — inherited values, the target's `env` and what the
+   * launcher adds, not just the target's own env).
    */
   stderrTail(count = 20): string[] {
     const lines = this.connection.stderrLines ?? []
-    const secrets = effectiveSecretValues(this.connection.target.env ?? {})
+    const secrets = environmentSecretValues(dshProcessEnv(this.connection.target))
     return lines.slice(-count).map(line => redactSecrets(line, secrets))
   }
 

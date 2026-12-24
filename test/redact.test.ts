@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { effectiveSecretValues, redactSecrets, redactUrlCredentials, secretValues, urlHasCredentials } from '../src/core/redact.js'
+import { effectiveSecretValues, environmentSecretValues, redactSecrets, redactUrlCredentials, secretValues, urlHasCredentials } from '../src/core/redact.js'
+import { dshProcessEnv } from '../src/dsh/spawn.js'
+import type { ResolvedTarget } from '../src/types.js'
 
 describe('diagnostic redaction', () => {
   it('collects credential-shaped env values longest-first', () => {
@@ -45,5 +47,33 @@ describe('effective secret values', () => {
     expect(secretValues({ SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', API_KEY: 'abcd1234' }, { skipPaths: true }))
       .toEqual(['abcd1234'])
     expect(secretValues({ SSH_AUTH_SOCK: '/tmp/ssh-agent.sock' })).toEqual(['/tmp/ssh-agent.sock'])
+  })
+})
+
+describe('the environment the child is spawned with', () => {
+  const spawnTarget = (env: Record<string, string> = {}): ResolvedTarget => ({
+    name: 'stub', profile: 'stub', dshHome: '/home/someone/.dsh', cwd: '/repo', patches: [], env,
+  })
+
+  it('scans the child env object as-is, launcher-added keys included', () => {
+    // `dshProcessEnv` is the object handed to `spawn`, so anything the launcher puts
+    // in it (here a credential-shaped key of its own) is scanned — the old
+    // `process.env` + `target.env` merge never saw such a key.
+    const childEnv = {
+      ...dshProcessEnv(spawnTarget({ API_KEY: 'target-marker-1111' }), {
+        GITHUB_TOKEN: 'inherited-marker-2222',
+        SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+      }),
+      SPAWN_TOKEN: 'launcher-marker-3333',
+    }
+    expect(environmentSecretValues(childEnv)).toEqual([
+      'inherited-marker-2222',
+      'launcher-marker-3333',
+      'target-marker-1111',
+    ])
+  })
+
+  it('does not re-merge process.env into an explicit child env', () => {
+    expect(environmentSecretValues({ API_KEY: 'only-marker-4444' })).toEqual(['only-marker-4444'])
   })
 })

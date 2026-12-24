@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { rmSync } from 'node:fs'
 import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
-import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
+import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDump } from './profile.js'
 import { dshBin, dshProcessEnv } from './spawn.js'
 import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
@@ -101,9 +101,10 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   args.push('--patch', overlay.path)
   const childEnv = dshProcessEnv(target)
   // Diagnostics are collected and displayed in several places (`/diag`, `probe`, `raw`,
-  // startup errors), so redact at this one boundary: the secrets come from the same
-  // effective environment the child receives — inherited values included.
-  const secrets = effectiveSecretValues(target.env ?? {})
+  // startup errors), so redact at this one boundary: the secrets are scanned from the
+  // very object the child is spawned with (`childEnv`), so anything the launcher adds
+  // to it is covered along with the inherited and target values.
+  const secrets = environmentSecretValues(childEnv)
   const child = spawn(dshBin(), args, {
     cwd: target.cwd,
     env: childEnv,

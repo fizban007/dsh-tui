@@ -22,12 +22,24 @@ export function secretValues(env: Record<string, string | undefined>, options: S
 }
 
 /**
+ * Credential values of an environment exactly as given — no merging. Pass the very
+ * object a child is spawned with so anything the launcher adds to it is covered too.
+ */
+export function environmentSecretValues(env: NodeJS.ProcessEnv | Record<string, string | undefined>): string[] {
+  return secretValues(env, { skipPaths: true })
+}
+
+/**
  * Credential values of the effective child environment: what the spawned `dsh`
  * actually receives — the inherited process environment plus the target's own env.
  * Scanning only `target.env` misses an inherited `GITHUB_TOKEN` or `*_API_KEY`.
+ *
+ * Prefer {@link environmentSecretValues} over the object the child is spawned with
+ * (`dshProcessEnv(target)`): this helper re-merges process env + target env, so a
+ * key the launcher itself adds would be left out.
  */
 export function effectiveSecretValues(targetEnv: Record<string, string> = {}, base: NodeJS.ProcessEnv = process.env): string[] {
-  return secretValues({ ...base, ...targetEnv }, { skipPaths: true })
+  return environmentSecretValues({ ...base, ...targetEnv })
 }
 
 /** Whether a value embeds URL credentials (`scheme://user[:pass]@host`). */
