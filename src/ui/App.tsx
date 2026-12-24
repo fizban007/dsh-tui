@@ -465,7 +465,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       subtitle: 'newest first · the conversation goes back to before that turn',
       rows: targets.map(target => ({
         label: promptLabel(target.text),
-        detail: `turn ${target.turn} · ${target.hasCheckpoint ? 'checkpoint ready' : 'no checkpoint'}`,
+        detail: `turn ${target.turn} · ${target.hasCheckpoint ? 'checkpoint ready' : 'conversation only'}`,
         value: String(target.turnsBack),
       })),
       index: 0, filter: '', filterable: false,
@@ -524,7 +524,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   /** What `/rewind` flashes: the child id leads, the inherited title follows. */
   const flashRewind = (
-    info: { sessionId: string; title: string; turnsBack: number; treeRestored: boolean },
+    info: { sessionId: string; title: string; turnsBack: number; treeRestored: boolean; conversationOnly?: boolean },
     conversationOnly = false,
   ): void => {
     const id = shortSessionId(info.sessionId)
@@ -534,7 +534,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
     const label = info.title.length > 0 ? `${id} · ${info.title}` : id
     const turns = info.turnsBack === 1 ? '1 turn' : `${info.turnsBack} turns`
-    const suffix = conversationOnly
+    // An intentional conversation-only rewind (asked for, or the adaptive fallback in a
+    // directory that is not a git work tree) is not a failed restore: the controller
+    // says which one happened with `conversationOnly`, so only an attempted restore
+    // that failed keeps the "not restored" wording.
+    const only = conversationOnly || info.conversationOnly === true
+    const suffix = only
       ? ' · conversation only'
       : info.treeRestored ? '' : ' (working tree not restored)'
     showFlash(`Rewound ${turns} to ${label}${suffix}`, 3)
@@ -599,17 +604,23 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (current.action === 'rewind') {
-      // Step two: the same turn, with or without putting the working tree back.
+      // Step two: the same turn, with or without putting the working tree back. A turn
+      // with no checkpoint (or a directory that is not a git work tree, where none can
+      // exist) offers the conversation-only choice alone rather than a file restore
+      // that could only fail.
       const turnsBack = Number(row.value)
       const target = (controller.rewindTargets?.() ?? []).find(entry => entry.turnsBack === turnsBack)
       setRewindChoice({ turnsBack, text: target?.text ?? '' })
+      const rows: PickerRow[] = target?.hasCheckpoint === true
+        ? [
+            { label: 'Rewind conversation & restore files', detail: 'the working tree goes back too', value: 'tree' },
+            { label: 'Rewind conversation only', detail: 'the working tree stays as it is', value: 'conversation' },
+          ]
+        : [{ label: 'Rewind conversation only', detail: 'no checkpoint for this turn · the working tree stays as it is', value: 'conversation' }]
       setPicker({
         action: 'rewind-confirm', title: 'Rewind',
         subtitle: `${row.label}${row.detail === undefined ? '' : `\n${row.detail}`}`,
-        rows: [
-          { label: 'Rewind conversation & restore files', detail: 'the working tree goes back too', value: 'tree' },
-          { label: 'Rewind conversation only', detail: 'the working tree stays as it is', value: 'conversation' },
-        ],
+        rows,
         index: 0, filter: '', filterable: false,
       })
       return

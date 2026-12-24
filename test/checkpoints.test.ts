@@ -214,14 +214,20 @@ describe('rewind checkpoints', () => {
     expect(stored[stored.length - 1]?.turn).toBe(MAX_CHECKPOINTS_PER_SESSION + 7)
   })
 
-  it('skips cleanly outside a git work tree and writes no store', async () => {
+  it('skips cleanly outside a git work tree and records no failure either', async () => {
     const dir = tempDir('dsh-tui-checkpoint-plain-')
     const { env } = stateEnv()
     const result = await captureTurnCheckpoint({ sessionId: 'session-plain', turn: 1, cwd: dir, env })
     expect(result.ok).toBe(false)
+    expect(result.skipped).toBe(true)
     expect(result.checkpoint).toBeUndefined()
     expect(result.error).toContain('not a git work tree')
     expect(existsSync(checkpointsPath('session-plain', env))).toBe(false)
+    // Not a failure: nothing is recorded in the sidecar or in memory, so `/rewind` reads
+    // the ordinary "not recorded" case instead of blaming a capture error.
+    expect(existsSync(checkpointMetaPath('session-plain', env))).toBe(false)
+    expect(captureFailureFor('session-plain', 1, env)).toBeUndefined()
+    expect(checkpointMissReason('session-plain', 1, env)).toEqual({ reason: 'not-recorded' })
   })
 
   it('omits seq when the event carried none and rejects bad input', async () => {
@@ -478,24 +484,27 @@ describe('why a turn has no checkpoint (audit B15)', () => {
     expect(checkpointMissReason('s-legacy', 12, env)).toEqual({ reason: 'not-recorded' })
   })
 
-  it('records a failed capture and names its error', async () => {
-    const plain = tempDir('dsh-tui-checkpoint-fail-')
+  it('records a failed capture inside a git work tree and names its error', async () => {
+    // A real failure — the repository's index is unreadable, so the snapshot's
+    // `git add -A` fails — as opposed to a plain directory, which is skipped silently.
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.git', 'index'), 'not a git index', 'utf8')
     const { env } = stateEnv()
-    const failed = await captureTurnCheckpoint({ sessionId: 's-fail', turn: 2, cwd: plain, env })
+    const failed = await captureTurnCheckpoint({ sessionId: 's-fail', turn: 2, cwd: repo, env })
     expect(failed.ok).toBe(false)
-    expect(checkpointMissReason('s-fail', 2, env)).toEqual({
-      reason: 'capture-failed',
-      error: `${plain} is not a git work tree (or git is unavailable): no snapshot taken`,
-    })
+    expect(failed.skipped).toBeUndefined()
+    expect(failed.error).toMatch(/^git add -A: /)
+    expect(checkpointMissReason('s-fail', 2, env)).toEqual({ reason: 'capture-failed', error: failed.error })
     expect(captureFailureFor('s-fail', 2, env)).toMatchObject({ turn: 2 })
     // Turn 1 was never attempted: that is the ordinary "not recorded" case.
     expect(checkpointMissReason('s-fail', 1, env)).toEqual({ reason: 'not-recorded' })
   })
 
   it('keeps the failure in the sidecar for a later process', async () => {
-    const plain = tempDir('dsh-tui-checkpoint-fail-persist-')
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.git', 'index'), 'not a git index', 'utf8')
     const { env } = stateEnv()
-    await captureTurnCheckpoint({ sessionId: 's-fail-persist', turn: 2, cwd: plain, env })
+    await captureTurnCheckpoint({ sessionId: 's-fail-persist', turn: 2, cwd: repo, env })
     const meta = JSON.parse(readFileSync(checkpointMetaPath('s-fail-persist', env), 'utf8')) as { failures: Array<{ turn: number }> }
     expect(meta.failures).toHaveLength(1)
     expect(meta.failures[0]).toMatchObject({ turn: 2 })

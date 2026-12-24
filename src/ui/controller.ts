@@ -237,6 +237,13 @@ export interface RewindInfo {
   at?: number
   /** Whether the working tree was put back to the checkpoint's tree. */
   treeRestored: boolean
+  /**
+   * The rewind left the working tree alone on purpose — either asked to
+   * (`restoreTree: false`) or because the directory is not a git work tree, where a
+   * checkpoint can exist at all. Absent when a tree restore was attempted, so an
+   * attempted restore that failed (`treeRestored: false`) is never mistaken for this.
+   */
+  conversationOnly?: boolean
   /** Number of files written from the tree, when it was restored. */
   restoredFiles?: number
   /** Number of files removed (created after the target turn), when it was restored. */
@@ -493,6 +500,11 @@ export class SessionController {
    * point is visible instead of silent; a capture cancelled because the session closed
    * or was replaced says nothing — it belongs to a session that is gone, and its notice
    * would land on whatever session is on screen now.
+   *
+   * A directory that is not a git work tree is skipped silently (`result.skipped`):
+   * checkpoints only exist in git work trees, so there is nothing to warn about there —
+   * `/rewind` adapts by rewinding the conversation alone. The notice is for a real
+   * failure inside a work tree, where a restore the user expects would be missing.
    */
   private async captureCheckpoint(turn: number, seq: number | undefined): Promise<void> {
     const sessionId = this.state.sessionId
@@ -510,7 +522,7 @@ export class SessionController {
       this.captureWarned = undefined
       return
     }
-    if (result.aborted === true) return
+    if (result.aborted === true || result.skipped === true) return
     if (this.closing || this.state.sessionId !== sessionId) return
     const error = result.error ?? 'unknown error'
     // Warn once per distinct failure: a directory that never becomes a git work tree
@@ -1144,12 +1156,19 @@ export class SessionController {
    *
    * `options.restoreTree: false` rewinds the conversation alone: no snapshot of the
    * working tree is taken, no checkpoint is restored, and the files are left exactly
-   * as they are (`treeRestored: false`). That path never needs a checkpoint — only the
-   * turn's `turn/end` event index the fork is cut at — so it works for a turn whose
-   * capture failed, was dropped by the cap, or happened before this TUI session.
+   * as they are (`treeRestored: false`, `conversationOnly: true`). That path never needs
+   * a checkpoint — only the turn's `turn/end` event index the fork is cut at — so it
+   * works for a turn whose capture failed, was dropped by the cap, or happened before
+   * this TUI session.
+   *
+   * With no `restoreTree` option the rewind **adapts to the directory**: inside a git
+   * work tree it restores the tree (and refuses when the turn has no checkpoint, so a
+   * missing restore is never silent); outside one it falls back to a conversation-only
+   * rewind, because no checkpoint can exist there. `options.restoreTree: true` asks for
+   * the tree explicitly, so it still refuses outside a git work tree.
    */
   async rewindSession(turnsBack = 1, options?: { restoreTree?: boolean }): Promise<RewindInfo> {
-    const restoreTree = options?.restoreTree !== false
+    const requestedRestore = options?.restoreTree
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
@@ -1180,6 +1199,13 @@ export class SessionController {
       throw new Error(`nothing to rewind to: the session has ${turns} completed turn${turns === 1 ? '' : 's'}`)
     }
     const checkpoint = checkpoints.find(entry => entry.turn === target)
+    // Adaptive default (no explicit `restoreTree`): a directory that is not a git work
+    // tree can hold no checkpoint at all, so the rewind falls back to the conversation
+    // alone instead of refusing. Inside a work tree the restore stays the default and a
+    // missing checkpoint still refuses below, so a git repository never silently skips
+    // the file restore the user expects.
+    const restoreTree = requestedRestore !== false
+      && !(requestedRestore === undefined && checkpoint === undefined && !(await isGitWorkTree(cwd)))
     if (checkpoint === undefined && restoreTree) {
       // Each cause is told apart, so the refusal never reads as the wrong one: the
       // directory may not be a repository at all (nothing is ever captured there); the
@@ -1282,6 +1308,7 @@ export class SessionController {
       turnsBack: n,
       at,
       treeRestored,
+      ...(restoreTree ? {} : { conversationOnly: true }),
       ...(restored !== undefined && restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
     }
   }

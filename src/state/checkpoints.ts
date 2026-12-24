@@ -59,6 +59,12 @@ import { dirname, join, relative, resolve } from 'node:path'
  * process is also kept in memory, because the case that makes a capture fail (an
  * unwritable state directory) is the one where the sidecar cannot be written either.
  *
+ * A directory that is not a git work tree is **not** a capture failure: there is
+ * nothing to snapshot there, so `captureTurnCheckpoint` reports `{ ok: false, skipped:
+ * true }` and records nothing — no sidecar, no notice — and `/rewind` adapts by
+ * rewinding the conversation alone. Real failures inside a work tree (a failing git,
+ * an unwritable store, a corrupt index) keep the full treatment below.
+ *
  * A capture runs in the background and is **cancellable** (audit S13): the controller
  * passes an `AbortSignal`, so closing the session or switching to another one kills
  * the `git` child that is running instead of leaving it behind, and the capture
@@ -189,6 +195,12 @@ export interface CheckpointResult {
   error?: string
   /** The caller's signal aborted the capture before it finished (not a failure). */
   aborted?: boolean
+  /**
+   * The directory is not a git work tree, so no checkpoint is taken there at all: a
+   * deliberate silent skip, not a failure. Nothing is recorded (no sidecar, no notice)
+   * and `/rewind` adapts by rewinding the conversation alone.
+   */
+  skipped?: boolean
 }
 
 function stateBase(env: NodeJS.ProcessEnv): string {
@@ -542,6 +554,11 @@ export interface SnapshotResult {
   error?: string
   /** The caller's signal aborted the snapshot before it finished (audit S13). */
   aborted?: boolean
+  /**
+   * `cwd` is not inside a git work tree (or git is unavailable there): there is nothing
+   * to snapshot, which is a directory to leave alone rather than a capture error.
+   */
+  notGitWorkTree?: boolean
 }
 
 /** What a snapshot can be given besides its directory. */
@@ -633,7 +650,7 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
   // snapshots the whole repository.
   const root = await gitRepoRoot(cwd, signal)
   if (isAborted(signal)) return abortedSnapshot()
-  if (root === undefined) return { ok: false, error: `${cwd} is not a git work tree` }
+  if (root === undefined) return { ok: false, notGitWorkTree: true, error: `${cwd} is not a git work tree` }
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
@@ -964,9 +981,13 @@ export function saveRewindState(
  * with a reason when the directory is not a git work tree, `git` is unavailable,
  * or the store cannot be written — a turn never fails over this.
  *
- * A failure is recorded (in memory and, when the store is writable, in the sidecar) so
- * a later `/rewind` aimed at this turn can name the reason instead of blaming the day
- * the TUI session started (audit B15). A successful capture clears that record.
+ * A directory that is not a git work tree (or where git is unavailable) is skipped
+ * silently: the result is `{ ok: false, skipped: true }` and **nothing is recorded**,
+ * because nothing about that capture went wrong — `/rewind` there rewinds the
+ * conversation alone. Any other failure (a failing git, a corrupt index, an unwritable
+ * store) is recorded in memory and, when the store is writable, in the sidecar, so a
+ * later `/rewind` aimed at this turn can name the reason instead of blaming the day the
+ * TUI session started (audit B15). A successful capture clears that record.
  *
  * `input.signal` cancels a capture in flight: the running git child is killed, the
  * result is `{ ok: false, aborted: true }`, and the cancellation is recorded as the
@@ -985,6 +1006,13 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
     // names the cancellation instead of guessing (audit S13).
     recordCaptureFailure(sessionId, turn, ABORTED_CAPTURE, env, input.now ?? Date.now)
     return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+  }
+  if (snapshot.notGitWorkTree === true) {
+    // Not a git work tree: there is nothing to snapshot here, and that is not a failure.
+    // No capture failure is recorded (a sidecar under the state directory would claim the
+    // capture went wrong and would outlive the session), and callers stay silent about
+    // it — `/rewind` adapts to the directory by rewinding the conversation alone.
+    return { ok: false, skipped: true, error: snapshotFailure(input.cwd, snapshot) }
   }
   if (snapshot.tree === undefined) {
     const error = snapshotFailure(input.cwd, snapshot)

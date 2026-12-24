@@ -1282,7 +1282,9 @@ describe('SessionController', () => {
     }
   })
 
-  it('writes no checkpoint when the session directory is not a git work tree', async () => {
+  it('writes no checkpoint and stays silent when the session directory is not a git work tree', async () => {
+    // Not a repository is not a failure: nothing is captured, nothing is recorded, and
+    // the transcript carries no warn notice for a turn that could never have a rewind point.
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-state-'))
     const previousState = process.env.XDG_STATE_HOME
     process.env.XDG_STATE_HOME = join(state, 'state')
@@ -1294,6 +1296,9 @@ describe('SessionController', () => {
       await new Promise(resolve => { setTimeout(resolve, 200) })
       expect(existsSync(checkpointsPath(sessionId))).toBe(false)
       expect(loadCheckpoints(sessionId)).toEqual([])
+      const warnings = controller.getSnapshot().items.filter(item => item.kind === 'notice' && item.style === 'warn')
+      expect(warnings).toEqual([])
+      expect(checkpointMissReason(sessionId, 1)).toEqual({ reason: 'not-recorded' })
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
@@ -1301,12 +1306,22 @@ describe('SessionController', () => {
     }
   })
 
-  it('surfaces a failed checkpoint capture once as a warn notice (audit S13)', async () => {
-    // The default fake target's cwd is /tmp, which is not a git work tree: every turn
-    // fails to snapshot, and the first one says so in the transcript.
+  it('surfaces a failed checkpoint capture inside a git work tree once as a warn notice (audit S13)', async () => {
+    // A real failure inside a repository: the state directory is a file, so the snapshot
+    // succeeds but the checkpoint store cannot be written. Every turn fails the same way,
+    // and the first one says so in the transcript.
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-warn-repo-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-warn-state-'))
     const previousState = process.env.XDG_STATE_HOME
-    process.env.XDG_STATE_HOME = join(state, 'state')
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    const notADir = join(state, 'state-is-a-file')
+    writeFileSync(notADir, 'not a directory', 'utf8')
+    process.env.XDG_STATE_HOME = notADir
     const waitForNotice = async (controller: SessionController): Promise<void> => {
       const deadline = Date.now() + 10_000
       while (Date.now() < deadline && !controller.getSnapshot().items.some(item => item.kind === 'notice')) {
@@ -1315,6 +1330,7 @@ describe('SessionController', () => {
     }
     try {
       const { connection, notify } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       notify('session.event', { sessionId, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
@@ -1324,19 +1340,16 @@ describe('SessionController', () => {
       await new Promise(resolve => { setTimeout(resolve, 300) })
       const warnings = controller.getSnapshot().items.filter(item => item.kind === 'notice' && item.style === 'warn')
       expect(warnings).toHaveLength(1)
-      expect(warnings[0]).toMatchObject({
-        kind: 'notice',
-        style: 'warn',
-        text: 'checkpoint not recorded for turn 1: /tmp is not a git work tree (or git is unavailable): no snapshot taken',
-      })
+      expect(warnings[0]).toMatchObject({ kind: 'notice', style: 'warn' })
+      expect((warnings[0] as { text: string }).text).toMatch(/^checkpoint not recorded for turn 1: /)
       // The reason is recorded too, so `/rewind` names it rather than guessing.
-      expect(checkpointMissReason(sessionId, 1)).toEqual({
-        reason: 'capture-failed',
-        error: '/tmp is not a git work tree (or git is unavailable): no snapshot taken',
-      })
+      const miss = checkpointMissReason(sessionId, 1)
+      expect(miss.reason).toBe('capture-failed')
+      expect((miss as { error?: string }).error ?? '').toContain('ENOTDIR')
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
       rmSync(state, { recursive: true, force: true })
     }
   })
@@ -1529,7 +1542,7 @@ describe('SessionController', () => {
 
       const info = await controller.rewindSession(1, { restoreTree: false })
       expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, at: 4, origin: 'rewind' }])
-      expect(info).toMatchObject({ sessionId: 'child-conv', from: parent, turn: 1, turnsBack: 1, at: 4, treeRestored: false })
+      expect(info).toMatchObject({ sessionId: 'child-conv', from: parent, turn: 1, turnsBack: 1, at: 4, treeRestored: false, conversationOnly: true })
       expect(info.restoredFiles).toBeUndefined()
       // No snapshot and no checkout: the working tree is exactly as turn 2 left it.
       expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('three\n')
@@ -1555,7 +1568,7 @@ describe('SessionController', () => {
     }
   })
 
-  it('rewinds the conversation alone without a checkpoint or a git work tree (Wave 2)', async () => {
+  it('rewinds the conversation alone without a checkpoint or a git work tree (Wave 2, adaptive)', async () => {
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-conv-nockpt-'))
     const previousState = process.env.XDG_STATE_HOME
     process.env.XDG_STATE_HOME = join(state, 'state')
@@ -1586,16 +1599,38 @@ describe('SessionController', () => {
         return { controller, parent, calls: fake.calls }
       }
 
-      // With the tree in scope this refuses: /tmp is not a git work tree, so no checkpoint
-      // for turn 1 can exist. The conversation-only path needs neither.
+      // Asking for the tree explicitly still refuses: /tmp is not a git work tree, so no
+      // checkpoint for turn 1 can exist.
       const withTree = setup()
-      await expect(withTree.controller.rewindSession(1)).rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
+      await expect(withTree.controller.rewindSession(1, { restoreTree: true }))
+        .rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
+
+      // The default adapts to the directory: outside a git work tree no checkpoint can
+      // exist, so `/rewind` falls back to the conversation alone instead of refusing.
+      const adaptive = setup()
+      const adaptiveInfo = await adaptive.controller.rewindSession(1)
+      // The fork is cut at turn 1's `turn/end`, whose event index is 2 in the log.
+      expect(adaptive.calls.find(call => call[0] === 'session/fork'))
+        .toEqual(['session/fork', { sessionId: adaptive.parent, at: 2, origin: 'rewind' }])
+      expect(adaptiveInfo).toMatchObject({
+        sessionId: 'child-no-tree', from: adaptive.parent, turn: 1, turnsBack: 1, at: 2,
+        treeRestored: false, conversationOnly: true,
+      })
+      expect(adaptiveInfo.restoredFiles).toBeUndefined()
+      // The dim notice names it as conversation-only, so the fallback is visible.
+      const adaptiveNotices = adaptive.controller.getSnapshot().items
+        .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+      expect(adaptiveNotices).toContainEqual({
+        id: expect.any(Number),
+        kind: 'notice',
+        style: 'dim',
+        text: `Rewound 1 turn to child-no from ${adaptive.parent.slice(0, 8)} · turn 1 (conversation only)`,
+      })
 
       const { controller, parent, calls } = setup()
       const info = await controller.rewindSession(1, { restoreTree: false })
-      // The fork is cut at turn 1's `turn/end`, whose event index is 2 in the log.
       expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, at: 2, origin: 'rewind' }])
-      expect(info).toMatchObject({ sessionId: 'child-no-tree', from: parent, turn: 1, turnsBack: 1, at: 2, treeRestored: false })
+      expect(info).toMatchObject({ sessionId: 'child-no-tree', from: parent, turn: 1, turnsBack: 1, at: 2, treeRestored: false, conversationOnly: true })
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
@@ -1846,9 +1881,11 @@ describe('SessionController', () => {
       // No completed turns yet.
       await expect(controller.rewindSession(1)).rejects.toThrow('nothing to rewind to')
       // A session with turns but no checkpoint: the default cwd (`/tmp`) is not a git
-      // work tree at all, and that is what the refusal names.
+      // work tree at all, so an explicit tree restore is what the refusal names (the
+      // adaptive default falls back to conversation-only there instead of refusing).
       ;(controller as unknown as { turnCount: number }).turnCount = 3
-      await expect(controller.rewindSession(1)).rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
+      await expect(controller.rewindSession(1, { restoreTree: true }))
+        .rejects.toThrow('rewind needs the working directory to be a git work tree: /tmp is not one')
       await expect(controller.rewindSession(9)).rejects.toThrow('nothing to rewind to')
       await expect(controller.rewindSession(-1)).rejects.toThrow('rewind needs a number of turns (/rewind [n])')
       // `/rewind 0` (restore the latest checkpoint) with nothing recorded: same split —

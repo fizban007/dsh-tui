@@ -471,6 +471,32 @@ describe('inline mode (audit B8)', () => {
     restored.unmount()
     await tick()
     expect(zeroOut.text()).toContain('Restored the latest checkpoint in c9 (working tree not restored)')
+
+    // A rewind that left the tree alone on purpose (the adaptive fallback outside a git
+    // work tree) says `conversation only`, not that a restore failed.
+    const adaptiveStub = controller as unknown as { rewindSession: (turnsBack?: number) => Promise<unknown> }
+    adaptiveStub.rewindSession = async (turnsBack?: number) => ({
+      sessionId: 'c9', title: 'rb', from: 'parent', turn: 2,
+      turnsBack: turnsBack ?? 1, at: 12, treeRestored: false, conversationOnly: true,
+    })
+    const adaptiveIn = fakeStdin()
+    const adaptiveOut = new Capture()
+    const adaptive = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: adaptiveOut as unknown as NodeJS.WritableStream,
+      stdin: adaptiveIn as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    })
+    await tick()
+    adaptiveIn.write('/rewind')
+    await tick()
+    adaptiveIn.write('\r')
+    await tick()
+    adaptive.unmount()
+    await tick()
+    expect(adaptiveOut.text()).toContain('Rewound 1 turn to c9 · rb · conversation only')
+    expect(adaptiveOut.text()).not.toContain('working tree not restored')
   })
 
   it('paints the streaming tail in the live frame when the app exits mid-stream', async () => {
@@ -824,7 +850,7 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const out = stdout.text()
     expect(out).toContain('Rewind to a turn')
     expect(out).toContain('second prompt')
-    expect(out).toContain('turn 2 · no checkpoint')
+    expect(out).toContain('turn 2 · conversation only')
     expect(out).toContain('turn 1 · checkpoint ready')
     // newest first: inside the picker list the second turn sits above the first
     const listStart = out.indexOf('Rewind to a turn')
@@ -846,13 +872,16 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     expect(out).not.toContain('Rewind to a turn')
   })
 
-  it('shows the two ways to rewind after choosing a turn, then refills the prompt', async () => {
+  it('shows the two ways to rewind after choosing a turn with a checkpoint, then refills the prompt', async () => {
     const { controller, calls } = rewindController()
 
-    // Step two: the chosen turn with the file-restoring and conversation-only choices.
+    // Step two: the turn that HAS a checkpoint (the second row, turnsBack 2) offers both
+    // the file-restoring and the conversation-only choice.
     const confirm = mountPlain(controller)
     await tick()
     await doubleEsc(confirm.stdin)
+    confirm.stdin.write('\x1b[B')
+    await tick()
     confirm.stdin.write('\r')
     await tick()
     confirm.app.unmount()
@@ -860,13 +889,15 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const confirmOut = confirm.stdout.text()
     expect(confirmOut).toContain('Rewind conversation & restore files')
     expect(confirmOut).toContain('Rewind conversation only')
-    expect(confirmOut).toContain('second prompt')
+    expect(confirmOut).toContain('first prompt')
     expect(calls).toEqual([])
 
     // Step three: the second row rewinds the conversation alone and puts the prompt back.
     const conversationOnly = mountPlain(controller)
     await tick()
     await doubleEsc(conversationOnly.stdin)
+    conversationOnly.stdin.write('\x1b[B')
+    await tick()
     conversationOnly.stdin.write('\r')
     await tick()
     conversationOnly.stdin.write('\x1b[B')
@@ -875,25 +906,67 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     await tick()
     conversationOnly.app.unmount()
     await tick()
-    expect(calls).toEqual([[1, { restoreTree: false }]])
+    expect(calls).toEqual([[2, { restoreTree: false }]])
     const doneOut = conversationOnly.stdout.text()
-    expect(doneOut).toContain('Rewound 1 turn to child-9 · rewound · conversation only')
-    // the prompt the rewind retracted is back in the input, twice: as the picker label
-    // earlier in the transcript is not there, the frame's prompt line carries it
-    expect(doneOut).toContain('second prompt')
+    expect(doneOut).toContain('Rewound 2 turns to child-9 · rewound · conversation only')
+    // the prompt the rewind retracted is back in the input: the frame's prompt line
+    // carries it
+    expect(doneOut).toContain('first prompt')
 
     // ... and the first row restores the working tree as an ordinary rewind does.
     const restore = mountPlain(controller)
     await tick()
     await doubleEsc(restore.stdin)
+    restore.stdin.write('\x1b[B')
+    await tick()
     restore.stdin.write('\r')
     await tick()
     restore.stdin.write('\r')
     await tick()
     restore.app.unmount()
     await tick()
-    expect(calls).toEqual([[1, { restoreTree: false }], [1, { restoreTree: true }]])
-    expect(restore.stdout.text()).toContain('Rewound 1 turn to child-9 · rewound')
+    expect(calls).toEqual([[2, { restoreTree: false }], [2, { restoreTree: true }]])
+    expect(restore.stdout.text()).toContain('Rewound 2 turns to child-9 · rewound')
+  })
+
+  it('offers only the conversation-only rewind for a turn without a checkpoint', async () => {
+    const { controller, calls } = rewindController()
+
+    // Step one: the newest turn has no checkpoint and is labelled as conversation-only.
+    const list = mountPlain(controller)
+    await tick()
+    await doubleEsc(list.stdin)
+    list.app.unmount()
+    await tick()
+    const listOut = list.stdout.text()
+    expect(listOut).toContain('turn 2 · conversation only')
+    expect(listOut).toContain('turn 1 · checkpoint ready')
+    expect(listOut).not.toContain('no checkpoint')
+
+    // Step two: the choice list has no dead file-restore row — only the conversation.
+    const step2 = mountPlain(controller)
+    await tick()
+    await doubleEsc(step2.stdin)
+    step2.stdin.write('\r')
+    await tick()
+    step2.app.unmount()
+    await tick()
+    const step2Out = step2.stdout.text()
+    expect(step2Out).toContain('Rewind conversation only')
+    expect(step2Out).not.toContain('Rewind conversation & restore files')
+
+    // Confirming it rewinds the conversation alone, with no tree option.
+    const confirm = mountPlain(controller)
+    await tick()
+    await doubleEsc(confirm.stdin)
+    confirm.stdin.write('\r')
+    await tick()
+    confirm.stdin.write('\r')
+    await tick()
+    confirm.app.unmount()
+    await tick()
+    expect(calls).toEqual([[1, { restoreTree: false }]])
+    expect(confirm.stdout.text()).toContain('Rewound 1 turn to child-9 · rewound · conversation only')
   })
 
   it('reports a failed rewind from the picker as an error notice', async () => {
