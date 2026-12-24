@@ -1,16 +1,17 @@
 /**
- * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus five session verbs the TUI needs:
- * session/cancel, session/close, session/list, session/set-config, session/history.
+ * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
+ * session/cancel, session/close, session/list, session/set-config, session/history, session/fork.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { createSessionDetailCache, listSessionsFrom } from './sessions.js'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'session/fork', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
 const PROTOCOL_VERSION = 1
 /**
@@ -93,6 +94,7 @@ class BridgeServer extends BaseServer {
       case 'session/list': return this.listSessions(params)
       case 'session/set-config': return this.setSessionConfig(params)
       case 'session/history': return this.sessionHistory(params)
+      case 'session/fork': return this.forkSession(params)
       case 'llm/catalog': return this.modelCatalog(params)
       case 'llm/model': return this.modelInfo(params)
       case 'permission/catalog': return this.permissionCatalog()
@@ -417,6 +419,18 @@ class BridgeServer extends BaseServer {
     // session instead of taking one slice from the end. The cache keeps a log the
     // jsonl store had to be read whole for, so a resume walk reads it once.
     return await readSessionHistory(persistence, params ?? {}, historyLogCache)
+  }
+
+  private async forkSession(params: any): Promise<any> {
+    const sessionData = this.service('sessionData')
+    if (sessionData === undefined || typeof sessionData.open !== 'function') {
+      throw new Error('session/fork needs the sessionData service in this profile')
+    }
+    // The fork itself lives in ./fork.ts (pure, tested with a fake sessionData): a
+    // stored session is opened for reading, forked into a seeded child through
+    // storage, optionally titled, and the child's write handle is released so the
+    // TUI can `session/resume` the new id.
+    return await forkStoredSession(sessionData, params ?? {})
   }
 }
 
