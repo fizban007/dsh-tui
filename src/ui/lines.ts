@@ -1118,6 +1118,12 @@ interface LogPrefixBlock {
   printed: boolean
   /** Line offset of each prefix item, so a live-tail split inside the prefix is answerable. */
   itemLines: number[]
+  /**
+   * Tool calls in the prefix that had no result when it was rendered. Their rows show
+   * the call running; once any of them gets a result (a result can land after its
+   * turn closed, e.g. when a cancelled turn's tools settle late) the prefix is stale.
+   */
+  openCalls: string[]
 }
 
 /**
@@ -1204,19 +1210,22 @@ function lastTurnEndIndex(items: Item[]): number {
 }
 
 /**
- * Whether a finalized prefix rendered the same rows whatever `workerProgress` says.
+ * Whether a cached finalized prefix still renders exactly as it did.
  *
- * A tool call only reads live progress while it has no result yet
- * (`result === undefined ? state.workerProgress?.[callId] : undefined`), so a prefix
- * whose calls all have their results is independent of progress — a progress event
- * cannot change a single row of it. A prefix that holds a still-running call (a worker
- * lane the turn closed around) does depend on it and has to be rendered again.
+ * A tool call's rows depend on its result and, while it has none, on live
+ * `workerProgress`. So the prefix is reusable when none of the calls that were open
+ * when it was rendered has a result now, and — if any is still open — when the
+ * progress object is the same one it was rendered with. A prefix whose calls were
+ * all answered is independent of progress, so a progress event re-renders only the
+ * open turn.
  */
-function prefixIgnoresProgress(prefix: LogPrefixBlock, results: Map<string, Extract<Item, { kind: 'tool-result' }>>): boolean {
-  for (const item of prefix.items) {
-    if (item.kind === 'tool-call' && !results.has(item.callId)) return false
-  }
-  return true
+function prefixStillValid(
+  prefix: LogPrefixBlock,
+  results: Map<string, Extract<Item, { kind: 'tool-result' }>>,
+  progressSame: boolean,
+): boolean {
+  if (prefix.openCalls.some(callId => results.has(callId))) return false
+  return prefix.openCalls.length === 0 || progressSame
 }
 
 /** The tool-group class an item belongs to, or undefined when it is not a tool item at all. */
@@ -1535,8 +1544,9 @@ export function buildLogLinesSplit(
   const itemLines: number[] | undefined = cache === undefined ? undefined : []
   // A worker progress event leaves a finalized prefix untouched (every call in it has
   // its result, and only a result-less call reads progress), so the open turn is the
-  // only thing re-rendered. A prefix holding a still-running call re-renders whole.
-  const candidate = keyHit && cache.prefix !== undefined && (progressSame || prefixIgnoresProgress(cache.prefix, results))
+  // only thing re-rendered. A prefix holding a still-running call re-renders whole, as
+  // does one where such a call has since been answered.
+  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, progressSame)
     ? cache.prefix
     : undefined
   if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
@@ -1593,6 +1603,9 @@ export function buildLogLinesSplit(
         consumed: boundary.consumed,
         printed: boundary.printed,
         itemLines: (itemLines ?? []).slice(0, cut + 1),
+        openCalls: items.slice(0, cut + 1)
+          .filter((item): item is Extract<Item, { kind: 'tool-call' }> => item.kind === 'tool-call' && !results.has(item.callId))
+          .map(item => item.callId),
       }
     } else if (cut < 0) {
       cache.prefix = undefined

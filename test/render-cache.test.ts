@@ -68,6 +68,28 @@ describe('log render cache', () => {
     expect(textOf(buildLogLines(stateWith(streaming), 100, false, p, {}, cache))).toEqual(uncached(stateWith(streaming)))
   })
 
+  it('re-renders a completed turn whose open tool call is answered after the turn closed', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(2)
+    // A cancelled turn: the call never got its result before the receipt.
+    const cancelled: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'run the slow thing' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'late', name: 'bash', args: JSON.stringify({ command: 'sleep 100' }), startedAt: 0 },
+      { id: nextId + 2, kind: 'turn-end', outcome: 'aborted' },
+    ]
+    const before = textOf(buildLogLines(stateWith(cancelled), 100, false, p, {}, cache))
+    expect(before).toEqual(textOf(buildLogLines(stateWith(cancelled), 100, false, p)))
+    // The tool settles after the receipt.
+    const settled: Item[] = [
+      ...cancelled,
+      { id: nextId + 3, kind: 'tool-result', callId: 'late', name: 'bash', status: 'error', output: 'killed' },
+    ]
+    const after = textOf(buildLogLines(stateWith(settled), 100, false, p, {}, cache))
+    expect(after).toEqual(textOf(buildLogLines(stateWith(settled), 100, false, p)))
+    expect(after).not.toEqual(before)
+  })
+
   it('caches only up to the last completed turn', () => {
     const cache = createLogRenderCache()
     const { items, nextId } = transcript(2)
