@@ -85,6 +85,77 @@ describe('config overrides', () => {
       "    label: 'it''s here'",
     ].join('\n'))
   })
+  it("keeps the row's other config keys when it overrides one (a row patch replaces the whole config)", () => {
+    const rows = parseDump(`- id: llm-flare
+  name: 'dsh-flare'
+  disabled: false
+  config:
+    baseURL: http://192.0.2.10:8001
+    catalog: flare
+`)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'llm-flare': { baseURL: 'http://new:9001' } },
+    })
+    expect(text).toContain([
+      "- id: 'llm-flare'",
+      '  config:',
+      "    baseURL: 'http://new:9001'",
+      '    catalog: flare',
+    ].join('\n'))
+    // The override's key only — `catalog` is preserved, not reported as changed.
+    expect(summarizeOverlay(rows, { mode: 'stock', configOverrides: { 'llm-flare': { baseURL: 'http://new:9001' } } }).overridden)
+      .toEqual(['llm-flare (baseURL=http://new:9001)'])
+  })
+  it('preserves typed scalars and nested config verbatim while replacing one key', () => {
+    const rows = parseDump(`- id: flare-agent
+  name: 'dsh-flare'
+  disabled: false
+  config:
+    progressUpdates: false
+    retries: 3
+    roots:
+      - /a
+      - /b
+    task: !!js ctx.task
+`)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'flare-agent': { loadAgentsMd: false } },
+    })
+    expect(text).toContain([
+      "- id: 'flare-agent'",
+      '  config:',
+      '    progressUpdates: false',
+      '    retries: 3',
+      '    roots:',
+      '      - /a',
+      '      - /b',
+      '    task: !!js ctx.task',
+      '    loadAgentsMd: false',
+    ].join('\n'))
+  })
+  it('keeps the preserved config when the overridden row is also disabled', () => {
+    const rows = parseDump(`- id: agent-preset-registry
+  name: '@deepseek-ai/dsh-agent-preset-registry'
+  disabled: false
+  config:
+    strict: true
+`)
+    const text = buildOverlayText(target, rows, {
+      mode: 'bridge',
+      bridgePath: '/x',
+      configOverrides: { 'agent-preset-registry': { verbose: true } },
+    })
+    expect(text).toContain([
+      "- id: 'agent-preset-registry'",
+      '  disabled: true',
+      '  config:',
+      '    strict: true',
+      '    verbose: true',
+    ].join('\n'))
+    expect(text.match(/agent-preset-registry/g)?.length).toBe(1)
+  })
   it('writes no entry for a row the profile does not have and reports it as ignored', () => {
     const rows = parseDump(ROWS)
     const options = { mode: 'bridge' as const, bridgePath: '/x', configOverrides: { 'flare-agent': { allowUnsafe: true } } }

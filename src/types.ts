@@ -34,6 +34,12 @@ export interface DshRow {
   name: string
   disabled: boolean
   config: Record<string, string>
+  /**
+   * The row's `config:` block exactly as `dsh --dump-config` printed it (4-space
+   * base indent, nested maps/lists and typed scalars intact). A row patch replaces
+   * the whole config, so an override has to re-emit the rest of the row from here.
+   */
+  configBlock?: string[]
 }
 
 export interface ModelRoute {

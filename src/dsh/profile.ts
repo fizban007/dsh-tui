@@ -23,7 +23,7 @@ export function parseDump(text: string): DshRow[] {
     const line = rawLine.replace(/\s+$/, '')
     const idMatch = /^- id:\s*(.+)$/.exec(line)
     if (idMatch !== null) {
-      current = { id: stripQuotes(idMatch[1] ?? ''), name: '', disabled: false, config: {} }
+      current = { id: stripQuotes(idMatch[1] ?? ''), name: '', disabled: false, config: {}, configBlock: [] }
       rows.push(current)
       inConfig = false
       continue
@@ -44,7 +44,14 @@ export function parseDump(text: string): DshRow[] {
       inConfig = true
       continue
     }
+    // Another 2-space row field (`inject:`, `name:`, …) ends the config block, so its
+    // children are not mistaken for config entries.
+    if (/^ {0,2}\S/.test(line)) { inConfig = false; continue }
     if (inConfig) {
+      // Keep the block verbatim (nested maps, lists, typed scalars) so an overlay
+      // override can re-emit the row's complete config — a dsh row patch replaces
+      // the whole config, so the keys we do not override must survive too.
+      if (/^ {4,}\S/.test(line)) current.configBlock?.push(line)
       const m = /^    ([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line)
       if (m !== null && m[2] !== undefined && m[2].length > 0 && !m[2].startsWith('!!')) {
         current.config[m[1] ?? ''] = stripQuotes(m[2])
@@ -54,8 +61,21 @@ export function parseDump(text: string): DshRow[] {
   return rows
 }
 
+/**
+ * The `dsh` arguments that print a target's composed profile. The user's own
+ * `--patch` overlays are passed exactly as the launch passes them (in order, before
+ * our generated overlay), so inspection sees the profile that will actually boot —
+ * a target patch that changes the route or disables a row shows up here too.
+ */
+export function profileDumpArgs(target: ResolvedTarget, patches: readonly string[] = target.patches): string[] {
+  const args = ['--profile', target.profile]
+  for (const patch of patches) args.push('--patch', patch)
+  args.push('--dump-config')
+  return args
+}
+
 export function readProfileDump(target: ResolvedTarget): ProfileDump {
-  const result = spawnSync(dshBin(), ['--profile', target.profile, '--dump-config'], {
+  const result = spawnSync(dshBin(), profileDumpArgs(target), {
     encoding: 'utf8',
     env: dshProcessEnv(target),
     timeout: 30_000,

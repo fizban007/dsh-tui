@@ -22,9 +22,71 @@ function scalar(value: unknown): string {
   return quote(JSON.stringify(value) ?? String(value))
 }
 
-function configLines(config: Record<string, unknown>, indent: string): string[] {
-  return Object.entries(config).map(([key, value]) =>
-    `${indent}${PLAIN_KEY.test(key) ? key : quote(key)}: ${scalar(value)}`)
+function unquote(value: string): string {
+  const trimmed = value.trim()
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed.slice(1, -1).replaceAll("''", "'")
+  }
+  return trimmed
+}
+
+interface RawConfigEntry {
+  key: string
+  /** The entry's lines with the block's base indent stripped (key line first). */
+  lines: string[]
+}
+
+/**
+ * Split a dumped config block into per-key entries, keeping nested maps/lists and
+ * typed scalars verbatim (only the base indent is stripped). Entries start at the
+ * block's first-line indent; anything deeper belongs to the entry above it.
+ */
+function rawConfigEntries(block: readonly string[] | undefined): RawConfigEntry[] {
+  const lines = (block ?? []).filter(line => line.trim().length > 0)
+  const entries: RawConfigEntry[] = []
+  if (lines.length === 0) return entries
+  const base = /^ */.exec(lines[0] ?? '')?.[0].length ?? 4
+  for (const line of lines) {
+    const indent = /^ */.exec(line)?.[0].length ?? 0
+    if (indent === base) {
+      const match = /^ *([^:]+):(.*)$/.exec(line)
+      if (match !== null) {
+        entries.push({ key: unquote(match[1] ?? ''), lines: [line.slice(base)] })
+        continue
+      }
+    }
+    const last = entries[entries.length - 1]
+    if (last !== undefined) last.lines.push(line.slice(base))
+  }
+  return entries
+}
+
+/**
+ * The complete config for an overridden row: the row's own config from the profile
+ * dump, verbatim (nested maps, lists, booleans and `!!js` values intact), with the
+ * override's keys replaced and any new keys appended. A dsh row patch replaces the
+ * whole config — emitting only the changed keys would silently drop the rest
+ * (`--url` would drop `catalog: flare`, `--no-agents-md` would drop
+ * `progressUpdates: false`). An override value of `undefined` removes the key.
+ */
+function mergedConfigLines(row: DshRow | undefined, override: Record<string, unknown>, indent: string): string[] {
+  const pending = new Map(Object.entries(override))
+  const out: string[] = []
+  for (const entry of rawConfigEntries(row?.configBlock)) {
+    if (!pending.has(entry.key)) {
+      for (const line of entry.lines) out.push(`${indent}${line}`)
+      continue
+    }
+    const value = pending.get(entry.key)
+    pending.delete(entry.key)
+    if (value === undefined) continue
+    out.push(`${indent}${PLAIN_KEY.test(entry.key) ? entry.key : quote(entry.key)}: ${scalar(value)}`)
+  }
+  for (const [key, value] of pending) {
+    if (value === undefined) continue
+    out.push(`${indent}${PLAIN_KEY.test(key) ? key : quote(key)}: ${scalar(value)}`)
+  }
+  return out
 }
 
 export interface OverlayOptions {
@@ -111,12 +173,13 @@ export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options
   if (options.mode === 'bridge') disabled.push(...sdkServerRows(rows))
   const { applied } = resolveConfigOverrides(rows, options)
   const pending = new Map(applied.map(entry => [entry.id, entry.config]))
+  const rowById = new Map(rows.map(row => [row.id, row]))
   for (const row of disabled) {
     lines.push(`- id: ${quote(row.id)}`, '  disabled: true')
     const config = pending.get(row.id)
     if (config !== undefined) {
       // A row we disable anyway keeps its override in the same entry (one entry per id).
-      lines.push('  config:', ...configLines(config, '    '))
+      lines.push('  config:', ...mergedConfigLines(row, config, '    '))
       pending.delete(row.id)
     }
   }
@@ -124,7 +187,7 @@ export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options
     const config = pending.get(entry.id)
     if (config === undefined) continue
     pending.delete(entry.id)
-    lines.push(`- id: ${quote(entry.id)}`, '  config:', ...configLines(config, '    '))
+    lines.push(`- id: ${quote(entry.id)}`, '  config:', ...mergedConfigLines(rowById.get(entry.id), config, '    '))
   }
   lines.push('', '- insert:')
   if (!hasSdkStartup(rows)) {

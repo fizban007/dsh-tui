@@ -1,5 +1,9 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, sdkServerRows } from '../src/dsh/profile.js'
+import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, profileDumpArgs, readProfileDump, sdkServerRows } from '../src/dsh/profile.js'
+import type { ResolvedTarget } from '../src/types.js'
 
 const DUMP = `# == @deepseek-ai/dsh-base
 - id: agent-default-model
@@ -83,5 +87,88 @@ describe('overlay disabling rules', () => {
     ].join('\n') + '\n')
     expect(appRunnerRows(rows).map(row => row.id)).toEqual(['web-runtime', 'webserver', 'acp-runner', 'headless-runner'])
     expect(defaultRouteFromDump(rows)).toBeUndefined()
+  })
+})
+
+describe('parseDump config blocks', () => {
+  it('keeps each row config block verbatim, nested values and typed scalars included', () => {
+    const rows = parseDump([
+      '- id: flare-agent',
+      "  name: 'dsh-flare'",
+      '  disabled: false',
+      '  config:',
+      '    progressUpdates: false',
+      '    roots:',
+      '      - /a',
+      '      - /b',
+      '- id: headless-runner',
+      "  name: '@deepseek-ai/dsh-headless'",
+      '  config:',
+      '    task: !!js ctx.headlessStartup.task',
+      '  inject:',
+      '    - headlessStartup',
+    ].join('\n') + '\n')
+    expect(rows.find(row => row.id === 'flare-agent')?.configBlock).toEqual([
+      '    progressUpdates: false',
+      '    roots:',
+      '      - /a',
+      '      - /b',
+    ])
+    // Fields that follow a config block (`inject:`) are not part of it.
+    expect(rows.find(row => row.id === 'headless-runner')?.configBlock).toEqual([
+      '    task: !!js ctx.headlessStartup.task',
+    ])
+    // A row without a config block carries an empty one.
+    expect(parseDump("- id: bare\n  name: '@x/y'\n")[0]?.configBlock).toEqual([])
+  })
+})
+
+describe('profileDumpArgs', () => {
+  const base: ResolvedTarget = { name: 'flare', profile: 'flare', dshHome: '/h', cwd: '/tmp', patches: [], env: {} }
+
+  it('passes the user patches in order, before --dump-config', () => {
+    const target = { ...base, patches: ['/patches/a.yml', '/patches/b.yml'] }
+    expect(profileDumpArgs(target)).toEqual([
+      '--profile', 'flare',
+      '--patch', '/patches/a.yml',
+      '--patch', '/patches/b.yml',
+      '--dump-config',
+    ])
+    expect(profileDumpArgs(target, [])).toEqual(['--profile', 'flare', '--dump-config'])
+  })
+})
+
+describe('readProfileDump', () => {
+  it('hands the target patches to `dsh --dump-config` and parses what it prints', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-profile-'))
+    const stub = join(dir, 'stub-dsh.mjs')
+    writeFileSync(stub, `#!/usr/bin/env node
+process.stdout.write('# args: ' + process.argv.slice(2).join(' ') + '\\n')
+process.stdout.write([
+  '- id: agent-default-model',
+  "  name: '@deepseek-ai/dsh-agent-default-model'",
+  '  config:',
+  '    provider: stub',
+  '    model: stub-model',
+  '',
+].join('\\n'))
+`, 'utf8')
+    chmodSync(stub, 0o755)
+    const previous = process.env.DSH_TUI_DSH_BIN
+    process.env.DSH_TUI_DSH_BIN = stub
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: dir, cwd: dir,
+        patches: ['/patches/route.yml'], env: {},
+      }
+      const dump = readProfileDump(target)
+      expect(dump.raw).toContain('--profile stub --patch /patches/route.yml --dump-config')
+      expect(dump.rows.find(row => row.id === 'agent-default-model')?.config).toEqual({ provider: 'stub', model: 'stub-model' })
+      expect(defaultRouteFromDump(dump.rows)).toEqual({ provider: 'stub', model: 'stub-model' })
+    } finally {
+      if (previous === undefined) delete process.env.DSH_TUI_DSH_BIN
+      else process.env.DSH_TUI_DSH_BIN = previous
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
