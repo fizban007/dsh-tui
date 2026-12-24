@@ -18,6 +18,7 @@ import {
   getTrunkLeaf,
   pinContinuation,
 } from './src/state.js';
+import { appendWorkerRecord, createWorkerRecorder } from './src/worker-log.js';
 
 export const name = 'flare-agent';
 export const inject = ['flare', 'tools', 'systemPrompt'];
@@ -273,6 +274,22 @@ export function apply(ctx, config) {
         if (kind === 'modify' && expectedModify > 1) {
           modifyBatches.arm({ key: batchKey, expected: expectedModify, context: batchContext });
         }
+        // One compact `plugin:flare/worker` record per call, whatever happens to it. The
+        // worker reports its own summary through `onSummary` (awaited in `runWorker`'s
+        // `finally`); the catch below covers anything that fails before the worker can
+        // report, and `recorded` keeps it to exactly one record per call.
+        const recorder = createWorkerRecorder({
+          callId: exec.callId,
+          kind,
+          task: typeof args?.[parameterName] === 'string' ? args[parameterName] : '',
+          startedAt: Date.now(),
+        });
+        let recorded = false;
+        const record = async (meta) => {
+          if (recorded) return;
+          recorded = true;
+          await appendWorkerRecord(session, recorder.finish(meta));
+        };
         try {
           const assignment = parseAssignment(kind, args);
           const repoRoot = currentRepoRoot(ctx, session);
@@ -306,6 +323,7 @@ export function apply(ctx, config) {
               ? (workspace, _diff, success) => joinModifyBatch(workspace, success)
               : undefined,
             onProgress: (event) => {
+              recorder.onProgress(event);
               flare?.emitWorkerProgress?.({
                 ...event,
                 sessionId: session.id,
@@ -313,9 +331,18 @@ export function apply(ctx, config) {
                 kind,
               });
             },
+            onSummary: meta => record(meta),
           });
+          // `runWorker` reports before it returns; this is only a safety net so a future
+          // exit that forgets to cannot lose the record silently.
+          await record({ outcome: 'failed', reason: 'worker ended without reporting an outcome', endedAt: Date.now() }).catch(() => {});
           return result;
         } catch (error) {
+          await record({
+            outcome: exec.signal?.aborted === true ? 'cancelled' : 'failed',
+            reason: error instanceof Error ? error.message : String(error),
+            endedAt: Date.now(),
+          }).catch(() => {});
           // A sibling that failed before the worker could report (a bad assignment,
           // a capabilities failure, a rejection) still has to be counted, or the
           // batch would wait for it until the deadline. The handle is idempotent,
@@ -372,6 +399,20 @@ export function apply(ctx, config) {
       btwRuns.set(key, { controller, sessionId: session.id, callId });
       // `/btw` forks from the same trunk continuation a worker does: pin it for the run.
       const releaseContinuation = pinContinuation(anchor.continuationId);
+      // `/btw` leaves the same compact worker-log record as a worker tool call, so a
+      // replayed session can show the side question too. Exactly one, however it ends.
+      const recorder = createWorkerRecorder({
+        callId: typeof callId === 'string' ? callId : '',
+        kind: 'btw',
+        task: clean,
+        startedAt: Date.now(),
+      });
+      let recorded = false;
+      const record = async (meta) => {
+        if (recorded) return;
+        recorded = true;
+        await appendWorkerRecord(session, recorder.finish(meta));
+      };
       try {
         const capabilities = await flareService.adapter.capabilities(runSignal);
         const authorizer = createWorkerAuthorizer({
@@ -400,6 +441,7 @@ export function apply(ctx, config) {
           sessionId: session.id,
           authorizer,
           onProgress: (event) => {
+            recorder.onProgress(event);
             flareService.emitWorkerProgress?.({
               ...event,
               sessionId: session.id,
@@ -407,12 +449,21 @@ export function apply(ctx, config) {
               kind: 'btw',
             });
           },
+          onSummary: meta => record(meta),
         });
         // A cancelled run resolves with the worker's "cancelled" summary; surface it as a cancel.
         if (runSignal.aborted) throw new Error('btw cancelled');
+        // `runWorker` reports before it returns: a safety net only.
+        await record({ outcome: 'failed', reason: 'btw ended without reporting an outcome', endedAt: Date.now() }).catch(() => {});
         return { output };
       } catch (error) {
-        if (runSignal.aborted) throw new Error('btw cancelled');
+        const cancelled = runSignal.aborted;
+        await record({
+          outcome: cancelled ? 'cancelled' : 'failed',
+          reason: cancelled ? 'cancelled' : (error instanceof Error ? error.message : String(error)),
+          endedAt: Date.now(),
+        }).catch(() => {});
+        if (cancelled) throw new Error('btw cancelled');
         throw error;
       } finally {
         btwRuns.delete(key);

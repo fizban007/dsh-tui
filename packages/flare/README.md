@@ -208,6 +208,20 @@ thread registers only `scout`, `audit`, and `modify`:
   back with nothing written. The fork uses `require_exact_prefix` on the
   first round when anchored to a parent transcript, matching flare-code.
   Temporary worker continuations are deleted after the worker completes.
+- Every worker call — `scout`, `audit`, `modify` and `/btw` — also leaves one
+  compact `plugin:flare/worker` record in the parent DSH session log
+  (`src/worker-log.js`): the task, outcome (`succeeded` / `failed` /
+  `round-limit` / `loop-detected` / `cancelled`), rounds and budget, a bounded
+  tail of up to 64 tool/nudge steps, the files a `modify` worker changed
+  (grouped `created` / `modified` / `deleted`, capped at 64) and its conflict
+  paths. The record is an `ignorable` plugin record, so it never enters the
+  model-visible transcript and a reader that does not know the type keeps and
+  skips it — but it rides along with fork and resume, which is what lets a
+  replayed session show what its workers did. Persistence is best-effort: it
+  resolves `appendPluginRecord` from the host's own copy of
+  `@deepseek-ai/dsh-session-store` (a repo-local copy would be a different
+  `Session` class and lose its private fields) and swallows every failure, so a
+  host without the store or a stub session can never fail a worker call.
 - `read` / `edit` / `write` map directly to the overlay upper layer; `shell`
   runs inside an unprivileged user-namespace mount namespace with the source
   tree bind-mounted read-only and the merged overlay as its working directory.

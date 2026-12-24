@@ -231,6 +231,38 @@ function partialRoundLimitSummary(summary, diff) {
 }
 
 /**
+ * A modify worker's changed files, grouped the way the worker-log record reports them
+ * (the overlay diff's `kind` is `created` / `modified` / `deleted`).
+ */
+function filesChangedFromDiff(diff) {
+  const created = [];
+  const modified = [];
+  const deleted = [];
+  for (const file of Array.isArray(diff?.files) ? diff.files : []) {
+    const rel = typeof file?.rel_path === 'string' ? file.rel_path : '';
+    if (rel.length === 0) continue;
+    if (file.kind === 'created') created.push(rel);
+    else if (file.kind === 'deleted') deleted.push(rel);
+    else modified.push(rel);
+  }
+  return { created, modified, deleted };
+}
+
+/** The paths of a worker's own merge conflicts, for the worker-log record. */
+function conflictPathsOf(conflicts) {
+  const out = [];
+  for (const conflict of Array.isArray(conflicts) ? conflicts : []) {
+    const rel = typeof conflict?.rel === 'string'
+      ? conflict.rel
+      : typeof conflict?.path === 'string'
+        ? conflict.path
+        : '';
+    if (rel.length > 0) out.push(rel);
+  }
+  return out;
+}
+
+/**
  * The conflict section of a modify worker's result: one line per file the batch
  * merge could not apply cleanly, with any candidate files preserved beside it.
  * Only this worker's *own* conflicts belong here — they are what fails the change.
@@ -522,6 +554,7 @@ export async function runWorker({
   sessionId,
   authorizer,
   onProgress,
+  onSummary,
   maxRounds = MAX_ROUNDS,
 }) {
   // 128 rounds by default. The loop guard (a repetition loop breaks twice then terminates,
@@ -567,12 +600,44 @@ export async function runWorker({
   }
   /** Set once a batch owns the worktree: it is disposed when the batch settles, not here. */
   let workspaceHandedOff = false;
+  let currentRound = 0;
+  /** True once a loop-guard verdict (repetition, redundant read, no-op shell) stopped the run. */
+  let loopDetected = false;
+  /**
+   * How this run ended, for the host's worker-log record. The reporting tail sets it
+   * before returning and the catch before rethrowing; `reportSummary` reads it once in
+   * `finally`, so every exit — success, failure, cancellation, an unexpected throw —
+   * reports exactly one summary and the returned string is never touched.
+   */
+  let completion;
+  let summaryReported = false;
+  const reportSummary = async () => {
+    if (summaryReported) return;
+    summaryReported = true;
+    if (typeof onSummary !== 'function') return;
+    const meta = {
+      outcome: typeof completion?.outcome === 'string' ? completion.outcome : (signal?.aborted ? 'cancelled' : 'failed'),
+      ...(typeof completion?.reason === 'string' && completion.reason.length > 0 ? { reason: completion.reason } : {}),
+      ...(completion?.filesChanged === undefined ? {} : { filesChanged: completion.filesChanged }),
+      ...(completion?.conflicts === undefined ? {} : { conflicts: completion.conflicts }),
+      rounds: currentRound,
+      maxRounds: roundLimit,
+      endedAt: Number.isFinite(completion?.endedAt) ? completion.endedAt : Date.now(),
+    };
+    try {
+      await onSummary(meta);
+    } catch {
+      /* summary observers never interrupt a worker */
+    }
+  };
   let currentContinuationId = parentContinuationId ?? allTurnCalls[0]?.continuationId ?? '';
   if (currentContinuationId.length === 0) {
     if (kind === 'modify' && onModifyResult !== undefined) {
       await onModifyResult(workspace, undefined, false).catch(() => {});
     }
     await workspace.dispose();
+    completion = { outcome: 'failed', reason: 'Flare worker requires the parent continuation id from the last assistant replayState' };
+    await reportSummary();
     throw new Error('Flare worker requires the parent continuation id from the last assistant replayState');
   }
   let workerContinuation;
@@ -607,7 +672,6 @@ export async function runWorker({
   const REASONING_FLUSH_CHARS = 512;
   let reasoningBuffer = '';
   let reasoningTimer;
-  let currentRound = 0;
   const flushReasoning = () => {
     if (reasoningTimer !== undefined) {
       clearTimeout(reasoningTimer);
@@ -699,6 +763,7 @@ export async function runWorker({
             ));
             continue;
           }
+          loopDetected = true;
           workerReturn = {
             success: false,
             summary: detectionReason.length > 0
@@ -784,6 +849,7 @@ export async function runWorker({
       const roundVerdict = progressGuard.checkRoundSignature(roundSignature);
       if (roundVerdict.verdict === 'terminate') {
         emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(roundVerdict.reason, roundVerdict.message, 'repeated tool call') });
+        loopDetected = true;
         workerReturn = { success: false, summary: roundVerdict.reason, pins: [], image_pins: [] };
         break;
       }
@@ -861,6 +927,7 @@ export async function runWorker({
           const verdict = progressGuard.checkReadBeforeExec(parsedArgs, roundHadRedundantRead);
           if (verdict.verdict === 'terminate') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'redundant read') });
+            loopDetected = true;
             terminated = verdict.reason;
             break;
           }
@@ -876,6 +943,7 @@ export async function runWorker({
           const verdict = progressGuard.checkScoutShellBeforeExec(parsedArgs);
           if (verdict.verdict === 'terminate') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'no-op shell command') });
+            loopDetected = true;
             terminated = verdict.reason;
             break;
           }
@@ -929,8 +997,10 @@ export async function runWorker({
         if (kind !== 'modify' && call.name === 'shell'
           && outcome.content.toLowerCase().includes('read-only file system')) {
           const verdict = progressGuard.onScoutReadonlyWriteError();
-          if (verdict.verdict === 'terminate') readonlyTerminate = verdict.reason;
-          else if (verdict.verdict === 'nudge') {
+          if (verdict.verdict === 'terminate') {
+            loopDetected = true;
+            readonlyTerminate = verdict.reason;
+          } else if (verdict.verdict === 'nudge') {
             outcome.content += verdict.message;
             outcomeIsError = true;
           }
@@ -1063,6 +1133,29 @@ export async function runWorker({
         content += formatConflictsBlock(conflicts);
         content += formatSiblingConflictsBlock(siblingConflicts);
         if (queued) content += BATCH_QUEUED_NOTE;
+        // What the run is remembered as: the diff was computed (and handed to the repo or
+        // the batch), so its changed files belong to the record even when a conflict kept
+        // the change from applying cleanly.
+        const conflictPaths = conflictPathsOf(conflicts);
+        const modifyOutcome = loopDetected
+          ? 'loop-detected'
+          : partial
+            ? 'round-limit'
+            : succeeded
+              ? 'succeeded'
+              : 'failed';
+        completion = {
+          outcome: modifyOutcome,
+          ...(modifyOutcome === 'succeeded'
+            ? {}
+            : {
+                reason: modifyOutcome === 'failed' && conflictPaths.length > 0
+                  ? `merge conflicts (${conflictPaths.length}): ${conflictPaths.join(', ')}`
+                  : workerReturn.summary.trim(),
+              }),
+          filesChanged: filesChangedFromDiff(diff),
+          ...(conflictPaths.length > 0 ? { conflicts: conflictPaths } : {}),
+        };
         return content;
       }
       if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false);
@@ -1070,12 +1163,28 @@ export async function runWorker({
       let content = `success: false\nSummary: ${workerReturn.summary.trim()}`;
       content += formatPinsBlock(hydrated.pins, hydrated.dropped);
       content += '\n\n[worker reported failure; 0 file changes were applied to the repository]';
+      // Nothing was written: the record reports the failure, no changed files, no conflicts.
+      completion = {
+        outcome: loopDetected ? 'loop-detected' : signal?.aborted ? 'cancelled' : 'failed',
+        reason: workerReturn.summary.trim(),
+      };
       return content;
     }
     const hydrated = await hydratePins(repoRoot, workerReturn.pins);
     const imagePins = capabilities?.supports_vision
       ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
       : { pins: [], dropped: 0 };
+    const readOnlyOutcome = loopDetected
+      ? 'loop-detected'
+      : signal?.aborted
+        ? 'cancelled'
+        : workerReturn.partial === true
+          ? 'round-limit'
+          : workerReturn.success === true ? 'succeeded' : 'failed';
+    completion = {
+      outcome: readOnlyOutcome,
+      ...(readOnlyOutcome === 'succeeded' ? {} : { reason: workerReturn.summary.trim() }),
+    };
     return formatScoutOutput(
       workerReturn.success,
       workerReturn.summary,
@@ -1085,6 +1194,10 @@ export async function runWorker({
       imagePins.dropped,
     );
   } catch (error) {
+    completion = {
+      outcome: signal?.aborted ? 'cancelled' : 'failed',
+      reason: signal?.aborted ? 'cancelled' : `worker error: ${error?.message ?? String(error)}`,
+    };
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
     if (kind === 'modify') {
       if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false).catch(() => {});
@@ -1093,6 +1206,9 @@ export async function runWorker({
     return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
   } finally {
     flushReasoning();
+    // Report before the cleanup: the run's outcome is known now, and the returned string
+    // (and every exit above) is untouched by it.
+    await reportSummary();
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
     if (!workspaceHandedOff) await workspace.dispose();
   }
