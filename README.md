@@ -48,7 +48,9 @@ dsh-tui -p flare --cwd ~/src/project           # work, then /quit
 dsh-tui -p freehand --cwd ~/src/project --resume <session-id>
 ```
 
-`--resume <id>` (or `--resume=<id>`) replays the whole session — the full scrollback, no turn cap — and continues it; `-c` continues the most recent session in the current directory; bare `--resume`, `/resume` and `/sessions` all open the same searchable picker (titles, ids, ages, type to filter, the current session marked). A session held live by another process fails to resume with an explicit error.
+`--resume <id>` (or `--resume=<id>`) replays the whole session — the full scrollback, no turn cap — and continues it; `-c` continues the most recent session in the current directory; bare `--resume`, `/resume` and `/sessions` all open the same searchable picker (titles, ids, ages, type to filter, the current session marked). A session held live by another process fails to resume with an explicit error. A resumed session shows the agent's live working directory (`session/working-directory/get`), falling back to the session header's `cwd` only when that service is absent.
+
+`/new` starts a fresh session that keeps your model and effort: the selection is re-applied to the new agent through `session/set-config` and read back, so the banner and `/status` show what the new session is actually using (a selection the user never changed is not re-applied, and a refused re-apply falls back to the connection route, refreshed context window included).
 
 ### Commands and keys
 

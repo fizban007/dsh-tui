@@ -732,18 +732,60 @@ export class SessionController {
       return
     }
     const previous = this.state.sessionId
+    // The model/effort the user picked for this session; the new one starts from the
+    // connection's route in the SDK, so it has to be carried across explicitly.
+    const selection: ModelRoute = this.state.route
     try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* stock server has no close */ }
     // Prompts belong to the session that raised them: settle them rather than
     // dropping the resolvers on the floor.
     this.cancelApprovals()
+    const sessionId = randomUUID()
     this.set({
-      sessionId: randomUUID(), title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
+      sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
+      // A brand-new agent is built from the original connection options, so show that
+      // route (and no stale context window) until the selection is reapplied below.
+      route: this.connection.route, contextWindow: undefined,
       live: emptyLive(), draft: undefined, workerProgress: {}, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
     })
+    await this.reapplyRoute(sessionId, selection)
     this.set({ items: [this.bannerItem()] })
     this.addInfo([[{ text: `New session ${this.state.sessionId.slice(0, 8)}`, dim: true }]])
+    void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes('preset/list')) void this.refreshPreset()
+  }
+
+  /**
+   * Carry a session's model selection into a fresh session. The SDK builds the new
+   * agent from the original connection options, so the choice has to be re-applied
+   * (`session/set-config`) and read back from what it accepted — otherwise `/new`
+   * would keep advertising a model the new session is not using.
+   */
+  private async reapplyRoute(sessionId: string, selection: ModelRoute): Promise<void> {
+    if (!this.state.bridgeMethods.includes('session/set-config')) return
+    const initial = this.connection.route
+    if (selection.provider === initial.provider
+      && selection.model === initial.model
+      && (selection.reasoningEffort ?? null) === (initial.reasoningEffort ?? null)) {
+      return
+    }
+    try {
+      const result = await this.connection.client.request('session/set-config', {
+        sessionId,
+        provider: selection.provider,
+        model: selection.model,
+        reasoningEffort: selection.reasoningEffort ?? null,
+      }) as { selection?: { provider?: string; model?: string; reasoningEffort?: string } }
+      const applied = result?.selection
+      const reasoningEffort = applied?.reasoningEffort ?? (applied === undefined ? selection.reasoningEffort : undefined)
+      this.set({
+        route: {
+          provider: applied?.provider ?? selection.provider,
+          model: applied?.model ?? selection.model,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        },
+      })
+    } catch { /* the new session keeps the connection route, which the state already shows */ }
   }
 
   async setModel(provider: string, model: string): Promise<ModelRoute> {
@@ -870,13 +912,17 @@ export class SessionController {
     let events: unknown[] = []
     let eventTotal: number | undefined
     let cwd = this.state.cwd
+    let liveCwd: string | undefined
     let permissionPreset: string | undefined
     let preset: string | undefined
     let replayError: string | undefined
     try {
       const dir = await this.connection.client.request('session/working-directory/get', { sessionId }) as { cwd?: unknown }
-      if (typeof dir?.cwd === 'string' && dir.cwd.length > 0) cwd = dir.cwd
+      if (typeof dir?.cwd === 'string' && dir.cwd.length > 0) liveCwd = dir.cwd
     } catch { /* working-directory service may be absent */ }
+    // The live answer is what the resumed agent is actually running in — the history
+    // header is the directory the session was *created* in, so it is only a fallback.
+    if (liveCwd !== undefined) cwd = liveCwd
     if (this.state.bridgeMethods.includes('session/history')) {
       try {
         const history = await this.connection.client.request('session/history', { sessionId, limit: REPLAY_EVENT_LIMIT }) as {
@@ -884,7 +930,11 @@ export class SessionController {
           events?: unknown[]
           total?: number
         }
-        if (typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) cwd = history.header.cwd
+        // Fallback only: the header records where the session was created, and the
+        // live working-directory answer above is what the agent is actually in now.
+        if (liveCwd === undefined && typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) {
+          cwd = history.header.cwd
+        }
         if (typeof history?.total === 'number') eventTotal = history.total
         if (Array.isArray(history?.events)) {
           events = history.events

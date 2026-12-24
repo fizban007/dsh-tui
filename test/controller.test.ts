@@ -244,6 +244,78 @@ describe('SessionController', () => {
     expect(fresh.items.map(item => item.kind)).toEqual(['banner', 'info'])
   })
 
+  it('carries the chosen model and effort into a new session', async () => {
+    const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    const { connection, calls } = fakeConnection({
+      'session/set-config': (params: any) => ({
+        selection: {
+          provider: params.provider,
+          model: params.model,
+          ...(params.reasoningEffort === null || params.reasoningEffort === undefined ? {} : { reasoningEffort: params.reasoningEffort }),
+        },
+      }),
+      'llm/model': (params: any) => ({
+        provider: params.provider, id: params.model, name: params.model,
+        contextWindow: params.model === 'big' ? 200000 : 100000, reasoningEfforts: [],
+      }),
+    })
+    const controller = new SessionController(connection)
+    await tick()
+    expect(controller.getSnapshot().contextWindow).toBe(100000)
+    await controller.setModel('flare', 'big')
+    await controller.setEffort('high')
+    await tick()
+    expect(controller.getSnapshot()).toMatchObject({
+      route: { provider: 'flare', model: 'big', reasoningEffort: 'high' }, contextWindow: 200000,
+    })
+
+    await controller.newSession()
+    await tick()
+    const fresh = controller.getSnapshot()
+    // The fresh SDK agent starts from the connection route: the selection is re-applied
+    // and read back, so the banner, state and the agent agree.
+    expect(fresh.route).toMatchObject({ provider: 'flare', model: 'big', reasoningEffort: 'high' })
+    expect(fresh.items.find(item => item.kind === 'banner')).toMatchObject({ model: 'big', effort: 'high' })
+    expect(fresh.contextWindow).toBe(200000)
+    expect(calls.filter(call => call[0] === 'session/set-config').at(-1))
+      .toEqual(['session/set-config', { sessionId: fresh.sessionId, provider: 'flare', model: 'big', reasoningEffort: 'high' }])
+  })
+
+  it('shows the connection route when a new session rejects the old selection', async () => {
+    const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    let applies = 0
+    const { connection } = fakeConnection({
+      'session/set-config': (params: any) => {
+        applies += 1
+        // setModel + setEffort succeed; the fresh session's re-apply is refused.
+        if (applies > 2) throw new Error('unknown reasoning effort "high" for flare/big')
+        return { selection: { provider: params.provider, model: params.model, ...(params.reasoningEffort === null ? {} : { reasoningEffort: params.reasoningEffort }) } }
+      },
+      'llm/model': (params: any) => ({ provider: params.provider, id: params.model, name: params.model, contextWindow: params.model === 'big' ? 200000 : 100000, reasoningEfforts: [] }),
+    })
+    const controller = new SessionController(connection)
+    await controller.setModel('flare', 'big')
+    await controller.setEffort('high')
+    await tick()
+    await controller.newSession()
+    await tick()
+    const fresh = controller.getSnapshot()
+    expect(fresh.route).toEqual({ provider: 'flare', model: 'local-model' })
+    expect(fresh.items.find(item => item.kind === 'banner')).toMatchObject({ model: 'local-model' })
+    expect(fresh.items.find(item => item.kind === 'banner')).not.toHaveProperty('effort')
+    // the context window follows the route that is actually in effect
+    expect(fresh.contextWindow).toBe(100000)
+  })
+
+  it('does not re-apply a selection the user never changed', async () => {
+    const { connection, calls } = fakeConnection({
+      'session/set-config': (params: any) => ({ selection: { provider: params.provider, model: params.model } }),
+    })
+    const controller = new SessionController(connection)
+    await controller.newSession()
+    expect(calls.filter(call => call[0] === 'session/set-config')).toEqual([])
+  })
+
   it('computes tokens per second from a step timing and usage', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
@@ -619,6 +691,38 @@ describe('SessionController', () => {
     expect(calls.find(call => call[0] === 'session/history')).toEqual(['session/history', { sessionId: 'old-session', limit: 20000 }])
     const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
     expect(notices).toMatchObject([{ text: '… 4997 earlier events not replayed', style: 'dim' }])
+  })
+
+  it('resumes into the live working directory, not the directory the session was created in', async () => {
+    const events = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hi' }] } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection } = fakeConnection({
+      // The header still records where the session started; the live answer says it moved.
+      'session/history': () => ({ sessionId: 'moved', header: { cwd: '/created-in' }, total: events.length, events }),
+      'session/working-directory/get': () => ({ cwd: '/moved-to' }),
+    })
+    const controller = new SessionController(connection)
+    await controller.resumeSession('moved')
+    const state = controller.getSnapshot()
+    expect(state.cwd).toBe('/moved-to')
+    expect(state.items.find(item => item.kind === 'banner')).toMatchObject({ cwd: '/moved-to' })
+    // /status and /diag read the same state, so they agree with the banner.
+    expect(Object.fromEntries(controller.statusRows()).Cwd).toBe('/moved-to')
+    expect(Object.fromEntries(controller.diagnosticsRows()).Cwd).toBe('/moved-to')
+  })
+
+  it('falls back to the history header when the live working directory is unavailable', async () => {
+    const { connection } = fakeConnection({
+      'session/history': () => ({ sessionId: 'quiet', header: { cwd: '/created-in' }, total: 0, events: [] }),
+      'session/working-directory/get': () => { throw new Error('working-directory service is absent') },
+    })
+    const controller = new SessionController(connection)
+    await controller.resumeSession('quiet')
+    expect(controller.getSnapshot().cwd).toBe('/created-in')
+    expect(controller.getSnapshot().items.find(item => item.kind === 'banner')).toMatchObject({ cwd: '/created-in' })
   })
 
   it('reports the native commands the attached profile can serve', () => {
