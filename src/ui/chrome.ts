@@ -589,7 +589,7 @@ export function helpGridLines(
 export interface PickerRow { label: string; detail?: string; value: string }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config' | 'profile'
   title: string
   subtitle?: string
   rows: PickerRow[]
@@ -597,6 +597,8 @@ export interface Picker {
   filter: string
   filterable: boolean
   allowTyped?: boolean
+  /** A profile's picker (`action === 'profile'`): called with the chosen row's value. */
+  onSelect?: (value: string) => void | Promise<void>
 }
 
 export function effectiveRows(picker: Picker): PickerRow[] {

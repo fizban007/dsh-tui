@@ -11,6 +11,7 @@ import { appendHistory } from '../src/state/history.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
+import type { ProfilePickerSpec } from '../src/profiles/types.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
 class Capture extends Writable {
@@ -607,6 +608,168 @@ describe('profile-owned commands (Phase 2 seam)', () => {
     // The menu frame painted at unmount carries the profile's own command.
     expect(stdout.text()).toContain('/btw')
     expect(stdout.text()).toContain('side question')
+  })
+})
+
+describe('profile picker and flash seam (Wave 1B)', () => {
+  /** The part of `ProfileController` these stubs use: the core's picker and footer flash. */
+  interface SeamController {
+    openPicker?: (spec: ProfilePickerSpec) => void
+    flash?: (text: string, seconds?: number) => void
+  }
+
+  /** A profile whose `/servers` command hands `spec` to the core through the seam. */
+  const pickerProfile = (spec: ProfilePickerSpec, flashed?: string): unknown => ({
+    id: 'flare',
+    commands: [{ name: '/servers', about: 'pick a server', group: 'Setup', kind: 'local' }],
+    handleCommand: (name: string, _raw: string, _args: string, profileController: SeamController): boolean => {
+      if (name !== '/servers') return false
+      if (flashed !== undefined) profileController.flash?.(flashed, 3)
+      profileController.openPicker?.(spec)
+      return true
+    },
+  })
+
+  function mountCommand(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('opens a profile picker with its rows', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { profile?: unknown }).profile = pickerProfile({
+      title: 'Flare servers',
+      subtitle: 'current: http://127.0.0.1:8001',
+      filterable: true,
+      rows: [
+        { label: '● local', detail: 'http://127.0.0.1:8001 · flare-1 · current', value: 'http://127.0.0.1:8001' },
+        { label: 'studio', detail: 'http://10.0.0.5:8001 · flare-max · mDNS', value: 'http://10.0.0.5:8001' },
+      ],
+      onSelect: () => {},
+    })
+    const { app, stdin, stdout } = mountCommand(controller)
+    await tick()
+    stdin.write('/servers')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    // The core painted the profile's picker: title, subtitle, both rows and the key hints.
+    expect(frame).toContain('Flare servers')
+    expect(frame).toContain('current: http://127.0.0.1:8001')
+    expect(frame).toContain('● local')
+    expect(frame).toContain('studio')
+    expect(frame).toContain('esc cancel')
+  })
+
+  it('paints the flash a profile asks for through the seam in the footer', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { profile?: unknown }).profile = pickerProfile({
+      title: 'Flare servers',
+      rows: [{ label: 'studio', value: 'http://10.0.0.5:8001' }],
+      onSelect: () => {},
+    }, 'Scanning for Flare servers…')
+    const { app, stdin, stdout } = mountCommand(controller)
+    await tick()
+    stdin.write('/servers')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // Esc closes the picker so the footer is on screen again, with the flash still live.
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 250) })
+    app.unmount()
+    await tick()
+    expect(stdout.lastFrame()).toContain('Scanning for Flare servers…')
+  })
+
+  it('hands the chosen row back through onSelect and closes the picker', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const chosen: string[] = []
+    ;(controller as unknown as { profile?: unknown }).profile = pickerProfile({
+      title: 'Flare servers',
+      rows: [
+        { label: '● local', value: 'http://127.0.0.1:8001' },
+        { label: 'studio', value: 'http://10.0.0.5:8001' },
+      ],
+      onSelect: value => { chosen.push(value) },
+    })
+    const { app, stdin, stdout } = mountCommand(controller)
+    await tick()
+    stdin.write('/servers')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // Down to the second row, Enter selects it.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(chosen).toEqual(['http://10.0.0.5:8001'])
+    app.unmount()
+    await tick()
+    // The picker closed on the choice instead of staying open.
+    expect(stdout.lastFrame()).not.toContain('Flare servers')
+  })
+
+  it('lets an async onSelect re-open the picker (Rescan) after the first one closes', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const rounds: string[][] = []
+    let selected = 0
+    ;(controller as unknown as { profile?: unknown }).profile = {
+      id: 'flare',
+      commands: [{ name: '/servers', about: 'pick a server', group: 'Setup', kind: 'local' }],
+      handleCommand: (name: string, _raw: string, _args: string, profileController: SeamController): boolean => {
+        if (name !== '/servers') return false
+        const openRound = (label: string): void => {
+          rounds.push([label])
+          profileController.openPicker?.({
+            title: `Flare servers ${label}`,
+            rows: [
+              { label: 'studio', value: 'http://10.0.0.5:8001' },
+              { label: '↻ Rescan', value: '__rescan__' },
+            ],
+            onSelect: async (value: string) => {
+              selected += 1
+              if (value === '__rescan__') {
+                await new Promise(resolve => { setTimeout(resolve, 0) })
+                openRound('rescan')
+              }
+            },
+          })
+        }
+        openRound('first')
+        return true
+      },
+    }
+    const { app, stdin, stdout } = mountCommand(controller)
+    await tick()
+    stdin.write('/servers')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // Down to Rescan, Enter re-runs discovery and re-opens the picker.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(selected).toBe(1)
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Flare servers rescan')
+    expect(frame).toContain('↻ Rescan')
   })
 })
 

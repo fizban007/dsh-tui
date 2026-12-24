@@ -10,6 +10,7 @@ import type { SessionState } from '../../core/session.js'
 import { duration } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
+import { runServersCommand } from './servers.js'
 import {
   applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, grantFlareSession, resetFlareState,
 } from './state.js'
@@ -39,6 +40,7 @@ export const flareProfile: ProfileExtension = {
   id: 'flare',
   commands: [
     { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
+    { name: '/servers', about: 'browse discovered and saved Flare servers and switch live (/servers [<url>|rm <url>])', group: 'Setup', kind: 'local' },
   ],
   shortcutOverrides: {
     esc: 'stop the model or /btw',
@@ -133,9 +135,15 @@ export const flareProfile: ProfileExtension = {
     },
   },
   handleCommand(name, _raw, args, controller) {
-    if (name !== '/btw') return false
-    void askBtw(controller.profileHost, args)
-    return true
+    if (name === '/btw') {
+      void askBtw(controller.profileHost, args)
+      return true
+    }
+    if (name === '/servers') {
+      void runServersCommand(controller, args)
+      return true
+    }
+    return false
   },
   async onEscape(state, controller) {
     // Only a `/btw` card of ours (running or already cancelling) takes the key: with

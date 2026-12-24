@@ -58,6 +58,10 @@ export interface ProfileController {
   answerApproval(outcome: ApprovalOutcome, id?: string): void
   /** Append an info card to the transcript. */
   addInfo(lines: Span[][] | string[]): void
+  /** Open the core's picker with a profile's own rows (e.g. a profile's server list). */
+  openPicker?(spec: ProfilePickerSpec): void
+  /** Flash a transient footer hint (`seconds` falls back to the core's own duration). */
+  flash?(text: string, seconds?: number): void
 }
 
 /** One tool call with its optional result and live progress, as the renderer sees it. */
@@ -120,6 +124,21 @@ export interface ApprovalChoice {
   label: string
   detail?: string
   value: string
+}
+
+/**
+ * A picker a profile asks the core to open in place of its own `/config`, `/model` etc.:
+ * the core renders and navigates the rows, and hands the chosen `value` back through
+ * `onSelect` — so a profile keeps ownership of its data while the core owns the chrome.
+ */
+export interface ProfilePickerSpec {
+  title: string
+  subtitle?: string
+  rows: ApprovalChoice[]
+  /** Whether typing filters the rows (default true). */
+  filterable?: boolean
+  /** Called with the chosen row's `value`; the picker is closed first. */
+  onSelect: (value: string) => void | Promise<void>
 }
 
 /**

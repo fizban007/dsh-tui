@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { loadPreferences, preferencesPath, savePreferences } from '../src/state/preferences.js'
+import { loadPreferences, preferencesPath, savePreferences, updatePreferences } from '../src/state/preferences.js'
 
 const previousUmask = process.umask(0o022)
 
@@ -37,12 +37,12 @@ describe('preferences file', () => {
     const { home, env } = fakeEnv()
     const file = preferencesPath(env)
     mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
-    writeFileSync(file, JSON.stringify({ version: 1, theme: 'dark', servers: [{ id: 'a' }], futureFlag: true }), 'utf8')
+    writeFileSync(file, JSON.stringify({ version: 1, theme: 'dark', futureWave: { id: 'a' }, futureFlag: true }), 'utf8')
     expect(savePreferences({ theme: 'light', thinking: 'full', mouse: false, expanded: true }, env)).toEqual({ ok: true })
     const stored = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
     expect(stored).toEqual({
       version: 1,
-      servers: [{ id: 'a' }],
+      futureWave: { id: 'a' },
       futureFlag: true,
       theme: 'light',
       thinking: 'full',
@@ -139,5 +139,122 @@ describe('preferences file', () => {
     expect(result.ok).toBe(false)
     expect(existsSync(file) && statSync(file).isDirectory()).toBe(true)
     expect(backupFiles(home)).toEqual([])
+  })
+
+  it('keeps valid saved servers, rejects credentials and non-http URLs, and dedupes by url', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      servers: [
+        { url: '  http://127.0.0.1:8001/  ', name: '  local  ' },
+        { url: 'https://flar.example:8443/api' },
+        { url: 'http://user:secret@flar.example:8001', name: 'creds' },
+        { url: 'ftp://flar.example', name: 'ftp' },
+        { url: 'not a url' },
+        'http://string-only',
+        { url: 'http://127.0.0.1:8001', name: 'duplicate' },
+        { url: 'http://127.0.0.1:8002', name: '   ' },
+        { url: 'file:///etc/passwd' },
+      ],
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({
+      prefs: {
+        servers: [
+          { url: 'http://127.0.0.1:8001', name: 'local' },
+          { url: 'https://flar.example:8443/api' },
+          { url: 'http://127.0.0.1:8002' },
+        ],
+      },
+    })
+  })
+
+  it('drops servers entirely when nothing in the list is usable', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      servers: [{ url: 'http://a:b@host:1' }, { nope: true }],
+      lastServer: { url: 'ws://host:1' },
+      theme: 'dark',
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: { theme: 'dark' } })
+    // A non-array `servers` and a non-object `lastServer` are ignored, not fatal.
+    writeFileSync(preferencesPath(env), JSON.stringify({ servers: { url: 'http://x:1' }, lastServer: 'http://x:1' }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: {} })
+  })
+
+  it('normalizes the last server selection and rejects credentials there too', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      lastServer: { url: ' http://127.0.0.1:8001/ ', name: '  gateway ', model: ' flare-1m ' },
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({
+      prefs: { lastServer: { url: 'http://127.0.0.1:8001', name: 'gateway', model: 'flare-1m' } },
+    })
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      lastServer: { url: 'http://token@127.0.0.1:8001', name: 'gateway', model: 'flare-1m' },
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: {} })
+  })
+
+  it('round-trips servers and the last server through the file', () => {
+    const { env } = fakeEnv()
+    const prefs = {
+      theme: 'dark' as const,
+      servers: [{ url: 'http://127.0.0.1:8001', name: 'local' }, { url: 'https://flar.example' }],
+      lastServer: { url: 'http://127.0.0.1:8001', name: 'local', model: 'flare-1m' },
+    }
+    expect(savePreferences(prefs, env)).toEqual({ ok: true })
+    const stored = JSON.parse(readFileSync(preferencesPath(env), 'utf8')) as Record<string, unknown>
+    expect(stored).toEqual({ version: 1, ...prefs })
+    expect(loadPreferences(env)).toEqual({ prefs })
+  })
+
+  it('updatePreferences merges with the stored file instead of replacing it', () => {
+    const { env } = fakeEnv()
+    expect(updatePreferences({ theme: 'dark', thinking: 'full', mouse: false, expanded: true }, env)).toEqual({ ok: true })
+    // Updating servers never wipes the other fields.
+    expect(updatePreferences({ servers: [{ url: 'http://127.0.0.1:8001', name: 'local' }] }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env)).toEqual({
+      prefs: {
+        theme: 'dark',
+        thinking: 'full',
+        mouse: false,
+        expanded: true,
+        servers: [{ url: 'http://127.0.0.1:8001', name: 'local' }],
+      },
+    })
+    // ... and a later theme/thinking toggle never wipes the saved servers.
+    expect(updatePreferences({ theme: 'light' }, env)).toEqual({ ok: true })
+    expect(updatePreferences({ lastServer: { url: 'http://127.0.0.1:8001', name: 'local', model: 'flare-1m' } }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env)).toEqual({
+      prefs: {
+        theme: 'light',
+        thinking: 'full',
+        mouse: false,
+        expanded: true,
+        servers: [{ url: 'http://127.0.0.1:8001', name: 'local' }],
+        lastServer: { url: 'http://127.0.0.1:8001', name: 'local', model: 'flare-1m' },
+      },
+    })
+    // An explicit undefined patch value leaves the stored field alone.
+    expect(updatePreferences({ theme: undefined, expanded: false }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env).prefs.theme).toBe('light')
+    expect(loadPreferences(env).prefs.expanded).toBe(false)
+  })
+
+  it('updatePreferences reports a write failure instead of throwing and validates its patch', () => {
+    const { home } = fakeEnv()
+    const notADir = join(home, 'state-is-a-file')
+    writeFileSync(notADir, 'not a directory', 'utf8')
+    const env = { HOME: home, XDG_STATE_HOME: notADir } as NodeJS.ProcessEnv
+    const failed = updatePreferences({ servers: [{ url: 'http://127.0.0.1:8001' }] }, env)
+    expect(failed.ok).toBe(false)
+    expect(failed.error?.length ?? 0).toBeGreaterThan(0)
+
+    const good = fakeEnv()
+    expect(updatePreferences({ servers: [{ url: 'http://u:p@host:1' }], theme: 'light' }, good.env)).toEqual({ ok: true })
+    // The credential-bearing entry is dropped before it ever reaches disk.
+    expect(loadPreferences(good.env)).toEqual({ prefs: { theme: 'light' } })
   })
 })

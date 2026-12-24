@@ -5,7 +5,7 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { savePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
+import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
   deleteBackward, deleteForward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
   nextCodePoint, normalizePaste, prevCodePoint,
@@ -20,7 +20,7 @@ import {
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
-import type { ProfileExtension } from '../profiles/types.js'
+import type { ProfileController, ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
@@ -168,7 +168,7 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange,
-  persistPreferences = savePreferences,
+  persistPreferences = updatePreferences,
 }: {
   controller: SessionController
   targetName: string
@@ -180,7 +180,11 @@ export function App({
   initialDetectedTheme?: ThemeName
   /** The active palette after a `/theme` or `/config` change, so the exit transcript matches. */
   onThemeChange?: (theme: ThemeName) => void
-  /** Where `/theme` and `/config` persist; injectable so tests never touch the state dir. */
+  /**
+   * Where `/theme` and `/config` persist. Defaults to `updatePreferences`, which merges
+   * the patch into the file, so toggling a preference never wipes a profile's saved
+   * endpoints; injectable so tests never touch the state dir.
+   */
   persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
@@ -672,6 +676,13 @@ export function App({
   }
 
   const choosePicker = async (current: Picker, row: PickerRow): Promise<void> => {
+    if (current.action === 'profile') {
+      // A profile's own picker: the core owns the chrome, the profile owns the choice.
+      // The picker closes first, so `onSelect` may re-open it (e.g. a rescan).
+      setPicker(undefined)
+      await current.onSelect?.(row.value)
+      return
+    }
     if (current.action === 'approval') {
       // A profile may add its own choices (Flare's `Allow for session`) and handles
       // them itself; anything else is one of the protocol's outcomes.
@@ -843,13 +854,42 @@ export function App({
     controller.addInfo([[{ text: `Reasoning summaries: ${row.value}` }]])
   }
 
+  /**
+   * The `ProfileController` view handed to a profile's `handleCommand`: the controller's
+   * own surface plus the core's picker and footer flash, so a profile can own its data
+   * (e.g. a list of servers) while the core owns the chrome.
+   */
+  const profileController = (): ProfileController => ({
+    profileHost: controller.profileHost,
+    getSnapshot: () => controller.getSnapshot(),
+    answerApproval: (outcome, id) => controller.answerApproval(outcome, id),
+    addInfo: lines => controller.addInfo(lines),
+    openPicker: (spec) => {
+      setPicker({
+        action: 'profile',
+        title: spec.title,
+        ...(spec.subtitle === undefined ? {} : { subtitle: spec.subtitle }),
+        rows: spec.rows.map(row => ({
+          label: row.label,
+          ...(row.detail === undefined ? {} : { detail: row.detail }),
+          value: row.value,
+        })),
+        index: 0,
+        filter: '',
+        filterable: spec.filterable !== false,
+        onSelect: spec.onSelect,
+      })
+    },
+    flash: (text, seconds) => showFlash(text, seconds),
+  })
+
   const runLocalCommand = async (name: string, raw: string, args: string): Promise<void> => {
     if (name === '/quit') { if (raw.length > 0) controller.addCommand(raw); quit(); return }
     if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
     controller.addCommand(raw)
     // Profile-owned commands (e.g. Flare's `/btw`) are dispatched by the active profile
     // rather than the core switch: the core has no idea they exist.
-    if (profile?.handleCommand !== undefined && await profile.handleCommand(name, raw, args, controller)) return
+    if (profile?.handleCommand !== undefined && await profile.handleCommand(name, raw, args, profileController())) return
     switch (name) {
       case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break

@@ -1,0 +1,292 @@
+/**
+ * Flare `/servers`: browse the endpoints mDNS advertises plus the ones the user saved
+ * and the one in use, and switch the live Flare endpoint without restarting the TUI.
+ *
+ * Everything here rides the profile seams: the bridge verbs (`flare/discover-servers`,
+ * `flare/set-endpoint`) through `ProfileNotificationHost.request`, the server list
+ * through `ProfileController.openPicker`, and the footer hint through
+ * `ProfileController.flash`. Saved endpoints live in the profile-agnostic preferences
+ * file (`src/state/preferences.ts`), so `/theme` or `/config` saves never wipe them.
+ */
+import {
+  loadPreferences, updatePreferences,
+  type LastServerSelection, type SavedServer, type SavePreferencesResult,
+} from '../../state/preferences.js'
+import type { ApprovalChoice, ProfileController, ProfileNotificationHost, ProfilePickerSpec } from '../types.js'
+
+/** The bridge verbs `/servers` needs; without both, the profile cannot discover or switch. */
+const SERVER_VERBS = ['flare/discover-servers', 'flare/set-endpoint'] as const
+
+/** Picker row value that re-runs discovery instead of selecting an endpoint. */
+const RESCAN_VALUE = '__rescan__'
+
+/** One ranked server as the bridge returns it (fields unknown until validated). */
+interface DiscoveredServer {
+  url?: unknown
+  name?: unknown
+  modelId?: unknown
+  maxModelLen?: unknown
+  supportsVision?: unknown
+  reachable?: unknown
+  current?: unknown
+  source?: unknown
+}
+
+/** A validated server row for the picker. */
+interface ServerRow {
+  url: string
+  name: string
+  label: string
+  detail: string
+  current: boolean
+  reachable: boolean
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Matching key for a URL: surrounding whitespace and trailing slashes are not a difference. */
+function matchKey(url: string): string {
+  return url.trim().replace(/\/+$/, '')
+}
+
+/** Both `/servers` verbs must be advertised by the attached bridge. */
+function hasServerVerbs(host: ProfileNotificationHost): boolean {
+  const methods = host.state.bridgeMethods
+  return SERVER_VERBS.every(method => methods.includes(method))
+}
+
+/** Saved endpoints as the preferences file holds them. */
+function savedServers(): SavedServer[] {
+  try {
+    return loadPreferences().prefs.servers ?? []
+  } catch {
+    return []
+  }
+}
+
+/** `128K` / `1M` — a context window short enough for a picker detail column. */
+function formatContext(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return ''
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000
+    const text = Number.isInteger(millions) ? String(millions) : millions.toFixed(1).replace(/\.0$/, '')
+    return `${text}M`
+  }
+  if (tokens >= 1000) return `${Math.round(tokens / 1024)}K`
+  return String(Math.round(tokens))
+}
+
+/** How the candidate was found, spelled the way the row shows it. */
+function sourceLabel(source: unknown): string {
+  if (source === 'mdns') return 'mDNS'
+  if (source === 'saved') return 'saved'
+  if (source === 'current') return 'current'
+  return ''
+}
+
+/** Validate one returned server and build its picker label/detail. */
+function toServerRow(raw: DiscoveredServer): ServerRow | undefined {
+  const url = typeof raw.url === 'string' ? raw.url.trim() : ''
+  if (url.length === 0) return undefined
+  const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+  const reachable = raw.reachable === true
+  const current = raw.current === true
+  const source = sourceLabel(raw.source)
+  const label = `${current ? '● ' : ''}${name.length > 0 ? name : url}`
+  let detail: string
+  if (reachable) {
+    const modelId = typeof raw.modelId === 'string' && raw.modelId.length > 0 ? raw.modelId : 'flare'
+    const parts = [`${url} · ${modelId}`]
+    const context = formatContext(typeof raw.maxModelLen === 'number' ? raw.maxModelLen : Number(raw.maxModelLen))
+    if (context.length > 0) parts.push(context)
+    if (raw.supportsVision === true) parts.push('vision')
+    if (source.length > 0) parts.push(source)
+    detail = parts.join(' · ')
+  } else {
+    detail = `${url} · offline (${source.length > 0 ? source : 'unknown'})`
+  }
+  return { url, name, label, detail, current, reachable }
+}
+
+/** The validated rows plus the rescan row, as the picker consumes them. */
+function pickerRows(servers: ServerRow[]): ApprovalChoice[] {
+  return [
+    ...servers.map(server => ({ label: server.label, detail: server.detail, value: server.url })),
+    { label: '↻ Rescan', detail: 'Re-run mDNS discovery and probe saved endpoints', value: RESCAN_VALUE },
+  ]
+}
+
+/** Insert or update one saved endpoint, deduplicated by URL and keeping the file's order. */
+function upsertSavedServer(existing: readonly SavedServer[], entry: SavedServer): SavedServer[] {
+  const key = matchKey(entry.url)
+  const next: SavedServer[] = []
+  let replaced = false
+  for (const server of existing) {
+    if (matchKey(server.url) !== key) {
+      next.push(server)
+      continue
+    }
+    if (replaced) continue
+    replaced = true
+    const name = entry.name ?? server.name
+    next.push(name === undefined ? { url: server.url } : { url: server.url, name })
+  }
+  if (!replaced) next.push(entry)
+  return next
+}
+
+/**
+ * Record the endpoint in use: the URL joins the saved list (deduplicated) and becomes
+ * `lastServer` with its label and model. Never throws — the switch already happened,
+ * so a preferences write failure only warns.
+ */
+function persistSelection(url: string, name: string | undefined, modelId: string): SavePreferencesResult {
+  const saved = savedServers()
+  const entry: SavedServer = name !== undefined && name.length > 0 ? { url, name } : { url }
+  const lastServer: LastServerSelection = {
+    url,
+    ...(name !== undefined && name.length > 0 ? { name } : {}),
+    ...(modelId.length > 0 ? { model: modelId } : {}),
+  }
+  try {
+    return updatePreferences({ servers: upsertSavedServer(saved, entry), lastServer })
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) }
+  }
+}
+
+/**
+ * Switch the live Flare endpoint and remember it. The bridge probes the candidate
+ * first, so a failed switch leaves the current server live and the saved list — and
+ * `lastServer` — untouched.
+ */
+export async function switchFlareEndpoint(controller: ProfileController, url: string, name?: string): Promise<boolean> {
+  const host = controller.profileHost
+  const cleanName = typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
+  try {
+    const result = await host.request('flare/set-endpoint', { url }) as { url?: unknown; modelId?: unknown }
+    const activeUrl = typeof result?.url === 'string' && result.url.length > 0 ? result.url : url
+    const modelId = typeof result?.modelId === 'string' ? result.modelId : ''
+    const saved = persistSelection(activeUrl, cleanName, modelId)
+    const label = cleanName ?? activeUrl
+    const modelSuffix = modelId.length > 0 ? ` · ${modelId}` : ''
+    controller.flash?.(`Switched Flare server to ${label}${modelSuffix}`, 4)
+    host.addNotice(`Flare server: ${label}${modelSuffix}`, 'dim')
+    if (saved?.ok !== true) {
+      host.addNotice(`preferences not saved: ${saved?.error ?? 'unknown error'}`, 'warn')
+    }
+    return true
+  } catch (error) {
+    host.addNotice(`server switch failed: ${errorMessage(error)}`, 'err')
+    return false
+  }
+}
+
+/** `/servers rm <url>`: drop one saved endpoint (matching ignores a trailing slash). */
+function removeSavedServer(controller: ProfileController, rawUrl: string): void {
+  const host = controller.profileHost
+  const target = matchKey(rawUrl)
+  const existing = savedServers()
+  const remaining = existing.filter(server => matchKey(server.url) !== target)
+  if (remaining.length === existing.length) {
+    host.addNotice(`no saved server matches ${rawUrl}`, 'warn')
+    return
+  }
+  const result = updatePreferences({ servers: remaining })
+  const label = existing.find(server => matchKey(server.url) === target)
+  const shown = label === undefined ? rawUrl : (label.name ?? label.url)
+  if (result.ok !== true) {
+    host.addNotice(`preferences not saved: ${result.error ?? 'unknown error'}`, 'warn')
+    return
+  }
+  controller.flash?.(`Removed saved server ${shown}`, 3)
+  host.addNotice(`Removed saved server ${shown}`, 'dim')
+}
+
+/**
+ * `/servers` with no arguments: discover every endpoint, then open the picker.
+ * Selecting an endpoint switches to it; selecting `↻ Rescan` discovers again and
+ * re-opens the picker with the fresh list.
+ */
+export async function openServersPicker(controller: ProfileController): Promise<void> {
+  const host = controller.profileHost
+  if (typeof controller.openPicker !== 'function') {
+    host.addNotice('the server picker is not available in this TUI', 'warn')
+    return
+  }
+  await discoverAndOpen(controller)
+}
+
+async function discoverAndOpen(controller: ProfileController): Promise<void> {
+  const host = controller.profileHost
+  controller.flash?.('Scanning for Flare servers…', 3)
+  let result: { currentUrl?: unknown; servers?: unknown }
+  try {
+    result = await host.request('flare/discover-servers', { saved: savedServers() }) as {
+      currentUrl?: unknown; servers?: unknown
+    }
+  } catch (error) {
+    host.addNotice(`server discovery failed: ${errorMessage(error)}`, 'err')
+    return
+  }
+  const rawServers = Array.isArray(result?.servers) ? result.servers as DiscoveredServer[] : []
+  const servers: ServerRow[] = []
+  for (const raw of rawServers) {
+    if (raw === null || typeof raw !== 'object') continue
+    const row = toServerRow(raw)
+    if (row !== undefined) servers.push(row)
+  }
+  const currentUrl = typeof result?.currentUrl === 'string' ? result.currentUrl : ''
+  const byUrl = new Map(servers.map(server => [server.url, server]))
+  const spec: ProfilePickerSpec = {
+    title: 'Flare servers',
+    ...(currentUrl.length > 0 ? { subtitle: `current: ${currentUrl}` } : {}),
+    rows: pickerRows(servers),
+    filterable: true,
+    onSelect: async (value: string) => {
+      if (value === RESCAN_VALUE) {
+        await discoverAndOpen(controller)
+        return
+      }
+      const server = byUrl.get(value)
+      if (server?.current === true && server.reachable) {
+        controller.flash?.(`Already connected to ${server.label.replace(/^● /, '')}`, 3)
+        return
+      }
+      const name = server !== undefined && server.name.length > 0 ? server.name : undefined
+      await switchFlareEndpoint(controller, value, name)
+    },
+  }
+  controller.openPicker?.(spec)
+}
+
+/**
+ * Dispatch `/servers`: no arguments opens the picker, `rm <url>` forgets a saved
+ * endpoint, and anything else is a URL to switch to directly.
+ */
+export async function runServersCommand(controller: ProfileController, args: string): Promise<void> {
+  const host = controller.profileHost
+  if (!hasServerVerbs(host)) {
+    host.addNotice('servers needs the flare provider and bridge in this profile', 'warn')
+    return
+  }
+  const trimmed = args.trim()
+  if (trimmed.length === 0) {
+    await openServersPicker(controller)
+    return
+  }
+  const parts = trimmed.split(/\s+/)
+  const first = parts[0] ?? ''
+  if (first === 'rm' || first === 'remove') {
+    const target = parts.slice(1).join(' ').trim()
+    if (target.length === 0) {
+      host.addNotice('Usage: /servers [<url>|rm <url>]', 'dim')
+      return
+    }
+    removeSavedServer(controller, target)
+    return
+  }
+  await switchFlareEndpoint(controller, trimmed)
+}

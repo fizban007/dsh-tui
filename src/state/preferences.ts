@@ -1,9 +1,10 @@
 /**
- * Persistent TUI preferences (Wave 1A).
+ * Persistent TUI preferences (Wave 1A / 1B).
  *
  * A small, strictly validated JSON file under the user's state directory: the
- * theme preference, reasoning-summary verbosity, mouse capture and expanded tool
- * output. Like prompt history (`src/state/history.ts`) this is a convenience,
+ * theme preference, reasoning-summary verbosity, mouse capture, expanded tool
+ * output, and the remembered server endpoints (saved servers plus the last one
+ * selected). Like prompt history (`src/state/history.ts`) this is a convenience,
  * never a requirement: every failure is reported instead of thrown, so a
  * read-only or corrupt state path can never stop the TUI from starting.
  *
@@ -26,11 +27,26 @@ const FORMAT_VERSION = 1
 /** The theme preference: follow the terminal (`auto`) or pin a palette. */
 export type ThemePreference = 'auto' | ThemeName
 
+/** One endpoint the user saved from the server picker (`name` is an optional label). */
+export interface SavedServer {
+  url: string
+  name?: string
+}
+
+/** The endpoint (and model) in use last time, so a fresh session can re-select it. */
+export interface LastServerSelection {
+  url: string
+  name?: string
+  model?: string
+}
+
 export interface TuiPreferences {
   theme?: ThemePreference
   thinking?: ThinkingMode
   mouse?: boolean
   expanded?: boolean
+  servers?: SavedServer[]
+  lastServer?: LastServerSelection
 }
 
 export interface LoadedPreferences {
@@ -44,8 +60,11 @@ export interface SavePreferencesResult {
   error?: string
 }
 
+/** Preference fields this version writes; each is validated before it reaches disk. */
+const FIELD_KEYS = ['theme', 'thinking', 'mouse', 'expanded', 'servers', 'lastServer'] as const
+
 /** Keys this version owns; anything else in the file is preserved verbatim on save. */
-const KNOWN_KEYS = ['version', 'theme', 'thinking', 'mouse', 'expanded'] as const
+const KNOWN_KEYS = ['version', ...FIELD_KEYS] as const
 
 /** Monotonic counter so two saves in the same millisecond never collide on a temp name. */
 let saveSequence = 0
@@ -59,6 +78,71 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/**
+ * A stored endpoint URL, or `undefined` when the value is not a usable http(s)
+ * endpoint. Embedded credentials are rejected: preferences.json is a plain file
+ * a profile-agnostic module writes, and a token must never end up in it (or be
+ * echoed back by an error).
+ */
+function cleanEndpointUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (trimmed.length === 0) return undefined
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username.length > 0 || url.password.length > 0) return undefined
+  if (url.hostname.length === 0) return undefined
+  return trimmed
+}
+
+/** A trimmed optional label (`name`, `model`); an empty or non-string value is dropped. */
+function cleanLabel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed.length === 0 ? undefined : trimmed
+}
+
+/** Saved endpoints: only credential-free http(s) entries, deduplicated by URL. */
+function normalizeServers(raw: unknown): SavedServer[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const servers: SavedServer[] = []
+  const byUrl = new Map<string, SavedServer>()
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue
+    const url = cleanEndpointUrl(entry.url)
+    if (url === undefined) continue
+    const name = cleanLabel(entry.name)
+    const existing = byUrl.get(url)
+    if (existing !== undefined) {
+      // First entry wins; a later duplicate may still supply a missing label.
+      if (existing.name === undefined && name !== undefined) existing.name = name
+      continue
+    }
+    const saved: SavedServer = name === undefined ? { url } : { url, name }
+    byUrl.set(url, saved)
+    servers.push(saved)
+  }
+  return servers.length === 0 ? undefined : servers
+}
+
+/** The last selected endpoint: a credential-free http(s) URL with optional labels. */
+function normalizeLastServer(raw: unknown): LastServerSelection | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const url = cleanEndpointUrl(raw.url)
+  if (url === undefined) return undefined
+  const last: LastServerSelection = { url }
+  const name = cleanLabel(raw.name)
+  if (name !== undefined) last.name = name
+  const model = cleanLabel(raw.model)
+  if (model !== undefined) last.model = model
+  return last
+}
+
 /** Keep only the known fields whose values are valid; ignore everything else. */
 function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
   const prefs: TuiPreferences = {}
@@ -68,6 +152,10 @@ function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
   if (thinking === 'titles' || thinking === 'full' || thinking === 'off') prefs.thinking = thinking
   if (typeof input.mouse === 'boolean') prefs.mouse = input.mouse
   if (typeof input.expanded === 'boolean') prefs.expanded = input.expanded
+  const servers = normalizeServers(input.servers)
+  if (servers !== undefined) prefs.servers = servers
+  const lastServer = normalizeLastServer(input.lastServer)
+  if (lastServer !== undefined) prefs.lastServer = lastServer
   return prefs
 }
 
@@ -170,7 +258,7 @@ export function savePreferences(prefs: TuiPreferences, env: NodeJS.ProcessEnv = 
 
     const payload: Record<string, unknown> = { version: FORMAT_VERSION, ...preserved }
     const clean = normalizePreferences(prefs as Record<string, unknown>)
-    for (const key of ['theme', 'thinking', 'mouse', 'expanded'] as const) {
+    for (const key of FIELD_KEYS) {
       const value = clean[key]
       if (value !== undefined) payload[key] = value
     }
@@ -195,4 +283,22 @@ export function savePreferences(prefs: TuiPreferences, env: NodeJS.ProcessEnv = 
     }
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * Merge a patch into the preferences already on disk and save the result. Never
+ * throws. Callers change one or two fields (`servers`, `lastServer`, a `/theme`
+ * toggle) without having to carry the rest, so an update can never wipe a field
+ * another feature owns.
+ */
+export function updatePreferences(patch: Partial<TuiPreferences>, env: NodeJS.ProcessEnv = process.env): SavePreferencesResult {
+  const { prefs } = loadPreferences(env)
+  const merged: TuiPreferences = { ...prefs }
+  const target = merged as Record<string, unknown>
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    // An explicit `undefined` means "leave it as stored", never "erase it".
+    if (value === undefined) continue
+    target[key] = value
+  }
+  return savePreferences(merged, env)
 }
