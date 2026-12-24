@@ -1,7 +1,8 @@
 /** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
 import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
+import type { FileCandidate } from '../core/files.js'
 import {
-  cellWidth, duration, fitText, kfmt, padText, profileOf, reasoningTitle, wrapParagraphs,
+  cellWidth, clampRow, duration, fitText, kfmt, padText, plain, profileOf, reasoningTitle, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
@@ -36,6 +37,64 @@ export const PICKER_ROWS = 10
 export const PICKER_SHORT = 6
 export const PICKER_LABEL = 36
 export const MENU_ROWS = 8
+
+/**
+ * The slice of `heights` that fits in `maxRows`, grown outward from `focusIndex` and
+ * always including it: short terminals and stacked rows must never scroll the selected
+ * row off the screen. Rows are added one at a time to whichever side has used fewer
+ * rows (ties alternate), `gap` blank rows between neighbours counting toward the budget,
+ * and a focused row that alone exceeds `maxRows` is still shown, alone.
+ */
+export function listWindow(
+  heights: readonly number[],
+  focusIndex: number,
+  maxRows: number,
+  gap = 0,
+): { start: number; end: number } {
+  const count = heights.length
+  if (count === 0) return { start: 0, end: 0 }
+  const focus = Math.max(0, Math.min(count - 1, Math.floor(focusIndex)))
+  const budget = Math.max(1, Math.floor(maxRows))
+  const spacing = Math.max(0, Math.floor(gap))
+  const heightAt = (index: number): number => Math.max(1, heights[index] ?? 1)
+  let start = focus
+  let end = focus + 1
+  let used = heightAt(focus)
+  if (used >= budget) return { start, end }
+  let aboveRows = 0
+  let belowRows = 0
+  let preferAbove = true
+  for (;;) {
+    const canAbove = start > 0
+    const canBelow = end < count
+    if (!canAbove && !canBelow) break
+    const ordered: boolean[] = canAbove && canBelow
+      ? (() => {
+          const primary = aboveRows < belowRows ? true : belowRows < aboveRows ? false : preferAbove
+          return [primary, !primary]
+        })()
+      : [canAbove]
+    let grew = false
+    for (const above of ordered) {
+      const index = above ? start - 1 : end
+      const height = heightAt(index)
+      if (used + height + spacing > budget) continue
+      used += height + spacing
+      if (above) {
+        start = index
+        aboveRows += height
+      } else {
+        end = index + 1
+        belowRows += height
+      }
+      preferAbove = !above
+      grew = true
+      break
+    }
+    if (!grew) break
+  }
+  return { start, end }
+}
 
 export interface FooterHint { text: string; flash: boolean }
 
@@ -275,6 +334,53 @@ export function menuLines(
   return out
 }
 
+/**
+ * The `@` file menu: the same grammar as the `/` menu — ` ❯ ` on the selected row, a
+ * `▸ ` / `+ ` kind mark, the path and a dim `dir` / `file` label — with the rest counted
+ * under it. Every row is one screen row no wider than `width`.
+ */
+export function fileMenuLines(
+  matches: readonly FileCandidate[],
+  query: string,
+  p: Palette,
+  width: number,
+  index: number,
+): RenderedLine[] {
+  if (matches.length === 0) return []
+  const out: RenderedLine[] = []
+  const selectedRow = Math.max(0, Math.min(matches.length - 1, index))
+  const start = Math.max(0, Math.min(selectedRow - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
+  const end = Math.min(matches.length, start + MENU_ROWS)
+  for (let at = start; at < end; at += 1) {
+    const candidate = matches[at]
+    if (candidate === undefined) continue
+    const selected = at === selectedRow
+    const mark = candidate.kind === 'directory' ? '▸ ' : '+ '
+    const kind = candidate.kind === 'directory' ? 'dir' : 'file'
+    const labelWidth = cellWidth(kind) + 1
+    const room = Math.max(1, width - 5 - labelWidth)
+    const path = fitText(candidate.path, room)
+    const spans: Span[] = selected
+      ? [
+          { text: ' ❯ ', color: 'accent' },
+          { text: mark, color: 'accent' },
+          { text: path, color: 'accent', bold: true },
+        ]
+      : [{ text: '   ' }, { text: mark, dim: true }, { text: path }]
+    spans.push({ text: ` ${kind}`, ...(selected ? { color: 'accent' } : { dim: true }) })
+    const merged = cellWidth(plain(spans)) <= width ? spans : clampRow(spans, width)
+    // ` ❯ ` and the kind mark are chrome: a drag copies the path and its label.
+    out.push({ spans: merged, decor: Math.min(5, width) })
+  }
+  if (matches.length > MENU_ROWS) {
+    out.push({
+      spans: [{ text: fitText(`   ${selectedRow + 1} of ${matches.length} · ↑↓ for more`, width), dim: true }],
+      decor: Math.min(3, width),
+    })
+  }
+  return out
+}
+
 /** The `?` overlay: shortcuts in as many columns as fit, paged when taller than the footer allows. */
 export function helpGridLines(
   p: Palette,
@@ -313,7 +419,7 @@ export function helpGridLines(
 export interface PickerRow { label: string; detail?: string; value: string }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history'
   title: string
   subtitle?: string
   rows: PickerRow[]
@@ -354,8 +460,18 @@ function wrapWords(text: string, width: number): string[] {
   return lines
 }
 
-/** The picker body: title, subtitle, rows with the selected one on the band, "N of M" and the key hint. */
-export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number | undefined; lineRows: number[] } {
+/**
+ * The picker body: title, subtitle, rows with the selected one on the band, "N of M" and
+ * the key hint. `maxRows` is the vertical budget the rows may use (the caller takes it
+ * from the terminal's height); the window is computed from each row's real height, so
+ * a stacked description or a short terminal can never push the selected row off screen.
+ */
+export function pickerLines(
+  picker: Picker,
+  p: Palette,
+  width: number,
+  maxRows: number = PICKER_ROWS,
+): { lines: RenderedLine[]; index: number | undefined; lineRows: number[] } {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
   // `picker.index` points into the unfiltered rows, and `shown` is what the filter
@@ -374,7 +490,6 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
   }
   push({ spans: [] })
   if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })
-  const start = Math.max(0, Math.min(pos - Math.floor(PICKER_ROWS / 2), shown.length - PICKER_ROWS))
   const room = Math.max(width - 4, 12)
   const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
   const details = shown.map(i => cellWidth(rows[i]?.detail ?? ''))
@@ -384,7 +499,17 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
   const stacked = detailMax > 0 && short && (labelMax + 2 + detailMax > room || labelMax > PICKER_LABEL)
   const labelW = Math.min(labelMax, stacked || detailMax === 0 ? room : Math.max(room - 14, 10))
   const detailW = stacked ? 0 : Math.max(Math.min(detailMax, room - labelW - 2), 0)
-  for (const i of shown.slice(start, start + PICKER_ROWS)) {
+  // A stacked row's description wraps under it, so the row is taller than one line.
+  const detailLines = (i: number): string[] => {
+    if (!stacked) return []
+    const detail = rows[i]?.detail ?? ''
+    return detail.length === 0 ? [] : wrapWords(detail, Math.max(2, room - 2))
+  }
+  const heights = shown.map(i => 1 + detailLines(i).length)
+  const { start, end } = listWindow(heights, pos, maxRows)
+  for (let offset = start; offset < end; offset += 1) {
+    const i = shown[offset]
+    if (i === undefined) continue
     const row = rows[i]
     if (row === undefined) continue
     const selected = i === index
@@ -401,13 +526,11 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
       if (used < width) spans.push({ text: ' '.repeat(width - used), bg: band })
     }
     push({ spans, decor: 3 }, i)
-    if (stacked && row.detail !== undefined && row.detail.length > 0) {
-      for (const extra of wrapWords(row.detail, room - 2)) {
-        push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }], decor: 5 }, i)
-      }
+    for (const extra of detailLines(i)) {
+      push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }], decor: 5 }, i)
     }
   }
-  if (shown.length > PICKER_ROWS) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
+  if (end - start < shown.length) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
   let hint = '↑↓ move · enter select · esc cancel'
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
   push({ spans: [] })

@@ -2,14 +2,16 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
+import { assistantReplyText } from '../core/copy.js'
+import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { insertText, killToEndOfLine, normalizePaste } from '../core/input.js'
+import { insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp, normalizePaste } from '../core/input.js'
 import {
   buildLogLinesSplit, cellWidth, createLogRenderCache, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
-  activityLines, effectiveRows, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
+  activityLines, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
   pickerLines, pickerShown, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
 import type { ProfileExtension } from '../profiles/types.js'
@@ -150,6 +152,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const [cursor, setCursor] = useState(0)
   const [menuIndex, setMenuIndex] = useState(0)
   const [menuDismissed, setMenuDismissed] = useState(false)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [mentionDismissed, setMentionDismissed] = useState(false)
   const [historyIndex, setHistoryIndex] = useState<number | null>(null)
   const draft = useRef('')
   const historyWarned = useRef(false)
@@ -172,6 +176,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const lastTextClick = useRef<TextClickState | undefined>(undefined)
   const pickerPress = useRef<{ x: number; y: number; row: number } | undefined>(undefined)
   const menuPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
+  const mentionPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
@@ -210,10 +215,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   useEffect(() => {
     setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
     setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
-    press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined
+    press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined; mentionPress.current = undefined
   }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
-  useEffect(() => { setMenuIndex(0) }, [input])
+  useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])
   useEffect(() => {
     if (flash === undefined) return
     const timer = setTimeout(() => {
@@ -254,11 +259,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
   }
 
-  const copyLast = (): void => {
-    const text = controller.lastAssistantText()
-    if (text === undefined) { controller.addInfo([[{ text: 'Nothing to copy yet.', dim: true }]]); return }
-    process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
-    showFlash(`Copied ${text.length} characters`, 2)
+  /** `/copy [n|code]`: the reply the arguments name, put on the clipboard. */
+  const copyArgs = (args: string): void => {
+    const resolved = assistantReplyText(state.items, args)
+    if (!resolved.ok) { controller.addInfo([[{ text: resolved.notice, dim: true }]]); return }
+    process.stdout.write(`\x1b]52;c;${Buffer.from(resolved.text).toString('base64')}\x07`)
+    showFlash(resolved.flash, 2)
   }
 
   const openModelPicker = async (): Promise<void> => {
@@ -391,6 +397,35 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
   }
 
+  /**
+   * Ctrl+R: the prompt history as a filterable picker, newest first. Choosing a row fills
+   * the prompt so it can be edited or sent again; a multi-line entry shows its first line
+   * with the rest counted, so every row stays one clean line.
+   */
+  const openHistoryPicker = (): void => {
+    const seen = new Set<string>()
+    const rows: PickerRow[] = []
+    for (let index = history.length - 1; index >= 0; index -= 1) {
+      const entry = history[index]
+      if (entry === undefined || entry.length === 0 || seen.has(entry)) continue
+      seen.add(entry)
+      const lines = entry.split('\n')
+      const first = lines[0] ?? ''
+      const label = lines.length > 1 ? `${first}  (+${lines.length - 1} lines)` : first
+      rows.push({ label, value: entry })
+    }
+    if (rows.length === 0) {
+      controller.addInfo([[{ text: 'No prompt history yet.', dim: true }]])
+      return
+    }
+    const seed = input.trim().length > 0 && !input.includes('\n') ? input.trim() : ''
+    setPicker({
+      action: 'history', title: 'Prompt history',
+      subtitle: 'newest first · type to filter · enter fills prompt',
+      rows, index: 0, filter: seed, filterable: true,
+    })
+  }
+
   useEffect(() => {
     if (startResumePicker) void openSessionsPicker('Resume a session')
     // only on mount: the CLI asked for the picker before any session is active
@@ -488,6 +523,17 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       return
     }
+    if (current.action === 'history') {
+      // Fill the prompt rather than sending it: the point of the history picker is to
+      // edit an earlier prompt (or resend it unchanged with Enter).
+      setPicker(undefined)
+      setInput(row.value)
+      setCursor(row.value.length)
+      setHistoryIndex(null)
+      setMenuDismissed(true)
+      setMentionDismissed(true)
+      return
+    }
     setPicker(undefined)
     if (current.action === 'model') {
       let provider = state.route.provider
@@ -535,7 +581,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         if (stderr.length > 0) controller.addInfo(stderr.map(line => [{ text: `  ${line}`, dim: true }]))
         break
       }
-      case '/copy': copyLast(); break
+      case '/copy': copyArgs(args); break
       case '/mouse': {
         const next = !mouseCapture
         setMouseCapture(next)
@@ -612,6 +658,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setInput('')
     setCursor(0)
     setMenuDismissed(false)
+    setMentionDismissed(false)
     setHistoryIndex(null)
     setAnchor(null)
     if (trimmed.startsWith('/')) {
@@ -644,6 +691,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setInput(result.value)
     setCursor(Math.max(0, Math.min(result.value.length, result.position)))
     setMenuDismissed(false)
+    setMentionDismissed(false)
     setHistoryIndex(null)
   }
 
@@ -666,7 +714,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         index: approvalIndex, filter: '', filterable: false,
       }
     : picker
-  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width)
+  // The picker's rows share the terminal with the transcript, the two rules and the input:
+  // a short terminal gets a shorter list rather than a list that pushes its own selection
+  // off the screen.
+  const pickerBudget = Math.max(4, Math.min(12, rows - 8))
+  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
   // Two halves on purpose: `committedLines` is the part of the transcript that can no
   // longer change — inline mode feeds it to `<Static>`, which prints each row once and can
@@ -691,6 +743,24 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const menuView = menu.length > 0
     ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities)
     : []
+  // `@<query>` at the cursor (and no slash menu): the workspace's files, ranked. Esc
+  // dismisses the popup until the input changes again.
+  const mentionToken = menu.length > 0 || mentionDismissed ? undefined : activeMention(input, cursor)
+  const mentionMatches = mentionToken === undefined ? [] : rankFileCandidates(listWorkspaceFiles(state.cwd), mentionToken.query)
+  const mentionSelection = Math.min(mentionIndex, Math.max(0, mentionMatches.length - 1))
+  const mentionView = mentionToken === undefined || mentionMatches.length === 0
+    ? []
+    : fileMenuLines(mentionMatches, mentionToken.query, palette, width, mentionSelection)
+  /** Accept the highlighted file: `@path ` for a file, `@dir/` to keep drilling down. */
+  const acceptMention = (candidate: FileCandidate): void => {
+    if (mentionToken === undefined) return
+    const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
+    setInput(`${input.slice(0, mentionToken.start)}${fragment}${input.slice(mentionToken.end)}`)
+    setCursor(mentionToken.start + fragment.length)
+    setHistoryIndex(null)
+    setMenuDismissed(false)
+    setMentionDismissed(false)
+  }
   const helpGrid = helpGridLines(palette, width, rows, helpPage, busy, shortcuts)
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
@@ -722,7 +792,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
   const bottomLines: RenderedLine[] = activePicker !== undefined
     ? []
-    : menu.length > 0 ? menuView : helpOpen ? helpGrid.lines : footerView
+    : menu.length > 0
+      ? menuView
+      : mentionView.length > 0
+        ? mentionView
+        : helpOpen ? helpGrid.lines : footerView
   const fixedLines = activePicker !== undefined && pickerView !== undefined
     ? 1 + pickerView.lines.length
     : activity.length + 1 + inputView.length + 1 + bottomLines.length
@@ -738,6 +812,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const pickerTop = viewportHeight + 1
   const menuTop = viewportHeight + activity.length + 1 + inputView.length + 1
   const menuStart = Math.max(0, Math.min(menuSelection - Math.floor(MENU_ROWS / 2), menu.length - MENU_ROWS))
+  // The `@` popup shares the slash menu's slot, so a click picks a file the same way.
+  const mentionTop = menuTop
+  const mentionStart = Math.max(0, Math.min(mentionSelection - Math.floor(MENU_ROWS / 2), mentionMatches.length - MENU_ROWS))
 
   const debugLayout = process.env.DSH_TUI_DEBUG_LAYOUT
   useEffect(() => {
@@ -756,6 +833,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         ? { top: pickerTop, lineRows: pickerView.lineRows, lines: pickerView.lines.map(line => line.spans.map(span => span.text).join('').trimEnd()) }
         : null,
       menu: menu.length > 0 ? { top: menuTop, start: menuStart, rows: Math.min(MENU_ROWS, menu.length) } : null,
+      mention: mentionView.length > 0
+        ? { top: mentionTop, start: mentionStart, rows: mentionView.length, query: mentionToken?.query ?? '' }
+        : null,
     }), 'utf8')
   })
 
@@ -848,6 +928,15 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
         }
         return
       }
+      if (mentionPress.current !== undefined) {
+        const hit = mentionPress.current
+        mentionPress.current = undefined
+        if (hit.x === event.x && hit.y === event.y) {
+          const candidate = mentionMatches[hit.index]
+          if (candidate !== undefined) acceptMention(candidate)
+        }
+        return
+      }
       const gesture = selectionGesture.current
       selectionGesture.current = undefined
       if (gesture === undefined) return
@@ -903,8 +992,16 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       if (menu[index] !== undefined) { setMenuIndex(index); menuPress.current = { x: event.x, y: event.y, index } }
       return
     }
+    if (mentionView.length > 0 && event.y >= mentionTop && event.y < mentionTop + mentionView.length) {
+      selectionGesture.current = undefined
+      setSelection(undefined)
+      const index = mentionStart + (event.y - mentionTop)
+      if (mentionMatches[index] !== undefined) { setMentionIndex(index); mentionPress.current = { x: event.x, y: event.y, index } }
+      return
+    }
     pickerPress.current = undefined
     menuPress.current = undefined
+    mentionPress.current = undefined
     setSelection(undefined)
     const point = pointAt(event.x, event.y)
     if (point === undefined) { selectionGesture.current = undefined; return }
@@ -1025,6 +1122,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.escape && !key.ctrl && !key.meta) {
+      // Esc over the `@` popup only closes the popup: the prompt being written (and any
+      // running turn) is left alone. Typing anything reopens it.
+      if (mentionToken !== undefined) { setMentionDismissed(true); return }
       void (async () => {
         // The profile may consume Esc for its own work (Flare cancels a running `/btw`
         // and leaves the main turn alone): an object result means consumed, even `{}`,
@@ -1074,8 +1174,19 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       })
       return
     }
+    if (key.ctrl && chunk === 'r') { openHistoryPicker(); return }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
     if (chunk === '?' && input.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
+
+    if (mentionToken !== undefined && mentionMatches.length > 0) {
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMentionIndex((mentionSelection - 1 + mentionMatches.length) % mentionMatches.length); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMentionIndex((mentionSelection + 1) % mentionMatches.length); return }
+      if (key.tab || (key.return && !key.ctrl && !key.meta)) {
+        const candidate = mentionMatches[mentionSelection]
+        if (candidate !== undefined) acceptMention(candidate)
+        return
+      }
+    }
 
     if (menu.length > 0) {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setMenuIndex((menuSelection - 1 + menu.length) % menu.length); return }
@@ -1109,6 +1220,15 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
 
     if ((key.upArrow || key.downArrow) && menu.length === 0) {
+      // A multi-line draft moves between its own lines first: prompt history is reached
+      // only from the first line (↑) or the last (↓), the way an editor's history works.
+      const moved = key.upArrow ? moveCursorUp(input, cursor) : moveCursorDown(input, cursor)
+      if (moved !== undefined) {
+        setCursor(moved)
+        setMenuDismissed(false)
+        setMentionDismissed(false)
+        return
+      }
       if (history.length === 0) return
       if (key.upArrow) {
         if (historyIndex === null) { draft.current = input; setHistoryIndex(history.length - 1); const entry = history[history.length - 1] ?? ''; setInput(entry); setCursor(entry.length) }
@@ -1121,10 +1241,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
 
-    if (key.ctrl && chunk === 'a') { setCursor(0); return }
-    if (key.ctrl && chunk === 'e') { setCursor(input.length); return }
-    if (key.home) { setCursor(0); return }
-    if (key.end) { setCursor(input.length); return }
+    if (key.ctrl && chunk === 'a') { setCursor(lineStart(input, cursor)); return }
+    if (key.ctrl && chunk === 'e') { setCursor(lineEnd(input, cursor)); return }
+    if (key.home) { setCursor(lineStart(input, cursor)); return }
+    if (key.end) { setCursor(lineEnd(input, cursor)); return }
     if (key.leftArrow) { setCursor(position => Math.max(0, position - 1)); return }
     if (key.rightArrow) { setCursor(position => Math.min(input.length, position + 1)); return }
     if (key.ctrl && chunk === 'k') {

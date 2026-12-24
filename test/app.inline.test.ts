@@ -1,9 +1,13 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import React from 'react'
 import { render } from 'ink'
 import { describe, expect, it } from 'vitest'
 import { App } from '../src/ui/App.js'
 import type { SessionController, SessionState } from '../src/ui/controller.js'
+import { appendHistory } from '../src/state/history.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
@@ -613,5 +617,129 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
     app.unmount()
     await tick()
     expect(cancels).toBe(1)
+  })
+})
+
+describe('Ctrl+R history picker and @ file mentions (Wave 1)', () => {
+  /** Mount the App with a fresh stdin and capture, returning a drive handle. */
+  function mountIdle(controller: SessionController, targetName = 'test'): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName, fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Point the history file at a temp dir for the duration of a test. */
+  function withStateDir<T>(run: (target: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-app-history-'))
+    const previous = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = home
+    const target = 'history-target'
+    const finish = (): void => {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previous
+    }
+    return run(target).finally(finish)
+  }
+
+  it('opens the prompt history newest-first on Ctrl+R, deduplicated, multi-line rows counted', async () => {
+    await withStateDir(async (target) => {
+      appendHistory('first prompt', target)
+      appendHistory('second prompt', target)
+      appendHistory('multi\nline entry', target)
+      appendHistory('second prompt', target)
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const { app, stdin, stdout } = mountIdle(controller, target)
+      await tick()
+      stdin.write('\x12')
+      await tick()
+      app.unmount()
+      await tick()
+      const out = stdout.text()
+      expect(out).toContain('Prompt history')
+      expect(out).toContain('newest first · type to filter · enter fills prompt')
+      // the multi-line entry shows its first line with the rest counted
+      expect(out).toContain('multi  (+1 lines)')
+      // newest first: the second prompt is listed above the first
+      expect(out.indexOf('second prompt')).toBeLessThan(out.indexOf('first prompt'))
+      // and its duplicate in the history collapses into one row
+      expect(out.split('second prompt').length - 1).toBe(1)
+    })
+  })
+
+  it('fills the prompt with the chosen history entry on Enter', async () => {
+    await withStateDir(async (target) => {
+      appendHistory('older prompt', target)
+      appendHistory('newer prompt', target)
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const { app, stdin, stdout } = mountIdle(controller, target)
+      await tick()
+      stdin.write('\x12')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      // the row is filled into the prompt, not sent: typing extends it
+      stdin.write('!')
+      await tick()
+      app.unmount()
+      await tick()
+      expect(stdout.text()).toContain('newer prompt!')
+    })
+  })
+
+  it('offers matching workspace files for an @ mention and inserts the file on Tab', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-mention-'))
+    writeFileSync(join(cwd, 'alpha.ts'), 'export {}\n')
+    writeFileSync(join(cwd, 'alphabet.md'), '# test\n')
+    mkdirSync(join(cwd, 'assets'))
+    writeFileSync(join(cwd, 'assets', 'logo.svg'), '<svg/>\n')
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false, cwd }))
+
+    // typing `@alp` shows the popup with the ranked files
+    const first = mountIdle(controller)
+    await tick()
+    first.stdin.write('@alp')
+    await tick()
+    first.app.unmount()
+    await tick()
+    const popup = first.stdout.text()
+    expect(popup).toContain('+ alpha.ts')
+    expect(popup).toContain('file')
+
+    // Tab accepts the highlighted file and leaves a space after it (the next character
+    // types past it rather than reopening the mention)
+    const second = mountIdle(controller)
+    await tick()
+    second.stdin.write('@alp')
+    await tick()
+    second.stdin.write('\t')
+    await tick()
+    second.stdin.write('x')
+    await tick()
+    second.app.unmount()
+    await tick()
+    expect(second.stdout.text()).toContain('@alpha.ts x')
+
+    // a directory keeps the popup open so the next Tab drills into it, then a space
+    const third = mountIdle(controller)
+    await tick()
+    third.stdin.write('@ass')
+    await tick()
+    third.stdin.write('\t')
+    await tick()
+    third.stdin.write('\t')
+    await tick()
+    third.stdin.write('y')
+    await tick()
+    third.app.unmount()
+    await tick()
+    expect(third.stdout.text()).toContain('@assets/logo.svg y')
   })
 })

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activityLines, footerLine, helpCommandLines, helpGridLines, menuLines, pickerLines, profileShortcuts, SHORTCUTS,
-  statusInfoLines, type Picker,
+  activityLines, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines, pickerLines,
+  profileShortcuts, SHORTCUTS, statusInfoLines, type Picker,
 } from '../src/ui/chrome.js'
+import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { SessionState } from '../src/ui/controller.js'
+import type { FileCandidate } from '../src/core/files.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
 
 const p = PALETTES.dark
@@ -377,5 +379,130 @@ describe('chrome row decoration (mouse selection skips the markers)', () => {
     expect(rows.length).toBeGreaterThan(0)
     for (const row of rows) expect(row.decor).toBe(3)
     expect(lines.find(line => line.spans[0]?.text === ' Model')?.decor).toBe(1)
+  })
+})
+
+describe('listWindow (height-aware picker window, Wave 1)', () => {
+  it('handles an empty list and a budget of one row', () => {
+    expect(listWindow([], 0, 10)).toEqual({ start: 0, end: 0 })
+    expect(listWindow([1, 1, 1, 1], 0, 1)).toEqual({ start: 0, end: 1 })
+    expect(listWindow([1, 1, 1, 1], 3, 1)).toEqual({ start: 3, end: 4 })
+    // the focus index is clamped into the list
+    expect(listWindow([1, 1, 1], 99, 2)).toEqual({ start: 1, end: 3 })
+    expect(listWindow([1, 1, 1], -4, 2)).toEqual({ start: 0, end: 2 })
+  })
+
+  it('keeps the focused row visible even when it alone exceeds the budget', () => {
+    expect(listWindow([1, 5, 1], 1, 2)).toEqual({ start: 1, end: 2 })
+    expect(listWindow([4, 4, 4, 4], 2, 3)).toEqual({ start: 2, end: 3 })
+  })
+
+  it('grows outward from the focus, alternating toward the side with fewer used rows', () => {
+    // ten one-row entries: a budget of five centres on the focus
+    expect(listWindow(new Array(10).fill(1) as number[], 5, 5)).toEqual({ start: 3, end: 8 })
+    // near the top there is nothing above, so the window reaches down instead
+    expect(listWindow(new Array(10).fill(1) as number[], 1, 5)).toEqual({ start: 0, end: 5 })
+    // near the bottom it reaches up the same way
+    expect(listWindow(new Array(10).fill(1) as number[], 8, 5)).toEqual({ start: 5, end: 10 })
+  })
+
+  it('counts tall (stacked) rows and the gap between neighbours against the budget', () => {
+    // the row above is three rows tall: it fits with the focus, but no more
+    expect(listWindow([1, 3, 1, 1], 2, 4)).toEqual({ start: 1, end: 3 })
+    // a tall row that does not fit leaves the focus standing alone
+    expect(listWindow([1, 3, 1], 2, 3)).toEqual({ start: 2, end: 3 })
+    // a one-row gap leaves room for the focus and one neighbour only
+    expect(listWindow([1, 1, 1, 1], 1, 4, 1)).toEqual({ start: 0, end: 2 })
+    expect(listWindow([1, 1, 1, 1], 1, 5, 1)).toEqual({ start: 0, end: 3 })
+  })
+})
+
+describe('picker rows follow the terminal height (Wave 1)', () => {
+  const many: Picker = {
+    action: 'session', title: 'Sessions',
+    rows: Array.from({ length: 14 }, (_, index) => ({ label: `session-${index}`, value: `s${index}` })),
+    index: 10, filter: '', filterable: true,
+  }
+
+  it('never scrolls the selected row off the screen, whatever the budget', () => {
+    for (const budget of [1, 2, 4, 7, 12]) {
+      const { lines, lineRows, index } = pickerLines(many, p, 100, budget)
+      expect(index).toBe(10)
+      const rowsShown = lineRows.filter(row => row >= 0)
+      expect(rowsShown).toContain(10)
+      // never more rows than the budget allows
+      expect(rowsShown.length).toBeLessThanOrEqual(budget)
+      // and the paged footer says where we are, since 14 rows do not all fit
+      expect(text(lines).some(line => line.includes('11 of 14'))).toBe(true)
+    }
+  })
+
+  it('counts a stacked description’s wrapped rows toward the budget', () => {
+    const stacked: Picker = {
+      action: 'thinking', title: 'Modes',
+      rows: Array.from({ length: 5 }, (_, index) => ({
+        label: `m${index}`,
+        detail: 'a description long enough to wrap over several rows at this width',
+        value: `v${index}`,
+      })),
+      index: 4, filter: '', filterable: false,
+    }
+    const { lines, lineRows, index } = pickerLines(stacked, p, 40, 5)
+    expect(index).toBe(4)
+    // the selected row and all of its wrapped description are on screen
+    const selected = text(lines).filter(line => line.includes('❯') || line.startsWith('     '))
+    expect(selected.length).toBeGreaterThan(0)
+    expect(lineRows).toContain(4)
+    expect(text(lines).some(line => line.includes('m4'))).toBe(true)
+    // five rows of budget cannot hold a second three-row entry, so only the focus is shown
+    expect(lineRows.filter(row => row >= 0)).toEqual([4, 4, 4])
+  })
+})
+
+describe('fileMenuLines (the @ mention menu, Wave 1)', () => {
+  const candidates: FileCandidate[] = [
+    { path: 'src', name: 'src', kind: 'directory' },
+    { path: 'src/core', name: 'core', kind: 'directory' },
+    { path: 'src/core/files.ts', name: 'files.ts', kind: 'file' },
+    { path: 'README.md', name: 'README.md', kind: 'file' },
+  ]
+
+  it('marks the selection, the kind and the path in the slash menu’s grammar', () => {
+    const rows = fileMenuLines(candidates, 's', p, 100, 1)
+    const out = text(rows)
+    expect(rows[0]?.spans[0]).toEqual({ text: '   ' })
+    expect(out[0]).toContain('▸ src')
+    expect(out[0]).toContain(' dir')
+    const selected = rows.find(line => line.spans[0]?.text === ' ❯ ')
+    expect(selected?.spans[0]).toEqual({ text: ' ❯ ', color: 'accent' })
+    expect(out[1]).toBe(' ❯ ▸ src/core dir')
+    // files carry `+ ` and the `file` label
+    expect(out[2]).toContain('+ src/core/files.ts')
+    expect(out[2]).toContain(' file')
+    // the selection marker and kind glyph are chrome, the path is selectable text
+    for (const row of rows) expect(row.decor).toBe(5)
+    expect(rows.length).toBe(4)
+  })
+
+  it('pages long match lists and stays within the width at every size', () => {
+    const lots: FileCandidate[] = Array.from({ length: 12 }, (_, index) => ({
+      path: `src/deeply/nested/very-long-file-name-${index}.ts`,
+      name: `file-${index}.ts`,
+      kind: 'file',
+    }))
+    const paged = fileMenuLines(lots, '', p, 100, 0)
+    expect(paged.length).toBe(9)
+    expect(text(paged).at(-1)).toBe('   1 of 12 · ↑↓ for more')
+    for (const width of [14, 20, 40, 63, 100]) {
+      const rows = fileMenuLines(candidates, 's', p, width, 0)
+      for (const row of rows) {
+        const line = row.spans.map(span => span.text).join('')
+        expect(line).not.toContain('\n')
+        expect(cellWidth(line), `width ${width}: ${line}`).toBeLessThanOrEqual(width)
+      }
+    }
+    // a narrow width clamps the long path rather than letting the row wrap
+    expect(text(fileMenuLines(candidates, 's', p, 14, 0)).join('\n')).toContain('…')
+    expect(fileMenuLines([], '', p, 100, 0)).toEqual([])
   })
 })

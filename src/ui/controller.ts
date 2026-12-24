@@ -688,14 +688,6 @@ export class SessionController {
     return lines.slice(-count).map(line => redactSecrets(line, secrets))
   }
 
-  lastAssistantText(): string | undefined {
-    for (let index = this.state.items.length - 1; index >= 0; index--) {
-      const item = this.state.items[index]
-      if (item?.kind === 'assistant') return item.text
-    }
-    return undefined
-  }
-
   setThinking(thinking: ThinkingMode): void {
     this.set({ thinking })
   }
