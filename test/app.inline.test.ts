@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -6,8 +6,9 @@ import React from 'react'
 import { render } from 'ink'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/ui/App.js'
-import type { SessionController, SessionState } from '../src/ui/controller.js'
+import type { SessionController, SessionState, ShellItem } from '../src/ui/controller.js'
 import { appendHistory } from '../src/state/history.js'
+import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -62,6 +63,7 @@ function fakeController(initial: SessionState): {
   hints: string[]
   sent: string[]
   thinking: SessionState['thinking'][]
+  notices: Array<[string, string | undefined]>
 } {
   let snapshot = initial
   const listeners = new Set<() => void>()
@@ -69,11 +71,17 @@ function fakeController(initial: SessionState): {
   const hints: string[] = []
   const sent: string[] = []
   const thinking: SessionState['thinking'][] = []
+  const notices: Array<[string, string | undefined]> = []
+  const notify = (): void => { for (const listener of [...listeners]) listener() }
+  // Shell ids are allocated past any item id the test built, so a local `!` card can
+  // never collide with a fixture item while still updating the snapshot the App reads.
+  let nextShellId = 900
   const stub = {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
     getSnapshot: () => snapshot,
     nativeCommandNames: () => undefined,
-    addNotice: noop, addInfo: noop, addCommand: noop,
+    addNotice: (text: string, style?: string) => { notices.push([text, style]) },
+    addInfo: noop, addCommand: noop,
     stderrTail: () => [],
     close: async () => {},
     // `controller.setHint` / `submit` / `steer` are the surfaces the prompt uses: record
@@ -81,7 +89,7 @@ function fakeController(initial: SessionState): {
     setHint: (hint: string) => {
       hints.push(hint)
       snapshot = { ...snapshot, hint }
-      for (const listener of [...listeners]) listener()
+      notify()
     },
     submit: async (text: string) => { sent.push(text) },
     steer: async (text: string) => { sent.push(text) },
@@ -90,18 +98,37 @@ function fakeController(initial: SessionState): {
     setThinking: (mode: SessionState['thinking']) => {
       thinking.push(mode)
       snapshot = { ...snapshot, thinking: mode }
-      for (const listener of [...listeners]) listener()
+      notify()
+    },
+    // A local `!<command>` card: `appendShell` returns its id and `updateShell` patches
+    // it in place, exactly like the real controller's item mutations.
+    appendShell: (command: string, startedAt: number = Date.now()): number => {
+      const id = nextShellId++
+      snapshot = {
+        ...snapshot,
+        items: [...snapshot.items, { id, kind: 'shell', command, cwd: snapshot.cwd, status: 'running', output: '', startedAt }],
+      }
+      notify()
+      return id
+    },
+    updateShell: (id: number, patch: Record<string, unknown>) => {
+      snapshot = {
+        ...snapshot,
+        items: snapshot.items.map(item => item.id === id && item.kind === 'shell' ? { ...item, ...patch } : item),
+      }
+      notify()
     },
   }
   return {
     controller: stub as unknown as SessionController,
     set: (next: SessionState) => {
       snapshot = next
-      for (const listener of [...listeners]) listener()
+      notify()
     },
     hints,
     sent,
     thinking,
+    notices,
   }
 }
 
@@ -2196,5 +2223,170 @@ describe('Wave 1A: /theme and /config preferences', () => {
     } finally {
       spy.mockRestore()
     }
+  })
+})
+
+describe('local shell passthrough ! (Wave 2A)', () => {
+  // Ink buffers a lone ESC until its escape-sequence timeout flushes it.
+  const keySettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 250) })
+
+  const result = (patch: Partial<LocalShellResult> = {}): LocalShellResult => ({
+    output: '', exitCode: 0, signal: null, cancelled: false, truncated: false, durationMs: 5, ...patch,
+  })
+
+  // `!<command>` remembers the prompt in history: point the state dir at a temp folder so
+  // no test ever writes to the real `~/.local/state`.
+  let stateHome: string
+  let previousStateHome: string | undefined
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-shell-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  /** Mount the App with an injected `runShell`, so no test ever spawns a real shell. */
+  function mountShell(controller: SessionController, runShell: typeof runLocalShell): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, runShell }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Type one line into the prompt and run it with Enter. */
+  async function runShellCommand(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  const shellItems = (controller: SessionController): ShellItem[] =>
+    controller.getSnapshot().items.filter((item): item is ShellItem => item.kind === 'shell')
+
+  it('runs !echo hi locally and never sends anything to the model', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const calls: Array<[string, string]> = []
+    const runShell: typeof runLocalShell = async (command, opts) => {
+      calls.push([command, opts.cwd])
+      return result({ output: 'hi\n' })
+    }
+    const { app, stdin, stdout } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!echo hi')
+    expect(calls).toEqual([['echo hi', '/tmp']])
+    expect(shellItems(controller)).toMatchObject([
+      { command: 'echo hi', cwd: '/tmp', status: 'done', output: 'hi\n', exitCode: 0, durationMs: 5 },
+    ])
+    app.unmount()
+    await tick()
+    // Nothing reached the LLM, and the command and its output painted in the transcript.
+    expect(sent).toEqual([])
+    const out = stdout.text()
+    expect(out).toContain('! echo hi')
+    expect(out).toContain('hi')
+  })
+
+  it('shows a usage notice for a bare ! and runs nothing', async () => {
+    const { controller, sent, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const runShell: typeof runLocalShell = async () => { calls += 1; return result() }
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!')
+    app.unmount()
+    await tick()
+    expect(notices).toContainEqual(['Usage: !<shell command>', 'dim'])
+    expect(calls).toBe(0)
+    expect(sent).toEqual([])
+    expect(shellItems(controller)).toEqual([])
+  })
+
+  it('runs a local command while an LLM turn is busy without steering it', async () => {
+    const { controller, sent } = fakeController(baseState(
+      [{ id: 1, kind: 'user', text: 'q' }],
+      { status: 'running', inFlight: true },
+    ))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => { commands.push(command); return result({ output: 'busy\n' }) }
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!pwd')
+    app.unmount()
+    await tick()
+    expect(commands).toEqual(['pwd'])
+    expect(sent).toEqual([])
+    expect(shellItems(controller)).toMatchObject([{ command: 'pwd', status: 'done', output: 'busy\n' }])
+  })
+
+  it('streams live output into the card and settles a failing command as error', async () => {
+    let release: (() => void) | undefined
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const runShell: typeof runLocalShell = async (_command, opts) => {
+      opts.onChunk?.('first\n', false)
+      await new Promise<void>(resolve => { release = resolve })
+      opts.onChunk?.('first\nsecond\n', true)
+      return result({ output: 'first\nsecond\n', exitCode: 2, truncated: true, durationMs: 40 })
+    }
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!seq 2')
+    expect(shellItems(controller)).toMatchObject([{ status: 'running', output: 'first\n' }])
+    release?.()
+    await tick()
+    expect(shellItems(controller)).toMatchObject([
+      { status: 'error', output: 'first\nsecond\n', exitCode: 2, truncated: true, durationMs: 40 },
+    ])
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+  })
+
+  it('aborts a running local shell on Esc without cancelling the main turn', async () => {
+    let cancels = 0
+    const { controller } = fakeController(baseState(
+      [{ id: 1, kind: 'user', text: 'q' }],
+      { status: 'running', inFlight: true },
+    ))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    let aborted = false
+    const runShell: typeof runLocalShell = (_command, opts) => new Promise<LocalShellResult>((resolve) => {
+      const finish = (): void => {
+        aborted = true
+        resolve(result({ cancelled: true, exitCode: null, signal: 'SIGTERM', durationMs: 120 }))
+      }
+      if (opts.signal?.aborted === true) finish()
+      else opts.signal?.addEventListener('abort', finish, { once: true })
+    })
+    const { app, stdin, stdout } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!sleep 30')
+    expect(shellItems(controller)).toMatchObject([{ status: 'running' }])
+    stdin.write('\x1b')
+    await keySettle()
+    expect(aborted).toBe(true)
+    expect(shellItems(controller)).toMatchObject([
+      { status: 'cancelled', exitCode: null, signal: 'SIGTERM', durationMs: 120 },
+    ])
+    // The main turn is left running: the local shell claimed Esc before the turn did.
+    expect(cancels).toBe(0)
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('Shell command cancelled')
   })
 })

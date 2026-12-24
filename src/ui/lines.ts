@@ -3,7 +3,8 @@ import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from 
 import {
   BRANCH, BRAND_NAME, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState, WorkerProgress } from '../core/session.js'
+import type { Item, SessionState, ShellItem, WorkerProgress } from '../core/session.js'
+import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
 import type { LogContext, ProfileExtension, ToolEntry } from '../profiles/types.js'
 import { markdownLines, streamingMarkdownLines } from './markdown.js'
 
@@ -596,12 +597,119 @@ function toolGroupStart(items: Item[], index: number, profile?: ProfileExtension
   return start
 }
 
+/** Live output lines a running local `!` shell card shows. */
+const SHELL_LIVE_ROWS = 6
+/** Output lines a settled card keeps before folding behind an expand hint. */
+const SHELL_FOLD_ROWS = 8
+
+/** The command's captured output as lines, without the trailing newline the shell adds. */
+function shellOutputLines(output: string): string[] {
+  const text = output.replace(/\n+$/, '')
+  return text.length === 0 ? [] : text.split('\n')
+}
+
+/** Whether a local shell card is open: an explicit toggle, then running, ctrl+o, then length. */
+function shellCardOpen(item: ShellItem, folds: FoldOverrides, expanded: boolean): boolean {
+  const explicit = folds.tools?.get(`shell-${item.id}`)
+  if (explicit !== undefined) return explicit
+  if (item.status === 'running' || expanded) return true
+  return shellOutputLines(item.output).length <= SHELL_FOLD_ROWS
+}
+
+/**
+ * One local `!<command>` card: a clickable header with the command and its status, and
+ * the command's own output behind a clean gutter.
+ *
+ * A running command shows its last few live lines; a settled one opens fully when short,
+ * folds its long tail behind an expand hint when long, and when opened (click or ctrl+o)
+ * keeps up to `LOCAL_SHELL_TAIL_LINES` lines. Every body row goes through `gutter`, so
+ * `decor` covers the lead and the pipe: a drag copies the command's output alone, and no
+ * row can exceed the terminal width.
+ */
+function shellLines(item: ShellItem, width: number, open: boolean, inTurn: boolean): RenderedLine[] {
+  const out: RenderedLine[] = []
+  const lead: Span[] = inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
+  const leadWidth = decorOf(lead)
+  const target: ClickTarget = { kind: 'tool', key: `shell-${item.id}`, expanded: open }
+  const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
+  let status: Span[]
+  if (item.status === 'running') {
+    status = [{ text: 'running', color: 'accent' }]
+  } else if (item.status === 'cancelled') {
+    status = [{ text: `cancelled${elapsed}`, dim: true }]
+  } else if (item.status === 'error') {
+    const exit = typeof item.exitCode === 'number' ? `exit ${item.exitCode}` : undefined
+    const why = exit ?? item.error ?? (typeof item.signal === 'string' && item.signal.length > 0 ? `signal ${item.signal}` : 'failed')
+    status = [
+      { text: fitText(sanitizeTerminalText(why), Math.max(8, width - leadWidth - 6)), color: 'err' },
+      ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
+    ]
+  } else {
+    status = [
+      { text: `exit ${item.exitCode ?? 0}`, color: 'ok' },
+      ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
+    ]
+  }
+  const command = sanitizeTerminalText(item.command).replace(/\s+/g, ' ').trim()
+  const statusWidth = cellWidth(plain(status))
+  const room = Math.max(8, width - leadWidth - 2 - statusWidth - 2)
+  const shown = fitText(command, room)
+  const used = leadWidth + 2 + cellWidth(shown)
+  const pad = Math.max(2, width - used - statusWidth)
+  out.push({
+    spans: clampRow([
+      ...lead.map(span => ({ ...span })),
+      { text: '! ', color: 'shell', bold: true },
+      { text: shown },
+      { text: ' '.repeat(pad) },
+      ...status,
+    ], width),
+    decor: Math.min(leadWidth, width),
+    click: target,
+  })
+
+  // ---- body: the command's own output behind a rule-coloured pipe gutter ---- //
+  const bodyMark: Span[] = inTurn
+    ? [{ text: ' │  ', color: 'rule' }, { text: '│  ', color: 'rule' }]
+    : [{ text: '  ' }, { text: '│  ', color: 'rule' }]
+  const bodyPad: Span[] = [{ text: ' '.repeat(decorOf(bodyMark)) }]
+  const pushBody = (body: Span[]): void => {
+    out.push(...gutter(bodyMark, body, width, bodyPad))
+  }
+  const note = (text: string): void => { pushBody([{ text, dim: true }]) }
+  const lines = shellOutputLines(item.output)
+  if (item.status === 'running') {
+    if (open) {
+      for (const line of lines.slice(-SHELL_LIVE_ROWS)) pushBody([{ text: line, dim: true }])
+    }
+  } else if (lines.length === 0) {
+    if (open) note('(no output)')
+  } else if (!open) {
+    // Folded: a long output still shows its tail as a peek behind the expand hint; a
+    // short one the user folded on purpose shows nothing but its header.
+    const hidden = lines.length - SHELL_FOLD_ROWS
+    if (hidden > 0) {
+      for (const line of lines.slice(-SHELL_FOLD_ROWS)) pushBody([{ text: line, dim: true }])
+      note(`… +${hidden} more line${hidden === 1 ? '' : 's'} (click or ctrl+o to expand)`)
+    }
+  } else {
+    const shownLines = lines.length > LOCAL_SHELL_TAIL_LINES ? lines.slice(-LOCAL_SHELL_TAIL_LINES) : lines
+    const earlier = lines.length - shownLines.length
+    if (earlier > 0) note(`… +${earlier} earlier line${earlier === 1 ? '' : 's'}`)
+    for (const line of shownLines) pushBody([{ text: line, dim: true }])
+  }
+  if (item.truncated === true) {
+    note(`[output truncated at ${Math.round(LOCAL_SHELL_MAX_BYTES / 1024)} KiB]`)
+  }
+  return out
+}
+
 /**
  * The item index where the part of the transcript that can still change begins
  * (`items.length` when every item is final).
  *
  * Inline mode feeds `<Static>`, which prints each row once and never takes it back, so
- * only rows that cannot change may reach it. Three things are still live:
+ * only rows that cannot change may reach it. Four things are still live:
  *
  * - a `tool-call` with no `tool-result` yet (its group renders `running`), plus the
  *   rest of its group — the surrounding calls and results share one rendered group, so
@@ -609,7 +717,8 @@ function toolGroupStart(items: Item[], index: number, profile?: ProfileExtension
  * - a trailing tool group that is not closed by a following item: another call of the
  *   same class could still join it and change the group's summary;
  * - a profile-owned item that reports itself live (`profile.items.isLiveItem`): its
- *   steps, output and meta keep changing until it settles.
+ *   steps, output and meta keep changing until it settles;
+ * - a local `!` shell card that is still running: its output grows until it exits.
  */
 export function mutableTailStart(state: SessionState, profile?: ProfileExtension): number {
   const activeProfile = activeProfileOf(state, profile)
@@ -621,6 +730,12 @@ export function mutableTailStart(state: SessionState, profile?: ProfileExtension
     const item = items[index]
     if (item === undefined) continue
     if (activeProfile.items?.isLiveItem?.(item) === true) {
+      live = Math.min(live, index)
+      break
+    }
+    // A local `!` shell card still streaming its output keeps changing rows, so inline
+    // mode must leave it in the live tail until it settles (like a running `/btw` card).
+    if (item.kind === 'shell' && item.status === 'running') {
       live = Math.min(live, index)
       break
     }
@@ -879,6 +994,11 @@ function renderLogItems(
         const color = item.style === 'warn' ? 'warn' : item.style === 'err' ? 'err' : undefined
         const text: Span = { text: item.text, ...(color === undefined ? { dim: true } : { color }) }
         out.push(...gutter(lead(), [text], w, lead()))
+        break
+      }
+      case 'shell': {
+        gap('shell')
+        out.push(...shellLines(item, w, shellCardOpen(item, folds, ctx.expanded), st.inTurn))
         break
       }
       default: {

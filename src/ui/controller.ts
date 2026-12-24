@@ -9,7 +9,7 @@ import type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
   QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionState,
-  SessionStatus, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+  SessionStatus, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
 } from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
@@ -44,7 +44,7 @@ export type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
   QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionSpan,
-  SessionState, SessionStatus, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+  SessionState, SessionStatus, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
 } from '../core/session.js'
 // The protocol version is the shared bridge contract (`src/core/bridge-contract.ts`);
 // re-exported here because callers and tests have always read it from the controller.
@@ -444,6 +444,31 @@ export class SessionController {
   addInfo(lines: Span[][] | string[]): void {
     const spans = lines.map(line => typeof line === 'string' ? [{ text: line }] : line)
     this.append({ id: this.nextId++, kind: 'info', lines: spans })
+  }
+
+  /**
+   * Append one local `!<command>` shell card in its running state and return its
+   * transcript id (the caller patches it as output streams and when it settles).
+   */
+  appendShell(command: string, startedAt: number = Date.now()): number {
+    const id = this.nextId++
+    this.append({ id, kind: 'shell', command, cwd: this.state.cwd, status: 'running', output: '', startedAt })
+    return id
+  }
+
+  /**
+   * Patch one local shell card in place: live output while it runs, then the settled
+   * status, exit code, duration and truncation flag. Unknown ids are a no-op, so a card
+   * whose session was reset mid-command is simply ignored.
+   */
+  updateShell(id: number, patch: Partial<Omit<ShellItem, 'id' | 'kind'>>): void {
+    let changed = false
+    const items = this.state.items.map(item => {
+      if (item.id !== id || item.kind !== 'shell') return item
+      changed = true
+      return { ...item, ...patch }
+    })
+    if (changed) this.set({ items })
   }
 
   setHint(hint: string): void {

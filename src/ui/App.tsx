@@ -4,6 +4,7 @@ import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } fr
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
+import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
@@ -183,6 +184,7 @@ export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange,
   persistPreferences = updatePreferences, enableHyperlinks,
+  runShell = runLocalShell,
 }: {
   controller: SessionController
   targetName: string
@@ -205,6 +207,11 @@ export function App({
    * `hyperlinksSupported()`, which checks the terminal; injectable so tests are deterministic.
    */
   enableHyperlinks?: boolean
+  /**
+   * How a local `!<command>` passthrough is executed. Defaults to the real shell runner;
+   * injectable so tests never spawn a process.
+   */
+  runShell?: typeof runLocalShell
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -265,6 +272,8 @@ export function App({
   const busySince = useRef<number | undefined>(undefined)
   /** When the last idle Esc landed: a second one inside DOUBLE_ESC_MS rewinds. */
   const lastEsc = useRef<number | undefined>(undefined)
+  /** Local `!<command>` runs in flight, keyed by shell item id, so Esc can abort the group. */
+  const runningShells = useRef(new Map<number, AbortController>())
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
@@ -299,8 +308,10 @@ export function App({
   }, [stdout])
 
   const busy = state.inFlight || state.status === 'running'
+  /** A local `!<command>` is still running: its card streams output and repaints on the tick. */
+  const shellRunning = state.items.some(item => item.kind === 'shell' && item.status === 'running')
   // A profile may be animating while the main turn is idle (Flare's `/btw` cards).
-  const animating = busy || profile?.isActivityAnimating?.(state) === true
+  const animating = busy || profile?.isActivityAnimating?.(state) === true || shellRunning
   useEffect(() => {
     if (!busy) { busySince.current = undefined; if (!animating) return }
     busySince.current ??= Date.now()
@@ -352,7 +363,22 @@ export function App({
     if (state.hint.length > 0) controller.setHint('')
   }
 
+  /**
+   * Abort every in-flight local `!<command>`. Returns true when at least one was running,
+   * so a key handler can claim Esc/Ctrl+C for the shell instead of the turn.
+   */
+  const abortRunningShells = (): boolean => {
+    if (runningShells.current.size === 0) return false
+    for (const shell of [...runningShells.current.values()]) {
+      try { shell.abort() } catch { /* an abort observer never blocks the key */ }
+    }
+    return true
+  }
+
   const quit = (): void => {
+    // Leaving the TUI must not leave a `!<command>` running behind it: its process group
+    // is killed by the abort, and the card still settles once the app has gone.
+    abortRunningShells()
     void controller.close().finally(() => { exit() })
   }
 
@@ -1004,6 +1030,51 @@ export function App({
     }
   }
 
+  /**
+   * Run `!<command>` locally: append a live `shell` card, stream its output into it, and
+   * settle it with the exit status. Nothing here touches the DSH session or the LLM —
+   * the command runs in the session's working directory through the host shell.
+   */
+  const startLocalShell = (command: string): void => {
+    const cwd = state.cwd
+    const id = controller.appendShell(command)
+    const abort = new AbortController()
+    runningShells.current.set(id, abort)
+    const startedAt = Date.now()
+    const settle = (result: LocalShellResult): void => {
+      runningShells.current.delete(id)
+      const status = result.cancelled ? 'cancelled' : (result.exitCode === 0 && result.error === undefined ? 'done' : 'error')
+      controller.updateShell(id, {
+        status,
+        output: result.output,
+        exitCode: result.exitCode,
+        signal: result.signal,
+        truncated: result.truncated,
+        durationMs: result.durationMs,
+        ...(result.error === undefined ? {} : { error: result.error }),
+      })
+    }
+    void runShell(command, {
+      cwd,
+      signal: abort.signal,
+      onChunk: (output, truncated) => {
+        // A chunk that lands after the card settled (or after the app left) is ignored.
+        if (!runningShells.current.has(id)) return
+        controller.updateShell(id, { output, ...(truncated ? { truncated: true } : {}) })
+      },
+    })
+      .catch((error: unknown): LocalShellResult => ({
+        output: '',
+        exitCode: null,
+        signal: null,
+        cancelled: abort.signal.aborted,
+        truncated: false,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        error: typeError(error),
+      }))
+      .then(settle)
+  }
+
   const submitText = (text: string): void => {
     const trimmed = text.trim()
     if (trimmed.length === 0) return
@@ -1044,6 +1115,18 @@ export function App({
           return
         }
       }
+    }
+    // `!<command>` is a local shell passthrough: it runs here and never reaches the model —
+    // neither submitted nor steered, whether a turn is running or not.
+    if (trimmed.startsWith('!')) {
+      const cmd = trimmed.slice(1).trim()
+      if (cmd.length === 0) {
+        controller.addNotice('Usage: !<shell command>', 'dim')
+        return
+      }
+      remember(trimmed)
+      startLocalShell(cmd)
+      return
     }
     remember(trimmed)
     if (busy) void controller.steer(trimmed)
@@ -1524,6 +1607,9 @@ export function App({
   }, [stdin])
 
   useEffect(() => () => {
+    // A `!<command>` still running when the screen goes must not outlive it: aborting kills
+    // its process group (the settled card is simply never painted).
+    abortRunningShells()
     // `/mouse` turned terminal mouse reporting on: whichever path leaves this screen
     // (quit, Ctrl+D, an exit code from the app) hands the terminal its selection back
     // instead of leaving mouse capture behind in the shell.
@@ -1625,6 +1711,9 @@ export function App({
       // Esc over the `@` popup only closes the popup: the prompt being written (and any
       // running turn) is left alone. Typing anything reopens it.
       if (mentionToken !== undefined) { setMentionDismissed(true); return }
+      // A local `!<command>` claims Esc first: the shell is ours, the main turn is not
+      // stopped and the profile never sees the key.
+      if (abortRunningShells()) { showFlash('Shell command cancelled', 2); return }
       void (async () => {
         // The profile may consume Esc for its own work (Flare cancels a running `/btw`
         // and leaves the main turn alone): an object result means consumed, even `{}`,
@@ -1658,7 +1747,8 @@ export function App({
     if (key.ctrl && chunk === 'c') {
       void (async () => {
         // Same contract as Esc: a consumed key never falls through to stopping the turn
-        // or quitting the TUI.
+        // or quitting the TUI. A running local shell is cancelled before either.
+        if (abortRunningShells()) { showFlash('Shell command cancelled', 2); return }
         const escaped = await profile?.onEscape?.(state, controller)
         if (escaped !== undefined) {
           if (escaped.flash !== undefined) showFlash(escaped.flash, 2)

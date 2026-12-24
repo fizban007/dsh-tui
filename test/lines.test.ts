@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, diffViewLines, duration, fitText,
-  inlineSpans, markdownLines, pastTense, plainTranscript, reasoningTitle, sanitizeRow, sanitizeTerminalText, sliceViewport,
-  streamingLines, summarySpans, wrapSpans,
+  inlineSpans, markdownLines, mutableTailStart, pastTense, plainTranscript, reasoningTitle, sanitizeRow,
+  sanitizeTerminalText, sliceViewport, streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
-import type { Item } from '../src/ui/controller.js'
+import type { Item, ShellItem } from '../src/ui/controller.js'
+import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
 import { btwLines, flareResultLines } from '../src/profiles/flare/render.js'
 import { flareWorkerResult } from '../src/profiles/flare/tools.js'
 import { stateWith } from './support/fixtures.js'
@@ -1548,5 +1549,152 @@ describe('one-row invariant at the root (Wave B1 part 2)', () => {
     const items: Item[] = [{ id: 1, kind: 'reasoning', text: '**Planning the\nfix**' }]
     const lines = buildLogLines(stateWith(items), 60, false, p)
     expectCleanRows(lines, 60)
+  })
+})
+
+describe('local shell cards !<command> (Wave 2A)', () => {
+  const shellItem = (patch: Partial<Omit<ShellItem, 'id' | 'kind'>> = {}): Item => ({
+    id: 1, kind: 'shell', command: 'echo hi', cwd: '/repo', status: 'done', output: 'hi\n', exitCode: 0,
+    durationMs: 200, startedAt: 0, ...patch,
+  })
+
+  /** Numbered output lines, each ending with a newline the way a shell writes them. */
+  const manyLines = (count: number): string =>
+    Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n') + '\n'
+
+  /** Strip the lead and body gutter so a row yields the command or output text alone. */
+  const bodyText = (rows: string[]): string[] => rows.map(row => row.replace(/^[\s│]+/, ''))
+
+  const render = (items: Item[], width = 80, expanded = false, folds?: Parameters<typeof buildLogLines>[4]): RenderedLine[] =>
+    buildLogLines(stateWith(items), width, expanded, p, folds)
+
+  it('paints a running card with its command, a running status and its last live lines', () => {
+    const lines = render([shellItem({ status: 'running', output: manyLines(10), durationMs: undefined })])
+    const rows = textOf(lines)
+    expect(rows[0]).toContain('! echo hi')
+    expect(rows[0]).toContain('running')
+    expect(lines[0]?.spans.find(span => span.text === 'running')?.color).toBe('accent')
+    // A running card is open, and its body is the tail of what has streamed so far.
+    expect(lines[0]?.click).toEqual({ kind: 'tool', key: 'shell-1', expanded: true })
+    expect(bodyText(rows.slice(1))).toEqual(['line 5', 'line 6', 'line 7', 'line 8', 'line 9', 'line 10'])
+    expect(rows.slice(1).every(row => row.startsWith('  │  '))).toBe(true)
+  })
+
+  it('summarizes a settled command with its exit status, elapsed time and output', () => {
+    const ok = render([shellItem()])
+    const okRows = textOf(ok)
+    expect(okRows[0]).toContain('! echo hi')
+    expect(okRows[0]).toContain('exit 0')
+    expect(okRows[0]).toContain('0.2s')
+    expect(ok[0]?.spans.find(span => span.text === 'exit 0')?.color).toBe('ok')
+    expect(ok[0]?.spans.find(span => span.text === ' · 0.2s')?.dim).toBe(true)
+    expect(okRows[1]).toBe('  │  hi')
+
+    const failed = render([shellItem({ status: 'error', exitCode: 2, output: 'boom\n', durationMs: 400 })])
+    const failedHeader = textOf(failed)[0] ?? ''
+    expect(failedHeader).toContain('exit 2')
+    expect(failedHeader).toContain('0.4s')
+    expect(failed[0]?.spans.find(span => span.text === 'exit 2')?.color).toBe('err')
+    expect(textOf(failed)[1]).toBe('  │  boom')
+
+    const cancelled = render([shellItem({ status: 'cancelled', exitCode: null, signal: 'SIGTERM', output: '', durationMs: 500 })])
+    const cancelledHeader = textOf(cancelled)[0] ?? ''
+    expect(cancelledHeader).toContain('! echo hi')
+    expect(cancelledHeader).toContain('cancelled')
+    expect(cancelledHeader).toContain('0.5s')
+    expect(cancelledHeader).not.toContain('exit')
+    expect(cancelled[0]?.spans.find(span => span.text === 'cancelled · 0.5s')?.dim).toBe(true)
+
+    const silent = render([shellItem({ output: '' })])
+    expect(textOf(silent)).toEqual([expect.stringContaining('! echo hi'), '  │  (no output)'])
+  })
+
+  it('folds a long settled output behind a peek and an expand hint until opened', () => {
+    const long = shellItem({ output: manyLines(12) })
+    const folded = render([long])
+    const foldedRows = textOf(folded)
+    expect(folded[0]?.click).toEqual({ kind: 'tool', key: 'shell-1', expanded: false })
+    // The last eight lines peek out; the rest is behind the click/ctrl+o hint.
+    expect(bodyText(foldedRows.slice(1, -1))).toEqual([
+      'line 5', 'line 6', 'line 7', 'line 8', 'line 9', 'line 10', 'line 11', 'line 12',
+    ])
+    expect(bodyText(foldedRows)[foldedRows.length - 1]).toBe('… +4 more lines (click or ctrl+o to expand)')
+    expect(foldedRows.some(row => bodyText([row])[0] === 'line 4')).toBe(false)
+
+    const opened = render([long], 80, true)
+    expect(opened[0]?.click).toEqual({ kind: 'tool', key: 'shell-1', expanded: true })
+    expect(textOf(opened).filter(row => row.startsWith('  │  line '))).toHaveLength(12)
+    // An explicit click on the header opens it too, over the global default.
+    const clicked = render([long], 80, false, { tools: new Map([['shell-1', true]]) })
+    expect(textOf(clicked).filter(row => row.startsWith('  │  line '))).toHaveLength(12)
+
+    // A short output the user folded on purpose shows its header alone.
+    const short = render([shellItem({ output: manyLines(3) })], 80, false, { tools: new Map([['shell-1', false]]) })
+    expect(textOf(short)).toHaveLength(1)
+    expect(textOf(short)[0]).toContain('! echo hi')
+  })
+
+  it('caps an opened card at the tail limit and notes truncated output', () => {
+    const total = LOCAL_SHELL_TAIL_LINES + 50
+    const lines = render([shellItem({ output: manyLines(total), truncated: true })], 100, true)
+    const rows = textOf(lines)
+    expect(rows.some(row => row.includes('… +50 earlier lines'))).toBe(true)
+    expect(rows.filter(row => row.startsWith('  │  line '))).toHaveLength(LOCAL_SHELL_TAIL_LINES)
+    const trimmed = rows.find(row => row.includes('[output truncated at')) ?? ''
+    expect(bodyText([trimmed])[0]).toBe(`[output truncated at ${Math.round(LOCAL_SHELL_MAX_BYTES / 1024)} KiB]`)
+    // The kept tail is the newest part of the output, in order.
+    const kept = rows.filter(row => row.startsWith('  │  line ')).map(row => bodyText([row])[0])
+    expect(kept[0]).toBe('line 51')
+    expect(kept.at(-1)).toBe(`line ${total}`)
+  })
+
+  it('wraps its output behind a clean gutter inside a narrow terminal and copies it clean', () => {
+    const command = `echo ${'a'.repeat(80)}`
+    const output = `first ${'x'.repeat(160)}\nsecond line\n`
+    for (const width of [80, 40, 30]) {
+      const lines = render([shellItem({ command, output })], width)
+      expectCleanRows(lines, width)
+      // One header row plus wrapped output rows, each no wider than the terminal.
+      expect(textOf(lines).length).toBeGreaterThan(2)
+    }
+
+    // A command and output that carry their own escapes are scrubbed before painting.
+    const dirty = render([shellItem({
+      command: 'echo \x1b[31mred\x1b[0m',
+      output: '\x1b]8;;https://evil.example\x07click\x1b]8;;\x07\n',
+    })], 60)
+    expectCleanRows(dirty, 60)
+    expect(textOf(dirty)[0]).toContain('red')
+    expect(textOf(dirty).join('')).not.toContain('evil.example')
+
+    // Drag-select copies the command's output alone: the lead and the pipe are decoration.
+    const rows = render([shellItem({ output })], 60)
+    const rowsText = textOf(rows)
+    expect(rows[1]?.decor).toBe(5)
+    const copied = selectionText(rows, {
+      start: { row: 1, col: 0 },
+      end: { row: rows.length - 1, col: cellWidth(rowsText.at(-1) ?? '') - 1 },
+      endBoundary: false,
+    }) ?? ''
+    expect(copied).toContain('first')
+    expect(copied).toContain('second line')
+    expect(copied).not.toContain('│')
+    expect(copied).not.toContain('!')
+  })
+
+  it('nests inside an open turn and keeps a running card live for inline mode', () => {
+    const running = shellItem({ id: 2, status: 'running', output: 'working\n' })
+    const inTurn = render([{ id: 1, kind: 'user', text: 'q' }, running])
+    const header = textOf(inTurn).find(row => row.includes('! echo hi'))
+    expect(header?.startsWith(' │  ')).toBe(true)
+    expect(textOf(inTurn).some(row => row.startsWith(' │  │  working'))).toBe(true)
+    // Inside a turn the body gutter is the branch plus the pipe: both are decoration.
+    const bodyRow = inTurn.find(row => textOf([row])[0]?.includes('working') === true)
+    expect(bodyRow?.decor).toBe(7)
+
+    // A running card keeps changing rows, so inline mode holds it out of `<Static>`;
+    // a settled card is final and may be committed.
+    expect(mutableTailStart(stateWith([running]))).toBe(0)
+    expect(mutableTailStart(stateWith([shellItem()]))).toBe(1)
   })
 })

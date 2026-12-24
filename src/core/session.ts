@@ -58,9 +58,13 @@ export type Item =
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
   | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'cancelling' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
+  | { id: number; kind: 'shell'; command: string; cwd: string; status: 'running' | 'done' | 'error' | 'cancelled'; output: string; exitCode?: number | null; signal?: string | null; truncated?: boolean; durationMs?: number; startedAt: number; error?: string }
 
 /** One `tool-call` transcript item, as a renderer or a profile lane sees it. */
 export type ToolCallItem = Extract<Item, { kind: 'tool-call' }>
+
+/** One local `!<command>` shell transcript item (`src/core/shell.ts` runs the command). */
+export type ShellItem = Extract<Item, { kind: 'shell' }>
 
 /** One `tool-result` transcript item. */
 export type ToolResultItem = Extract<Item, { kind: 'tool-result' }>
