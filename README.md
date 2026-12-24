@@ -16,7 +16,7 @@ Requirements:
 # from the private GitHub repo (npm 12+ requires --allow-git=root):
 npm install -g --allow-git=root git+ssh://git@github.com/fizban007/dsh-tui.git
 # or pinned to a release tag:
-npm install -g --allow-git=root git+ssh://git@github.com/fizban007/dsh-tui.git#v0.2.1
+npm install -g --allow-git=root git+ssh://git@github.com/fizban007/dsh-tui.git#v0.3.0
 dsh-tui setup --flare-url http://<host>:8001   # writes $DSH_HOME/profiles/{dsh-tui,flare}
 
 # from a local checkout:
@@ -28,7 +28,7 @@ The binary installs as both `dsh-tui` and `dst`. The default target is `dsh-tui`
 **Release tarball.** On the build machine `npm run pack:release` builds `dist/`, packs `release/dsh-tui-<version>.tgz` and verifies it (every file a profile needs is present; no firecrawl bundle, lockfile, `node_modules` or machine-local path leaked in). On the target machine:
 
 ```sh
-npm install -g ./dsh-tui-0.2.1.tgz
+npm install -g ./dsh-tui-0.3.0.tgz
 dsh-tui setup --flare-url http://<host>:8001
 ```
 
