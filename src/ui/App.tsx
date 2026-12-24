@@ -133,6 +133,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   startResumePicker?: boolean
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
+  const nativeCommands = controller.nativeCommandNames()
   const [, setTick] = useState(0)
   const [dims, setDims] = useState({ cols: 100, rows: 30 })
   const [input, setInput] = useState('')
@@ -348,24 +350,27 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
   }
 
-  const openResumePicker = async (): Promise<void> => {
+  /** The searchable session picker behind `/resume`, `/sessions` and bare `--resume`. */
+  const openSessionsPicker = async (heading: string): Promise<void> => {
     try {
       const sessions = await controller.listSessions({ cwd: state.cwd, limit: 25 })
-      const rows: PickerRow[] = sessions
-        .filter(session => session.sessionId !== state.sessionId)
-        .map(session => ({
-          label: session.title ?? session.preview ?? '(untitled)',
+      const rows: PickerRow[] = sessions.map(session => {
+        const current = session.sessionId === state.sessionId
+        return {
+          label: `${session.title ?? session.preview ?? '(untitled)'}${current ? '  (current)' : ''}`,
           detail: `${session.live ? 'live · ' : ''}${session.sessionId.slice(0, 8)} · ${whenLabel(session.updatedAt ?? session.createdAt)}`,
           value: session.sessionId,
-        }))
+        }
+      })
       if (rows.length === 0) {
         controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
         return
       }
+      const firstOther = rows.findIndex(row => row.value !== state.sessionId)
       setPicker({
-        action: 'session', title: 'Resume a session',
+        action: 'session', title: heading,
         subtitle: `${state.cwd} · newest first`,
-        rows, index: 0, filter: '', filterable: true,
+        rows, index: firstOther < 0 ? 0 : firstOther, filter: '', filterable: true,
       })
     } catch (error) {
       controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
@@ -373,34 +378,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   }
 
   useEffect(() => {
-    if (startResumePicker) void openResumePicker()
+    if (startResumePicker) void openSessionsPicker('Resume a session')
     // only on mount: the CLI asked for the picker before any session is active
   }, [])
-
-  const showSessions = async (): Promise<void> => {
-    try {
-      const sessions = await controller.listSessions({ cwd: state.cwd, limit: 15 })
-      const lines: Span[][] = [[
-        { text: 'Current  ' },
-        { text: state.sessionId.slice(0, 8), bold: true },
-        ...(state.title.length > 0 ? [{ text: `  ${state.title}` }] : []),
-      ]]
-      if (sessions.length === 0) lines.push([{ text: `No stored sessions in ${state.cwd}.`, dim: true }])
-      for (const session of sessions.slice(0, 15)) {
-        const current = session.sessionId === state.sessionId
-        lines.push([
-          { text: current ? '› ' : '  ', ...(current ? { color: 'accent' } : {}) },
-          { text: session.sessionId.slice(0, 8) },
-          { text: `  ${whenLabel(session.updatedAt ?? session.createdAt).padEnd(9)}`, dim: true },
-          { text: session.title ?? session.preview ?? '(untitled)', ...(current ? { bold: true } : {}) },
-        ])
-      }
-      lines.push([{ text: 'Switch with /resume', dim: true }])
-      controller.addInfo(lines)
-    } catch (error) {
-      controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
-    }
-  }
 
   const finishQuestionRow = (row: PickerRow): void => {
     if (questionFlow === undefined) return
@@ -461,6 +441,10 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     }
     if (current.action === 'session') {
       setPicker(undefined)
+      if (row.value === state.sessionId) {
+        showFlash('Already in that session', 2)
+        return
+      }
       try {
         const info = await controller.resumeSession(row.value)
         showFlash(info.title.length > 0 ? `Resumed ${info.title}` : `Resumed ${info.sessionId.slice(0, 8)}`, 3)
@@ -523,7 +507,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     if (name === '/new') { controller.addCommand(raw); await controller.newSession(); return }
     controller.addCommand(raw)
     switch (name) {
-      case '/help': controller.addInfo(helpCommandLines(width)); break
+      case '/help': controller.addInfo(helpCommandLines(width, nativeCommands)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/diag': {
         controller.addInfo(statusInfoLines(controller.diagnosticsRows()))
@@ -542,8 +526,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           : 'Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.')
         break
       }
-      case '/resume': await openResumePicker(); break
-      case '/sessions': await showSessions(); break
+      case '/resume': await openSessionsPicker('Resume a session'); break
+      case '/sessions': await openSessionsPicker('Sessions'); break
       case '/preset': await openPresetPicker(); break
       case '/cwd': {
         if (args.length === 0) {
@@ -637,9 +621,9 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
   const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now()) : []
-  const menu = menuDismissed ? [] : menuMatches(input)
+  const menu = menuDismissed ? [] : menuMatches(input, nativeCommands)
   const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
-  const menuView = menu.length > 0 ? menuLines(input, palette, width, menuSelection) : []
+  const menuView = menu.length > 0 ? menuLines(input, palette, width, menuSelection, nativeCommands) : []
   const helpGrid = helpGridLines(palette, width, rows, helpPage, busy)
   const hint = flash !== undefined && flash.until > Date.now()
     ? { text: flash.text, flash: true }
