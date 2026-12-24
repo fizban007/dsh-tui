@@ -311,11 +311,13 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.w1?.output).toBeUndefined()
     // The rolling activity keeps steps and shell output in arrival order even though
     // `output` is reset when the worker moves on to the next tool call.
+    // A tool step also carries the call it came from (name + arg summary), so the lane
+    // can render it in the main-thread tool-call format.
     expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([
-      { kind: 'step', text: 'shell npm test' },
+      { kind: 'step', text: 'shell npm test', tool: 'shell', args: 'npm test' },
       { kind: 'output', text: 'PASS a' },
       { kind: 'output', text: 'PASS b' },
-      { kind: 'step', text: 'edit src/a.ts' },
+      { kind: 'step', text: 'edit src/a.ts', tool: 'edit', args: 'src/a.ts' },
     ])
 
     notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'start' })

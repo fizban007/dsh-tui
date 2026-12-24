@@ -51,11 +51,24 @@ function outputLinesFrom(text: string): string[] {
  * Steps and shell output keep their arrival order, unlike `steps`/`output` where
  * shell output is reset whenever the worker starts a new tool call.
  */
-function appendWorkerActivity(previous: readonly WorkerActivity[] | undefined, step: string | undefined, output: readonly string[]): WorkerActivity[] {
+function appendWorkerActivity(
+  previous: readonly WorkerActivity[] | undefined,
+  step: string | undefined,
+  output: readonly string[],
+  tool?: string,
+  args?: string,
+): WorkerActivity[] {
   const roll = previous === undefined ? [] : [...previous]
   if (step !== undefined && step.length > 0) {
     const last = roll[roll.length - 1]
-    if (last === undefined || last.kind !== 'step' || last.text !== step) roll.push({ kind: 'step', text: step })
+    if (last === undefined || last.kind !== 'step' || last.text !== step) {
+      roll.push({
+        kind: 'step',
+        text: step,
+        ...(tool === undefined ? {} : { tool }),
+        ...(args === undefined ? {} : { args }),
+      })
+    }
   }
   for (const line of output) roll.push({ kind: 'output', text: line })
   while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
@@ -95,6 +108,10 @@ export interface PendingApproval {
 export interface WorkerActivity {
   kind: 'step' | 'output'
   text: string
+  /** Tool name when the step is a tool call (`phase: 'tool'`), so lanes can render it like a main-thread call. */
+  tool?: string
+  /** One-line argument summary the worker reported for that call. */
+  args?: string
 }
 
 /** Live prose a running worker is generating: its reasoning or its answer text. */
@@ -367,10 +384,16 @@ export class SessionController {
     const kind = typeof p.kind === 'string' ? p.kind : 'worker'
     const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
     let step: string | undefined
+    // The tool call a step came from, kept separate from its display text so the lane
+    // can render it with the main-thread tool-call format (`headerSpans`).
+    let stepTool: string | undefined
+    let stepArgs: string | undefined
     if (phase === 'tool') {
       const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
       const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
       step = summary.length > 0 ? `${tool} ${summary}` : tool
+      stepTool = tool
+      stepArgs = summary
     } else if (phase === 'nudge') {
       const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
       step = message.length > 0 ? `nudge: ${message}` : 'nudge'
@@ -418,7 +441,7 @@ export class SessionController {
       while (steps.length > 12) steps.shift()
     }
     const output = outputLines(previous?.output ?? [])
-    const roll = appendWorkerActivity(previous?.roll, clipped, freshOutput)
+    const roll = appendWorkerActivity(previous?.roll, clipped, freshOutput, stepTool, stepArgs)
     const priorPreview = previous?.preview
     // Reasoning leads: answer text never displaces reasoning that is still streaming in
     // this step. Worker answer text narrates shell output and ends in the finish JSON, so

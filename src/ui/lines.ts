@@ -3,7 +3,7 @@ import { diffCounts, diffLines, flareWorkerResult, parseArgs, toolArgSummary, ty
 import {
   BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState, WorkerActivity, WorkerPreview, WorkerProgress } from './controller.js'
+import type { Item, SessionState, WorkerActivity, WorkerProgress } from './controller.js'
 
 export interface Span {
   text: string
@@ -861,12 +861,25 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
 const LANE_ROLL_ROWS = 4
 /** Rolling activity rows shown when the lane is expanded (click it or ctrl+o). */
 const LANE_ROLL_ROWS_EXPANDED = 10
-/** Wrapped thinking rows shown on a running lane by default. */
-const LANE_PREVIEW_ROWS = 3
-/** Wrapped thinking rows shown when the lane is expanded (click it or ctrl+o). */
-const LANE_PREVIEW_ROWS_EXPANDED = 6
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
 const ROUND_STEP = /^round \d+$/
+/** The flare worker catalog's tool names: a step starting with one is a tool call. */
+const WORKER_STEP_TOOLS = new Set(['shell', 'read', 'edit', 'write', 'view_image', 'finish'])
+
+/**
+ * A rolled step as a tool call, so the lane can render it with the main-thread
+ * tool-call format. The controller attaches `tool`/`args` to every `phase: 'tool'`
+ * step; a step that only carries text (a `steps`-ring fallback or older bridge data)
+ * is recognised by its leading tool name. Nudges and anything else stay text steps.
+ */
+function workerStepRow(row: WorkerActivity): WorkerActivity {
+  if (row.kind !== 'step' || row.tool !== undefined) return row
+  const match = /^([A-Za-z_]+)(?:\s+([\s\S]*))?$/.exec(row.text)
+  const tool = match?.[1] ?? ''
+  if (!WORKER_STEP_TOOLS.has(tool)) return row
+  const args = match?.[2]
+  return { ...row, tool, ...(args === undefined || args.length === 0 ? {} : { args }) }
+}
 
 /**
  * The running worker's live activity in arrival order, as (kind, text) rows.
@@ -882,111 +895,36 @@ export function workerActivityRows(progress: WorkerProgress | undefined): Worker
         ...progress.steps.map((text): WorkerActivity => ({ kind: 'step', text })),
         ...(progress.output ?? []).map((text): WorkerActivity => ({ kind: 'output', text })),
       ]
-  return rows.filter(row => !(row.kind === 'step' && ROUND_STEP.test(row.text)))
+  return rows
+    .filter(row => !(row.kind === 'step' && ROUND_STEP.test(row.text)))
+    .map(workerStepRow)
+}
+
+/** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
+function workerToolDisplayName(tool: string): string {
+  return tool === 'shell' ? 'bash' : toolDisplayName(tool)
 }
 
 function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
+  if (entry.kind === 'output') {
+    const text = fitText(entry.text, Math.max(12, width - 8))
+    return [{ text: INDENT, color: 'rule' }, { text: `$ ${text}`, color: 'code', dim: true }]
+  }
+  if (entry.tool !== undefined) {
+    // The main-thread tool-call format: branch gutter, bold tool name, the coloured
+    // `$` prefix for shell commands, and the fitted argument summary.
+    return [
+      { text: INDENT, color: 'rule' },
+      { text: BRANCH, color: 'rule' },
+      ...headerSpans(workerToolDisplayName(entry.tool), entry.args ?? '', Math.max(24, width - cellWidth(INDENT))),
+    ]
+  }
   const text = fitText(entry.text, Math.max(12, width - 8))
-  return entry.kind === 'output'
-    ? [{ text: ' │    ', color: 'rule' }, { text: `$ ${text}`, color: 'code', dim: true }]
-    : [{ text: ' │    ', color: 'rule' }, { text: `↳ ${text}`, dim: true }]
-}
-
-/** A bare ellipsis line marks where the middle of a capped preview was dropped. */
-const PREVIEW_GAP = '…'
-/** A fence line opens or closes a quoted code block inside the worker's reasoning. */
-const PREVIEW_FENCE = /^\s*(?:```|~~~)/
-/** Lines shaped like quoted or command output rather than the model's own prose. */
-const PREVIEW_OUTPUT_SHAPED = /^\s{2,}|^\t|^\s*[$#>|]/
-/** An output line has to be this long before a reasoning line quoting it counts as an echo. */
-const PREVIEW_ECHO_MIN = 6
-
-/**
- * The shell output a running lane still holds: the current shell call's ring plus any
- * output rows in the rolling view, so reasoning that merely quotes it is recognised.
- */
-export function workerOutputLines(progress: WorkerProgress | undefined): string[] {
-  if (progress === undefined) return []
-  const fromRoll = (progress.roll ?? []).filter(row => row.kind === 'output').map(row => row.text)
-  return [...(progress.output ?? []), ...fromRoll].map(line => line.trim()).filter(line => line.length > 0)
-}
-
-/** Whether a reasoning line is the lane's shell output being echoed rather than the model's words. */
-function echoesOutput(line: string, output: readonly string[]): boolean {
-  if (output.includes(line)) return true
-  return output.some(entry => entry.length >= PREVIEW_ECHO_MIN && line.includes(entry))
-}
-
-/**
- * The prose lines of a streaming reasoning preview, in order: the model's own
- * `**Title**` (unmarked) first, then the lines that read as its words. The
- * dropped-middle marker, fenced/quoted blocks, output-shaped lines and lines that
- * echo the lane's shell output are all skipped — reasoning that quotes the tool
- * output would otherwise read as leaked output.
- */
-function previewProseLines(text: string, output: readonly string[]): string[] {
-  const lines: string[] = []
-  let body = text
-  const titled = /^\s*\*\*(.+?)\*\*/s.exec(text)
-  if (titled !== null) {
-    const title = (titled[1] ?? '').trim()
-    if (title.length > 0) lines.push(title)
-    body = text.slice(titled[0].length)
-  }
-  let fenced = false
-  for (const raw of body.split('\n')) {
-    if (PREVIEW_FENCE.test(raw)) { fenced = !fenced; continue }
-    if (fenced || PREVIEW_OUTPUT_SHAPED.test(raw)) continue
-    const line = raw.trim()
-    if (line.length === 0 || line === PREVIEW_GAP) continue
-    if (echoesOutput(line, output)) continue
-    lines.push(line)
-  }
-  return lines
-}
-
-/**
- * The one-line label for a running worker's live reasoning: the model's own
- * `**Title**` when it wrote one, otherwise its newest prose line so the label keeps
- * rolling as it thinks. Nothing renders when no line qualifies. Answer text never
- * previews — worker prose narrates shell output and ends in the finish JSON — so a
- * `text` preview yields ''.
- */
-export function workerPreviewTitle(preview: WorkerPreview | undefined, output: readonly string[] = []): string {
-  if (preview === undefined || preview.kind !== 'reasoning') return ''
-  const lines = previewProseLines(preview.text, output)
-  const titled = /^\s*\*\*(.+?)\*\*/s.test(preview.text)
-  const raw = titled ? (lines[0] ?? '') : (lines[lines.length - 1] ?? '')
-  const one = raw.replace(/\s+/g, ' ').trim()
-  return one.length > 100 ? `${one.slice(0, 99)}…` : one
+  return [{ text: INDENT, color: 'rule' }, { text: `↳ ${text}`, dim: true }]
 }
 
 /** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
 const LANE_GUTTER = ' │'
-
-/**
- * The rolling view of what the worker's model is thinking right now: its prose
- * wrapped to the lane width, newest rows last (flare-code's streaming thinking block).
- * Always emits exactly the window's row count: a short (or absent) preview is padded
- * with empty gutter rows, so a running lane's height never changes as thinking
- * arrives and the viewport cannot jump.
- */
-function workerPreviewSpans(preview: WorkerPreview | undefined, width: number, output: readonly string[], open: boolean): Span[][] {
-  const count = open ? LANE_PREVIEW_ROWS_EXPANDED : LANE_PREVIEW_ROWS
-  const wrapped: string[] = []
-  if (preview !== undefined && preview.kind === 'reasoning') {
-    for (const line of previewProseLines(preview.text, output)) {
-      for (const row of wrapSpans([{ text: line }], Math.max(12, width - 8))) {
-        wrapped.push(row.spans.map(span => span.text).join('').replace(/\s+$/, ''))
-      }
-    }
-  }
-  const shown = wrapped.slice(-count)
-  const out: Span[][] = []
-  for (let i = shown.length; i < count; i += 1) out.push([{ text: LANE_GUTTER, color: 'rule' }])
-  for (const row of shown) out.push([{ text: ' │    ', color: 'rule' }, { text: `~ ${row}`, dim: true, italic: true }])
-  return out
-}
 
 function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
   const { width } = ctx
@@ -1021,19 +959,13 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
     // Clicking a running lane folds the rolling view away entirely (override === false);
     // otherwise it rolls by default and shows more rows once expanded.
     if (override === false) return out
-    // Fixed-height blocks: the rolling window and the thinking preview always occupy
-    // their full row count, padded with empty gutter rows, so a running lane keeps the
-    // same height as activity and thinking arrive (the viewport never jumps).
+    // Fixed-height window: the rolling activity window always occupies its full row
+    // count, padded with empty gutter rows, so a running lane keeps the same height as
+    // activity arrives (the viewport never jumps).
     const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
     const shown = workerActivityRows(progress).slice(-rollCount)
     for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }])
     for (const row of shown) push(workerActivitySpans(row, width))
-    // The live reasoning preview sits below the rolling window, so a long tool history
-    // never pushes what the model is thinking off screen. It gets several wrapped rows
-    // of its own (flare-code's streaming thinking block) instead of a single label.
-    // Only reasoning previews: worker answer text echoes shell output and the finish
-    // JSON, which is not what the lane should show.
-    for (const spans of workerPreviewSpans(progress?.preview, width, workerOutputLines(progress), open)) push(spans)
     return out
   }
   if (open) {

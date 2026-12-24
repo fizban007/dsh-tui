@@ -197,54 +197,34 @@ describe('activity (freehand activity line)', () => {
     const out = text(activityLines(state, p, 100, Date.now()))
     expect(out[1]).toContain('Scouting · read a.ts:1-2')
   })
-  it('prefers a worker live prose preview over its last tool step in the activity line', () => {
+  it('labels the worker activity line from its newest rolled row', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    // a lane renders tool calls only: the label is the newest rolled row
     const state = stateWith({
       status: 'running', inFlight: true, items,
       workerProgress: {
         w: {
-          kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read a.ts:1-2'],
-          preview: { kind: 'reasoning', text: '**Tracing the parser**\nsecond line' },
+          kind: 'scout', phase: 'tool', round: 2, steps: ['round 2', 'read a.ts:1-2'],
+          roll: [{ kind: 'step', text: 'round 2' }, { kind: 'step', text: 'read a.ts:1-2', tool: 'read', args: 'a.ts:1-2' }],
         },
       },
     })
     const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · Tracing the parser')
-    expect(out[1]).not.toContain('read a.ts:1-2')
+    expect(out[1]).toContain('Scouting · read a.ts:1-2')
   })
-  it('ignores worker reasoning that only quotes the lane shell output in the activity line', () => {
+  it('shows shell output in the activity line rather than a tool step', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
     const state = stateWith({
       status: 'running', inFlight: true, items,
       workerProgress: {
         w: {
-          kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read src/a.test.ts'],
-          output: ['src/a.test.ts:12:1  expected 1 to be 2'],
-          roll: [{ kind: 'output', text: 'src/a.test.ts:12:1  expected 1 to be 2' }, { kind: 'step', text: 'read src/a.test.ts' }],
-          // reasoning that only restates the shell output must not become the label
-          preview: { kind: 'reasoning', text: 'The output shows src/a.test.ts:12:1  expected 1 to be 2\n  at Object.<anonymous>' },
+          kind: 'scout', phase: 'output', round: 2, steps: ['round 2', 'shell pnpm test'],
+          roll: [{ kind: 'step', text: 'shell pnpm test' }, { kind: 'output', text: 'src/a.test.ts:12:1  expected 1 to be 2' }],
         },
       },
     })
     const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · read src/a.test.ts')
-    expect(out[1]).not.toContain('expected 1 to be 2')
-  })
-  it('ignores worker answer-text previews in the activity line so shell output stays visible', () => {
-    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
-    const state = stateWith({
-      status: 'running', inFlight: true, items,
-      workerProgress: {
-        w: {
-          kind: 'scout', phase: 'text', round: 2, steps: ['round 2', 'shell pnpm test'],
-          // the finish JSON the worker's answer text ends in
-          preview: { kind: 'text', text: '{"success": true, "summary": "ok"}' },
-        },
-      },
-    })
-    const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · shell pnpm test')
-    expect(out[1]).not.toContain('success')
+    expect(out[1]).toContain('Scouting · src/a.test.ts:12:1  expected 1 to be 2')
   })
   it('shows a running /btw side question with its clock and cancel hint', () => {
     const items = [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }]

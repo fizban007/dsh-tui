@@ -1,7 +1,7 @@
 /** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
 import { COMMAND_GROUPS, commandAvailable, menuMatches } from '../core/commands.js'
 import {
-  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, workerOutputLines, workerPreviewTitle, wrapParagraphs,
+  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
@@ -56,12 +56,10 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    // The worker's own reasoning wins over its last tool call: that is what it is doing
-    // now. Answer text never previews (nor does reasoning that merely quotes the shell
-    // output), so anything else falls back to the roll.
-    const preview = workerPreviewTitle(worker.preview, workerOutputLines(worker))
+    // The newest rolled activity row (a tool call or a shell-output line) is what the
+    // worker is doing now; the lane renders no model prose at all.
     const rows = workerActivityRows(worker)
-    const last = preview.length > 0 ? preview : rows[rows.length - 1]?.text
+    const last = rows[rows.length - 1]?.text
     doing = last === undefined ? verb : `${verb} · ${last}`
   } else if (liveTitle.length > 0) doing = liveTitle
   else if (liveText.length > 0) doing = 'Writing'
