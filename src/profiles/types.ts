@@ -214,6 +214,17 @@ export interface ProfileExtension {
     /** Render a profile-owned transcript item; `undefined` falls back to the core renderer. */
     renderCustomItem?(item: Item, ctx: ItemRenderContext, folds?: FoldOverrides): RenderedLine[] | undefined
   }
+  /**
+   * Extra Markdown appended to one tool call's section in an exported conversation
+   * (`/export`) — e.g. a profile's own worker trace, which the core cannot know about.
+   * Return `undefined` (or an empty string) to add nothing.
+   */
+  exportToolDetails?(call: ToolCallItem, result: ToolResultItem | undefined, state: SessionState): string | undefined
+  /**
+   * Markdown for a profile-owned transcript item (one the core does not render itself) in
+   * an exported conversation. Return `undefined` to skip the item.
+   */
+  exportCustomItem?(item: Item, state: SessionState): string | undefined
   /** Handle a profile-owned slash command (`name` includes the leading `/`). */
   handleCommand?(name: string, raw: string, args: string, controller: ProfileController): Promise<boolean> | boolean
   /**

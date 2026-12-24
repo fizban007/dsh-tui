@@ -11,6 +11,7 @@ import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import { editInExternalEditor } from '../src/core/editor.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../src/core/gitDiff.js'
+import { writeSessionExport } from '../src/core/export.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -86,6 +87,9 @@ function fakeController(initial: SessionState): {
     addInfo: noop, addCommand: noop,
     stderrTail: () => [],
     close: async () => {},
+    // `/export` scrubs env secrets through the controller: identity here, and a test that
+    // cares overrides it to prove the redaction actually ran on the exported Markdown.
+    redactText: (text: string) => text,
     // `controller.setHint` / `submit` / `steer` are the surfaces the prompt uses: record
     // them so a test can see a refusal without a real bridge behind it.
     setHint: (hint: string) => {
@@ -3189,5 +3193,156 @@ describe('/diff overlay (Wave 3C)', () => {
     expect(frame).toContain('[Staged]')
     expect(frame).toContain('↑↓/jk scroll')
     app.unmount()
+  }, 20_000)
+})
+
+describe('/export session Markdown (Wave 3D)', () => {
+  let previousStateHome: string | undefined
+  let stateHome = ''
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-export-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  interface ExportCall {
+    markdown: string
+    rawPath: string | undefined
+    cwd: string
+    fallbackName: string
+  }
+
+  /** Mount the App with an injected writer, so no test ever writes into the working tree. */
+  function mountExport(
+    controller: SessionController,
+    writeExport: typeof writeSessionExport,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false, writeExport,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Type one command into the prompt and run it with Enter. */
+  async function runExport(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  function recordingExport(calls: ExportCall[], path = '/tmp/exported.md'): typeof writeSessionExport {
+    return (markdown, rawPath, cwd, fallbackName) => {
+      calls.push({ markdown, rawPath, cwd, fallbackName })
+      return { ok: true, path, bytes: Buffer.byteLength(markdown, 'utf8') }
+    }
+  }
+
+  it('exports the redacted transcript to the default filename and reports the path', async () => {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'explain the bug' },
+      { id: 2, kind: 'assistant', text: 'the password is hunter2' },
+    ]
+    const { controller, notices, sent } = fakeController(baseState(items, {
+      status: 'idle', inFlight: false, title: 'Bug hunt',
+    }))
+    // The controller's env-secret pass is applied to the finished Markdown before the write.
+    ;(controller as unknown as { redactText: (text: string) => string }).redactText =
+      (text: string) => text.split('hunter2').join('[redacted]')
+    const calls: ExportCall[] = []
+    const { app, stdin, stdout } = mountExport(controller, recordingExport(calls))
+    await tick()
+    await runExport(stdin, '/export')
+    app.unmount()
+    await tick()
+    expect(calls).toHaveLength(1)
+    const call = calls[0]!
+    // No path: the writer falls back to `dsh-session-<id>-<stamp>.md` in the session's cwd.
+    expect(call.rawPath).toBeUndefined()
+    expect(call.cwd).toBe('/tmp')
+    expect(call.fallbackName).toMatch(/^dsh-session-s-\d{8}-\d{6}\.md$/)
+    expect(call.markdown).toContain('# Bug hunt')
+    expect(call.markdown).toContain('## User')
+    expect(call.markdown).toContain('explain the bug')
+    expect(call.markdown).toContain('## Assistant')
+    // The secret never reaches the file: the redaction pass ran on the exported text.
+    expect(call.markdown).toContain('the password is [redacted]')
+    expect(call.markdown).not.toContain('hunter2')
+    const summary = notices.find(([text, style]) => style === 'dim' && text.startsWith('Exported to /tmp/exported.md · '))
+    expect(summary?.[0]).toMatch(/ bytes$/)
+    expect(stdout.lastFrame()).toContain('Exported to /tmp/exported.md')
+    // Nothing in the export touched the model.
+    expect(sent).toEqual([])
+  }, 20_000)
+
+  it('forwards an explicit path to the writer verbatim', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'hi' }], { status: 'idle', inFlight: false }))
+    const calls: ExportCall[] = []
+    const { app, stdin } = mountExport(controller, recordingExport(calls, '/tmp/notes/today.md'))
+    await tick()
+    await runExport(stdin, '/export notes/today.md')
+    app.unmount()
+    await tick()
+    expect(calls.map(call => call.rawPath)).toEqual(['notes/today.md'])
+    expect(calls[0]?.markdown).toContain('hi')
+  }, 20_000)
+
+  it('reports a writer failure as an error notice without flashing success', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const writeExport: typeof writeSessionExport = () => ({ ok: false, error: 'EACCES: permission denied' })
+    const { app, stdin, stdout } = mountExport(controller, writeExport)
+    await tick()
+    await runExport(stdin, '/export /root/out.md')
+    app.unmount()
+    await tick()
+    expect(notices).toContainEqual(['export failed: EACCES: permission denied', 'err'])
+    expect(notices.some(([text]) => text.startsWith('Exported to'))).toBe(false)
+    expect(stdout.lastFrame()).not.toContain('Exported to')
+  }, 20_000)
+
+  it('turns a throwing writer into an error notice instead of crashing the UI', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const writeExport: typeof writeSessionExport = () => { throw new Error('disk on fire') }
+    const { app, stdin } = mountExport(controller, writeExport)
+    await tick()
+    await runExport(stdin, '/export')
+    app.unmount()
+    await tick()
+    expect(notices).toContainEqual(['export failed: disk on fire', 'err'])
+  }, 20_000)
+
+  it('lets the active profile contribute its own items to the export', async () => {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'why is the sky blue?' },
+      {
+        id: 2, kind: 'btw', btwId: 'btw-2', question: 'why is the sky blue?', status: 'done',
+        steps: [], startedAt: 0, output: 'Rayleigh scattering.', durationMs: 500,
+      },
+    ]
+    const { controller } = fakeController(baseState(items, { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { profile?: unknown }).profile = flareProfile
+    const calls: ExportCall[] = []
+    const { app, stdin } = mountExport(controller, recordingExport(calls))
+    await tick()
+    await runExport(stdin, '/export')
+    app.unmount()
+    await tick()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.markdown).toContain('### Side question (`/btw`)')
+    expect(calls[0]?.markdown).toContain('Rayleigh scattering.')
   }, 20_000)
 })

@@ -79,6 +79,20 @@ export interface Usage {
   totalTokens?: number
 }
 
+/**
+ * Cumulative token usage for one whole session: one entry per settled model request.
+ *
+ * `freshInputTokens` is prompt text the server had to process, `cacheReadTokens` is the
+ * prefix it reused from the KV cache — their sum per request is the context size.
+ * Seeded from a resumed session's log and reset with the session itself.
+ */
+export interface SessionUsage {
+  requests: number
+  freshInputTokens: number
+  cacheReadTokens: number
+  outputTokens: number
+}
+
 export interface PendingApproval {
   /** Stable identity of this request: the host's `callId` when it sent one, else a counter id. */
   id: string
@@ -284,6 +298,8 @@ export interface SessionState<P = unknown> {
   programOutcome?: ProgramTurnOutcome | null
   hint: string
   usage?: Usage
+  /** Cumulative usage over every settled request of this session (seeded on resume). */
+  sessionUsage?: SessionUsage
   pendingApproval?: PendingApproval
   pendingQuestion?: PendingQuestion
   permissionPreset?: string

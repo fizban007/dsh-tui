@@ -321,6 +321,7 @@ describe('core isolation: the core never knows Flare', () => {
     'core/tools.ts',
     'core/bridge-contract.ts',
     'core/session.ts',
+    'core/export.ts',
   ]
 
   it('imports nothing from src/profiles/flare/ in the core renderer, controller or command/tool modules', () => {

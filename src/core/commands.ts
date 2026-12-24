@@ -27,6 +27,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n]; /rewind 0 restores the latest checkpoint)', group: 'Session', kind: 'local' },
       { name: '/diff', about: 'view uncommitted git changes (staged and unstaged) in a scrollable overlay', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
+      { name: '/export', about: 'export this conversation to Markdown (/export [path])', group: 'Session', kind: 'local' },
       { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
       { name: '/preset', about: 'agent preset for this session (tools and prompt; fixed after the first turn)', group: 'Session', kind: 'local' },
       { name: '/quit', about: 'leave (Ctrl-D also works)', group: 'Session', kind: 'local' },

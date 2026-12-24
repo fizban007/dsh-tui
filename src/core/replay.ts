@@ -1,7 +1,7 @@
 /** Convert persisted dsh session events into transcript items for resume replay. */
 import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
 import { reasoningTitle } from '../ui/text.js'
-import type { Item } from './session.js'
+import type { Item, SessionUsage } from './session.js'
 
 export const COMPACTION_NOTICE = 'Context compacted · earlier turns summarized for the model'
 
@@ -10,6 +10,8 @@ export interface ReplayResult {
   title?: string
   turns: number
   hiddenTurns: number
+  /** Cumulative usage of the replayed log's settled requests, when any carried usage. */
+  sessionUsage?: SessionUsage
 }
 
 /**
@@ -56,6 +58,22 @@ export function replayEvents(
   let explicitTitle: string | undefined
   let firstPrompt: string | undefined
   let compacted = false
+  let sessionUsage: SessionUsage | undefined
+  const countUsage = (raw: unknown): void => {
+    const usage = record(raw)
+    if (usage === undefined) return
+    const fresh = typeof usage.inputTokens === 'number' ? usage.inputTokens : undefined
+    const cached = typeof usage.cacheReadTokens === 'number' ? usage.cacheReadTokens : undefined
+    const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : undefined
+    if (fresh === undefined && cached === undefined && output === undefined) return
+    const base = sessionUsage ?? { requests: 0, freshInputTokens: 0, cacheReadTokens: 0, outputTokens: 0 }
+    sessionUsage = {
+      requests: base.requests + 1,
+      freshInputTokens: base.freshInputTokens + (fresh ?? 0),
+      cacheReadTokens: base.cacheReadTokens + (cached ?? 0),
+      outputTokens: base.outputTokens + (output ?? 0),
+    }
+  }
   const ensureTurn = (time?: number): TurnDraft => {
     if (current === undefined) {
       current = { items: [], ...(time === undefined ? {} : { startTime: time }) }
@@ -125,6 +143,9 @@ export function replayEvents(
         break
       }
       case 'assistant/message': {
+        // Counted before the empty-content bail-out: a tool-call-only step still spent a
+        // request (and still reported its usage).
+        countUsage(data.usage)
         const message = record(data.message) ?? {}
         const blocks = Array.isArray(message.content)
           ? message.content.map(block => record(block)).filter((block): block is Record<string, any> => block !== undefined)
@@ -190,5 +211,6 @@ export function replayEvents(
     ...(title === undefined ? {} : { title }),
     turns: kept.length,
     hiddenTurns,
+    ...(sessionUsage === undefined ? {} : { sessionUsage }),
   }
 }

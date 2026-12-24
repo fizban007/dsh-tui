@@ -9,7 +9,7 @@ import type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
   QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionState,
-  SessionStatus, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+  SessionStatus, SessionUsage, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
 } from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
@@ -44,7 +44,7 @@ export type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
   QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionSpan,
-  SessionState, SessionStatus, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+  SessionState, SessionStatus, SessionUsage, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
 } from '../core/session.js'
 // The protocol version is the shared bridge contract (`src/core/bridge-contract.ts`);
 // re-exported here because callers and tests have always read it from the controller.
@@ -106,6 +106,21 @@ function normalizeUsage(raw: any): Usage | undefined {
   if (typeof raw.cacheReadTokens === 'number') usage.cacheReadTokens = raw.cacheReadTokens
   if (typeof raw.totalTokens === 'number') usage.totalTokens = raw.totalTokens
   return Object.keys(usage).length === 0 ? undefined : usage
+}
+
+/**
+ * Add one settled request's usage to the session total. Called exactly once per
+ * `assistant/message` (the authoritative per-step usage) — never from the mid-step
+ * stream `usage` chunk, which repeats the same request's numbers.
+ */
+function accumulateSessionUsage(previous: SessionUsage | undefined, usage: Usage): SessionUsage {
+  const base = previous ?? { requests: 0, freshInputTokens: 0, cacheReadTokens: 0, outputTokens: 0 }
+  return {
+    requests: base.requests + 1,
+    freshInputTokens: base.freshInputTokens + (usage.inputTokens ?? 0),
+    cacheReadTokens: base.cacheReadTokens + (usage.cacheReadTokens ?? 0),
+    outputTokens: base.outputTokens + (usage.outputTokens ?? 0),
+  }
 }
 
 /** One session's conversation state, fed by the bridge's notifications and server requests. */
@@ -531,17 +546,32 @@ export class SessionController {
     const usage = state.usage
     // dsh adapters (flare especially) report fresh prompt tokens as inputTokens and the reused prefix as
     // cacheReadTokens: the context is their sum, the prompt.
+    const fresh = usage?.inputTokens ?? 0
     const cache = usage?.cacheReadTokens ?? 0
-    const promptTokens = (usage?.inputTokens ?? 0) + cache
-    const cached = usage !== undefined && promptTokens > 0 && cache > 0
-      ? ` (${Math.round(100 * cache / promptTokens)}% cached)`
-      : ''
+    const promptTokens = fresh + cache
+    const outputTokens = usage?.outputTokens ?? 0
+    const sessionUsage = state.sessionUsage
+    const hasSession = sessionUsage !== undefined && sessionUsage.requests > 0
     const context = usage === undefined
       ? 'no request yet'
-      : `${promptTokens.toLocaleString()} tokens${state.contextWindow === undefined ? '' : ` of ${state.contextWindow.toLocaleString()} (${Math.round(100 * promptTokens / state.contextWindow)}%)`}`
+      : state.contextWindow === undefined
+        ? `${promptTokens.toLocaleString()} tokens`
+        : `${promptTokens.toLocaleString()} / ${state.contextWindow.toLocaleString()} (${Math.round(100 * promptTokens / state.contextWindow)}%) · ${Math.max(0, state.contextWindow - promptTokens).toLocaleString()} remaining`
+    const hit = promptTokens > 0 ? Math.round(100 * cache / promptTokens) : 0
+    const sessionTotalIn = hasSession ? sessionUsage.freshInputTokens + sessionUsage.cacheReadTokens : 0
+    const sessionHit = hasSession && sessionTotalIn > 0 ? Math.round(100 * sessionUsage.cacheReadTokens / sessionTotalIn) : 0
+    const cacheRow = usage === undefined
+      ? 'no cache data yet'
+      : `fresh ${fresh.toLocaleString()} · cached ${cache.toLocaleString()} · hit ${hit}%`
+        + (hasSession
+          ? ` · session hit ${sessionHit}% across ${sessionUsage.requests} request${sessionUsage.requests === 1 ? '' : 's'}`
+          : '')
     const tokens = usage === undefined
       ? 'no tokens reported yet'
-      : `in ${promptTokens.toLocaleString()}${cached} · out ${(usage.outputTokens ?? 0).toLocaleString()}`
+      : `in ${promptTokens.toLocaleString()} · out ${outputTokens.toLocaleString()}`
+        + (hasSession
+          ? ` · total in ${sessionTotalIn.toLocaleString()} (${sessionUsage.cacheReadTokens.toLocaleString()} cached, ${sessionUsage.freshInputTokens.toLocaleString()} fresh) · out ${sessionUsage.outputTokens.toLocaleString()}`
+          : '')
     const diagnostics = this.connection.diagnostics?.() ?? []
     const info = this.connection.serverInfo ?? {}
     const overlay = this.connection.overlaySummary ?? { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] }
@@ -554,6 +584,7 @@ export class SessionController {
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
       ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted${overridden.length > 0 ? ` · ${overridden.length} overridden` : ''}${ignoredOverrides.length > 0 ? ` · ${ignoredOverrides.length} ignored` : ''} (see /diag)`],
       ['Context', context],
+      ['KV cache', cacheRow],
       ['Tokens', tokens],
       ['Session', `${state.sessionId}${state.title.length > 0 ? ` — ${state.title}` : ''}`],
       ['Cwd', state.cwd],
@@ -600,6 +631,15 @@ export class SessionController {
     const lines = this.connection.stderrLines ?? []
     const secrets = environmentSecretValues(dshProcessEnv(this.connection.target))
     return lines.slice(-count).map(line => redactSecrets(line, secrets))
+  }
+
+  /**
+   * Redact the child's environment secrets (and common token shapes) from arbitrary
+   * text, for artifacts that leave the TUI — `/export` writes a Markdown file the user
+   * may share, so a token that reached the transcript must not travel with it.
+   */
+  redactText(text: string): string {
+    return redactSecrets(text, environmentSecretValues(dshProcessEnv(this.connection.target)))
   }
 
   setThinking(thinking: ThinkingMode): void {
@@ -769,7 +809,7 @@ export class SessionController {
         // A brand-new agent is built from the original connection options, so show that
         // route (and no stale context window) until the selection is reapplied below.
         route: this.connection.route, contextWindow: undefined,
-        live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
+        live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined, hint: '', usage: undefined, sessionUsage: undefined, pendingQuestion: undefined, permissionPreset: undefined, preset: undefined,
         runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
         // Queued follow-ups belonged to the session that just closed.
         queuedPrompts: [],
@@ -1048,7 +1088,7 @@ export class SessionController {
     this.cancelQuestions()
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
-      usage: undefined, pendingQuestion: undefined, permissionPreset,
+      usage: undefined, sessionUsage: replayed.sessionUsage, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
       // Queued follow-ups belong to the session being left, never to the new one.
@@ -1843,7 +1883,13 @@ export class SessionController {
           items.push({ id: this.nextId++, kind: 'reasoning', title, body, text: reasoning })
         }
         if (text.trim().length > 0) items.push({ id: this.nextId++, kind: 'assistant', text })
-        const usage = data.usage === undefined ? this.state.usage : (normalizeUsage(data.usage) ?? this.state.usage)
+        // The settled per-step usage: the one authoritative copy of this request's numbers
+        // (the stream `usage` chunk repeats them mid-step and is never accumulated here).
+        const settledUsage = normalizeUsage(data.usage)
+        const usage = settledUsage ?? this.state.usage
+        const sessionUsage = settledUsage === undefined
+          ? this.state.sessionUsage
+          : accumulateSessionUsage(this.state.sessionUsage, settledUsage)
         let tokensPerSec = this.state.tokensPerSec
         const outputTokens = typeof data.usage?.outputTokens === 'number' ? data.usage.outputTokens : undefined
         if (outputTokens !== undefined && outputTokens > 0 && this.stepStartedAt !== undefined) {
@@ -1854,6 +1900,7 @@ export class SessionController {
         this.set({
           items, live: emptyLive(), draft: undefined, streamStartedAt: undefined, stepChars: 0,
           ...(usage === undefined ? {} : { usage }),
+          ...(sessionUsage === undefined ? {} : { sessionUsage }),
           ...(tokensPerSec === undefined ? {} : { tokensPerSec }),
         })
         break

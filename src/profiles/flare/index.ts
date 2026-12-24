@@ -6,13 +6,15 @@
  * The core knows none of this: it resolves the active profile through
  * `resolveProfile()` and calls these hooks.
  */
-import type { SessionState } from '../../core/session.js'
+import { markdownFence } from '../../core/export.js'
+import type { Item, SessionState } from '../../core/session.js'
 import { duration, type Span } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
 import { runServersCommand } from './servers.js'
 import {
-  applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, grantFlareSession, resetFlareState,
+  applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, flareWorkerRecordFor,
+  grantFlareSession, resetFlareState, type FlareWorkerRecord,
 } from './state.js'
 import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './tools.js'
 
@@ -85,6 +87,82 @@ function flareApprovalPreview(
     subtitle: verdict,
     preview: [[{ text: `${op}: `, color: 'warn', bold: true }, { text: path, color: 'code' }]],
   }
+}
+
+/** One inline Markdown code span, safe against backticks inside the value. */
+function inlineCodeSpan(text: string): string {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim()
+  let longest = 0
+  for (const match of value.matchAll(/`+/g)) longest = Math.max(longest, match[0].length)
+  const fence = '`'.repeat(longest + 1)
+  const pad = value.length === 0 || value.startsWith('`') || value.endsWith('`') ? ' ' : ''
+  return `${fence}${pad}${value}${pad}${fence}`
+}
+
+/** A fenced Markdown block around `text`, with a fence longer than anything inside it. */
+function fencedMarkdown(text: string, language = 'text'): string {
+  const body = text.endsWith('\n') ? text.slice(0, -1) : text
+  const fence = markdownFence(body)
+  return `${fence}${language}\n${body}\n${fence}`
+}
+
+/** Sub-second-friendly duration for exported Markdown (`240ms`, `4.2s`, `2m 05s`). */
+function exportDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0s'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  return duration(ms / 1000)
+}
+
+/**
+ * One worker's durable record as a Markdown trace block for `/export`: outcome, rounds,
+ * duration, changed files, conflicts and the recorded steps.
+ */
+function workerTraceMarkdown(record: FlareWorkerRecord): string {
+  const parts: string[] = [`**Worker trace** (${record.kind.length > 0 ? record.kind : 'worker'} · ${record.outcome})`]
+  const meta: string[] = [
+    `- Outcome: ${record.outcome}`,
+    `- Rounds: ${record.maxRounds === undefined ? String(record.rounds) : `${record.rounds} / ${record.maxRounds}`}`,
+    `- Duration: ${exportDuration(record.durationMs)}`,
+  ]
+  if (record.reason !== undefined && record.reason.length > 0) meta.push(`- Reason: ${record.reason}`)
+  const files = record.filesChanged
+  if (files !== undefined) {
+    const dropped = record.filesDropped !== undefined && record.filesDropped > 0 ? ` (+${record.filesDropped} not recorded)` : ''
+    meta.push(`- Changed files: ${files.created.length} created · ${files.modified.length} modified · ${files.deleted.length} deleted${dropped}`)
+    for (const path of files.created) meta.push(`  - created: ${inlineCodeSpan(path)}`)
+    for (const path of files.modified) meta.push(`  - modified: ${inlineCodeSpan(path)}`)
+    for (const path of files.deleted) meta.push(`  - deleted: ${inlineCodeSpan(path)}`)
+  }
+  if (record.conflicts !== undefined && record.conflicts.length > 0) {
+    meta.push(`- Conflicts: ${record.conflicts.map(conflict => inlineCodeSpan(conflict)).join(', ')}`)
+  }
+  parts.push(meta.join('\n'))
+  if (record.steps.length > 0) {
+    const lines = record.steps.map((step, index) => {
+      const lead = `${index + 1}. (round ${step.round}) `
+      if (step.kind === 'nudge') return `${lead}${step.message}`
+      const summary = step.summary !== undefined && step.summary.length > 0 ? ` — ${step.summary}` : ''
+      return `${lead}${inlineCodeSpan(step.tool)}${summary}`
+    })
+    parts.push(`**Steps:**\n\n${lines.join('\n')}`)
+    if (record.stepsDropped !== undefined && record.stepsDropped > 0) {
+      parts.push(`_${record.stepsDropped} more step${record.stepsDropped === 1 ? '' : 's'} not recorded._`)
+    }
+  }
+  return parts.join('\n\n')
+}
+
+/** A `/btw` side-question card as a Markdown section for `/export`. */
+function btwCardMarkdown(item: Extract<Item, { kind: 'btw' }>): string {
+  const parts: string[] = ['### Side question (`/btw`)']
+  parts.push(`**Question:** ${item.question}`)
+  const statusBits: string[] = [item.status]
+  if (item.durationMs !== undefined) statusBits.push(exportDuration(item.durationMs))
+  parts.push(`**Status:** ${statusBits.join(' · ')}`)
+  const output = item.output ?? ''
+  if (output.trim().length > 0) parts.push(fencedMarkdown(output))
+  return parts.join('\n\n')
 }
 
 export const flareProfile: ProfileExtension = {
@@ -189,6 +267,14 @@ export const flareProfile: ProfileExtension = {
       if (item.kind !== 'btw') return undefined
       return btwLines(item, ctx.width, folds, ctx.expanded, ctx.inTurn === true)
     },
+  },
+  exportToolDetails(call, _result, state): string | undefined {
+    const record = flareWorkerRecordFor(state.profileState, call.callId)
+    return record === undefined ? undefined : workerTraceMarkdown(record)
+  },
+  exportCustomItem(item, _state): string | undefined {
+    if (item.kind !== 'btw') return undefined
+    return btwCardMarkdown(item)
   },
   handleCommand(name, _raw, args, controller) {
     if (name === '/btw') {

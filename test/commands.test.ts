@@ -87,6 +87,17 @@ describe('slash commands', () => {
     expect(menuMatches('/di').map(command => command.name)).toContain('/diff')
     expect(shownCommands().some(command => command.name === '/diff')).toBe(true)
   })
+  it('offers /export in the Session group', () => {
+    const session = commandGroups().find(group => group.group === 'Session')
+    expect(session?.commands.map(command => command.name)).toContain('/export')
+    expect(resolveCommand('/export')?.group).toBe('Session')
+    expect(resolveCommand('/export')?.kind).toBe('local')
+    expect(resolveCommand('/export')?.about).toContain('/export [path]')
+    expect(isNativeCommand('/export')).toBe(false)
+    // `/ex` matches nothing else, so the export command is the whole menu.
+    expect(menuMatches('/ex').map(command => command.name)).toEqual(['/export'])
+    expect(shownCommands().some(command => command.name === '/export')).toBe(true)
+  })
   it('gates /preset on the preset/list capability when capabilities are known', () => {
     const withPresets = shownCommands(undefined, undefined, ['preset/list']).map(command => command.name)
     const withoutPresets = shownCommands(undefined, undefined, ['session/list']).map(command => command.name)

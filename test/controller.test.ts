@@ -436,8 +436,106 @@ describe('SessionController', () => {
     const sessionId = controller.getSnapshot().sessionId
     notify('session.event', { sessionId, event: { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 2_000, outputTokens: 40, cacheReadTokens: 98_000, totalTokens: 100_040 } } } })
     const rows = Object.fromEntries(controller.statusRows())
-    expect(rows.Context).toContain('100,000 tokens')
-    expect(rows.Tokens).toContain('in 100,000 (98% cached)')
+    expect(rows.Context).toBe('100,000 tokens')
+    expect(rows['KV cache']).toBe('fresh 2,000 · cached 98,000 · hit 98% · session hit 98% across 1 request')
+    expect(rows.Tokens).toBe('in 100,000 · out 40 · total in 100,000 (98,000 cached, 2,000 fresh) · out 40')
+  })
+
+  it('accumulates session usage once per settled request and ignores the stream usage chunk', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    expect(controller.getSnapshot().sessionUsage).toBeUndefined()
+    expect(Object.fromEntries(controller.statusRows())).toMatchObject({
+      Context: 'no request yet',
+      'KV cache': 'no cache data yet',
+      Tokens: 'no tokens reported yet',
+    })
+    // The mid-step stream chunk updates the live usage but is never a settled request.
+    notify('dsh-tui/stream', { sessionId, chunk: { type: 'usage', usage: { inputTokens: 2_000, cacheReadTokens: 98_000, outputTokens: 40 } } })
+    expect(controller.getSnapshot().usage).toEqual({ inputTokens: 2_000, cacheReadTokens: 98_000, outputTokens: 40 })
+    expect(controller.getSnapshot().sessionUsage).toBeUndefined()
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 2_000, cacheReadTokens: 98_000, outputTokens: 40 } } } })
+    expect(controller.getSnapshot().sessionUsage).toEqual({ requests: 1, freshInputTokens: 2_000, cacheReadTokens: 98_000, outputTokens: 40 })
+    // A second settled step adds to the totals; a step without usage is not counted.
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 3000, data: { message: { content: [{ type: 'text', text: 'again' }] }, usage: { inputTokens: 6_000, cacheReadTokens: 120_000, outputTokens: 900 } } } })
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 4000, data: { message: { content: [{ type: 'text', text: 'no usage here' }] } } } })
+    expect(controller.getSnapshot().sessionUsage).toEqual({ requests: 2, freshInputTokens: 8_000, cacheReadTokens: 218_000, outputTokens: 940 })
+  })
+
+  it('enhances /status with context headroom, KV-cache detail and cumulative totals', async () => {
+    const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    const { connection, notify } = fakeConnection({
+      'llm/model': (params: any) => ({
+        provider: params.provider, id: params.model, name: params.model,
+        contextWindow: 1_000_000, reasoningEfforts: [],
+      }),
+    })
+    const controller = new SessionController(connection)
+    await tick()
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 1000, data: { message: { content: [{ type: 'text', text: 'one' }] }, usage: { inputTokens: 30_000, cacheReadTokens: 90_000, outputTokens: 500 } } } })
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'two' }] }, usage: { inputTokens: 8_000, cacheReadTokens: 512_000, outputTokens: 700 } } } })
+    const rows = Object.fromEntries(controller.statusRows())
+    expect(rows.Context).toBe('520,000 / 1,000,000 (52%) · 480,000 remaining')
+    expect(rows['KV cache']).toBe('fresh 8,000 · cached 512,000 · hit 98% · session hit 94% across 2 requests')
+    expect(rows.Tokens).toBe('in 520,000 · out 700 · total in 640,000 (602,000 cached, 38,000 fresh) · out 1,200')
+  })
+
+  it('seeds session usage from a resumed log and keeps adding live requests', async () => {
+    const events = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hello there' }], source: { kind: 'user' } } },
+      { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'hi back' }] }, usage: { inputTokens: 4_000, cacheReadTokens: 96_000, outputTokens: 300 } } },
+      { type: 'assistant/message', time: 2500, data: { message: { content: [{ type: 'text', text: 'more' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 99_000, outputTokens: 200 } } },
+      { type: 'turn/end', time: 3000, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, notify } = fakeConnection({
+      'session/list': () => ({ sessions: [{ sessionId: 'old-session', cwd: '/work', createdAt: 10, title: 'Earlier work', preview: 'hello there' }], total: 1 }),
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: events.length, events }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+    })
+    const controller = new SessionController(connection)
+    await controller.resumeSession('old-session')
+    expect(controller.getSnapshot().sessionUsage).toEqual({
+      requests: 2, freshInputTokens: 5_000, cacheReadTokens: 195_000, outputTokens: 500,
+    })
+    notify('session.event', { sessionId: 'old-session', event: { type: 'assistant/message', time: 4000, data: { message: { content: [{ type: 'text', text: 'live' }] }, usage: { inputTokens: 2_000, cacheReadTokens: 198_000, outputTokens: 100 } } } })
+    expect(controller.getSnapshot().sessionUsage).toEqual({
+      requests: 3, freshInputTokens: 7_000, cacheReadTokens: 393_000, outputTokens: 600,
+    })
+  })
+
+  it('resets session usage on /new and when resuming a session without usage', async () => {
+    const { connection, notify } = fakeConnection({
+      'session/list': () => ({ sessions: [{ sessionId: 'quiet', cwd: '/work', createdAt: 10 }], total: 1 }),
+      'session/history': () => ({ sessionId: 'quiet', header: { cwd: '/work' }, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+    })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'assistant/message', time: 1000, data: { message: { content: [{ type: 'text', text: 'hi' }] }, usage: { inputTokens: 10, cacheReadTokens: 90, outputTokens: 5 } } } })
+    expect(controller.getSnapshot().sessionUsage?.requests).toBe(1)
+    await controller.newSession()
+    expect(controller.getSnapshot().sessionUsage).toBeUndefined()
+    expect(Object.fromEntries(controller.statusRows())['KV cache']).toBe('no cache data yet')
+    const freshSessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId: freshSessionId, event: { type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: 'again' }] }, usage: { inputTokens: 10, cacheReadTokens: 90, outputTokens: 5 } } } })
+    expect(controller.getSnapshot().sessionUsage?.requests).toBe(1)
+    await controller.resumeSession('quiet')
+    expect(controller.getSnapshot().sessionUsage).toBeUndefined()
+  })
+
+  it('redacts environment secrets from arbitrary text', () => {
+    const { connection } = fakeConnection()
+    const controller = new SessionController(connection)
+    // `API_KEY: 'sk-secret-12345678'` is the fake connection target's env secret.
+    const redacted = controller.redactText('token sk-secret-12345678 and Authorization: Bearer abc123')
+    expect(redacted).not.toContain('sk-secret-12345678')
+    expect(redacted).not.toContain('abc123')
+    expect(redacted).toContain('[redacted]')
   })
 
   it('asks for approval and resolves with the chosen outcome', async () => {

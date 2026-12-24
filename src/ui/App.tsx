@@ -5,6 +5,7 @@ import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../cor
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
+import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
   countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
   formatPastePill, pruneUnusedPills, segmentTextWithPills, shouldFoldPaste,
@@ -201,6 +202,7 @@ export function App({
   runShell = runLocalShell,
   editExternal = editInExternalEditor,
   loadGitDiff = readWorkingTreeDiff,
+  writeExport = writeSessionExport,
 }: {
   controller: SessionController
   targetName: string
@@ -238,6 +240,11 @@ export function App({
    * tests never spawn a `git` process.
    */
   loadGitDiff?: typeof readWorkingTreeDiff
+  /**
+   * How `/export [path]` writes the Markdown file. Defaults to the real writer; injectable
+   * so tests never write into the repository's working directory.
+   */
+  writeExport?: typeof writeSessionExport
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -1084,6 +1091,31 @@ export function App({
     switch (name) {
       case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
+      case '/export': {
+        // A transcript can quote tool output that carries an env secret: redact the finished
+        // Markdown with the controller's own env-secret pass before anything touches disk.
+        const redact = (text: string): string =>
+          typeof controller.redactText === 'function' ? controller.redactText(text) : text
+        const markdown = exportSessionMarkdown(state, { profile, redact })
+        const requested = args.trim()
+        try {
+          const result = writeExport(
+            markdown,
+            requested.length === 0 ? undefined : requested,
+            state.cwd,
+            defaultExportFilename(state),
+          )
+          if (!result.ok) {
+            controller.addNotice(`export failed: ${result.error}`, 'err')
+            break
+          }
+          showFlash(`Exported to ${result.path}`, 3)
+          controller.addNotice(`Exported to ${result.path} · ${result.bytes.toLocaleString()} bytes`, 'dim')
+        } catch (error) {
+          controller.addNotice(`export failed: ${typeError(error)}`, 'err')
+        }
+        break
+      }
       case '/diag': {
         controller.addInfo(statusInfoLines(controller.diagnosticsRows()))
         const stderr = controller.stderrTail(20)
