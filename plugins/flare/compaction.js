@@ -1,7 +1,11 @@
 /** Flare 85% context-anchor compaction backend for DSH. */
-import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
-import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction';
+import { importHostDsh } from './src/host-dsh.js';
 import { LoopGuard } from './src/loop-guard.js';
+
+const [{ BasicCompactionEngine }, { toolPairingBalancedAfter, toolPairingBalancedBefore }] = await Promise.all([
+  importHostDsh('@deepseek-ai/dsh-compaction-basic'),
+  importHostDsh('@deepseek-ai/dsh-compaction'),
+]);
 import {
   allowedToolChoice,
   buildCompactionPrompt,

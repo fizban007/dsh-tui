@@ -1,11 +1,15 @@
 /** Flare Code agent profile plugin: system prompt and scout/audit/modify workers. */
-import z from '@deepseek-ai/schemastery';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { importHostDsh } from './src/host-dsh.js';
 import {
   DEFAULT_MAIN_SYSTEM_PROMPT,
   composeSystemPrompt,
   withProgressUpdates,
 } from './src/system-prompt.js';
+
+const [{ default: z }, { defineTool }] = await Promise.all([
+  importHostDsh('@deepseek-ai/schemastery'),
+  importHostDsh('@deepseek-ai/dsh-tools'),
+]);
 import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { mergeModifyWorkspaces } from './src/merge.js';

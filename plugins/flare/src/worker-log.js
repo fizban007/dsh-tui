@@ -13,9 +13,7 @@
  * worker call itself, and a worker whose host has no session store (or whose session
  * is a test stub) simply records nothing.
  */
-import { realpathSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { importHostDsh } from './host-dsh.js';
 
 /** The plugin record type written into the parent session log. */
 export const FLARE_WORKER_RECORD_TYPE = 'plugin:flare/worker';
@@ -191,24 +189,11 @@ let cachedAppendPluginRecord;
  * module identity intact; a bare specifier import is only the fallback.
  */
 async function loadAppendPluginRecord() {
-  const entry = typeof process.argv?.[1] === 'string' && process.argv[1].length > 0
-    ? process.argv[1]
-    : undefined;
-  if (entry !== undefined) {
-    try {
-      const require = createRequire(realpathSync(entry));
-      const resolved = require.resolve(HOST_SESSION_STORE);
-      const loaded = await import(pathToFileURL(resolved).href);
-      if (typeof loaded?.appendPluginRecord === 'function') return loaded.appendPluginRecord;
-    } catch {
-      /* the host entrypoint does not resolve a session store: try the bare specifier */
-    }
-  }
   try {
-    const loaded = await import(HOST_SESSION_STORE);
+    const loaded = await importHostDsh(HOST_SESSION_STORE);
     if (typeof loaded?.appendPluginRecord === 'function') return loaded.appendPluginRecord;
   } catch {
-    /* this host has no session store (or this repo has no dsh dependency) */
+    /* this host has no session store */
   }
   return undefined;
 }

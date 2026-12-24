@@ -3,7 +3,9 @@ import grpc from '@grpc/grpc-js';
 import protoLoader from '@grpc/proto-loader';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LlmError, attributionHeaders } from '@deepseek-ai/dsh-llm';
+import { importHostDsh } from './host-dsh.js';
+
+const { LlmError, attributionHeaders } = await importHostDsh('@deepseek-ai/dsh-llm');
 
 const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'proto', 'continuations.proto');
 

@@ -1,8 +1,10 @@
 /** Host plugin for the Flare continuation-gRPC LLM provider. */
-import z from '@deepseek-ai/schemastery';
+import { importHostDsh } from './src/host-dsh.js';
 import { FlareAdapter } from './src/adapter.js';
 import { followParallelBudget } from './src/budget.js';
 import { allowUnsafe } from './src/state.js';
+
+const { default: z } = await importHostDsh('@deepseek-ai/schemastery');
 
 export const name = 'llm-flare';
 export const inject = ['llm'];

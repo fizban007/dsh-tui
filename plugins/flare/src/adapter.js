@@ -1,7 +1,9 @@
 /** DSH model adapter backed by Flare's continuation-gRPC service. */
 import { createHash, randomUUID } from 'node:crypto';
-import { BlockAssembler, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm';
+import { importHostDsh } from './host-dsh.js';
 import { FlareClient } from './client.js';
+
+const { BlockAssembler, LlmAdapter, LlmError } = await importHostDsh('@deepseek-ai/dsh-llm');
 import {
   MAIN_ALLOWED_TOOLS,
   allowedToolChoice,
