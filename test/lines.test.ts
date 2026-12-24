@@ -61,9 +61,14 @@ describe('markdown', () => {
     expect(inlineSpans('a **b** `c`')).toEqual([{ text: 'a ' }, { text: 'b', bold: true }, { text: ' ' }, { text: 'c', color: 'code' }])
     expect(inlineSpans('[docs](https://x)')[0]).toMatchObject({ text: 'docs', underline: true, color: 'accent' })
   })
-  it('renders headings, bullets and code fences', () => {
-    const lines = textOf(markdownLines('# Title\n- item one\n```\ncode line\n```', 40))
-    expect(lines).toEqual(['Title', '- item one', 'code line'])
+  it('renders headings, bullets and framed code fences', () => {
+    const rows = markdownLines('# Title\n- item one\n```\ncode line\n```', 40)
+    const lines = textOf(rows)
+    expect(lines[0]).toBe('Title')
+    expect(lines[1]).toBe('- item one')
+    expect(lines[2]?.startsWith('┌─ code ')).toBe(true)
+    expect(lines[2]?.length).toBe(40)
+    expect(lines[3]).toBe('│ code line')
   })
   it('renders GFM tables with aligned columns, bold headers and right alignment', () => {
     const table = ['| Name | Count |', '| :--- | ---: |', '| alpha | 1 |', '| beta | 22 |'].join('\n')
@@ -107,6 +112,154 @@ describe('markdown', () => {
   it('leaves piped lines without a delimiter row as ordinary text', () => {
     const lines = textOf(markdownLines('one | two\nthree | four', 60))
     expect(lines).toEqual(['one | two', 'three | four'])
+  })
+})
+
+/** Every rendered row is one screen row: no embedded newline, never wider than the terminal. */
+function expectRowsFit(rows: RenderedLine[], width: number): void {
+  for (const row of rows) {
+    const text = textOf([row])[0] ?? ''
+    expect(text.includes('\n')).toBe(false)
+    expect(cellWidth(text)).toBeLessThanOrEqual(width)
+  }
+}
+
+describe('code block framing (Wave 2)', () => {
+  it('opens with a rule header named by the fence language and rails every code row', () => {
+    const rows = markdownLines('```ts\nconst x = 1\n```', 60)
+    const lines = textOf(rows)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toBe(`┌─ ts ${'─'.repeat(60 - 6)}`)
+    // The header is pure decoration, so a copy over the block skips it entirely.
+    expect(rows[0]?.decor).toBe(60)
+    expect(rows[0]?.spans).toEqual([{ text: lines[0], color: 'rule', dim: true }])
+    expect(lines[1]).toBe('│ const x = 1')
+    expect(rows[1]?.decor).toBe(2)
+    expect(rows[1]?.spans[0]).toEqual({ text: '│ ', color: 'rule' })
+    expectRowsFit(rows, 60)
+  })
+
+  it('defaults a blank fence to `code` and colours plain code bodies', () => {
+    const plain = markdownLines('```\nplain text\n```', 30)
+    expect(textOf(plain)[0]?.startsWith('┌─ code ')).toBe(true)
+    const body = plain[1]?.spans.filter(span => span.text.includes('plain')) ?? []
+    expect(body.length).toBeGreaterThan(0)
+    expect(body.every(span => span.color === 'code')).toBe(true)
+    // A typed fence is not a plaintext block: its body keeps the terminal's default colour.
+    const typed = markdownLines('```ts\nlet a = 1\n```', 30)
+    expect(textOf(typed)[0]).toBe(`┌─ ts ${'─'.repeat(30 - 6)}`)
+    const typedBody = typed[1]?.spans.filter(span => span.text.includes('let')) ?? []
+    expect(typedBody.every(span => span.color === undefined)).toBe(true)
+    // `text` is a plaintext fence too.
+    const textFence = markdownLines('```text\nbody\n```', 30)
+    expect(textFence[1]?.spans.filter(span => span.text.includes('body')).every(span => span.color === 'code')).toBe(true)
+    expectRowsFit(plain, 30)
+    expectRowsFit(typed, 30)
+  })
+
+  it('wraps long code rows behind the rail, keeping softWrap and decor', () => {
+    const long = 'const value = someFunction(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)'
+    const rows = markdownLines(`\`\`\`ts\n${long}\n\`\`\``, 40)
+    expectRowsFit(rows, 40)
+    const body = rows.slice(1)
+    expect(body.length).toBeGreaterThan(1)
+    expect(body.every(row => row.decor === 2)).toBe(true)
+    expect(body[0]?.softWrap).toBeUndefined()
+    expect(body.slice(1).every(row => row.softWrap === true)).toBe(true)
+    expect(body.every(row => textOf([row])[0]?.startsWith('│ ') === true)).toBe(true)
+  })
+
+  it('keeps the rail on an empty line inside a fence', () => {
+    const rows = markdownLines('```\nfirst\n\nsecond\n```', 40)
+    const lines = textOf(rows)
+    expect(lines.filter(line => line === '│ ')).toHaveLength(1)
+    expect(lines).toContain('│ first')
+    expect(lines).toContain('│ second')
+    expect(rows.filter(row => row.decor === 2)).toHaveLength(3)
+    expectRowsFit(rows, 40)
+  })
+
+  it('stops the header rule at 64 cells on a wide terminal', () => {
+    const rows = markdownLines('```js\nx = 1\n```', 120)
+    expect(cellWidth(textOf(rows)[0] ?? '')).toBe(64)
+    expect(textOf(rows)[0]?.startsWith('┌─ js ')).toBe(true)
+    expectRowsFit(rows, 120)
+  })
+
+  it('falls back to plain wrapped code on a narrow terminal', () => {
+    const rows = markdownLines('```ts\nconst x = 1\n```', 12)
+    const lines = textOf(rows)
+    expect(lines.some(line => line.includes('┌─'))).toBe(false)
+    expect(lines.some(line => line.startsWith('│ '))).toBe(false)
+    expect(lines.join(' ')).toContain('const')
+    expectRowsFit(rows, 12)
+  })
+
+  it('keeps the frame out of a drag-copy of an assistant reply', () => {
+    const rows = buildLogLines(stateWith([
+      { id: 1, kind: 'assistant', text: 'before\n\n```ts\nconst x = 1\n```' },
+    ]), 60, false, p)
+    const index = rows.findIndex(row => textOf([row])[0]?.includes('│ const x = 1') === true)
+    expect(index).toBeGreaterThan(0)
+    const row = rows[index]!
+    const text = textOf([row])[0] ?? ''
+    // The branch gutter (4) and the code rail (2) are both decoration.
+    expect(row.decor).toBe(6)
+    const copied = selectionText(rows, {
+      start: { row: index, col: 0 },
+      end: { row: index, col: cellWidth(text) - 1 },
+      endBoundary: false,
+    })
+    expect(copied).toBe('const x = 1')
+  })
+})
+
+describe('narrow tables fall back to a vertical list (Wave 2)', () => {
+  // Four columns need 4 * 4 + 3 * 3 = 25 cells; these tests render below that.
+  const table = [
+    '| Name | Count | Note | Owner |',
+    '| --- | --- | --- | --- |',
+    '| alpha | 1 | first note | ada |',
+    '| beta | 22 | a fairly long note that has to wrap cleanly | bob |',
+  ].join('\n')
+
+  it('renders Header: value rows instead of raw pipes when the columns do not fit', () => {
+    const rows = markdownLines(table, 22)
+    const lines = textOf(rows)
+    expectRowsFit(rows, 22)
+    expect(lines.some(line => line.includes('|'))).toBe(false)
+    expect(lines.some(line => line.startsWith('Name: '))).toBe(true)
+    expect(lines.some(line => line.startsWith('Count: '))).toBe(true)
+    expect(lines.some(line => line.includes('first note'))).toBe(true)
+    // One dim rule separates the body rows.
+    const rules = rows.filter(row => (textOf([row])[0] ?? '').startsWith('─'))
+    expect(rules).toHaveLength(1)
+    expect(rules[0]?.spans.every(span => span.color === 'rule' && span.dim === true)).toBe(true)
+    expect(rules[0]?.decor).toBe(22)
+  })
+
+  it('labels each value in bold and hangs wrapped values off their label', () => {
+    const rows = markdownLines(table, 22)
+    const label = rows.find(row => (textOf([row])[0] ?? '').startsWith('Note: '))
+    expect(label?.spans[0]).toMatchObject({ text: 'Note: ', bold: true })
+    // The long note wraps; its continuation rows indent past the label and stay decoration.
+    const note = rows.findIndex(row => {
+      const line = textOf([row])[0] ?? ''
+      return line.startsWith('Note: ') && line.includes('fairly')
+    })
+    expect(note).toBeGreaterThan(0)
+    const continuation = rows[note + 1]
+    expect(textOf([continuation!])[0]?.startsWith('      ')).toBe(true)
+    expect(continuation?.decor).toBe(cellWidth('Note: '))
+    expect(continuation?.softWrap).toBe(true)
+  })
+
+  it('keeps the column layout when the table does fit', () => {
+    const rows = markdownLines(table, 100)
+    const lines = textOf(rows)
+    expect(lines.some(line => line.includes(' │ '))).toBe(true)
+    expect(lines.some(line => line.startsWith('Name: '))).toBe(false)
+    expectRowsFit(rows, 100)
   })
 })
 

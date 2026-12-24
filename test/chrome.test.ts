@@ -84,6 +84,41 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(text).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working… 5s · Esc abort/)
     expect(text).not.toContain('? for shortcuts')
   })
+  it('flags context pressure: dim below 80%, warn with a marker at 80%, err bold at 95%', () => {
+    const readout = (inputTokens: number, cacheReadTokens = 0): { text: string; color?: string; bold?: boolean; dim?: boolean } => {
+      const state = stateWith({
+        usage: { inputTokens, outputTokens: 0, cacheReadTokens },
+        contextWindow: 200_000,
+      })
+      const spans = footerLine(state, p, 120, { text: '? for shortcuts', flash: false }).spans
+      const span = spans.find(one => one.text.includes('context'))
+      expect(span).toBeDefined()
+      return span!
+    }
+    const calm = readout(100_000)
+    expect(calm.text).toBe('context 50% 100.0K/200.0K')
+    expect(calm.text.startsWith('⚠')).toBe(false)
+    expect(calm.color).toBeUndefined()
+    expect(calm.dim).toBe(true)
+
+    const warning = readout(160_000)
+    expect(warning.text).toBe('⚠ context 80% 160.0K/200.0K')
+    expect(warning.color).toBe('warn')
+    expect(warning.bold).not.toBe(true)
+
+    const critical = readout(190_000)
+    expect(critical.text).toBe('⚠ context 95% 190.0K/200.0K')
+    expect(critical.color).toBe('err')
+    expect(critical.bold).toBe(true)
+
+    // Cached prompt tokens count toward the window, and an overflow clamps at 100%.
+    const cached = readout(2_000, 188_000)
+    expect(cached.text).toBe('⚠ context 95% 190.0K/200.0K')
+    expect(cached.color).toBe('err')
+    const full = readout(250_000)
+    expect(full.text.startsWith('⚠ context 100% ')).toBe(true)
+    expect(full.color).toBe('err')
+  })
   it('lets a flash take the hint spot in warn colour and clips it', () => {
     const line = footerLine(stateWith(), p, 100, { text: 'Copied 12 characters', flash: true })
     expect(line.spans.some(span => span.text.includes('Copied 12 characters') && span.color === 'warn')).toBe(true)

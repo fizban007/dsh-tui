@@ -185,6 +185,10 @@ export function activityLines(
 /** flare-code's footer spinner frames (braille). */
 export const FOOTER_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 
+/** Context-window fill levels at which the footer's context readout turns warn / error. */
+export const CONTEXT_WARN_LEVEL = 0.8
+export const CONTEXT_CRITICAL_LEVEL = 0.95
+
 function flattenSpans(spans: Span[]): string {
   return spans.map(span => span.text).join('')
 }
@@ -273,7 +277,12 @@ export function footerLine(
     const window = state.contextWindow
     if (window !== undefined && window > 0) {
       const level = Math.min(1, contextTokens / window)
-      telemetry.push([{ text: `context ${Math.round(level * 100)}% ${kfmt(contextTokens)}/${kfmt(window)}` }])
+      const label = `context ${Math.round(level * 100)}% ${kfmt(contextTokens)}/${kfmt(window)}`
+      // A nearly full context window is the one thing in the telemetry worth looking at:
+      // it turns warn-coloured with a marker at 80%, and err-bold at 95%.
+      if (level >= CONTEXT_CRITICAL_LEVEL) telemetry.push([{ text: `⚠ ${label}`, color: 'err', bold: true }])
+      else if (level >= CONTEXT_WARN_LEVEL) telemetry.push([{ text: `⚠ ${label}`, color: 'warn' }])
+      else telemetry.push([{ text: label }])
     } else {
       telemetry.push([{ text: `ctx ${kfmt(contextTokens)}` }])
     }

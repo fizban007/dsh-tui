@@ -395,22 +395,97 @@ function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: st
   return out
 }
 
+/** Narrowest terminal that still fits a `┌─ lang ──` code frame with a readable arm. */
+const CODE_FRAME_MIN_WIDTH = 16
+/** The frame's rule stops here on a wide terminal instead of running the whole way across. */
+const CODE_FRAME_MAX_WIDTH = 64
+
+/**
+ * A code block's open-right frame: `┌─ lang ──────` in the rule colour, filled to the
+ * narrower of the terminal and 64 cells. The whole row is decoration (`decor` = its
+ * width), so copying a block yields the code alone.
+ */
+function codeFrameHeader(lang: string, width: number): RenderedLine[] {
+  const label = lang.trim().length > 0 ? lang.trim() : 'code'
+  const span = Math.max(4, Math.min(width, CODE_FRAME_MAX_WIDTH))
+  const head = fitText(`┌─ ${label} `, span)
+  const text = head + '─'.repeat(Math.max(0, span - cellWidth(head)))
+  return [{ spans: [{ text, color: 'rule', dim: true }], decor: cellWidth(text) }]
+}
+
+/**
+ * A table too wide for its columns rendered vertically instead of as a table: each body
+ * row becomes `Header: value` pairs, the value wrapped with a hanging indent, separated
+ * by a short rule. Every row is word-wrapped inside `width`, so nothing overflows or
+ * carries an embedded newline.
+ */
+function verticalTableLines(header: string[], bodyRows: string[][], width: number): RenderedLine[] {
+  const columns = header.length
+  const out: RenderedLine[] = []
+  const rule = '─'.repeat(Math.max(1, Math.min(width, 32)))
+  const labelCap = Math.max(4, Math.min(16, Math.floor(width / 3)))
+  bodyRows.forEach((raw, rowIndex) => {
+    if (rowIndex > 0) out.push({ spans: [{ text: rule, color: 'rule', dim: true }], decor: cellWidth(rule) })
+    for (let column = 0; column < columns; column++) {
+      const name = (header[column] ?? '').trim() || `Column ${column + 1}`
+      const label = fitText(`${name}: `, labelCap)
+      const labelWidth = cellWidth(label)
+      const valueWidth = Math.max(4, width - labelWidth)
+      const wrapped = wrapTableSpans(inlineSpans(raw[column] ?? ''), valueWidth)
+      wrapped.forEach((line, lineIndex) => {
+        if (lineIndex === 0) {
+          out.push({ spans: mergeSpans([{ text: label, bold: true }, ...line.spans]) })
+        } else {
+          // The hanging indent is decoration, so a copy over the row reads as one value.
+          out.push({
+            spans: mergeSpans([{ text: ' '.repeat(labelWidth) }, ...line.spans]),
+            decor: labelWidth,
+            softWrap: true,
+          })
+        }
+      })
+    }
+  })
+  return out
+}
+
 /** Markdown-lite to styled lines: fences, headings, quotes, "- " / "1." lists, tables, inline styles, links. */
 export function markdownLines(text: string, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   const lines = text.split('\n')
   let inFence = false
   let fenceLang = ''
+  // A wide terminal gets the framed block (`┌─ lang` / `│ code`); a narrow one keeps the
+  // plain wrapped code, where a frame would leave no room for the code itself.
+  let fenceFramed = false
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index] ?? ''
     if (/^\s*```/.test(raw) || /^\s*~~~/.test(raw)) {
-      if (!inFence) fenceLang = raw.replace(/^\s*(```|~~~)/, '').trim()
+      if (!inFence) {
+        fenceLang = raw.replace(/^\s*(```|~~~)/, '').trim()
+        fenceFramed = width >= CODE_FRAME_MIN_WIDTH
+        if (fenceFramed) out.push(...codeFrameHeader(fenceLang, width))
+      }
       inFence = !inFence
       continue
     }
     if (inFence) {
       const plainCode = ['', 'text', 'default', 'plaintext'].includes(fenceLang.toLowerCase())
-      out.push(...wrapParagraphs([{ text: raw.length === 0 ? ' ' : raw, ...(plainCode ? { color: 'code' } : {}) }], width))
+      const code: Span = { text: raw, ...(plainCode ? { color: 'code' } : {}) }
+      if (!fenceFramed) {
+        out.push(...wrapParagraphs([{ ...code, text: raw.length === 0 ? ' ' : raw }], width))
+        continue
+      }
+      // The `│ ` rail is decoration (decor 2): a drag-copy over the block yields pure code,
+      // and an empty line inside the fence still shows the rail.
+      const wrapped = raw.length === 0 ? [{ spans: [] as Span[] }] : wrapParagraphs([code], Math.max(4, width - 2))
+      for (const row of wrapped) {
+        out.push({
+          spans: mergeSpans([{ text: '│ ', color: 'rule' }, ...row.spans]),
+          decor: 2,
+          ...(row.softWrap === true ? { softWrap: true } : {}),
+        })
+      }
       continue
     }
     if (isTableRow(raw)) {
@@ -428,11 +503,11 @@ export function markdownLines(text: string, width: number): RenderedLine[] {
           next++
         }
         const rendered = markdownTableLines(header, aligns, body, width)
-        if (rendered !== undefined) {
-          out.push(...rendered)
-          index = next - 1
-          continue
-        }
+        // Too narrow for the columns: fall back to a vertical key/value list rather than
+        // spilling raw `| a | b |` rows across the transcript.
+        out.push(...(rendered ?? verticalTableLines(header, body, width)))
+        index = next - 1
+        continue
       }
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
@@ -1204,9 +1279,12 @@ function renderLogItems(
         const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
         const rest = [{ text: ' │  ', color: 'rule' }]
         markdownLines(item.text, w - 4).forEach((line, index) => {
+          const markSpans = index === 0 ? mark : rest
           out.push({
-            spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]),
-            decor: decorOf(index === 0 ? mark : rest),
+            spans: mergeSpans([...markSpans.map(span => ({ ...span })), ...line.spans]),
+            // Markdown rows carry their own decoration (a code block's `│ ` rail, a frame
+            // header); it adds to the branch gutter so a copy skips both.
+            decor: decorOf(markSpans) + (line.decor ?? 0),
             ...(line.softWrap === true ? { softWrap: true } : {}),
           })
         })
