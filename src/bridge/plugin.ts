@@ -7,12 +7,18 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { readSessionHistory } from './history.js'
+import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { listSessionsFrom } from './sessions.js'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
 const PROTOCOL_VERSION = 1
+/**
+ * Logs read whole from a persistence backend without an event count (the jsonl
+ * store): the newest `session/history` page of a resume reads the log, and every
+ * older page slices this cache instead of reading the file again.
+ */
+const historyLogCache = createHistoryLogCache()
 
 function findDshRoot(): string {
   const override = process.env.DSH_TUI_DSH_ROOT
@@ -400,8 +406,9 @@ class BridgeServer extends BaseServer {
     }
     // The paging itself lives in ./history.ts (pure, tested with a fake persistence):
     // a page is a window over the log plus the total, so a client can walk the whole
-    // session instead of taking one slice from the end.
-    return await readSessionHistory(persistence, params ?? {})
+    // session instead of taking one slice from the end. The cache keeps a log the
+    // jsonl store had to be read whole for, so a resume walk reads it once.
+    return await readSessionHistory(persistence, params ?? {}, historyLogCache)
   }
 }
 

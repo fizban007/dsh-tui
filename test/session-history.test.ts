@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readSessionHistory } from '../src/bridge/history.js'
+import { createHistoryLogCache, readSessionHistory } from '../src/bridge/history.js'
 
 interface FakeOptions {
   /**
@@ -152,6 +152,78 @@ describe('session/history paging', () => {
       expect(seqs(earlier.events)).toEqual([2, 3, 4, 5])
       expect(earlier.total).toBe(10)
     }
+  })
+
+  it('reads a stat-less log once for a whole resume walk (cached)', async () => {
+    const { persistence, state } = fakePersistence(numbered(20), { eventCount: 'missing' })
+    const cache = createHistoryLogCache()
+    // The newest page reads the log whole and keeps it.
+    const newest = await readSessionHistory(persistence, { sessionId: 'sess', limit: 5 }, cache)
+    expect(seqs(newest.events)).toEqual([15, 16, 17, 18, 19])
+    expect(newest.nextCursor).toBe(15)
+    expect(newest.total).toBe(20)
+    expect(state.reads).toEqual([[undefined, undefined]])
+    expect(cache.size).toBe(1)
+
+    // Every older page slices the cached log: no further reads, same totals.
+    const pages: number[][] = []
+    let cursor: number | null = newest.nextCursor
+    while (cursor !== null) {
+      const page = await readSessionHistory(persistence, { sessionId: 'sess', limit: 5, before: cursor }, cache)
+      pages.push(seqs(page.events))
+      expect(page.total).toBe(20)
+      cursor = page.nextCursor
+    }
+    expect(pages).toEqual([[10, 11, 12, 13, 14], [5, 6, 7, 8, 9], [0, 1, 2, 3, 4]])
+    // One full read for the entire walk, not one per page.
+    expect(state.reads).toEqual([[undefined, undefined]])
+  })
+
+  it('refreshes the cached log when the newest page is asked for again', async () => {
+    const { persistence, state, log } = fakePersistence(numbered(10), { eventCount: 'missing' })
+    const cache = createHistoryLogCache()
+    const first = await readSessionHistory(persistence, { sessionId: 'sess', limit: 4 }, cache)
+    expect(seqs(first.events)).toEqual([6, 7, 8, 9])
+    expect(state.reads).toHaveLength(1)
+
+    // The session grew: the newest page rereads and replaces the cached log.
+    log.push({ seq: 10, type: 'turn/start' }, { seq: 11, type: 'turn/start' })
+    const grown = await readSessionHistory(persistence, { sessionId: 'sess', limit: 4 }, cache)
+    expect(seqs(grown.events)).toEqual([8, 9, 10, 11])
+    expect(grown.total).toBe(12)
+    expect(state.reads).toHaveLength(2)
+
+    // The older page now walks the refreshed log, without another read.
+    const older = await readSessionHistory(persistence, { sessionId: 'sess', limit: 4, before: grown.nextCursor ?? undefined }, cache)
+    expect(seqs(older.events)).toEqual([4, 5, 6, 7])
+    expect(older.total).toBe(12)
+    expect(state.reads).toHaveLength(2)
+  })
+
+  it('bounds the cache and evicts the least recently used session', async () => {
+    const cache = createHistoryLogCache(2)
+    cache.set('a', { events: numbered(2), total: 2 })
+    cache.set('b', { events: numbered(2), total: 2 })
+    // Touching `a` makes `b` the least recently used entry.
+    expect(cache.get('a')).toBeDefined()
+    cache.set('c', { events: numbered(2), total: 2 })
+    expect(cache.size).toBe(2)
+    expect(cache.get('a')).toBeDefined()
+    expect(cache.get('c')).toBeDefined()
+    expect(cache.get('b')).toBeUndefined()
+    cache.delete('a')
+    expect(cache.size).toBe(1)
+    expect(cache.get('a')).toBeUndefined()
+  })
+
+  it('does not cache when the backend reports its event count', async () => {
+    const { persistence, state } = fakePersistence(numbered(10))
+    const cache = createHistoryLogCache()
+    const page = await readSessionHistory(persistence, { sessionId: 'sess', limit: 4 }, cache)
+    expect(seqs(page.events)).toEqual([6, 7, 8, 9])
+    // Window reads only, nothing read whole, so nothing to cache.
+    expect(state.reads).toEqual([[6, 4]])
+    expect(cache.size).toBe(0)
   })
 
   it('rejects bad parameters and always closes the handle', async () => {
