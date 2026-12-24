@@ -11,7 +11,9 @@ import { appendHistory } from '../src/state/history.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import type { ProfilePickerSpec } from '../src/profiles/types.js'
+import type { ProfileExtension, ProfilePickerSpec } from '../src/profiles/types.js'
+import { cellWidth, plain } from '../src/ui/lines.js'
+import { selectionText } from '../src/ui/selection.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
 class Capture extends Writable {
@@ -1414,6 +1416,237 @@ describe('Wave B1: every painted row is sanitized', () => {
     expect(out).toContain('click')
     expect(out).not.toContain('evil.example')
     expect(out).not.toContain('\x1b]8;;')
+  })
+})
+
+describe('Wave 1C: OSC 8 hyperlinks are painted, never stored', () => {
+  /** An item kind the core does not know: only the profile's own renderer draws it. */
+  const linkItem = { id: 7, kind: 'linky' } as unknown as SessionState['items'][number]
+
+  /** A profile that hands the painter one row carrying these structural links. */
+  function linkProfile(spans: Array<{ text: string; href?: string }>): ProfileExtension {
+    return {
+      id: 'test',
+      items: {
+        renderCustomItem: (item) => ((item as { kind: string }).kind === 'linky'
+          ? [{ spans }]
+          : undefined),
+      },
+    }
+  }
+
+  async function paint(spans: Array<{ text: string; href?: string }>, enableHyperlinks?: boolean): Promise<string> {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }, linkItem], {
+      status: 'idle', inFlight: false, profileExtension: linkProfile(spans),
+    }))
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: true,
+      ...(enableHyperlinks === undefined ? {} : { enableHyperlinks }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    app.unmount()
+    await tick()
+    return stdout.text()
+  }
+
+  it('wraps a validated href in OSC 8 when links are enabled and paints the bare text when they are not', async () => {
+    const spans = [{ text: 'click me', href: 'https://example.com/doc' }]
+    const enabled = await paint(spans, true)
+    expect(enabled).toContain('\x1b]8;;https://example.com/doc\x07click me\x1b]8;;\x07')
+    // Off (or unrecognised terminal): the label is painted, the link bytes are not.
+    const disabled = await paint(spans, false)
+    expect(disabled).toContain('click me')
+    expect(disabled).not.toContain('\x1b]8;;')
+    expect(disabled).not.toContain('example.com/doc')
+  })
+
+  it('refuses an unsafe href and still scrubs escape bytes that a span text carried', async () => {
+    const out = await paint([
+      { text: 'bad', href: 'javascript:alert(1)' },
+      { text: '\x1b]8;;https://evil.example\x07scrub\x1b]8;;\x07', href: 'https://ok.example/x' },
+    ], true)
+    // Only http(s)/file targets may become a link; an untrusted sequence inside the text is
+    // stripped by the sanitizer and can never smuggle its own OSC 8 past the gate.
+    expect(out).not.toContain('javascript:')
+    expect(out).not.toContain('evil.example')
+    expect(out).toContain('\x1b]8;;https://ok.example/x\x07scrub\x1b]8;;\x07')
+  })
+
+  it('keeps plain() and drag-copy selectionText free of OSC 8 bytes', async () => {
+    const rows = [{ spans: [{ text: 'click me', href: 'https://example.com/doc' }] }]
+    expect(plain(rows[0]!.spans)).toBe('click me')
+    const copied = selectionText(rows, {
+      start: { row: 0, col: 0 }, end: { row: 0, col: 8 }, endBoundary: false,
+    })
+    expect(copied).toBe('click me')
+    expect(copied).not.toContain('\x1b')
+    expect(plain(rows[0]!.spans)).not.toContain('\x1b')
+    // Even with links painted, the row's own spans still carry no escape bytes.
+    const painted = await paint([{ text: 'click me', href: 'https://example.com/doc' }], true)
+    expect(painted).toContain('\x1b]8;;')
+    expect(plain(rows[0]!.spans)).toBe('click me')
+  })
+})
+
+describe('Wave 1C: approval modal previews', () => {
+  const approval = (toolName: string, callId: string, reason?: string): NonNullable<SessionState['pendingApproval']> => ({
+    id: 'a1', callId, toolName,
+    ...(reason === undefined ? {} : { reason }),
+    resolve: () => {},
+  })
+
+  /** The rows the terminal actually showed, with escape sequences stripped. */
+  function visibleRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+      .filter(row => row.length > 0)
+  }
+
+  function mountApproval(
+    state: SessionState,
+    options: { fullscreen?: boolean; columns?: number; rows?: number; profile?: ProfileExtension } = {},
+  ): { app: ReturnType<typeof render>; stdout: Capture } {
+    const { controller } = fakeController(state)
+    if (options.profile !== undefined) (controller as unknown as { profile?: unknown }).profile = options.profile
+    const stdout = new Capture()
+    stdout.columns = options.columns ?? 100
+    stdout.rows = options.rows ?? 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: options.fullscreen === true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdout }
+  }
+
+  it('shows the command of a core bash approval above the choices', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'clean up' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command: 'rm -rf build dist' }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'needs your approval') })
+    const { app, stdout } = mountApproval(state)
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Allow bash?')
+    expect(frame).toContain(' │ $ rm -rf build dist')
+    expect(frame).toContain('Allow once')
+    expect(frame).toContain('Reject')
+    // The preview is a preview: the command is still in the transcript's tool call, not
+    // duplicated into the modal's subtitle line.
+    const rows = visibleRows(frame)
+    const previewRow = rows.findIndex(row => row.includes('$ rm -rf build dist'))
+    const allowRow = rows.findIndex(row => row.includes('Allow once'))
+    expect(previewRow).toBeGreaterThan(-1)
+    expect(allowRow).toBeGreaterThan(previewRow)
+  })
+
+  it('shows a file path preview for a file tool approval', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'edit the file' },
+      { id: 2, kind: 'tool-call', callId: 'c2', name: 'write', args: JSON.stringify({ path: 'src/ui/App.tsx' }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('write', 'c2') })
+    const { app, stdout } = mountApproval(state)
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Allow write?')
+    expect(frame).toContain(' │ write: src/ui/App.tsx')
+  })
+
+  it('prefers a profile-supplied preview over the core command lookup', async () => {
+    const profile: ProfileExtension = {
+      id: 'flare',
+      approval: {
+        customizeApproval: () => ({
+          title: 'flare worker shell command',
+          subtitle: 'SystemOne safety score 0.38 is below automatic threshold 0.85',
+          preview: [[{ text: '$ ', color: 'shell', bold: true }, { text: 'pnpm test', color: 'code' }]],
+        }),
+      },
+    }
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'clean up' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'flare_shell', args: JSON.stringify({ command: 'ls' }), startedAt: 0 },
+    ], {
+      status: 'idle', inFlight: false, profileExtension: profile,
+      pendingApproval: approval('flare_shell', 'c1', 'score 0.38 · command: ls'),
+    })
+    const { app, stdout } = mountApproval(state, { profile })
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    // The profile's title, verdict subtitle and command preview are used as given.
+    expect(frame).toContain('Allow flare worker shell command?')
+    expect(frame).toContain('SystemOne safety score 0.38 is below automatic threshold 0.85')
+    expect(frame).toContain(' │ $ pnpm test')
+    // The core's own read of the tool call (its `command: ls`) never replaces the profile's.
+    expect(frame).not.toContain(' │ $ ls')
+  })
+
+  it('shows no preview row when the approval has no matching tool call', async () => {
+    const state = baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('bash', 'missing'),
+    })
+    const { app, stdout } = mountApproval(state)
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Allow bash?')
+    expect(frame).not.toContain(' │ $ ')
+    expect(frame).toContain('Allow once')
+  })
+
+  it('clamps a giant command and keeps the choices on a narrow, short terminal', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'clean' },
+      {
+        id: 2, kind: 'tool-call', callId: 'c1', name: 'bash',
+        args: JSON.stringify({ command: `rm -rf ${'build/'.repeat(40)}` }), startedAt: 0,
+      },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'the model wants to run a command') })
+    const columns = 40
+    const rows = 14
+    const { app, stdout } = mountApproval(state, { fullscreen: true, columns, rows })
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = visibleRows(stdout.frames().at(-1) ?? '')
+    // The fullscreen 1-row invariant: every painted row is one screen row, inside the width.
+    for (const row of frame) {
+      expect(row).not.toContain('\n')
+      expect(cellWidth(row), `row is wider than ${columns}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(columns)
+    }
+    expect(frame.length).toBeLessThanOrEqual(rows)
+    // The preview sits between the modal title and its choices, cut with a marker so a
+    // giant command can never push Allow once / Reject off a small terminal.
+    const title = frame.findIndex(row => row.includes('Allow bash?'))
+    const choices = frame.findIndex(row => row.includes('Allow once'))
+    expect(title, `modal title missing: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    expect(choices).toBeGreaterThan(title)
+    const preview = frame.slice(title + 1, choices).filter(row => row.startsWith(' │ '))
+    expect(preview.length, `preview rows: ${JSON.stringify(preview)}`).toBeGreaterThan(0)
+    expect(preview.length).toBeLessThanOrEqual(4)
+    expect(preview.at(-1)?.endsWith('…'), `last preview row: ${JSON.stringify(preview.at(-1))}`).toBe(true)
+    expect(frame.some(row => row.includes('Reject'))).toBe(true)
   })
 })
 

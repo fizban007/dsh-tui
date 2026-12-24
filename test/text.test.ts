@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cellWidth, fitText, graphemeWidth, plain, sanitizeRow, sanitizeRowCached, sanitizeTerminalText,
-  stripTerminalControls, wrapParagraphs, wrapSpans,
+  cellWidth, fitText, formatOsc8, graphemeWidth, hyperlinksSupported, mergeSpans, plain, safeHref, sanitizeRow,
+  sanitizeRowCached, sanitizeTerminalText, stripTerminalControls, wrapParagraphs, wrapSpans,
 } from '../src/ui/text.js'
 
 /**
@@ -263,5 +263,111 @@ describe('sanitizeRow fast path and per-row cache', () => {
     expect(plain(narrower.spans)).toBe('xxxx')
     // And the width it was last cached at now hits.
     expect(sanitizeRowCached(row, 4)).toBe(narrower)
+  })
+})
+
+describe('hyperlinks: structural targets emitted only at paint time (Wave 1C)', () => {
+  it('safeHref accepts trimmed http, https and file URLs only', () => {
+    expect(safeHref('https://example.com/path?q=1#frag')).toBe('https://example.com/path?q=1#frag')
+    expect(safeHref('  http://127.0.0.1:8001/  ')).toBe('http://127.0.0.1:8001/')
+    expect(safeHref('file:///home/user/src/app.ts')).toBe('file:///home/user/src/app.ts')
+    // Anything the terminal would open blindly, or that is not a URL at all, is dropped.
+    expect(safeHref('javascript:alert(1)')).toBeUndefined()
+    expect(safeHref('data:text/html,<script>')).toBeUndefined()
+    expect(safeHref('ftp://example.com/file')).toBeUndefined()
+    expect(safeHref('/relative/path.ts')).toBeUndefined()
+    expect(safeHref('example.com')).toBeUndefined()
+    expect(safeHref('')).toBeUndefined()
+    expect(safeHref('   ')).toBeUndefined()
+    expect(safeHref(undefined)).toBeUndefined()
+  })
+
+  it('safeHref rejects control bytes and embedded whitespace', () => {
+    // An OSC 8 target is written verbatim: an ESC/BEL inside it would end the sequence
+    // early and leave the rest of the URL as live terminal input.
+    expect(safeHref('https://example.com/\x1b]8;;evil\x07')).toBeUndefined()
+    expect(safeHref('https://example.com/\x07')).toBeUndefined()
+    expect(safeHref('https://example.com/a\nb')).toBeUndefined()
+    expect(safeHref('https://example.com/a b')).toBeUndefined()
+    expect(safeHref('https://example.com/\u009bmatch')).toBeUndefined()
+  })
+
+  it('formatOsc8 wraps text in a BEL-terminated OSC 8 pair', () => {
+    expect(formatOsc8('docs', 'https://example.com/docs')).toBe('\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07')
+  })
+
+  it('hyperlinksSupported honours the env override above every heuristic', () => {
+    expect(hyperlinksSupported({ DSH_TUI_HYPERLINKS: '0', TERM_PROGRAM: 'ghostty' }, true)).toBe(false)
+    expect(hyperlinksSupported({ DSH_TUI_HYPERLINKS: '1', TERM: 'dumb' }, false)).toBe(true)
+  })
+
+  it('hyperlinksSupported gates on TTY, TERM and Apple Terminal', () => {
+    expect(hyperlinksSupported({ TERM_PROGRAM: 'ghostty' }, false)).toBe(false)
+    expect(hyperlinksSupported({ TERM: 'dumb', TERM_PROGRAM: 'ghostty' }, true)).toBe(false)
+    expect(hyperlinksSupported({ TERM_PROGRAM: 'Apple_Terminal', COLORTERM: 'truecolor' }, true)).toBe(false)
+  })
+
+  it('hyperlinksSupported recognizes the OSC 8 terminals and env markers', () => {
+    for (const program of ['ghostty', 'kitty', 'WezTerm', 'iTerm.app', 'vscode', 'Orca', 'alacritty', 'rio', 'hyper', 'tabby', 'foot', 'konsole']) {
+      expect(hyperlinksSupported({ TERM_PROGRAM: program }, true), program).toBe(true)
+    }
+    expect(hyperlinksSupported({ WT_SESSION: 'abc' }, true)).toBe(true)
+    expect(hyperlinksSupported({ KITTY_WINDOW_ID: '1' }, true)).toBe(true)
+    expect(hyperlinksSupported({ GHOSTTY_RESOURCES_DIR: '/x' }, true)).toBe(true)
+    expect(hyperlinksSupported({ WEZTERM_EXECUTABLE: '/x' }, true)).toBe(true)
+    expect(hyperlinksSupported({ VTE_VERSION: '5000' }, true)).toBe(true)
+    expect(hyperlinksSupported({ VTE_VERSION: '6200' }, true)).toBe(true)
+    expect(hyperlinksSupported({ COLORTERM: 'truecolor' }, true)).toBe(true)
+    expect(hyperlinksSupported({ COLORTERM: '24bit' }, true)).toBe(true)
+    // An older VTE or a bare xterm has no link support: plain text only.
+    expect(hyperlinksSupported({ VTE_VERSION: '4900' }, true)).toBe(false)
+    expect(hyperlinksSupported({ TERM: 'xterm-256color' }, true)).toBe(false)
+  })
+
+  it('sanitizeRow keeps a safe href on both the fast path and the slow path', () => {
+    const clean = { spans: [{ text: 'docs', href: 'https://example.com/docs', underline: true }] }
+    expect(sanitizeRow(clean, 40)).toBe(clean)
+    expect(sanitizeRow(clean, 40).spans[0]?.href).toBe('https://example.com/docs')
+    // A row that has to be rebuilt (a tab, say) carries the validated target along.
+    const slow = sanitizeRow({ spans: [{ text: 'a\tb', href: 'https://example.com' }] }, 40)
+    expect(plain(slow.spans)).toBe('a  b')
+    expect(slow.spans.every(span => span.href === 'https://example.com')).toBe(true)
+    // The paint layer still finds it through merge and wrap.
+    const wrapped = wrapParagraphs([{ text: 'one two three four', href: 'https://example.com' }], 8)
+    expect(wrapped.length).toBeGreaterThan(1)
+    expect(wrapped.every(row => row.spans.every(span => span.href === 'https://example.com'))).toBe(true)
+  })
+
+  it('sanitizeRow drops an unsafe href even when the text alone would take the fast path', () => {
+    const plainAscii = { spans: [{ text: 'click', href: 'javascript:alert(1)' }] }
+    const result = sanitizeRow(plainAscii, 40)
+    // Not the fast-path identity: the href had to be removed.
+    expect(result).not.toBe(plainAscii)
+    expect(plain(result.spans)).toBe('click')
+    expect('href' in (result.spans[0] ?? {})).toBe(false)
+    // Control bytes in a target are dropped the same way, while the text survives.
+    const smuggled = { spans: [{ text: 'x', href: 'https://example.com/\x07evil' }] }
+    const cleaned = sanitizeRow(smuggled, 40)
+    expect(plain(cleaned.spans)).toBe('x')
+    expect(cleaned.spans.every(span => span.href === undefined)).toBe(true)
+  })
+
+  it('mergeSpans keeps spans with different targets apart and joins matching ones', () => {
+    const merged = mergeSpans([
+      { text: 'a', href: 'https://one.example/' },
+      { text: 'b', href: 'https://two.example/' },
+      { text: 'c', href: 'https://two.example/' },
+    ])
+    expect(merged.map(span => span.text)).toEqual(['a', 'bc'])
+    expect(merged.map(span => span.href)).toEqual(['https://one.example/', 'https://two.example/'])
+  })
+
+  it('plain() and wrapped rows never contain OSC 8 bytes', () => {
+    const row = { spans: [{ text: 'docs', href: 'https://example.com/docs' }] }
+    const gated = sanitizeRow(row, 40)
+    expect(plain(gated.spans)).toBe('docs')
+    expect(plain(gated.spans)).not.toContain('\x1b')
+    const rows = wrapSpans([{ text: 'docs', href: 'https://example.com/docs' }], 40)
+    expect(plain(rows[0]?.spans ?? [])).toBe('docs')
   })
 })

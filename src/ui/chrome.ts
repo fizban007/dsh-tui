@@ -6,7 +6,7 @@ import {
   type RenderedLine, type Span,
 } from './text.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
-import type { Item, SessionState } from '../core/session.js'
+import type { Item, PendingApproval, SessionState } from '../core/session.js'
 import type { ProfileExtension } from '../profiles/types.js'
 
 /**
@@ -599,6 +599,12 @@ export interface Picker {
   allowTyped?: boolean
   /** A profile's picker (`action === 'profile'`): called with the chosen row's value. */
   onSelect?: (value: string) => void | Promise<void>
+  /**
+   * Prominent content drawn between the subtitle and the rows — an approval's command
+   * or file path. Each entry is one logical line; it is wrapped to the picker body and
+   * capped at {@link PREVIEW_MAX_ROWS} rows so it can never push the choices off screen.
+   */
+  preview?: Span[][]
 }
 
 export function effectiveRows(picker: Picker): PickerRow[] {
@@ -644,9 +650,79 @@ function wrapWords(text: string, width: number): string[] {
   return lines
 }
 
+/** Rows an approval preview may occupy: a giant shell command never hides the choices. */
+export const PREVIEW_MAX_ROWS = 4
+
 /**
- * The picker body: title, subtitle, rows with the selected one on the band, "N of M" and
- * the key hint. `maxRows` is the vertical budget the rows may use (the caller takes it
+ * The preview as rendered rows: each logical line wrapped to the picker body and drawn
+ * behind a ` │ ` rail (three cells of decoration, like a code block). A preview longer
+ * than {@link PREVIEW_MAX_ROWS} rows is cut at the cap and its last row marked `…`.
+ */
+function previewRows(preview: readonly Span[][], width: number): RenderedLine[] {
+  const body = Math.max(width - 4, 8)
+  const rows: Span[][] = []
+  for (const line of preview) {
+    if (line.length === 0) { rows.push([]); continue }
+    for (const wrapped of wrapParagraphs([...line], body)) rows.push(wrapped.spans)
+  }
+  const capped = rows.length > PREVIEW_MAX_ROWS
+  const shown = rows.slice(0, PREVIEW_MAX_ROWS)
+  if (capped) {
+    // Reserve the last cell for the cut marker, so a full row never hides it.
+    const kept = clampRow(shown[PREVIEW_MAX_ROWS - 1] ?? [], Math.max(body - 1, 4))
+    const keptText = plain(kept)
+    shown[PREVIEW_MAX_ROWS - 1] = keptText.endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
+  }
+  return shown.map(spans => ({
+    spans: mergeSpans([{ text: ' │ ', color: 'rule' }, ...spans]),
+    decor: 3,
+  }))
+}
+
+/** How many rows a picker preview will occupy at `width` (0 when there is none). */
+export function previewRowCount(preview: readonly Span[][] | undefined, width: number): number {
+  if (preview === undefined || preview.length === 0) return 0
+  return previewRows(preview, width).length
+}
+
+/**
+ * A core, profile-agnostic preview for the approval modal: the command a shell call would
+ * run, or the file path a file tool would touch. Read from the `tool-call` item carrying
+ * the same `callId` — and only when its tool name matches too, so a worker tool call (say
+ * `modify`) can never stand in for an approval of an action inside it.
+ */
+export function approvalPreview(
+  approval: Pick<PendingApproval, 'toolName' | 'callId'>,
+  items: readonly Item[],
+): Span[][] | undefined {
+  const callId = approval.callId
+  if (callId === undefined || callId.length === 0) return undefined
+  const call = items.find(
+    (item): item is Extract<Item, { kind: 'tool-call' }> =>
+      item.kind === 'tool-call' && item.callId === callId && item.name === approval.toolName,
+  )
+  if (call === undefined) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(call.args)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const args = parsed as Record<string, unknown>
+  if (typeof args.command === 'string' && args.command.trim().length > 0) {
+    return [[{ text: '$ ', color: 'shell', bold: true }, { text: args.command, color: 'code' }]]
+  }
+  const path = typeof args.file_path === 'string' && args.file_path.length > 0
+    ? args.file_path
+    : (typeof args.path === 'string' && args.path.length > 0 ? args.path : undefined)
+  if (path === undefined) return undefined
+  return [[{ text: `${approval.toolName}: `, color: 'warn' }, { text: path, color: 'code' }]]
+}
+
+/**
+ * The picker body: title, subtitle, an optional prominent preview, rows with the selected
+ * one on the band, "N of M" and the key hint. `maxRows` is the vertical budget the rows may use (the caller takes it
  * from the terminal's height); the window is computed from each row's real height, so
  * a stacked description or a short terminal can never push the selected row off screen.
  */
@@ -671,6 +747,9 @@ export function pickerLines(
     for (const line of picker.subtitle.split('\n')) {
       for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) push({ spans: [{ text: ` ${wrapped}`, dim: true }], decor: 1 })
     }
+  }
+  if (picker.preview !== undefined && picker.preview.length > 0) {
+    for (const line of previewRows(picker.preview, width)) push(line)
   }
   push({ spans: [] })
   if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })

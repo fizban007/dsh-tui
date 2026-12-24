@@ -20,6 +20,13 @@ export interface Span {
   underline?: boolean
   inverse?: boolean
   strikethrough?: boolean
+  /**
+   * A hyperlink target carried **structurally**: the text is never rewritten with OSC 8
+   * bytes here. `sanitizeRow` validates it through {@link safeHref} (dropping anything
+   * unsafe) and the paint layer wraps the span in `formatOsc8` only when the terminal
+   * supports links — so `plain()` and copied text stay escape-free.
+   */
+  href?: string
 }
 
 export type ClickTarget =
@@ -100,6 +107,73 @@ export function stripTerminalControls(text: string): string {
 export function sanitizeTerminalText(text: string): string {
   const stripped = stripTerminalControls(text)
   return stripped.includes('\t') ? stripped.replace(/\t/g, '  ') : stripped
+}
+
+// ---- hyperlinks (structural targets, emitted only at paint time) --------------------------------------------------- //
+//
+// OSC 8 writes its target URL verbatim between `\x1b]8;;` and BEL, so a target that could
+// carry an escape byte or a scheme the terminal would open blindly (javascript:, data:, a
+// relative path) is never allowed near the terminal. Spans carry the target as data; the
+// paint layer emits the sequence, after every sanitization pass has run.
+
+/** Schemes a hyperlink may target: the web and local files. */
+const SAFE_HREF_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'file:'])
+/** Any control byte: an OSC 8 payload must never smuggle one into the escape stream. */
+const HREF_CONTROL = /[\x00-\x1f\x7f-\x9f]/
+/** Any whitespace: an href is a single token, never a phrase. */
+const HREF_WHITESPACE = /\s/
+
+/**
+ * Validate a hyperlink target. Returns the trimmed URL only when it has no control
+ * characters, no whitespace, parses as a URL, and uses `http:`, `https:` or `file:`;
+ * anything else is `undefined`, so the span simply paints as plain text.
+ */
+export function safeHref(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (HREF_CONTROL.test(trimmed) || HREF_WHITESPACE.test(trimmed)) return undefined
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  return SAFE_HREF_PROTOCOLS.has(url.protocol) ? trimmed : undefined
+}
+
+/** Terminal programs known to open OSC 8 hyperlinks (lowercased `TERM_PROGRAM` values). */
+const OSC8_TERM_PROGRAMS: ReadonlySet<string> = new Set([
+  'ghostty', 'kitty', 'wezterm', 'iterm.app', 'vscode', 'orca', 'alacritty', 'rio', 'hyper', 'tabby', 'foot', 'konsole',
+])
+
+/**
+ * Whether the terminal should be sent OSC 8 hyperlinks at all. `DSH_TUI_HYPERLINKS=0|1`
+ * overrides every heuristic; otherwise a non-TTY, a dumb terminal and Apple's Terminal
+ * (which renders OSC 8 as garbage) are out, and the known OSC 8 emulators plus the
+ * conventional env markers (`WT_SESSION`, modern VTE, kitty/ghostty/wezterm, truecolor
+ * `COLORTERM`) are in. Anything unrecognized stays plain text.
+ */
+export function hyperlinksSupported(env: NodeJS.ProcessEnv = process.env, isTTY: boolean = process.stdout.isTTY === true): boolean {
+  if (env.DSH_TUI_HYPERLINKS === '0') return false
+  if (env.DSH_TUI_HYPERLINKS === '1') return true
+  if (!isTTY || env.TERM === 'dumb') return false
+  const program = (env.TERM_PROGRAM ?? '').trim().toLowerCase()
+  if (program === 'apple_terminal') return false
+  if (OSC8_TERM_PROGRAMS.has(program)) return true
+  const vte = Number.parseInt(env.VTE_VERSION ?? '', 10)
+  if (!Number.isNaN(vte) && vte >= 5000) return true
+  if ((env.WT_SESSION ?? '').length > 0) return true
+  if ((env.KITTY_WINDOW_ID ?? '').length > 0) return true
+  if ((env.GHOSTTY_RESOURCES_DIR ?? '').length > 0) return true
+  if ((env.WEZTERM_EXECUTABLE ?? '').length > 0) return true
+  const colorterm = (env.COLORTERM ?? '').trim().toLowerCase()
+  return colorterm === 'truecolor' || colorterm === '24bit'
+}
+
+/** Wrap text in an OSC 8 hyperlink pair (BEL-terminated). Call only after sanitization. */
+export function formatOsc8(text: string, href: string): string {
+  return `\x1b]8;;${href}\x07${text}\x1b]8;;\x07`
 }
 
 // ---- text measurement (terminal cells; grapheme clusters, matching Ink's string-width) --------------------------- //
@@ -238,6 +312,9 @@ export function padText(text: string, width: number): string {
 function sameStyle(a: Span, b: Span): boolean {
   return a.color === b.color && a.bg === b.bg && a.bold === b.bold && a.dim === b.dim && a.italic === b.italic
     && a.underline === b.underline && a.inverse === b.inverse && a.strikethrough === b.strikethrough
+    // Two spans with different targets are not one link: merging them would silently
+    // re-point the first span's text at the second's URL.
+    && a.href === b.href
 }
 
 export function mergeSpans(spans: Span[]): Span[] {
@@ -365,7 +442,22 @@ export function sanitizeRow(row: RenderedLine, width: number): RenderedLine {
         used += cw
       }
     }
-    if (kept.length > 0) spans.push({ ...span, text: kept })
+    if (kept.length > 0) {
+      // The href is re-validated here, at the last gate before Ink: a span built in code
+      // (a profile, a renderer, a future markdown feature) can never smuggle a target the
+      // terminal would open blindly — an unsafe one is dropped and the text stays plain.
+      if (span.href === undefined) {
+        spans.push({ ...span, text: kept })
+      } else {
+        const href = safeHref(span.href)
+        if (href === undefined) {
+          const { href: _dropped, ...rest } = span
+          spans.push({ ...rest, text: kept })
+        } else {
+          spans.push({ ...span, text: kept, href })
+        }
+      }
+    }
     if (truncated) break
   }
   const merged = mergeSpans(spans)
@@ -386,6 +478,9 @@ function rowNeedsNoSanitizing(row: RenderedLine, limit: number): boolean {
   let used = 0
   for (const span of row.spans) {
     if (span.text.length === 0 || !PRINTABLE_ASCII.test(span.text)) return false
+    // A link target must be validated (or dropped) by the slow path: an unsafe href can
+    // never take the fast path just because its text happens to be clean ASCII.
+    if (span.href !== undefined && safeHref(span.href) !== span.href) return false
     used += span.text.length
     if (used > limit) return false
   }

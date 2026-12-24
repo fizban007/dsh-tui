@@ -7,7 +7,7 @@
  * `resolveProfile()` and calls these hooks.
  */
 import type { SessionState } from '../../core/session.js'
-import { duration } from '../../ui/text.js'
+import { duration, type Span } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
 import { runServersCommand } from './servers.js'
@@ -34,6 +34,57 @@ const FLARE_APPROVAL_TITLES: Record<string, string> = {
 
 function flareApprovalTitle(toolName: string): string | undefined {
   return FLARE_APPROVAL_TITLES[toolName]
+}
+
+/**
+ * Split a Flare approval's reason into the safety verdict (the modal's subtitle) and a
+ * prominent preview of the action itself.
+ *
+ * `plugins/flare/src/safety.js` sends `${verdict} · ${describeAction(action)}`, where the
+ * action reads `command: <cmd> (cwd <dir>)` for a shell command or `<op>: <path>` for a
+ * file operation. The separator is searched for at a point where what follows looks like
+ * one of those, so a ` · ` inside the command itself never splits in the wrong place.
+ * Anything that does not match leaves the reason as the subtitle alone.
+ */
+function flareApprovalPreview(
+  toolName: string,
+  reason: string | undefined,
+): { subtitle?: string; preview?: Span[][] } {
+  if (typeof reason !== 'string' || reason.length === 0) return {}
+  const separator = ' · '
+  let at = -1
+  for (let index = reason.indexOf(separator); index >= 0; index = reason.indexOf(separator, index + 1)) {
+    const action = reason.slice(index + separator.length).trim()
+    if (/^command:\s/.test(action) || /^[A-Za-z][\w-]*:\s/.test(action)) { at = index; break }
+  }
+  if (at <= 0) return {}
+  const verdict = reason.slice(0, at).trim()
+  const action = reason.slice(at + separator.length).trim()
+  if (verdict.length === 0 || action.length === 0) return {}
+  if (toolName === 'flare_shell') {
+    const shell = /^command:\s*([\s\S]*)$/.exec(action)
+    if (shell === null) return {}
+    let command = (shell[1] ?? '').trim()
+    let cwd: string | undefined
+    const withCwd = /\s+\(cwd\s+([^()]+)\)$/.exec(command)
+    if (withCwd !== null) {
+      command = command.slice(0, withCwd.index).trimEnd()
+      cwd = withCwd[1]?.trim()
+    }
+    if (command.length === 0) return {}
+    const preview: Span[][] = [[{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }]]
+    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${cwd}`, dim: true }])
+    return { subtitle: verdict, preview }
+  }
+  const file = /^([A-Za-z][\w-]*):\s*([\s\S]+)$/.exec(action)
+  if (file === null) return {}
+  const op = file[1] ?? 'access'
+  const path = (file[2] ?? '').trim()
+  if (path.length === 0) return {}
+  return {
+    subtitle: verdict,
+    preview: [[{ text: `${op}: `, color: 'warn', bold: true }, { text: path, color: 'code' }]],
+  }
 }
 
 export const flareProfile: ProfileExtension = {
@@ -82,8 +133,11 @@ export const flareProfile: ProfileExtension = {
     customizeApproval(approval, state): ApprovalCustomization | undefined {
       const title = flareApprovalTitle(approval.toolName)
       if (title === undefined) return undefined
+      const split = flareApprovalPreview(approval.toolName, approval.reason)
       return {
         title,
+        ...(split.subtitle === undefined ? {} : { subtitle: split.subtitle }),
+        ...(split.preview === undefined ? {} : { preview: split.preview }),
         ...(state.bridgeMethods.includes('flare/allow-session')
           ? { extraChoices: [{ label: 'Allow for session', value: 'allowed-session' }] }
           : {}),

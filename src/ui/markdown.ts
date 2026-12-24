@@ -16,10 +16,13 @@
  * (GFM requires escaping pipes inside code spans, models rarely do, and a pipe inside
  * `` `x | y` `` must stay in its cell).
  */
+import { existsSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
 import { highlightCodeBlock } from './highlight.js'
 import {
-  cellWidth, fitText, mergeSpans, plain, stripTerminalControls, wrapParagraphs, type RenderedLine, type Span,
+  cellWidth, fitText, mergeSpans, plain, safeHref, stripTerminalControls, wrapParagraphs, type RenderedLine, type Span,
 } from './text.js'
 
 // ---- marked: one configured instance, plus the CJK-adjacent strong emphasis fix ------------- //
@@ -160,6 +163,48 @@ function decodeEntities(text: string): string {
   })
 }
 
+// ---- clickable file references ---------------------------------------------------------------- //
+
+/**
+ * A workspace file reference a model (or a tool) wrote, as a `file://` hyperlink target:
+ * `src/ui/App.tsx`, `src/ui/App.tsx:42`, `src/ui/App.tsx:42:10` or an absolute path. Strict on
+ * purpose — it needs a path separator, a file extension and no whitespace, control or colon
+ * characters — so prose words, URLs and `node:fs`-style specifiers never become links.
+ *
+ * The target is the plain `pathToFileURL(path).href`: the `:line` suffix is dropped, because
+ * terminal openers (Ghostty, WezTerm, VS Code, Orca and Linux `xdg-open` alike) open a
+ * `file://` URL with a `#L` fragment inconsistently, while the bare URL always lands on the file.
+ *
+ * Relative references resolve against `cwd` (the session's working directory) and are only
+ * linked when the file actually exists, so a stale path from an old turn stays plain text.
+ */
+export function resolveFileHref(token: string, cwd: string | undefined): string | undefined {
+  const raw = String(token ?? '').trim()
+  if (raw.length === 0) return undefined
+  // Whitespace and control bytes can never be part of a terminal hyperlink target.
+  if (/[\s\x00-\x1f\x7f-\x9f]/.test(raw)) return undefined
+  // `:42` / `:42:10` is an editor position, not part of the path (the hyperlink opens the file).
+  const pathPart = raw.replace(/(?::\d+){1,2}$/, '')
+  if (pathPart.length === 0) return undefined
+  // A scheme (`https://…`, `file://…`) is a URL of its own, not a workspace path; a stray colon
+  // anywhere else is not something a POSIX path in a transcript carries.
+  if (pathPart.includes(':') || pathPart.includes('\\')) return undefined
+  if (!pathPart.includes('/') || pathPart.endsWith('/')) return undefined
+  const base = pathPart.slice(pathPart.lastIndexOf('/') + 1)
+  // An extension is what separates a file (`App.tsx`, `notes.md`) from a directory or a word.
+  if (!/\.[A-Za-z][A-Za-z0-9]*$/.test(base)) return undefined
+  if (/^\.+$/.test(base)) return undefined
+  const absolute = isAbsolute(pathPart)
+  if (!absolute && (cwd === undefined || cwd.trim().length === 0)) return undefined
+  try {
+    const resolved = absolute ? pathPart : resolve(cwd as string, pathPart)
+    if (!existsSync(resolved)) return undefined
+    return pathToFileURL(resolved).href
+  } catch {
+    return undefined
+  }
+}
+
 // ---- inline rendering ------------------------------------------------------------------------ //
 
 /** The inherited inline style a nested token composes on top of. */
@@ -183,12 +228,15 @@ function inlineToken(src: string): readonly Token[] {
   }
 }
 
-/** Render a fragment of inline markdown to styled spans. */
-export function inlineSpans(line: string): Span[] {
+/**
+ * Render a fragment of inline markdown to styled spans. With `cwd`, a code span naming an
+ * existing workspace file (`src/ui/App.tsx:42`) also carries a clickable `file://` `href`.
+ */
+export function inlineSpans(line: string, cwd?: string): Span[] {
   // Strip terminal escapes before the lexer: an escape sequence split across spans would
   // come out as `]8;;url` junk that still reads as text. A tab stays a tab here — the
   // wrapping layer (`wrapSpans`/`wrapParagraphs`) expands it before measuring a cell.
-  return tokensToSpans(inlineToken(stripTerminalControls(line)))
+  return tokensToSpans(inlineToken(stripTerminalControls(line)), {}, cwd)
 }
 
 /**
@@ -196,7 +244,7 @@ export function inlineSpans(line: string): Span[] {
  * `*italic*`, `~~strike~~`, `` `code` ``, links (accent + underline, with the target in a dim
  * suffix unless the label already is it), images, escapes, hard breaks and raw HTML.
  */
-function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle = {}): Span[] {
+function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle = {}, cwd?: string): Span[] {
   if (tokens === undefined || tokens.length === 0) return []
   const out: Span[] = []
   for (const token of tokens) {
@@ -209,24 +257,35 @@ function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle 
           : token.type === 'em' ? { italic: true } : { strikethrough: true }
         const inner = styleWith(style, patch)
         const children = (token as Tokens.Strong).tokens
-        if (Array.isArray(children) && children.length > 0) out.push(...tokensToSpans(children, inner))
+        if (Array.isArray(children) && children.length > 0) out.push(...tokensToSpans(children, inner, cwd))
         else out.push({ text: decodeEntities((token as Tokens.Strong).text ?? ''), ...inner })
         break
       }
       case 'codespan': {
         // marked already hands over the raw code text: `` `&lt;div&gt;` `` is a literal
         // `&lt;div&gt;`, not `<div>`, so a code span is never entity-decoded.
-        out.push({ text: (token as Tokens.Codespan).text ?? '', ...styleWith(style, { color: 'code' }) })
+        const code = (token as Tokens.Codespan).text ?? ''
+        // A code span naming an existing workspace file becomes a clickable link; the target
+        // is structural (`Span.href`), so the text itself never carries escape bytes.
+        const href = cwd === undefined ? undefined : resolveFileHref(code, cwd)
+        out.push({
+          text: code,
+          ...styleWith(style, { color: 'code' }),
+          ...(href === undefined ? {} : { href }),
+        })
         break
       }
       case 'link': {
         const link = token as Tokens.Link
         const linkStyle = styleWith(style, { color: 'accent', underline: true })
         const label: Span[] = Array.isArray(link.tokens) && link.tokens.length > 0
-          ? tokensToSpans(link.tokens, linkStyle)
+          ? tokensToSpans(link.tokens, linkStyle, cwd)
           : [{ text: decodeEntities(link.text ?? ''), ...linkStyle }]
-        out.push(...label)
         const href = link.href ?? ''
+        // The label carries the target structurally; `safeHref` drops a scheme the terminal
+        // must never open (`javascript:`, `data:`) and anything with control bytes in it.
+        const target = safeHref(href)
+        out.push(...(target === undefined ? label : label.map(span => ({ ...span, href: target }))))
         // An autolink (`<https://x>`, `https://x`, `www.x`) already is its own target, and a
         // named link whose label is the URL does not need it twice either.
         if (link.autolink !== true && href.length > 0 && href !== plain(label)) {
@@ -266,7 +325,7 @@ function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle 
       }
       case 'text': {
         const text = token as Tokens.Text
-        if (Array.isArray(text.tokens) && text.tokens.length > 0) out.push(...tokensToSpans(text.tokens, style))
+        if (Array.isArray(text.tokens) && text.tokens.length > 0) out.push(...tokensToSpans(text.tokens, style, cwd))
         // `raw`, not `text`: marked already turned a numeric reference (`&#10;`, `&#x1b;`)
         // into the live character in `text`, and `decodeEntities` must see the reference to
         // keep a control one literal. Every other inline construct is its own token, so the
@@ -276,7 +335,7 @@ function tokensToSpans(tokens: readonly Token[] | undefined, style: InlineStyle 
       }
       default: {
         const generic = token as Token & { text?: string; tokens?: Token[] }
-        if (Array.isArray(generic.tokens) && generic.tokens.length > 0) out.push(...tokensToSpans(generic.tokens, style))
+        if (Array.isArray(generic.tokens) && generic.tokens.length > 0) out.push(...tokensToSpans(generic.tokens, style, cwd))
         else if (typeof generic.text === 'string') out.push({ text: decodeEntities(generic.text), ...style })
         else if (typeof token.raw === 'string' && token.raw.length > 0) out.push({ text: decodeEntities(token.raw), ...style })
       }
@@ -310,8 +369,8 @@ function trimEdgeNewlines(spans: Span[]): Span[] {
 }
 
 /** Inline tokens wrapped to `width`, with hard breaks honoured. */
-function inlineRows(tokens: readonly Token[] | undefined, width: number, style: InlineStyle = {}): RenderedLine[] {
-  const spans = trimEdgeNewlines(tokensToSpans(tokens, style))
+function inlineRows(tokens: readonly Token[] | undefined, width: number, style: InlineStyle = {}, cwd?: string): RenderedLine[] {
+  const spans = trimEdgeNewlines(tokensToSpans(tokens, style, cwd))
   if (spans.length === 0) return []
   return wrapParagraphs(spans, width)
 }
@@ -468,7 +527,9 @@ function wrapTableSpans(spans: Span[], width: number): RenderedLine[] {
   return (lines.length === 0 ? [[]] : lines).map(spans => ({ spans }))
 }
 
-function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: string[][], width: number): RenderedLine[] | undefined {
+function markdownTableLines(
+  header: string[], aligns: TableAlign[], bodyRows: string[][], width: number, cwd?: string,
+): RenderedLine[] | undefined {
   const columns = header.length
   const rows = bodyRows.map(row => Array.from({ length: columns }, (_, column) => row[column] ?? ''))
   const widths = tableColumnWidths(header, aligns, rows, width)
@@ -476,7 +537,7 @@ function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: st
   const out: RenderedLine[] = []
   const emitRow = (cells: string[], bold: boolean): void => {
     const wrapped = cells.map((cell, column) => {
-      const spans = inlineSpans(cell)
+      const spans = inlineSpans(cell, cwd)
       const styled = bold ? spans.map(span => ({ ...span, bold: true })) : spans
       const lines = wrapTableSpans(styled, widths[column] ?? 4)
       return lines.length === 0 ? [{ spans: [] }] : lines
@@ -509,7 +570,7 @@ function markdownTableLines(header: string[], aligns: TableAlign[], bodyRows: st
  * by a short rule. Every row is word-wrapped inside `width`, so nothing overflows or
  * carries an embedded newline.
  */
-function verticalTableLines(header: string[], bodyRows: string[][], width: number): RenderedLine[] {
+function verticalTableLines(header: string[], bodyRows: string[][], width: number, cwd?: string): RenderedLine[] {
   const columns = header.length
   const out: RenderedLine[] = []
   const rule = '─'.repeat(Math.max(1, Math.min(width, 32)))
@@ -521,7 +582,7 @@ function verticalTableLines(header: string[], bodyRows: string[][], width: numbe
       const label = fitText(`${name}: `, labelCap)
       const labelWidth = cellWidth(label)
       const valueWidth = Math.max(4, width - labelWidth)
-      const wrapped = wrapTableSpans(inlineSpans(raw[column] ?? ''), valueWidth)
+      const wrapped = wrapTableSpans(inlineSpans(raw[column] ?? '', cwd), valueWidth)
       wrapped.forEach((line, lineIndex) => {
         if (lineIndex === 0) {
           out.push({ spans: mergeSpans([{ text: label, bold: true }, ...line.spans]) })
@@ -652,9 +713,9 @@ function applyPrefix(rows: RenderedLine[], prefix: Prefix): RenderedLine[] {
 // ---- block rendering ------------------------------------------------------------------------- //
 
 /** Render each block in `tokens` at `width` and append its rows to `out`. */
-function renderBlocks(tokens: readonly Token[], width: number, quoteDepth: number, out: RenderedLine[]): void {
+function renderBlocks(tokens: readonly Token[], width: number, quoteDepth: number, out: RenderedLine[], cwd?: string): void {
   for (const token of tokens) {
-    for (const row of renderBlock(token, width, quoteDepth)) out.push(row)
+    for (const row of renderBlock(token, width, quoteDepth, cwd)) out.push(row)
   }
 }
 
@@ -674,7 +735,7 @@ function listMarker(list: Tokens.List, item: Tokens.ListItem, ordinal: number): 
  * decoration, so a copy over the list yields its text alone — and nested blocks (a sublist,
  * a paragraph, a code fence, a quote) indent under it.
  */
-function renderList(token: Tokens.List, width: number): RenderedLine[] {
+function renderList(token: Tokens.List, width: number, cwd?: string): RenderedLine[] {
   const out: RenderedLine[] = []
   const start = typeof token.start === 'number' && Number.isFinite(token.start) ? token.start : 1
   token.items.forEach((item, index) => {
@@ -682,7 +743,7 @@ function renderList(token: Tokens.List, width: number): RenderedLine[] {
     // marked puts a `checkbox` token first inside a task item; the marker above replaces it.
     const children = item.tokens.filter(child => child.type !== 'checkbox')
     const rows: RenderedLine[] = []
-    renderBlocks(children, Math.max(4, width - marker.width), 0, rows)
+    renderBlocks(children, Math.max(4, width - marker.width), 0, rows, cwd)
     const kept = trimBlankRows(rows)
     if (kept.length === 0) {
       out.push({ spans: mergeSpans(marker.spans.map(span => ({ ...span }))) })
@@ -700,10 +761,10 @@ function renderList(token: Tokens.List, width: number): RenderedLine[] {
   return out
 }
 
-function renderBlockquote(token: Tokens.Blockquote, width: number, quoteDepth: number): RenderedLine[] {
+function renderBlockquote(token: Tokens.Blockquote, width: number, quoteDepth: number, cwd?: string): RenderedLine[] {
   const depth = quoteDepth + 1
   const inner: RenderedLine[] = []
-  renderBlocks(token.tokens, Math.max(4, width - QUOTE_BAR_WIDTH), depth, inner)
+  renderBlocks(token.tokens, Math.max(4, width - QUOTE_BAR_WIDTH), depth, inner, cwd)
   // Quoted prose reads as quoted prose: italic throughout, dimmed only in deeper nesting, so
   // inline code and bold inside the quote keep their own styling.
   const styled = inner.map(row => ({
@@ -716,29 +777,29 @@ function renderBlockquote(token: Tokens.Blockquote, width: number, quoteDepth: n
   })
 }
 
-function renderBlock(token: Token, width: number, quoteDepth: number): RenderedLine[] {
+function renderBlock(token: Token, width: number, quoteDepth: number, cwd?: string): RenderedLine[] {
   switch (token.type) {
     case 'space':
       return [{ spans: [] }]
     case 'paragraph':
-      return inlineRows((token as Tokens.Paragraph).tokens, width)
+      return inlineRows((token as Tokens.Paragraph).tokens, width, {}, cwd)
     case 'heading': {
       const heading = token as Tokens.Heading
       const style: InlineStyle = { bold: true, ...(heading.depth === 1 ? { italic: true, underline: true } : {}) }
-      return inlineRows(heading.tokens, width, style)
+      return inlineRows(heading.tokens, width, style, cwd)
     }
     case 'blockquote':
-      return renderBlockquote(token as Tokens.Blockquote, width, quoteDepth)
+      return renderBlockquote(token as Tokens.Blockquote, width, quoteDepth, cwd)
     case 'list':
-      return renderList(token as Tokens.List, width)
+      return renderList(token as Tokens.List, width, cwd)
     case 'code':
       return renderCodeBlock(token as Tokens.Code, width)
     case 'table': {
       const table = tableFromToken(token as Tokens.Table)
       // Too narrow for the columns: fall back to a vertical key/value list rather than
       // spilling raw `| a | b |` rows across the transcript.
-      return markdownTableLines(table.header, table.aligns, table.rows, width)
-        ?? verticalTableLines(table.header, table.rows, width)
+      return markdownTableLines(table.header, table.aligns, table.rows, width, cwd)
+        ?? verticalTableLines(table.header, table.rows, width, cwd)
     }
     case 'hr': {
       const rule = '─'.repeat(Math.max(3, Math.min(width, 24)))
@@ -757,13 +818,13 @@ function renderBlock(token: Token, width: number, quoteDepth: number): RenderedL
       // A block-level text token (a tight list item, a task-list line): its `tokens` hold the
       // inline run, and an older/flatter one only carries `text`.
       const text = token as Tokens.Text
-      if (Array.isArray(text.tokens) && text.tokens.length > 0) return inlineRows(text.tokens, width)
+      if (Array.isArray(text.tokens) && text.tokens.length > 0) return inlineRows(text.tokens, width, {}, cwd)
       const raw = text.text ?? ''
       return raw.trim().length === 0 ? [] : wrapParagraphs([{ text: decodeEntities(raw) }], width)
     }
     default: {
       const generic = token as Token & { text?: string; tokens?: Token[] }
-      if (Array.isArray(generic.tokens) && generic.tokens.length > 0) return inlineRows(generic.tokens, width)
+      if (Array.isArray(generic.tokens) && generic.tokens.length > 0) return inlineRows(generic.tokens, width, {}, cwd)
       const raw = (typeof generic.text === 'string' ? generic.text : undefined) ?? token.raw ?? ''
       return raw.trim().length === 0 ? [] : wrapParagraphs([{ text: decodeEntities(raw) }], width)
     }
@@ -812,6 +873,11 @@ function trimBlankRows(rows: RenderedLine[]): RenderedLine[] {
 export interface MarkdownOptions {
   /** Set false while streaming: a growing tail would only churn the lexer cache. Default true. */
   cache?: boolean
+  /**
+   * The session's working directory. When set, inline code naming an existing file
+   * (`src/ui/App.tsx:42`) carries a clickable `file://` `href`; without it those stay plain.
+   */
+  cwd?: string
 }
 
 /**
@@ -836,7 +902,7 @@ export function markdownLines(text: string, width: number, options: MarkdownOpti
   }
   const tokens = options.cache === false ? marked.lexer(source) : lexBlocks(source)
   const out: RenderedLine[] = []
-  renderBlocks(tokens, w, 0, out)
+  renderBlocks(tokens, w, 0, out, options.cwd)
   return trimBlankRows(out).map(row => (cellWidth(plain(row.spans)) <= w ? row : fitRow(row, w)))
 }
 
@@ -903,16 +969,16 @@ export function splitStreamingMarkdown(source: string): { prefix: string; tail: 
  * ordinary cached path and the growing tail re-lexes uncached, with the blank row that a
  * single-shot render would have put between the two blocks put back in.
  */
-export function streamingMarkdownLines(text: string, width: number): RenderedLine[] {
+export function streamingMarkdownLines(text: string, width: number, options: MarkdownOptions = {}): RenderedLine[] {
   // Same pre-lex strip as `markdownLines`: escapes gone, lone `\r` broken, tabs verbatim for
   // the block parser (they are expanded when the spans wrap).
   const source = stripTerminalControls(text)
   if (source.trim().length === 0) return []
   const { prefix, tail } = splitStreamingMarkdown(source)
   const rows: RenderedLine[] = []
-  if (prefix.trim().length > 0) rows.push(...markdownLines(prefix, width))
+  if (prefix.trim().length > 0) rows.push(...markdownLines(prefix, width, options))
   if (tail.trim().length > 0) {
-    const tailRows = markdownLines(tail, width, { cache: false })
+    const tailRows = markdownLines(tail, width, { ...options, cache: false })
     // The split was taken at a blank line, so a one-shot render would have a blank row there.
     if (rows.length > 0 && tailRows.length > 0) rows.push({ spans: [] })
     rows.push(...tailRows)

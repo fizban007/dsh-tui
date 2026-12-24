@@ -651,6 +651,86 @@ describe('/btw cards: indented frame and click-to-fold', () => {
   })
 })
 
+describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)', () => {
+  const base = { id: 'a1', resolve: () => {} }
+  /** `plugins/flare/src/safety.js` sends `${verdict} · ${describeAction(action)}` on one line. */
+  const shellReason = (action = 'command: rm -rf dist (cwd /repo/app)'): string =>
+    `SystemOne safety score 0.38 is below automatic threshold 0.85 · ${action}`
+
+  it('splits a worker shell approval into the safety verdict and a $ command preview', () => {
+    const view = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_shell', reason: shellReason() },
+      stateWith(),
+    )
+    expect(view?.title).toBe('flare worker shell command')
+    // The modal's subtitle is the verdict alone, not the whole one-line reason.
+    expect(view?.subtitle).toBe('SystemOne safety score 0.38 is below automatic threshold 0.85')
+    expect(view?.preview).toEqual([
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'rm -rf dist', color: 'code' }],
+      [{ text: 'cwd /repo/app', dim: true }],
+    ])
+    // With no `(cwd …)` suffix there is only the command row.
+    const bare = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_shell', reason: shellReason('command: ls -la') },
+      stateWith(),
+    )
+    expect(bare?.subtitle).toBe('SystemOne safety score 0.38 is below automatic threshold 0.85')
+    expect(bare?.preview).toEqual([
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'ls -la', color: 'code' }],
+    ])
+  })
+
+  it('splits a worker file approval into the verdict and an `<op>: <path>` preview', () => {
+    const view = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_file_op',
+        reason: 'SystemOne safety score 0.12 is below automatic threshold 0.85 · write: src/ui/App.tsx',
+      },
+      stateWith(),
+    )
+    expect(view?.title).toBe('flare worker file operation')
+    expect(view?.subtitle).toBe('SystemOne safety score 0.12 is below automatic threshold 0.85')
+    expect(view?.preview).toEqual([
+      [{ text: 'write: ', color: 'warn', bold: true }, { text: 'src/ui/App.tsx', color: 'code' }],
+    ])
+  })
+
+  it('does not split on a separator that belongs to the verdict', () => {
+    // A ` · ` in the verdict text is only a separator when what follows looks like an action.
+    const view = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: 'SystemOne screening failed closed: timeout · retry · command: pnpm test (cwd /repo)',
+      },
+      stateWith(),
+    )
+    expect(view?.subtitle).toBe('SystemOne screening failed closed: timeout · retry')
+    expect(view?.preview).toEqual([
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'pnpm test', color: 'code' }],
+      [{ text: 'cwd /repo', dim: true }],
+    ])
+  })
+
+  it('leaves a reason that does not match the pattern as the plain subtitle', () => {
+    for (const reason of ['low score', 'score is low · retry later', undefined]) {
+      const view = flareProfile.approval?.customizeApproval?.(
+        { ...base, toolName: 'flare_shell', ...(reason === undefined ? {} : { reason }) },
+        stateWith(),
+      )
+      // The core falls back to `approval.reason` when the profile contributes no subtitle.
+      expect(view?.title).toBe('flare worker shell command')
+      expect(view?.subtitle).toBeUndefined()
+      expect(view?.preview).toBeUndefined()
+    }
+    // A shell reason whose action is empty (a bare `command:`) does not produce an empty preview.
+    const empty = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_shell', reason: 'verdict text · command:   ' },
+      stateWith(),
+    )
+    expect(empty?.preview).toBeUndefined()
+  })
+})
+
 // ---- fake bridge --------------------------------------------------------------------------------------------------- //
 
 function fakeBridge(handlers: Record<string, (params: any) => unknown> = {}): {

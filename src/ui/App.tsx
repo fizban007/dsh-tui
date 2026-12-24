@@ -15,8 +15,8 @@ import {
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import {
-  activityLines, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS, menuLines,
-  pickerLines, pickerShown, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
+  activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
+  menuLines, pickerLines, pickerShown, previewRowCount, profileShortcuts, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
@@ -26,6 +26,7 @@ import {
   type SelectionPoint, type TextSelection,
 } from './selection.js'
 import { PALETTES, THEME_PREFERENCES, detectTheme, envThemeOverride, type Palette, type ThemeName } from './theme.js'
+import { formatOsc8, hyperlinksSupported, safeHref } from './text.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 
@@ -38,25 +39,38 @@ function resolveColor(palette: Palette, value: string | undefined): string | und
   return (palette as unknown as Record<string, string>)[value] ?? value
 }
 
-function SpanLine({ line, palette }: { line: RenderedLine; palette: Palette }): React.ReactElement {
+/**
+ * Paint one row. Hyperlinks are the only escape bytes this component ever adds, and they
+ * are added here — after sanitization — from the structural `span.href` alone, and only
+ * when the terminal is known to support OSC 8 and the target passes `safeHref` again. The
+ * span's own text is never rewritten, so `plain()` and drag-copy stay OSC-free.
+ */
+function SpanLine({ line, palette, linksEnabled }: {
+  line: RenderedLine
+  palette: Palette
+  linksEnabled: boolean
+}): React.ReactElement {
   if (line.spans.length === 0) return <Text> </Text>
   return (
     <Text>
-      {line.spans.map((span: Span, index: number) => (
-        <Text
-          key={index}
-          color={resolveColor(palette, span.color)}
-          backgroundColor={resolveColor(palette, span.bg)}
-          dimColor={span.dim === true}
-          bold={span.bold === true}
-          italic={span.italic === true}
-          underline={span.underline === true}
-          inverse={span.inverse === true}
-          strikethrough={span.strikethrough === true}
-        >
-          {span.text}
-        </Text>
-      ))}
+      {line.spans.map((span: Span, index: number) => {
+        const href = linksEnabled ? safeHref(span.href) : undefined
+        return (
+          <Text
+            key={index}
+            color={resolveColor(palette, span.color)}
+            backgroundColor={resolveColor(palette, span.bg)}
+            dimColor={span.dim === true}
+            bold={span.bold === true}
+            italic={span.italic === true}
+            underline={span.underline === true}
+            inverse={span.inverse === true}
+            strikethrough={span.strikethrough === true}
+          >
+            {href === undefined ? span.text : formatOsc8(span.text, href)}
+          </Text>
+        )
+      })}
     </Text>
   )
 }
@@ -168,7 +182,7 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange,
-  persistPreferences = updatePreferences,
+  persistPreferences = updatePreferences, enableHyperlinks,
 }: {
   controller: SessionController
   targetName: string
@@ -186,6 +200,11 @@ export function App({
    * endpoints; injectable so tests never touch the state dir.
    */
   persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+  /**
+   * Whether painted rows may carry OSC 8 hyperlinks for a validated `span.href`. Defaults to
+   * `hyperlinksSupported()`, which checks the terminal; injectable so tests are deterministic.
+   */
+  enableHyperlinks?: boolean
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
@@ -255,6 +274,9 @@ export function App({
   const { stdin } = useStdin()
   const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
   const palette = PALETTES[resolvedTheme]
+  // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
+  // when it is off, a span's `href` is simply never painted.
+  const linksEnabled = enableHyperlinks ?? hyperlinksSupported()
   // The exit-time transcript (plainTranscript in tui.tsx) follows the theme that was live
   // when the app left, not just what the terminal said at startup.
   const onThemeChangeRef = useRef(onThemeChange)
@@ -1047,10 +1069,16 @@ export function App({
   const approvalView = approval === undefined ? undefined : profile?.approval?.customizeApproval?.(approval, state)
   const approvalName = approval === undefined ? '' : (approvalView?.title ?? approval.toolName)
   const approvalSubtitle = approvalView?.subtitle ?? approval?.reason
+  // The profile may spell out what is being approved; otherwise the core reads the
+  // command or path off the tool call the request belongs to.
+  const approvalPreviewRows = approval === undefined
+    ? undefined
+    : (approvalView?.preview ?? approvalPreview(approval, state.items))
   const activePicker: Picker | undefined = approval !== undefined
     ? {
         action: 'approval', title: `Allow ${approvalName}?`,
         ...(approvalSubtitle === undefined ? {} : { subtitle: approvalSubtitle }),
+        ...(approvalPreviewRows === undefined ? {} : { preview: approvalPreviewRows }),
         rows: [
           { label: 'Allow once', value: 'allowed-once' },
           ...(approvalView?.extraChoices ?? []),
@@ -1065,8 +1093,10 @@ export function App({
       : picker.action === 'config' ? { ...picker, rows: configRows() } : picker
   // The picker's rows share the terminal with the transcript, the two rules and the input:
   // a short terminal gets a shorter list rather than a list that pushes its own selection
-  // off the screen.
-  const pickerBudget = Math.max(4, Math.min(12, rows - 8))
+  // off the screen. A prominent preview (an approval's command or path) takes its rows out
+  // of that same budget, so the choices stay on screen beside it.
+  const previewHeight = activePicker?.preview === undefined ? 0 : previewRowCount(activePicker.preview, width)
+  const pickerBudget = Math.max(2, Math.min(12, rows - 8 - previewHeight))
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
   // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
@@ -1837,12 +1867,12 @@ export function App({
       {fullscreen
         ? (
           <Box flexDirection="column" height={viewportHeight}>
-            {displayedLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} />)}
+            {displayedLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />)}
           </Box>
         )
         : (
           <Static key={state.sessionId} items={committedView}>
-            {(line, index) => <SpanLine key={index} line={line} palette={palette} />}
+            {(line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />}
           </Static>
         )}
       {!fullscreen && liveTailView.length > 0
@@ -1853,7 +1883,7 @@ export function App({
           // not settled, the streaming reply text — is its own live block above the
           // activity line, re-painted every frame instead of printed once.
           <Box flexDirection="column">
-            {liveTailView.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} />)}
+            {liveTailView.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
           </Box>
         )
         : null}
@@ -1861,16 +1891,16 @@ export function App({
         ? (
           <>
             <Text> </Text>
-            {pickerRender.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} />)}
+            {pickerRender.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
           </>
         )
         : (
           <>
-            {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} />)}
-            <SpanLine line={ruleView} palette={palette} />
-            {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} />)}
-            <SpanLine line={ruleView} palette={palette} />
-            {bottomRender.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} />)}
+            {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
+            {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
+            {bottomRender.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
           </>
         )}
     </Box>

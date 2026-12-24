@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activityLines, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines, pickerLines,
-  profileShortcuts, SHORTCUTS, statusInfoLines, type Picker,
+  activityLines, approvalPreview, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines,
+  pickerLines, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, SHORTCUTS, statusInfoLines, type Picker,
 } from '../src/ui/chrome.js'
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { FileCandidate } from '../src/core/files.js'
-import type { SessionState } from '../src/ui/controller.js'
+import type { Item, SessionState } from '../src/ui/controller.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
 import { stateWith } from './support/fixtures.js'
 
@@ -676,5 +676,96 @@ describe('unbreakable words (Wave B1)', () => {
     const rows = text(pickerLines(picker, p, 24, 6).lines)
     expect(rows.some(row => row.includes('https://'))).toBe(true)
     expect(rows.length).toBeGreaterThan(2)
+  })
+})
+
+describe('approval preview (Wave 1C)', () => {
+  const call = (id: number, callId: string, name: string, args: Record<string, unknown>): Item =>
+    ({ id, kind: 'tool-call', callId, name, args: JSON.stringify(args), startedAt: 0 })
+
+  it('reads the command off the tool call the approval belongs to', () => {
+    const bash = call(1, 'c1', 'bash', { command: 'rm -rf build' })
+    expect(approvalPreview({ toolName: 'bash', callId: 'c1' }, [bash])).toEqual([
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'rm -rf build', color: 'code' }],
+    ])
+    // A file tool prefers `file_path`, and names itself the way the modal does.
+    const read = call(2, 'c2', 'read', { file_path: 'src/ui/App.tsx' })
+    expect(approvalPreview({ toolName: 'read', callId: 'c2' }, [read])).toEqual([
+      [{ text: 'read: ', color: 'warn' }, { text: 'src/ui/App.tsx', color: 'code' }],
+    ])
+    // `path` stands in when there is no `file_path`.
+    const write = call(3, 'c3', 'write', { path: 'out/app.js' })
+    expect(approvalPreview({ toolName: 'write', callId: 'c3' }, [write])).toEqual([
+      [{ text: 'write: ', color: 'warn' }, { text: 'out/app.js', color: 'code' }],
+    ])
+  })
+
+  it('never lets a worker tool call stand in for the inner approval, and tolerates missing input', () => {
+    const bash = call(1, 'c1', 'bash', { command: 'rm -rf build' })
+    // Same callId, different tool: a worker `modify` call must not describe a shell approval.
+    expect(approvalPreview({ toolName: 'flare_shell', callId: 'c1' }, [bash])).toBeUndefined()
+    expect(approvalPreview({ toolName: 'bash', callId: 'other' }, [bash])).toBeUndefined()
+    // Older servers omit the callId: there is nothing to look up.
+    expect(approvalPreview({ toolName: 'bash' }, [bash])).toBeUndefined()
+    const broken: Item = { ...(bash as Extract<Item, { kind: 'tool-call' }>), id: 4, callId: 'c4', args: '{not json' }
+    expect(approvalPreview({ toolName: 'bash', callId: 'c4' }, [broken])).toBeUndefined()
+    const unrelated = call(5, 'c5', 'bash', { description: 'no command or path here' })
+    expect(approvalPreview({ toolName: 'bash', callId: 'c5' }, [unrelated])).toBeUndefined()
+  })
+
+  const approvalPicker: Picker = {
+    action: 'approval', title: 'Allow bash?', subtitle: 'needs your approval',
+    rows: [{ label: 'Allow once', value: 'allowed-once' }, { label: 'Reject', value: 'rejected' }],
+    index: 0, filter: '', filterable: false,
+    preview: [[{ text: '$ ', color: 'shell', bold: true }, { text: 'rm -rf build', color: 'code' }]],
+  }
+
+  it('draws the preview between the subtitle and the choices behind a rule rail', () => {
+    const { lines, lineRows } = pickerLines(approvalPicker, p, 100)
+    const out = text(lines)
+    expect(out[0]).toBe(' Allow bash?')
+    expect(out[1]).toBe(' needs your approval')
+    expect(out[2]).toBe(' │ $ rm -rf build')
+    expect(lines[2]?.decor).toBe(3)
+    // Preview rows belong to no row: a click on them chooses nothing.
+    expect(lineRows[2]).toBe(-1)
+    expect(lines[2]?.spans[0]).toMatchObject({ text: ' │ ', color: 'rule' })
+    // The choices follow the preview, not the other way round.
+    const allow = out.findIndex(row => row.includes('Allow once'))
+    expect(allow).toBeGreaterThan(2)
+    expect(out[allow + 1]).toContain('Reject')
+    expect(previewRowCount(approvalPicker.preview, 100)).toBe(1)
+    expect(previewRowCount(undefined, 100)).toBe(0)
+    expect(previewRowCount([], 100)).toBe(0)
+  })
+
+  it('wraps a giant command to the picker body and clamps the preview to four rows', () => {
+    const long: Picker = {
+      ...approvalPicker,
+      preview: [[{ text: '$ ', color: 'shell', bold: true }, { text: `echo ${'x'.repeat(160)}`, color: 'code' }]],
+    }
+    const width = 40
+    const { lines } = pickerLines(long, p, width)
+    for (const row of text(lines)) {
+      expect(row).not.toContain('\n')
+      expect(cellWidth(row), `row is wider than ${width}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+    }
+    const preview = lines.filter(line => line.spans[0]?.text === ' │ ')
+    expect(preview).toHaveLength(PREVIEW_MAX_ROWS)
+    // The cut is marked, so a truncated command never looks complete.
+    expect(text(preview).at(-1)?.endsWith('…')).toBe(true)
+    expect(previewRowCount(long.preview, width)).toBe(PREVIEW_MAX_ROWS)
+    // And the choices are still on screen below it.
+    const out = text(lines)
+    expect(out.some(row => row.includes('Allow once'))).toBe(true)
+    expect(out.some(row => row.includes('Reject'))).toBe(true)
+  })
+
+  it('renders nothing extra when the preview is empty', () => {
+    const none: Picker = { ...approvalPicker, preview: [] }
+    const withoutPreview = text(pickerLines({ ...approvalPicker, preview: undefined }, p, 100).lines)
+    expect(text(pickerLines(none, p, 100).lines)).toEqual(withoutPreview)
+    // No preview row: the blank spacer sits straight under the subtitle.
+    expect(withoutPreview[2]).toBe('')
   })
 })

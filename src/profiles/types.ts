@@ -41,6 +41,11 @@ export interface LogContext {
    * subagent lanes). Passed through untouched: the core has no idea what is in it.
    */
   profileState?: unknown
+  /**
+   * The session's working directory: relative file references render as clickable
+   * `file://` hyperlinks against it (`src/ui/App.tsx:42`).
+   */
+  cwd?: string
 }
 
 /**
@@ -111,6 +116,12 @@ export interface ApprovalCustomization {
   title?: string
   /** Replacement subtitle (defaults to the request's reason). */
   subtitle?: string
+  /**
+   * Prominent lines drawn under the subtitle — the exact command or file path being
+   * approved, so the user never has to read it out of a wall of prose. Rendered behind a
+   * ` │ ` rail and capped at four rows.
+   */
+  preview?: Span[][]
   /** Extra choices appended after `Allow once` and before `Reject`. */
   extraChoices?: ApprovalChoice[]
 }

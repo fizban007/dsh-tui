@@ -468,6 +468,8 @@ export interface LogRenderCache {
   reasoning: ReadonlyMap<number, boolean> | undefined
   tools: ReadonlyMap<string, boolean> | undefined
   turns: ReadonlyMap<number, boolean> | undefined
+  /** The working directory the cached rows' file hyperlinks were resolved against. */
+  cwd: string | undefined
   /** The transcript the cached lines were rendered from (identity check). */
   items: Item[] | undefined
   lines: RenderedLine[] | undefined
@@ -494,6 +496,7 @@ export function createLogRenderCache(): LogRenderCache {
     reasoning: undefined,
     tools: undefined,
     turns: undefined,
+    cwd: undefined,
     items: undefined,
     lines: undefined,
     liveLine: undefined,
@@ -526,6 +529,8 @@ function renderKeyMatches(
     && cache.reasoning === folds.reasoning
     && cache.tools === folds.tools
     && cache.turns === folds.turns
+    // File hyperlinks resolve against the session's cwd: a `/cwd` change re-renders them.
+    && cache.cwd === state.cwd
 }
 
 /** Index of the last completed turn, or -1 when the transcript has no receipt yet. */
@@ -747,7 +752,7 @@ function renderLogItems(
         gap('reply')
         const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
         const rest = [{ text: ' │  ', color: 'rule' }]
-        markdownLines(item.text, w - 4).forEach((line, index) => {
+        markdownLines(item.text, w - 4, { ...(ctx.cwd === undefined ? {} : { cwd: ctx.cwd }) }).forEach((line, index) => {
           const markSpans = index === 0 ? mark : rest
           out.push({
             spans: mergeSpans([...markSpans.map(span => ({ ...span })), ...line.spans]),
@@ -924,6 +929,7 @@ export function buildLogLinesSplit(
   const ctx: LogContext = {
     width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,
     ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
+    ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}),
   }
   const items = state.items
   const liveItem = mutableTailStart(state, activeProfile)
@@ -1010,6 +1016,7 @@ export function buildLogLinesSplit(
     cache.reasoning = folds.reasoning
     cache.tools = folds.tools
     cache.turns = folds.turns
+    cache.cwd = state.cwd
     cache.items = items
     cache.lines = out
     cache.liveLine = liveStart
@@ -1082,7 +1089,7 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
   // The provisional tail is markdown, like the reply it will become — so a heading, bold run
   // or unclosed code fence already looks the way it will when it commits. `streamingMarkdownLines`
   // renders the settled prefix from the lexer cache and only re-parses the growing tail.
-  streamingMarkdownLines(liveText, w - 4).forEach((line, index) => {
+  streamingMarkdownLines(liveText, w - 4, { ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}) }).forEach((line, index) => {
     const lead = index === 0 ? mark : rest
     out.push({
       spans: mergeSpans([...lead, ...line.spans]),

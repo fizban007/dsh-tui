@@ -1,7 +1,11 @@
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
-import { inlineSpans, markdownLines, splitStreamingMarkdown, streamingMarkdownLines } from '../src/ui/markdown.js'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
+import {
+  inlineSpans, markdownLines, resolveFileHref, splitStreamingMarkdown, streamingMarkdownLines,
+} from '../src/ui/markdown.js'
 import {
   cellWidth, inlineSpans as linesInlineSpans, markdownLines as linesMarkdownLines, mergeSpans, plain,
   streamingLines, wrapSpans, type RenderedLine, type Span,
@@ -84,7 +88,8 @@ describe('inline markdown (marked-powered)', () => {
 
   it('renders links with a dim target suffix unless the label already is the target', () => {
     const named = inlineSpans('[docs](https://x)')
-    expect(named[0]).toEqual({ text: 'docs', color: 'accent', underline: true })
+    // The label carries the target structurally (Wave 1C); the suffix stays plain dim text.
+    expect(named[0]).toEqual({ text: 'docs', color: 'accent', underline: true, href: 'https://x' })
     expect(named[1]).toEqual({ text: ' (https://x)', dim: true })
 
     // A bare URL and an angle-bracket autolink both already are their own target: no suffix.
@@ -629,6 +634,102 @@ describe('entities and code spans (Wave B1)', () => {
     expect(textOf(tabbedList)).toEqual(textOf(spacedList))
     expect(textOf(tabbedList).join('\n')).toContain('- nested')
     expectRowsFit(tabbedList, 60)
+  })
+})
+
+describe('clickable links (Wave 1C)', () => {
+  // A real workspace on disk: `resolveFileHref` only links a file that exists, so the tests
+  // need a file to point at (and a cwd to resolve a relative path against).
+  const workspace = mkdtempSync(join(tmpdir(), 'dsh-tui-md-links-'))
+  const appFile = join(workspace, 'src', 'ui', 'App.tsx')
+  mkdirSync(join(workspace, 'src', 'ui'), { recursive: true })
+  writeFileSync(appFile, 'export {}\n', 'utf8')
+  afterAll(() => { rmSync(workspace, { recursive: true, force: true }) })
+  const appHref = pathToFileURL(appFile).href
+
+  it('resolves a workspace file reference and drops the editor position', () => {
+    expect(resolveFileHref('src/ui/App.tsx', workspace)).toBe(appHref)
+    expect(resolveFileHref('src/ui/App.tsx:42', workspace)).toBe(appHref)
+    expect(resolveFileHref('src/ui/App.tsx:42:10', workspace)).toBe(appHref)
+    // An absolute reference needs no cwd.
+    expect(resolveFileHref(` ${appFile}:7 `, undefined)).toBe(appHref)
+    // No `#L` fragment: every terminal opener handles the bare `file://` URL.
+    expect(resolveFileHref('src/ui/App.tsx:42', workspace)).not.toContain('#')
+  })
+
+  it('refuses prose words, URLs, directories, missing files and anything unsafe', () => {
+    expect(resolveFileHref('App.tsx', workspace)).toBeUndefined()
+    expect(resolveFileHref('Array.map', workspace)).toBeUndefined()
+    expect(resolveFileHref('node:fs', workspace)).toBeUndefined()
+    expect(resolveFileHref('https://example.test/a.ts', workspace)).toBeUndefined()
+    expect(resolveFileHref('file:///tmp/a.ts', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui/', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui/missing.ts', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui/App.tsx\tevil', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui/App.tsx\x1b]8;;x', workspace)).toBeUndefined()
+    // A relative reference with no working directory to resolve against stays plain.
+    expect(resolveFileHref('src/ui/App.tsx', undefined)).toBeUndefined()
+    expect(resolveFileHref('', workspace)).toBeUndefined()
+  })
+
+  it('attaches a markdown link target to the label as a structural href', () => {
+    const spans = inlineSpans('[the docs](https://example.test/guide)')
+    const label = spanWith(spans, 'the docs')
+    expect(label?.href).toBe('https://example.test/guide')
+    expect(label?.color).toBe('accent')
+    expect(joined(spans)).toBe('the docs (https://example.test/guide)')
+    // No escape bytes in the text: the paint layer emits the OSC 8 pair.
+    for (const span of spans) expect(span.text.includes('\x1b')).toBe(false)
+  })
+
+  it('drops a link target the terminal must never open', () => {
+    const script = inlineSpans('[click](javascript:alert(1))')
+    for (const span of script) expect(span.href).toBeUndefined()
+    expect(joined(script)).toContain('click')
+    const data = inlineSpans('[img](data:text/html;base64,PHNjcmlwdD4=)')
+    for (const span of data) expect(span.href).toBeUndefined()
+  })
+
+  it('linkifies an inline code span naming an existing workspace file', () => {
+    const spans = inlineSpans('`src/ui/App.tsx:42`', workspace)
+    const code = spanWith(spans, 'src/ui/App.tsx')
+    expect(code?.color).toBe('code')
+    expect(code?.href).toBe(appHref)
+    // The visible text keeps the line number; only the target drops it.
+    expect(code?.text).toBe('src/ui/App.tsx:42')
+
+    const rows = markdownLines('See `src/ui/App.tsx:42` and `Array.map`.', 80, { cwd: workspace })
+    const linked = rows.flatMap(row => row.spans).filter(span => span.href !== undefined)
+    expect(linked.map(span => span.text)).toEqual(['src/ui/App.tsx:42'])
+    expect(linked[0]?.href).toBe(appHref)
+    expectRowsFit(rows, 80)
+  })
+
+  it('leaves code spans plain without a cwd and links table cells with one', () => {
+    expect(inlineSpans('`src/ui/App.tsx`')[0]?.href).toBeUndefined()
+    const rows = markdownLines('| file | note |\n| --- | --- |\n| `src/ui/App.tsx` | main |', 80, { cwd: workspace })
+    const linked = rows.flatMap(row => row.spans).find(span => span.href !== undefined)
+    expect(linked?.href).toBe(appHref)
+    // Too narrow for columns: the vertical fallback keeps the link too.
+    const vertical = markdownLines(
+      '| file | note |\n| --- | --- |\n| `src/ui/App.tsx` | a long note that forces the vertical fallback |',
+      10,
+      { cwd: workspace },
+    )
+    expect(vertical.flatMap(row => row.spans).some(span => span.href === appHref)).toBe(true)
+    expectRowsFit(vertical, 10)
+  })
+
+  it('carries cwd through the streaming renderer and keeps copy text OSC-free', () => {
+    const rows = streamingMarkdownLines('Working on `src/ui/App.tsx:3`.\n\nDone.', 80, { cwd: workspace })
+    const linked = rows.flatMap(row => row.spans).find(span => span.href !== undefined)
+    expect(linked?.href).toBe(appHref)
+    // `plain` and a drag-copy read the text alone: no OSC bytes, no target in the text.
+    rows.forEach((row, index) => {
+      expect(plain(row.spans)).not.toContain('\x1b')
+      expect(copyRow(rows, index) ?? '').not.toContain('\x1b]8;;')
+    })
   })
 })
 
