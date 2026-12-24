@@ -190,10 +190,13 @@ export function isReadOnlyAction(action) {
  * unless `screenReadOnly` opts back into screening. This diverges from
  * flare-code, which screens external reads through SystemOne too.
  *
- * A flagged action with no turn open is allowed rather than prompted: DSH's
- * approval service throws outside a turn, so a `/btw` side question could never
- * ask (its screening still runs). Profiles without an `agents` service keep
- * failing closed.
+ * A flagged action with no turn open can never be prompted — DSH's approval
+ * service throws outside a turn, so its `approval/asked` + `approval/decided`
+ * audit pair cannot be recorded. Only a `/btw` side question passes
+ * `allowIdleTurn: true`, for which a flagged action is allowed outright (its
+ * screening still runs). Any other worker that runs on after its turn closed
+ * fails closed with an explanation instead of running unapproved.
+ * Profiles without an `agents` service keep failing closed as before.
  */
 export function createWorkerAuthorizer({
   ctx,
@@ -204,6 +207,7 @@ export function createWorkerAuthorizer({
   config,
   callId,
   signal,
+  allowIdleTurn = false,
 }) {
   const safetyEnabled = config.safetyEnabled !== false;
   const allowUnsafeConfig = config.allowUnsafe === true;
@@ -217,10 +221,15 @@ export function createWorkerAuthorizer({
     const verdict = await screener.screen(action, capabilities, signal);
     if (verdict.verdict === 'safe') return { ok: true };
     // No open turn: `approval.request()` would throw (the audit pair must be
-    // turn-enclosed), so a flagged `/btw` action is allowed instead of asked.
+    // turn-enclosed), so there is nothing to ask. A `/btw` side question
+    // (`allowIdleTurn`) is allowed outright after screening; every other worker
+    // fails closed with an explanation rather than running unapproved.
     // `turnIsOpen` is undefined when the profile has no `agents` service — then
     // the usual fail-closed path below still runs.
-    if (turnIsOpen(ctx, agent) === false) return { ok: true };
+    if (turnIsOpen(ctx, agent) === false) {
+      if (allowIdleTurn) return { ok: true };
+      return { ok: false, reason: `unsafe action denied (${verdict.reason}; no turn is open to ask for approval)` };
+    }
     if (approval === undefined) {
       return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
     }

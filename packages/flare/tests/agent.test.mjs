@@ -309,6 +309,46 @@ test('without git, the always-ignored directory names still filter the change se
   await workspace.dispose();
   await fs.rm(repo, { recursive: true, force: true });
 });
+test('a tracked file named like an ignored directory keeps its change', async () => {
+  const repo = await makeGitRepo('flare-target-file-', 'node_modules/\ntarget/\n');
+  await fs.writeFile(path.join(repo, 'target'), 'file that happens to be called target\n');
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
+  gitSync(repo, 'add', '-A');
+  gitSync(repo, 'commit', '-qm', 'init');
+
+  // Editing the file named `target` is a real change.
+  const editing = new OverlayWorkspace(repo);
+  await editing.edit('target', 'file that', 'FILE that');
+  await editing.edit('app.js', 'one', 'ONE');
+  const edited = await editing.diff();
+  assert.deepEqual(edited.files.map(file => file.rel_path), ['app.js', 'target']);
+  await editing.dispose();
+
+  // Deleting it is a real deletion, too.
+  const deleting = new OverlayWorkspace(repo);
+  const removed = await deleting.shell('rm target', '.', 30);
+  assert.equal(removed.isError, false);
+  const deleted = await deleting.diff();
+  assert.deepEqual(deleted.files.map(file => [file.rel_path, file.kind]), [['target', 'deleted']]);
+  await deleting.dispose();
+
+  // A tracked file called `node_modules` is the same story; a *directory* of that
+  // name is still ignored for the whole tree.
+  const dirRepo = await makeGitRepo('flare-target-dir-', 'node_modules/\ntarget/\n');
+  await fs.writeFile(path.join(dirRepo, 'app.js'), 'one\n');
+  gitSync(dirRepo, 'add', '-A');
+  gitSync(dirRepo, 'commit', '-qm', 'init');
+  const scratch = new OverlayWorkspace(dirRepo);
+  await scratch.write('target/debug/out', 'build\n');
+  await scratch.write('node_modules/pkg/index.js', 'dep\n');
+  await scratch.edit('app.js', 'one', 'ONE');
+  const dirDiff = await scratch.diff();
+  assert.deepEqual(dirDiff.files.map(file => file.rel_path), ['app.js']);
+  await scratch.dispose();
+
+  await fs.rm(repo, { recursive: true, force: true });
+  await fs.rm(dirRepo, { recursive: true, force: true });
+});
 
 test('parallel modify workspaces merge disjoint edits and mark conflicts', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-merge-'));

@@ -285,6 +285,9 @@ export function apply(ctx, config) {
           config,
           callId,
           signal: runSignal,
+          // `/btw` runs with no turn open, so a flagged action can never be
+          // prompted; it is allowed outright after screening instead.
+          allowIdleTurn: true,
         });
         const output = await runWorker({
           service: flareService,

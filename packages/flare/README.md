@@ -116,8 +116,10 @@ thread registers only `scout`, `audit`, and `modify`:
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
 - Change accounting mirrors flare-code's `collect_changes`:
-  `OverlayWorkspace.changedFiles()` skips `.git`, `node_modules`, `target`,
-  `.venv`, `__pycache__`, and anything the repository ignores — one batched
+  `OverlayWorkspace.changedFiles()` skips the always-ignored directories
+  (`.git`, `node_modules`, `target`, `.venv`, `__pycache__` — by directory, so a
+  tracked *file* of that name keeps its change, and a deletion counts unless the
+  deleted entry was an ignored directory) plus anything the repository ignores — one batched
   `git check-ignore -z --stdin` per call, index-aware so a tracked file a
   `.gitignore` pattern matches still counts, with the user's global excludes
   file disabled to match `load_repo_gitignores` (`.git_ignore(true)`,
@@ -163,10 +165,12 @@ thread registers only `scout`, `audit`, and `modify`:
   DSH's approval service throws `approval.request() outside an open turn` — its
   `approval/asked` + `approval/decided` audit pair must sit inside a turn — so a
   flagged `/btw` action (which runs with no turn open) used to fail closed. The
-  authorizer now reads `ctx.get('agents').turnBoundaryOf(session)`; when
-  `openTurnStartSeq === null` the screened action is allowed instead of prompted
-  (screening still runs), and a profile without an `agents` service keeps
-  failing closed. The authorizer's `signal` is also passed into
+  authorizer now reads `ctx.get('agents').turnBoundaryOf(session)`; only a
+  `/btw` run passes `allowIdleTurn: true`, for which a screened action is allowed
+  instead of prompted when `openTurnStartSeq === null` (screening still runs).
+  Every other worker — a scout/audit/modify that outlives its turn — fails closed
+  with `no turn is open to ask for approval` rather than running unapproved, and
+  a profile without an `agents` service keeps failing closed. The authorizer's `signal` is also passed into
   `approval.request`, so a pending modal is withdrawn on Esc or a `/btw` cancel
   rather than leaving the worker blocked.
 - Worker progress events (`onProgress` → `dsh-tui/worker-progress`) are `start`,

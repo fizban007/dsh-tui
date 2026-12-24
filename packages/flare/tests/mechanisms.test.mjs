@@ -234,9 +234,9 @@ test('read-only worker actions never prompt for approval by default', async () =
   clearSessionState('session-ro');
 });
 
-test('flagged actions are allowed when no turn is open, so /btw works while idle', async () => {
+test('a flagged action with no turn open is allowed only for /btw, everything else fails closed', async () => {
   const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
-  const makeAuthorizer = ({ boundary, approval = true, signal, outcome = 'allowed-once' } = {}) => {
+  const makeAuthorizer = ({ boundary, approval = true, signal, outcome = 'allowed-once', allowIdleTurn = false } = {}) => {
     const calls = { screens: 0, prompts: 0, requests: [] };
     const authorizer = createWorkerAuthorizer({
       ctx: {
@@ -267,22 +267,40 @@ test('flagged actions are allowed when no turn is open, so /btw works while idle
         },
       },
       config: {},
+      allowIdleTurn,
       ...(signal === undefined ? {} : { signal }),
     });
     return { authorizer, calls };
   };
+  const betweenTurns = { openTurnStartSeq: null, lastStepStartSeq: null, lastStepBoundary: null, lastTurn: 2 };
 
-  // Between turns (openTurnStartSeq === null): the screening still runs, but DSH's
-  // approval service would throw outside an open turn, so no prompt is attempted.
-  const idle = makeAuthorizer({ boundary: { openTurnStartSeq: null, lastStepStartSeq: null, lastStepBoundary: null, lastTurn: 2 } });
+  // A `/btw` side question (`allowIdleTurn`) runs with no turn open, so DSH's
+  // approval service would throw: screening still runs, the action is allowed.
+  const idle = makeAuthorizer({ boundary: betweenTurns, allowIdleTurn: true });
   assert.deepEqual(await idle.authorizer(action), { ok: true });
   assert.equal(idle.calls.screens, 1);
   assert.equal(idle.calls.prompts, 0);
 
-  // No approval service and no open turn: also allowed (nothing could have asked).
-  const idleNoApproval = makeAuthorizer({ boundary: { openTurnStartSeq: null }, approval: false });
+  // Same for a profile with no approval service at all.
+  const idleNoApproval = makeAuthorizer({ boundary: { openTurnStartSeq: null }, approval: false, allowIdleTurn: true });
   assert.deepEqual(await idleNoApproval.authorizer(action), { ok: true });
   assert.equal(idleNoApproval.calls.screens, 1);
+
+  // An ordinary worker whose turn has already closed (a scout/audit/modify that
+  // outlived the turn) does NOT get that allowance: screening runs, no prompt is
+  // attempted, and the action fails closed with an explanation.
+  const stale = makeAuthorizer({ boundary: betweenTurns });
+  const staleDecision = await stale.authorizer(action);
+  assert.equal(staleDecision.ok, false);
+  assert.match(staleDecision.reason, /unsafe action denied \(low score; no turn is open to ask for approval\)/);
+  assert.equal(stale.calls.screens, 1);
+  assert.equal(stale.calls.prompts, 0);
+
+  // …and it also fails closed when there is no approval service to ask.
+  const staleNoApproval = makeAuthorizer({ boundary: { openTurnStartSeq: null }, approval: false });
+  const staleDenied = await staleNoApproval.authorizer(action);
+  assert.equal(staleDenied.ok, false);
+  assert.match(staleDenied.reason, /no turn is open to ask for approval/);
 
   // A turn is open: the prompt path is unchanged, and a rejection still denies.
   const busy = makeAuthorizer({ boundary: { openTurnStartSeq: 7, lastStepStartSeq: 9, lastStepBoundary: 'step', lastTurn: 2 } });

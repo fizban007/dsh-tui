@@ -32,8 +32,16 @@ function hasGitComponent(rel) {
 const ALWAYS_IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', '.venv', '__pycache__']);
 const CHECK_IGNORE_TIMEOUT_MS = 10_000;
 
-function hasAlwaysIgnoredComponent(rel) {
-  return rel.split('/').some(part => ALWAYS_IGNORED_DIRS.has(part));
+/**
+ * Whether any *directory* on the way to `rel` is an always-ignored name.
+ * The final component is the path's own name, so a tracked file or directory
+ * called `target` (or `node_modules`, …) is not ignored for its own sake —
+ * only trees *inside* an ignored directory are.
+ */
+function hasAlwaysIgnoredAncestor(rel) {
+  const parts = rel.split('/');
+  parts.pop();
+  return parts.some(part => ALWAYS_IGNORED_DIRS.has(part));
 }
 
 /**
@@ -538,6 +546,20 @@ export class OverlayWorkspace {
   }
 
   /**
+   * Whether a deleted path is part of an always-ignored *directory* tree: either one
+   * of its ancestor directories is an ignored name, or it is itself an ignored name
+   * that the repository had as a directory. A tracked *file* called `target` is a
+   * real deletion and keeps its change.
+   */
+  async isAlwaysIgnoredDeletion(rel) {
+    if (hasAlwaysIgnoredAncestor(rel)) return true;
+    const name = rel.split('/').pop() ?? '';
+    if (!ALWAYS_IGNORED_DIRS.has(name)) return false;
+    const lower = await lstatOrUndefined(path.join(this.repoRoot, rel));
+    return lower?.isDirectory() === true;
+  }
+
+  /**
    * File creations, modifications and deletions in the upper layer that are part of
    * the repository's change set: always-ignored directories and gitignored paths
    * (`.gitignore`, `.git/info/exclude`, minus tracked-but-ignored files) are left
@@ -554,20 +576,24 @@ export class OverlayWorkspace {
       }
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-        if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
         const upperPath = path.join(dir, entry.name);
         const stat = await lstatOrUndefined(upperPath);
         if (stat === undefined) continue;
         if (stat.isCharacterDevice()) {
-          changes.push({ rel, kind: 'deleted' });
+          if (!(await this.isAlwaysIgnoredDeletion(rel))) changes.push({ rel, kind: 'deleted' });
           continue;
         }
         if (stat.isDirectory()) {
+          // Always-ignored directory names (node_modules, target, .venv,
+          // __pycache__) hold for the whole tree — but only for directories, so a
+          // regular file (or link) that happens to share the name still counts.
+          if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
           await walk(upperPath, rel);
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
-          changes.push({ rel: relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4), kind: 'deleted' });
+          const target = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
+          if (!(await this.isAlwaysIgnoredDeletion(target))) changes.push({ rel: target, kind: 'deleted' });
           continue;
         }
         const lowerPath = path.join(this.repoRoot, rel);
@@ -593,8 +619,9 @@ export class OverlayWorkspace {
     await walk(this.upper, '');
     // Always-ignored directory names (node_modules, target, .venv, __pycache__) hold
     // for the whole tree; anything else the repository ignores is asked of git once,
-    // in a single batch.
-    const candidates = changes.filter(change => !hasAlwaysIgnoredComponent(change.rel));
+    // in a single batch. Only *ancestor* directories count, so a tracked file named
+    // `target` keeps its change.
+    const candidates = changes.filter(change => !hasAlwaysIgnoredAncestor(change.rel));
     const ignored = await gitIgnoredRelPaths(this.repoRoot, candidates.map(change => change.rel));
     const kept = ignored === undefined ? candidates : candidates.filter(change => !ignored.has(change.rel));
     kept.sort((a, b) => a.rel.localeCompare(b.rel));
