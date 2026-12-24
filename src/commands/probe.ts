@@ -24,37 +24,62 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
     console.error(`probe failed: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
-  const caps = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
-  const report = {
-    target: options.target.name,
-    profile: options.target.profile,
-    mode: options.mode,
-    cwd: options.target.cwd,
-    route: connection.route,
-    serverInfo: connection.serverInfo,
-    bridge: caps?.dshTui ?? null,
-    overlay: connection.overlaySummary,
-    diagnostics: connection.diagnostics(),
+  // `connect()` handed the child and the overlay temp directory to us and detached its
+  // startup handlers, so an interrupt while the report prints (or while `close()` waits for
+  // the child) would otherwise leave both behind. The listeners stop the child, remove the
+  // overlay through `close()` and then exit; they are detached again in the `finally`.
+  const active = connection
+  let interrupted: NodeJS.Signals | undefined
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (interrupted !== undefined) return
+    interrupted = signal
+    void active.close().catch(() => { /* already gone */ }).finally(() => {
+      process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143)
+    })
   }
-  if (options.json) {
-    console.log(JSON.stringify(report, null, 2))
-  } else {
-    console.log(`target:     ${report.target} (profile ${report.profile}, ${report.mode})`)
-    console.log(`cwd:        ${report.cwd}`)
-    console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
-    console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())
-    console.log(`bridge:     ${report.bridge === null ? 'stock SDK server (no extensions)' : `v${report.bridge.version ?? '?'} — ${(report.bridge.methods ?? []).join(', ')}`}`)
-    const overridden = (report.overlay.overridden ?? []).length > 0 ? report.overlay.overridden.join(', ') : 'none'
-    const ignoredOverrides = (report.overlay.ignoredOverrides ?? []).length > 0 ? ` · ignored ${report.overlay.ignoredOverrides.join(', ')}` : ''
-    console.log(`overlay:    disabled ${report.overlay.disabled.length > 0 ? report.overlay.disabled.join(', ') : 'none'} · inserted ${report.overlay.inserted.length > 0 ? report.overlay.inserted.join(', ') : 'none'} · overridden ${overridden}${ignoredOverrides}`)
-    if (report.diagnostics.length === 0) {
-      console.log('diagnostics: none')
-    } else {
-      console.log('diagnostics:')
-      for (const line of report.diagnostics.slice(0, 12)) console.log(`  ${line}`)
+  const onSigint = (): void => { onSignal('SIGINT') }
+  const onSigterm = (): void => { onSignal('SIGTERM') }
+  const onSighup = (): void => { onSignal('SIGHUP') }
+  process.once('SIGINT', onSigint)
+  process.once('SIGTERM', onSigterm)
+  process.once('SIGHUP', onSighup)
+  try {
+    const caps = active.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
+    const report = {
+      target: options.target.name,
+      profile: options.target.profile,
+      mode: options.mode,
+      cwd: options.target.cwd,
+      route: active.route,
+      serverInfo: active.serverInfo,
+      bridge: caps?.dshTui ?? null,
+      overlay: active.overlaySummary,
+      diagnostics: active.diagnostics(),
     }
+    if (options.json) {
+      console.log(JSON.stringify(report, null, 2))
+    } else {
+      console.log(`target:     ${report.target} (profile ${report.profile}, ${report.mode})`)
+      console.log(`cwd:        ${report.cwd}`)
+      console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
+      console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())
+      console.log(`bridge:     ${report.bridge === null ? 'stock SDK server (no extensions)' : `v${report.bridge.version ?? '?'} — ${(report.bridge.methods ?? []).join(', ')}`}`)
+      const overridden = (report.overlay.overridden ?? []).length > 0 ? report.overlay.overridden.join(', ') : 'none'
+      const ignoredOverrides = (report.overlay.ignoredOverrides ?? []).length > 0 ? ` · ignored ${report.overlay.ignoredOverrides.join(', ')}` : ''
+      console.log(`overlay:    disabled ${report.overlay.disabled.length > 0 ? report.overlay.disabled.join(', ') : 'none'} · inserted ${report.overlay.inserted.length > 0 ? report.overlay.inserted.join(', ') : 'none'} · overridden ${overridden}${ignoredOverrides}`)
+      if (report.diagnostics.length === 0) {
+        console.log('diagnostics: none')
+      } else {
+        console.log('diagnostics:')
+        for (const line of report.diagnostics.slice(0, 12)) console.log(`  ${line}`)
+      }
+    }
+    if (options.showOverlay) console.log(`\n--- overlay (${active.overlayPath}) ---\n${active.overlayText}`)
+    await active.close()
+    return 0
+  } finally {
+    process.removeListener('SIGINT', onSigint)
+    process.removeListener('SIGTERM', onSigterm)
+    process.removeListener('SIGHUP', onSighup)
   }
-  if (options.showOverlay) console.log(`\n--- overlay (${connection.overlayPath}) ---\n${connection.overlayText}`)
-  await connection.close()
-  return 0
 }

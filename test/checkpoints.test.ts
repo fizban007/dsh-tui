@@ -1,7 +1,8 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   captureBaselineCheckpoint,
@@ -23,6 +24,8 @@ import {
   isProcessAlive,
   loadCheckpoints,
   readLockPid,
+  readLockToken,
+  saveCheckpointAsync,
   MAX_CHECKPOINTS_PER_SESSION,
   pruneCheckpoints,
   recordCaptureFailure,
@@ -276,18 +279,60 @@ describe('rewind checkpoints', () => {
     expect(await inspectGitRepoRoot(repo, controller.signal)).toEqual({ kind: 'aborted' })
     expect((await snapshotWorkingTree(repo, { signal: controller.signal })).aborted).toBe(true)
 
-    // A host without git on PATH is a real error rather than "not a work tree".
+    // A host without `git` on PATH has nothing to snapshot, so it is skipped like a plain
+    // directory instead of warning on every turn — see the dedicated case below.
     const savedPath = process.env.PATH
     const emptyBin = tempDir('dsh-tui-checkpoint-nogit-')
     try {
       process.env.PATH = emptyBin
       const missing = await snapshotWorkingTree(repo)
       expect(missing.ok).toBe(false)
-      expect(missing.notGitWorkTree).toBeUndefined()
-      expect(missing.error).toMatch(/spawn|git/i)
+      expect(missing.notGitWorkTree).toBe(true)
     } finally {
       process.env.PATH = savedPath
     }
+  })
+
+  it('skips a host with no git binary in silence while a corrupt .git stays an error', async () => {
+    // No `git` binary on PATH (`ENOENT`): nothing can be snapshotted and nothing the user
+    // could do from inside the TUI would help, so it is treated as "no work tree here" —
+    // no failure sidecar, no warn notice — and the conversation still rewinds.
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const savedPath = process.env.PATH
+    const emptyBin = tempDir('dsh-tui-checkpoint-nogit-skip-')
+    try {
+      process.env.PATH = emptyBin
+      expect(await inspectGitRepoRoot(repo)).toEqual({ kind: 'not-repo' })
+
+      const snapshot = await snapshotWorkingTree(repo)
+      expect(snapshot.ok).toBe(false)
+      expect(snapshot.notGitWorkTree).toBe(true)
+      expect(snapshot.error).toContain('not a git work tree')
+
+      const skipped = await captureTurnCheckpoint({ sessionId: 'session-nogit', turn: 1, cwd: repo, env })
+      expect(skipped.ok).toBe(false)
+      expect(skipped.skipped).toBe(true)
+      expect(skipped.checkpoint).toBeUndefined()
+      expect(existsSync(checkpointMetaPath('session-nogit', env))).toBe(false)
+      expect(captureFailureFor('session-nogit', 1, env)).toBeUndefined()
+      expect(checkpointMissReason('session-nogit', 1, env)).toEqual({ reason: 'not-recorded' })
+    } finally {
+      process.env.PATH = savedPath
+    }
+
+    // A corrupt `.git` is not a missing binary: git answered and said the repository is
+    // broken, so it stays a real error that reaches the sidecar and the notice.
+    const broken = tempDir('dsh-tui-checkpoint-broken-git-')
+    writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent/repository\n', 'utf8')
+    const inspected = await inspectGitRepoRoot(broken)
+    expect(inspected.kind).toBe('error')
+    const failed = await captureTurnCheckpoint({ sessionId: 'session-corrupt-git', turn: 1, cwd: broken, env })
+    expect(failed.ok).toBe(false)
+    expect(failed.skipped).toBeUndefined()
+    expect(failed.error).toContain('git rev-parse --show-toplevel')
+    expect(captureFailureFor('session-corrupt-git', 1, env)?.error).toContain('git rev-parse --show-toplevel')
+    expect(checkpointMissReason('session-corrupt-git', 1, env)).toMatchObject({ reason: 'capture-failed' })
   })
 
   it('omits seq when the event carried none and rejects bad input', async () => {
@@ -739,6 +784,64 @@ describe('restoring a checkpoint tree', () => {
     expect((await restoreGitTree(repo, 'not-a-tree')).ok).toBe(false)
     // The repository is untouched by a failed restore.
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+})
+
+describe('repo-local exclude patterns travel with a checkpoint (audit S10)', () => {
+  it('keeps a file .git/info/exclude ignored at the target turn after it is un-excluded', async () => {
+    const repo = gitRepo()
+    const excludeFile = join(repo, '.git', 'info', 'exclude')
+    writeFileSync(excludeFile, '# local secrets\nsecret.local\n', 'utf8')
+
+    // Turn 1: secret.local is ignored through .git/info/exclude — which lives in no tree —
+    // so the snapshot has no entry for it. The capture remembers the patterns that ignored it.
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    writeFileSync(join(repo, 'secret.local'), 'TOP SECRET\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(turn1.infoExclude).toBe('secret.local')
+    expect(await gitTreePaths(repo, turn1.tree as string)).not.toContain('secret.local')
+
+    // Turn 2: the pattern is gone, so secret.local is an ordinary file and lands in the
+    // snapshot, beside a plain file the later turn created.
+    writeFileSync(excludeFile, '# nothing ignored\n', 'utf8')
+    writeFileSync(join(repo, 'plain.txt'), 'created in turn 2\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(turn2.infoExclude).toBeUndefined()
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('secret.local')
+
+    // Restoring turn 1: secret.local is in the pre-restore snapshot but not in the target
+    // tree, and the on-disk rules no longer ignore it — the checkpoint's own patterns keep
+    // it, while the plain file is still removed.
+    const restored = await restoreGitTree(repo, turn1.tree as string, {
+      currentTree: turn2.tree as string,
+      targetInfoExclude: turn1.infoExclude,
+    })
+    expect(restored.ok).toBe(true)
+    expect(restored.removed).toBe(1)
+    expect(readFileSync(join(repo, 'secret.local'), 'utf8')).toBe('TOP SECRET\n')
+    expect(existsSync(join(repo, 'plain.txt'))).toBe(false)
+
+    // Without those patterns the same restore deletes it: that is the failure the
+    // checkpoint's copy exists to prevent.
+    const naive = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(naive.ok).toBe(true)
+    expect(existsSync(join(repo, 'secret.local'))).toBe(false)
+  })
+
+  it('stores the patterns on the checkpoint and its pre-rewind state', () => {
+    const { env } = stateEnv()
+    const tree = 'a'.repeat(40)
+    expect(saveCheckpoint({ sessionId: 's-info', turn: 1, tree, createdAt: 1, infoExclude: 'secret.local' }, env).ok).toBe(true)
+    // A re-capture that reports no patterns keeps the ones the turn was captured with.
+    expect(saveCheckpoint({ sessionId: 's-info', turn: 1, tree, createdAt: 2 }, env).ok).toBe(true)
+    expect(loadCheckpoints('s-info', env)[0]?.infoExclude).toBe('secret.local')
+    // The pre-rewind state records the patterns that were in force when it was snapshotted.
+    expect(saveRewindState('s-info', 1, 'b'.repeat(40), env, () => 3, undefined, 'other.local').ok).toBe(true)
+    const entry = loadCheckpoints('s-info', env)[0]
+    expect(entry?.infoExclude).toBe('secret.local')
+    expect(entry?.rewind?.infoExclude).toBe('other.local')
   })
 })
 
@@ -1375,6 +1478,159 @@ describe('checkpoint store lock staleness and async wait (audit S19)', () => {
       rmSync(lock, { force: true })
     }
   }, 20_000)
+
+  it('names a unique token in the lock so a release can be told from another writer', () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-token', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    // Legacy lock shapes name no token, so they are only ever recognised as stale by age or
+    // a dead PID — never treated as ours.
+    writeFileSync(lock, '12345\n', 'utf8')
+    expect(readLockToken(lock)).toBeUndefined()
+    writeFileSync(lock, `${JSON.stringify({ pid: 12345, createdAt: Date.now() })}\n`, 'utf8')
+    expect(readLockToken(lock)).toBeUndefined()
+    rmSync(lock, { force: true })
+
+    expect(saveCheckpoint({ sessionId: 's-token', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
+    expect(existsSync(lock)).toBe(false)
+  })
+
+  it('never breaks the lock while another writer holds the reaper guard', async () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-reap', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const reap = `${lock}.reap`
+    const dead = deadPid()
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    // Another writer is breaking this stale lock right now: its guard is fresh, so the
+    // lock is its to break and nobody else may unlink it.
+    writeFileSync(reap, '', 'utf8')
+
+    const saving = saveCheckpointAsync({ sessionId: 's-reap', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env)
+    await new Promise<void>(resolveWait => { setTimeout(resolveWait, 150) })
+    expect(readLockPid(lock)).toBe(dead)
+    expect(existsSync(reap)).toBe(true)
+
+    // The other reaper finishes: with the guard gone the same stale lock is broken now.
+    rmSync(reap, { force: true })
+    const saved = await saving
+    expect(saved.ok).toBe(true)
+    expect(loadCheckpoints('s-reap', env).map(entry => entry.turn)).toEqual([1])
+    expect(existsSync(lock)).toBe(false)
+  }, 20_000)
+
+  it('takes over a reaper guard a dead writer left behind', () => {
+    const { env } = stateEnv()
+    const file = checkpointsPath('s-reap-stale', env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const reap = `${lock}.reap`
+    const dead = deadPid()
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    writeFileSync(reap, '', 'utf8')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(reap, old, old)
+
+    // A guard its holder died with must not block the store forever: it is taken over and
+    // the stale lock is broken in the same attempt.
+    expect(saveCheckpoint({ sessionId: 's-reap-stale', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
+    expect(loadCheckpoints('s-reap-stale', env).map(entry => entry.turn)).toEqual([1])
+    expect(existsSync(lock)).toBe(false)
+    expect(existsSync(reap)).toBe(false)
+  }, 20_000)
+
+  it('loses no entries when parallel async writers all see the same dead-PID lock', async () => {
+    const { env } = stateEnv()
+    const sessionId = 's-parallel'
+    const file = checkpointsPath(sessionId, env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const dead = deadPid()
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+
+    // Every writer starts while the dead writer's lock is still there, so all of them see
+    // it as stale at once. A check-then-remove break lets one writer drop another's fresh
+    // lock and lose that writer's entry; the guarded break must keep every one of them.
+    const writers = 8
+    const results = await Promise.all(Array.from({ length: writers }, (_, index) =>
+      saveCheckpointAsync({
+        sessionId,
+        turn: index + 1,
+        tree: `${String(index + 1).padStart(2, '0')}`.repeat(20).slice(0, 40),
+        createdAt: index + 1,
+      }, env)))
+    expect(results.map(result => result.ok)).toEqual(Array.from({ length: writers }, () => true))
+    expect(loadCheckpoints(sessionId, env).map(entry => entry.turn)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(existsSync(lock)).toBe(false)
+    expect(existsSync(`${lock}.reap`)).toBe(false)
+  }, 30_000)
+
+  it('loses no entries when separate processes race for a dead-PID lock', async () => {
+    const { env } = stateEnv()
+    const sessionId = 's-processes'
+    const file = checkpointsPath(sessionId, env)
+    mkdirSync(dirname(file), { recursive: true })
+    const lock = `${file}.lock`
+    const dead = deadPid()
+    writeFileSync(lock, `${JSON.stringify({ pid: dead, createdAt: Date.now() })}\n`, 'utf8')
+    const moduleUrl = pathToFileURL(resolve(__dirname, '..', 'src', 'state', 'checkpoints.ts')).href
+
+    // Real processes, each its own PID: the interleaving the guard exists for is
+    // cross-process (one writer's `rm` landing between another's `rm` and `wx` create).
+    // They wait on a `go` file so every one of them reaches the lock in the same instant —
+    // staggered process startup would otherwise hide the race.
+    const writers = 6
+    // A burst of saves per child: one lock acquisition is too short a critical section for
+    // two processes to collide in, a burst of them collides quickly.
+    const perChild = 8
+    const goFile = join(dirname(file), 'go')
+    const readyFiles = Array.from({ length: writers }, (_, index) => join(dirname(file), `ready-${index + 1}`))
+    const children = Array.from({ length: writers }, (_, index) => {
+      const firstTurn = index * perChild + 1
+      const script = [
+        `import { existsSync, writeFileSync } from 'node:fs'`,
+        `const { saveCheckpoint } = await import(${JSON.stringify(moduleUrl)})`,
+        `writeFileSync(${JSON.stringify(readyFiles[index])}, 'ready\\n')`,
+        `while (!existsSync(${JSON.stringify(goFile)})) { await new Promise(r => { setTimeout(r, 1) }) }`,
+        `const results = []`,
+        `for (let k = 0; k < ${perChild}; k += 1) {`,
+        `  const turn = ${firstTurn} + k`,
+        `  const tree = String(turn).padStart(2, '0').repeat(20).slice(0, 40)`,
+        `  results.push(saveCheckpoint({ sessionId: ${JSON.stringify(sessionId)}, turn, tree, createdAt: turn }, process.env))`,
+        `}`,
+        'process.stdout.write(JSON.stringify({ ok: results.every(result => result.ok), failed: results.filter(result => !result.ok) }))',
+      ].join('\n')
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      let err = ''
+      child.stdout?.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+      child.stderr?.on('data', (chunk: Buffer) => { err += chunk.toString('utf8') })
+      return new Promise<{ ok: boolean; out: string; err: string }>((resolveChild) => {
+        child.on('close', () => {
+          let ok = false
+          try { ok = JSON.parse(out).ok === true } catch { ok = false }
+          resolveChild({ ok, out, err })
+        })
+      })
+    })
+    // Let every child boot and park on the barrier, then release them in the same instant.
+    const readyDeadline = Date.now() + 20_000
+    while (Date.now() < readyDeadline && readyFiles.some(ready => !existsSync(ready))) {
+      await new Promise<void>(resolveWait => { setTimeout(resolveWait, 10) })
+    }
+    writeFileSync(goFile, 'go\n', 'utf8')
+    const results = await Promise.all(children)
+    expect(results.map(result => result.ok), JSON.stringify(results)).toEqual(Array.from({ length: writers }, () => true))
+    const expected = Array.from({ length: writers * perChild }, (_, index) => index + 1)
+    expect(loadCheckpoints(sessionId, env).map(entry => entry.turn)).toEqual(expected)
+    expect(existsSync(lock)).toBe(false)
+    expect(existsSync(`${lock}.reap`)).toBe(false)
+  }, 60_000)
 })
 
 describe('submodule safety (audit B21)', () => {

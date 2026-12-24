@@ -29,7 +29,9 @@ import { dirname, join, relative, resolve } from 'node:path'
  * session whose working directory is a subdirectory still snapshots and restores the
  * whole repository rather than only that subdirectory. A restore removes the files a
  * later turn created except those the target's own `.gitignore` ignores (asked of
- * `git check-ignore` after the target's ignore files are checked out).
+ * `git check-ignore` after the target's ignore files are checked out) — and except the
+ * ones its `.git/info/exclude` ignored at that turn, whose patterns travel with the
+ * checkpoint because that file lives in no tree (audit S10).
  *
  * Neither half runs a repository-configured command: every git call sets
  * `core.fsmonitor=false` and nulls each configured `filter.<driver>` that
@@ -45,9 +47,11 @@ import { dirname, join, relative, resolve } from 'node:path'
  * The store is a JSON file per session, written **atomically** as a versioned envelope
  * (`{ "version": 2, "entries": [...] }`; a bare array from an older build still reads and
  * upgrades on its next write — audit B20): every read-modify-write takes a lock file
- * (`<store>.lock`, broken once it is old or names a dead PID, and waited for
- * asynchronously by the background capture — audit S19), reads, writes a temporary file in
- * the same directory and renames it over the store, so a reader never sees a half-written
+ * (`<store>.lock`, naming `{ pid, createdAt, token }`, broken only while a reaper guard
+ * proves it is still stale and released only by the writer that holds its token, and
+ * waited for asynchronously by the background capture — audit S19 and its stale-break
+ * race fix), reads, writes a temporary file in the same directory and renames it over the
+ * store, so a reader never sees a half-written
  * file and two writers (two TUI processes, or a capture racing a rewind's carry-over)
  * cannot wipe each other's entries. A store that cannot be parsed is moved aside to
  * `<store>.bak` before the first write that replaces it, so the unreadable contents are
@@ -113,6 +117,12 @@ const GIT_TIMEOUT_MS = 15_000
  * listing that did not fit. Listings get this cap and report an overflow as such.
  */
 export const GIT_LISTING_MAX_BYTES = 256 * 1024 * 1024
+/**
+ * Cap on the `<git-dir>/info/exclude` patterns kept with a checkpoint (64 KiB). The file
+ * is the repository's local ignore list — usually a handful of lines — and a checkpoint
+ * stores it beside the tree so a restore can honour it (audit S10).
+ */
+export const INFO_EXCLUDE_MAX_BYTES = 64 * 1024
 /** Environment variables that would point `git` at a different repository or index. */
 const GIT_ENV_KEYS = [
   'GIT_DIR',
@@ -181,6 +191,17 @@ export interface TurnCheckpoint {
    */
   repoRoot?: string
   /**
+   * The repository's own exclude patterns (`<git-dir>/info/exclude`, non-empty non-comment
+   * lines) as they stood when this tree was captured (audit S10).
+   *
+   * `.git/info/exclude` is in no tree — neither the snapshot nor a restore checks it out —
+   * so a file it ignored at this turn can be un-ignored by a later turn, land in that
+   * turn's snapshot, and then be deleted by a restore back to this one (the target's
+   * on-disk rules no longer ignore it). Remembering the turn's own patterns lets the
+   * restore treat what it ignored as ignored too. Absent on entries written by older builds.
+   */
+  infoExclude?: string
+  /**
    * The working tree as it stood just before a `/rewind` was taken from this
    * session at this turn — the state the rewind left behind. `/rewind 0` restores
    * it, so a rewind can be undone from the session that was left (or from the
@@ -198,6 +219,8 @@ export interface RewindState {
   createdAt: number
   /** The work tree this pre-rewind tree was captured in (see {@link TurnCheckpoint.repoRoot}). */
   repoRoot?: string
+  /** The exclude patterns in force for this tree (see {@link TurnCheckpoint.infoExclude}). */
+  infoExclude?: string
 }
 
 /**
@@ -612,8 +635,9 @@ export type GitRepoInspection =
 /**
  * Git's own wording when a directory really holds no work tree: outside any repository,
  * or inside a bare one (git refuses `--show-toplevel` there). Anything else on a failing
- * `rev-parse` — a missing binary, a timeout, `detected dubious ownership`, a `.git` file
- * pointing nowhere — is a real error and must not be mistaken for "no repository here".
+ * `rev-parse` — a timeout, `detected dubious ownership`, a `.git` file pointing nowhere —
+ * is a real error and must not be mistaken for "no repository here". A host with no `git`
+ * binary (`ENOENT`) is handled separately: nothing there can be snapshotted at all.
  */
 const NOT_A_REPO_MESSAGES = [
   /not a git repository/i,
@@ -632,8 +656,13 @@ const NOT_A_REPO_MESSAGES = [
  *
  * Only the "not a work tree" verdict may be skipped silently (`notGitWorkTree`): that is
  * a directory with nothing to snapshot, not a capture that went wrong. A failing git has
- * to be reported as the failure it is, or a timeout or a missing binary would look like a
+ * to be reported as the failure it is, or a timeout or a corrupt `.git` would look like a
  * plain directory and the turn's checkpoint would vanish without a word.
+ *
+ * A host with no `git` binary at all (`ENOENT`) is the one other case that is not a
+ * failure: there is nothing to snapshot there and no way to fix it from inside the TUI,
+ * so warning on every single turn would be noise. It reads as "no work tree here" — the
+ * conversation still rewinds, only the tree half is unavailable.
  */
 export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Promise<GitRepoInspection> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { kind: 'not-repo' }
@@ -645,6 +674,10 @@ export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Pro
       ? { kind: 'repo', root: resolve(root) }
       : { kind: 'error', error: 'git rev-parse --show-toplevel: returned no repository root' }
   }
+  // No `git` binary on PATH: nothing to snapshot and nothing the user can do from here, so
+  // it is skipped like a plain directory instead of warning on every turn. A timeout, a
+  // permission problem or a corrupt `.git` still falls through to the error below.
+  if (result.enoent === true) return { kind: 'not-repo' }
   if (result.code === 128 && NOT_A_REPO_MESSAGES.some(pattern => pattern.test(result.stderr))) return { kind: 'not-repo' }
   return { kind: 'error', error: `git rev-parse --show-toplevel: ${gitDetail(result.stderr, 'failed')}` }
 }
@@ -661,12 +694,65 @@ export async function gitRepoRoot(cwd: string, signal?: AbortSignal): Promise<st
   return inspected.kind === 'repo' ? inspected.root : undefined
 }
 
+/** Why a checkpoint's recorded work tree cannot be restored into the directory being rewound. */
+export type CheckpointRepoRootReason = 'missing' | 'not-repo' | 'mismatch'
+
+export interface CheckpointRepoRootCheck {
+  ok: boolean
+  /** The work tree both sides name (canonical), when they agree. */
+  repoRoot?: string
+  reason?: CheckpointRepoRootReason
+  /** One-line reason, naming both worktrees when they differ. */
+  error?: string
+}
+
+/**
+ * Whether a checkpoint's recorded work tree (`TurnCheckpoint.repoRoot`, or a rewind entry's)
+ * is the work tree `/rewind` is about to restore into.
+ *
+ * Worktrees of one repository share the object store, so the same tree id resolves in every
+ * one of them: restoring a checkpoint captured in worktree A inside worktree B would
+ * silently overwrite B's files. A checkpoint written before `repoRoot` was recorded
+ * (a legacy entry) cannot be placed in any work tree at all, so it is refused too rather
+ * than assumed to belong here.
+ *
+ * A pure read: the caller decides what a refusal means (a `/rewind` stops before it forks
+ * the conversation or records a recovery point). Never throws.
+ * @param {string} cwd directory the restore would run in (any path inside the work tree)
+ * @param {string | undefined} checkpointRepoRoot the work tree the checkpoint recorded
+ * @returns {Promise<CheckpointRepoRootCheck>}
+ */
+export async function verifyCheckpointRepoRoot(
+  cwd: string,
+  checkpointRepoRoot: string | undefined,
+): Promise<CheckpointRepoRootCheck> {
+  if (typeof checkpointRepoRoot !== 'string' || checkpointRepoRoot.length === 0) {
+    return { ok: false, reason: 'missing', error: 'the checkpoint records no worktree root (older store format)' }
+  }
+  const root = await gitRepoRoot(cwd)
+  if (root === undefined) {
+    return { ok: false, reason: 'not-repo', error: `${cwd} is not a git work tree` }
+  }
+  const expected = canonicalRoot(checkpointRepoRoot)
+  const actual = canonicalRoot(root)
+  if (expected !== actual) {
+    return { ok: false, reason: 'mismatch', error: `checkpoint belongs to worktree ${expected}, not ${actual}` }
+  }
+  return { ok: true, repoRoot: expected }
+}
+
 export interface SnapshotResult {
   ok: boolean
   /** The tree id, when the snapshot succeeded. */
   tree?: string
   /** The work tree the snapshot was taken in (the canonical repository root). */
   repoRoot?: string
+  /**
+   * The repository's exclude patterns (`<git-dir>/info/exclude`) in force at the capture,
+   * kept so a restore back to this tree still knows what it ignored (audit S10). Absent
+   * when the repository has no info/exclude of its own.
+   */
+  infoExclude?: string
   error?: string
   /** The caller's signal aborted the snapshot before it finished (audit S13). */
   aborted?: boolean
@@ -755,6 +841,46 @@ async function clearStatCache(root: string, env: NodeJS.ProcessEnv, signal?: Abo
 }
 
 /**
+ * The repository's own exclude patterns (`<git-dir>/info/exclude`) as a newline-joined
+ * string of its non-empty, non-comment lines — `undefined` when the file is missing, holds
+ * nothing usable, or git cannot say where it is.
+ *
+ * `.git/info/exclude` lives in no tree: neither the snapshot nor a restore checks it out.
+ * A file it ignored at turn N can therefore be un-ignored by turn N+1, land in that turn's
+ * snapshot, and then be deleted by a restore back to turn N — where the target's on-disk
+ * rules no longer ignore it. Keeping the turn's own patterns lets the restore treat what
+ * they ignored as ignored too (audit S10).
+ *
+ * Best-effort: never throws, and the content is capped at {@link INFO_EXCLUDE_MAX_BYTES}
+ * (a cut line is dropped rather than stored half-written).
+ */
+async function readInfoExclude(root: string, signal?: AbortSignal): Promise<string | undefined> {
+  const gitPath = await gitStdout(['rev-parse', '--git-path', 'info/exclude'], root, gitEnv(undefined), signal)
+  if (gitPath === undefined || gitPath.length === 0) return undefined
+  const file = resolve(root, gitPath)
+  let bytes: Buffer
+  try {
+    bytes = readFileSync(file)
+  } catch {
+    return undefined
+  }
+  let text = bytes.subarray(0, INFO_EXCLUDE_MAX_BYTES).toString('utf8')
+  if (bytes.length > INFO_EXCLUDE_MAX_BYTES) {
+    // Drop a pattern the cap cut in half: a partial line would ignore something nobody wrote.
+    const lastNewline = text.lastIndexOf('\n')
+    text = lastNewline < 0 ? '' : text.slice(0, lastNewline)
+  }
+  const lines: string[] = []
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '')
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue
+    lines.push(line)
+  }
+  return lines.length === 0 ? undefined : lines.join('\n')
+}
+
+/**
  * Snapshot the working tree at `cwd` and report why it failed.
  *
  * The snapshot runs through a temporary index, so the repository's real index —
@@ -798,9 +924,12 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!wrote.ok) return { ok: false, error: `git write-tree: ${gitDetail(wrote.stderr, 'failed')}` }
     const tree = wrote.stdout.trim()
-    return isTreeId(tree)
-      ? { ok: true, tree, repoRoot: canonicalRoot(root) }
-      : { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
+    if (!isTreeId(tree)) return { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
+    // The repository's own exclude patterns travel with the tree (audit S10): they live in
+    // `.git/info/exclude`, which no tree holds, so a restore could not otherwise know what
+    // this turn ignored.
+    const infoExclude = await readInfoExclude(root, signal)
+    return { ok: true, tree, repoRoot: canonicalRoot(root), ...(infoExclude === undefined ? {} : { infoExclude }) }
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
@@ -829,6 +958,12 @@ function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoi
     const rewindRoot = rewind !== undefined && typeof rewind.repoRoot === 'string' && rewind.repoRoot.length > 0
       ? rewind.repoRoot
       : undefined
+    const infoExclude = typeof candidate.infoExclude === 'string' && candidate.infoExclude.length > 0
+      ? candidate.infoExclude
+      : undefined
+    const rewindExclude = rewind !== undefined && typeof rewind.infoExclude === 'string' && rewind.infoExclude.length > 0
+      ? rewind.infoExclude
+      : undefined
     out.push({
       sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
       turn: Math.trunc(candidate.turn),
@@ -836,12 +971,14 @@ function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoi
       tree: candidate.tree,
       createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
       ...(repoRoot === undefined ? {} : { repoRoot }),
+      ...(infoExclude === undefined ? {} : { infoExclude }),
       ...(rewind !== undefined && typeof rewind.tree === 'string' && rewind.tree.length > 0
         ? {
             rewind: {
               tree: rewind.tree,
               createdAt: typeof rewind.createdAt === 'number' && Number.isFinite(rewind.createdAt) ? rewind.createdAt : 0,
               ...(rewindRoot === undefined ? {} : { repoRoot: rewindRoot }),
+              ...(rewindExclude === undefined ? {} : { infoExclude: rewindExclude }),
             },
           }
         : {}),
@@ -949,8 +1086,9 @@ function storeLockPath(file: string): string {
 /**
  * The PID a lock file names, when it names one.
  *
- * The lock carries `{ "pid": …, "createdAt": … }`; an older build wrote the bare PID and
- * a newline, and both are read so a lock left by either can be recognised as dead.
+ * The lock carries `{ "pid": …, "createdAt": …, "token": … }`; an older build wrote the
+ * bare PID and a newline (and a later one `{ pid, createdAt }` without a token), and all
+ * are read so a lock left by any of them can be recognised as dead.
  */
 export function readLockPid(lockPath: string): number | undefined {
   let text: string
@@ -1013,18 +1151,138 @@ export function isLockStale(lockPath: string): boolean {
   return pid !== undefined && pid !== process.pid && !isProcessAlive(pid)
 }
 
-/** Create the lock exclusively, writing this process's identity into it. */
-function tryCreateLock(lock: string): boolean {
+/** Sequence for lock tokens: unique per lock acquisition within this process. */
+let lockTokenSeq = 0
+
+/** A fresh token naming one lock acquisition, so a release never removes another writer's lock. */
+function newLockToken(): string {
+  lockTokenSeq += 1
+  return `${process.pid}-${Date.now()}-${lockTokenSeq}-${Math.random().toString(36).slice(2)}`
+}
+
+/** The outcome of trying to take the store lock: either held (with its token) or not. */
+export type LockAttempt = { acquired: true; token: string } | { acquired: false }
+
+/**
+ * The token a lock file carries, when it carries one.
+ *
+ * Every lock this build writes names `{ "pid": …, "createdAt": …, "token": … }`; the token
+ * is what makes a release safe — a lock another writer took over must never be deleted by
+ * the writer that lost it. A lock a legacy build wrote (a bare PID, or `{ pid, createdAt }`)
+ * has no token.
+ */
+export function readLockToken(lockPath: string): string | undefined {
+  let text: string
   try {
-    const fd = openSync(lock, 'wx', FILE_MODE)
-    try {
-      writeFileSync(fd, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`, 'utf8')
-    } catch { /* the lock exists either way */ }
-    closeSync(fd)
-    return true
+    text = readFileSync(lockPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(text.trim()) as { token?: unknown }
+    const token = parsed?.token
+    return typeof token === 'string' && token.length > 0 ? token : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Create the lock exclusively, writing this process's identity and a unique token into it. */
+function tryCreateLock(lock: string): LockAttempt {
+  const token = newLockToken()
+  let fd: number
+  try {
+    fd = openSync(lock, 'wx', FILE_MODE)
   } catch (error) {
-    if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') return false
+    if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') return { acquired: false }
     throw error
+  }
+  try {
+    writeFileSync(fd, `${JSON.stringify({ pid: process.pid, createdAt: Date.now(), token })}\n`, 'utf8')
+  } catch (error) {
+    // An empty lock file names no writer and would block everyone until it went stale: drop
+    // it again rather than leave an unusable lock behind.
+    rmSync(lock, { force: true })
+    throw error
+  } finally {
+    try { closeSync(fd) } catch { /* already closed */ }
+  }
+  return { acquired: true, token }
+}
+
+/**
+ * Release a lock this writer acquired — but only while the lock still carries our token.
+ *
+ * Another writer may have taken over the lock (after breaking it as stale while a slow
+ * `fn` held it); unlinking it then would delete a live writer's lock and let two writers
+ * interleave their read-modify-write cycles.
+ */
+function releaseLock(lock: string, token: string): void {
+  if (readLockToken(lock) !== token) return
+  rmSync(lock, { force: true })
+}
+
+/** The guard file that serialises breaking a stale lock (`<store>.lock.reap`). */
+function storeReapPath(lock: string): string {
+  return `${lock}.reap`
+}
+
+/** Whether a reaper guard is old enough to be the guard a dead writer left behind. */
+function isReapGuardStale(reap: string): boolean {
+  try {
+    return Date.now() - statSync(reap).mtimeMs > STORE_LOCK_STALE_MS
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Break a lock whose writer is gone — without ever breaking a live writer's lock.
+ *
+ * Two writers can see the same dead writer's lock as stale in the same instant. If each
+ * simply removed it, the second would remove the first's freshly created lock and the
+ * entry that writer is in the middle of writing would be lost. So a break runs under a
+ * guard file (`<lock>.reap`) that is created exclusively:
+ *
+ * - only the guard's holder may unlink the lock, and it looks at the lock again first — a
+ *   lock a live writer has created in the meantime is not stale, and is left alone;
+ * - having removed the stale lock, the guard's holder immediately tries to create its own
+ *   lock before releasing the guard, so the break has a single winner;
+ * - a guard that cannot be taken (`EEXIST`) means another writer is breaking the lock: the
+ *   caller touches no lock and waits its turn. A guard older than
+ *   {@link STORE_LOCK_STALE_MS} was left by a dead reaper; it is claimed atomically (the
+ *   rename is the claim) by one writer, so two writers cannot both sweep it away.
+ * @param lock path to the `<store>.lock` file
+ * @returns our lock attempt when the break won the lock, `undefined` to wait and retry
+ */
+function breakStaleLock(lock: string): LockAttempt | undefined {
+  const reap = storeReapPath(lock)
+  let reapFd: number
+  try {
+    reapFd = openSync(reap, 'wx', FILE_MODE)
+  } catch (error) {
+    const code = (error as { code?: unknown } | undefined)?.code
+    if (code !== 'EEXIST') throw error
+    if (isReapGuardStale(reap)) {
+      const abandoned = `${reap}.${newLockToken()}.stale`
+      try {
+        renameSync(reap, abandoned)
+        rmSync(abandoned, { force: true })
+      } catch { /* another writer took the guard first */ }
+    }
+    return undefined
+  }
+  try {
+    // The guard is ours: the lock still has to be stale. Between the caller's look and this
+    // point its writer may have released it and another live writer taken it.
+    if (!isLockStale(lock)) return undefined
+    rmSync(lock, { force: true })
+    // Take the lock before letting the guard go: the removal and our creation are one step.
+    const attempt = tryCreateLock(lock)
+    return attempt.acquired ? attempt : undefined
+  } finally {
+    try { closeSync(reapFd) } catch { /* already closed */ }
+    rmSync(reap, { force: true })
   }
 }
 
@@ -1045,20 +1303,46 @@ function withStoreLock<T>(sessionId: string, env: NodeJS.ProcessEnv, fn: (file: 
   const dir = dirname(file)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
   const lock = storeLockPath(file)
+  const token = acquireStoreLockSync(lock)
+  try {
+    return fn(file)
+  } finally {
+    releaseLock(lock, token)
+  }
+}
+
+/**
+ * Wait for (or win) the store lock synchronously; returns the token this writer holds it
+ * under. A stale lock is broken through {@link breakStaleLock}, which only ever unlinks a
+ * lock that is still stale while the reaper guard is held — never a fresh one another
+ * writer just created.
+ */
+function acquireStoreLockSync(lock: string): string {
   const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
   for (;;) {
-    if (tryCreateLock(lock)) break
+    const attempt = tryCreateLock(lock)
+    if (attempt.acquired) return attempt.token
     if (isLockStale(lock)) {
-      rmSync(lock, { force: true })
-      continue
+      const broken = breakStaleLock(lock)
+      if (broken?.acquired === true) return broken.token
     }
     if (Date.now() >= deadline) throw new Error(`the checkpoint store is locked by another writer (${lock})`)
     sleepSync(STORE_LOCK_RETRY_MS)
   }
-  try {
-    return fn(file)
-  } finally {
-    rmSync(lock, { force: true })
+}
+
+/** The same wait as {@link acquireStoreLockSync}, yielding to the event loop between tries. */
+async function acquireStoreLockAsync(lock: string): Promise<string> {
+  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
+  for (;;) {
+    const attempt = tryCreateLock(lock)
+    if (attempt.acquired) return attempt.token
+    if (isLockStale(lock)) {
+      const broken = breakStaleLock(lock)
+      if (broken?.acquired === true) return broken.token
+    }
+    if (Date.now() >= deadline) throw new Error(`the checkpoint store is locked by another writer (${lock})`)
+    await new Promise<void>(resolve => { setTimeout(resolve, STORE_LOCK_RETRY_MS) })
   }
 }
 
@@ -1079,20 +1363,11 @@ async function withStoreLockAsync<T>(
   const dir = dirname(file)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: DIR_MODE })
   const lock = storeLockPath(file)
-  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS
-  for (;;) {
-    if (tryCreateLock(lock)) break
-    if (isLockStale(lock)) {
-      rmSync(lock, { force: true })
-      continue
-    }
-    if (Date.now() >= deadline) throw new Error(`the checkpoint store is locked by another writer (${lock})`)
-    await new Promise<void>(resolve => { setTimeout(resolve, STORE_LOCK_RETRY_MS) })
-  }
+  const token = await acquireStoreLockAsync(lock)
   try {
     return await fn(file)
   } finally {
-    rmSync(lock, { force: true })
+    releaseLock(lock, token)
   }
 }
 
@@ -1193,7 +1468,7 @@ export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEn
  * capture runs while the TUI is live, so its lock wait yields instead of freezing the
  * UI (audit S19).
  */
-async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv): Promise<SaveResult> {
+export async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): Promise<SaveResult> {
   try {
     return await withStoreLockAsync(checkpoint.sessionId, env, file => writeCheckpoint(checkpoint, env, file))
   } catch (error) {
@@ -1215,6 +1490,9 @@ function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, fil
     // A re-capture that did not report its work tree keeps the one the turn was first
     // captured in, just like `seq`.
     ...(checkpoint.repoRoot === undefined && prior?.repoRoot !== undefined ? { repoRoot: prior.repoRoot } : {}),
+    // Same for the exclude patterns the turn was first captured with (audit S10): a
+    // re-capture that reports none must not forget what that turn ignored.
+    ...(checkpoint.infoExclude === undefined && prior?.infoExclude !== undefined ? { infoExclude: prior.infoExclude } : {}),
     ...(checkpoint.rewind === undefined && prior?.rewind !== undefined ? { rewind: prior.rewind } : {}),
   }
   const kept = all.filter(entry => entry.turn !== checkpoint.turn)
@@ -1247,6 +1525,10 @@ function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, fil
  *
  * `repoRoot` is the work tree the snapshot was taken in, recorded so `/rewind 0` can
  * refuse to restore that tree inside a different worktree of the same repository.
+ *
+ * `infoExclude` is the repository's own `.git/info/exclude` patterns at the moment of the
+ * snapshot (audit S10): a later `/rewind 0` restores this tree, and the patterns are what
+ * tell that restore which files this state had ignored.
  */
 export function saveRewindState(
   sessionId: string,
@@ -1255,11 +1537,13 @@ export function saveRewindState(
   env: NodeJS.ProcessEnv = process.env,
   now: () => number = Date.now,
   repoRoot?: string,
+  infoExclude?: string,
 ): SaveResult {
   try {
     const at = Math.trunc(turn)
     if (!isTreeId(tree) || !Number.isFinite(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
     const root = typeof repoRoot === 'string' && repoRoot.length > 0 ? canonicalRoot(repoRoot) : undefined
+    const exclude = typeof infoExclude === 'string' && infoExclude.length > 0 ? infoExclude : undefined
     return withStoreLock(sessionId, env, (file) => {
       const { entries: all, corrupt, unsupportedVersion } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
@@ -1269,6 +1553,7 @@ export function saveRewindState(
         tree,
         createdAt: now(),
         ...(root === undefined ? {} : { repoRoot: root }),
+        ...(exclude === undefined ? {} : { infoExclude: exclude }),
       }
       const kept = all.filter(entry => entry.turn !== at)
       kept.push(prior === undefined
@@ -1278,6 +1563,7 @@ export function saveRewindState(
             tree,
             createdAt: rewind.createdAt,
             ...(root === undefined ? {} : { repoRoot: root }),
+            ...(exclude === undefined ? {} : { infoExclude: exclude }),
             rewind,
           }
         : { ...prior, rewind })
@@ -1349,6 +1635,7 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
     tree,
     createdAt: now(),
     ...(snapshot.repoRoot === undefined ? {} : { repoRoot: snapshot.repoRoot }),
+    ...(snapshot.infoExclude === undefined ? {} : { infoExclude: snapshot.infoExclude }),
   }
   // The capture runs in the background while the TUI is live: taking the store lock
   // asynchronously keeps a contended save from freezing the event loop (audit S19).
@@ -1500,14 +1787,28 @@ function rawGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, opti
             resolve({ ok: false, code: null, stdout: out, stderr: err, overflow: true })
             return
           }
-          const code = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : null
+          const rawCode = (error as { code?: unknown }).code
+          if (rawCode === 'ENOENT') {
+            // There is no `git` binary on PATH: nothing to snapshot, and not a git
+            // failure either — a host without git must not warn on every turn.
+            resolve({ ok: false, code: null, stdout: out, stderr: err.length > 0 ? err : error.message, enoent: true })
+            return
+          }
+          const code = typeof rawCode === 'number' ? rawCode : null
           resolve({ ok: false, code, stdout: out, stderr: err.length > 0 ? err : error.message })
           return
         }
         resolve({ ok: true, code: 0, stdout: out, stderr: err })
       })
     } catch (error) {
-      resolve({ ok: false, code: null, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
+      const code = (error as { code?: unknown } | undefined)?.code
+      resolve({
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: error instanceof Error ? error.message : String(error),
+        ...(code === 'ENOENT' ? { enoent: true } : {}),
+      })
     }
   })
 }
@@ -1669,6 +1970,8 @@ interface GitRunCode extends GitRun {
   overflow?: boolean
   /** The caller's signal killed the child: not a git failure, a cancellation. */
   aborted?: boolean
+  /** No `git` binary on PATH (`ENOENT`): a host without git, not a git failure. */
+  enoent?: boolean
 }
 
 /**
@@ -1706,6 +2009,7 @@ function runGitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, in
     child.on('error', (error: Error) => settle({
       ok: false, code: null, stdout: '', stderr: isAbortError(error) ? ABORTED_CAPTURE : error.message,
       ...(isAbortError(error) ? { aborted: true } : {}),
+      ...((error as { code?: unknown }).code === 'ENOENT' ? { enoent: true } : {}),
     }))
     child.on('close', (code: number | null) => {
       if (signal?.aborted === true) {
@@ -1748,10 +2052,13 @@ interface CheckIgnoredResult {
  * than guess — a wrong guess removes a file the user still needs — and it reports
  * that instead of a clean restore (audit S17).
  */
-async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promise<CheckIgnoredResult> {
+async function checkIgnoredRun(root: string, relPaths: readonly string[], excludesFile?: string): Promise<CheckIgnoredResult> {
   if (relPaths.length === 0) return { ok: true, ignored: new Set<string>() }
   const env = gitEnv(undefined)
-  const run = await gitWithInput(['check-ignore', '--no-index', '-z', '--stdin'], root, env, `${relPaths.join('\0')}\0`)
+  const args = excludesFile === undefined
+    ? ['check-ignore', '--no-index', '-z', '--stdin']
+    : ['-c', `core.excludesFile=${excludesFile}`, 'check-ignore', '--no-index', '-z', '--stdin']
+  const run = await gitWithInput(args, root, env, `${relPaths.join('\0')}\0`)
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
   if (run.code !== 0 && run.code !== 1) {
     return {
@@ -1763,6 +2070,56 @@ async function gitCheckIgnored(root: string, relPaths: readonly string[]): Promi
   const ignored = new Set<string>()
   for (const entry of run.stdout.split('\0')) if (entry.length > 0) ignored.add(entry)
   return { ok: true, ignored }
+}
+
+/**
+ * Which of `relPaths` the ignore rules ignore: the repository's `.gitignore` files and
+ * `.git/info/exclude` on disk, plus — when `targetInfoExclude` is given — the patterns a
+ * checkpoint recorded at its own turn (audit S10).
+ *
+ * `.git/info/exclude` lives in no tree, so a restore cannot recover the target turn's
+ * version of it: a file it ignored then, un-ignored by a later turn and so present in the
+ * pre-restore snapshot, would look un-ignored to the on-disk rules and be deleted. The
+ * recorded patterns are asked of git through a temporary `core.excludesFile` and unioned
+ * with the on-disk answer, so what the target turn ignored is ignored for the restore too.
+ */
+async function gitCheckIgnored(
+  root: string,
+  relPaths: readonly string[],
+  targetInfoExclude?: string,
+): Promise<CheckIgnoredResult> {
+  const base = await checkIgnoredRun(root, relPaths)
+  if (!base.ok) return base
+  if (typeof targetInfoExclude !== 'string' || targetInfoExclude.trim().length === 0) return base
+  let dir: string
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dsh-tui-exclude-'))
+  } catch (error) {
+    return {
+      ok: false,
+      ignored: new Set<string>(),
+      error: `could not apply the checkpoint's own exclude rules: ${gitDetail(error instanceof Error ? error.message : String(error), 'no temporary directory')}`,
+    }
+  }
+  try {
+    const excludesFile = join(dir, 'exclude')
+    writeFileSync(excludesFile, `${targetInfoExclude}\n`, { encoding: 'utf8', mode: FILE_MODE })
+    const recorded = await checkIgnoredRun(root, relPaths, excludesFile)
+    if (!recorded.ok) {
+      return {
+        ok: false,
+        ignored: new Set<string>(),
+        error: `could not apply the checkpoint's own exclude rules: ${recorded.error ?? 'git check-ignore failed'}`,
+      }
+    }
+    const ignored = new Set(base.ignored)
+    for (const rel of recorded.ignored) ignored.add(rel)
+    return { ok: true, ignored }
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch { /* best effort */ }
+  }
 }
 
 export interface RestoreOptions {
@@ -1794,6 +2151,17 @@ export interface RestoreOptions {
    * the restore refuses before touching anything.
    */
   expectedRepoRoot?: string
+  /**
+   * The repository's own exclude patterns (`<git-dir>/info/exclude`) as the checkpoint
+   * recorded them (`TurnCheckpoint.infoExclude`, or a rewind state's) — audit S10.
+   *
+   * `.git/info/exclude` is in no tree, so the restore sees the *current* file, not the one
+   * the target turn ran with. A file ignored through it at the target turn and un-ignored
+   * later would otherwise be treated as not ignored and deleted from the working tree.
+   * When given, these patterns are consulted beside the on-disk rules: anything they
+   * ignore survives the restore just as something the target's `.gitignore` ignores does.
+   */
+  targetInfoExclude?: string
 }
 
 export interface RestoreResult {
@@ -1930,8 +2298,10 @@ async function restoreHazards(
  * — the files a later turn created — except those the target's own `.gitignore`
  * ignores (asked of `git check-ignore --no-index` once the target's ignore files are
  * on disk, so the ignore rules decide rather than the live index: a path force-added
- * later is still recognised as ignored), and anything neither tree knows about
- * (build output, `node_modules`) is untouched. A pre-rewind tree whose own listing
+ * later is still recognised as ignored), and with `options.targetInfoExclude` the patterns
+ * the checkpoint recorded from `.git/info/exclude` (that file is in no tree, so a later
+ * turn's version of it is the only one a restore could read otherwise), and anything
+ * neither tree knows about (build output, `node_modules`) is untouched. A pre-rewind tree whose own listing
  * cannot be read (an `ls-tree` that outgrew its cap, say) refuses the restore before
  * anything is written, rather than skipping the removals and calling the result a
  * success; and a `git check-ignore` that cannot answer deletes nothing *and* reports
@@ -2066,7 +2436,10 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     // The target's `.gitignore` files are on disk now (just checked out), so git can
     // say which of these paths the target itself would ignore: a file a later turn
     // stopped ignoring was never part of the target's change set and must survive.
-    const checked = await gitCheckIgnored(root, candidates)
+    // The checkpoint's own exclude patterns count as ignored too (audit S10): a file the
+    // target turn ignored through `.git/info/exclude` — which is in no tree — must
+    // survive even after a later turn stopped ignoring it.
+    const checked = await gitCheckIgnored(root, candidates, options.targetInfoExclude)
     if (!checked.ok) {
       // When git cannot answer, delete nothing rather than guess: leaving a file
       // behind is recoverable, removing one the user still needs may not be. Say so

@@ -27,6 +27,7 @@ import {
   saveCheckpoint,
   saveRewindState,
   snapshotWorkingTree,
+  verifyCheckpointRepoRoot,
   type CheckpointResult,
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
@@ -452,7 +453,9 @@ export class SessionController {
     try {
       return await fn()
     } finally {
-      this.switchDepth -= 1
+      // `onChildExit` and `close()` reset `switchDepth` to 0 while a switch may still be
+      // unwinding: clamp so the counter can never go negative and leave `switching` stuck.
+      this.switchDepth = Math.max(0, this.switchDepth - 1)
       if (this.switchDepth === 0) this.set({ switching: false })
     }
   }
@@ -914,6 +917,12 @@ export class SessionController {
     // `session/set-config` call) and fall back to the connection route when the
     // bridge cannot report it. The banner, `/status` and the agent then agree.
     const route = (await this.readSessionRoute(sessionId)) ?? this.connection.route
+    // Defence in depth: the `onRequest` guard already cancels anything raised while
+    // `switching` is true, but a prompt queued before the switch began could still be
+    // sitting here. Settle every one of them before the state becomes the new session,
+    // so no approval or question can ever leak across the session boundary.
+    this.cancelApprovals()
+    this.cancelQuestions()
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
       usage: undefined, pendingQuestion: undefined, permissionPreset,
@@ -1124,22 +1133,38 @@ export class SessionController {
     // rewind touches no file, so it takes no snapshot and records no recovery point.
     let snapshotTree: string | undefined
     let snapshotRepoRoot: string | undefined
+    let snapshotInfoExclude: string | undefined
     if (restoreTree) {
       const snapshot = await snapshotWorkingTree(cwd)
       if (!snapshot.ok || snapshot.tree === undefined) {
         throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+      }
+      // The checkpoint must belong to the work tree this rewind would restore into: a
+      // legacy entry (no `repoRoot`) or one captured in another worktree of the same
+      // repository is refused here — before the recovery point is recorded and before
+      // `session/fork` — so a rewind that cannot restore the tree never forks the
+      // conversation either (worktrees share the object store, so the tree id would
+      // resolve there and overwrite the wrong files).
+      if (checkpoint !== undefined) {
+        const verdict = await verifyCheckpointRepoRoot(cwd, checkpoint.repoRoot)
+        if (!verdict.ok) {
+          throw new Error(verdict.reason === 'missing'
+            ? `checkpoint for turn ${target} has no worktree root (older store format) — rewind conversation only or recapture`
+            : `refusing to rewind: ${verdict.error}`)
+        }
       }
       // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
       // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
       // this rewind leaves behind. A snapshot that only lives in memory is no recovery
       // point at all, so a failed save refuses the rewind here — before the fork, before
       // any checkout — exactly like a failed snapshot (audit S9).
-      const recorded = saveRewindState(from, this.turnCount, snapshot.tree, undefined, undefined, snapshot.repoRoot)
+      const recorded = saveRewindState(from, this.turnCount, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
       if (!recorded.ok) {
         throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
       }
       snapshotTree = snapshot.tree
       snapshotRepoRoot = snapshot.repoRoot
+      snapshotInfoExclude = snapshot.infoExclude
     }
     const fork = await this.connection.client.request(BRIDGE_METHODS.sessionFork, {
       sessionId: from,
@@ -1155,6 +1180,9 @@ export class SessionController {
       ? await restoreGitTree(cwd, checkpoint.tree, {
           currentTree: snapshotTree,
           ...(checkpoint.repoRoot === undefined ? {} : { expectedRepoRoot: checkpoint.repoRoot }),
+          // The patterns `.git/info/exclude` held at the target turn: that file is in no
+          // tree, so what the turn ignored has to travel with the checkpoint (audit S10).
+          ...(checkpoint.infoExclude === undefined ? {} : { targetInfoExclude: checkpoint.infoExclude }),
         })
       : undefined
     // As with `/fork`, the child is entered through the resume path, which clears the
@@ -1170,7 +1198,7 @@ export class SessionController {
     // happened, so a failure here is reported rather than thrown. A conversation-only
     // rewind leaves the tree alone, so it records nothing there either.
     if (snapshotTree !== undefined) {
-      const childRecorded = saveRewindState(childId, target, snapshotTree, undefined, undefined, snapshotRepoRoot)
+      const childRecorded = saveRewindState(childId, target, snapshotTree, undefined, undefined, snapshotRepoRoot, snapshotInfoExclude)
       if (!childRecorded.ok) {
         this.addNotice(
           `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
@@ -1254,9 +1282,25 @@ export class SessionController {
         : `nothing to restore: this session has no checkpoint (the capture for turn ${this.turnCount} failed: ${failure.error})`)
     }
     const tree = latest.rewind?.tree ?? latest.tree
+    // The exclude patterns that belong to the tree being restored: a pre-rewind state's
+    // own, when that is the tree, otherwise the checkpoint's (audit S10).
+    const targetInfoExclude = latest.rewind === undefined ? latest.infoExclude : latest.rewind.infoExclude
     const snapshot = await snapshotWorkingTree(cwd)
     if (!snapshot.ok || snapshot.tree === undefined) {
       throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
+    }
+    // The tree being put back belongs to the work tree it was captured in: `/rewind 0`
+    // inside a different worktree of the same repository refuses rather than overwriting
+    // this one's files with another worktree's state, and a legacy entry with no
+    // `repoRoot` cannot be placed in any work tree at all. Validated before the pre-restore
+    // state is recorded (and before anything is written), so a refused restore changes
+    // nothing.
+    const expectedRepoRoot = latest.rewind?.repoRoot ?? latest.repoRoot
+    const verdict = await verifyCheckpointRepoRoot(cwd, expectedRepoRoot)
+    if (!verdict.ok) {
+      throw new Error(verdict.reason === 'missing'
+        ? `checkpoint for turn ${latest.turn} has no worktree root (older store format) — rewind conversation only or recapture`
+        : `refusing to rewind: ${verdict.error}`)
     }
     // `/rewind 0` deletes files and reverts edits just like `/rewind n`, so its own
     // snapshot has to be *recorded* before the restore, not merely used to decide
@@ -1264,17 +1308,14 @@ export class SessionController {
     // from, which is what makes a second `/rewind 0` swap back to the state this one
     // displaced (audit B18). A failed save refuses the restore — nothing is
     // overwritten with no way back (audit S9).
-    const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot)
+    const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
     if (!recorded.ok) {
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
-    // The tree being put back belongs to the work tree it was captured in: `/rewind 0`
-    // inside a different worktree of the same repository refuses rather than overwriting
-    // this one's files with another worktree's state.
-    const expectedRepoRoot = latest.rewind?.repoRoot ?? latest.repoRoot
     const restored = await restoreGitTree(cwd, tree, {
       currentTree: snapshot.tree,
-      ...(expectedRepoRoot === undefined ? {} : { expectedRepoRoot }),
+      expectedRepoRoot: verdict.repoRoot,
+      ...(targetInfoExclude === undefined ? {} : { targetInfoExclude }),
     })
     const label = latest.rewind === undefined
       ? `turn ${latest.turn}`
@@ -1415,6 +1456,13 @@ export class SessionController {
       return new Promise(resolve => {
         const sessionId = typeof p.sessionId === 'string' && p.sessionId.length > 0 ? p.sessionId : undefined
         const callId = typeof p.callId === 'string' && p.callId.length > 0 ? p.callId : undefined
+        // A session switch is in flight: the session on screen is going away and any
+        // prompt raised now would be queued under it and leak into the session being
+        // entered. Settle it cancelled at once so the worker fails closed.
+        if (this.state.switching || this.switchDepth > 0) {
+          resolve({ outcome: 'cancelled' })
+          return
+        }
         // A request for another session has no modal this screen could show: settle it
         // at once so that worker fails closed instead of parking behind an unseen prompt.
         if (sessionId !== undefined && sessionId !== this.state.sessionId) {
@@ -1446,6 +1494,9 @@ export class SessionController {
       })
     }
     if (method === 'user-question/ask') {
+      // Same rule as an approval: nothing raised during a session switch can be shown on
+      // a screen that is being replaced, so it is cancelled instead of queued.
+      if (this.state.switching || this.switchDepth > 0) return Promise.resolve({ cancelled: true })
       if (typeof p.sessionId === 'string' && p.sessionId !== this.state.sessionId) return Promise.resolve({ cancelled: true })
       const questions: QuestionItem[] = (Array.isArray(p.questions) ? p.questions : []).map((raw: any): QuestionItem => {
         const options: QuestionOption[] = Array.isArray(raw?.options)

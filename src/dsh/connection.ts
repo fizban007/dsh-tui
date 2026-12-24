@@ -100,28 +100,43 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   // the handlers are detached right then.
   let overlayRemoved = false
   const removeOverlay = (): void => {
+    // The exit listener is a backstop only: once the directory is gone (close() or fail()),
+    // there is nothing left for it to remove.
+    process.removeListener('exit', removeOverlay)
     if (overlayRemoved) return
     overlayRemoved = true
     rmSync(overlay.dir, { recursive: true, force: true })
   }
+  // A crash, or a `process.exit()` between here and `close()`, would otherwise strand the
+  // overlay directory in the temp dir forever. `exit` listeners run synchronously, so the
+  // plain `rmSync` still happens; `removeOverlay` detaches this listener when it runs.
+  process.once('exit', removeOverlay)
   let childRef: ChildProcessWithoutNullStreams | undefined
   let startupDone = false
+  const startupExitCode = (signal: NodeJS.Signals): number => {
+    if (signal === 'SIGINT') return 130
+    if (signal === 'SIGHUP') return 129
+    return 143
+  }
   const onStartupSignal = (signal: NodeJS.Signals): void => {
     if (startupDone) return
     startupDone = true
     detachStartupSignals()
     try { childRef?.kill('SIGKILL') } catch { /* already gone */ }
     removeOverlay()
-    process.exit(signal === 'SIGINT' ? 130 : 143)
+    process.exit(startupExitCode(signal))
   }
   const onStartupSigint = (): void => { onStartupSignal('SIGINT') }
   const onStartupSigterm = (): void => { onStartupSignal('SIGTERM') }
+  const onStartupSighup = (): void => { onStartupSignal('SIGHUP') }
   const detachStartupSignals = (): void => {
     process.removeListener('SIGINT', onStartupSigint)
     process.removeListener('SIGTERM', onStartupSigterm)
+    process.removeListener('SIGHUP', onStartupSighup)
   }
   process.once('SIGINT', onStartupSigint)
   process.once('SIGTERM', onStartupSigterm)
+  process.once('SIGHUP', onStartupSighup)
 
   // Our overlay goes last so its disabled rows, inserts and CLI-flag config overrides
   // win over the profile and over any user-configured `--patch` files.

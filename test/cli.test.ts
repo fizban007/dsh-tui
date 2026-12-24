@@ -21,6 +21,25 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume', 'abc123', 'raw', '--', '--resume']))
       .toEqual({ args: ['raw', '--', '--resume'], resumeId: 'abc123', resumePicker: false })
   })
+  it('keeps a raw prompt that mentions --resume as prompt text', () => {
+    // `raw`'s prompt starts at the first non-flag word after the subcommand: from there on
+    // every token is prompt text, so `--resume` is the word the prompt asks about.
+    expect(extractResume(['raw', 'explain', 'the', '--resume', 'flag']))
+      .toEqual({ args: ['raw', 'explain', 'the', '--resume', 'flag'], resumePicker: false })
+    // The same with the subcommand's own options in front of the prompt.
+    expect(extractResume(['raw', '--json', 'explain', '--resume', 'flag']))
+      .toEqual({ args: ['raw', '--json', 'explain', '--resume', 'flag'], resumePicker: false })
+    // A leading flag's value is neither the subcommand nor the prompt: `--resume <id>` after
+    // `-p flare` is still our flag.
+    expect(extractResume(['-p', 'flare', '--resume', 'abc123']))
+      .toEqual({ args: ['-p', 'flare'], resumeId: 'abc123', resumePicker: false })
+  })
+  it('never takes a subcommand as the --resume session id', () => {
+    // `--resume raw hi` asks for the picker and leaves the subcommand and its prompt intact.
+    expect(extractResume(['--resume', 'raw', 'hi'])).toEqual({ args: ['raw', 'hi'], resumePicker: true })
+    expect(extractResume(['--resume', 'probe'])).toEqual({ args: ['probe'], resumePicker: true })
+    expect(extractResume(['--resume', 'tui', '--inline'])).toEqual({ args: ['tui', '--inline'], resumePicker: true })
+  })
 })
 
 describe('CLI argument errors', () => {

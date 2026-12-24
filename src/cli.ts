@@ -101,25 +101,70 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
   return Object.keys(overrides).length === 0 ? undefined : overrides
 }
 
+/** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
+const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'setup'])
+
+/** Flags that consume the token after them, so their value is never a positional word. */
+const VALUE_FLAGS = new Set([
+  '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
+  '--url', '--flare-url', '--only',
+])
+
+/**
+ * Where a `raw` prompt begins in the extracted `args`: the first non-flag word after the
+ * `raw` subcommand and its options (`args.length` when the command is not `raw` or no
+ * prompt word has appeared). Everything from there on is prompt text — a flag-shaped word
+ * in the prompt (`raw explain the --resume flag`) has to reach the prompt, not the option
+ * parser.
+ */
+function rawPromptStart(args: string[]): number {
+  let command: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index] ?? ''
+    // Past the sentinel `parseArgs` stops looking for options anyway.
+    if (arg === '--') return args.length
+    if (arg.startsWith('-')) {
+      if (VALUE_FLAGS.has(arg)) index++
+      continue
+    }
+    if (command === undefined) {
+      command = arg
+      if (command !== 'raw') return args.length
+      continue
+    }
+    return index
+  }
+  return args.length
+}
+
 /**
  * `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes
- * directly. Everything from `--` onward is passed through verbatim: past that sentinel the
- * words belong to the prompt (`raw -- what does --resume do` asks about the flag rather
- * than resuming a session).
+ * directly. A `--resume` value that names a subcommand is not a session id (`--resume raw
+ * hi` asks for the picker and leaves `raw hi` alone). Everything from `--` onward — and
+ * everything after a `raw` prompt begins (`raw explain the --resume flag`) — is passed
+ * through verbatim: past those points the words belong to the prompt rather than to our
+ * flags.
  */
 export function extractResume(argv: string[]): { args: string[]; resumeId?: string; resumePicker: boolean } {
   const args: string[] = []
   let resumeId: string | undefined
   let resumePicker = false
+  let subcommand: string | undefined
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index] ?? ''
     if (arg === '--') {
       args.push(...argv.slice(index))
       break
     }
+    // The `raw` prompt has begun: every remaining token is prompt text, even one that looks
+    // like one of our flags.
+    if (subcommand === 'raw' && !arg.startsWith('-')) {
+      args.push(...argv.slice(index))
+      break
+    }
     if (arg === '--resume') {
       const next = argv[index + 1]
-      if (next !== undefined && !next.startsWith('-')) {
+      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
         resumeId = next
         index++
       } else {
@@ -134,19 +179,34 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
       continue
     }
     args.push(arg)
+    // A value-taking flag's argument belongs to the flag: it is not the subcommand and not
+    // the first prompt word.
+    if (VALUE_FLAGS.has(arg)) {
+      const value = argv[index + 1]
+      if (value !== undefined) {
+        args.push(value)
+        index++
+      }
+      continue
+    }
+    if (subcommand === undefined && !arg.startsWith('-')) subcommand = arg
   }
   return { args, ...(resumeId === undefined ? {} : { resumeId }), resumePicker }
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const resume = extractResume(argv)
+  // A `raw` prompt may itself contain a flag-shaped word (`raw explain the --resume flag`):
+  // those tokens are prompt text, so only the part before the prompt is option-parsed and
+  // the prompt words are appended to the positionals exactly as the user wrote them.
+  const promptStart = rawPromptStart(resume.args)
   // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
   // with an uncaught stack trace is unusable, so report the first line of the problem
   // plus the usage and exit 2.
   let parsed
   try {
     parsed = parseArgs({
-      args: resume.args,
+      args: resume.args.slice(0, promptStart),
       allowPositionals: true,
       options: {
         profile: { type: 'string', short: 'p' },
@@ -177,7 +237,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
-  const { values, positionals } = parsed
+  const { values } = parsed
+  // The `raw` prompt words (everything from the first non-flag word on) join the positionals
+  // in order, so `raw explain the --resume flag` sends the whole sentence.
+  const positionals = [...parsed.positionals, ...resume.args.slice(promptStart)]
   if (values.version === true) {
     console.log(VERSION)
     return 0

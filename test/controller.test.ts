@@ -1201,8 +1201,8 @@ describe('SessionController', () => {
       const controller = new SessionController(connection)
       const parent = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 2
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1 ?? '', createdAt: 1 })
-      saveCheckpoint({ sessionId: parent, turn: 2, seq: 5, tree: tree2 ?? '', createdAt: 2 })
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1 ?? '', createdAt: 1, repoRoot: repo })
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 5, tree: tree2 ?? '', createdAt: 2, repoRoot: repo })
 
       await controller.forkSession('side work')
       // The child's log is the parent's, so its turn numbers name the same boundaries:
@@ -1910,7 +1910,7 @@ describe('SessionController', () => {
       // A checkpoint for turn 1 recorded without a `seq` and with the real tree.
       const tree = await gitTreeSnapshot(repo)
       expect(tree).toBeDefined()
-      saveCheckpoint({ sessionId: parent, turn: 1, tree: tree as string, createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 1, tree: tree as string, createdAt: 1, repoRoot: repo })
       // Two completed turns; the live events carry no seq either.
       const { notify } = fakeConnection()
       void notify
@@ -2104,7 +2104,7 @@ describe('SessionController', () => {
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 1
-      saveCheckpoint({ sessionId, turn: 1, tree: tree ?? '', createdAt: 1 })
+      saveCheckpoint({ sessionId, turn: 1, tree: tree ?? '', createdAt: 1, repoRoot: repo })
       // Uncommitted work that the restore displaces — kept as the entry's rewind state.
       writeFileSync(join(repo, 'hand.txt'), 'made by hand\n', 'utf8')
 
@@ -2146,7 +2146,7 @@ describe('SessionController', () => {
       const parent = controller.getSnapshot().sessionId
       // A checkpoint whose tree this repository does not hold: the snapshot succeeds
       // (so the rewind may proceed) but the restore cannot.
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: 'b'.repeat(40), createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: 'b'.repeat(40), createdAt: 1, repoRoot: repo })
       ;(controller as unknown as { turnCount: number }).turnCount = 2
 
       const info = await controller.rewindSession(1)
@@ -2222,6 +2222,121 @@ describe('SessionController', () => {
     }
   })
 
+  it('refuses a rewind before forking when the checkpoint records no worktree root (legacy entry)', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-legacy-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-legacy-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, calls } = fakeConnection({
+        'session/fork': () => ({ sessionId: 'child-legacy', at: 4 }),
+        'session/history': () => ({ sessionId: 'child-legacy', header: { cwd: repo }, total: 0, events: [], nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      // A legacy entry: written before `repoRoot` was recorded, so it cannot be placed in
+      // any work tree. Restoring it would guess which worktree it came from.
+      const tree = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree ?? '', createdAt: 1 })
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+      await expect(controller.rewindSession(1)).rejects.toThrow(
+        'checkpoint for turn 1 has no worktree root (older store format) — rewind conversation only or recapture',
+      )
+      // Refused before anything moved: the conversation was not forked, no recovery point
+      // was recorded, the session is still the parent and the working tree is untouched.
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(controller.getSnapshot().sessionId).toBe(parent)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(loadCheckpoints(parent)[0]?.rewind).toBeUndefined()
+
+      // `/rewind 0` refuses the same way, before recording or restoring anything.
+      await expect(controller.rewindSession(0)).rejects.toThrow(
+        'checkpoint for turn 1 has no worktree root (older store format) — rewind conversation only or recapture',
+      )
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(loadCheckpoints(parent)[0]?.rewind).toBeUndefined()
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a rewind before forking when the checkpoint belongs to another worktree', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-worktree-'))
+    const repo = join(parent, 'main')
+    const other = join(parent, 'other')
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-worktree-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    mkdirSync(repo, { recursive: true })
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    // A second worktree of the same repository: they share one object store.
+    execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'other', other])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const { connection, calls } = fakeConnection({
+        'session/fork': () => ({ sessionId: 'child-other-wt', at: 4 }),
+        'session/history': () => ({ sessionId: 'child-other-wt', header: { cwd: repo }, total: 0, events: [], nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      // The checkpoint was captured in the *other* worktree: the tree id resolves here too
+      // (shared object store), so restoring it would write that worktree's files over this
+      // one. It has to refuse before the conversation is forked.
+      const tree = await gitTreeSnapshot(repo)
+      saveCheckpoint({ sessionId, turn: 1, seq: 4, tree: tree ?? '', createdAt: 1, repoRoot: other })
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      writeFileSync(join(other, 'a.txt'), 'other worktree content\n', 'utf8')
+
+      await expect(controller.rewindSession(1)).rejects.toThrow(/^refusing to rewind: checkpoint belongs to worktree /)
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(controller.getSnapshot().sessionId).toBe(sessionId)
+      // Neither worktree was touched and no recovery point was recorded.
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(readFileSync(join(other, 'a.txt'), 'utf8')).toBe('other worktree content\n')
+      expect(loadCheckpoints(sessionId)[0]?.rewind).toBeUndefined()
+
+      // `/rewind 0` refuses too, before it records the pre-restore state.
+      await expect(controller.rewindSession(0)).rejects.toThrow(/^refusing to rewind: checkpoint belongs to worktree /)
+      expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(loadCheckpoints(sessionId)[0]?.rewind).toBeUndefined()
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(state, { recursive: true, force: true })
+      rmSync(parent, { recursive: true, force: true })
+    }
+  })
+
   it('keeps the pre-rewind state recoverable with /rewind 0', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b11-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-b11-state-'))
@@ -2258,11 +2373,11 @@ describe('SessionController', () => {
       // Turn 1 leaves a.txt at 'two'; turn 2 at 'three' and adds c.txt.
       writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
       const tree1 = await gitTreeSnapshot(repo)
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1, repoRoot: repo })
       writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
       writeFileSync(join(repo, 'c.txt'), 'made in turn 2\n', 'utf8')
       const tree2 = await gitTreeSnapshot(repo)
-      saveCheckpoint({ sessionId: parent, turn: 2, seq: 9, tree: tree2 ?? '', createdAt: 2 })
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 9, tree: tree2 ?? '', createdAt: 2, repoRoot: repo })
       ;(controller as unknown as { turnCount: number }).turnCount = 2
 
       await controller.rewindSession(1)
@@ -2332,7 +2447,7 @@ describe('SessionController', () => {
       // Turn 1 leaves a.txt at 'two'; turn 2 at 'three' and adds c.txt.
       writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
       const tree1 = await gitTreeSnapshot(repo)
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: tree1 ?? '', createdAt: 1, repoRoot: repo })
       writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
       writeFileSync(join(repo, 'c.txt'), 'made in turn 2\n', 'utf8')
       ;(controller as unknown as { turnCount: number }).turnCount = 2
@@ -2381,7 +2496,7 @@ describe('SessionController', () => {
       const parent = controller.getSnapshot().sessionId
       writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
       const tree1 = await gitTreeSnapshot(repo)
-      saveCheckpoint({ sessionId: parent, turn: 1, tree: tree1 ?? '', createdAt: 1 })
+      saveCheckpoint({ sessionId: parent, turn: 1, tree: tree1 ?? '', createdAt: 1, repoRoot: repo })
       ;(controller as unknown as { turnCount: number }).turnCount = 1
 
       // Uncommitted work no turn ever recorded: a file made by hand.
@@ -2503,5 +2618,81 @@ describe('SessionController', () => {
     // A dead child does not leave the prompt refused as "switching" forever.
     await exited.submit('after exit')
     expect(exited.getSnapshot().hint).not.toBe('switching session')
+  })
+
+  it('cancels approvals and questions raised while a resume is entering its session', async () => {
+    let releaseRoute: (value: unknown) => void = () => {}
+    const routeAnswer = new Promise(resolve => { releaseRoute = resolve })
+    let asked: () => void = () => {}
+    const routeAsked = new Promise<void>(resolve => { asked = resolve })
+    const { connection, request } = fakeConnection({
+      'session/resume': () => ({}),
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      // The read-back of the resumed agent's route is the last await before the switch
+      // commits the new session id.
+      'session/set-config': () => { asked(); return routeAnswer },
+    })
+    const controller = new SessionController(connection)
+    const leaving = controller.getSnapshot().sessionId
+    const resuming = controller.resumeSession('old-session')
+    await routeAsked
+    expect(controller.getSnapshot().switching).toBe(true)
+
+    // A worker of the session being left raises a prompt during that await: the screen it
+    // was raised for is going away, so it is cancelled at once instead of being queued
+    // under the old session and leaking into the resumed one.
+    await expect(request('approval/request', { sessionId: leaving, callId: 'late', toolName: 'bash' }))
+      .resolves.toEqual({ outcome: 'cancelled' })
+    await expect(request('user-question/ask', { sessionId: leaving, requestId: 'q-late', questions: [{ id: 'q', question: '?' }] }))
+      .resolves.toEqual({ cancelled: true })
+    expect(controller.getSnapshot().pendingApproval).toBeUndefined()
+    expect(controller.getSnapshot().pendingQuestion).toBeUndefined()
+    expect(controller.pendingApprovals()).toEqual([])
+
+    releaseRoute({ selection: { provider: 'flare', model: 'resumed-model' } })
+    await resuming
+    const state = controller.getSnapshot()
+    expect(state.sessionId).toBe('old-session')
+    expect(state.pendingApproval).toBeUndefined()
+    expect(state.pendingQuestion).toBeUndefined()
+    expect(controller.pendingApprovals()).toEqual([])
+  })
+
+  it('never drives switchDepth negative when the child exits mid-switch', async () => {
+    const releases: Array<() => void> = []
+    const { connection, exit } = fakeConnection({
+      'session/resume': () => new Promise(resolve => { releases.push(() => resolve({})) }),
+      'session/history': (params: any) => ({ sessionId: params.sessionId, header: { cwd: '/work' }, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/set-config': (params: any) => ({
+        selection: { provider: params.provider ?? 'flare', model: params.model ?? 'local-model' },
+      }),
+    })
+    const controller = new SessionController(connection)
+    const depth = (): number => (controller as unknown as { switchDepth: number }).switchDepth
+
+    const resuming = controller.resumeSession('old-session')
+    expect(depth()).toBe(1)
+    // The child dies while the switch is in flight: the exit handler releases the lock by
+    // zeroing the depth.
+    exit({ code: 1, signal: null })
+    expect(depth()).toBe(0)
+    // The in-flight switch now unwinds: the decrement clamps at zero instead of going to
+    // -1, which would leave the lock permanently "held" for every later switch.
+    for (const release of releases) release()
+    await resuming.catch(() => {})
+    expect(depth()).toBe(0)
+    expect(controller.getSnapshot().switching).toBe(false)
+
+    // A later switch still acquires the lock and releases it cleanly.
+    releases.length = 0
+    const second = controller.resumeSession('other-session')
+    expect(depth()).toBe(1)
+    expect(controller.getSnapshot().switching).toBe(true)
+    for (const release of releases) release()
+    await second
+    expect(depth()).toBe(0)
+    expect(controller.getSnapshot().switching).toBe(false)
   })
 })

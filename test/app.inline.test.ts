@@ -1182,6 +1182,30 @@ describe('Wave A2: session-switch lock and hint surfacing', () => {
     expect(out).toContain('Switching session…')
     expect(out).toContain('hello')
   })
+
+  it('still quits on /quit and /exit while a session switch is in flight', async () => {
+    for (const command of ['/quit', '/exit']) {
+      const { controller, sent } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+        status: 'idle', inFlight: false, switching: true,
+      }))
+      let closed = 0
+      ;(controller as unknown as { close: () => Promise<void> }).close = async () => { closed += 1 }
+      const { app, stdin } = mount(controller)
+      await tick()
+      stdin.write(command)
+      await tick()
+      stdin.write('\r')
+      await tick()
+      app.unmount()
+      await tick()
+      // A switch that hangs must never trap the user: `/quit` (and its `/exit` alias) is
+      // honoured even while `switching` is true, so it reaches quit() and closes the session
+      // instead of being refused with the switching-session flash (the placeholder text in
+      // the input area still reads `Switching session…`, which is expected).
+      expect(closed, `${command} quits while switching`).toBe(1)
+      expect(sent, `${command} sends nothing to the model`).toEqual([])
+    }
+  })
 })
 
 describe('Wave B1: every painted row is sanitized', () => {

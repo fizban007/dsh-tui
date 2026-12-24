@@ -810,7 +810,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   const submitText = (text: string): void => {
     const trimmed = text.trim()
     if (trimmed.length === 0) return
-    if (state.switching) {
+    // A leading slash command, resolved once: `/quit` (and its `/exit` alias) is always
+    // honoured below, even while a session switch is in flight — a switch that hangs must
+    // never trap the user in the UI.
+    const parsed = parseSlash(trimmed)
+    const command = parsed === undefined ? undefined : resolveCommand(parsed.name, extraCommands)
+    if (state.switching && command?.name !== '/quit') {
       // A session switch is still in flight: a turn sent now would land on a session that
       // is being closed, forked or rewinded. Keep what the user typed so it can go out
       // once the switch is over.
@@ -826,9 +831,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     setAnchor(null)
     lastEsc.current = undefined
     if (trimmed.startsWith('/')) {
-      const parsed = parseSlash(trimmed)
       if (parsed !== undefined) {
-        const command = resolveCommand(parsed.name, extraCommands)
         if (command !== undefined && command.kind === 'local') {
           void runLocalCommand(command.name, trimmed, parsed.args)
           return
