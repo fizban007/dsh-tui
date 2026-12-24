@@ -15,22 +15,43 @@
  * check pass and only failed after the checkpoint store had been written. With the
  * verb unadvertised, the TUI's existing capability check refuses `/fork` and
  * `/rewind` up front, before anything on disk or in the repository changes.
+ *
+ * The same honesty applies to the Flare provider's surface: the `flare/*` verbs and
+ * the two Flare-only notification channels exist only when the profile mounts
+ * `dsh-flare`, so a plain DSH profile advertises neither the commands nor the
+ * streams it would never emit.
  */
 
 /** Protocol version advertised under `capabilities.dshTui.version`. */
 export const PROTOCOL_VERSION = 1
 
-/** Notification channels the bridge emits (they ride waterfalls, not services). */
+/** Every notification channel the bridge can emit (a subset is advertised per profile). */
 export const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
 
-/** Optional profile services an advertised verb can depend on. */
-export type BridgeServiceName = 'sessionData'
+/** Optional profile services an advertised verb or channel can depend on. */
+export type BridgeServiceName = 'sessionData' | 'permissionPresets' | 'agentPresets' | 'flare'
+
+/** Which optional profile services the attached profile has mounted. */
+export interface BridgeServiceAvailability {
+  /** The profile provides the `sessionData` service (`open` is a function). */
+  sessionData?: boolean
+  /** The profile provides the `permissionPresets` service (`catalog` is a function). */
+  permissionPresets?: boolean
+  /** The profile provides the `agentPresets` service (a preset roster / selector). */
+  agentPresets?: boolean
+  /** The profile mounts the Flare provider (`dsh-flare` provides the `flare` service). */
+  flare?: boolean
+}
+
+/** One advertised entry and the service it needs (if any). */
+interface GatedEntry {
+  /** Set when serving the entry requires a service the profile may not mount. */
+  needs?: BridgeServiceName
+}
 
 /** One extension verb, in advertisement order, and the service it needs (if any). */
-interface MethodEntry {
+interface MethodEntry extends GatedEntry {
   method: string
-  /** Set when serving the verb requires a service the profile may not mount. */
-  needs?: BridgeServiceName
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -47,19 +68,29 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'session/fork', needs: 'sessionData' },
   { method: 'llm/catalog' },
   { method: 'llm/model' },
-  { method: 'permission/catalog' },
-  { method: 'preset/list' },
-  { method: 'preset/select' },
-  { method: 'flare/allow-session' },
-  { method: 'flare/btw' },
-  { method: 'flare/btw-cancel' },
+  { method: 'permission/catalog', needs: 'permissionPresets' },
+  { method: 'preset/list', needs: 'agentPresets' },
+  { method: 'preset/select', needs: 'agentPresets' },
+  { method: 'flare/allow-session', needs: 'flare' },
+  { method: 'flare/btw', needs: 'flare' },
+  { method: 'flare/btw-cancel', needs: 'flare' },
 ]
 
-/** Which optional profile services the attached profile has mounted. */
-export interface BridgeServiceAvailability {
-  /** The profile provides the `sessionData` service (`open` is a function). */
-  sessionData?: boolean
+/** One notification channel and the service it needs (if any). */
+interface NotificationEntry extends GatedEntry {
+  channel: string
 }
+
+/**
+ * The notification channels the bridge can emit. `dsh-tui/stream` rides the
+ * `llm/stream` waterfall and is always wired; the other two relay the Flare
+ * provider's own progress, so they exist only when that provider is mounted.
+ */
+const NOTIFICATION_ENTRIES: readonly NotificationEntry[] = [
+  { channel: 'dsh-tui/stream' },
+  { channel: 'dsh-tui/worker-progress', needs: 'flare' },
+  { channel: 'dsh-tui/trunk-progress', needs: 'flare' },
+]
 
 /** The `dshTui` capabilities block the bridge returns from `initialize`. */
 export interface BridgeCapabilities {
@@ -68,22 +99,40 @@ export interface BridgeCapabilities {
   notifications: string[]
 }
 
+function available(availability: BridgeServiceAvailability, needs: BridgeServiceName | undefined): boolean {
+  return needs === undefined || availability[needs] === true
+}
+
 /**
  * The extension verbs this profile can serve: every verb with no requirement plus
  * each verb whose service is present.
  *
  * A verb left out is still dispatched by `handleRequest` (it fails with its own
- * `… needs the sessionData service in this profile` message), so a client that calls
+ * `… needs the <service> service in this profile` message), so a client that calls
  * an unadvertised verb anyway gets a clear error instead of a silent no-op — but a
  * client that reads capabilities, as the TUI does, never makes the call.
  */
 export function advertisedMethods(availability: BridgeServiceAvailability = {}): string[] {
   const methods: string[] = []
   for (const entry of METHODS) {
-    if (entry.needs !== undefined && availability[entry.needs] !== true) continue
+    if (!available(availability, entry.needs)) continue
     methods.push(entry.method)
   }
   return methods
+}
+
+/**
+ * The notification channels this profile can emit, in their declared order: the
+ * always-present `dsh-tui/stream` plus the Flare-only streams when `flare` is
+ * mounted. A client must not wait for a stream that is never advertised.
+ */
+export function advertisedNotifications(availability: BridgeServiceAvailability = {}): string[] {
+  const notifications: string[] = []
+  for (const entry of NOTIFICATION_ENTRIES) {
+    if (!available(availability, entry.needs)) continue
+    notifications.push(entry.channel)
+  }
+  return notifications
 }
 
 /** The complete `capabilities.dshTui` block for a profile's available services. */
@@ -91,6 +140,6 @@ export function bridgeCapabilities(availability: BridgeServiceAvailability = {})
   return {
     version: PROTOCOL_VERSION,
     methods: advertisedMethods(availability),
-    notifications: [...NOTIFICATIONS],
+    notifications: advertisedNotifications(availability),
   }
 }

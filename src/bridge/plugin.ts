@@ -1,8 +1,11 @@
 /**
  * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
  * session/cancel, session/close, session/list, session/set-config, session/history, session/fork.
- * What `initialize` advertises is decided in `./capabilities.ts`: `session/fork` is listed
- * only when the profile mounts the `sessionData` service it needs.
+ * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
+ * whose optional profile service is not mounted is left out (`session/fork` needs
+ * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
+ * `agentPresets`, and the whole `flare/*` surface needs the Flare provider).
+ * The Flare verbs and progress subscriptions live in `./flare.ts`.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -10,6 +13,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
+import { flareRequest, isFlareMethod, subscribeTrunkProgress, subscribeWorkerProgress, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { createSessionDetailCache, listSessionsFrom } from './sessions.js'
@@ -65,6 +69,19 @@ const JsonRpcLineTransport = protocolModule.JsonRpcLineTransport as new (input: 
 const CordisContext = cordisModule.Context ?? cordisModule.default?.Context
 const createUserMessage = llmModule.createUserMessage
 
+/** Resolve a Cordis service without tripping its inject guard when the service is absent. */
+function serviceOf(ctx: any, name: string): any {
+  try {
+    const value = ctx?.get?.(name)
+    if (value !== undefined) return value
+  } catch { /* fall through */ }
+  try {
+    return ctx?.[name]
+  } catch {
+    return undefined
+  }
+}
+
 class BridgeServer extends BaseServer {
   private readonly ctxRef: any
 
@@ -92,13 +109,43 @@ class BridgeServer extends BaseServer {
    * Which optional profile services this profile mounts, for the capability
    * advertisement. Read fresh on every `initialize` (the loader has awaited by then),
    * never cached: a service that goes away must stop being advertised.
+   *
+   * Each probe is the narrow check the corresponding handler needs — the capability is
+   * only advertised when the verb would actually work. `service()` resolves through
+   * `ctx.get` inside a try/catch (then a guarded property read), so a missing optional
+   * service never trips a Cordis inject guard.
    */
   private serviceAvailability(): BridgeServiceAvailability {
-    const sessionData = this.service('sessionData')
-    return { sessionData: sessionData !== undefined && typeof sessionData.open === 'function' }
+    const sessionData = serviceOf(this.ctxRef, 'sessionData')
+    const permissionPresets = serviceOf(this.ctxRef, 'permissionPresets')
+    const agentPresets = serviceOf(this.ctxRef, 'agentPresets')
+    const flare = serviceOf(this.ctxRef, 'flare')
+    return {
+      sessionData: sessionData !== undefined && typeof sessionData.open === 'function',
+      permissionPresets: permissionPresets !== undefined && typeof permissionPresets.catalog === 'function',
+      agentPresets: agentPresets !== undefined
+        && (typeof agentPresets.remoteExportList === 'function'
+          || typeof agentPresets.list === 'function'
+          || typeof agentPresets.select === 'function'),
+      // The Flare provider service (`dsh-flare`): its `flare/*` verbs and the two
+      // Flare-only notification streams exist only when it is mounted.
+      flare: flare !== undefined,
+    }
+  }
+
+  /** The host `./flare.ts` handlers need: the provider service plus session lookups. */
+  private flareHost(): FlareBridgeHost {
+    return {
+      flare: () => this.service('flare'),
+      agentFor: (sessionId: unknown) => this.record(sessionId).handle.agent,
+      hasSession: (sessionId: string) => this.sessionsMap().has(sessionId),
+    }
   }
 
   async handleRequest(method: string, params: any): Promise<any> {
+    // The Flare provider's verbs live in ./flare.ts; an unadvertised `flare/*` call still
+    // reaches them and fails with its own explanation instead of a silent no-op.
+    if (isFlareMethod(method)) return await flareRequest(this.flareHost(), method, params)
     switch (method) {
       case 'session/cancel': return this.cancelSession(params)
       case 'session/close': return this.closeSession(params)
@@ -112,9 +159,6 @@ class BridgeServer extends BaseServer {
       case 'permission/catalog': return this.permissionCatalog()
       case 'preset/list': return this.presetList(params)
       case 'preset/select': return this.presetSelect(params)
-      case 'flare/allow-session': return this.allowFlareSession(params)
-      case 'flare/btw': return this.flareBtw(params)
-      case 'flare/btw-cancel': return this.flareBtwCancel(params)
       default: return super.handleRequest(method, params)
     }
   }
@@ -138,73 +182,9 @@ class BridgeServer extends BaseServer {
     return { steered: true }
   }
 
-  private async flareBtw(params: any): Promise<any> {
-    const sessionId = params?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
-    const record = this.record(sessionId)
-    const question = typeof params?.question === 'string' ? params.question.trim() : ''
-    if (question.length === 0) throw new TypeError('flare/btw requires a non-empty question')
-    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`
-    const flare = this.service('flare')
-    if (flare === undefined || typeof flare.runBtw !== 'function') {
-      throw new Error('flare/btw needs the flare provider and flare-agent in this profile')
-    }
-    const result = await flare.runBtw({ agent: record.handle.agent, question, callId })
-    return { output: typeof result?.output === 'string' ? result.output : '' }
-  }
-
-  private async flareBtwCancel(params: any): Promise<any> {
-    const sessionId = params?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
-    const flare = this.service('flare')
-    if (flare === undefined || typeof flare.cancelBtw !== 'function') {
-      throw new Error('flare/btw-cancel needs the flare provider and flare-agent in this profile')
-    }
-    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : undefined
-    if (!this.sessionsMap().has(sessionId)) return { cancelled: 0 }
-    const result = flare.cancelBtw({ sessionId, ...(callId === undefined ? {} : { callId }) })
-    return { cancelled: typeof result?.cancelled === 'number' ? result.cancelled : 0 }
-  }
-
-  private async allowFlareSession(params: any): Promise<any> {
-    const sessionId = params?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
-    const record = this.record(sessionId)
-    const flare = this.service('flare')
-    if (flare === undefined || typeof flare.allowSession !== 'function') {
-      throw new Error('flare/allow-session needs the flare provider in this profile')
-    }
-    flare.allowSession(record.handle.agent.session.id)
-    return {}
-  }
-
-  /** Subscribe to the local flare provider's worker progress, when that provider is loaded. */
-  subscribeWorkerProgress(listener: (event: unknown) => void): () => void {
-    const flare = this.service('flare')
-    if (flare === undefined || typeof flare.onWorkerProgress !== 'function') return () => {}
-    const dispose = flare.onWorkerProgress(listener)
-    return typeof dispose === 'function' ? dispose : () => {}
-  }
-
-  /** Subscribe to live main-thread draft deltas from the local flare provider. */
-  subscribeTrunkProgress(listener: (event: unknown) => void): () => void {
-    const flare = this.service('flare')
-    if (flare === undefined || typeof flare.onTrunkProgress !== 'function') return () => {}
-    const dispose = flare.onTrunkProgress(listener)
-    return typeof dispose === 'function' ? dispose : () => {}
-  }
-
   /** Resolve a Cordis service without tripping its inject guard when the service is absent. */
   private service(name: string): any {
-    try {
-      const value = this.ctxRef.get?.(name)
-      if (value !== undefined) return value
-    } catch { /* fall through */ }
-    try {
-      return this.ctxRef[name]
-    } catch {
-      return undefined
-    }
+    return serviceOf(this.ctxRef, name)
   }
 
   private record(sessionId: unknown): any {
@@ -494,21 +474,27 @@ export function apply(ctx: any, config: any = {}): void {
   }
   ctx.on('llm/stream', tap)
 
-  // Flare scout/audit/modify worker progress: relay the provider's live round/tool updates.
-  const stopWorkerProgress = server.subscribeWorkerProgress((event: any) => {
-    if (event === null || typeof event !== 'object') return
-    if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
-    try { transport.notify('dsh-tui/worker-progress', event) } catch { /* transport closed */ }
-  })
-  ctx.effect(() => stopWorkerProgress, 'dsh-tui.worker-progress')
+  // The Flare provider's progress streams exist only when the profile mounts that
+  // provider (`dsh-flare`): a plain DSH profile gets no subscription, and
+  // `./capabilities.ts` advertises neither stream for it either.
+  const flare = serviceOf(ctx, 'flare')
+  if (flare !== undefined) {
+    // Flare scout/audit/modify worker progress: relay the provider's live round/tool updates.
+    const stopWorkerProgress = subscribeWorkerProgress(flare, (event: any) => {
+      if (event === null || typeof event !== 'object') return
+      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
+      try { transport.notify('dsh-tui/worker-progress', event) } catch { /* transport closed */ }
+    })
+    ctx.effect(() => stopWorkerProgress, 'dsh-tui.worker-progress')
 
-  // Live main-thread draft deltas before the official buffered chunks arrive.
-  const stopTrunkProgress = server.subscribeTrunkProgress((event: any) => {
-    if (event === null || typeof event !== 'object') return
-    if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
-    try { transport.notify('dsh-tui/trunk-progress', event) } catch { /* transport closed */ }
-  })
-  ctx.effect(() => stopTrunkProgress, 'dsh-tui.trunk-progress')
+    // Live main-thread draft deltas before the official buffered chunks arrive.
+    const stopTrunkProgress = subscribeTrunkProgress(flare, (event: any) => {
+      if (event === null || typeof event !== 'object') return
+      if (typeof event.sessionId !== 'string' || event.sessionId.length === 0) return
+      try { transport.notify('dsh-tui/trunk-progress', event) } catch { /* transport closed */ }
+    })
+    ctx.effect(() => stopTrunkProgress, 'dsh-tui.trunk-progress')
+  }
 
   ctx.effect(() => {
     transport.start()

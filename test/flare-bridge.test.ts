@@ -1,0 +1,106 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  cancelBtw,
+  FLARE_METHODS,
+  flareRequest,
+  isFlareMethod,
+  runBtw,
+  subscribeTrunkProgress,
+  subscribeWorkerProgress,
+  type FlareBridgeHost,
+} from '../src/bridge/flare.js'
+
+/** A host whose `flare` service is a stub, with the bridge's usual session errors. */
+function host(flare: any, sessions: Record<string, any> = { s1: { agent: { session: { id: 's1' } } } }): FlareBridgeHost {
+  return {
+    flare: () => flare,
+    agentFor: (sessionId: unknown) => {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+      const record = sessions[sessionId]
+      if (record === undefined) throw new Error(`unknown session ${sessionId}`)
+      return record.agent
+    },
+    hasSession: (sessionId: string) => sessions[sessionId] !== undefined,
+  }
+}
+
+describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
+  it('routes only the three Flare verbs', async () => {
+    expect([...FLARE_METHODS]).toEqual(['flare/allow-session', 'flare/btw', 'flare/btw-cancel'])
+    expect(isFlareMethod('flare/btw')).toBe(true)
+    expect(isFlareMethod('session/fork')).toBe(false)
+    expect(isFlareMethod('flare/other')).toBe(false)
+    await expect(flareRequest(host({}), 'flare/unknown', {})).rejects.toThrow('unhandled flare method flare/unknown')
+  })
+
+  it('requires a live session before it looks at the provider', async () => {
+    // The bridge's session lookup runs first, so a bad id is a session error, not a Flare one.
+    await expect(flareRequest(host(undefined), 'flare/allow-session', { sessionId: '' }))
+      .rejects.toThrow('sessionId must be a non-empty string')
+    await expect(flareRequest(host(undefined), 'flare/allow-session', { sessionId: 'nope' }))
+      .rejects.toThrow('unknown session nope')
+    await expect(flareRequest(host(undefined), 'flare/btw', { sessionId: 'nope', question: 'x' }))
+      .rejects.toThrow('unknown session nope')
+  })
+
+  it('fails loudly, not silently, when the profile has no Flare provider', async () => {
+    await expect(flareRequest(host(undefined), 'flare/allow-session', { sessionId: 's1' }))
+      .rejects.toThrow('flare/allow-session needs the flare provider in this profile')
+    await expect(flareRequest(host(undefined), 'flare/btw', { sessionId: 's1', question: 'why?' }))
+      .rejects.toThrow('flare/btw needs the flare provider and flare-agent in this profile')
+    await expect(flareRequest(host(undefined), 'flare/btw-cancel', { sessionId: 's1' }))
+      .rejects.toThrow('flare/btw-cancel needs the flare provider and flare-agent in this profile')
+  })
+
+  it('validates the question and defaults the call id for /btw', async () => {
+    const runBtwSpy = vi.fn(async () => ({ output: 'because' }))
+    const h = host({ runBtw: runBtwSpy })
+    await expect(runBtw(h, { sessionId: 's1', question: '   ' })).rejects.toThrow('flare/btw requires a non-empty question')
+    expect(runBtwSpy).not.toHaveBeenCalled()
+    await expect(flareRequest(h, 'flare/btw', { sessionId: 's1', question: '  why?  ' }))
+      .resolves.toEqual({ output: 'because' })
+    const call = runBtwSpy.mock.calls[0] as unknown as [{ agent: any; question: string; callId: string }]
+    expect(call[0].agent).toEqual({ session: { id: 's1' } })
+    expect(call[0].question).toBe('why?')
+    expect(call[0].callId).toMatch(/^btw-\d+$/)
+  })
+
+  it('grants the session and cancels by session id, using an explicit call id when given', async () => {
+    const allowSession = vi.fn()
+    const cancelBtwSpy = vi.fn(() => ({ cancelled: 2 }))
+    const h = host({ allowSession, cancelBtw: cancelBtwSpy })
+    await expect(flareRequest(h, 'flare/allow-session', { sessionId: 's1' })).resolves.toEqual({})
+    expect(allowSession).toHaveBeenCalledWith('s1')
+    await expect(flareRequest(h, 'flare/btw-cancel', { sessionId: 's1' })).resolves.toEqual({ cancelled: 2 })
+    expect(cancelBtwSpy).toHaveBeenLastCalledWith({ sessionId: 's1' })
+    cancelBtwSpy.mockClear()
+    await expect(flareRequest(h, 'flare/btw-cancel', { sessionId: 's1', callId: 'btw-7' }))
+      .resolves.toEqual({ cancelled: 2 })
+    expect(cancelBtwSpy).toHaveBeenLastCalledWith({ sessionId: 's1', callId: 'btw-7' })
+  })
+
+  it('cancels nothing for a session this connection does not hold', async () => {
+    const cancelBtwSpy = vi.fn(() => ({ cancelled: 1 }))
+    const h = host({ cancelBtw: cancelBtwSpy }, {})
+    await expect(cancelBtw(h, { sessionId: 'elsewhere' })).resolves.toEqual({ cancelled: 0 })
+    expect(cancelBtwSpy).not.toHaveBeenCalled()
+    // The provider is checked before the session lookup, so a profile without the hook
+    // gets its own explanation even for a session this connection does not hold.
+    await expect(flareRequest(host({}, {}), 'flare/btw-cancel', { sessionId: 'elsewhere' }))
+      .rejects.toThrow('flare/btw-cancel needs the flare provider and flare-agent in this profile')
+  })
+
+  it('subscribes to the provider hooks and disposes the way the provider asks', () => {
+    const stop = vi.fn()
+    const onWorkerProgress = vi.fn(() => stop)
+    const onTrunkProgress = vi.fn(() => stop)
+    expect(subscribeWorkerProgress({ onWorkerProgress }, () => {})).toBe(stop)
+    expect(subscribeTrunkProgress({ onTrunkProgress }, () => {})).toBe(stop)
+    // No provider / no hook: a no-op disposer, never a throw.
+    const noop = subscribeWorkerProgress(undefined, () => {})
+    expect(() => noop()).not.toThrow()
+    const nonFunction = subscribeWorkerProgress({ onWorkerProgress: () => 'nope' }, () => {})
+    expect(() => nonFunction()).not.toThrow()
+    expect(subscribeTrunkProgress({}, () => {})).toBeTypeOf('function')
+  })
+})
