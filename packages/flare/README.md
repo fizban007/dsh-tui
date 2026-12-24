@@ -175,9 +175,7 @@ thread registers only `scout`, `audit`, and `modify`:
   stream, coalesced in `worker.js` (120 ms or 512 chars, always flushed before
   the next non-reasoning event of the round) so a host can label what the worker
   is thinking without one notification per token. The `text_delta` stream is
-  never relayed — a worker continues from the appended shell output and quotes it
-  verbatim, so prose previews needed heuristics that never separated the two
-  cleanly — and both streams still feed the loop guard.
+  never relayed, and both streams still feed the loop guard.
 - Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
   streaming substring, n-gram, low-novelty, and tool-argument repetition
   detection with up to two restarts/nudges per turn, plus repeated-call,

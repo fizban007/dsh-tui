@@ -503,9 +503,8 @@ export async function runWorker({
   // The worker's reasoning streams token by token; coalesce those deltas into
   // throttled `reasoning` progress events so a host's activity line can show what
   // the worker is thinking without one notification per token. Answer text is not
-  // relayed: it narrates shell output and ends in the finish JSON. A pending delta
-  // always flushes before the next non-reasoning event (round/tool/nudge/output)
-  // so the preview never trails reality.
+  // relayed. A pending delta always flushes before the next non-reasoning event
+  // (round/tool/nudge/output) so the preview never trails reality.
   const REASONING_FLUSH_MS = 120;
   const REASONING_FLUSH_CHARS = 512;
   let reasoningBuffer = '';
