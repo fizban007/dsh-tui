@@ -1,7 +1,7 @@
 /** Freehand's log grammar, ported from freehand/ui.py: thread, banded user turns, cards, diffs, receipts. */
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
 import {
-  BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
+  BRANCH, BRAND_NAME, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
 import type { Item, SessionState, WorkerProgress } from './controller.js'
 import type { ProfileExtension, ToolEntry } from '../profiles/types.js'
@@ -607,7 +607,7 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
   const beside: Span[][] = [
     [],
     [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
-    [{ text: BRAND_SLOGAN, dim: true, italic: true }],
+    // Blank row: one line of breathing room between the wordmark block and the target.
     [],
     [
       { text: 'target ', dim: true },

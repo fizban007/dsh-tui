@@ -329,7 +329,8 @@ describe('log grammar', () => {
     const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
     expect(text).toContain('dsh-tui')
-    expect(text).toContain('Give the model a freehand!')
+    // The banner carries no slogan line (it used to read "Give the model a freehand!").
+    expect(text).not.toContain('freehand')
     expect(text).toContain('target flare')
     expect(text).toContain('local-model · high · flare')
     expect(text).toContain('██████╗')

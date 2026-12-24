@@ -134,7 +134,6 @@ export const LOGO_MARK = [
 ]
 export const LOGO_WIDTH = Math.max(...LOGO_MARK.map(row => [...row].length))
 export const BRAND_NAME = 'dsh-tui'
-export const BRAND_SLOGAN = 'Give the model a freehand!'
 
 export interface LogoCell { ch: string; color?: string }
 
