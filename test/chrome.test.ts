@@ -105,6 +105,16 @@ describe('menu (freehand _menu)', () => {
   it('shows inside matches after starts-with matches', () => {
     expect(text(menuLines('/del', p, 100, 0))[0]).toContain('/model')
   })
+  it('omits native commands the profile disables from the menu and /help', () => {
+    const available = new Set(['/compact', '/permission'])
+    expect(text(menuLines('/pl', p, 100, 0, available)).join('\n')).not.toContain('/plan')
+    expect(text(menuLines('/go', p, 100, 0, available))).toEqual([])
+    const help = helpCommandLines(100, available).map(spans => spans.map(span => span.text).join('')).join('\n')
+    expect(help).not.toContain('/plan')
+    expect(help).not.toContain('/goal')
+    expect(help).toContain('/compact')
+    expect(help).toContain('/sessions')
+  })
 })
 
 describe('shortcut grid (freehand _help)', () => {
@@ -186,6 +196,63 @@ describe('activity (freehand activity line)', () => {
     })
     const out = text(activityLines(state, p, 100, Date.now()))
     expect(out[1]).toContain('Scouting · read a.ts:1-2')
+  })
+  it('prefers a worker live prose preview over its last tool step in the activity line', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    const state = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: {
+        w: {
+          kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read a.ts:1-2'],
+          preview: { kind: 'reasoning', text: '**Tracing the parser**\nsecond line' },
+        },
+      },
+    })
+    const out = text(activityLines(state, p, 100, Date.now()))
+    expect(out[1]).toContain('Scouting · Tracing the parser')
+    expect(out[1]).not.toContain('read a.ts:1-2')
+  })
+  it('ignores worker reasoning that only quotes the lane shell output in the activity line', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    const state = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: {
+        w: {
+          kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read src/a.test.ts'],
+          output: ['src/a.test.ts:12:1  expected 1 to be 2'],
+          roll: [{ kind: 'output', text: 'src/a.test.ts:12:1  expected 1 to be 2' }, { kind: 'step', text: 'read src/a.test.ts' }],
+          // reasoning that only restates the shell output must not become the label
+          preview: { kind: 'reasoning', text: 'The output shows src/a.test.ts:12:1  expected 1 to be 2\n  at Object.<anonymous>' },
+        },
+      },
+    })
+    const out = text(activityLines(state, p, 100, Date.now()))
+    expect(out[1]).toContain('Scouting · read src/a.test.ts')
+    expect(out[1]).not.toContain('expected 1 to be 2')
+  })
+  it('ignores worker answer-text previews in the activity line so shell output stays visible', () => {
+    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
+    const state = stateWith({
+      status: 'running', inFlight: true, items,
+      workerProgress: {
+        w: {
+          kind: 'scout', phase: 'text', round: 2, steps: ['round 2', 'shell pnpm test'],
+          // the finish JSON the worker's answer text ends in
+          preview: { kind: 'text', text: '{"success": true, "summary": "ok"}' },
+        },
+      },
+    })
+    const out = text(activityLines(state, p, 100, Date.now()))
+    expect(out[1]).toContain('Scouting · shell pnpm test')
+    expect(out[1]).not.toContain('success')
+  })
+  it('shows a running /btw side question with its clock and cancel hint', () => {
+    const items = [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }]
+    const out = text(activityLines(stateWith({ items }), p, 100, Date.now()))
+    expect(out[1]).toContain('btw · read a.ts:1-2')
+    expect(out[1]).toContain('esc to cancel')
+    const settled = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelled' as const }] }), p, 100, Date.now()))
+    expect(settled).toEqual([])
   })
   it('shows the running bash command with its clock', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }]

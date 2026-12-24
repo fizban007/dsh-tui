@@ -19,7 +19,7 @@ function fakeConnection(handlers: Record<string, (params: any) => unknown> = {})
     route: { provider: 'flare', model: 'local-model' },
     capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog'] } },
     serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
-    overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'] },
+    overlaySummary: { disabled: ['headless-runner (@deepseek-ai/dsh-headless)'], inserted: ['sdk-app-startup', 'dsh-tui-bridge'], overridden: [], ignoredOverrides: [] },
     stderrLines,
     diagnostics: () => stderrLines,
     onExit(handler: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void) { exitHandler = handler },
@@ -100,6 +100,60 @@ describe('SessionController', () => {
     })
     notify('session.event', { sessionId, event: { type: 'tool/result', data: { message: { toolCallId: 'w1', content: [{ type: 'text', text: 'success: true\nSummary: ok' }] } } } })
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
+  })
+
+  it('coalesces a worker live reasoning preview, keeps reasoning over answer text, and clears it at each boundary', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'w1', name: 'scout', arguments: '{"question":"q"}' } } })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'Look at the ' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'parser first.' })
+    expect(controller.getSnapshot().workerProgress?.['w1']).toMatchObject({
+      phase: 'reasoning',
+      preview: { kind: 'reasoning', text: 'Look at the parser first.' },
+      steps: ['round 1'],
+    })
+    // reasoning leads: answer text in the same step never displaces it, so the
+    // finish JSON and shell narration cannot leak into the preview
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: 'Found it.' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toEqual({ kind: 'reasoning', text: 'Look at the parser first.' })
+    // deltas never enter the rolling activity view
+    expect(controller.getSnapshot().workerProgress?.['w1']?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
+    // a tool call ends the prose preview
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'src/a.ts' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
+    // so does shell output: a stale preview must not sit under live `$` rows
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'reading it' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell', text: 'ok\n' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
+    // and so does the next round
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'text', round: 1, text: 'more' })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toEqual({ kind: 'text', text: 'more' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 2 })
+    expect(controller.getSnapshot().workerProgress?.['w1']?.preview).toBeUndefined()
+  })
+
+  it('keeps a long worker reasoning preview rolling instead of freezing on its head', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('session.event', { sessionId, event: { type: 'tool/call', data: { callId: 'w1', name: 'scout', arguments: '{"question":"q"}' } } })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: '**Tracing the parser**\n' })
+    for (let i = 0; i < 80; i += 1) {
+      notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: `step ${i} of the walk\n` })
+    }
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'settled on the retry helper\n' })
+    const preview = controller.getSnapshot().workerProgress?.['w1']?.preview
+    expect(preview?.kind).toBe('reasoning')
+    const text = preview?.text ?? ''
+    // the head (where a `**Title**` line lives) survives the cap
+    expect(text.startsWith('**Tracing the parser**')).toBe(true)
+    // the tail keeps moving, so the newest line is still there twice over
+    expect(text).toContain('settled on the retry helper')
+    expect(text).not.toContain('step 40 of the walk')
   })
 
   it('maps completed, aborted, blocked and failed turn ends to program status outcomes', async () => {
@@ -229,6 +283,23 @@ describe('SessionController', () => {
     expect(fallback.calls).toContainEqual(['session/query', { sessionId: queuedSession, contentBlocks: [{ type: 'text', text: 'after this turn' }] }])
   })
 
+  it('caps the worker activity roll and does not repeat a consecutive identical step', () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'scout', phase: 'round', round: 1 })
+    expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([{ kind: 'step', text: 'round 1' }])
+    notify('dsh-tui/worker-progress', {
+      sessionId, callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell',
+      text: Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n'),
+    })
+    const roll = controller.getSnapshot().workerProgress?.w1?.roll ?? []
+    expect(roll).toHaveLength(24)
+    expect(roll[0]).toEqual({ kind: 'output', text: 'line 6' })
+    expect(roll[23]).toEqual({ kind: 'output', text: 'line 29' })
+  })
+
   it('keeps worker shell output and consumes live trunk drafts when official chunks arrive', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
@@ -238,6 +309,14 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.w1?.output).toEqual(['PASS a', 'PASS b'])
     notify('dsh-tui/worker-progress', { sessionId, callId: 'w1', kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/a.ts' })
     expect(controller.getSnapshot().workerProgress?.w1?.output).toBeUndefined()
+    // The rolling activity keeps steps and shell output in arrival order even though
+    // `output` is reset when the worker moves on to the next tool call.
+    expect(controller.getSnapshot().workerProgress?.w1?.roll).toEqual([
+      { kind: 'step', text: 'shell npm test' },
+      { kind: 'output', text: 'PASS a' },
+      { kind: 'output', text: 'PASS b' },
+      { kind: 'step', text: 'edit src/a.ts' },
+    ])
 
     notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'start' })
     notify('dsh-tui/trunk-progress', { sessionId, attemptId: 't1', type: 'reasoning-delta', text: 'thinking' })
@@ -267,6 +346,44 @@ describe('SessionController', () => {
     const done = controller.getSnapshot().items.find(item => item.kind === 'btw')
     expect(done).toMatchObject({ kind: 'btw', status: 'done', output: 'success: true\nSummary: The parser lives in src/parser.ts.' })
     expect(calls).toContainEqual(['flare/btw', { sessionId, question: 'where is the parser?', callId: started.btwId }])
+  })
+
+  it('cancels a running /btw through the bridge and keeps its card cancelled', async () => {
+    let rejectBtw: (error: Error) => void = () => {}
+    const btwResult = new Promise((_resolve, reject) => { rejectBtw = reject })
+    const { connection, calls } = fakeConnection({
+      'flare/btw': () => btwResult,
+      'flare/btw-cancel': () => ({ cancelled: 1 }),
+    })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw', 'flare/btw-cancel')
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    expect(await controller.cancelBtw()).toBe(false)
+    const pending = controller.askBtw('where is the parser?')
+    expect(await controller.cancelBtw()).toBe(true)
+    expect(calls).toContainEqual(['flare/btw-cancel', { sessionId }])
+    const cancelled = controller.getSnapshot().items.find(item => item.kind === 'btw')
+    expect(cancelled).toMatchObject({ kind: 'btw', status: 'cancelled' })
+    rejectBtw(new Error('btw cancelled'))
+    await pending
+    const settled = controller.getSnapshot().items.find(item => item.kind === 'btw')
+    expect(settled).toMatchObject({ kind: 'btw', status: 'cancelled' })
+    expect(settled?.kind === 'btw' ? settled.output : 'x').toBeUndefined()
+    expect(calls).not.toContainEqual(['session/cancel', { sessionId }])
+  })
+
+  it('notes /btw cancel when the bridge lacks the method', async () => {
+    let resolveBtw: (value: unknown) => void = () => {}
+    const btwResult = new Promise(resolve => { resolveBtw = resolve })
+    const { connection, calls } = fakeConnection({ 'flare/btw': () => btwResult })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('flare/btw')
+    const controller = new SessionController(connection)
+    const pending = controller.askBtw('where is the parser?')
+    expect(await controller.cancelBtw()).toBe(false)
+    expect(calls.some(([method]) => method === 'flare/btw-cancel')).toBe(false)
+    expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('btw cancel needs'))).toBe(true)
+    resolveBtw({ output: 'success: true\nSummary: ok' })
+    await pending
   })
 
   it('grants a flare approval for the session before allowing the current action', async () => {
@@ -316,6 +433,36 @@ describe('SessionController', () => {
     expect(methods).toContain('session/close')
   })
 
+  it('resumes with a large history slice and notes events the bridge still cut', async () => {
+    const events = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'hello there' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, calls } = fakeConnection({
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: 5000, events }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+    })
+    const controller = new SessionController(connection)
+    const info = await controller.resumeSession('old-session')
+    expect(info).toMatchObject({ sessionId: 'old-session', turns: 1, hiddenTurns: 0 })
+    expect(calls.find(call => call[0] === 'session/history')).toEqual(['session/history', { sessionId: 'old-session', limit: 20000 }])
+    const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+    expect(notices).toMatchObject([{ text: '… 4997 earlier events not replayed', style: 'dim' }])
+  })
+
+  it('reports the native commands the attached profile can serve', () => {
+    const plain = new SessionController(fakeConnection().connection)
+    expect(plain.nativeCommandNames()).toBeUndefined()
+    const { connection } = fakeConnection()
+    ;(connection as unknown as { rows: unknown[] }).rows = [
+      { id: 'plan-mode', name: '@deepseek-ai/dsh-plan-mode', disabled: true, config: {} },
+      { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact', disabled: false, config: {} },
+    ]
+    const gated = new SessionController(connection)
+    expect([...(gated.nativeCommandNames() ?? [])]).toEqual(['/compact'])
+  })
+
   it('changes the working directory through session/working-directory/set', async () => {
     const { connection, calls } = fakeConnection({ 'session/working-directory/set': () => ({ cwd: '/tmp/next' }) })
     const controller = new SessionController(connection)
@@ -362,6 +509,34 @@ describe('SessionController', () => {
     expect(diag.Bridge).toContain('v1')
     expect(diag.Stderr).toContain('1 line')
     expect(controller.stderrTail(5)).toEqual(['warning: request failed with [redacted]'])
+    expect(diag.Overlay).toContain('overridden: none · ignored: none')
+    expect(rows.Overlay).not.toContain('overridden')
+  })
+
+  it('surfaces overlay config overrides and the ones the profile could not take', () => {
+    const { connection } = fakeConnection()
+    ;(connection as { overlaySummary: unknown }).overlaySummary = {
+      disabled: [],
+      inserted: ['sdk-app-startup'],
+      overridden: ['flare-agent (allowUnsafe=true)'],
+      ignoredOverrides: ['no-such-row'],
+    }
+    const controller = new SessionController(connection)
+    const status = Object.fromEntries(controller.statusRows())
+    expect(status.Overlay).toContain('1 overridden · 1 ignored')
+    const diag = Object.fromEntries(controller.diagnosticsRows())
+    expect(diag.Overlay).toContain('overridden: flare-agent (allowUnsafe=true)')
+    expect(diag.Overlay).toContain('ignored: no-such-row')
+  })
+
+  it('tolerates an overlay summary that predates the override fields', () => {
+    const { connection } = fakeConnection()
+    ;(connection as { overlaySummary: unknown }).overlaySummary = { disabled: [], inserted: [] }
+    const controller = new SessionController(connection)
+    const status = Object.fromEntries(controller.statusRows())
+    expect(status.Overlay).toContain('0 disabled · 0 inserted (see /diag)')
+    const diag = Object.fromEntries(controller.diagnosticsRows())
+    expect(diag.Overlay).toContain('overridden: none · ignored: none')
   })
 
   it('warns on a bridge protocol mismatch and notices an unexpected child exit', () => {

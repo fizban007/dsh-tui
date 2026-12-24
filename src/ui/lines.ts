@@ -3,7 +3,7 @@ import { diffCounts, diffLines, flareWorkerResult, parseArgs, toolArgSummary, ty
 import {
   BRANCH, BRAND_NAME, BRAND_SLOGAN, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
 } from './theme.js'
-import type { Item, SessionState, WorkerProgress } from './controller.js'
+import type { Item, SessionState, WorkerActivity, WorkerPreview, WorkerProgress } from './controller.js'
 
 export interface Span {
   text: string
@@ -847,6 +847,126 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   return out.map(line => ({ ...line, click: target }))
 }
 
+/** Rolling activity rows shown on a running lane by default (flare-code's live view). */
+const LANE_ROLL_ROWS = 4
+/** Rolling activity rows shown when the lane is expanded (click it or ctrl+o). */
+const LANE_ROLL_ROWS_EXPANDED = 10
+/** Wrapped thinking rows shown on a running lane by default. */
+const LANE_PREVIEW_ROWS = 3
+/** Wrapped thinking rows shown when the lane is expanded (click it or ctrl+o). */
+const LANE_PREVIEW_ROWS_EXPANDED = 6
+/** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
+const ROUND_STEP = /^round \d+$/
+
+/**
+ * The running worker's live activity in arrival order, as (kind, text) rows.
+ * Round counters are dropped (the header shows the round) so every row says what
+ * the worker is actually doing. Falls back to the separate step/output rings when
+ * the server sent no roll.
+ */
+export function workerActivityRows(progress: WorkerProgress | undefined): WorkerActivity[] {
+  if (progress === undefined) return []
+  const rows: WorkerActivity[] = progress.roll !== undefined && progress.roll.length > 0
+    ? progress.roll
+    : [
+        ...progress.steps.map((text): WorkerActivity => ({ kind: 'step', text })),
+        ...(progress.output ?? []).map((text): WorkerActivity => ({ kind: 'output', text })),
+      ]
+  return rows.filter(row => !(row.kind === 'step' && ROUND_STEP.test(row.text)))
+}
+
+function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
+  const text = fitText(entry.text, Math.max(12, width - 8))
+  return entry.kind === 'output'
+    ? [{ text: ' │    ', color: 'rule' }, { text: `$ ${text}`, color: 'code', dim: true }]
+    : [{ text: ' │    ', color: 'rule' }, { text: `↳ ${text}`, dim: true }]
+}
+
+/** A bare ellipsis line marks where the middle of a capped preview was dropped. */
+const PREVIEW_GAP = '…'
+/** A fence line opens or closes a quoted code block inside the worker's reasoning. */
+const PREVIEW_FENCE = /^\s*(?:```|~~~)/
+/** Lines shaped like quoted or command output rather than the model's own prose. */
+const PREVIEW_OUTPUT_SHAPED = /^\s{2,}|^\t|^\s*[$#>|]/
+/** An output line has to be this long before a reasoning line quoting it counts as an echo. */
+const PREVIEW_ECHO_MIN = 6
+
+/**
+ * The shell output a running lane still holds: the current shell call's ring plus any
+ * output rows in the rolling view, so reasoning that merely quotes it is recognised.
+ */
+export function workerOutputLines(progress: WorkerProgress | undefined): string[] {
+  if (progress === undefined) return []
+  const fromRoll = (progress.roll ?? []).filter(row => row.kind === 'output').map(row => row.text)
+  return [...(progress.output ?? []), ...fromRoll].map(line => line.trim()).filter(line => line.length > 0)
+}
+
+/** Whether a reasoning line is the lane's shell output being echoed rather than the model's words. */
+function echoesOutput(line: string, output: readonly string[]): boolean {
+  if (output.includes(line)) return true
+  return output.some(entry => entry.length >= PREVIEW_ECHO_MIN && line.includes(entry))
+}
+
+/**
+ * The prose lines of a streaming reasoning preview, in order: the model's own
+ * `**Title**` (unmarked) first, then the lines that read as its words. The
+ * dropped-middle marker, fenced/quoted blocks, output-shaped lines and lines that
+ * echo the lane's shell output are all skipped — reasoning that quotes the tool
+ * output would otherwise read as leaked output.
+ */
+function previewProseLines(text: string, output: readonly string[]): string[] {
+  const lines: string[] = []
+  let body = text
+  const titled = /^\s*\*\*(.+?)\*\*/s.exec(text)
+  if (titled !== null) {
+    const title = (titled[1] ?? '').trim()
+    if (title.length > 0) lines.push(title)
+    body = text.slice(titled[0].length)
+  }
+  let fenced = false
+  for (const raw of body.split('\n')) {
+    if (PREVIEW_FENCE.test(raw)) { fenced = !fenced; continue }
+    if (fenced || PREVIEW_OUTPUT_SHAPED.test(raw)) continue
+    const line = raw.trim()
+    if (line.length === 0 || line === PREVIEW_GAP) continue
+    if (echoesOutput(line, output)) continue
+    lines.push(line)
+  }
+  return lines
+}
+
+/**
+ * The one-line label for a running worker's live reasoning: the model's own
+ * `**Title**` when it wrote one, otherwise its newest prose line so the label keeps
+ * rolling as it thinks. Nothing renders when no line qualifies. Answer text never
+ * previews — worker prose narrates shell output and ends in the finish JSON — so a
+ * `text` preview yields ''.
+ */
+export function workerPreviewTitle(preview: WorkerPreview | undefined, output: readonly string[] = []): string {
+  if (preview === undefined || preview.kind !== 'reasoning') return ''
+  const lines = previewProseLines(preview.text, output)
+  const titled = /^\s*\*\*(.+?)\*\*/s.test(preview.text)
+  const raw = titled ? (lines[0] ?? '') : (lines[lines.length - 1] ?? '')
+  const one = raw.replace(/\s+/g, ' ').trim()
+  return one.length > 100 ? `${one.slice(0, 99)}…` : one
+}
+
+/**
+ * The rolling view of what the worker's model is thinking right now: its prose
+ * wrapped to the lane width, newest rows last (flare-code's streaming thinking block).
+ */
+function workerPreviewSpans(preview: WorkerPreview, width: number, output: readonly string[], open: boolean): Span[][] {
+  const wrapped: string[] = []
+  for (const line of previewProseLines(preview.text, output)) {
+    for (const row of wrapSpans([{ text: line }], Math.max(12, width - 8))) {
+      wrapped.push(row.spans.map(span => span.text).join('').replace(/\s+$/, ''))
+    }
+  }
+  return wrapped
+    .slice(-(open ? LANE_PREVIEW_ROWS_EXPANDED : LANE_PREVIEW_ROWS))
+    .map((row): Span[] => [{ text: ' │    ', color: 'rule' }, { text: `~ ${row}`, dim: true, italic: true }])
+}
+
 function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
   const { width } = ctx
   const call = entry.call
@@ -856,13 +976,18 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
   const flare = result === undefined ? undefined : flareWorkerResult(call.name, result.output)
   const failed = result !== undefined && (result.status === 'error' || flare?.success === false)
   const key = call.callId.length > 0 ? call.callId : `worker-${call.id}`
-  const open = folds.tools?.get(key) ?? ctx.expanded
-  const target: ClickTarget = { kind: 'tool', key, expanded: open }
+  const override = folds.tools?.get(key)
+  const open = override ?? ctx.expanded
+  // A running lane shows its rolling activity until the user clicks it shut; finished
+  // lanes keep the old default (folded, click or ctrl+o to expand).
+  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
   const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
+  // The header names the round and the newest activity, never a `round N` counter.
+  const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
   const meta: Span[] = running
     ? [{
-        text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${progress?.steps.length !== undefined && progress.steps.length > 0 ? ` · ${fitText(progress.steps[progress.steps.length - 1] ?? '', 34)}` : ''}`,
+        text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${newestActivity !== undefined && newestActivity.length > 0 ? ` · ${fitText(newestActivity, 34)}` : ''}`,
         color: 'accent',
       }]
     : [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
@@ -872,19 +997,20 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
   }
   push([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta)])
   if (running) {
-    const steps = progress?.steps ?? []
-    const output = progress?.output ?? []
-    if (open) {
-      for (const step of steps.slice(-6)) {
-        push([{ text: ' │    ', color: 'rule' }, { text: `↳ ${step}`, dim: true }])
-      }
-      for (const line of output.slice(-4)) {
-        push([{ text: ' │    ', color: 'rule' }, { text: `$ ${line}`, color: 'code', dim: true }])
-      }
-    } else {
-      for (const line of output.slice(-2)) {
-        push([{ text: ' │    ', color: 'rule' }, { text: `  ${fitText(line, Math.max(12, width - 8))}`, dim: true }])
-      }
+    // Clicking a running lane folds the rolling view away entirely (override === false);
+    // otherwise it rolls by default and shows more rows once expanded.
+    if (override === false) return out
+    const rows = workerActivityRows(progress)
+    const shown = rows.slice(-(open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS))
+    for (const row of shown) push(workerActivitySpans(row, width))
+    // The live reasoning preview sits below the rolling window, so a long tool history
+    // never pushes what the model is thinking off screen. It gets several wrapped rows
+    // of its own (flare-code's streaming thinking block) instead of a single label.
+    // Only reasoning previews: worker answer text echoes shell output and the finish
+    // JSON, which is not what the lane should show.
+    const preview = progress?.preview
+    if (preview !== undefined && preview.kind === 'reasoning') {
+      for (const spans of workerPreviewSpans(preview, width, workerOutputLines(progress), open)) push(spans)
     }
     return out
   }
@@ -920,7 +1046,9 @@ function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides
 function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
   const failed = item.status === 'error'
-  const meta = item.status === 'running' ? 'running' : failed ? 'failed' : 'done'
+  const meta = item.status === 'running'
+    ? 'running'
+    : item.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'done'
   out.push(...gutter([{ text: ' ◇ ', color: 'accent', bold: true }], [
     { text: 'btw · ', color: 'accent', bold: true },
     { text: item.question, bold: true },

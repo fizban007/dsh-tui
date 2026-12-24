@@ -4,7 +4,8 @@ import { redactSecrets, secretValues } from '../core/redact.js'
 import { VERSION } from '../version.js'
 import { cleanToolOutput, diffsFromMeta, flareWorkerResult, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
-import { COMPACTION_NOTICE, REPLAY_TURNS, replayEvents } from '../core/replay.js'
+import { COMPACTION_NOTICE, replayEvents } from '../core/replay.js'
+import { availableNativeCommands } from '../dsh/profile.js'
 import { reasoningTitle, type Span } from './lines.js'
 import type { ModelRoute, SessionSummary } from '../types.js'
 
@@ -12,6 +13,54 @@ export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
 export type ThinkingMode = 'titles' | 'full' | 'off'
 export const BRIDGE_PROTOCOL_VERSION = 1
 export { VERSION }
+
+/** Events requested for a resume replay; the bridge slices this many from the end of the persisted log. */
+const REPLAY_EVENT_LIMIT = 20_000
+
+/** Lines retained for a running worker's rolling activity view (steps and shell output interleaved). */
+const WORKER_ROLL_LIMIT = 24
+
+/** Characters kept from the head of a running worker's prose preview (a `**Title**` line lives here). */
+const WORKER_PREVIEW_HEAD = 400
+/** Characters kept from the tail so a long reasoning turn keeps rolling instead of freezing on its opening. */
+const WORKER_PREVIEW_TAIL = 400
+
+/**
+ * Cap a worker prose preview by keeping its head (where a `**Title**` line lives)
+ * and its tail (so the rolling one-line label keeps moving as the worker thinks).
+ * Head-only caps froze the preview on the first 400 characters of a long turn.
+ */
+function capWorkerPreview(text: string): string {
+  if (text.length <= WORKER_PREVIEW_HEAD + WORKER_PREVIEW_TAIL) return text
+  return `${text.slice(0, WORKER_PREVIEW_HEAD)}\n…\n${text.slice(-WORKER_PREVIEW_TAIL)}`
+}
+
+/** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
+function outputLinesFrom(text: string): string[] {
+  const lines: string[] = []
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const line = raw.replace(/\s+$/, '')
+    if (line.length === 0) continue
+    lines.push(line.length > 200 ? `${line.slice(0, 199)}…` : line)
+  }
+  return lines
+}
+
+/**
+ * Append one progress event to the worker's rolling activity view.
+ * Steps and shell output keep their arrival order, unlike `steps`/`output` where
+ * shell output is reset whenever the worker starts a new tool call.
+ */
+function appendWorkerActivity(previous: readonly WorkerActivity[] | undefined, step: string | undefined, output: readonly string[]): WorkerActivity[] {
+  const roll = previous === undefined ? [] : [...previous]
+  if (step !== undefined && step.length > 0) {
+    const last = roll[roll.length - 1]
+    if (last === undefined || last.kind !== 'step' || last.text !== step) roll.push({ kind: 'step', text: step })
+  }
+  for (const line of output) roll.push({ kind: 'output', text: line })
+  while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
+  return roll
+}
 
 export type Item =
   | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
@@ -24,7 +73,7 @@ export type Item =
   | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
-  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
+  | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }
 
 export interface LiveTool { id?: string; name: string; args: string }
 export interface LiveState { reasoning: string; text: string; tools: Record<number, LiveTool> }
@@ -42,6 +91,18 @@ export interface PendingApproval {
   resolve: (result: { outcome: ApprovalOutcome }) => void
 }
 
+/** One line of live worker activity — a tool/nudge step or a shell output line. */
+export interface WorkerActivity {
+  kind: 'step' | 'output'
+  text: string
+}
+
+/** Live prose a running worker is generating: its reasoning or its answer text. */
+export interface WorkerPreview {
+  kind: 'reasoning' | 'text'
+  text: string
+}
+
 /** Live progress reported by a running flare scout/audit/modify worker. */
 export interface WorkerProgress {
   kind: string
@@ -53,6 +114,15 @@ export interface WorkerProgress {
   steps: string[]
   /** Recent live shell output lines for this worker's current shell call. */
   output?: string[]
+  /** Recent live activity in arrival order: steps and shell output interleaved (the rolling view). */
+  roll?: WorkerActivity[]
+  /**
+   * The worker's own streaming prose, coalesced in place for a one-line preview.
+   * Reasoning leads: `text` only shows when no reasoning streamed in this step, and
+   * the whole field is cleared at every round/tool/nudge/shell-output boundary so it
+   * only ever describes right now. Head and tail are kept, so a long turn keeps rolling.
+   */
+  preview?: WorkerPreview
 }
 
 export interface TrunkDraft {
@@ -185,8 +255,10 @@ export class SessionController {
   private nextId = 1
   private closing = false
   private stepStartedAt: number | undefined
+  private readonly nativeCommands: ReadonlySet<string> | undefined
 
   constructor(private readonly connection: Connection) {
+    this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
     const capabilities = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
     const route = connection.route
     this.state = {
@@ -257,6 +329,14 @@ export class SessionController {
     } catch { /* model metadata is optional */ }
   }
 
+  /**
+   * Native slash commands the attached profile can serve, from its composed rows.
+   * Undefined when the profile rows are unknown (nothing is hidden then).
+   */
+  nativeCommandNames(): ReadonlySet<string> | undefined {
+    return this.nativeCommands
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
@@ -300,16 +380,17 @@ export class SessionController {
     const clipped = step !== undefined && step.length > 0
       ? (step.length > 120 ? `${step.slice(0, 119)}…` : step)
       : undefined
+    const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
+    // The worker's own prose streams as `reasoning` / `text` deltas. Coalesce them in
+    // place into one preview; a new round, tool call, nudge or shell output supersedes
+    // it, so the preview only ever describes what the worker is doing right now.
+    const previewKind: WorkerPreview['kind'] | undefined = phase === 'reasoning' || phase === 'text' ? phase : undefined
+    const previewDelta = previewKind === undefined ? '' : (typeof p.text === 'string' ? p.text : '')
+    const clearsPreview = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'output' || phase === 'start'
     const outputLines = (previous: string[]): string[] => {
       if (phase === 'tool' || phase === 'round') return []
       if (phase !== 'output') return previous
-      const text = typeof p.text === 'string' ? p.text : ''
-      const next = [...previous]
-      for (const raw of text.replace(/\r/g, '').split('\n')) {
-        const line = raw.replace(/\s+$/, '')
-        if (line.length === 0) continue
-        next.push(line.length > 200 ? `${line.slice(0, 199)}…` : line)
-      }
+      const next = [...previous, ...freshOutput]
       while (next.length > 12) next.shift()
       return next
     }
@@ -337,12 +418,25 @@ export class SessionController {
       while (steps.length > 12) steps.shift()
     }
     const output = outputLines(previous?.output ?? [])
+    const roll = appendWorkerActivity(previous?.roll, clipped, freshOutput)
+    const priorPreview = previous?.preview
+    // Reasoning leads: answer text never displaces reasoning that is still streaming in
+    // this step. Worker answer text narrates shell output and ends in the finish JSON, so
+    // letting it take over is what leaked output into the preview during shell rounds.
+    const textYieldsToReasoning = previewKind === 'text' && priorPreview?.kind === 'reasoning'
+    let preview: WorkerPreview | undefined = clearsPreview ? undefined : priorPreview
+    if (!textYieldsToReasoning && previewKind !== undefined && previewDelta.length > 0) {
+      const text = priorPreview !== undefined && priorPreview.kind === previewKind ? priorPreview.text + previewDelta : previewDelta
+      preview = { kind: previewKind, text: capWorkerPreview(text) }
+    }
     const next: WorkerProgress = {
       kind, phase, round, steps,
       ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
       ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
       ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
       ...(output.length > 0 ? { output } : {}),
+      ...(roll.length > 0 ? { roll } : {}),
+      ...(preview === undefined ? {} : { preview }),
     }
     this.set({ workerProgress: { ...(this.state.workerProgress ?? {}), [callId]: next } })
   }
@@ -518,7 +612,7 @@ export class SessionController {
       const durationMs = Math.max(0, Date.now() - startedAt)
       this.set({
         items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
-          ? { ...item, status, output, durationMs }
+          ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
           : item),
       })
     } catch (error) {
@@ -527,10 +621,34 @@ export class SessionController {
       const durationMs = Math.max(0, Date.now() - startedAt)
       this.set({
         items: this.state.items.map(item => item.id === itemId && item.kind === 'btw'
-          ? { ...item, status: 'error', output: `btw failed: ${message}`, durationMs }
+          ? (item.status === 'cancelled' ? item : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
           : item),
       })
     }
+  }
+
+  /** Cancel running `/btw` side questions (flare-code: Esc). Returns true when one was running. */
+  async cancelBtw(): Promise<boolean> {
+    const running = this.state.items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
+    if (running.length === 0) return false
+    if (!this.state.bridgeMethods.includes('flare/btw-cancel')) {
+      this.addNotice('btw cancel needs the flare provider and bridge in this profile', 'warn')
+      return false
+    }
+    const sessionId = this.state.sessionId
+    const ids = new Set(running.map(item => item.btwId))
+    const now = Date.now()
+    this.set({
+      items: this.state.items.map(item => item.kind === 'btw' && ids.has(item.btwId)
+        ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
+        : item),
+    })
+    try {
+      await this.connection.client.request('flare/btw-cancel', { sessionId })
+    } catch (error) {
+      this.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+    }
+    return true
   }
 
   async cancel(): Promise<void> {
@@ -652,6 +770,7 @@ export class SessionController {
       try { await this.connection.client.request('session/close', { sessionId: previous }) } catch { /* nothing to close */ }
     }
     let events: unknown[] = []
+    let eventTotal: number | undefined
     let cwd = this.state.cwd
     let permissionPreset: string | undefined
     let preset: string | undefined
@@ -662,11 +781,13 @@ export class SessionController {
     } catch { /* working-directory service may be absent */ }
     if (this.state.bridgeMethods.includes('session/history')) {
       try {
-        const history = await this.connection.client.request('session/history', { sessionId, limit: 2000 }) as {
+        const history = await this.connection.client.request('session/history', { sessionId, limit: REPLAY_EVENT_LIMIT }) as {
           header?: { cwd?: unknown }
           events?: unknown[]
+          total?: number
         }
         if (typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) cwd = history.header.cwd
+        if (typeof history?.total === 'number') eventTotal = history.total
         if (Array.isArray(history?.events)) {
           events = history.events
           for (const event of events as Array<Record<string, any>>) {
@@ -691,7 +812,15 @@ export class SessionController {
     if (replayed.hiddenTurns > 0) {
       items.push({
         id: this.nextId++, kind: 'notice',
-        text: `… ${replayed.hiddenTurns} earlier turn${replayed.hiddenTurns === 1 ? '' : 's'} not replayed (last ${REPLAY_TURNS} kept)`,
+        text: `… ${replayed.hiddenTurns} earlier turn${replayed.hiddenTurns === 1 ? '' : 's'} not replayed`,
+        style: 'dim',
+      })
+    }
+    const unreadEvents = eventTotal === undefined ? 0 : Math.max(0, eventTotal - events.length)
+    if (unreadEvents > 0) {
+      items.push({
+        id: this.nextId++, kind: 'notice',
+        text: `… ${unreadEvents} earlier event${unreadEvents === 1 ? '' : 's'} not replayed`,
         style: 'dim',
       })
     }

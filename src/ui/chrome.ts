@@ -1,7 +1,7 @@
 /** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
-import { COMMAND_GROUPS, menuMatches } from '../core/commands.js'
+import { COMMAND_GROUPS, commandAvailable, menuMatches } from '../core/commands.js'
 import {
-  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, wrapParagraphs,
+  cellWidth, duration, fitText, kfmt, padText, reasoningTitle, workerActivityRows, workerOutputLines, workerPreviewTitle, wrapParagraphs,
   type RenderedLine, type Span,
 } from './lines.js'
 import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
@@ -11,7 +11,7 @@ export const SHORTCUTS: Array<[string, string]> = [
   ['/', 'commands'], ['@', 'mention a file'], ['!', 'shell command'],
   ['enter', 'send'], ['alt+enter', 'new line'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
   ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
-  ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
+  ['esc', 'stop the model or /btw'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
   ['ctrl+v', 'paste an image'], ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
   ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'], ['ctrl+d', 'quit'],
 ]
@@ -56,8 +56,12 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
   else if (tool !== undefined && tool.name === 'bash') doing = 'Running'
   else if (worker !== undefined) {
     const verb = worker.kind === 'scout' ? 'Scouting' : worker.kind === 'audit' ? 'Auditing' : worker.kind === 'modify' ? 'Modifying' : 'Working'
-    const lastOutput = worker.output?.[worker.output.length - 1]
-    const last = lastOutput !== undefined && worker.phase === 'output' ? lastOutput : worker.steps[worker.steps.length - 1]
+    // The worker's own reasoning wins over its last tool call: that is what it is doing
+    // now. Answer text never previews (nor does reasoning that merely quotes the shell
+    // output), so anything else falls back to the roll.
+    const preview = workerPreviewTitle(worker.preview, workerOutputLines(worker))
+    const rows = workerActivityRows(worker)
+    const last = preview.length > 0 ? preview : rows[rows.length - 1]?.text
     doing = last === undefined ? verb : `${verb} · ${last}`
   } else if (liveTitle.length > 0) doing = liveTitle
   else if (liveText.length > 0) doing = 'Writing'
@@ -70,6 +74,7 @@ export function activityLines(state: SessionState, p: Palette, width: number, no
     if (!state.stopping) parts.push('esc to interrupt')
   } else if (btw !== undefined) {
     parts.push(duration(Math.max(0, (nowMs - btw.startedAt) / 1000)))
+    parts.push('esc to cancel')
   }
   while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
   const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''
@@ -213,8 +218,8 @@ export function footerLine(state: SessionState, p: Palette, width: number, hint:
 }
 
 /** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */
-export function menuLines(input: string, p: Palette, width: number, index: number): RenderedLine[] {
-  const matches = menuMatches(input)
+export function menuLines(input: string, p: Palette, width: number, index: number, available?: ReadonlySet<string>): RenderedLine[] {
+  const matches = menuMatches(input, available)
   if (matches.length === 0) return []
   const start = Math.max(0, Math.min(index - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
   const rows = matches.slice(start, start + MENU_ROWS)
@@ -366,13 +371,17 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
 }
 
 /** /help: the commands by what they are for, then the keys in as many columns as the width takes. */
-export function helpCommandLines(width: number): Span[][] {
+export function helpCommandLines(width: number, available?: ReadonlySet<string>): Span[][] {
   const room = width - 4
   const out: Span[][] = []
-  COMMAND_GROUPS.forEach((group, groupIndex) => {
-    if (groupIndex > 0) out.push([])
+  let firstGroup = true
+  COMMAND_GROUPS.forEach((group) => {
+    const commands = group.commands.filter(command => commandAvailable(command, available))
+    if (commands.length === 0) return
+    if (!firstGroup) out.push([])
+    firstGroup = false
     out.push([{ text: group.group, bold: true }])
-    for (const command of group.commands) out.push([{ text: `  ${command.name}`, color: 'accent' }, { text: '  ' }, { text: command.about, dim: true }])
+    for (const command of commands) out.push([{ text: `  ${command.name}`, color: 'accent' }, { text: '  ' }, { text: command.about, dim: true }])
   })
   const keys: Array<[string, string]> = [...SHORTCUTS, ['\\ enter', 'new line'], ['?', 'these keys']]
   const keyW = Math.max(...keys.map(([key]) => cellWidth(key)))

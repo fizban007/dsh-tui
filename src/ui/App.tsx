@@ -182,6 +182,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   }, [stdout])
 
   const busy = state.inFlight || state.status === 'running'
+  /** A `/btw` side question is running; Esc cancels it before it aborts the main turn. */
+  const btwRunning = state.items.some(item => item.kind === 'btw' && item.status === 'running')
   useEffect(() => {
     if (!busy) { busySince.current = undefined; return }
     busySince.current ??= Date.now()
@@ -223,6 +225,12 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
 
   const quit = (): void => {
     void controller.close().finally(() => { exit() })
+  }
+
+  /** Esc while a `/btw` runs: cancel the side question and leave the main turn alone. */
+  const cancelBtw = async (): Promise<void> => {
+    const cancelled = await controller.cancelBtw()
+    if (cancelled) showFlash('btw cancelled', 2)
   }
 
   const remember = (text: string): void => {
@@ -956,11 +964,13 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return
     }
     if (key.escape && !key.ctrl && !key.meta) {
+      if (btwRunning) { void cancelBtw(); return }
       if (busy) { void controller.cancel(); return }
       if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
       return
     }
     if (key.ctrl && chunk === 'c') {
+      if (btwRunning) { void cancelBtw(); return }
       if (busy) { void controller.cancel(); return }
       if (input.length > 0) { remember(input); setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2); return }
       quit()
