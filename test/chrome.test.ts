@@ -175,6 +175,24 @@ describe('picker (freehand picker_body)', () => {
     const rowsOut = text(filtered.lines)
     expect(rowsOut.some(line => line.includes('flare/other'))).toBe(true)
     expect(rowsOut.some(line => line.includes('flare/local-model'))).toBe(false)
+    // the selection reported back is the row the filter leaves visible, never a hidden one
+    expect(filtered.index).toBe(1)
+  })
+  it('reports no selection when the filter hides every row (audit B2)', () => {
+    // A filter that matches nothing used to fall back to row 0, so Enter could pick
+    // a session, permission or model the user could not see.
+    const empty = pickerLines({ ...picker, filter: 'zzz-nothing', index: 0, allowTyped: false }, p, 100)
+    expect(empty.index).toBeUndefined()
+    const out = text(empty.lines)
+    expect(out.some(line => line.includes('nothing matches'))).toBe(true)
+    expect(out.some(line => line.startsWith(' ❯'))).toBe(false)
+    // no row is banded either
+    expect(empty.lines.every(line => line.spans.every(span => span.bg === undefined))).toBe(true)
+    // and the rows are still clickable by line — they just are not selected
+    expect(empty.lineRows.every(row => row === -1)).toBe(true)
+    // a filter that hides the current selection still selects the first visible row
+    const narrow = pickerLines({ ...picker, filter: 'other', index: 0, allowTyped: false }, p, 100)
+    expect(narrow.index).toBe(1)
   })
 })
 

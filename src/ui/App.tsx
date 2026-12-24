@@ -740,7 +740,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       if (activePicker !== undefined && pickerView !== undefined && activePicker.action !== 'approval') {
         const shown = pickerShown(activePicker)
         if (shown.length === 0) return
-        const pos = Math.max(0, shown.indexOf(pickerView.index))
+        const pos = Math.max(0, shown.indexOf(pickerView.index ?? -1))
         const next = shown[Math.max(0, Math.min(shown.length - 1, pos + direction))]
         if (next === undefined) return
         setPicker({ ...activePicker, index: next })
@@ -902,7 +902,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       const shown = pickerShown(activePicker)
       const move = (step: number): void => {
         if (shown.length === 0) return
-        const pos = Math.max(0, shown.indexOf(pickerView.index))
+        const pos = Math.max(0, shown.indexOf(pickerView.index ?? -1))
         const next = shown[(pos + step + shown.length) % shown.length] ?? 0
         if (activePicker.action === 'approval') setApprovalIndex(next)
         else setPicker({ ...activePicker, index: next })
@@ -918,16 +918,19 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       }
       if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { move(1); return }
+      // Only the row the picker actually shows can be chosen. `pickerRows` is the
+      // unfiltered list, so indexing it with a fallback (`?? 0`) selected a hidden
+      // row — a session, permission or model the filter had filtered out — whenever
+      // nothing matched. `pickerView.index` is undefined when nothing is visible.
+      const selectedRow = pickerView.index === undefined ? undefined : pickerRows[pickerView.index]
       if (activePicker.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
         if (key.return || chunk === ' ') {
-          const row = pickerRows[pickerView.index]
-          if (row !== undefined) void choosePicker(activePicker, row)
+          if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
           return
         }
       }
       if (key.return) {
-        const row = pickerRows[pickerView.index]
-        if (row !== undefined) void choosePicker(activePicker, row)
+        if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
         return
       }
       if (activePicker.filterable) {

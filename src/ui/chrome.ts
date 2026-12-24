@@ -313,11 +313,14 @@ function wrapWords(text: string, width: number): string[] {
 }
 
 /** The picker body: title, subtitle, rows with the selected one on the band, "N of M" and the key hint. */
-export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number; lineRows: number[] } {
+export function pickerLines(picker: Picker, p: Palette, width: number): { lines: RenderedLine[]; index: number | undefined; lineRows: number[] } {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
+  // `picker.index` points into the unfiltered rows, and `shown` is what the filter
+  // leaves visible. A filter that matches nothing has no selection at all: falling
+  // back to row 0 would band — and let Enter choose — a row the user cannot see.
   const pos = Math.max(0, shown.indexOf(picker.index))
-  const index = shown[pos] ?? 0
+  const index: number | undefined = shown.length === 0 ? undefined : (shown[pos] ?? 0)
   const out: RenderedLine[] = []
   const lineRows: number[] = []
   const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }

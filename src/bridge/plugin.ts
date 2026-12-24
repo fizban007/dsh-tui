@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { listSessionsFrom } from './sessions.js'
 
 const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
@@ -211,56 +212,9 @@ class BridgeServer extends BaseServer {
     if (persistence === undefined || typeof persistence.list !== 'function') {
       throw new Error('session/list needs the sessionPersistence service in this profile')
     }
-    const listed = await persistence.list({})
-    const live = this.sessionsMap()
-    const cwdFilter = typeof params?.cwd === 'string' ? resolve(params.cwd) : undefined
-    const limit = typeof params?.limit === 'number' && params.limit > 0 ? Math.floor(params.limit) : 25
-    const sessions: Array<{ sessionId: string; cwd: string; createdAt: number; updatedAt?: number; live: boolean; title?: string; preview?: string }> = []
-    for (const snapshot of listed) {
-      const header = snapshot?.header
-      if (header === undefined || header.origin === 'subagent') continue
-      if (typeof header.cwd !== 'string' || !header.cwd.startsWith('/')) continue
-      if (cwdFilter !== undefined && resolve(header.cwd) !== cwdFilter) continue
-      sessions.push({ sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt ?? 0, live: live.has(header.id) })
-    }
-    sessions.sort((left, right) => right.createdAt - left.createdAt)
-    const page = sessions.slice(0, limit)
-    if (params?.titles === false) return { sessions: page, total: sessions.length }
-    for (const session of page) {
-      try {
-        const handle = await persistence.open(session.sessionId, 'read')
-        try {
-          const result = await handle.read()
-          const events = Array.isArray(result?.events) ? result.events : []
-          let title: string | undefined
-          let preview: string | undefined
-          let updatedAt = session.createdAt
-          for (const event of events) {
-            if (typeof event?.time === 'number' && event.time > updatedAt) updatedAt = event.time
-            if (title === undefined && event?.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim().length > 0) {
-              title = event.data.title.trim()
-            }
-            if (preview === undefined && event?.type === 'user/message' && Array.isArray(event.data?.content)) {
-              const sourceKind = event.data?.source?.kind
-              if (sourceKind !== undefined && sourceKind !== 'user') continue
-              const text = event.data.content
-                .filter((block: any) => block?.type === 'text')
-                .map((block: any) => String(block.text ?? ''))
-                .join(' ')
-                .replace(/\s+/g, ' ')
-                .trim()
-              if (text.length > 0) preview = text.slice(0, 120)
-            }
-          }
-          if (title !== undefined) session.title = title
-          if (preview !== undefined) session.preview = preview
-          session.updatedAt = updatedAt
-        } finally {
-          try { await handle.close() } catch { /* already closed */ }
-        }
-      } catch { /* unreadable sessions remain listed by header only */ }
-    }
-    return { sessions: page, total: sessions.length }
+    // The listing itself lives in ./sessions.ts (pure, tested with a fake persistence):
+    // every candidate is read and ranked by last activity *before* the limit is applied.
+    return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, resolve)
   }
 
   private async setSessionConfig(params: any): Promise<any> {
