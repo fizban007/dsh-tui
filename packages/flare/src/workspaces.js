@@ -28,6 +28,22 @@ function hasGitComponent(rel) {
   return rel.split(/[\\/]+/).some(part => part.toLowerCase() === '.git');
 }
 
+/** Whether `rel` lies inside the repository's `.git` directory. */
+function isGitInternal(rel) {
+  return rel === '.git' || rel.startsWith('.git/');
+}
+
+/** Whether `rel` is a loose git object — content-addressed, so its name is its bytes. */
+function isGitObject(rel) {
+  return rel.startsWith('.git/objects/');
+}
+
+/** `.git` internals are best-effort: a read-only object or index must not abort an apply. */
+function isTolerableGitCopyError(error) {
+  const code = error?.code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'EEXIST' || code === 'EROFS';
+}
+
 /** Directory names that are never part of a worker's change set (flare-code's is_always_ignored_dir_name). */
 const ALWAYS_IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', '.venv', '__pycache__']);
 const CHECK_IGNORE_TIMEOUT_MS = 10_000;
@@ -240,6 +256,25 @@ function unifiedDiff(rel, before, after) {
   for (const line of oldChunk) lines.push(`-${line}`);
   for (const line of newChunk) lines.push(`+${line}`);
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Copy one upper-layer file into the repository.
+ *
+ * Loose git objects are content-addressed: an object already in the repository has
+ * exactly these bytes, and git writes them 0444 (read-only), so `copyFile` over one
+ * raises EACCES — which aborted every accepted modify that had committed inside its
+ * workspace. Existing objects are left alone, and any other `.git` internal that
+ * cannot be written is tolerated rather than failing the whole apply.
+ */
+async function copyAppliedFile(upperPath, dest, rel, stat) {
+  if (isGitObject(rel) && (await lstatOrUndefined(dest)) !== undefined) return;
+  try {
+    await fsp.copyFile(upperPath, dest);
+    await fsp.chmod(dest, stat.mode).catch(() => {});
+  } catch (error) {
+    if (!isGitInternal(rel) || !isTolerableGitCopyError(error)) throw error;
+  }
 }
 
 export class OverlayWorkspace {
@@ -718,8 +753,7 @@ export class OverlayWorkspace {
           await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           await fsp.symlink(link, dest).catch(() => {});
         } else {
-          await fsp.copyFile(upperPath, dest);
-          await fsp.chmod(dest, stat.mode).catch(() => {});
+          await copyAppliedFile(upperPath, dest, rel, stat);
         }
       }
     };

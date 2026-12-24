@@ -309,6 +309,7 @@ test('without git, the always-ignored directory names still filter the change se
   await workspace.dispose();
   await fs.rm(repo, { recursive: true, force: true });
 });
+
 test('a tracked file named like an ignored directory keeps its change', async () => {
   const repo = await makeGitRepo('flare-target-file-', 'node_modules/\ntarget/\n');
   await fs.writeFile(path.join(repo, 'target'), 'file that happens to be called target\n');
@@ -506,5 +507,72 @@ test('a modify worker reports merge conflicts instead of clean success', async (
   assert.match(clean, /^success: true\nSummary: updated a\.txt/);
   assert.equal(clean.includes('Conflicts ('), false);
 
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('applying a workspace leaves existing git objects alone and tolerates read-only internals', async () => {
+  const repo = await makeGitRepo('flare-apply-gitobjects-', 'node_modules/\n');
+  await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
+  gitSync(repo, 'add', '-A');
+  gitSync(repo, 'commit', '-qm', 'init');
+
+  const workspace = new OverlayWorkspace(repo);
+  await workspace.edit('app.js', 'one', 'ONE');
+  await workspace.write('second.js', 'two\n');
+  // A worker that commits inside its workspace writes loose objects into the upper layer.
+  const committed = await workspace.shell('git add -A && git commit -qm second', '.', 30);
+  assert.equal(committed.isError, false);
+
+  const upperObjects = path.join(workspace.upper, '.git', 'objects');
+  const freshObjects = [];
+  for (const dir of await fs.readdir(upperObjects)) {
+    if (!/^[0-9a-f]{2}$/.test(dir)) continue;
+    for (const name of await fs.readdir(path.join(upperObjects, dir))) {
+      const rel = `.git/objects/${dir}/${name}`;
+      if (!(await fs.stat(path.join(repo, rel)).catch(() => undefined))) freshObjects.push(rel);
+    }
+  }
+  assert.ok(freshObjects.length > 0, 'the workspace commit should have created loose objects');
+
+  // An object that already exists in the repository: content-addressed, so git wrote it
+  // 0444 and copying over it raised EACCES before the fix. The repository's bytes win.
+  const [collided, fresh] = freshObjects;
+  await fs.mkdir(path.dirname(path.join(repo, collided)), { recursive: true });
+  await fs.writeFile(path.join(repo, collided), 'already here\n');
+  await fs.chmod(path.join(repo, collided), 0o444);
+
+  const applied = await workspace.applyToRepo();
+  assert.deepEqual(applied.modified_paths, ['app.js', 'second.js']);
+  assert.equal(await fs.readFile(path.join(repo, 'app.js'), 'utf8'), 'ONE\n');
+  assert.equal(await fs.readFile(path.join(repo, collided), 'utf8'), 'already here\n');
+  assert.deepEqual(
+    await fs.readFile(path.join(repo, fresh)),
+    await fs.readFile(path.join(workspace.upper, fresh)),
+  );
+
+  // A `.git` internal that cannot be written is tolerated; a working-tree file still fails loudly.
+  const originalCopyFile = fs.copyFile;
+  try {
+    fs.copyFile = async (src, dest, ...rest) => {
+      if (String(dest).includes(`${path.sep}.git${path.sep}`)) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalCopyFile.call(fs, src, dest, ...rest);
+    };
+    await workspace.applyToRepo();
+
+    fs.copyFile = async () => {
+      const error = new Error('permission denied');
+      error.code = 'EACCES';
+      throw error;
+    };
+    await assert.rejects(workspace.applyToRepo(), /permission denied/);
+  } finally {
+    fs.copyFile = originalCopyFile;
+  }
+
+  await workspace.dispose();
   await fs.rm(repo, { recursive: true, force: true });
 });

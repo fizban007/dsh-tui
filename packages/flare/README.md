@@ -152,7 +152,12 @@ thread registers only `scout`, `audit`, and `modify`:
   stay out of the `Changed files (N, +A -R)` summary, `modified_paths`, and the
   parallel merge. A single accepted modify still applies its upper layer as-is
   (gitignored outputs and build caches included), like flare-code's
-  `apply_accepted_overlay`.
+  `apply_accepted_overlay` — except for `.git` internals, which are best-effort:
+  a loose object the repository already has is left alone (objects are
+  content-addressed, and git writes them `0444`, so copying over one raised
+  EACCES and aborted the whole apply), and any other `.git` path that cannot be
+  written (`EACCES`/`EPERM`/`EEXIST`/`EROFS`) is skipped instead of failing the
+  accepted change. A working-tree file that cannot be copied still throws.
 - Worker tool calls (up to 64 rounds) stay on their forked continuation,
   passing tool results back as `ROLE_TOOL` deltas. The fork uses
   `require_exact_prefix` on the first round when anchored to a parent
