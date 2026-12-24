@@ -347,6 +347,66 @@ describe('restoring a checkpoint tree', () => {
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('after turn 1\n')
   })
 
+  it('restores the whole repository when the session sits in a subdirectory', async () => {
+    const repo = gitRepo()
+    mkdirSync(join(repo, 'sub'), { recursive: true })
+    writeFileSync(join(repo, 'root.txt'), 'root one\n', 'utf8')
+    writeFileSync(join(repo, 'sub', 's.txt'), 'sub one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'init')
+    const sub = join(repo, 'sub')
+
+    // Turn 1: changes inside and outside the session's working directory. The
+    // snapshot runs at the repository root, so both sides are in the tree.
+    writeFileSync(join(repo, 'root.txt'), 'root two\n', 'utf8')
+    writeFileSync(join(sub, 's.txt'), 'sub two\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(sub)
+    expect(turn1).toBeDefined()
+    expect(await gitTreePaths(sub, turn1 as string)).toContain('root.txt')
+
+    // Turn 2: more edits, and a new file on each side.
+    writeFileSync(join(repo, 'root.txt'), 'root three\n', 'utf8')
+    writeFileSync(join(repo, 'rootnew.txt'), 'created in turn 2\n', 'utf8')
+    writeFileSync(join(sub, 's.txt'), 'sub three\n', 'utf8')
+    writeFileSync(join(sub, 'subnew.txt'), 'created in turn 2\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(sub)
+    expect(turn2).toBeDefined()
+
+    // The rewind is started from `sub` but must put the whole repository back.
+    const restored = await restoreGitTree(sub, turn1 as string, { currentTree: turn2 as string })
+    expect(restored).toEqual({ ok: true, restored: 3, removed: 2 })
+    expect(readFileSync(join(repo, 'root.txt'), 'utf8')).toBe('root two\n')
+    expect(existsSync(join(repo, 'rootnew.txt'))).toBe(false)
+    expect(readFileSync(join(sub, 's.txt'), 'utf8')).toBe('sub two\n')
+    expect(existsSync(join(sub, 'subnew.txt'))).toBe(false)
+  })
+
+  it('keeps a file the target tree ignored even after a later turn stopped ignoring it', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, '.gitignore'), 'secret.env\n', 'utf8')
+    git(repo, 'add', '.gitignore')
+    git(repo, 'commit', '-qm', 'ignore secret.env')
+    // Turn 1: secret.env is ignored, so the snapshot has no entry for it.
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    writeFileSync(join(repo, 'secret.env'), 'TOP SECRET\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(await gitTreePaths(repo, turn1 as string)).not.toContain('secret.env')
+
+    // Turn 2: the agent stops ignoring secret.env and creates a plain file too.
+    writeFileSync(join(repo, '.gitignore'), 'other/\n', 'utf8')
+    writeFileSync(join(repo, 'plain.txt'), 'created in turn 2\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(await gitTreePaths(repo, turn2 as string)).toContain('secret.env')
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored.ok).toBe(true)
+    // Ignored at the target turn: it survives the restore …
+    expect(readFileSync(join(repo, 'secret.env'), 'utf8')).toBe('TOP SECRET\n')
+    // … while a file that was never ignored is removed.
+    expect(existsSync(join(repo, 'plain.txt'))).toBe(false)
+    expect(restored.removed).toBe(1)
+  })
+
   it('reports a non-git directory and an unknown tree instead of throwing', async () => {
     const dir = tempDir('dsh-tui-restore-nogit-')
     const unknown = 'a'.repeat(40)
