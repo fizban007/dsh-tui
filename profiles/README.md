@@ -19,7 +19,12 @@ dsh-tui setup --flare-url http://<host>:8001
   flare-code system prompt and workers, safety screening, loop guards and 85%
   context-anchor compaction. The template expects the home layer's model
   routing and carries the machine-local Flare endpoint in `cordis.patch.yml`
-  (`--flare-url` rewrites that row).
+  (`--flare-url` rewrites that row). Besides the DSH prompt/tool contributors
+  flare-code replaces, it also disables the host plugins flare has no use for:
+  the web provider group (`web`, `web-search-deepseek`, `web-deepseek-api`,
+  `web-fetch-http`), the DeepSeek routes and auth providers (`llm-deepseek`,
+  `llm-deepseek-account`, `deepseek-auth`, `cli-account`) and the empty
+  `agent-preset-registry` — so `/model` lists only Flare models there.
 - `dsh-tui/` — `plugins/progress-updates.mjs` provides Freehand's
   `## Progress updates` block (`dsh-tui:progress`, order 3200), mounted by path
   the same way. The packaged profile is `@deepseek-ai/dsh-base` only — no

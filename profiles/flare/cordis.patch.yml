@@ -83,6 +83,17 @@
   disabled: true
 - id: tool-web
   disabled: true
+# flare-code has no web tools: with tool-web off nothing consumes the web
+# provider group, so drop the providers themselves (no credential lookups or
+# provider registration per boot).
+- id: web
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: web-fetch-http
+  disabled: true
 - id: tool-todo
   disabled: true
 - id: tool-goal
@@ -135,4 +146,21 @@
 # a session edits plugins/flare/ replaces tool definitions mid-step (causing
 # `unknown tool "modify"`) and wipes in-memory batch/continuation/session state.
 - id: hmr
+  disabled: true
+
+# Flare parity: the profile's model route is the Flare adapter, so the
+# DeepSeek routes and their auth/account providers are dead weight (no
+# DeepSeek model should appear in `/model` here), and the empty preset
+# registry — only flipped on by the headless bundle — has no presets to
+# resolve. Re-enable the llm-deepseek / web-search-deepseek pair if you want
+# DeepSeek models on this profile.
+- id: agent-preset-registry
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: deepseek-auth
+  disabled: true
+- id: cli-account
   disabled: true
