@@ -17,6 +17,7 @@
     "test": "vitest run",
     "test:flare": "node --test plugins/flare/tests/*.test.mjs",
     "pack:release": "node scripts/pack-release.mjs",
+    "prepare": "npm run build",
     "prepack": "npm run build",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },

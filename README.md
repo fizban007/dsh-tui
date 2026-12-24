@@ -13,8 +13,13 @@ Requirements:
 - A dsh **profile** to attach to. Built-in targets: `dsh-tui` (default; base plus the `custom-web-plugin` search/fetch bundle), `flare`, `freehand`.
 
 ```sh
-npm install -g dsh-tui          # from npm (or: pnpm add -g dsh-tui)
-# from a checkout:
+# directly from the private GitHub repo (npm 12+ requires --allow-git=root):
+npm install -g --allow-git=root git+ssh://git@github.com/fizban007/dsh-tui.git
+# or pinned to a release tag:
+npm install -g --allow-git=root git+ssh://git@github.com/fizban007/dsh-tui.git#v0.2.1
+dsh-tui setup --flare-url http://<host>:8001   # writes $DSH_HOME/profiles/{dsh-tui,flare}
+
+# from a local checkout:
 pnpm install && pnpm build && npm link
 ```
 
