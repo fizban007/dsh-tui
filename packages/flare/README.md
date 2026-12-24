@@ -115,6 +115,18 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- Parallel `modify` workers settle as one batch (`src/batch.js`), keyed by the
+  session and trunk continuation: a single accepted worktree is applied, several
+  are merged, and **only the last joiner waits** for the apply/merge — earlier
+  joiners return as soon as their own result is known, so a batch never holds a
+  tool-call slot waiting for a sibling that cannot be scheduled yet (which
+  deadlocked whenever the concurrency budget was smaller than the number of
+  `modify` calls in the turn). Every dispatched modify worker is counted exactly
+  once, including siblings that fail before the worker can report (a bad
+  assignment, a capabilities failure, a double report from a worker whose
+  `onModifyResult` threw), and a batch that never sees all its expected siblings
+  still completes at a deadline (`MODIFY_BATCH_DEADLINE_MS`, 30 s) or when the
+  session disposes, applying whatever was accepted.
 - Change accounting mirrors flare-code's `collect_changes`:
   `OverlayWorkspace.changedFiles()` skips the always-ignored directories
   (`.git`, `node_modules`, `target`, `.venv`, `__pycache__` — by directory, so a

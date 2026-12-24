@@ -9,6 +9,7 @@ import {
 import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { mergeModifyWorkspaces } from './src/merge.js';
+import { createModifyBatcher, createModifyJoin } from './src/batch.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
 import {
   addTouchedFiles,
@@ -100,45 +101,22 @@ function linkSignals(signal, controller) {
 
 export function apply(ctx, config) {
   const workingDirectory = ctx.get('workingDirectory');
-  const modifyBatches = new Map();
   const screener = new SafetyScreener({
     baseURL: ctx.get('flare')?.client?.baseURL ?? '',
     apiKey: ctx.get('flare')?.client?.apiKey,
     threshold: config.safetyThreshold,
   });
 
-  const joinModifyBatch = (key, expected, repoRoot, sessionId, workspace, success) => {
-    let batch = modifyBatches.get(key);
-    if (batch === undefined) {
-      batch = { expected, workspaces: [], waiters: [], started: false };
-      modifyBatches.set(key, batch);
-    }
-    return new Promise((resolve, reject) => {
-      if (success) batch.workspaces.push(workspace);
-      batch.waiters.push({ resolve, reject });
-      if (!batch.started && batch.waiters.length >= batch.expected) {
-        batch.started = true;
-        Promise.resolve().then(async () => {
-          if (batch.workspaces.length === 1) {
-            const applied = await batch.workspaces[0].applyToRepo();
-            addTouchedFiles(sessionId, applied.modified_paths ?? []);
-          } else if (batch.workspaces.length > 1) {
-            const merged = await mergeModifyWorkspaces(repoRoot, batch.workspaces);
-            addTouchedFiles(sessionId, merged.modified_paths ?? []);
-          }
-        }).then(
-          () => {
-            modifyBatches.delete(key);
-            for (const waiter of batch.waiters) waiter.resolve();
-          },
-          (error) => {
-            modifyBatches.delete(key);
-            for (const waiter of batch.waiters) waiter.reject(error);
-          },
-        );
-      }
-    });
-  };
+  // Parallel `modify` workers in one turn settle as a batch: one accepted worktree
+  // is applied, several are merged, and only the last joiner waits for it, so a
+  // batch never holds a scheduler slot for a sibling that cannot start yet.
+  const modifyBatches = createModifyBatcher({
+    apply: workspace => workspace.applyToRepo(),
+    merge: (workspaces, context) => mergeModifyWorkspaces(context.repoRoot, workspaces),
+    onApplied: (applied, context) => {
+      addTouchedFiles(context.sessionId, applied?.modified_paths ?? []);
+    },
+  });
   ctx.systemPrompt.section({
     name: 'flare:system-prompt',
     order: 0,
@@ -180,6 +158,18 @@ export function apply(ctx, config) {
         // The worker's first round names this continuation as its parent, so pin it:
         // a trunk rebuild on another turn must not delete it under a running fork.
         const releaseContinuation = pinContinuation(anchor.continuationId);
+        const expectedModify = kind === 'modify'
+          ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
+          : 1;
+        const batchKey = `${session.id}:${anchor.continuationId}`;
+        // Every dispatched modify worker is counted exactly once, however it ends —
+        // see the catch below for the paths that fail before the worker reports.
+        const joinModifyBatch = createModifyJoin({
+          batcher: modifyBatches,
+          key: batchKey,
+          expected: expectedModify,
+          context: { repoRoot: currentRepoRoot(ctx, session), sessionId: session.id },
+        });
         try {
           const assignment = parseAssignment(kind, args);
           const repoRoot = currentRepoRoot(ctx, session);
@@ -196,10 +186,6 @@ export function apply(ctx, config) {
             callId: exec.callId,
             signal: exec.signal,
           });
-          const expectedModify = kind === 'modify'
-            ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
-            : 1;
-          const batchKey = `${session.id}:${anchor.continuationId}`;
           const result = await runWorker({
             service: ctx.get('flare'),
             kind,
@@ -214,7 +200,7 @@ export function apply(ctx, config) {
             sessionId: session.id,
             authorizer,
             onModifyResult: kind === 'modify' && expectedModify > 1
-              ? (workspace, _diff, success) => joinModifyBatch(batchKey, expectedModify, repoRoot, session.id, workspace, success)
+              ? (workspace, _diff, success) => joinModifyBatch(workspace, success)
               : undefined,
             onProgress: (event) => {
               flare?.emitWorkerProgress?.({
@@ -226,6 +212,15 @@ export function apply(ctx, config) {
             },
           });
           return result;
+        } catch (error) {
+          // A sibling that failed before the worker could report (a bad assignment,
+          // a capabilities failure, a rejection) still has to be counted, or the
+          // batch would wait for it until the deadline. The handle is idempotent,
+          // so this is a no-op when the worker already reported.
+          if (kind === 'modify' && expectedModify > 1) {
+            await joinModifyBatch(undefined, false).catch(() => {});
+          }
+          throw error;
         } finally {
           releaseContinuation();
         }
@@ -337,6 +332,9 @@ export function apply(ctx, config) {
 
   ctx.on('agent/disposed', ({ agent }) => {
     const sessionId = agent.session.id;
+    // A batch that never saw all its siblings would otherwise wait for the
+    // deadline; flush what was accepted for this session now.
+    modifyBatches.dispose(`${sessionId}:`);
     // Retire the session's residual trunk leaf when asked to (`llm-flare.retireTrunkOnSessionClose`,
     // off by default like flare-code: keeping the leaf lets a resumed session reuse the
     // continuation instead of paying one full re-prefill via the `not_found` rebuild path).
