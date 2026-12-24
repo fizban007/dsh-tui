@@ -10,7 +10,7 @@ const [{ default: z }, { defineTool }] = await Promise.all([
   importHostDsh('@deepseek-ai/schemastery'),
   importHostDsh('@deepseek-ai/dsh-tools'),
 ]);
-import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
+import { MAX_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin } from './src/batch.js';
@@ -26,6 +26,16 @@ import { appendWorkerRecord, createWorkerRecorder } from './src/worker-log.js';
 
 export const name = 'flare-agent';
 export const inject = ['flare', 'tools', 'systemPrompt'];
+
+/**
+ * flare-code's guiding refusal for a worker-only tool called on the main thread: sold in
+ * the immutable wire catalog (so Helios keeps sharing the KV prefix), but only callable
+ * inside a workspace. Returns undefined for every other tool name.
+ */
+export function mainThreadDisallowedToolReason(toolName) {
+  if (typeof toolName !== 'string' || !WORKER_ONLY_TOOLS.includes(toolName)) return undefined;
+  return `Tool \`${toolName}\` is not callable on the main thread; dispatch a \`scout\`, \`audit\`, or \`modify\` transaction first.`;
+}
 
 export const Config = z.object({
   /** Override for flare-code's DEFAULT_MAIN_SYSTEM_PROMPT. */
@@ -226,6 +236,19 @@ export function apply(ctx, config) {
     }
     return next();
   }, { global: true });
+  // The wire catalog has to sell the whole flare tool set at token 0 (Helios aborts a
+  // strict request that names a tool outside `allowed_tools`, so the array cannot shrink
+  // per turn). When the server lacks `speculative_grammar_delivery` no `tool_choice` is
+  // sent, so a main-thread model can ask for a worker-only tool: DSH would fail that call
+  // as an unknown tool, where flare-code answers with a guiding recoverable error instead.
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    // A definition DSH resolved (a host tool that happens to share the name, e.g. tool-fs's
+    // `read`) dispatches normally; only a name DSH cannot dispatch gets the guiding refusal.
+    if (exec?.definition !== undefined) return next();
+    const reason = mainThreadDisallowedToolReason(exec?.name);
+    if (reason !== undefined) return { kind: 'deny', reason };
+    return next();
+  }, { global: true });
   ctx.systemPrompt.section({
     name: 'flare:system-prompt',
     order: 0,
@@ -243,15 +266,19 @@ export function apply(ctx, config) {
     },
   });
 
-  const registerWorkerTool = (kind, parameterName, description) => {
+  const registerWorkerTool = (kind) => {
+    // The registry's description and parameter description come from `buildFlareCatalog`,
+    // the same source the wire catalog is built from, so the two can never drift apart.
+    const spec = mainToolSpec(kind, { supports_vision: false });
+    if (spec === undefined) throw new Error(`flare ${kind} is not a main-thread tool`);
     ctx.tools.register(defineTool({
-      name: kind,
-      description,
+      name: spec.name,
+      description: spec.description,
       parameters: {
-        [parameterName]: {
+        [spec.parameterName]: {
           type: 'string',
           required: true,
-          description: `Concise 1-2 sentence mission (max ${MAX_FORK_PROMPT_CHARS} chars).`,
+          description: spec.parameterDescription,
         },
       },
       output: TEXT_OUTPUT,
@@ -301,7 +328,7 @@ export function apply(ctx, config) {
         const recorder = createWorkerRecorder({
           callId: exec.callId,
           kind,
-          task: typeof args?.[parameterName] === 'string' ? args[parameterName] : '',
+          task: typeof args?.[spec.parameterName] === 'string' ? args[spec.parameterName] : '',
           startedAt: Date.now(),
         });
         let recorded = false;
@@ -378,21 +405,10 @@ export function apply(ctx, config) {
     }));
   };
 
-  registerWorkerTool(
-    'scout',
-    'question',
-    'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).',
-  );
-  registerWorkerTool(
-    'audit',
-    'question',
-    'Dispatch a targeted read-only code review or invariant audit (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.',
-  );
-  registerWorkerTool(
-    'modify',
-    'task',
-    'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Keep each `modify` call a light, self-contained unit—one cohesive feature, fix, or small cluster of files—not a monolithic pass; run `modify` calls sequentially when their units share files, depend on each other\'s types, APIs, or outputs, or need `git commit` or build outputs preserved, and in parallel only when their edits are strictly file-disjoint and interface-independent. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers; never have parallel `modify` workers `git commit`). Failed or cancelled workers roll back atomically with 0 bytes written.',
-  );
+  // Descriptions and parameter descriptions come from catalog.js (single source of truth).
+  registerWorkerTool('scout');
+  registerWorkerTool('audit');
+  registerWorkerTool('modify');
 
   const flareService = ctx.get('flare');
   if (flareService !== undefined && typeof flareService === 'object') {

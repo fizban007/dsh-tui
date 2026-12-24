@@ -3,6 +3,12 @@
 export const MAX_FORK_PROMPT_CHARS = 600;
 
 export const MAIN_ALLOWED_TOOLS = ['scout', 'audit', 'modify'];
+/**
+ * The flare tools a worker may call and the main thread may not: they are sold in the
+ * wire catalog (Helios shares the KV prefix, so the tool array is immutable) but only
+ * exist inside a workspace.
+ */
+export const WORKER_ONLY_TOOLS = ['read', 'edit', 'write', 'shell', 'finish', 'view_image'];
 export const SCOUT_ALLOWED_TOOLS = ['read', 'shell', 'finish'];
 export const SCOUT_VISION_ALLOWED_TOOLS = ['read', 'view_image', 'shell', 'finish'];
 export const MODIFY_ALLOWED_TOOLS = ['read', 'edit', 'write', 'shell', 'finish'];
@@ -38,6 +44,14 @@ function objectSchema(properties) {
   return { type: 'object', properties: props, required, additionalProperties: false };
 }
 
+/**
+ * The main-thread tool parameter descriptions. `agent.js` registers these same strings as
+ * the DSH tools, so the wire catalog and the registry cannot drift apart.
+ */
+export const SCOUT_PARAMETER_DESCRIPTION = 'Concise 1-2 sentence request for specific structured facts (max 600 chars): name target files, symbols, signatures, line ranges, invariants, or call sites—never ask for whole files or complete module contents. Good: "List modules under src/ and locate where request validation and retry state are implemented (signatures and line ranges)." Bad: "Show the full contents of every module." The scout inherits your entire live conversation; skip scout and call modify directly when the task already implies reading most files.';
+export const AUDIT_PARAMETER_DESCRIPTION = 'Concise 1-2 sentence targeted read-only review/audit request (max 600 chars): name specific files, symbols, or stages and the invariants or behavior to audit. Returns structured file:line violations, root causes, and targeted pins—never dumps whole files, edits, or prototypes. Good: "Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence." Bad: "Read and dump every file in the repo." Skip audit and call modify directly for small self-contained edit tasks.';
+export const MODIFY_PARAMETER_DESCRIPTION = "Concise 1-2 sentence objective (max 600 chars). The builder inherits your entire live conversation (the user's full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify.";
+
 function staticScoutSchema() {
   return objectSchema([[
     'question',
@@ -45,7 +59,7 @@ function staticScoutSchema() {
       type: 'string',
       minLength: 1,
       maxLength: MAX_FORK_PROMPT_CHARS,
-      description: 'Concise 1-2 sentence request for specific structured facts (max 600 chars): name target files, symbols, signatures, line ranges, invariants, or call sites—never ask for whole files or complete module contents. Good: "List modules under src/ and locate where request validation and retry state are implemented (signatures and line ranges)." Bad: "Show the full contents of every module." The scout inherits your entire live conversation; skip scout and call modify directly when the task already implies reading most files.',
+      description: SCOUT_PARAMETER_DESCRIPTION,
     },
   ]]);
 }
@@ -57,7 +71,7 @@ function staticAuditSchema() {
       type: 'string',
       minLength: 1,
       maxLength: MAX_FORK_PROMPT_CHARS,
-      description: 'Concise 1-2 sentence targeted read-only review/audit request (max 600 chars): name specific files, symbols, or stages and the invariants or behavior to audit. Returns structured file:line violations, root causes, and targeted pins—never dumps whole files, edits, or prototypes. Good: "Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence." Bad: "Read and dump every file in the repo." Skip audit and call modify directly for small self-contained edit tasks.',
+      description: AUDIT_PARAMETER_DESCRIPTION,
     },
   ]]);
 }
@@ -69,7 +83,7 @@ function staticModifySchema() {
       type: 'string',
       minLength: 1,
       maxLength: MAX_FORK_PROMPT_CHARS,
-      description: "Concise 1-2 sentence objective (max 600 chars). The builder inherits your entire live conversation (the user's full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify.",
+      description: MODIFY_PARAMETER_DESCRIPTION,
     },
   ]]);
 }
@@ -181,6 +195,20 @@ function staticFinishSchema(supportsVision) {
   return objectSchema(props);
 }
 
+/**
+ * `modify`'s description, shared by the DSH tool registry (`agent.js`) and the wire catalog.
+ * Only the vision variant names `view_image` and `image_pins`: a non-vision server has
+ * neither the tool nor the `finish.image_pins` parameter.
+ */
+function modifyDescription(vision) {
+  const tools = vision
+    ? '`read`, `view_image`, `edit`, `write`, `shell`, `finish`'
+    : '`read`, `edit`, `write`, `shell`, `finish`';
+  const inspect = vision ? 'inspects artifacts visually, ' : '';
+  const imagePins = vision ? ' Optional `image_pins` expand final artifacts visually.' : '';
+  return `Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (${tools}) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, ${inspect}and verifies its changes. Keep each \`modify\` call a light, self-contained unit—one cohesive feature, fix, or small cluster of files—not a monolithic pass; run \`modify\` calls sequentially when their units share files, depend on each other's types, APIs, or outputs, or need \`git commit\` or build outputs preserved, and in parallel only when their edits are strictly file-disjoint and interface-independent. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up \`scout\` calls to re-read or re-verify its edits. On \`success: true\`, a single \`modify\` applies its accepted worktree as-is (including build caches, gitignored outputs, \`.git/\`, symlinks, and permissions); parallel \`modify\` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, \`.git/\`, and build caches; overlapping edits emit conflict markers; never have parallel \`modify\` workers \`git commit\`). Failed or cancelled workers roll back atomically with 0 bytes written.${imagePins}`;
+}
+
 /** Build the full immutable tool catalog declared once at token 0. */
 export function buildFlareCatalog(capabilities) {
   const strict = strictToolsEnabled(capabilities);
@@ -204,9 +232,7 @@ export function buildFlareCatalog(capabilities) {
     },
     {
       name: 'modify',
-      description: vision
-        ? 'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written. Optional `image_pins` expand final artifacts visually.'
-        : 'Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written. Optional `image_pins` expand final artifacts visually.',
+      description: modifyDescription(vision),
       parameters: staticModifySchema(),
       strict,
     },
@@ -262,6 +288,22 @@ export function buildFlareWireTools(capabilities) {
     parameters_json: JSON.stringify(tool.parameters),
     strict: tool.strict,
   }));
+}
+
+/**
+ * The DSH-side registration spec for one main-thread worker tool, read straight from the
+ * catalog `buildFlareCatalog` sends on the wire, so the registry's description and
+ * parameter description cannot drift from the catalog. The DSH registry is built before
+ * the server's capabilities are known, so it defaults to the non-vision variant (the wire
+ * catalog still uses the live capabilities). Returns undefined for any other name.
+ */
+export function mainToolSpec(kind, capabilities = { supports_vision: false }) {
+  if (!MAIN_ALLOWED_TOOLS.includes(kind)) return undefined;
+  const def = buildFlareCatalog(capabilities).find(tool => tool.name === kind);
+  if (def === undefined) return undefined;
+  const parameterName = kind === 'modify' ? 'task' : 'question';
+  const parameterDescription = def.parameters.properties[parameterName]?.description ?? '';
+  return { name: def.name, parameterName, parameterDescription, description: def.description };
 }
 
 export function parseWorkerReturnJson(raw) {

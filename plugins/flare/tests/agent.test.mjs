@@ -5,10 +5,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  MAIN_ALLOWED_TOOLS,
+  WORKER_ONLY_TOOLS,
   buildFlareCatalog,
   buildFlareWireTools,
+  mainToolSpec,
   parseWorkerReturnJson,
 } from '../src/catalog.js';
+import { apply as applyAgent, mainThreadDisallowedToolReason } from '../agent.js';
 import {
   DEFAULT_MAIN_SYSTEM_PROMPT,
   PROGRESS_UPDATES,
@@ -943,4 +947,127 @@ test('applying a workspace leaves existing git objects alone and tolerates read-
 
   await workspace.dispose();
   await fs.rm(repo, { recursive: true, force: true });
+});
+
+/** Run agent.js against a fake ctx and capture what it registers. */
+function loadAgentPlugin() {
+  const tools = new Map();
+  const handlers = new Map();
+  const promptSections = [];
+  const ctx = {
+    get: () => undefined,
+    on: (event, handler, options) => {
+      handlers.set(event, [...(handlers.get(event) ?? []), { handler, options }]);
+    },
+    systemPrompt: { section: section => promptSections.push(section) },
+    tools: { register: tool => { tools.set(tool.name, tool); } },
+  };
+  applyAgent(ctx, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  return { tools, handlers, promptSections };
+}
+
+test('agent.js registers the main-thread tools with catalog.js descriptions', () => {
+  const { tools } = loadAgentPlugin();
+  assert.deepEqual([...tools.keys()], MAIN_ALLOWED_TOOLS);
+  const catalog = buildFlareCatalog({ supports_vision: false });
+  for (const name of MAIN_ALLOWED_TOOLS) {
+    const registered = tools.get(name);
+    const entry = catalog.find(tool => tool.name === name);
+    assert.ok(entry, `${name} must exist in the wire catalog`);
+    const spec = mainToolSpec(name, { supports_vision: false });
+    assert.equal(spec.name, name);
+    // The registry description and parameter description are the wire catalog's, verbatim.
+    assert.equal(registered.description, entry.description);
+    assert.equal(spec.description, entry.description);
+    assert.equal(spec.parameterDescription, entry.parameters.properties[spec.parameterName].description);
+    assert.deepEqual(registered.parameters.required, [spec.parameterName]);
+    assert.equal(registered.parameters.properties[spec.parameterName].description, spec.parameterDescription);
+    // `mainToolSpec` defaults to the non-vision variant the registry registers.
+    assert.deepEqual(mainToolSpec(name), spec);
+  }
+  // Only the three main-thread kinds have a spec.
+  assert.equal(mainToolSpec('shell'), undefined);
+  assert.equal(mainToolSpec('bash'), undefined);
+});
+
+test('non-vision catalog carries the light sequential modify guidance and never names vision tools', () => {
+  const catalog = buildFlareCatalog({ supports_vision: false });
+  assert.ok(!catalog.some(tool => tool.name === 'view_image'));
+  const serialized = JSON.stringify(catalog);
+  assert.ok(!serialized.includes('image_pins'), 'non-vision catalog must not mention image_pins');
+  assert.ok(!serialized.includes('view_image'), 'non-vision catalog must not mention view_image');
+  const modify = catalog.find(tool => tool.name === 'modify');
+  assert.match(modify.description, /light, self-contained unit—one cohesive feature, fix, or small cluster of files/);
+  assert.match(modify.description, /not a monolithic pass/);
+  assert.match(modify.description, /run `modify` calls sequentially when their units share files/);
+  assert.match(modify.description, /only when their edits are strictly file-disjoint and interface-independent/);
+  assert.match(modify.description, /never have parallel `modify` workers `git commit`/);
+  assert.doesNotMatch(modify.description, /inspects artifacts visually/);
+  assert.ok(!modify.description.includes('image_pins'));
+  const finish = catalog.find(tool => tool.name === 'finish');
+  assert.match(finish.description, /\{success, summary, pins\}/);
+  assert.equal(finish.parameters.properties.image_pins, undefined);
+});
+
+test('vision catalog adds view_image and image_pins and keeps the light sequential modify guidance', () => {
+  const catalog = buildFlareCatalog({ supports_vision: true });
+  assert.ok(catalog.some(tool => tool.name === 'view_image'));
+  const modify = catalog.find(tool => tool.name === 'modify');
+  assert.match(modify.description, /`read`, `view_image`, `edit`, `write`, `shell`, `finish`/);
+  assert.match(modify.description, /inspects artifacts visually/);
+  assert.ok(modify.description.endsWith('Optional `image_pins` expand final artifacts visually.'));
+  assert.match(modify.description, /light, self-contained unit—one cohesive feature, fix, or small cluster of files/);
+  assert.match(modify.description, /run `modify` calls sequentially when their units share files/);
+  assert.match(modify.description, /never have parallel `modify` workers `git commit`/);
+  const scout = catalog.find(tool => tool.name === 'scout');
+  assert.match(scout.description, /`read`, `view_image`, `shell`, `finish`/);
+  const finish = catalog.find(tool => tool.name === 'finish');
+  assert.ok(finish.parameters.properties.image_pins);
+  assert.match(finish.description, /\{success, summary, pins, image_pins\}/);
+  // The non-vision and vision modify texts differ only in the vision additions.
+  const plain = buildFlareCatalog({ supports_vision: false }).find(tool => tool.name === 'modify');
+  assert.notEqual(plain.description, modify.description);
+});
+
+test('WORKER_ONLY_TOOLS is the catalog minus the main-thread tools', () => {
+  const catalog = buildFlareCatalog({ supports_vision: true });
+  const workerOnly = catalog.map(tool => tool.name).filter(name => !MAIN_ALLOWED_TOOLS.includes(name));
+  assert.deepEqual([...WORKER_ONLY_TOOLS].sort(), [...workerOnly].sort());
+  assert.deepEqual([...WORKER_ONLY_TOOLS].sort(), ['edit', 'finish', 'read', 'shell', 'view_image', 'write']);
+  const { tools } = loadAgentPlugin();
+  for (const name of WORKER_ONLY_TOOLS) assert.ok(!tools.has(name), `${name} must not be registered on the main thread`);
+});
+
+test('the main thread refuses worker-only tools with flare-code\'s guiding error and delegates the rest', async () => {
+  const { handlers } = loadAgentPlugin();
+  const registered = handlers.get('tools/pre-execute') ?? [];
+  assert.equal(registered.length, 1);
+  const [{ handler: listener, options }] = registered;
+  assert.equal(options?.global, true);
+  let nextCalls = 0;
+  const next = async () => { nextCalls += 1; return { kind: 'allow' }; };
+  for (const name of WORKER_ONLY_TOOLS) {
+    const reason = `Tool \`${name}\` is not callable on the main thread; dispatch a \`scout\`, \`audit\`, or \`modify\` transaction first.`;
+    assert.equal(mainThreadDisallowedToolReason(name), reason);
+    assert.deepEqual(await listener({ name }, next), { kind: 'deny', reason });
+  }
+  assert.equal(nextCalls, 0, 'a denied call never reaches the next policy handler');
+  for (const name of ['scout', 'audit', 'modify', 'bash', 'some-other-tool']) {
+    assert.equal(mainThreadDisallowedToolReason(name), undefined);
+    assert.deepEqual(await listener({ name }, next), { kind: 'allow' });
+  }
+  assert.equal(nextCalls, 5);
+  // A worker-only name DSH *does* resolve to a real definition (a host tool that shares the
+  // name, e.g. tool-fs's `read`) is dispatched normally instead of being shadowed here.
+  assert.deepEqual(await listener({ name: 'read', definition: { name: 'read' } }, next), { kind: 'allow' });
+  assert.equal(nextCalls, 6);
+  assert.equal(mainThreadDisallowedToolReason(undefined), undefined);
+  assert.equal(mainThreadDisallowedToolReason(''), undefined);
 });
