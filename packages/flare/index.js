@@ -1,6 +1,7 @@
 /** Host plugin for the Flare continuation-gRPC LLM provider. */
 import z from '@deepseek-ai/schemastery';
 import { FlareAdapter } from './src/adapter.js';
+import { followParallelBudget } from './src/budget.js';
 import { allowUnsafe } from './src/state.js';
 
 export const name = 'llm-flare';
@@ -19,6 +20,14 @@ export const Config = z.object({
   timeoutMs: z.number().step(1).min(1000).max(600000).default(120000),
   /** Tool catalog declared at token 0: 'dsh' maps request tools, 'flare' declares flare-code's full worker catalog. */
   catalog: z.string().default('dsh'),
+  /** Size the host agent loop's parallel tool-call budget from the server's `max_concurrency` (flare-code behavior). */
+  followMaxConcurrency: z.boolean().default(true),
+  /**
+   * Delete the session's residual trunk continuation when the agent is disposed.
+   * Keeps O(1) live trunk records per session, but the first turn of a resumed
+   * session then rebuilds from the transcript (one full re-prefill).
+   */
+  retireTrunkOnSessionClose: z.boolean().default(true),
 });
 
 /**
@@ -59,6 +68,10 @@ export function apply(ctx, config) {
       }
     },
   });
+  // flare-code fans workers out to the server's `max_concurrency`; the host agent
+  // loop's parallel tool-call budget follows the same number instead of a
+  // hardcoded profile value. Config carries the switch so a profile can opt out.
+  ctx.effect(() => followParallelBudget(ctx, adapter, config), 'llm-flare.parallel-budget');
   ctx.effect(() => {
     const dispose = ctx.llm.registerAdapter([config.provider], adapter);
     return () => {

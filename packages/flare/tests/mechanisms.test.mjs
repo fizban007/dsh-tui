@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { LoopGuard, WorkerProgressGuard } from '../src/loop-guard.js';
-import { SafetyScreener, createWorkerAuthorizer } from '../src/safety.js';
+import { SafetyScreener, createWorkerAuthorizer, isReadOnlyAction } from '../src/safety.js';
 import {
   buildCompactionPrompt,
   buildCompactionSchema,
@@ -15,6 +15,7 @@ import { FlareAdapter } from '../src/adapter.js';
 import { runWorker } from '../src/worker.js';
 import { OverlayWorkspace } from '../src/workspaces.js';
 import { allowUnsafe, clearSessionState } from '../src/state.js';
+import { apply as applyAgent } from '../agent.js';
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -171,6 +172,50 @@ test('worker authorizer asks DSH approval and fails closed', async () => {
   assert.deepEqual(sessionApproved, { ok: true });
   assert.equal(screened, 0);
   clearSessionState('session-allowed');
+});
+
+test('read-only worker actions never prompt for approval by default', async () => {
+  const read = { kind: 'external_file_op', op: 'read', path: '/home/x/.ssh/id_rsa', repo_root: '/repo' };
+  const shell = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  let screens = 0;
+  let prompts = 0;
+  const makeAuthorizer = (config = {}) => createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? { request: async () => { prompts += 1; return 'rejected'; } }
+        : undefined),
+    },
+    agent: { id: 'agent', session: { id: 'session-ro' } },
+    sessionId: 'session-ro',
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      screen: async () => { screens += 1; return { verdict: 'requires_approval', reason: 'low score' }; },
+    },
+    config,
+  });
+
+  // Default: an out-of-repo read is allowed outright — no screening, no prompt.
+  assert.deepEqual(await makeAuthorizer()(read), { ok: true });
+  assert.equal(screens, 0);
+  assert.equal(prompts, 0);
+
+  // Shell commands are still screened, and a flagged one still asks.
+  const flagged = await makeAuthorizer()(shell);
+  assert.equal(flagged.ok, false);
+  assert.match(flagged.reason, /unsafe action denied/);
+  assert.equal(screens, 1);
+  assert.equal(prompts, 1);
+
+  // `screenReadOnly: true` opts back into flare-code's behaviour for reads.
+  const optedIn = await makeAuthorizer({ screenReadOnly: true })(read);
+  assert.equal(optedIn.ok, false);
+  assert.equal(screens, 2);
+  assert.equal(prompts, 2);
+
+  assert.equal(isReadOnlyAction(read), true);
+  assert.equal(isReadOnlyAction(shell), false);
+  assert.equal(isReadOnlyAction({ kind: 'external_file_op', op: 'edit', path: '/x', repo_root: '/repo' }), false);
+  clearSessionState('session-ro');
 });
 
 test('compaction schema and handoff formatting follow flare-code', () => {
@@ -388,6 +433,61 @@ test('worker shell uses Append prefill and continues from the appended continuat
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+test('worker turn streams coalesced reasoning/text progress deltas', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-deltas-'));
+  const finishArgs = JSON.stringify({ success: true, summary: 'read the files', pins: [] });
+  const reasoningChunks = Array.from({ length: 20 }, (_, i) => `thinking ${i} `);
+  const textChunks = Array.from({ length: 20 }, (_, i) => `saying ${i} `);
+  const client = {
+    async *sessionTurn() {
+      for (const text of reasoningChunks) yield { reasoning_delta: { text } };
+      for (const text of textChunks) yield { text_delta: { text } };
+      yield {
+        tool_call_delta: {
+          call_index: 0, id: 'call-finish', name: 'finish',
+          arguments_delta: finishArgs, completed: true, arguments_json: finishArgs,
+        },
+      };
+      yield { completed: { continuation: { continuation_id: 'worker-1' }, finish_reason: 'tool_calls', prompt_tokens: 10, reused_tokens: 0, output_tokens: 4 } };
+    },
+    async deleteContinuation() {},
+  };
+  const service = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+    },
+  };
+  const progress = [];
+  const result = await runWorker({
+    service,
+    kind: 'scout',
+    assignment: 'read the files',
+    allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-scout',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onProgress: (event) => { progress.push(event); },
+  });
+  assert.match(result, /read the files/);
+  const reasoning = progress.filter(event => event.phase === 'reasoning');
+  const text = progress.filter(event => event.phase === 'text');
+  // 20 deltas each coalesce into a single throttled progress event per kind.
+  assert.equal(reasoning.length, 1);
+  assert.equal(text.length, 1);
+  assert.equal(reasoning.map(event => event.text).join(''), reasoningChunks.join(''));
+  assert.equal(text.map(event => event.text).join(''), textChunks.join(''));
+  assert.equal(reasoning[0]?.round, 1);
+  assert.equal(text[0]?.round, 1);
+  // A pending delta always flushes before the next non-delta event of the round.
+  const finishIndex = progress.findIndex(event => event.phase === 'tool' && event.tool === 'finish');
+  assert.ok(progress.findIndex(event => event.phase === 'reasoning') < progress.findIndex(event => event.phase === 'text'));
+  assert.ok(progress.findIndex(event => event.phase === 'text') < finishIndex);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('/btw forks a read-only side-question worker from the parent continuation', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-'));
   const starts = [];
@@ -434,5 +534,60 @@ test('/btw forks a read-only side-question worker from the parent continuation',
   assert.match(first.delta_messages[1].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
   assert.match(first.delta_messages[1].parts[0].text, /where is x\?/);
   assert.ok(progress.some(event => event.phase === 'round' && event.round === 1));
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw cancel aborts an in-flight side question for the session', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-cancel-'));
+  let turnStarted;
+  const inTurn = new Promise(resolve => { turnStarted = resolve; });
+  const client = {
+    async *sessionTurn(start, signal) {
+      turnStarted();
+      await new Promise(resolve => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener('abort', resolve, { once: true });
+      });
+    },
+    async deleteContinuation() {},
+  };
+  const flareService = {
+    client,
+    adapter: {
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, max_model_len: 100000 };
+      },
+    },
+  };
+  const ctx = {
+    get(name) { return name === 'flare' ? flareService : undefined; },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on() {},
+  };
+  applyAgent(ctx, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  const session = {
+    id: 'sess-btw',
+    header: { cwd: repo },
+    deriveMessages: () => [
+      { role: 'assistant', content: [], source: { replayState: { response: { continuationId: 'trunk-cont' } } } },
+    ],
+  };
+  const agent = { session, model: { current: () => ({ reasoningEffort: undefined }) } };
+  const run = flareService.runBtw({ agent, question: 'where is x?', callId: 'btw-1' });
+  await inTurn;
+  assert.deepEqual(flareService.cancelBtw({ sessionId: 'sess-btw', callId: 'btw-1' }), { cancelled: 1 });
+  await assert.rejects(run, /btw cancelled/);
+  assert.deepEqual(flareService.cancelBtw({ sessionId: 'sess-btw' }), { cancelled: 0 });
   await fs.rm(repo, { recursive: true, force: true });
 });

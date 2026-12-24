@@ -324,7 +324,7 @@ function workerUserPrompt(kind, question, capabilities) {
   return `[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call ${finishCall} immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted \`pins\`${imageClause} so the coordinator can move on.\n\n[YOUR SCOUT SUB-MISSION]\n${question}`;
 }
 
-async function streamWorkerTurn(client, start, signal, loopGuard) {
+async function streamWorkerTurn(client, start, signal, loopGuard, onDelta) {
   let text = '';
   let reasoning = '';
   let parentPrefixTokens = 0;
@@ -334,13 +334,17 @@ async function streamWorkerTurn(client, start, signal, loopGuard) {
     if (event.started) {
       parentPrefixTokens = Number(event.started.parent_prefix_tokens ?? 0);
     } else if (event.reasoning_delta) {
-      reasoning += event.reasoning_delta.text ?? '';
-      const detection = loopGuard.pushReasoning(event.reasoning_delta.text ?? '');
+      const chunk = event.reasoning_delta.text ?? '';
+      reasoning += chunk;
+      const detection = loopGuard.pushReasoning(chunk);
       if (detection !== undefined) throw new WorkerLoopDetected(detection);
+      if (typeof onDelta === 'function') onDelta('reasoning', chunk);
     } else if (event.text_delta) {
-      text += event.text_delta.text ?? '';
-      const detection = loopGuard.pushText(event.text_delta.text ?? '');
+      const chunk = event.text_delta.text ?? '';
+      text += chunk;
+      const detection = loopGuard.pushText(chunk);
       if (detection !== undefined) throw new WorkerLoopDetected(detection);
+      if (typeof onDelta === 'function') onDelta('text', chunk);
     } else if (event.tool_call_delta) {
       const delta = event.tool_call_delta;
       const index = Number(delta.call_index ?? 0);
@@ -489,13 +493,48 @@ export async function runWorker({
   let workerReturn;
   const deleted = new Set();
   const client = service.client;
-  const emitProgress = (event) => {
+  const rawEmitProgress = (event) => {
     if (typeof onProgress !== 'function') return;
     try {
       onProgress(event);
     } catch {
       /* progress observers never interrupt a worker */
     }
+  };
+  // The worker's own prose streams token by token; coalesce those deltas into
+  // throttled `reasoning` / `text` progress events so a live preview can be shown
+  // without one notification per token. A pending delta always flushes before the
+  // next non-delta event (round/tool/nudge) so the preview never trails reality.
+  const DELTA_FLUSH_MS = 120;
+  const DELTA_FLUSH_CHARS = 512;
+  let deltaKind = '';
+  let deltaBuffer = '';
+  let deltaTimer;
+  let currentRound = 1;
+  const flushDelta = () => {
+    if (deltaTimer !== undefined) {
+      clearTimeout(deltaTimer);
+      deltaTimer = undefined;
+    }
+    if (deltaBuffer.length === 0) return;
+    const text = deltaBuffer;
+    deltaBuffer = '';
+    rawEmitProgress({ phase: deltaKind, round: currentRound, text });
+  };
+  const emitProgress = (event) => {
+    if (event?.phase !== 'reasoning' && event?.phase !== 'text') flushDelta();
+    rawEmitProgress(event);
+  };
+  const emitDelta = (kind, text) => {
+    if (typeof text !== 'string' || text.length === 0) return;
+    if (kind !== deltaKind && deltaBuffer.length > 0) flushDelta();
+    deltaKind = kind;
+    deltaBuffer += text;
+    if (deltaBuffer.length >= DELTA_FLUSH_CHARS) {
+      flushDelta();
+      return;
+    }
+    if (deltaTimer === undefined) deltaTimer = setTimeout(flushDelta, DELTA_FLUSH_MS);
   };
   const deleteWorkerContinuation = async (id) => {
     if (!id || id === trunkContinuationId) return;
@@ -515,6 +554,7 @@ export async function runWorker({
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
         break;
       }
+      currentRound = round + 1;
       emitProgress({ phase: 'round', round: round + 1 });
       const requireExactPrefix = loopBreaksUsed === 0
         && emptyToolRetries === 0
@@ -537,7 +577,7 @@ export async function runWorker({
       const loopGuard = new LoopGuard();
       let done;
       try {
-        done = await streamWorkerTurn(client, start, signal, loopGuard);
+        done = await streamWorkerTurn(client, start, signal, loopGuard, emitDelta);
       } catch (error) {
         if (error instanceof WorkerLoopDetected) {
           if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
@@ -879,6 +919,7 @@ export async function runWorker({
     }
     return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
   } finally {
+    flushDelta();
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
     await workspace.dispose();
   }

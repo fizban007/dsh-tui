@@ -9,7 +9,7 @@ import {
   formatCompactionHandoff,
   strictToolsEnabled,
 } from './src/catalog.js';
-import { getPromptTokens, getTouchedFiles, recordPromptTokens } from './src/state.js';
+import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
 
 function lastAssistantContinuation(session) {
   const messages = session.deriveMessages();
@@ -106,6 +106,9 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     let text = '';
     let completed;
     let compactionContinuationId;
+    // The compaction fork names the trunk continuation as its parent: pin it for the
+    // run so a concurrent supersession cannot delete it mid-compaction.
+    const releaseContinuation = pinContinuation(parentContinuationId);
     try {
       for await (const event of flare.client.sessionTurn(start, signal)) {
         if (event.reasoning_delta) {
@@ -134,6 +137,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       if (compactionContinuationId !== undefined && compactionContinuationId !== parentContinuationId) {
         flare.client.deleteContinuation(compactionContinuationId).catch(() => {});
       }
+      releaseContinuation();
     }
     if (completed === undefined && compactionContinuationId === undefined) {
       return super.summarize(input, agent, signal);

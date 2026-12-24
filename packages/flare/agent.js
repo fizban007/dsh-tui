@@ -10,7 +10,12 @@ import { MAX_FORK_PROMPT_CHARS } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { mergeModifyWorkspaces } from './src/merge.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
-import { addTouchedFiles, clearSessionState } from './src/state.js';
+import {
+  addTouchedFiles,
+  clearSessionState,
+  getTrunkLeaf,
+  pinContinuation,
+} from './src/state.js';
 
 export const name = 'flare-agent';
 export const inject = ['flare', 'tools', 'systemPrompt'];
@@ -24,6 +29,8 @@ export const Config = z.object({
   progressUpdates: z.boolean().default(true),
   /** Screen worker shell/external-file actions through /v1/systemone before execution. */
   safetyEnabled: z.boolean().default(true),
+  /** Screen read-only worker actions too (off by default: a read never prompts for approval). */
+  screenReadOnly: z.boolean().default(false),
   /** Auto-approve flagged actions (flare-code --allow-unsafe). */
   allowUnsafe: z.boolean().default(false),
   /** Automatic execution threshold for SystemOne safety probability. */
@@ -77,6 +84,18 @@ function parseAssignment(kind, args) {
     throw new Error(`${kind} ${key} exceeds the ${MAX_FORK_PROMPT_CHARS}-character fork prompt limit`);
   }
   return value;
+}
+
+/** One signal that aborts when either the caller's signal or our own cancel controller fires. */
+function linkSignals(signal, controller) {
+  if (signal === undefined || signal === null) return controller.signal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, controller.signal]);
+  if (signal.aborted) {
+    controller.abort(signal.reason);
+  } else {
+    signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
 }
 
 export function apply(ctx, config) {
@@ -158,51 +177,58 @@ export function apply(ctx, config) {
         if (anchor === undefined) {
           throw new Error(`flare ${kind} requires a Flare assistant continuation in the session transcript`);
         }
-        const assignment = parseAssignment(kind, args);
-        const repoRoot = currentRepoRoot(ctx, session);
-        const model = agent.model.current();
-        const flare = ctx.get('flare');
-        const capabilities = await flare.adapter.capabilities(exec.signal);
-        const authorizer = createWorkerAuthorizer({
-          ctx,
-          agent,
-          sessionId: session.id,
-          capabilities,
-          screener,
-          config,
-          callId: exec.callId,
-          signal: exec.signal,
-        });
-        const expectedModify = kind === 'modify'
-          ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
-          : 1;
-        const batchKey = `${session.id}:${anchor.continuationId}`;
-        const result = await runWorker({
-          service: ctx.get('flare'),
-          kind,
-          assignment,
-          allTurnCalls: anchor.calls.length > 0
-            ? anchor.calls
-            : [{ id: exec.callId, name: kind, arguments: JSON.stringify(args), continuationId: anchor.continuationId }],
-          activeCallId: exec.callId,
-          repoRoot,
-          signal: exec.signal,
-          reasoningEffort: model?.reasoningEffort,
-          sessionId: session.id,
-          authorizer,
-          onModifyResult: kind === 'modify' && expectedModify > 1
-            ? (workspace, _diff, success) => joinModifyBatch(batchKey, expectedModify, repoRoot, session.id, workspace, success)
-            : undefined,
-          onProgress: (event) => {
-            flare?.emitWorkerProgress?.({
-              ...event,
-              sessionId: session.id,
-              callId: exec.callId,
-              kind,
-            });
-          },
-        });
-        return result;
+        // The worker's first round names this continuation as its parent, so pin it:
+        // a trunk rebuild on another turn must not delete it under a running fork.
+        const releaseContinuation = pinContinuation(anchor.continuationId);
+        try {
+          const assignment = parseAssignment(kind, args);
+          const repoRoot = currentRepoRoot(ctx, session);
+          const model = agent.model.current();
+          const flare = ctx.get('flare');
+          const capabilities = await flare.adapter.capabilities(exec.signal);
+          const authorizer = createWorkerAuthorizer({
+            ctx,
+            agent,
+            sessionId: session.id,
+            capabilities,
+            screener,
+            config,
+            callId: exec.callId,
+            signal: exec.signal,
+          });
+          const expectedModify = kind === 'modify'
+            ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
+            : 1;
+          const batchKey = `${session.id}:${anchor.continuationId}`;
+          const result = await runWorker({
+            service: ctx.get('flare'),
+            kind,
+            assignment,
+            allTurnCalls: anchor.calls.length > 0
+              ? anchor.calls
+              : [{ id: exec.callId, name: kind, arguments: JSON.stringify(args), continuationId: anchor.continuationId }],
+            activeCallId: exec.callId,
+            repoRoot,
+            signal: exec.signal,
+            reasoningEffort: model?.reasoningEffort,
+            sessionId: session.id,
+            authorizer,
+            onModifyResult: kind === 'modify' && expectedModify > 1
+              ? (workspace, _diff, success) => joinModifyBatch(batchKey, expectedModify, repoRoot, session.id, workspace, success)
+              : undefined,
+            onProgress: (event) => {
+              flare?.emitWorkerProgress?.({
+                ...event,
+                sessionId: session.id,
+                callId: exec.callId,
+                kind,
+              });
+            },
+          });
+          return result;
+        } finally {
+          releaseContinuation();
+        }
       },
     }));
   };
@@ -225,6 +251,8 @@ export function apply(ctx, config) {
 
   const flareService = ctx.get('flare');
   if (flareService !== undefined && typeof flareService === 'object') {
+    /** In-flight `/btw` runs, keyed by session + call id, so the user can cancel them (flare-code Esc). */
+    const btwRuns = new Map();
     /** Run one read-only `/btw` side-question scout forked from the live trunk. */
     flareService.runBtw = async ({ agent, question, callId, signal }) => {
       if (agent === undefined) throw new Error('flare /btw requires a live agent session');
@@ -240,43 +268,83 @@ export function apply(ctx, config) {
       }
       const repoRoot = currentRepoRoot(ctx, session);
       const model = agent.model.current();
-      const capabilities = await flareService.adapter.capabilities(signal);
-      const authorizer = createWorkerAuthorizer({
-        ctx,
-        agent,
-        sessionId: session.id,
-        capabilities,
-        screener,
-        config,
-        callId,
-        signal,
-      });
-      const output = await runWorker({
-        service: flareService,
-        kind: 'btw',
-        assignment: clean,
-        allTurnCalls: anchor.calls,
-        parentContinuationId: anchor.continuationId,
-        activeCallId: callId,
-        repoRoot,
-        signal,
-        reasoningEffort: model?.reasoningEffort,
-        sessionId: session.id,
-        authorizer,
-        onProgress: (event) => {
-          flareService.emitWorkerProgress?.({
-            ...event,
-            sessionId: session.id,
-            callId,
-            kind: 'btw',
-          });
-        },
-      });
-      return { output };
+      const controller = new AbortController();
+      const runSignal = linkSignals(signal, controller);
+      const key = `${session.id}\u0000${callId}`;
+      btwRuns.set(key, { controller, sessionId: session.id, callId });
+      // `/btw` forks from the same trunk continuation a worker does: pin it for the run.
+      const releaseContinuation = pinContinuation(anchor.continuationId);
+      try {
+        const capabilities = await flareService.adapter.capabilities(runSignal);
+        const authorizer = createWorkerAuthorizer({
+          ctx,
+          agent,
+          sessionId: session.id,
+          capabilities,
+          screener,
+          config,
+          callId,
+          signal: runSignal,
+        });
+        const output = await runWorker({
+          service: flareService,
+          kind: 'btw',
+          assignment: clean,
+          allTurnCalls: anchor.calls,
+          parentContinuationId: anchor.continuationId,
+          activeCallId: callId,
+          repoRoot,
+          signal: runSignal,
+          reasoningEffort: model?.reasoningEffort,
+          sessionId: session.id,
+          authorizer,
+          onProgress: (event) => {
+            flareService.emitWorkerProgress?.({
+              ...event,
+              sessionId: session.id,
+              callId,
+              kind: 'btw',
+            });
+          },
+        });
+        // A cancelled run resolves with the worker's "cancelled" summary; surface it as a cancel.
+        if (runSignal.aborted) throw new Error('btw cancelled');
+        return { output };
+      } catch (error) {
+        if (runSignal.aborted) throw new Error('btw cancelled');
+        throw error;
+      } finally {
+        btwRuns.delete(key);
+        releaseContinuation();
+      }
+    };
+    /** Abort in-flight `/btw` runs: every one in the session, or the single `callId`. */
+    flareService.cancelBtw = ({ sessionId, callId } = {}) => {
+      let cancelled = 0;
+      for (const run of [...btwRuns.values()]) {
+        if (sessionId !== undefined && run.sessionId !== sessionId) continue;
+        if (callId !== undefined && run.callId !== callId) continue;
+        if (run.controller.signal.aborted) continue;
+        run.controller.abort(new Error('btw cancelled'));
+        cancelled += 1;
+      }
+      return { cancelled };
     };
   }
 
   ctx.on('agent/disposed', ({ agent }) => {
-    clearSessionState(agent.session.id);
+    const sessionId = agent.session.id;
+    // Retire the session's residual trunk leaf (flare-code keeps O(1) live trunk
+    // records). Deleting it costs one full re-prefill on the first turn of a resumed
+    // session (the `not_found` rebuild path), so `llm-flare.retireTrunkOnSessionClose`
+    // can switch it off. A fork still pinning the id defers the delete until it ends.
+    const adapter = ctx.get('flare')?.adapter;
+    const leaf = getTrunkLeaf(sessionId);
+    if (leaf !== undefined
+      && adapter?.config?.retireTrunkOnSessionClose !== false
+      && typeof adapter?.retireContinuation === 'function') {
+      adapter.retireContinuation(leaf);
+    }
+    clearSessionState(sessionId);
   });
 }

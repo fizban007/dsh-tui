@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw'] as const
+const EXTENSION_METHODS = ['session/cancel', 'session/close', 'session/steer', 'session/list', 'session/set-config', 'session/history', 'llm/catalog', 'llm/model', 'permission/catalog', 'preset/list', 'preset/select', 'flare/allow-session', 'flare/btw', 'flare/btw-cancel'] as const
 const NOTIFICATIONS = ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'] as const
 const PROTOCOL_VERSION = 1
 
@@ -86,6 +86,7 @@ class BridgeServer extends BaseServer {
       case 'preset/select': return this.presetSelect(params)
       case 'flare/allow-session': return this.allowFlareSession(params)
       case 'flare/btw': return this.flareBtw(params)
+      case 'flare/btw-cancel': return this.flareBtwCancel(params)
       default: return super.handleRequest(method, params)
     }
   }
@@ -122,6 +123,19 @@ class BridgeServer extends BaseServer {
     }
     const result = await flare.runBtw({ agent: record.handle.agent, question, callId })
     return { output: typeof result?.output === 'string' ? result.output : '' }
+  }
+
+  private async flareBtwCancel(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+    const flare = this.service('flare')
+    if (flare === undefined || typeof flare.cancelBtw !== 'function') {
+      throw new Error('flare/btw-cancel needs the flare provider and flare-agent in this profile')
+    }
+    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : undefined
+    if (!this.sessionsMap().has(sessionId)) return { cancelled: 0 }
+    const result = flare.cancelBtw({ sessionId, ...(callId === undefined ? {} : { callId }) })
+    return { cancelled: typeof result?.cancelled === 'number' ? result.cancelled : 0 }
   }
 
   private async allowFlareSession(params: any): Promise<any> {

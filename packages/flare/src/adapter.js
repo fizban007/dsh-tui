@@ -9,7 +9,11 @@ import {
   strictToolsEnabled,
 } from './catalog.js';
 import { LoopGuard } from './loop-guard.js';
-import { recordPromptTokens } from './state.js';
+import {
+  recordPromptTokens,
+  recordTrunkLeaf,
+  retireContinuation as retireContinuationState,
+} from './state.js';
 
 const MAX_LOOP_BREAKS_PER_TURN = 2;
 
@@ -146,6 +150,7 @@ export class FlareAdapter extends LlmAdapter {
     this.capabilitiesCache = undefined;
     this.trunkSeq = 0;
     this.trunkProgressListeners = new Set();
+    this.capabilityListeners = new Set();
     this.client = new FlareClient({
       baseURL: config.baseURL,
       apiKey: config.apiKey,
@@ -177,6 +182,23 @@ export class FlareAdapter extends LlmAdapter {
     return this.generate(options);
   }
 
+  /** Subscribe to fresh capability reads (the server's `max_concurrency` can change between launches). */
+  onCapabilities(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.capabilityListeners.add(listener);
+    return () => { this.capabilityListeners.delete(listener); };
+  }
+
+  emitCapabilities(capabilities) {
+    for (const listener of [...this.capabilityListeners]) {
+      try {
+        listener(capabilities);
+      } catch {
+        /* a broken observer never interrupts generation */
+      }
+    }
+  }
+
   async capabilities(signal) {
     const now = Date.now();
     if (this.capabilitiesCache !== undefined && now - this.capabilitiesCache.at < 30_000) {
@@ -184,6 +206,7 @@ export class FlareAdapter extends LlmAdapter {
     }
     const value = await this.client.getCapabilities(signal);
     this.capabilitiesCache = { at: Date.now(), value };
+    this.emitCapabilities(value);
     return value;
   }
 
@@ -250,11 +273,15 @@ export class FlareAdapter extends LlmAdapter {
         requireExactPrefix: hasToolCalls(anchor.message),
       };
     } else {
+      // Mint the replacement before retiring anything (flare-code's order): a rejected
+      // anchor's continuation record is deleted only once the fresh one exists.
+      const superseded = persistent ? this.lastAssistantContinuationId(input) : undefined;
       turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
+      if (superseded !== undefined && superseded !== turn.parentId) this.retireContinuation(superseded);
     }
     let attempts = 0;
     let loopBreaks = 0;
-    const baseTurn = turn;
+    let baseTurn = turn;
     const progressSessionId = persistent && typeof options.sessionId === 'string' ? options.sessionId : undefined;
     while (true) {
       let contentEmitted = false;
@@ -302,7 +329,12 @@ export class FlareAdapter extends LlmAdapter {
           && attempts === 0;
         if (!rebuildable) throw error;
         attempts += 1;
+        const replacedParentId = turn.parentId;
         turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
+        // The rebuilt turn is now the base a later loop-break restarts from, and the
+        // continuation it replaces is only retired once the replacement exists.
+        baseTurn = turn;
+        if (replacedParentId !== turn.parentId) this.retireContinuation(replacedParentId);
       }
     }
   }
@@ -354,6 +386,32 @@ export class FlareAdapter extends LlmAdapter {
     if (fingerprint(prefix) !== state.inputHash) return undefined;
     if (hashBlocks(message.content) !== state.assistantHash) return undefined;
     return { index, message, state };
+  }
+
+  /** The continuation id persisted on the newest assistant message, reusable or not. */
+  lastAssistantContinuationId(input) {
+    for (let at = input.length - 1; at >= 0; at -= 1) {
+      const message = input[at];
+      if (message?.role !== 'assistant') continue;
+      const envelope = message.source?.kind === 'model' ? message.source.replayState : undefined;
+      const state = envelope !== null && typeof envelope === 'object' ? envelope.response : undefined;
+      const id = state !== null && typeof state === 'object' ? state.continuationId : undefined;
+      return typeof id === 'string' && id.length > 0 ? id : undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * Delete a superseded trunk continuation record. This is a plain record delete —
+   * no prefix-cache eviction, because flare-code evicts KV only for worker branches
+   * and the shared trunk prefix is what every fork reuses. A missing record comes
+   * back as NOT_FOUND and is swallowed; an id a fork still names is deleted when
+   * that fork's pin releases.
+   */
+  retireContinuation(continuationId) {
+    retireContinuationState(continuationId, () => {
+      Promise.resolve(this.client.deleteContinuation(continuationId)).catch(() => {});
+    });
   }
 
   async *turnChunks({
@@ -483,6 +541,9 @@ export class FlareAdapter extends LlmAdapter {
       totalTokens: promptTokens + outputTokens,
     };
     const continuationId = completed.continuation?.continuation_id ?? '';
+    if (persistent && continuationId.length > 0 && typeof options.sessionId === 'string') {
+      recordTrunkLeaf(options.sessionId, continuationId);
+    }
     const replay = persistent && continuationId.length > 0
       ? {
           response: {

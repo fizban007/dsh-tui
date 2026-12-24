@@ -147,11 +147,26 @@ function approvalPolicyIsNever(approval, agent) {
 }
 
 /**
+ * Whether an action can only observe, never change, the repository or the machine.
+ * The authorizer only ever sees shell commands and out-of-repo file operations;
+ * `read` is the one read-only op among them (`view_image` is repo-confined and
+ * normalizes before it reaches the authorizer, and `shell` is judged as a whole
+ * command because "read-only" is a property of the command, not of the tool).
+ */
+export function isReadOnlyAction(action) {
+  return action?.kind === 'external_file_op' && action?.op === 'read';
+}
+
+/**
  * Build an action authorizer for one worker.
  * Screens shell commands and external file operations, then routes flagged
  * actions through DSH's approval service (fail closed when unavailable).
  * `danger-full-access` (approval policy `never`) auto-allows flagged actions,
  * matching the preset's no-prompts / full-access promise.
+ *
+ * Read-only actions never prompt: an out-of-repo `read` is allowed outright
+ * unless `screenReadOnly` opts back into screening. This diverges from
+ * flare-code, which screens external reads through SystemOne too.
  */
 export function createWorkerAuthorizer({
   ctx,
@@ -165,7 +180,9 @@ export function createWorkerAuthorizer({
 }) {
   const safetyEnabled = config.safetyEnabled !== false;
   const allowUnsafeConfig = config.allowUnsafe === true;
+  const screenReadOnly = config.screenReadOnly === true;
   return async (action) => {
+    if (!screenReadOnly && isReadOnlyAction(action)) return { ok: true };
     if (allowUnsafeConfig || isUnsafeAllowed(sessionId)) return { ok: true };
     if (!safetyEnabled) return { ok: true };
     const approval = ctx.get('approval');
