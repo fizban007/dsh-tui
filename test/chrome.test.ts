@@ -359,3 +359,23 @@ describe('footer badges through the profile seam (review fix)', () => {
     for (const line of narrow.split('\n')) expect([...line].length).toBeLessThanOrEqual(40)
   })
 })
+
+describe('chrome row decoration (mouse selection skips the markers)', () => {
+  it('marks the menu selection pointer and picker rows', () => {
+    expect(menuLines('/model', p, 100, 0)[0]?.decor).toBe(3)
+    // the paged footer row is indented by the same marker width
+    const all = menuLines('/', p, 100, 0)
+    expect(all.length).toBeGreaterThan(8)
+    expect(all.at(-1)?.decor).toBe(3)
+    const picker: Picker = {
+      action: 'model', title: 'Model', subtitle: 'Used for this session',
+      rows: [{ label: 'flare/a', value: 'a' }, { label: 'flare/b', value: 'b' }],
+      index: 0, filter: '', filterable: true, allowTyped: true,
+    }
+    const { lines } = pickerLines(picker, p, 100)
+    const rows = lines.filter(line => line.click === undefined && line.spans.some(span => span.text.includes('flare/')))
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) expect(row.decor).toBe(3)
+    expect(lines.find(line => line.spans[0]?.text === ' Model')?.decor).toBe(1)
+  })
+})

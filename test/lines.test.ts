@@ -893,3 +893,51 @@ describe('plainTranscript', () => {
     expect(text).toContain('still writing')
   })
 })
+
+describe('row decoration (mouse selection skips the gutter)', () => {
+  it('marks the gutters of transcript rows', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'hello there' },
+      { id: 2, kind: 'assistant', text: 'done' },
+      { id: 3, kind: 'tool-call', callId: 'b1', name: 'bash', args: '{"command":"ls"}', startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'b1', name: 'bash', status: 'ok', output: 'a.txt' },
+      { id: 5, kind: 'turn-end', outcome: 'completed', durationMs: 1000 },
+    ]
+    const lines = buildLogLines(stateWith(items), 80, true, p)
+    const pick = (needle: string): RenderedLine | undefined => lines.find(line => textOf([line])[0]?.includes(needle))
+    expect(pick('hello there')?.decor).toBe(3)
+    expect(pick('Worked for')?.decor).toBe(cellWidth(' ╰─ '))
+    expect(pick('├─ $ ls')?.decor).toBe(cellWidth(' ├─ '))
+    expect(pick('a.txt')?.decor).toBe(cellWidth(' │    '))
+  })
+
+  it('marks info, reasoning and streaming rows', () => {
+    const info = buildLogLines(stateWith([{ id: 1, kind: 'info', lines: [[{ text: 'Name  value' }]] }]), 80, false, p)
+    expect(info[0]?.decor).toBe(cellWidth('  '))
+    const reasoning = buildLogLines(
+      stateWith([{ id: 1, kind: 'reasoning', title: 'T', body: 'b', text: 'thinking hard' }], { thinking: 'full' }),
+      80, false, p,
+    )
+    expect(reasoning.find(line => textOf([line])[0]?.includes('Thinking...'))?.decor).toBe(3)
+    expect(reasoning.find(line => textOf([line])[0]?.includes('thinking hard'))?.decor).toBe(cellWidth(' │ '))
+    const streaming = streamingLines(stateWith([], { live: { reasoning: '', text: 'streaming text', tools: {} } }), 80)
+    expect(streaming[0]?.decor).toBe(cellWidth(' ├─ '))
+  })
+
+  it('marks Flare worker lane gutters', () => {
+    const items: Item[] = [{ id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"q"}', startedAt: 0 }]
+    const state = stateWith(items, {
+      workerProgress: {
+        w1: {
+          kind: 'scout', phase: 'tool', round: 2, steps: [],
+          roll: [{ kind: 'step', text: 'read src/a.ts', tool: 'read', args: 'src/a.ts' }],
+        },
+      },
+    })
+    const lines = buildLogLines(state, 100, false, p)
+    expect(lines[0]?.decor).toBe(cellWidth(' ├─ '))
+    // the rows reserved to keep the lane's height are nothing but gutter
+    expect(lines[1]?.decor).toBe(cellWidth(' │'))
+    expect(lines[3]?.decor).toBe(cellWidth(' │    ') + cellWidth(' ├─ '))
+  })
+})

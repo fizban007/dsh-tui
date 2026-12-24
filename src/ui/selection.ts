@@ -19,8 +19,30 @@ export function lineText(line: RenderedLine | undefined): string {
   return line === undefined ? '' : line.spans.map(span => span.text).join('')
 }
 
-/** The word under *col*, using Intl.Segmenter and pi's terminal word joiners (double click). */
-export function wordRangeAt(text: string, col: number): Range | undefined {
+/**
+ * Leading cells of decoration on a row (its ` │    ` gutter, a ` › ` prompt mark): the
+ * part of a rendered line that is framing, not text. 0 when the row carries none.
+ */
+export function decorWidth(line: RenderedLine | undefined): number {
+  const decor = line?.decor
+  return typeof decor === 'number' && Number.isFinite(decor) && decor > 0 ? Math.floor(decor) : 0
+}
+
+/** A row's text without its leading decoration — what a copy or a triple-click yields. */
+export function lineContent(line: RenderedLine | undefined): string {
+  const text = lineText(line)
+  const decor = decorWidth(line)
+  return decor === 0 ? text : textInColumns(text, decor, cellWidth(text))
+}
+
+/**
+ * The word under *col*, using Intl.Segmenter and pi's terminal word joiners (double click).
+ *
+ * `decor` is the row's decoration width: a click in the gutter (`col < decor`) picks the
+ * first word of the text rather than the `│` of the gutter itself.
+ */
+export function wordRangeAt(text: string, rawCol: number, decor = 0): Range | undefined {
+  const col = Math.max(rawCol, decor > 0 ? decor : 0)
   wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'word' })
   const segments: Array<{ start: number; end: number; selectable: boolean; joiner: boolean }> = []
   let start = 0
@@ -42,8 +64,9 @@ export function wordRangeAt(text: string, col: number): Range | undefined {
   return { start: selectionStart, end: selectionEnd }
 }
 
-export function lineRangeAt(text: string): Range {
-  return { start: 0, end: cellWidth(text) }
+/** The whole line as a range — its text, after any leading decoration (`decor` cells). */
+export function lineRangeAt(text: string, decor = 0): Range {
+  return { start: decor > 0 ? Math.min(decor, cellWidth(text)) : 0, end: cellWidth(text) }
 }
 
 /** Order anchor/focus (pi's getSelectionBounds): undefined when they are the same point. */
@@ -55,12 +78,18 @@ export function selectionFromPoints(anchor: SelectionPoint, focus: SelectionPoin
     : { start: focus, end: anchor, endBoundary }
 }
 
-/** Columns [start, end) selected on one row, or undefined when the row is outside the selection. */
-export function selectionColumns(lineWidth: number, row: number, selection: TextSelection): Range | undefined {
+/**
+ * Columns [start, end) selected on one row, or undefined when the row is outside the
+ * selection (or nothing of its text is). `decor` is the row's leading decoration width:
+ * the selection starts at the text, never in the gutter, so a drag over an indented block
+ * copies the text alone.
+ */
+export function selectionColumns(lineWidth: number, row: number, selection: TextSelection, decor = 0): Range | undefined {
   if (row < selection.start.row || row > selection.end.row) return undefined
-  let start = 0
+  const floor = decor > 0 ? Math.min(Math.floor(decor), lineWidth) : 0
+  let start = floor
   let end = lineWidth
-  if (row === selection.start.row) start = Math.min(selection.start.col, lineWidth)
+  if (row === selection.start.row) start = Math.min(Math.max(selection.start.col, floor), lineWidth)
   if (row === selection.end.row) {
     end = selection.endBoundary
       ? Math.min(selection.end.col, lineWidth)
@@ -82,13 +111,18 @@ export function textInColumns(text: string, start: number, end: number): string 
   return out
 }
 
-/** What a drag selects: rows joined with newlines, each trimmed at the end (pi's getActiveSelectionText). */
+/**
+ * What a drag selects: rows joined with newlines, each trimmed at the end (pi's
+ * getActiveSelectionText). A row's leading decoration (its gutter) is never copied, and a
+ * row that is nothing but decoration — a bare ` │` spacer — contributes an empty line.
+ */
 export function selectionText(lines: RenderedLine[], selection: TextSelection): string | undefined {
   if (selection.start.row === selection.end.row && selection.start.col === selection.end.col) return undefined
   const parts: string[] = []
   for (let row = selection.start.row; row <= selection.end.row; row++) {
-    const text = lineText(lines[row])
-    const columns = selectionColumns(cellWidth(text), row, selection)
+    const line = lines[row]
+    const text = lineText(line)
+    const columns = selectionColumns(cellWidth(text), row, selection, decorWidth(line))
     parts.push(columns === undefined ? '' : textInColumns(text, columns.start, columns.end).trimEnd())
   }
   const text = parts.join('\n')
@@ -128,11 +162,15 @@ function inverseSpans(spans: Span[], start: number, end: number): Span[] {
   return out
 }
 
-/** Paint the selection inverse onto the visible lines (freehand's reverse-video selection). */
+/**
+ * Paint the selection inverse onto the visible lines (freehand's reverse-video selection).
+ * The highlight starts at the row's text: the gutter is never painted as selected, which
+ * is what gets copied.
+ */
 export function applySelection(lines: RenderedLine[], selection: TextSelection): RenderedLine[] {
   return lines.map((line, row) => {
     const text = lineText(line)
-    const columns = selectionColumns(cellWidth(text), row, selection)
+    const columns = selectionColumns(cellWidth(text), row, selection, decorWidth(line))
     if (columns === undefined) return line
     return { ...line, spans: inverseSpans(line.spans, columns.start, columns.end) }
   })

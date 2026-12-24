@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  applySelection, lineRangeAt, selectionColumns, selectionFromPoints, selectionText, textInColumns, wordRangeAt,
+  applySelection, decorWidth, lineContent, lineRangeAt, selectionColumns, selectionFromPoints, selectionText,
+  textInColumns, wordRangeAt,
 } from '../src/ui/selection.js'
 import type { RenderedLine } from '../src/ui/lines.js'
 
@@ -54,5 +55,62 @@ describe('selection text and painting', () => {
     expect(painted[0]).toBe(lines[0])
     const spans = painted[1]?.spans ?? []
     expect(spans.map(span => `${span.inverse === true ? 'I' : '-'}${span.text}`)).toEqual(['-se', 'Icond ', 'Ili', '-ne'])
+  })
+})
+
+describe('leading decoration is not selectable', () => {
+  // ` ├─ ` (4) and ` │    ` (6) gutters, a bare ` │` spacer (2), and a row with no gutter.
+  const decorated: RenderedLine[] = [
+    { spans: [{ text: ' ├─ ', color: 'rule' }, { text: 'shell ls', dim: true }], decor: 4 },
+    { spans: [{ text: ' │    ', color: 'rule' }, { text: 'out.txt', dim: true }], decor: 6 },
+    { spans: [{ text: ' │', color: 'rule' }], decor: 2 },
+    { spans: [{ text: 'plain' }] },
+  ]
+
+  it('reports the decoration width and the text alone', () => {
+    expect(decorWidth(decorated[0])).toBe(4)
+    expect(decorWidth(decorated[3])).toBe(0)
+    expect(decorWidth(undefined)).toBe(0)
+    expect(decorWidth({ spans: [], decor: -3 })).toBe(0)
+    expect(lineContent(decorated[0])).toBe('shell ls')
+    expect(lineContent(decorated[1])).toBe('out.txt')
+    expect(lineContent(decorated[2])).toBe('')
+    expect(lineContent(decorated[3])).toBe('plain')
+    expect(lineContent(undefined)).toBe('')
+  })
+
+  it('copies each row without its gutter and a bare gutter row as an empty line', () => {
+    const whole = { start: { row: 0, col: 0 }, end: { row: 3, col: 4 }, endBoundary: false }
+    expect(selectionText(decorated, whole)).toBe('shell ls\nout.txt\n\nplain')
+    // a drag that begins inside the gutter still yields the row's text alone
+    expect(selectionText(decorated, { start: { row: 0, col: 0 }, end: { row: 0, col: 11 }, endBoundary: false })).toBe('shell ls')
+    // a selection wholly inside decoration has nothing to copy
+    expect(selectionText(decorated, { start: { row: 2, col: 0 }, end: { row: 2, col: 1 }, endBoundary: false })).toBeUndefined()
+  })
+
+  it('never paints the gutter as selected', () => {
+    const painted = applySelection(decorated, { start: { row: 0, col: 0 }, end: { row: 1, col: 12 }, endBoundary: false })
+    const marks = (line: RenderedLine | undefined): string[] =>
+      (line?.spans ?? []).map(span => `${span.inverse === true ? 'I' : '-'}${span.text}`)
+    expect(marks(painted[0])).toEqual(['- ├─ ', 'Ishell ls'])
+    expect(marks(painted[1])).toEqual(['- │    ', 'Iout.txt'])
+    expect(painted[2]).toBe(decorated[2])
+  })
+
+  it('starts word and line ranges at the text', () => {
+    const text = ' ├─ shell ls'
+    // clicking in the gutter picks the first word of the text, not the `├─` mark
+    expect(wordRangeAt(text, 0, 4)).toEqual({ start: 4, end: 9 })
+    expect(wordRangeAt(text, 7, 4)).toEqual({ start: 4, end: 9 })
+    expect(lineRangeAt(text, 4)).toEqual({ start: 4, end: 12 })
+    expect(lineRangeAt(text)).toEqual({ start: 0, end: 12 })
+  })
+
+  it('clamps selection columns to the decoration floor', () => {
+    const sel = { start: { row: 0, col: 0 }, end: { row: 2, col: 0 }, endBoundary: false }
+    expect(selectionColumns(12, 0, sel, 4)).toEqual({ start: 4, end: 12 })
+    expect(selectionColumns(13, 1, sel, 6)).toEqual({ start: 6, end: 13 })
+    // row 2 is decoration only: none of it is selected
+    expect(selectionColumns(2, 2, sel, 2)).toBeUndefined()
   })
 })

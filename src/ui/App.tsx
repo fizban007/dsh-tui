@@ -14,7 +14,7 @@ import {
 } from './chrome.js'
 import type { ProfileExtension } from '../profiles/types.js'
 import {
-  applySelection, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
+  applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
 } from './selection.js'
 import { PALETTES, detectTheme, type Palette } from './theme.js'
@@ -760,6 +760,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
   })
 
   const selectionLine = (row: number): string => lineText(visibleLines[row])
+  /** The row's decoration width (gutter/indent): a word or line range starts at its text. */
+  const selectionDecor = (row: number): number => decorWidth(visibleLines[row])
   const pointAt = (x: number, y: number): SelectionPoint | undefined => {
     if (y < 0 || y >= visibleLines.length) return undefined
     const lineWidth = cellWidth(selectionLine(y))
@@ -772,7 +774,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       return selectionFromPoints(gesture.anchor, point, false)
     }
     const text = selectionLine(point.row)
-    const range = gesture.granularity === 'word' ? wordRangeAt(text, point.col) : lineRangeAt(text)
+    const decor = selectionDecor(point.row)
+    const range = gesture.granularity === 'word' ? wordRangeAt(text, point.col, decor) : lineRangeAt(text, decor)
     if (range === undefined) return undefined
     const initial = gesture.initial
     const targetStart: SelectionPoint = { row: point.row, col: range.start }
@@ -906,7 +909,8 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
     const point = pointAt(event.x, event.y)
     if (point === undefined) { selectionGesture.current = undefined; return }
     const text = selectionLine(point.row)
-    const word = wordRangeAt(text, point.col)
+    const decor = selectionDecor(point.row)
+    const word = wordRangeAt(text, point.col, decor)
     const now = Date.now()
     const previous = lastTextClick.current
     const count = word !== undefined && previous !== undefined && now - previous.time <= 500
@@ -915,10 +919,11 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
       : 1
     lastTextClick.current = word === undefined ? undefined : { time: now, row: point.row, wordStart: word.start, wordEnd: word.end, count }
     const granularity: 'char' | 'word' | 'line' = count === 2 ? 'word' : count === 3 ? 'line' : 'char'
+    const lineRange = lineRangeAt(text, decor)
     const initial = granularity === 'word' && word !== undefined
       ? { start: { row: point.row, col: word.start }, end: { row: point.row, col: word.end } }
-      : granularity === 'line'
-        ? { start: { row: point.row, col: 0 }, end: { row: point.row, col: cellWidth(text) } }
+      : granularity === 'line' && lineRange.end > lineRange.start
+        ? { start: { row: point.row, col: lineRange.start }, end: { row: point.row, col: lineRange.end } }
         : undefined
     selectionGesture.current = {
       anchor: initial?.start ?? point, focus: initial?.end ?? point, granularity,

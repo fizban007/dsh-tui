@@ -268,9 +268,10 @@ export function menuLines(
     if (command.about.length > 0 && width - labelW - 4 >= 12) {
       spans.push({ text: fitText(command.about, width - labelW - 4), ...(selected ? { color: 'accent' } : { dim: true }) })
     }
-    out.push({ spans })
+    // ` ❯ ` / `   ` is the selection marker, not part of the command text.
+    out.push({ spans, decor: 3 })
   })
-  if (matches.length > MENU_ROWS) out.push({ spans: [{ text: `   ${index + 1} of ${matches.length} · ↑↓ for more`, dim: true }] })
+  if (matches.length > MENU_ROWS) out.push({ spans: [{ text: `   ${index + 1} of ${matches.length} · ↑↓ for more`, dim: true }], decor: 3 })
   return out
 }
 
@@ -365,14 +366,14 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
   const out: RenderedLine[] = []
   const lineRows: number[] = []
   const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }
-  push({ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }] })
+  push({ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }], decor: 1 })
   if (picker.subtitle !== undefined) {
     for (const line of picker.subtitle.split('\n')) {
-      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) push({ spans: [{ text: ` ${wrapped}`, dim: true }] })
+      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) push({ spans: [{ text: ` ${wrapped}`, dim: true }], decor: 1 })
     }
   }
   push({ spans: [] })
-  if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }] })
+  if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })
   const start = Math.max(0, Math.min(pos - Math.floor(PICKER_ROWS / 2), shown.length - PICKER_ROWS))
   const room = Math.max(width - 4, 12)
   const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
@@ -399,18 +400,18 @@ export function pickerLines(picker: Picker, p: Palette, width: number): { lines:
       const used = cellWidth(spans.map(span => span.text).join(''))
       if (used < width) spans.push({ text: ' '.repeat(width - used), bg: band })
     }
-    push({ spans }, i)
+    push({ spans, decor: 3 }, i)
     if (stacked && row.detail !== undefined && row.detail.length > 0) {
       for (const extra of wrapWords(row.detail, room - 2)) {
-        push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }] }, i)
+        push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }], decor: 5 }, i)
       }
     }
   }
-  if (shown.length > PICKER_ROWS) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }] })
+  if (shown.length > PICKER_ROWS) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
   let hint = '↑↓ move · enter select · esc cancel'
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
   push({ spans: [] })
-  push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }] })
+  push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }], decor: 1 })
   return { lines: out, index, lineRows }
 }
 

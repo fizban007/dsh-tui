@@ -28,7 +28,10 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
   const dim = style.dim ?? true
   const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
-  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), ...(target === undefined ? {} : { click: target }) }) }
+  const indentWidth = cellWidth(indent)
+  const push = (spans: Span[]): void => {
+    out.push({ spans: mergeSpans(spans), decor: indentWidth, ...(target === undefined ? {} : { click: target }) })
+  }
   const bodyWidth = Math.max(10, width - cellWidth(indent))
   for (const line of markdownLines(flare.summary, bodyWidth)) {
     const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
@@ -192,7 +195,11 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   // lanes keep the old default (folded, click or ctrl+o to expand).
   const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
-  const push = (spans: Span[]): void => { out.push({ spans: mergeSpans(spans), click: target }) }
+  const push = (spans: Span[], decor = 0): void => {
+    out.push({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) })
+  }
+  /** The lane's body gutter (` │    `): decoration, not text. */
+  const BODY_GUTTER = ' │    '
   // The header names the round and the newest activity, never a `round N` counter.
   const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
   const meta: Span[] = running
@@ -205,7 +212,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
     if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
   }
-  push(clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta, flareToolArgSummary)], width))
+  push(clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta, flareToolArgSummary)], width), cellWidth(BRANCH))
   if (running) {
     // Clicking a running lane folds the rolling view away entirely (override === false);
     // otherwise it rolls by default and shows more rows once expanded.
@@ -215,8 +222,12 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     // as calls arrive (the viewport never jumps).
     const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
     const shown = workerActivityRows(progress).slice(-rollCount)
-    for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }])
-    for (const row of shown) push(workerActivitySpans(row, width))
+    for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }], cellWidth(LANE_GUTTER))
+    for (const row of shown) {
+      // The lane row is a gutter plus a tool call: the gutter is decoration, the call is text.
+      const decor = cellWidth(INDENT) + (row.tool !== undefined ? cellWidth(BRANCH) : 2)
+      push(workerActivitySpans(row, width), decor)
+    }
     return out
   }
   if (open) {
@@ -230,18 +241,18 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       const bodyLines = body.length === 0 ? [] : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       for (const line of shown) {
-        push([{ text: ' │    ', color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }])
+        push([{ text: BODY_GUTTER, color: 'rule' }, { text: line, ...(failed ? { color: 'err' } : { dim: true }) }], cellWidth(BODY_GUTTER))
       }
     }
   } else if (failed) {
     if (flare !== undefined) {
       for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {
-        push([{ text: ' │    ', color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))])
+        push([{ text: BODY_GUTTER, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], cellWidth(BODY_GUTTER))
       }
     } else {
       const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)
       for (const line of tail) {
-        push([{ text: ' │    ', color: 'rule' }, { text: fitText(line, Math.max(12, width - 8)), color: 'err', dim: true }])
+        push([{ text: BODY_GUTTER, color: 'rule' }, { text: fitText(line, Math.max(12, width - 8)), color: 'err', dim: true }], cellWidth(BODY_GUTTER))
       }
     }
   }
@@ -284,7 +295,7 @@ export function btwLines(item: Extract<Item, { kind: 'btw' }>, width: number): R
       out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, { indent: BTW_GUTTER, dim: false }))
     } else {
       for (const line of wrapParagraphs([{ text: item.output, ...(failed ? { color: 'err' } : {}) }], Math.max(8, width - cellWidth(BTW_GUTTER)))) {
-        out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...line.spans]) })
+        out.push({ spans: mergeSpans([{ text: BTW_GUTTER, color: 'rule' }, ...line.spans]), decor: cellWidth(BTW_GUTTER) })
       }
     }
   }

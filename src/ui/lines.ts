@@ -46,6 +46,12 @@ export interface RenderedLine {
   click?: ClickTarget
   /** Optional [start, end) cell columns where the click target is active; the whole row when absent. */
   clickCols?: readonly [number, number]
+  /**
+   * Leading cells of decoration (the ` │    ` / ` ├─ ` gutter, a ` › ` prompt mark): mouse
+   * selection and copy skip them, so a drag over an indented block yields its text alone.
+   * A row whose whole width is decoration (a bare ` │` spacer) contributes an empty line.
+   */
+  decor?: number
 }
 
 export interface FoldOverrides {
@@ -141,6 +147,11 @@ export function plain(spans: Span[]): string {
   return spans.map(span => span.text).join('')
 }
 
+/** Cells of a decoration prefix (a gutter mark or prompt gutter), for `RenderedLine.decor`. */
+function decorOf(spans: readonly Span[]): number {
+  return cellWidth(spans.map(span => span.text).join(''))
+}
+
 /** Fit a rendered row to the terminal width, so it can never wrap into a second line. */
 export function clampRow(spans: Span[], width: number): Span[] {
   const text = plain(spans)
@@ -155,7 +166,12 @@ export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[])
   const restSpans = rest ?? [{ text: ' '.repeat(cellWidth(markText)) }]
   const bodyWidth = Math.max(10, width - cellWidth(markText))
   const wrapped = wrapParagraphs(body, bodyWidth)
-  return wrapped.map((line, index) => ({ spans: mergeSpans([...(index === 0 ? mark : restSpans).map(s => ({ ...s })), ...line.spans]) }))
+  const markWidth = cellWidth(markText)
+  const restWidth = cellWidth(plain(restSpans))
+  return wrapped.map((line, index) => ({
+    spans: mergeSpans([...(index === 0 ? mark : restSpans).map(s => ({ ...s })), ...line.spans]),
+    decor: index === 0 ? markWidth : restWidth,
+  }))
 }
 
 // ---- Markdown-lite, following freehand's Md styles -------------------------------------------------------------- //
@@ -667,7 +683,7 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
   for (const file of files) {
     const diff = diffLines(file.oldText, file.newText)
     const counts = diffCounts(diff)
-    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(file.path, Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }] })
+    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(file.path, Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: cellWidth(INDENT) })
     const cap = expanded ? 400 : 24
     for (const line of diff.slice(0, cap)) {
       const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
@@ -682,7 +698,7 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
         { text: line.text, ...(color === undefined ? { dim: true } : { color }), ...(bg === undefined ? {} : { bg }) },
       ]
       if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
-      out.push({ spans })
+      out.push({ spans, decor: cellWidth(INDENT) })
     }
   }
   return out
@@ -716,7 +732,7 @@ export function unifiedDiffLines(diff: string, width: number, target?: ClickTarg
     ]
     const used = cellWidth(INDENT) + 2 + cellWidth(shown)
     if (bg !== undefined && used < width) spans.push({ text: ' '.repeat(width - used), bg })
-    out.push({ spans, ...(target === undefined ? {} : { click: target }) })
+    out.push({ spans, decor: cellWidth(INDENT), ...(target === undefined ? {} : { click: target }) })
   }
   return out
 }
@@ -737,13 +753,13 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   const out: RenderedLine[] = []
   if (open) {
     entries.forEach((entry, index) => {
-      if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }] })
+      if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }], decor: cellWidth(PIPE) })
       const result = entry.result
       const bad = entryFailed(entry)
       const meta: Span[] = result === undefined
         ? [{ text: 'running', color: 'accent' }]
         : [{ text: statusFor(result), ...(bad ? { color: 'err' } : { dim: true }) }]
-      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)] })
+      out.push({ spans: [{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)], decor: cellWidth(BRANCH) })
       if (shell) {
         const lines = bashArgs(entry.call).trim().split('\n')
         for (const extra of lines.slice(1)) {
@@ -753,8 +769,9 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       if (result === undefined) {
         if (!shell && entry.progress !== undefined) {
           for (const step of entry.progress.steps.slice(-3)) {
-            const rendered = wrapSpans([{ text: ' │    ', color: 'rule' }, { text: `↳ ${step}`, dim: true }], width)
-            rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │    ', color: 'rule' }, ...row.spans] }))
+            const stepMark: Span[] = [{ text: ' │    ', color: 'rule' }]
+            const rendered = wrapSpans([...stepMark, { text: `↳ ${step}`, dim: true }], width)
+            rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...stepMark, ...row.spans] }), decor: decorOf(stepMark) }))
           }
         }
         return
@@ -775,14 +792,15 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       const bodyLines = body.length === 0 ? (shell ? ['(no output)'] : []) : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       const color = result.status === 'error' && !shell ? { color: 'err' } : { dim: true }
+      const bodyMark: Span[] = [{ text: ' │    ', color: 'rule' }]
       for (const line of shown) {
-        const rendered = wrapSpans([{ text: ' │    ', color: 'rule' }, { text: line, ...color }], width)
-        rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │    ', color: 'rule' }, ...row.spans] }))
+        const rendered = wrapSpans([...bodyMark, { text: line, ...color }], width)
+        rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...bodyMark, ...row.spans] }), decor: decorOf(bodyMark) }))
       }
       if (!shell && result.diffs !== undefined) {
         for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
         const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > 400)
-        if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: '… more diff lines', dim: true }] })
+        if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: '… more diff lines', dim: true }], decor: cellWidth(INDENT) })
       }
     })
     return out.map(line => ({ ...line, click: target }))
@@ -820,15 +838,16 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
     const meta: Span[] = [{ text: statusFor(result), color: 'err' }]
-    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)] })
+    out.push({ spans: [{ text: ' │    ', color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, width, meta, profile?.tools?.toolArgSummary)], decor: cellWidth(' │    ') })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
+    const tailMark: Span[] = [{ text: ' │      ', color: 'rule' }]
     for (const line of shown) {
-      const rendered = wrapSpans([{ text: ' │      ', color: 'rule' }, { text: line, dim: true }], width)
-      rendered.forEach((row, i) => out.push(i === 0 ? row : { spans: [{ text: ' │      ', color: 'rule' }, ...row.spans] }))
+      const rendered = wrapSpans([...tailMark, { text: line, dim: true }], width)
+      rendered.forEach((row, i) => out.push({ ...(i === 0 ? row : { spans: [...tailMark, ...row.spans] }), decor: decorOf(tailMark) }))
     }
   }
-  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }] })
+  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }], decor: cellWidth(' │    ') })
   return out.map(line => ({ ...line, click: target }))
 }
 
@@ -1068,7 +1087,9 @@ function renderLogItems(
     boundary.consumed = new Set(consumed)
   }
   const gap = (kind: string): void => {
-    if (st.printed) out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }] } : { spans: [] })
+    if (st.printed) {
+      out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }], decor: cellWidth(PIPE) } : { spans: [] })
+    }
     st.printed = true
     if (kind !== 'reply') st.inReply = false
   }
@@ -1108,7 +1129,7 @@ function renderLogItems(
           const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
           const used = cellWidth(plain(spans))
           if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
-          const rendered: RenderedLine = { spans: mergeSpans(spans) }
+          const rendered: RenderedLine = { spans: mergeSpans(spans), decor: decorOf(mark) }
           if (index === 0) {
             rendered.click = target
             rendered.clickCols = [0, 3]
@@ -1126,10 +1147,11 @@ function renderLogItems(
         break
       case 'info': {
         const mark = lead()
-        const room = Math.max(10, w - cellWidth(plain(mark)))
+        const markW = decorOf(mark)
+        const room = Math.max(10, w - markW)
         for (const line of item.lines) {
           for (const row of wrapSpans(line, room)) {
-            out.push({ spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]) })
+            out.push({ spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]), decor: markW })
           }
         }
         st.printed = true
@@ -1140,7 +1162,7 @@ function renderLogItems(
         const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
         const rest = [{ text: ' │  ', color: 'rule' }]
         markdownLines(item.text, w - 4).forEach((line, index) => {
-          out.push({ spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]) })
+          out.push({ spans: mergeSpans([...(index === 0 ? mark : rest).map(span => ({ ...span })), ...line.spans]), decor: decorOf(index === 0 ? mark : rest) })
         })
         st.inReply = true
         break
@@ -1151,7 +1173,7 @@ function renderLogItems(
           const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
           // pi's hidden thinking label: the block folds to one muted label and expands to the whole text.
-          out.push({ spans: [{ text: ' ◇ Thinking...', dim: true, italic: true }], click: target })
+          out.push({ spans: [{ text: ' ◇ Thinking...', dim: true, italic: true }], click: target, decor: 3 })
           if (open) {
             for (const line of item.text.split('\n')) {
               if (line.trim().length === 0) continue
@@ -1238,7 +1260,7 @@ function renderLogItems(
         } else {
           receipt = [{ text: `${item.outcome}${item.reason === undefined ? '' : `: ${item.reason}`}`, color: 'err' }]
         }
-        out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt] })
+        out.push({ spans: [{ text: CLOSE, color: 'rule' }, ...receipt], decor: cellWidth(CLOSE) })
         st.inTurn = false
         st.inReply = false
         break
@@ -1435,7 +1457,8 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
   const rest = [{ text: ' │  ', color: 'rule' }]
   const out: RenderedLine[] = []
   wrapParagraphs([{ text: liveText }], w - 4).forEach((line, index) => {
-    out.push({ spans: mergeSpans([...(index === 0 ? mark : rest), ...line.spans]) })
+    const lead = index === 0 ? mark : rest
+    out.push({ spans: mergeSpans([...lead, ...line.spans]), decor: decorOf(lead) })
   })
   return out
 }
