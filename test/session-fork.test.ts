@@ -11,6 +11,10 @@ interface FakeOptions {
   readOnlyChild?: boolean
   /** Make the child's `flush()` reject. */
   flushError?: unknown
+  /** Release hook the read snapshot exposes (dsh's own has none). */
+  sourceHook?: 'close' | 'dispose' | 'release'
+  /** Make the snapshot's release hook reject. */
+  sourceReleaseError?: unknown
 }
 
 interface FakeChild {
@@ -28,6 +32,9 @@ function fakeSessionData(options: FakeOptions = {}) {
     appended: [] as Array<readonly unknown[]>,
     flushed: 0,
     closed: 0,
+    sourceReleased: 0,
+    /** Ordering of the calls that matter, so a test can see the snapshot outlives the fork. */
+    events: [] as string[],
   }
   // Seed of a fork at `at`: `[0..at]` inherited events plus the `session/end-seed`
   // marker, so the child's next seq is `at + 2`.
@@ -54,11 +61,19 @@ function fakeSessionData(options: FakeOptions = {}) {
     header: { cwd: options.cwd ?? '/work' },
     seq: total,
     async fork(childId, forkOptions) {
+      state.events.push('fork')
       state.forks.push({ childId, at: forkOptions.at, meta: forkOptions.meta })
       if (options.forkError !== undefined) throw options.forkError
       child.seq = forkOptions.at + 2
       return child
     },
+  }
+  if (options.sourceHook !== undefined) {
+    source[options.sourceHook] = async () => {
+      state.events.push(`source:${options.sourceHook}`)
+      state.sourceReleased += 1
+      if (options.sourceReleaseError !== undefined) throw options.sourceReleaseError
+    }
   }
   const sessionData: SessionDataServiceLike = {
     async open(id, openOptions) {
@@ -188,5 +203,58 @@ describe('session/fork', () => {
     const result = await forkStoredSession(sessionData, { sessionId: 'sess' })
     expect(result.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
     expect(state.forks[0]?.childId).toBe(result.sessionId)
+  })
+
+  it('releases the read snapshot after the fork, when the backend offers a close hook', async () => {
+    const { sessionData, state } = fakeSessionData({ total: 5, sourceHook: 'close' })
+    const result = await forkStoredSession(sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(result).toEqual({ sessionId: 'c', at: 4 })
+    expect(state.sourceReleased).toBe(1)
+    // The snapshot has to outlive the fork call it was opened for.
+    expect(state.events).toEqual(['fork', 'source:close'])
+    // The child's own handle is released as before.
+    expect(state.closed).toBe(1)
+  })
+
+  it('falls back to dispose/release when the snapshot has no close', async () => {
+    const disposal = fakeSessionData({ sourceHook: 'dispose' })
+    await forkStoredSession(disposal.sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(disposal.state.sourceReleased).toBe(1)
+    const released = fakeSessionData({ sourceHook: 'release' })
+    await forkStoredSession(released.sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(released.state.sourceReleased).toBe(1)
+    // dsh's own ReadonlySessionData exposes none of them: nothing is called, nothing breaks.
+    const plain = fakeSessionData()
+    await forkStoredSession(plain.sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(plain.state.sourceReleased).toBe(0)
+    expect(plain.state.closed).toBe(1)
+  })
+
+  it('releases the read snapshot when the fork itself fails', async () => {
+    const forkError = Object.assign(new Error('fork boundary 9 does not exist in session "sess"'), { code: 'INVALID_BOUNDARY' })
+    const { sessionData, state } = fakeSessionData({ forkError, sourceHook: 'close' })
+    await expect(forkStoredSession(sessionData, { sessionId: 'sess', at: 9 }, { newId: () => 'c' }))
+      .rejects.toThrow(/fork point 9 is not an event of session sess/)
+    expect(state.sourceReleased).toBe(1)
+    expect(state.events).toEqual(['fork', 'source:close'])
+  })
+
+  it('releases the read snapshot when the child cannot be flushed or named', async () => {
+    const flushFailure = fakeSessionData({ flushError: new Error('disk full'), sourceHook: 'close' })
+    await expect(forkStoredSession(flushFailure.sessionData, { sessionId: 'sess' }, { newId: () => 'c' }))
+      .rejects.toThrow('disk full')
+    expect(flushFailure.state.sourceReleased).toBe(1)
+    const unnamed = fakeSessionData({ readOnlyChild: true, sourceHook: 'close' })
+    await expect(forkStoredSession(unnamed.sessionData, { sessionId: 'sess', name: 'Named' }, { newId: () => 'c' }))
+      .rejects.toThrow(/could not be named/)
+    expect(unnamed.state.sourceReleased).toBe(1)
+  })
+
+  it('swallows a failing release hook — the fork outcome is what counts', async () => {
+    const { sessionData, state } = fakeSessionData({ sourceHook: 'close', sourceReleaseError: new Error('already closed') })
+    const result = await forkStoredSession(sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(result).toEqual({ sessionId: 'c', at: 4 })
+    expect(state.sourceReleased).toBe(1)
+    expect(state.closed).toBe(1)
   })
 })

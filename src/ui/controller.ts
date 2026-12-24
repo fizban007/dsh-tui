@@ -79,7 +79,7 @@ function sameRoute(left: ModelRoute, right: ModelRoute): boolean {
  * a session (`/new`, `/fork`, `/rewind`). A fork's child id is the only thing that tells
  * it apart from the parent — the two share a transcript and usually a title.
  */
-function shortSessionId(sessionId: string): string {
+export function shortSessionId(sessionId: string): string {
   return sessionId.slice(0, 8)
 }
 

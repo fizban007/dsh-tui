@@ -15,6 +15,11 @@
  * The child data owns the stored session's write handle until it is released:
  * `flush()` writes anything buffered after creation (our optional title event),
  * then `close()` releases the handle so a later `session/resume` can take it.
+ *
+ * The parent snapshot opened for reading is released when the call ends (however it
+ * ends), for the backends that expose a release hook. dsh's `ReadonlySessionData`
+ * has none: `sessionData.open(id, { mode: 'read' })` closes its storage handle
+ * itself before it returns, so there is nothing left to close there.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -46,6 +51,16 @@ export interface ForkSourceLike {
   /** Number of events in the log: an inclusive fork point is `< seq`. */
   readonly seq?: number
   fork(childId: string, options: { at: number; meta?: Record<string, unknown> }): Promise<ForkChildLike>
+  /**
+   * Release hook for the read snapshot, when a backend offers one.
+   *
+   * dsh's `ReadonlySessionData` has no such method — `sessionData.open(id, { mode:
+   * 'read' })` closes its storage handle itself before returning — so this is
+   * optional and only called when a backend (or a later dsh) exposes one.
+   */
+  close?(): Promise<void>
+  dispose?(): Promise<void>
+  release?(): Promise<void>
 }
 
 /** The slice of the `sessionData` service the bridge uses to fork. */
@@ -110,6 +125,26 @@ function forkBoundaryError(error: unknown, sessionId: string, at: number): Error
 }
 
 /**
+ * Release the read snapshot the fork came from, for the backends that expose a
+ * release hook (`close`/`dispose`/`release`). A failure to release is swallowed:
+ * the fork's own outcome is what the caller asked for. dsh's `ReadonlySessionData`
+ * carries no hook, in which case there is nothing to do.
+ */
+async function releaseSource(source: ForkSourceLike): Promise<void> {
+  const hook = typeof source.close === 'function'
+    ? source.close.bind(source)
+    : typeof source.dispose === 'function'
+      ? source.dispose.bind(source)
+      : typeof source.release === 'function'
+        ? source.release.bind(source)
+        : undefined
+  if (hook === undefined) return
+  try {
+    await hook()
+  } catch { /* the fork's outcome is what matters */ }
+}
+
+/**
  * Write a `session/title` event with the `user` source into the fork child, the same
  * event the session-title service appends for an explicit rename (`rename()`): it
  * pins the title, so later automatic generation leaves the name alone.
@@ -158,34 +193,40 @@ export async function forkStoredSession(
   const origin = originParam(params.origin)
   const title = forkTitle(params.name)
   const source = await sessionData.open(sessionId, { mode: 'read' })
-  const at = requestedAt ?? newestEventIndex(source)
-  if (at === undefined) throw new Error(`session ${sessionId} has no events to fork yet`)
-  const childId = (options.newId ?? randomUUID)()
-  const cwd = typeof source.header?.cwd === 'string' && source.header.cwd.length > 0 ? source.header.cwd : undefined
-  let child: ForkChildLike
+  // Everything below happens on the opened snapshot, so it is released on every
+  // exit — success, a bad boundary, a failed flush, a refused name.
   try {
-    child = await source.fork(childId, {
-      at,
-      meta: {
-        parentSession: sessionId,
-        origin,
-        ...(cwd === undefined ? {} : { cwd }),
-      },
-    })
-  } catch (error) {
-    const code = (error as { code?: unknown } | undefined)?.code
-    if (code === 'INVALID_BOUNDARY') throw forkBoundaryError(error, sessionId, at)
-    throw error
-  }
-  let written: string | undefined
-  try {
-    if (title !== undefined) written = appendTitle(child, title)
-    // `flush()` sends what storage has not received yet (for a fork: the events
-    // buffered after creation, i.e. our title); `close()` releases the write handle
-    // so a resume of the new session can own it.
-    await child.flush?.()
+    const at = requestedAt ?? newestEventIndex(source)
+    if (at === undefined) throw new Error(`session ${sessionId} has no events to fork yet`)
+    const childId = (options.newId ?? randomUUID)()
+    const cwd = typeof source.header?.cwd === 'string' && source.header.cwd.length > 0 ? source.header.cwd : undefined
+    let child: ForkChildLike
+    try {
+      child = await source.fork(childId, {
+        at,
+        meta: {
+          parentSession: sessionId,
+          origin,
+          ...(cwd === undefined ? {} : { cwd }),
+        },
+      })
+    } catch (error) {
+      const code = (error as { code?: unknown } | undefined)?.code
+      if (code === 'INVALID_BOUNDARY') throw forkBoundaryError(error, sessionId, at)
+      throw error
+    }
+    let written: string | undefined
+    try {
+      if (title !== undefined) written = appendTitle(child, title)
+      // `flush()` sends what storage has not received yet (for a fork: the events
+      // buffered after creation, i.e. our title); `close()` releases the write handle
+      // so a resume of the new session can own it.
+      await child.flush?.()
+    } finally {
+      await child.close?.()
+    }
+    return { sessionId: childId, at, ...(written === undefined ? {} : { title: written }) }
   } finally {
-    await child.close?.()
+    await releaseSource(source)
   }
-  return { sessionId: childId, at, ...(written === undefined ? {} : { title: written }) }
 }

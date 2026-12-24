@@ -18,7 +18,7 @@ import {
 } from './selection.js'
 import { PALETTES, detectTheme, type Palette } from './theme.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
-import type { ApprovalOutcome, PendingQuestion, QuestionAnswer, QuestionItem, SessionController, ThinkingMode } from './controller.js'
+import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -546,7 +546,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           // Always name the child id: the fork inherits the parent's transcript and
           // usually its title, so `Forked to <title>` alone reads like `Resumed …`.
           // A title is mentioned only when the fork itself set one (`/fork <name>`).
-          const id = info.sessionId.slice(0, 8)
+          const id = shortSessionId(info.sessionId)
           showFlash(info.forkTitle === undefined ? `Forked to ${id}` : `Forked to ${id} · ${info.forkTitle}`, 3)
         } catch (error) {
           controller.addNotice(`fork failed: ${typeError(error)}`, 'err')
@@ -564,7 +564,7 @@ export function App({ controller, targetName, fullscreen, startResumePicker = fa
           // The child id first, like `/fork`: the replayed log and the inherited title
           // are identical to what was there before the rewind. `/rewind 0` keeps the
           // session and only puts the working tree back.
-          const id = info.sessionId.slice(0, 8)
+          const id = shortSessionId(info.sessionId)
           if (info.turnsBack === 0) {
             showFlash(`Restored the latest checkpoint in ${id}${info.treeRestored ? '' : ' (working tree not restored)'}`, 3)
             break
