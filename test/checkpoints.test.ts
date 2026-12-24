@@ -7,7 +7,9 @@ import {
   captureBaselineCheckpoint,
   captureTurnCheckpoint,
   checkpointsPath,
+  GIT_LISTING_MAX_BYTES,
   gitTreePaths,
+  gitTreePathsResult,
   gitTreeSnapshot,
   isGitWorkTree,
   loadCheckpoints,
@@ -621,5 +623,61 @@ describe('repository-configured commands (audit S11)', () => {
     // The restore itself still did its job.
     expect(readFileSync(join(repo, 'filtered.txt'), 'utf8')).toBe('turn 1\n')
     expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+})
+
+describe('tree path listings (audit S13)', () => {
+  it('lists a large repository in one call instead of truncating', async () => {
+    const repo = gitRepo()
+    // 1 500 paths in 50 directories: a listing that dropped entries would show up as
+    // a wrong count, and a cap too small for a real repository would fail outright.
+    const dirs = 50
+    const perDir = 30
+    for (let dir = 0; dir < dirs; dir += 1) {
+      const path = join(repo, `d${String(dir).padStart(2, '0')}`)
+      mkdirSync(path, { recursive: true })
+      for (let file = 0; file < perDir; file += 1) {
+        writeFileSync(join(path, `f${String(file).padStart(3, '0')}.txt`), 'x\n', 'utf8')
+      }
+    }
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'many')
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(true)
+
+    const listing = await gitTreePathsResult(repo, snap.tree as string)
+    expect(listing.ok).toBe(true)
+    if (!listing.ok) return
+    expect(listing.paths).toHaveLength(dirs * perDir + 1)
+    expect(listing.paths).toContain('a.txt')
+    expect(listing.paths).toContain('d00/f000.txt')
+    expect(listing.paths).toContain('d49/f029.txt')
+    // A path listing gets a far larger cap than an ordinary git call.
+    expect(GIT_LISTING_MAX_BYTES).toBeGreaterThan(16 * 1024 * 1024)
+  })
+
+  it('reports a listing that outgrew its cap as an overflow, not a missing tree', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'second-file.txt'), 'two\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'second')
+    const tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+
+    const listed = await gitTreePathsResult(repo, tree, { maxBuffer: 8 })
+    expect(listed.ok).toBe(false)
+    if (listed.ok) return
+    expect(listed.error).toMatch(/exceeded 8 bytes/)
+    expect(listed.error).not.toMatch(/not in this repository/)
+
+    // The restore reports the same reason: the tree is there, its listing did not fit.
+    const restored = await restoreGitTree(repo, tree, { listingMaxBytes: 8 })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/exceeded 8 bytes/)
+    expect(restored.error).not.toMatch(/not in this repository/)
+
+    // A tree that really is absent still gets the missing-tree message.
+    const missing = await restoreGitTree(repo, 'f'.repeat(40))
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toMatch(/is not in this repository/)
   })
 })

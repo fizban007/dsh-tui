@@ -60,6 +60,15 @@ const FILE_MODE = 0o600
 export const MAX_CHECKPOINTS_PER_SESSION = 50
 /** How long one `git` invocation may take before the capture is abandoned. */
 const GIT_TIMEOUT_MS = 15_000
+/**
+ * Output cap for a `git ls-tree` path listing (256 MiB).
+ *
+ * The default cap for a git call is far smaller, and an `ls-tree` on a large
+ * repository can outgrow it: that used to read as "the tree is not in this
+ * repository", which sent the user looking for a missing object instead of a
+ * listing that did not fit. Listings get this cap and report an overflow as such.
+ */
+export const GIT_LISTING_MAX_BYTES = 256 * 1024 * 1024
 /** Environment variables that would point `git` at a different repository or index. */
 const GIT_ENV_KEYS = [
   'GIT_DIR',
@@ -176,9 +185,15 @@ async function gitNeutralisers(cwd: string, env: NodeJS.ProcessEnv): Promise<str
   return args
 }
 
+/** Options a git call can carry beyond its arguments. */
+interface GitRunOptions {
+  /** Cap on captured stdout (bytes). Defaults to the call's own default. */
+  maxBuffer?: number
+}
+
 /** Run a git command with {@link gitNeutralisers} prepended to its arguments. */
-async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRun> {
-  return await rawGitChecked([...await gitNeutralisers(cwd, env), ...args], cwd, env)
+async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
+  return await rawGitChecked([...await gitNeutralisers(cwd, env), ...args], cwd, env, options)
 }
 
 /** Stdout of a neutralised git command (trimmed), or `undefined` when it failed. */
@@ -641,18 +656,37 @@ interface GitRun {
   stderr: string
 }
 
+/** Default stdout cap for a git call that is not a path listing. */
+const GIT_DEFAULT_MAX_BYTES = 16 * 1024 * 1024
+
+/** Whether an `execFile` failure is stdout that outgrew its cap rather than a git error. */
+function isMaxBufferError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const code = (error as { code?: unknown }).code
+  if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true
+  const message = error instanceof Error ? error.message : ''
+  return /maxBuffer/i.test(message)
+}
+
 /**
  * Run `git` as given (no neutralising config args), keeping stdout verbatim, the
  * exit code and why it failed. Callers that touch the worktree go through
  * {@link gitChecked} instead, so repository config cannot run a command.
  */
-function rawGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<GitRunCode> {
+function rawGitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
+  const maxBuffer = typeof options.maxBuffer === 'number' && options.maxBuffer > 0 ? options.maxBuffer : GIT_DEFAULT_MAX_BYTES
   return new Promise((resolve) => {
     try {
-      execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      execFile('git', ['-C', cwd, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer }, (error, stdout, stderr) => {
         const out = String(stdout ?? '')
         const err = String(stderr ?? '')
         if (error !== null) {
+          if (isMaxBufferError(error)) {
+            // Not a git failure: the output did not fit. Say so, so a caller never
+            // reports it as a missing object or a failed command.
+            resolve({ ok: false, code: null, stdout: out, stderr: err, overflow: true })
+            return
+          }
           const code = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : null
           resolve({ ok: false, code, stdout: out, stderr: err.length > 0 ? err : error.message })
           return
@@ -669,23 +703,50 @@ function isTreeId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value)
 }
 
+export type TreePathsResult =
+  | { ok: true; paths: string[] }
+  | { ok: false; error: string }
+
 /**
- * The paths a git tree holds (`git ls-tree -r --full-tree --name-only`), or
- * `undefined` when the tree is unknown to the repository or git cannot read it.
+ * The paths a git tree holds (`git ls-tree -r --full-tree --name-only`), saying why
+ * it could not be listed.
  *
  * `--full-tree` makes every path relative to the repository root, so the listing is
- * the whole repository's tree even when `cwd` is a subdirectory.
+ * the whole repository's tree even when `cwd` is a subdirectory. The listing gets
+ * {@link GIT_LISTING_MAX_BYTES} instead of the default cap (an `ls-tree` on a large
+ * repository is exactly the call that outgrows it), and an overflow is reported as
+ * an overflow — never as a missing tree, which would send the user hunting for an
+ * object that is right there.
  */
-export async function gitTreePaths(cwd: string, tree: string): Promise<string[] | undefined> {
-  if (typeof cwd !== 'string' || cwd.length === 0 || !isTreeId(tree)) return undefined
+export async function gitTreePathsResult(cwd: string, tree: string, options: GitRunOptions = {}): Promise<TreePathsResult> {
+  if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
+  if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
   const root = (await gitRepoRoot(cwd)) ?? cwd
-  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, gitEnv(undefined))
-  if (!result.ok) return undefined
-  return result.stdout.split('\0').filter(entry => entry.length > 0)
+  const maxBytes = options.maxBuffer ?? GIT_LISTING_MAX_BYTES
+  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, gitEnv(undefined), { maxBuffer: maxBytes })
+  if (result.ok) return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
+  if (result.overflow === true) {
+    return {
+      ok: false,
+      error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call`,
+    }
+  }
+  return { ok: false, error: `git ls-tree could not list tree ${tree}: ${result.stderr.trim() || 'failed'}` }
+}
+
+/**
+ * The paths a git tree holds, or `undefined` when it could not be listed for any
+ * reason. Prefer {@link gitTreePathsResult} where the reason matters.
+ */
+export async function gitTreePaths(cwd: string, tree: string, options: GitRunOptions = {}): Promise<string[] | undefined> {
+  const result = await gitTreePathsResult(cwd, tree, options)
+  return result.ok ? result.paths : undefined
 }
 
 interface GitRunCode extends GitRun {
   code: number | null
+  /** stdout outgrew the call's cap: the command did not fail, its output did not fit. */
+  overflow?: boolean
 }
 
 /** Run `git` with `input` on stdin (for `check-ignore --stdin`), keeping the exit code. */
@@ -756,6 +817,11 @@ export interface RestoreOptions {
    * neither snapshot holds (build output such as `node_modules`) is left alone.
    */
   currentTree?: string
+  /**
+   * Cap on a tree's path listing, in bytes. Defaults to {@link GIT_LISTING_MAX_BYTES};
+   * a test (or a very large repository) can lower or raise it.
+   */
+  listingMaxBytes?: number
 }
 
 export interface RestoreResult {
@@ -790,8 +856,17 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   if (!isTreeId(tree)) return fail(`not a git tree id: ${String(tree)}`)
   const root = await gitRepoRoot(cwd)
   if (root === undefined) return fail(`${cwd} is not a git work tree`)
-  const target = await gitTreePaths(root, tree)
-  if (target === undefined) return fail(`git tree ${tree} is not in this repository`)
+  const listing = options.listingMaxBytes === undefined ? {} : { maxBuffer: options.listingMaxBytes }
+  const listed = await gitTreePathsResult(root, tree, listing)
+  if (!listed.ok) {
+    // Say which failure it was: a listing that outgrew its cap is not a missing
+    // tree, and reporting it as one sends the user hunting for an object that is
+    // right there. Only a `cat-file` miss justifies "not in this repository".
+    const known = await gitChecked(['cat-file', '-t', tree], root, gitEnv(undefined))
+    if (!known.ok) return fail(`git tree ${tree} is not in this repository`)
+    return fail(listed.error)
+  }
+  const target = listed.paths
 
   let dir: string
   try {
@@ -812,7 +887,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   }
 
   let removed = 0
-  const current = options.currentTree === undefined ? undefined : await gitTreePaths(root, options.currentTree)
+  const current = options.currentTree === undefined ? undefined : await gitTreePaths(root, options.currentTree, listing)
   if (current !== undefined) {
     const keep = new Set(target)
     const candidates = current.filter(rel => !keep.has(rel))
