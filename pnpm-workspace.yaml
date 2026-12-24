@@ -1,7 +1,4 @@
-packages:
-  - 'packages/*'
-
-# Build scripts needed by workspace installs (pnpm 12 uses allowBuilds; pnpm 10 uses onlyBuiltDependencies).
+# Build scripts needed by installs (pnpm 12 uses allowBuilds; pnpm 10 uses onlyBuiltDependencies).
 allowBuilds:
   esbuild: true
   protobufjs: true

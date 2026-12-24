@@ -27,6 +27,21 @@ importers:
         specifier: ^1.9.1
         version: 1.9.1
     devDependencies:
+      '@deepseek-ai/dsh-compaction':
+        specifier: ^0.3.0-rc.4
+        version: 0.3.0-rc.5(a9dce82741726f4d6cab710c57aa6fe1)
+      '@deepseek-ai/dsh-compaction-basic':
+        specifier: ^0.3.0-rc.4
+        version: 0.3.0-rc.5(5f5f899d8e788e373b50976e958a37f0)
+      '@deepseek-ai/dsh-llm':
+        specifier: ^0.3.0-rc.4
+        version: 0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-tools':
+        specifier: ^0.3.0-rc.4
+        version: 0.3.0-rc.5(d8d54c066578c93aec5176dee193d706)
+      '@deepseek-ai/schemastery':
+        specifier: ~3.20.1
+        version: 3.20.1
       '@types/node':
         specifier: ^26.6.12
         version: 26.6.12
@@ -45,30 +60,6 @@ importers:
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.5(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16))
-
-  packages/flare:
-    dependencies:
-      '@deepseek-ai/dsh-compaction':
-        specifier: ^0.3.0-rc.4
-        version: 0.3.0-rc.5(a9dce82741726f4d6cab710c57aa6fe1)
-      '@deepseek-ai/dsh-compaction-basic':
-        specifier: ^0.3.0-rc.4
-        version: 0.3.0-rc.5(5f5f899d8e788e373b50976e958a37f0)
-      '@deepseek-ai/dsh-llm':
-        specifier: ^0.3.0-rc.4
-        version: 0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1))
-      '@deepseek-ai/dsh-tools':
-        specifier: ^0.3.0-rc.4
-        version: 0.3.0-rc.5(d8d54c066578c93aec5176dee193d706)
-      '@deepseek-ai/schemastery':
-        specifier: ~3.20.1
-        version: 3.20.1
-      '@grpc/grpc-js':
-        specifier: ^1.14.7
-        version: 1.14.7
-      '@grpc/proto-loader':
-        specifier: ^0.8.1
-        version: 0.8.1
 
 packages:
 
