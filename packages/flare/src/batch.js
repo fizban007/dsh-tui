@@ -22,12 +22,17 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  * @param {(workspace: any, context: any) => Promise<any>} options.apply apply one accepted worktree
  * @param {(workspaces: any[], context: any) => Promise<any>} options.merge 3-way merge several
  * @param {(applied: any, context: any) => void} [options.onApplied] notified once per batch
+ * @param {(outcome: { applied?: any, error?: any, missing: number }, context: any) => void} [options.onLateSettled]
+ *   called when a batch settles with no awaiting caller (deadline, turn end, session
+ *   dispose) — `missing` is how many expected siblings never reported
  * @param {number} [options.deadlineMs] bounded-completion window (tests shrink it)
  */
-export function createModifyBatcher({ apply, merge, onApplied, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = {}) {
+export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = {}) {
   const batches = new Map();
+  /** Keys whose batch already settled: a straggler that reports afterwards applies alone. */
+  const settled = new Set();
 
-  const flush = (key, batch) => {
+  const flush = (key, batch, late = false) => {
     if (batch.flushed) return batch.done;
     batch.flushed = true;
     if (batch.timer !== undefined) {
@@ -35,6 +40,10 @@ export function createModifyBatcher({ apply, merge, onApplied, deadlineMs = MODI
       batch.timer = undefined;
     }
     batches.delete(key);
+    settled.add(key);
+    // Bounded memory: a long session settles many keys.
+    if (settled.size > 256) settled.delete(settled.values().next().value);
+    const missing = Math.max(0, batch.pending);
     batch.done = (async () => {
       const { workspaces, context } = batch;
       if (workspaces.length === 0) return undefined;
@@ -44,9 +53,46 @@ export function createModifyBatcher({ apply, merge, onApplied, deadlineMs = MODI
       if (typeof onApplied === 'function') onApplied(applied, context);
       return applied;
     })();
-    // A deadline flush has no caller to surface a failure to.
+    if (late && typeof onLateSettled === 'function') {
+      // Nobody awaits this flush (deadline, turn end, session dispose), so the
+      // outcome is reported instead of vanishing.
+      batch.done.then(
+        applied => { try { onLateSettled({ applied, missing }, batch.context ?? {}); } catch { /* a notice never interrupts */ } },
+        error => { try { onLateSettled({ error, missing }, batch.context ?? {}); } catch { /* a notice never interrupts */ } },
+      );
+    }
+    // A late flush has no caller to surface a failure to.
     batch.done.catch(() => {});
     return batch.done;
+  };
+
+  /** The batch for `key`, armed with the number of modify calls dispatched in the turn. */
+  const ensure = (key, expected, context) => {
+    let batch = batches.get(key);
+    if (batch === undefined) {
+      batch = {
+        pending: Math.max(1, Number(expected) || 1),
+        workspaces: [],
+        context,
+        timer: undefined,
+        flushed: false,
+        done: undefined,
+      };
+      batches.set(key, batch);
+      batch.timer = setTimeout(() => { void flush(key, batch, true); }, deadlineMs);
+      if (typeof batch.timer?.unref === 'function') batch.timer.unref();
+    }
+    return batch;
+  };
+
+  /**
+   * Count the modify calls of a turn at *dispatch* time, so the batch (and its
+   * deadline) exists before any sibling reports. A sibling DSH refuses to dispatch,
+   * or a turn cancelled before dispatch, then no longer starts the clock late — the
+   * turn-end flush settles what was accepted.
+   */
+  const arm = ({ key, expected, context = {} }) => {
+    ensure(key, expected, context);
   };
 
   /**
@@ -61,41 +107,33 @@ export function createModifyBatcher({ apply, merge, onApplied, deadlineMs = MODI
    * @returns {Promise<any>} resolves immediately for every joiner except the last
    */
   const join = ({ key, expected, workspace, success = true, context = {} }) => {
-    let batch = batches.get(key);
-    if (batch === undefined) {
-      batch = {
-        pending: Math.max(1, Number(expected) || 1),
-        workspaces: [],
-        context,
-        timer: undefined,
-        flushed: false,
-        done: undefined,
-      };
-      batches.set(key, batch);
-      batch.timer = setTimeout(() => { void flush(key, batch); }, deadlineMs);
-      if (typeof batch.timer?.unref === 'function') batch.timer.unref();
-    }
+    // A sibling that reports after the batch already settled (turn end, dispose) has
+    // nothing left to wait for: its worktree is applied on its own, reported as late.
+    const straggler = settled.has(key) && !batches.has(key);
+    const batch = ensure(key, straggler ? 1 : expected, context);
     if (success && workspace !== undefined) batch.workspaces.push(workspace);
     batch.pending -= 1;
     if (batch.pending > 0) return Promise.resolve(undefined);
-    return flush(key, batch);
+    return flush(key, batch, straggler);
   };
 
   /** Batches still waiting for siblings (diagnostics/tests). */
   const pending = () => batches.size;
 
   /**
-   * Flush the batches whose key starts with `prefix` (all of them when omitted),
-   * so a session that goes away does not strand accepted worktrees.
+   * Flush the batches whose key starts with `prefix` (all of them when omitted):
+   * a turn ended or a session went away, so accepted worktrees must not be
+   * stranded waiting for a sibling that will never report. Each flush has no
+   * awaiting caller and is reported through `onLateSettled`.
    */
-  const dispose = (prefix) => {
+  const flushPrefix = (prefix) => {
     for (const [key, batch] of [...batches]) {
       if (prefix !== undefined && !key.startsWith(prefix)) continue;
-      void flush(key, batch);
+      void flush(key, batch, true);
     }
   };
 
-  return { join, pending, dispose };
+  return { arm, join, pending, flushPrefix, dispose: flushPrefix };
 }
 
 /**

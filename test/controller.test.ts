@@ -105,6 +105,28 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().workerProgress?.['w1']).toBeUndefined()
   })
 
+  it('renders a batch-level notice event as a transcript notice, with no lane', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    // A modify batch that settled with no sibling awaiting it reports phase 'notice';
+    // no worker lane owns it, so it must land in the transcript instead.
+    notify('dsh-tui/worker-progress', {
+      sessionId, callId: '', kind: 'modify', phase: 'notice',
+      message: 'modify batch failed after 1 sibling(s) never reported: merge conflicted hard', level: 'err',
+    })
+    notify('dsh-tui/worker-progress', { sessionId, callId: '', kind: 'modify', phase: 'notice', message: '  spaced   out  ' })
+    notify('dsh-tui/worker-progress', { sessionId, callId: '', kind: 'modify', phase: 'notice', message: '   ' })
+    const notices = controller.getSnapshot().items.filter(
+      (item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice',
+    )
+    expect(notices.map(item => ({ text: item.text, style: item.style }))).toEqual([
+      { text: 'modify batch failed after 1 sibling(s) never reported: merge conflicted hard', style: 'err' },
+      { text: 'spaced out', style: 'warn' },
+    ])
+    expect(controller.getSnapshot().workerProgress).toEqual({})
+  })
+
   it('skips a nudge step whose message is missing or the literal undefined', async () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)

@@ -139,6 +139,19 @@ thread registers only `scout`, `audit`, and `modify`:
   `onModifyResult` threw), and a batch that never sees all its expected siblings
   still completes at a deadline (`MODIFY_BATCH_DEADLINE_MS`, 30 s) or when the
   session disposes, applying whatever was accepted.
+  The batch is **armed at dispatch** (`arm()`): the count of `modify` calls in the
+  turn is registered when the calls are dispatched, so the deadline starts there
+  rather than at the first report, and a sibling DSH refused to dispatch (or a
+  turn cancelled before it) no longer leaves the batch to wait 30 s — a
+  `turn/end` for the session flushes its pending batches at once
+  (`flushPrefix`). A flush with no awaiting sibling is reported through
+  `onLateSettled({ applied, error, missing })` instead of being discarded;
+  `agent.js` turns that into a `phase: 'notice'` worker-progress event that the TUI
+  renders as a transcript notice (`missing` is how many expected siblings never
+  reported). A straggler that reports *after* the batch settled has its worktree
+  applied on its own (also reported as late), and an early joiner's result now
+  says so: `BATCH_QUEUED_NOTE` marks a `success: true` whose worktree is queued
+  with the batch and not yet in the repository.
 - Change accounting mirrors flare-code's `collect_changes`:
   `OverlayWorkspace.changedFiles()` skips the always-ignored directories
   (`.git`, `node_modules`, `target`, `.venv`, `__pycache__` — by directory, so a

@@ -395,9 +395,19 @@ export class SessionController {
   }
 
   private onWorkerProgress(p: Record<string, any>): void {
+    const phase = typeof p.phase === 'string' ? p.phase : ''
+    // A batch-level notice (a modify batch that settled with no sibling awaiting it):
+    // no worker lane owns it, so it lands in the transcript as a notice.
+    if (phase === 'notice') {
+      const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
+      if (message.length > 0) {
+        const level = p.level === 'err' ? 'err' : p.level === 'dim' ? 'dim' : 'warn'
+        this.addNotice(message, level)
+      }
+      return
+    }
     const callId = typeof p.callId === 'string' ? p.callId : ''
     if (callId.length === 0) return
-    const phase = typeof p.phase === 'string' ? p.phase : ''
     const kind = typeof p.kind === 'string' ? p.kind : 'worker'
     const round = typeof p.round === 'number' && Number.isFinite(p.round) ? Math.max(0, Math.trunc(p.round)) : 0
     let step: string | undefined

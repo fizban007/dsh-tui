@@ -116,6 +116,53 @@ export function apply(ctx, config) {
     onApplied: (applied, context) => {
       addTouchedFiles(context.sessionId, applied?.modified_paths ?? []);
     },
+    // A batch that settles with no awaiting sibling (turn end, session dispose, the
+    // deadline) has to report its outcome: a silent failure here means an accepted
+    // modify that never reached the repository.
+    onLateSettled: (outcome, context) => {
+      const sessionId = context?.sessionId;
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+      const missing = Number(outcome?.missing ?? 0);
+      const paths = Array.isArray(outcome?.applied?.modified_paths) ? outcome.applied.modified_paths : [];
+      let message;
+      if (outcome?.error !== undefined) {
+        const reason = outcome.error?.message ?? String(outcome.error);
+        message = `modify batch failed${missing > 0 ? ` after ${missing} sibling(s) never reported` : ''}: ${reason}`;
+        emitBatchNotice(sessionId, message, 'err');
+        return;
+      }
+      if (paths.length === 0 && missing === 0) return;
+      const detail = paths.length > 0 ? `: ${paths.join(', ')}` : '';
+      message = missing > 0
+        ? `modify batch settled at turn end after ${missing} sibling(s) never reported${detail}`
+        : `modify batch settled${detail}`;
+      emitBatchNotice(sessionId, message, missing > 0 ? 'warn' : 'dim');
+    },
+  });
+  /**
+   * A batch-level notice for the session: the TUI renders `phase: 'notice'` worker
+   * progress as a transcript notice, so a late apply/failure is visible instead of
+   * being discarded.
+   */
+  const emitBatchNotice = (sessionId, message, level = 'warn') => {
+    try {
+      ctx.get('flare')?.emitWorkerProgress?.({
+        sessionId,
+        callId: '',
+        kind: 'modify',
+        phase: 'notice',
+        message,
+        level,
+      });
+    } catch { /* a notice never interrupts a batch */ }
+  };
+  // A turn that ends with modify siblings still counted (refused before dispatch, or
+  // cancelled) settles its batch there and then instead of holding it to the deadline.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/end') return;
+    const sessionId = session?.id;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    modifyBatches.flushPrefix(`${sessionId}:`);
   });
   ctx.systemPrompt.section({
     name: 'flare:system-prompt',
@@ -162,14 +209,21 @@ export function apply(ctx, config) {
           ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
           : 1;
         const batchKey = `${session.id}:${anchor.continuationId}`;
+        const batchContext = { repoRoot: currentRepoRoot(ctx, session), sessionId: session.id };
         // Every dispatched modify worker is counted exactly once, however it ends —
         // see the catch below for the paths that fail before the worker reports.
         const joinModifyBatch = createModifyJoin({
           batcher: modifyBatches,
           key: batchKey,
           expected: expectedModify,
-          context: { repoRoot: currentRepoRoot(ctx, session), sessionId: session.id },
+          context: batchContext,
         });
+        // Arm the batch at dispatch, not at the first report: the deadline then starts
+        // when the modify calls are actually dispatched, and a sibling DSH refused to
+        // dispatch or a cancelled turn settles at turn end instead of 30 s later.
+        if (kind === 'modify' && expectedModify > 1) {
+          modifyBatches.arm({ key: batchKey, expected: expectedModify, context: batchContext });
+        }
         try {
           const assignment = parseAssignment(kind, args);
           const repoRoot = currentRepoRoot(ctx, session);

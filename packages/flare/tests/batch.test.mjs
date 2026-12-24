@@ -166,6 +166,100 @@ test('a merge failure reaches the last joiner and clears the batch', async () =>
   assert.equal(batcher.pending(), 0);
 });
 
+test('arming at dispatch starts the deadline before any sibling reports', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => ({ modified_paths: [workspace] }),
+    merge: async workspaces => ({ modified_paths: workspaces }),
+    onLateSettled: (outcome, context) => late.push({ outcome, context }),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's10' };
+
+  // Two modify calls dispatched, neither reports yet (both still running, or one was
+  // refused before it could run): the batch exists from dispatch.
+  batcher.arm({ key: 's10:c', expected: 2, context });
+  assert.equal(batcher.pending(), 1);
+  // Arming again for the second dispatched call does not reset the count.
+  batcher.arm({ key: 's10:c', expected: 2, context });
+  assert.equal(batcher.pending(), 1);
+
+  // The deadline is measured from dispatch, so it fires even though nobody joined.
+  t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS);
+  await tick();
+  assert.equal(batcher.pending(), 0);
+  assert.equal(late.length, 1, 'a deadline flush reports its outcome');
+  assert.equal(late[0].outcome.applied, undefined);
+  assert.equal(late[0].outcome.missing, 2);
+  assert.equal(late[0].outcome.error, undefined);
+  assert.deepEqual(late[0].context, context);
+});
+
+test('turn-end flush settles a batch whose siblings never dispatched', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const merges = [];
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async workspace => ({ modified_paths: [workspace] }),
+    merge: async workspaces => { merges.push(workspaces); return { modified_paths: workspaces }; },
+    onLateSettled: (outcome) => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's11' };
+
+  batcher.arm({ key: 's11:c', expected: 3, context });
+  batcher.arm({ key: 's12:c', expected: 2, context: { repoRoot: '/repo', sessionId: 's12' } });
+  // Only two of the three siblings ever reported.
+  assert.equal(await batcher.join({ key: 's11:c', expected: 3, workspace: 'w1', context }), undefined);
+  assert.equal(await batcher.join({ key: 's11:c', expected: 3, workspace: 'w2', context }), undefined);
+  assert.equal(merges.length, 0, 'the batch is still waiting for the third sibling');
+
+  // The turn ends: the accepted worktrees are merged right then, no 30 s wait, and
+  // the other session's batch is left alone.
+  batcher.flushPrefix('s11:');
+  await tick();
+  assert.deepEqual(merges, [['w1', 'w2']]);
+  assert.equal(batcher.pending(), 1, 'only s11 settled');
+  assert.equal(late.length, 1);
+  assert.deepEqual(late[0].applied, { modified_paths: ['w1', 'w2'] });
+  assert.equal(late[0].missing, 1, 'one sibling never reported');
+
+  // A straggler that finally reports after the flush still has its work applied,
+  // on its own, and reported as a late settle.
+  const straggler = await batcher.join({ key: 's11:c', expected: 3, workspace: 'w3', context });
+  await tick();
+  assert.deepEqual(straggler.modified_paths, ['w3']);
+  assert.equal(late.length, 2);
+  assert.deepEqual(late[1].applied, { modified_paths: ['w3'] });
+});
+
+test('a late flush reports its failure instead of discarding it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async () => ({}),
+    merge: async () => { throw new Error('merge conflicted hard'); },
+    onLateSettled: (outcome) => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's13' };
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    batcher.arm({ key: 's13:c', expected: 3, context });
+    await batcher.join({ key: 's13:c', expected: 3, workspace: 'w1', context });
+    await batcher.join({ key: 's13:c', expected: 3, workspace: 'w2', context });
+    // Two accepted worktrees: the flush has to merge them, and that merge throws.
+    batcher.flushPrefix('s13:');
+    await tick();
+    assert.equal(late.length, 1);
+    assert.match(String(late[0].error?.message), /merge conflicted hard/);
+    assert.equal(late[0].missing, 1);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  assert.deepEqual(unhandled, [], 'the swallowed rejection is reported, not unhandled');
+});
+
 test('one dispatched worker is counted once however many times it reports', async () => {
   const merges = [];
   const batcher = createModifyBatcher({

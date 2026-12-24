@@ -507,6 +507,22 @@ test('a modify worker reports merge conflicts instead of clean success', async (
   assert.match(clean, /^success: true\nSummary: updated a\.txt/);
   assert.equal(clean.includes('Conflicts ('), false);
 
+  // An early joiner's batch join resolves `undefined`: its worktree is queued, not
+  // applied, and the result says so instead of implying the repository holds it.
+  round = 0;
+  const queuedResult = await runWorker({
+    service,
+    kind: 'modify',
+    assignment: 'Change a.txt',
+    allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+    activeCallId: 'call-modify',
+    repoRoot: repo,
+    signal: new AbortController().signal,
+    onModifyResult: async () => undefined,
+  });
+  assert.match(queuedResult, /^success: true\nSummary: updated a\.txt/);
+  assert.match(queuedResult, /Batch: this change is queued with the sibling modify workers/);
+
   await fs.rm(repo, { recursive: true, force: true });
 });
 

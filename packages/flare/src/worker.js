@@ -227,6 +227,13 @@ export function formatConflictsBlock(conflicts) {
   return `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:\n${lines.join('\n')}`;
 }
 
+/**
+ * Appended to a batched `modify` result when this worker was an early joiner: the
+ * batch applies or merges once the last sibling reports, so the change is queued,
+ * not applied. Stating that keeps an early `success: true` honest.
+ */
+export const BATCH_QUEUED_NOTE = "\n\nBatch: this change is queued with the sibling modify workers — it is applied or merged into the repository once the last of them reports, so the repository may not hold it yet.";
+
 async function hydratePins(repoRoot, requested) {
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const pins = [];
@@ -927,6 +934,10 @@ export async function runWorker({
         const applied = onModifyResult !== undefined
           ? await onModifyResult(workspace, diff, true)
           : await workspace.applyToRepo();
+        // An early joiner gets `undefined` back: its worktree is queued with the batch
+        // and applied only when the last sibling reports, so its result must not imply
+        // the repository already holds the change.
+        const queued = onModifyResult !== undefined && applied === undefined;
         const conflicts = Array.isArray(applied?.conflicts) ? applied.conflicts : [];
         const hydrated = await hydratePins(repoRoot, workerReturn.pins);
         const imagePins = capabilities?.supports_vision
@@ -937,6 +948,7 @@ export async function runWorker({
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped);
         content += formatDiffSection(diff);
         content += formatConflictsBlock(conflicts);
+        if (queued) content += BATCH_QUEUED_NOTE;
         return content;
       }
       if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false);
