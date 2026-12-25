@@ -1,6 +1,6 @@
 {
   "name": "dsh-tui",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "type": "module",
   "description": "A fast, terminal-native TUI, JSON-RPC bridge and profile wrapper for the DeepSeek Harness (dsh)",
   "license": "Apache-2.0",
