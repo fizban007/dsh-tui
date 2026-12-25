@@ -322,15 +322,27 @@ test('a sibling write through another sibling\'s escaping symlink never leaves t
     assert.notEqual(wrote?.isError, true, JSON.stringify(wrote));
 
     const merged = await mergeModifyWorkspaces(repo, [first, second]);
-    // Nothing was written outside the repository.
+    // Nothing was written outside the repository: the link never becomes the repository's
+    // `hook`, so the descendant write lands inside the repository.
     assert.equal(await fs.stat(path.join(outside, 'pwned.txt')).then(() => true, () => false), false);
-    // The blocked change is reported as a symlink conflict, not a silent success.
-    const blocked = merged.conflicts.find(conflict => conflict.rel === 'hook/pwned.txt');
-    assert.ok(blocked !== undefined, `expected a conflict, got ${JSON.stringify(merged.conflicts)}`);
-    assert.equal(blocked.kind, 'symlink');
-    assert.equal(blocked.reason, 'blocked write outside repository through symlink');
-    assert.deepEqual(blocked.candidates, []);
-    assert.ok(!merged.modified_paths.includes('hook/pwned.txt'), JSON.stringify(merged.modified_paths));
+    assert.equal((await fs.stat(path.join(repo, 'hook'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'hook', 'pwned.txt'), 'utf8'), 'pwned\n');
+    // A symlink proposal and a descendant proposal are a structural conflict (re-audit H09):
+    // both sides are reported, the directory form owns the path, and the escaping link's
+    // target is preserved as a candidate instead of being lost.
+    const link = merged.conflicts.find(conflict => conflict.rel === 'hook');
+    const descendant = merged.conflicts.find(conflict => conflict.rel === 'hook/pwned.txt');
+    assert.ok(link !== undefined, `expected a "hook" conflict, got ${JSON.stringify(merged.conflicts)}`);
+    assert.equal(link.kind, 'structural');
+    assert.match(link.reason, /hook\/pwned\.txt needs hook to be a directory; kept the directory and preserved this symlink/);
+    assert.deepEqual(link.candidates, ['hook.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'hook.conflict'), 'utf8'), outside);
+    assert.ok(descendant !== undefined, `expected a "hook/pwned.txt" conflict, got ${JSON.stringify(merged.conflicts)}`);
+    assert.equal(descendant.kind, 'structural');
+    assert.match(descendant.reason, /sibling symlink hook cannot share this path/);
+    assert.deepEqual(descendant.candidates, link.candidates);
+    assert.ok(merged.modified_paths.includes('hook/pwned.txt'), JSON.stringify(merged.modified_paths));
+    assert.ok(merged.modified_paths.includes('hook.conflict'), JSON.stringify(merged.modified_paths));
   } finally {
     await first.dispose();
     await second.dispose();

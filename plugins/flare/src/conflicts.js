@@ -14,6 +14,27 @@
  */
 const OWNER_TASK_CHARS = 40;
 
+/** How many numbered suffixes a conflict candidate may try before giving up. */
+export const CANDIDATE_SUFFIX_LIMIT = 100;
+
+/**
+ * Where a change that cannot land at its own path is preserved when no directory along the
+ * way may be created or removed: `<rel>` with every `/` turned into `~`, plus a `.conflict`
+ * suffix, at the repository root.
+ *
+ * A change blocked because a live repository entry above it changed type (re-audit H07)
+ * cannot be written to `<rel>.conflict` — its parent is the very entry that must not be
+ * touched. Flattening the path keeps the candidate in the repository root, where only the
+ * root directory has to exist, so preserving the incoming bytes can never destroy the entry
+ * the change conflicted with.
+ *
+ * @param {string} rel repository-relative path of the change
+ * @returns {string} repository-relative candidate name
+ */
+export function flattenedConflictCandidate(rel) {
+  return `${String(rel ?? '').split('/').join('~')}.conflict`;
+}
+
 /**
  * A one-line label for the sibling that owns a change: `modify(<task>)`, falling
  * back to the call id when the task is unknown.

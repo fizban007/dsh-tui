@@ -1,17 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { makeWorkspace } from './support/workspaces.mjs';
-import { ancestorObstruction } from '../src/workspaces.js';
+import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js';
 
 /**
- * F01, F07, F08 and F09 of the v0.5.3 review: a nested write (`f/child`) must not convert an
- * existing file `f` into a directory; a text edit must not rewrite non-UTF-8 bytes it was
- * never asked to touch; a permission change made in the overlay must survive later writes;
- * and a missing or non-string argument must be refused at runtime instead of truncating a
- * file or inserting the literal `undefined`.
+ * F01, F07, F08, F09 of the v0.5.3 review, H07 of the re-audit and M07/M08 of the second one:
+ * a nested write (`f/child`) must not convert an existing file `f` into a directory — nor
+ * delete one that appeared after the write; a text edit must not rewrite non-UTF-8 bytes it
+ * was never asked to touch; a permission change made in the overlay must survive later
+ * writes; a missing or non-string argument must be refused at runtime instead of truncating a
+ * file or inserting the literal `undefined`; a path the worker removed (`rm f`) must still be
+ * writable, with a recreated directory hiding the deleted lower tree again; and the merged
+ * read view must keep an opaque ancestor opaque at every depth beneath it.
  */
 
 /** A canonical repository directory, removed by the caller. */
@@ -261,6 +265,225 @@ test('a chmod made in the overlay survives later writes and edits of the same pa
     assert.equal((await fs.lstat(path.join(repo, 'run.sh'))).mode & 0o777, 0o755);
     assert.equal(await fs.readFile(path.join(repo, 'run.sh'), 'utf8'), 'echo rewritten\n');
     assert.equal(await fs.readFile(path.join(repo, 'tool.sh'), 'utf8'), 'echo TOOL\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply keeps a repository file saved where the overlay staged a directory (H07)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'keep.txt': 'keep\n' });
+    const workspace = makeWorkspace(repo);
+    // The worker stages `f/child` while the repository has no `f`.
+    const wrote = await workspace.write('f/child', 'the worker bytes\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.deepEqual([...workspace.ancestorSnapshots], [['f', 'absent']]);
+
+    // The user saves a regular file `f` before the batch applies.
+    const userBytes = 'saved by the user\n';
+    await fs.writeFile(path.join(repo, 'f'), userBytes);
+
+    const applied = await workspace.applyToRepo();
+    // The repository's file survived untouched, and no directory replaced it.
+    const stat = await fs.lstat(path.join(repo, 'f'));
+    assert.equal(stat.isFile(), true, 'f must still be a regular file');
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), userBytes);
+    // The change is reported as a structural conflict naming both sides…
+    assert.equal(applied.conflicts.length, 1, JSON.stringify(applied.conflicts));
+    const conflict = applied.conflicts[0];
+    assert.equal(conflict.rel, 'f/child');
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry f is a regular file now but was absent when this worker wrote f\/child; kept the repository's entry and preserved this change as f~child\.conflict/);
+    assert.deepEqual(conflict.candidates, ['f~child.conflict']);
+    // …the worker's bytes are preserved at a candidate that needed no directory under `f`…
+    assert.equal(await fs.readFile(path.join(repo, 'f~child.conflict'), 'utf8'), 'the worker bytes\n');
+    // …and `f/child` never landed: the change set reports the candidate instead.
+    assert.equal(await exists(path.join(repo, 'f', 'child')), false);
+    assert.ok(!applied.modified_paths.includes('f/child'), JSON.stringify(applied.modified_paths));
+    assert.deepEqual(applied.modified_paths, ['f~child.conflict']);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply still replaces an ancestor whose type did not change since the write (H07 control)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { f: 'a file the worker removes\n' });
+    const workspace = makeWorkspace(repo);
+    // The worker removed `f` and staged a directory there: the repository still shows the
+    // regular file it saw at write time, so replacing it is what the worker asked for.
+    await fs.writeFile(path.join(repo, 'f'), 'a file the worker removes\n');
+    await fs.mkdir(path.join(workspace.upper, 'f'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, 'f', 'child'), 'staged\n');
+    workspace.ancestorSnapshots.set('f', 'file');
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'child'), 'utf8'), 'staged\n');
+    assert.ok(applied.modified_paths.includes('f/child'), JSON.stringify(applied.modified_paths));
+
+    // A directory that appeared in the repository where the overlay staged one is no loss
+    // either: the change lands inside it.
+    const second = makeWorkspace(repo);
+    const wrote = await second.write('d/inner.txt', 'inner\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'd', 'user.txt'), 'user\n');
+    const secondApplied = await second.applyToRepo();
+    assert.deepEqual(secondApplied.conflicts, []);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'inner.txt'), 'utf8'), 'inner\n');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'user.txt'), 'utf8'), 'user\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a file removed in the overlay can be written again (M07)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { f: 'the file bytes\n', 'gone/child.txt': 'child\n' });
+    const workspace = makeWorkspace(repo);
+
+    // `rm f` leaves a whiteout exactly where the write has to create the file: writing
+    // straight into the upper layer failed with EACCES and the deletion still applied.
+    await fs.writeFile(path.join(workspace.upper, '.wh.f'), '');
+    assert.equal((await workspace.read('f')).isError, true);
+    const recreated = await workspace.write('f', 'recreated\n');
+    assert.equal(recreated.isError, false, recreated.content);
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'f'), 'utf8'), 'recreated\n');
+    assert.equal(await exists(path.join(workspace.upper, '.wh.f')), false, 'the whiteout marker is gone');
+    assert.match((await workspace.read('f')).content, /L1: recreated/);
+
+    // The same whiteout stands where a directory has to go for a nested write (`mkdir` hit
+    // EEXIST): the marker is cleared and the file lands beneath the recreated directory.
+    await fs.writeFile(path.join(workspace.upper, '.wh.gone'), '');
+    const nested = await workspace.write('gone/new.txt', 'nested\n');
+    assert.equal(nested.isError, false, nested.content);
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'gone', 'new.txt'), 'utf8'), 'nested\n');
+    assert.match((await workspace.read('gone/new.txt')).content, /L1: nested/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an overlayfs char-device whiteout is cleared the same way (M07)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { f: 'the file bytes\n', 'gone/child.txt': 'child\n' });
+    const workspace = makeWorkspace(repo);
+    // A real overlayfs records a removal as a 0/0 character device (needs mknod privileges).
+    try {
+      execFileSync('mknod', [path.join(workspace.upper, 'f'), 'c', '0', '0'], { stdio: 'ignore' });
+      execFileSync('mknod', [path.join(workspace.upper, 'gone'), 'c', '0', '0'], { stdio: 'ignore' });
+    } catch {
+      return;
+    }
+    assert.equal((await workspace.read('f')).isError, true);
+    const recreated = await workspace.write('f', 'recreated\n');
+    assert.equal(recreated.isError, false, recreated.content);
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'f'), 'utf8'), 'recreated\n');
+    assert.match((await workspace.read('f')).content, /L1: recreated/);
+
+    const nested = await workspace.write('gone/new.txt', 'nested\n');
+    assert.equal(nested.isError, false, nested.content);
+    assert.match((await workspace.read('gone/new.txt')).content, /L1: nested/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a directory recreated after `rm -rf` hides the deleted lower tree again (M07, M08)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'd/keep.txt': 'keep\n', 'd/sub/old.txt': 'old\n' });
+    const workspace = makeWorkspace(repo);
+
+    // `rm -rf d` leaves a whiteout for the whole directory; the worker then writes `d/fresh.txt`.
+    await fs.writeFile(path.join(workspace.upper, '.wh.d'), '');
+    const fresh = await workspace.write('d/fresh.txt', 'fresh\n');
+    assert.equal(fresh.isError, false, fresh.content);
+
+    // The recreated directory is opaque, so the lower tree the whiteout hid stays hidden: the
+    // deleted entries are neither readable nor edited back into existence…
+    assert.equal((await workspace.read('d/keep.txt')).isError, true);
+    assert.equal((await workspace.read('d/sub/old.txt')).isError, true);
+    assert.equal(await resolveEffectiveEntry(workspace, 'd/sub/old.txt'), undefined);
+    assert.equal((await workspace.edit('d/sub/old.txt', 'old', 'OLD')).isError, true);
+    assert.match((await workspace.read('d/fresh.txt')).content, /L1: fresh/);
+
+    // …and the change set names the hidden entries as deletions beside the new file.
+    const changes = await workspace.changedFiles();
+    assert.deepEqual(
+      changes.map(change => `${change.kind}:${change.rel}`).sort(),
+      ['created:d/fresh.txt', 'deleted:d/keep.txt', 'deleted:d/sub'],
+    );
+
+    // Applying removes the deleted subtree and lands the recreated file.
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal(await exists(path.join(repo, 'd', 'keep.txt')), false);
+    assert.equal(await exists(path.join(repo, 'd', 'sub')), false);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'fresh.txt'), 'utf8'), 'fresh\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a failed recreation puts the deletion marker back (M07)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'd/keep.txt': 'keep\n' });
+    const workspace = makeWorkspace(repo);
+    await fs.writeFile(path.join(workspace.upper, '.wh.d'), '');
+
+    // The write fails after the whiteout was cleared (a name no filesystem accepts): the
+    // whiteout goes back, the directory it created is gone, and the path stays deleted.
+    const failed = await workspace.write(`d/${'x'.repeat(300)}`, 'too long\n');
+    assert.equal(failed.isError, true);
+    assert.equal(await exists(path.join(workspace.upper, 'd')), false, 'nothing of the new directory remains');
+    assert.equal(await exists(path.join(workspace.upper, '.wh.d')), true, 'the whiteout is back where it was');
+    assert.equal((await workspace.read('d/keep.txt')).isError, true, 'the path is still deleted');
+    // The change set still names the deletion the worker asked for, and nothing else.
+    assert.deepEqual(await workspace.changedFiles(), [{ rel: 'd', kind: 'deleted' }]);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('the merged read view keeps an opaque ancestor opaque at every depth (M08)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'd/sub/old.txt': 'old needle\n', 'd/top.txt': 'top\n' });
+    const workspace = makeWorkspace(repo);
+    // `rm -rf d && mkdir -p d/sub && touch d/sub/new.txt`: the opacity lives on `d`, while
+    // `d/sub` is an ordinary upper directory whose lower copy still holds `old.txt`.
+    await fs.mkdir(path.join(workspace.upper, 'd', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, 'd', '.wh..wh..opq'), '');
+    await fs.writeFile(path.join(workspace.upper, 'd', 'sub', 'new.txt'), 'new needle\n');
+
+    // Every reader agrees the deleted file is gone…
+    assert.equal(await resolveEffectiveEntry(workspace, 'd/sub/old.txt'), undefined);
+    const read = await workspace.read('d/sub/old.txt');
+    assert.equal(read.isError, true);
+    assert.equal(read.content, 'Error: Read d/sub/old.txt: file not found: d/sub/old.txt');
+    assert.match((await workspace.read('d/sub/new.txt')).content, /L1: new needle/);
+
+    // …an edit cannot resurrect it…
+    const edited = await workspace.edit('d/sub/old.txt', 'old', 'OLD');
+    assert.equal(edited.isError, true);
+
+    // …and a grep of the repository root or of the recreated directory finds only the new file.
+    const fromRoot = await workspace.grep({ pattern: 'needle' });
+    assert.equal(fromRoot.isError, false, fromRoot.content);
+    assert.match(fromRoot.content, /d\/sub\/new\.txt:1:new needle/);
+    assert.doesNotMatch(fromRoot.content, /old\.txt/);
+    const fromSub = await workspace.grep({ pattern: 'needle', path: 'd/sub' });
+    assert.equal(fromSub.isError, false, fromSub.content);
+    assert.match(fromSub.content, /new needle/);
+    assert.doesNotMatch(fromSub.content, /old\.txt/);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

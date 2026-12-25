@@ -24,9 +24,17 @@
 export const MODIFY_BATCH_DEADLINE_MS = 30_000;
 
 /**
+ * The pre-batch state a parallel batch hands its apply/merge: each changed path's file bytes
+ * and permission bits, plus the entry kind of every ancestor of a changed path (re-audit
+ * H07). Captured before the batch's first sibling lands and reused by every later flush of
+ * the same key.
+ * @typedef {{ bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined>, ancestors: Map<string, string> }} BaseSnapshot
+ */
+
+/**
  * @param {object} options
- * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: { bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined> } }) => Promise<any>} options.apply apply one accepted worktree (capturing `meta.baseSnapshot` before it writes)
- * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: { bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined> } }) => Promise<any>} options.merge 3-way merge several
+ * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: BaseSnapshot, landed?: Map<string, any> }) => Promise<any>} options.apply apply one accepted worktree (capturing `meta.baseSnapshot` before it writes)
+ * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: BaseSnapshot, landed?: Map<string, any> }) => Promise<any>} options.merge 3-way merge several (`meta.landed` = what earlier settlements of the same key already landed)
  * @param {(applied: any, context: any) => void} [options.onApplied] notified once per batch
  * @param {(outcome: { applied?: any, error?: any, missing: number }, context: any) => void} [options.onLateSettled]
  *   called when a batch settles with no awaiting caller (deadline, turn end, session
@@ -37,11 +45,13 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
 export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = /** @type {any} */ ({})) {
   const batches = new Map();
   /**
-   * Keys whose batch already settled, each with the call ids it counted and how
-   * many siblings it expected: a sibling that reports again is ignored, and a
+   * Keys whose batch already settled, each with the call ids it counted, how
+   * many siblings it expected, the pre-batch base it captured and the paths its
+   * settlements landed: a sibling that reports again is ignored, and a
    * straggler that never joined is merged (never applied raw) when its batch was
    * a parallel one — so it cannot bypass the 3-way merge and clobber the files
-   * and `.git/` of the siblings that already landed.
+   * and `.git/` of the siblings that already landed, or replace a landed file with
+   * a directory (or the reverse) unseen (re-audit H08).
    */
   const settled = new Map();
   /**
@@ -53,18 +63,40 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    */
   const inflight = new Map();
 
+  /**
+   * Add the paths a settlement landed to the key's record, with the owner they belong to.
+   *
+   * A sibling that reports after the batch flushed settles alone, and its merge only sees
+   * its own changes: without this record of what the earlier settlement already put in the
+   * repository, a late sibling writing `f/child` over a landed file `f` (or `f` over a
+   * landed `f/child`) replaced it with no structural conflict at all (re-audit H08).
+   * @param {Map<string, any>} landed
+   * @param {any} applied
+   * @param {any} owner
+   */
+  const recordLanded = (landed, applied, owner) => {
+    if (!(landed instanceof Map)) return;
+    const paths = Array.isArray(applied?.modified_paths) ? applied.modified_paths : [];
+    for (const rel of paths) {
+      if (typeof rel === 'string' && rel.length > 0) landed.set(rel, owner);
+    }
+  };
+
   /** Apply one accepted worktree or merge several; `undefined` when none was accepted. */
-  const settle = async (workspaces, context, lastJoiner, batch, forceMerge = false, baseSnapshot = undefined) => {
+  const settle = async (workspaces, context, lastJoiner, batch, forceMerge = false, baseSnapshot = undefined, landed = undefined) => {
     if (workspaces.length === 0) return undefined;
     // `meta` tells the apply/merge who owns which worktree and which owner is
     // awaiting this result: only that sibling reports its own conflicts in its
     // tool result, everything else goes to the notice channel. `baseSnapshot` is
     // the pre-batch bytes/modes of a parallel batch, so a merge that runs after an
-    // earlier sibling landed still knows the state everyone started from.
+    // earlier sibling landed still knows the state everyone started from. `landed`
+    // (`Map<rel, owner>`) is what earlier settlements of this key already landed, so a
+    // late sibling's merge can see the entries its paths would replace (re-audit H08).
     const meta = {
       owners: batch.owners,
       lastJoiner,
       ...(baseSnapshot === undefined ? {} : { baseSnapshot }),
+      ...(landed instanceof Map && landed.size > 0 ? { landed } : {}),
     };
     const applied = forceMerge || workspaces.length !== 1
       ? await merge(workspaces, context, meta)
@@ -109,16 +141,24 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     // so far, and the expected count of the parallel batch it arrived late for.
     const counted = settled.get(key);
     const expectedCount = Math.max(counted?.expected ?? 1, batch.expected);
-    // A parallel batch (or a straggler of one) needs the pre-batch bytes and modes:
-    // its first flush may land only one sibling, after which the live repository no
-    // longer holds the state the remaining sibling edited from. The snapshot is
-    // created once and reused by every later flush of this key.
+    // A parallel batch (or a straggler of one) needs the pre-batch bytes, modes and ancestor
+    // entry kinds: its first flush may land only one sibling, after which the live
+    // repository no longer holds the state the remaining sibling edited from. The snapshot
+    // is created once and reused by every later flush of this key.
     const baseSnapshot = counted?.baseSnapshot
-      ?? (expectedCount > 1 || batch.forceMerge === true ? { bytes: new Map(), modes: new Map() } : undefined);
+      ?? (expectedCount > 1 || batch.forceMerge === true
+        ? { bytes: new Map(), modes: new Map(), ancestors: new Map() }
+        : undefined);
+    // What earlier settlements of this key already landed (`Map<rel, owner>`): a late
+    // sibling's merge checks its proposed paths against these, so it cannot replace a
+    // landed file with a directory, or a landed subtree with a file (re-audit H08). The
+    // record is shared across every settlement of the key, exactly like `baseSnapshot`.
+    const landed = counted?.landed instanceof Map ? counted.landed : new Map();
     settled.set(key, {
       joined: counted === undefined ? batch.joined : new Set([...counted.joined, ...batch.joined]),
       expected: expectedCount,
       ...(baseSnapshot === undefined ? {} : { baseSnapshot }),
+      landed,
     });
     // Bounded memory: a long session settles many keys.
     if (settled.size > 256) settled.delete(settled.keys().next().value);
@@ -127,7 +167,13 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     const settleThisBatch = async () => {
       const { workspaces, context } = batch;
       try {
-        return await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot);
+        const applied = await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot, landed);
+        // Record what this settlement landed before the next settlement for the key
+        // starts (the chain runs them one after another), so the record is complete when a
+        // late sibling merges against it (re-audit H08).
+        const fallbackOwner = batch.owners.size === 1 ? [...batch.owners.values()][0] : undefined;
+        recordLanded(landed, applied, lastJoiner ?? fallbackOwner);
+        return applied;
       } finally {
         // The batch owns every worktree handed to it (a worker that returned early
         // must not dispose its upper layer before the merge reads it): release them

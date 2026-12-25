@@ -572,7 +572,17 @@ test('compaction schema and handoff formatting follow flare-code', () => {
   assert.deepEqual(schema.properties.touched_files.items.properties.path.enum, ['src/a.ts', 'src/b.ts']);
   const prompt = buildCompactionPrompt(JSON.stringify(schema));
   assert.match(prompt, /\[OUTPUT FORMAT\]/);
-  const handoff = formatCompactionHandoff(JSON.stringify({
+  const grounded = formatCompactionHandoff(JSON.stringify({
+    goal: 'ship feature',
+    completed_edits: ['edited a'],
+    open_issues: ['test it'],
+    touched_files: [{ path: 'src/a.ts', note: 'grounded' }],
+  }), new Set(['src/a.ts']));
+  assert.match(grounded, /Goal: ship feature/);
+  assert.match(grounded, /src\/a\.ts: grounded/);
+  // A citation the session never touched is a schema violation (the schema's `enum`), so
+  // the answer is not a handoff at all and its raw text is kept instead (re-audit H12).
+  const hallucinated = formatCompactionHandoff(JSON.stringify({
     goal: 'ship feature',
     completed_edits: ['edited a'],
     open_issues: ['test it'],
@@ -581,9 +591,7 @@ test('compaction schema and handoff formatting follow flare-code', () => {
       { path: 'fake.ts', note: 'hallucinated' },
     ],
   }), new Set(['src/a.ts']));
-  assert.match(handoff, /Goal: ship feature/);
-  assert.match(handoff, /src\/a\.ts: grounded/);
-  assert.doesNotMatch(handoff, /fake\.ts/);
+  assert.match(hallucinated, /^Compacted session context:\n\{/);
   assert.match(formatCompactionHandoff('plain text', new Set()), /Compacted session context:\nplain text/);
 });
 
@@ -1081,7 +1089,8 @@ test('/btw on a non-Flare resumed session forwards derived history and closes tr
   });
   assert.match(result.output, /resumed side answer/);
   assert.equal(roots.length, 1);
-  assert.equal(roots[0].messages, history);
+  // The transcript already ends at the assistant message, so the root keeps all of it.
+  assert.deepEqual(roots[0].messages, history);
   // The trailing unclosed tool call is closed with the /btw side-question placeholder before the question.
   const first = starts[0];
   assert.equal(first.parent_continuation_id, 'root-resumed');
@@ -1098,7 +1107,7 @@ test('/btw on a non-Flare resumed session forwards derived history and closes tr
  * A flare service whose `sessionTurn` answers every round with a `finish` tool call, and
  * that records the StartTurn payload it was handed, plus the roots it minted and retired.
  */
-function btwHarness({ turns }) {
+function btwHarness({ turns, adapter: adapterExtras = {} }) {
   const starts = [];
   const roots = [];
   const retired = [];
@@ -1132,9 +1141,37 @@ function btwHarness({ turns }) {
         return `root-${roots.length}`;
       },
       retireContinuation(id) { retired.push(id); },
+      ...adapterExtras,
     },
   };
   return { service, starts, roots, retired };
+}
+
+/**
+ * A real `FlareAdapter` whose message mapping reads images through a stub attachments
+ * service, so a `/btw` test can exercise the vision-aware mapping the trunk itself uses.
+ */
+function visionAdapter() {
+  const attachments = {
+    async readImage(attachment) {
+      return { ref: { mediaType: attachment.mediaType }, data: Buffer.from('PNGDATA') };
+    },
+  };
+  const adapter = new FlareAdapter(
+    { get: name => (name === 'attachments' ? attachments : undefined) },
+    {
+      provider: 'flare',
+      baseURL: 'http://127.0.0.1:8001',
+      apiKeyEnv: 'FLARE_API_KEY',
+      timeoutMs: 120000,
+      catalog: 'flare',
+    },
+  );
+  return {
+    mapMessages: adapter.mapMessages.bind(adapter),
+    dataUrl: `data:image/png;base64,${Buffer.from('PNGDATA').toString('base64')}`,
+    close: () => adapter.close(),
+  };
 }
 
 /** Apply the Flare agent plugin over `service` for a session whose derived history is fixed. */
@@ -1256,19 +1293,137 @@ test('/btw rebuilds once on a missing parent continuation and answers from the n
     agent, question: 'what is in bar.ts?', callId: 'btw-rebuild', signal: new AbortController().signal,
   });
   assert.match(result.output, /rebuilt side answer/);
-  // One root minted from the trunk prompt plus the whole history; the fork retried on it.
+  // One root minted from the trunk prompt through the last assistant message; the fork
+  // retried on it, and what the transcript wrote after that message still trails it.
   assert.equal(roots.length, 1);
   assert.match(roots[0].systemText, /TRUNK PROMPT/);
-  assert.equal(roots[0].messages, history);
+  assert.deepEqual(roots[0].messages, history.slice(0, 2));
   assert.equal(starts.length, 2);
   assert.equal(starts[0].parent_continuation_id, 'trunk-cont');
   assert.equal(starts[1].parent_continuation_id, 'root-1');
-  // The root embeds the history, so its delta is just the side question.
-  assert.equal(starts[1].delta_messages.length, 1);
-  assert.match(starts[1].delta_messages[0].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  // The root ends at the assistant answer, so its delta replays the trunk's trailing user
+  // message and then the side question (re-audit M09).
+  assert.equal(starts[1].delta_messages.length, 2);
+  assert.equal(starts[1].delta_messages[0].role, 'ROLE_USER');
+  assert.equal(starts[1].delta_messages[0].parts[0].text, 'and bar.ts?');
+  assert.match(starts[1].delta_messages[1].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
   // The minted root belonged to this run alone and is retired when it ends.
   assert.deepEqual(retired, ['root-1']);
   await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw rebuild keeps every outstanding tool result and the trailing user text (M09)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-rebuild-calls-'));
+  const { service, starts, roots } = btwHarness({
+    turns: (start, count) => (count === 1
+      ? { error: { code: 'not_found', message: 'no such continuation: trunk-cont' } }
+      : { summary: 'rebuilt with both calls' }),
+  });
+  // Two main-thread calls, only the first answered when the user typed again: the rebuilt
+  // root ends at the assistant message, so the retry delta has to carry the recorded result
+  // for `scout`, a stand-in for the still-missing `audit`, the user's text, then the question.
+  const history = [
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool-call', id: 'call-a', name: 'scout', arguments: '{"question":"a"}' },
+        { type: 'tool-call', id: 'call-b', name: 'audit', arguments: '{"question":"b"}' },
+      ],
+      source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+    },
+    { role: 'tool', toolCallId: 'call-a', content: [{ type: 'text', text: 'scout answer' }] },
+    { role: 'user', content: [{ type: 'text', text: 'never mind, check bar.ts' }] },
+  ];
+  const { agent } = btwAgent(service, repo, history);
+  const result = await service.runBtw({
+    agent, question: 'what is in bar.ts?', callId: 'btw-rebuild-calls', signal: new AbortController().signal,
+  });
+  assert.match(result.output, /rebuilt with both calls/);
+  // The root stops at the assistant message that declared both calls.
+  assert.equal(roots.length, 1);
+  assert.deepEqual(roots[0].messages, history.slice(0, 1));
+  const delta = starts[1].delta_messages;
+  assert.equal(starts[1].parent_continuation_id, 'root-1');
+  assert.equal(delta.length, 4);
+  assert.deepEqual(
+    {
+      id: delta[0].parts[0].tool_result.id,
+      name: delta[0].parts[0].tool_result.name,
+      content: delta[0].parts[0].tool_result.content,
+    },
+    { id: 'call-a', name: 'scout', content: 'scout answer' },
+  );
+  assert.equal(delta[1].role, 'ROLE_TOOL');
+  assert.equal(delta[1].parts[0].tool_result.id, 'call-b');
+  assert.equal(delta[1].parts[0].tool_result.name, 'audit');
+  assert.match(delta[1].parts[0].tool_result.content, /SIDE QUESTION \(\/btw\)/);
+  assert.equal(delta[2].role, 'ROLE_USER');
+  assert.equal(delta[2].parts[0].text, 'never mind, check bar.ts');
+  assert.match(delta[3].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw replays trailing images through the adapter mapping instead of a placeholder (M10)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-vision-'));
+  const vision = visionAdapter();
+  try {
+    const { service, starts } = btwHarness({
+      turns: {},
+      adapter: { mapMessages: vision.mapMessages },
+    });
+    // A vision-capable server, and a screenshot in both the trailing scout result and the
+    // user's next message: the fork's delta has to carry the real image parts, not `[image]`.
+    service.adapter.capabilities = async () => ({
+      strict_tools: true, speculative_grammar_delivery: true, supports_vision: true, allow_logprobs: true, max_model_len: 100000,
+    });
+    const attachment = (id) => ({ attachmentId: id, mediaType: 'image/png', width: 2, height: 2 });
+    const history = [
+      { role: 'user', content: [{ type: 'text', text: 'look at this' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call-a', name: 'scout', arguments: '{"question":"a"}' }],
+        source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call-a',
+        content: [
+          { type: 'text', text: 'found a screenshot' },
+          { type: 'image', attachment: attachment('att-tool') },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'what is wrong in this picture?' },
+          { type: 'image', attachment: attachment('att-user') },
+        ],
+      },
+    ];
+    const { agent } = btwAgent(service, repo, history);
+    const result = await service.runBtw({
+      agent, question: 'describe the image', callId: 'btw-vision', signal: new AbortController().signal,
+    });
+    assert.match(result.output, /side answer/);
+    const delta = starts[0].delta_messages;
+    assert.equal(delta.length, 3);
+    // The trailing tool result keeps its real name and gains the image part.
+    const toolResult = delta[0].parts[0].tool_result;
+    assert.equal(toolResult.name, 'scout');
+    assert.equal(toolResult.content, 'found a screenshot');
+    assert.deepEqual(toolResult.image_urls, [vision.dataUrl]);
+    // The trailing user message carries the image as an `image_url` part beside its text.
+    assert.equal(delta[1].role, 'ROLE_USER');
+    assert.deepEqual(delta[1].parts, [
+      { text: 'what is wrong in this picture?' },
+      { image_url: vision.dataUrl },
+    ]);
+    assert.match(delta[2].parts[0].text, /describe the image/);
+    assert.equal(JSON.stringify(delta).includes('[image]'), false, 'no text placeholder stands in for the images');
+  } finally {
+    vision.close();
+    await fs.rm(repo, { recursive: true, force: true });
+  }
 });
 
 test('/btw rebuilds only once when the minted root is also missing (F15)', async () => {

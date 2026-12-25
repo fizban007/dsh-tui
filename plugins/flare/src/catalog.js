@@ -430,18 +430,32 @@ export function buildCompactionPrompt(schemaJson) {
   return `Summarize our session so far so a fresh continuation can resume without losing work.\n\n[OUTPUT FORMAT] Respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n${schemaJson}`;
 }
 
+/** Whether `value` is a string with something in it other than whitespace. */
+function nonBlankString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 /**
  * One compaction answer parsed against the required handoff schema.
  *
  * Returns the parsed object only when `raw` (optionally inside a Markdown fence) is a JSON
- * value carrying every required field with its declared type: `goal` (string),
- * `completed_edits` and `open_issues` (arrays) and `touched_files` (array). `undefined`
- * otherwise — an unparseable or schema-violating answer is not a summary.
+ * value that actually carries a usable handoff (review F13, re-audit H12):
+ * - every required field is present with its declared type — `goal` (string),
+ *   `completed_edits` / `open_issues` / `touched_files` (arrays);
+ * - `goal` is not blank, and every `completed_edits` / `open_issues` item is a non-blank
+ *   string — a blank goal with empty lists used to be accepted and persisted as
+ *   `Compacted session context:\nGoal: \n` over thousands of tokens of live history;
+ * - every `touched_files` item is an object with a non-empty `path` and a non-blank `note`,
+ *   and — when `allowedPaths` is given — a `path` the session actually touched (the schema's
+ *   `enum`): a hallucinated citation is a schema violation, not something to print.
+ *
+ * `undefined` otherwise: an unparseable or schema-violating answer is not a summary.
  *
  * @param {unknown} raw
- * @returns {{ goal: string, completed_edits: unknown[], open_issues: unknown[], touched_files: any[] } | undefined}
+ * @param {Iterable<string>} [allowedPaths] the paths the session touched, when the caller has them
+ * @returns {{ goal: string, completed_edits: string[], open_issues: string[], touched_files: Array<{ path: string, note: string }> } | undefined}
  */
-export function parseCompactionPayload(raw) {
+export function parseCompactionPayload(raw, allowedPaths = undefined) {
   const trimmed = String(raw ?? '').trim();
   let candidate = trimmed;
   if (candidate.startsWith('```json')) candidate = candidate.slice(7);
@@ -454,12 +468,23 @@ export function parseCompactionPayload(raw) {
   } catch {
     return undefined;
   }
-  if (parsed === null || typeof parsed !== 'object'
-    || typeof parsed.goal !== 'string'
-    || !Array.isArray(parsed.completed_edits)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  if (!nonBlankString(parsed.goal)) return undefined;
+  if (!Array.isArray(parsed.completed_edits)
     || !Array.isArray(parsed.open_issues)
     || !Array.isArray(parsed.touched_files)) {
     return undefined;
+  }
+  for (const item of [...parsed.completed_edits, ...parsed.open_issues]) {
+    if (!nonBlankString(item)) return undefined;
+  }
+  const permitted = allowedPaths === undefined
+    ? undefined
+    : (allowedPaths instanceof Set ? allowedPaths : new Set(allowedPaths));
+  for (const item of parsed.touched_files) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined;
+    if (!nonBlankString(item.path) || !nonBlankString(item.note)) return undefined;
+    if (permitted !== undefined && !permitted.has(item.path)) return undefined;
   }
   return parsed;
 }
@@ -467,23 +492,21 @@ export function parseCompactionPayload(raw) {
 /** Parse the schema-constrained compaction answer and format flare-code's handoff prompt. */
 export function formatCompactionHandoff(raw, touchedFiles = new Set()) {
   const trimmed = String(raw ?? '').trim();
-  const parsed = parseCompactionPayload(raw);
+  const parsed = parseCompactionPayload(raw, touchedFiles);
   if (parsed === undefined) return `Compacted session context:\n${trimmed}`;
-  const touched = parsed.touched_files.filter(item => item !== null && typeof item === 'object'
-    && typeof item.path === 'string' && touchedFiles.has(item.path));
   let out = 'Compacted session context:\n';
   out += `Goal: ${parsed.goal.trim()}\n`;
   if (parsed.completed_edits.length > 0) {
     out += 'Completed edits:\n';
-    for (const item of parsed.completed_edits) out += `- ${String(item).trim()}\n`;
+    for (const item of parsed.completed_edits) out += `- ${item.trim()}\n`;
   }
   if (parsed.open_issues.length > 0) {
     out += 'Open issues:\n';
-    for (const item of parsed.open_issues) out += `- ${String(item).trim()}\n`;
+    for (const item of parsed.open_issues) out += `- ${item.trim()}\n`;
   }
-  if (touched.length > 0) {
+  if (parsed.touched_files.length > 0) {
     out += 'Touched files:\n';
-    for (const item of touched) out += `- ${item.path}: ${String(item.note ?? '').trim()}\n`;
+    for (const item of parsed.touched_files) out += `- ${item.path}: ${item.note.trim()}\n`;
   }
   return out;
 }

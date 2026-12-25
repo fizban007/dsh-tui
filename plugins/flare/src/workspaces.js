@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
+import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
@@ -864,21 +865,52 @@ function entryKindOf(stat) {
 }
 
 /**
- * The directory entries the overlay's live view shows for `relative`: the repository's
- * entries with the upper layer's creations/modifications shadowing them, minus whiteouts
- * (char devices and `.wh.<name>` markers), minus the whole lower layer under an opaque
- * upper directory. Symlinks are reported as `symlink` so a walk never follows one.
+ * The kind of entry a path names right now: {@link entryKindOf}'s vocabulary plus `absent`
+ * for a path that does not exist. What ancestor snapshots record and revalidate (re-audit
+ * H07).
+ * @param {string} target
+ * @returns {Promise<'absent' | 'dir' | 'file' | 'symlink' | 'other'>}
+ */
+async function entryKindAt(target) {
+  const stat = await lstatOrUndefined(target);
+  return stat === undefined ? 'absent' : entryKindOf(stat);
+}
+
+/** How an entry kind reads in a conflict reason. */
+const ENTRY_KIND_LABEL = {
+  absent: 'absent',
+  dir: 'a directory',
+  file: 'a regular file',
+  symlink: 'a symlink',
+  other: 'a special file',
+};
+
+/**
+ * The directory entries the overlay's live view shows for `relative`, and whether the
+ * directory is opaque — the upper layer shows no lower entry beneath it.
+ *
+ * The entries are the repository's with the upper layer's creations/modifications shadowing
+ * them, minus whiteouts (char devices and `.wh.<name>` markers), minus the whole lower
+ * layer under an opaque upper directory. Symlinks are reported as `symlink` so a walk never
+ * follows one.
+ *
+ * `inheritedOpaque` carries an opaque ancestor down the walk: once an upper directory is
+ * opaque, no lower entry beneath it is visible at *any* depth, so a nested ordinary upper
+ * directory (`rm -rf d && mkdir -p d/sub && touch d/sub/new`) must not merge the lower
+ * `d/sub` back in — `read('d/sub/old')` used to return a file the shell and the change set
+ * both reported deleted (re-audit M08).
  *
  * @param {{ repoRoot: string, upper: string }} workspace workspace or `{ repoRoot, upper }` pair
  * @param {string} relative repository-relative directory ('' for the repository root)
- * @returns {Promise<Map<string, { kind: string, absolute: string }>>}
+ * @param {boolean} [inheritedOpaque] an ancestor in the upper layer is opaque
+ * @returns {Promise<{ entries: Map<string, { kind: string, absolute: string }>, opaque: boolean }>}
  */
-async function readEffectiveDirectory(workspace, relative) {
+async function readEffectiveDirectoryView(workspace, relative, inheritedOpaque = false) {
   const entries = new Map();
   const lowerDir = relative.length === 0 ? workspace.repoRoot : path.join(workspace.repoRoot, relative);
   const upperDir = relative.length === 0 ? workspace.upper : path.join(workspace.upper, relative);
   const deleted = new Set();
-  let opaque = false;
+  let opaque = inheritedOpaque;
   const upperStat = await lstatOrUndefined(upperDir);
   if (upperStat?.isDirectory() === true) {
     const names = await fsp.readdir(upperDir).catch(() => []);
@@ -913,19 +945,20 @@ async function readEffectiveDirectory(workspace, relative) {
       entries.set(name, { kind: entryKindOf(stat), absolute: lowerPath });
     }
   }
-  return entries;
+  return { entries, opaque };
 }
 
 /**
  * The overlay's live view of one repository-relative path — the single merged-view
  * resolver every reader goes through (`read`, `grep`, image pins, `view_image`).
  *
- * Each segment is looked up in {@link readEffectiveDirectory}, so an upper entry shadows
- * the repository's copy, a char-device whiteout or a `.wh.<name>` marker deletes the lower
- * entry (even a whole directory the overlay recreated empty, which marks itself opaque), and
- * an opaque upper directory drops every lower entry beneath it. A non-final segment that is
- * not a directory in the merged view ends the walk: an upper file or symlink named `X`
- * shadows the repository's `X/`, so nothing exists beneath it.
+ * Each segment is looked up in {@link readEffectiveDirectoryView}, so an upper entry
+ * shadows the repository's copy, a char-device whiteout or a `.wh.<name>` marker deletes the
+ * lower entry (even a whole directory the overlay recreated empty, which marks itself
+ * opaque), and an opaque upper directory drops every lower entry beneath it — at every
+ * depth, however deep the upper copy reaches (re-audit M08). A non-final segment that is not
+ * a directory in the merged view ends the walk: an upper file or symlink named `X` shadows
+ * the repository's `X/`, so nothing exists beneath it.
  *
  * Symlinks are reported as `kind: 'symlink'` and never followed here — callers canonicalize
  * the path first, so a link that leaves the repository was already refused or authorized.
@@ -941,10 +974,13 @@ export async function resolveEffectiveEntry(workspace, relative) {
   const segments = trimmed.split('/').filter(segment => segment.length > 0);
   let walked = '';
   let entry = { kind: 'dir', absolute: workspace.repoRoot };
+  /** Whether an ancestor of this level is opaque: no lower entry is visible any more. */
+  let opaque = false;
   for (let index = 0; index < segments.length; index += 1) {
     const segment = segments[index] ?? '';
-    const entries = await readEffectiveDirectory(workspace, walked);
-    const found = entries.get(segment);
+    const view = await readEffectiveDirectoryView(workspace, walked, opaque);
+    opaque = view.opaque;
+    const found = view.entries.get(segment);
     if (found === undefined) return undefined;
     if (index < segments.length - 1 && found.kind !== 'dir') return undefined;
     entry = found;
@@ -981,16 +1017,44 @@ export async function ancestorObstruction(workspace, relative) {
   const segments = trimmed.split('/').filter(segment => segment.length > 0);
   if (segments.length <= 1) return undefined;
   let walked = '';
+  /** Whether an ancestor of this level is opaque: no lower entry is visible any more. */
+  let opaque = false;
   for (let index = 0; index < segments.length - 1; index += 1) {
     const segment = segments[index] ?? '';
-    const entries = await readEffectiveDirectory(workspace, walked);
+    const view = await readEffectiveDirectoryView(workspace, walked, opaque);
+    opaque = view.opaque;
     walked = walked.length === 0 ? segment : `${walked}/${segment}`;
-    const entry = entries.get(segment);
+    const entry = view.entries.get(segment);
     // Absent, or a directory: nothing on disk would be replaced by creating beneath it.
     if (entry === undefined || entry.kind === 'dir') continue;
     return { relative: walked, kind: entry.kind };
   }
   return undefined;
+}
+
+/**
+ * Whether a proper ancestor of `relative` is an opaque upper directory, i.e. whether the
+ * lower layer is already hidden at the level `relative` sits on (re-audit M08).
+ *
+ * A walk that starts part-way down the repository (`grep` rooted at `d/sub`) cannot learn
+ * this from the level it starts at: the opacity lives on `d`, and without carrying it in the
+ * lower `d/sub` would be merged back in and a deleted file would be reported again.
+ *
+ * @param {{ repoRoot: string, upper: string }} workspace workspace or `{ repoRoot, upper }` pair
+ * @param {string} relative repository-relative path
+ * @returns {Promise<boolean>}
+ */
+export async function upperAncestorOpaque(workspace, relative) {
+  const segments = String(relative ?? '').split('/').filter(segment => segment.length > 0);
+  let walked = '';
+  let opaque = false;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index] ?? '';
+    walked = walked.length === 0 ? segment : `${walked}/${segment}`;
+    const view = await readEffectiveDirectoryView(workspace, walked, opaque);
+    opaque = view.opaque;
+  }
+  return opaque;
 }
 
 /**
@@ -1148,6 +1212,50 @@ async function isOpaqueUpperDirectory(dir) {
   const names = await fsp.readdir(dir).catch(() => []);
   if (names.includes('.wh..wh..opq')) return true;
   return isOverlayOpaqueDirectory(dir);
+}
+
+/**
+ * Mark an upper-layer directory opaque: the overlay shows no lower entry beneath it.
+ *
+ * `rm -rf d` leaves a whiteout standing for `d`; when the worker then writes `d/fresh`, the
+ * whiteout is cleared and `d` is created straight in the upper layer. The whiteout that used
+ * to hide the lower tree is gone with it, so the lower `d/old` would reappear beneath the
+ * recreated `d` — the kernel's own answer is an opaque directory (re-audit M07/M08).
+ * Overlayfs reads that state from the attribute (`user.overlay.opaque=y`, the one a
+ * `userxattr` mount sets itself); a hand-made overlay names the same state with a
+ * `.wh..wh..opq` marker inside the directory, which every merged-view reader here reads.
+ */
+async function markUpperDirectoryOpaque(dir) {
+  try {
+    const { execFile } = await import('node:child_process');
+    await new Promise((resolve) => {
+      execFile('setfattr', ['-n', 'user.overlay.opaque', '-v', 'y', dir], () => resolve(undefined));
+    });
+  } catch {
+    /* a host without setfattr still gets the marker the readers here understand */
+  }
+  await fsp.writeFile(path.join(dir, '.wh..wh..opq'), '').catch(() => {});
+}
+
+/**
+ * The deletion marker standing at `upperParent/name` in the upper layer, if any.
+ *
+ * A removed path is recorded either as an overlayfs whiteout — a `0/0` character device at
+ * the path itself — or as a `.wh.<name>` marker beside it, the form a hand-made overlay uses
+ * (re-audit M07).
+ *
+ * @param {string} upperParent upper-layer directory that would hold the entry
+ * @param {string} name entry name inside it
+ * @returns {Promise<{ markerPath: string, kind: 'device' | 'marker' } | undefined>}
+ */
+async function upperDeletionMarker(upperParent, name) {
+  const entryPath = path.join(upperParent, name);
+  const stat = await lstatOrUndefined(entryPath);
+  if (stat?.isCharacterDevice() === true) return { markerPath: entryPath, kind: 'device' };
+  const markerPath = path.join(upperParent, `.wh.${name}`);
+  const marker = await lstatOrUndefined(markerPath);
+  if (marker !== undefined && marker.isDirectory() !== true) return { markerPath, kind: 'marker' };
+  return undefined;
 }
 
 /**
@@ -1339,6 +1447,44 @@ async function preserveLowerMode(repoRoot, relative, upperPath) {
   await fsp.chmod(upperPath, lower.mode & 0o777).catch(() => {});
 }
 
+/**
+ * The bytes a change carries for a conflict candidate: a regular file's content, or a
+ * symlink's target. A directory or a deletion carries nothing to preserve here.
+ * @param {string} after upper-layer path of the change
+ * @returns {Promise<Buffer | undefined>}
+ */
+async function upperCandidateBytes(after) {
+  const stat = await lstatOrUndefined(after);
+  if (stat?.isFile() === true) return fsp.readFile(after).catch(() => undefined);
+  if (stat?.isSymbolicLink() === true) return Buffer.from(await fsp.readlink(after), 'utf8');
+  return undefined;
+}
+
+/**
+ * Preserve incoming bytes at `candidateRel` inside the repository — `wx`, so nothing
+ * already there is overwritten, with a numbered suffix on collision, and never through a
+ * symlink that leaves the repository. A change that could not land is never lost.
+ * @param {string} repoRoot
+ * @param {string} candidateRel repository-relative candidate name
+ * @param {Buffer | undefined} bytes
+ * @returns {Promise<string | undefined>} the name actually written
+ */
+async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes) {
+  if (bytes === undefined) return undefined;
+  await fsp.mkdir(path.dirname(path.join(repoRoot, candidateRel)), { recursive: true });
+  for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
+    const rel = attempt === 0 ? candidateRel : `${candidateRel}.${attempt}`;
+    if (writeEscapesRepo(repoRoot, rel, true)) continue;
+    try {
+      await fsp.writeFile(path.join(repoRoot, rel), bytes, { flag: 'wx' });
+      return rel;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+  }
+  return undefined;
+}
+
 export class OverlayWorkspace {
   constructor(repoRoot, { readOnly = false } = {}) {
     // Canonical from the start: every containment check compares against real paths, and a
@@ -1368,6 +1514,15 @@ export class OverlayWorkspace {
      * @type {Map<string, { bytes: Buffer | undefined, mode: number | undefined }>}
      */
     this.baseSnapshots = new Map();
+    /**
+     * The entry kind each ancestor of a written path had in the repository when this
+     * workspace first wrote beneath it (`ancestorRel → 'absent' | 'dir' | 'file' | 'symlink'
+     * | 'other'`). Recorded on the first write and revalidated at apply time, so a file the
+     * user saved where the overlay staged a directory is kept instead of being deleted
+     * (re-audit H07).
+     * @type {Map<string, string>}
+     */
+    this.ancestorSnapshots = new Map();
   }
 
   /**
@@ -1375,11 +1530,23 @@ export class OverlayWorkspace {
    * overlay: the bytes and permission bits the repository had when this workspace first
    * wrote the path. Never recorded twice — the first copy-up is the base every later edit
    * in this workspace was made against.
+   *
+   * The kind of every proper ancestor is recorded here too, first write wins (re-audit H07):
+   * creating the upper directories for a nested path converts whatever the repository holds
+   * there, and a `revalidate` at apply time needs to know what it was when this workspace
+   * committed to that shape.
+   *
    * @param {string} relative repository-relative path (must be inside the repository)
    * @returns {Promise<void>}
    */
   async recordBaseSnapshot(relative) {
     if (path.isAbsolute(relative)) return;
+    const parts = relative.split('/').filter(part => part.length > 0);
+    for (let length = 1; length < parts.length; length += 1) {
+      const prefix = parts.slice(0, length).join('/');
+      if (this.ancestorSnapshots.has(prefix)) continue;
+      this.ancestorSnapshots.set(prefix, await entryKindAt(path.join(this.repoRoot, prefix)));
+    }
     if (this.baseSnapshots.has(relative)) return;
     const lowerPath = path.join(this.repoRoot, relative);
     const stat = await lstatOrUndefined(lowerPath);
@@ -1389,6 +1556,92 @@ export class OverlayWorkspace {
     }
     const bytes = await fsp.readFile(lowerPath).catch(() => undefined);
     this.baseSnapshots.set(relative, { bytes, mode: stat.mode & 0o777 });
+  }
+
+  /**
+   * Clear the upper-layer deletion markers standing between the overlay's root and
+   * `relative`, so a path the worker removed can be written again (re-audit M07).
+   *
+   * `rm f` inside the overlay leaves a whiteout at `f` — a `0/0` character device, or a
+   * `.wh.f` marker in a hand-made overlay — and the file tools write straight into the upper
+   * layer: `write('f/child')` hit EEXIST on the whiteout and `write('f')` hit EACCES, so the
+   * deletion applied and the new content never did. Each marker is parked outside the upper
+   * layer (not destroyed yet) and put back if the write fails, so a failed recreation keeps
+   * the deletion exactly as it was.
+   *
+   * A cleared ancestor becomes a directory this workspace created where the lower tree was
+   * deleted; the caller marks it opaque, because the whiteout that hid the lower tree is gone
+   * and `d/old` would otherwise reappear beneath the recreated `d` (re-audit M07/M08).
+   *
+   * @param {string} relative repository-relative path about to be created
+   * @returns {Promise<{
+   *   clearedAncestors: string[],
+   *   markOpaque: () => Promise<void>,
+   *   restore: () => Promise<void>,
+   *   commit: () => Promise<void>,
+   * }>}
+   */
+  async clearUpperDeletions(relative) {
+    const segments = String(relative ?? '').split('/').filter(segment => segment.length > 0);
+    const scratch = path.join(this.root, 'cleared-deletions');
+    /** Each marker moved out of the upper layer: `from` is where it went back to. */
+    const aside = [];
+    const clearedAncestors = [];
+    let parent = this.upper;
+    for (let index = 0; index < segments.length; index += 1) {
+      const name = segments[index] ?? '';
+      const marker = await upperDeletionMarker(parent, name);
+      if (marker !== undefined) {
+        try {
+          await fsp.mkdir(scratch, { recursive: true });
+          const parked = path.join(scratch, `${aside.length}-${path.basename(marker.markerPath)}`);
+          await fsp.rename(marker.markerPath, parked);
+          aside.push({ from: marker.markerPath, to: parked });
+          if (index < segments.length - 1) clearedAncestors.push(path.join(parent, name));
+        } catch {
+          /* a marker that cannot be moved stays and the write below reports the failure */
+        }
+      }
+      parent = path.join(parent, name);
+    }
+    /** Opaque markers this write added, so a rollback can take exactly those out again. */
+    const markedOpaque = [];
+    return {
+      clearedAncestors,
+      /**
+       * Mark each recreated ancestor opaque: the whiteout that hid the lower tree was cleared,
+       * and without the opaque state the deleted entries would reappear beneath it. Called
+       * after the directories exist and before the entry itself is written.
+       */
+      markOpaque: async () => {
+        for (const dir of clearedAncestors) {
+          const markerPath = path.join(dir, '.wh..wh..opq');
+          const preexisting = (await lstatOrUndefined(markerPath)) !== undefined;
+          await markUpperDirectoryOpaque(dir);
+          if (!preexisting) markedOpaque.push(markerPath);
+        }
+      },
+      // Put every marker back: a recreation that failed leaves the deletion in force.
+      restore: async () => {
+        for (const markerPath of [...markedOpaque].reverse()) {
+          await fsp.rm(markerPath, { force: true }).catch(() => {});
+        }
+        // A directory this write created where a cleared marker stood goes first, deepest
+        // first and only while empty — never a directory holding new content.
+        for (const dir of [...clearedAncestors].reverse()) {
+          await fsp.rmdir(dir).catch(() => {});
+        }
+        for (const entry of [...aside].reverse()) {
+          await fsp.rename(entry.to, entry.from).catch(() => {});
+        }
+      },
+      // The path is recreated: the deletion the markers recorded is superseded.
+      commit: async () => {
+        if (aside.length > 0) {
+          await fsp.rm(scratch, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    };
   }
 
   setAuthorizer(authorizer) {
@@ -1773,10 +2026,12 @@ export class OverlayWorkspace {
       if (canonicalRelative.length > 0 && canonicalRelative !== relative) {
         const canonicalSegments = canonicalRelative.split('/');
         let walkedCanonical = '';
+        let canonicalOpaque = false;
         for (let index = 0; index < canonicalSegments.length; index += 1) {
           const segment = canonicalSegments[index] ?? '';
-          const entries = await readEffectiveDirectory(this, walkedCanonical);
-          const entry = entries.get(segment);
+          const view = await readEffectiveDirectoryView(this, walkedCanonical, canonicalOpaque);
+          canonicalOpaque = view.opaque;
+          const entry = view.entries.get(segment);
           if (entry === undefined) return missingPath();
           const isLeaf = index === canonicalSegments.length - 1;
           // Every segment on the way is a directory in the merged view, and a directory
@@ -1812,7 +2067,7 @@ export class OverlayWorkspace {
        * later ignore query.
        */
       const overlayNegations = [];
-      const walk = async (relativeDir) => {
+      const walk = async (relativeDir, inheritedOpaque = false) => {
         const depth = activeRules.length;
         const upperDir = relativeDir.length === 0 ? this.upper : path.join(this.upper, relativeDir);
         const lowerDir = relativeDir.length === 0 ? this.repoRoot : path.join(this.repoRoot, relativeDir);
@@ -1832,7 +2087,10 @@ export class OverlayWorkspace {
             for (const rule of gitignoreRules) if (rule.negated) overlayNegations.push(rule);
           }
         }
-        const entries = await readEffectiveDirectory(this, relativeDir);
+        // An opaque ancestor hides every lower entry at any depth, so the listing of this
+        // level (and of every level below it) drops the lower layer too (re-audit M08).
+        const view = await readEffectiveDirectoryView(this, relativeDir, inheritedOpaque);
+        const entries = view.entries;
         for (const name of [...entries.keys()].sort()) {
           // Hidden files and directories (`.git` among them) are never searched, so a
           // positive glob can never pull a git object or a dotfile into the results.
@@ -1846,7 +2104,7 @@ export class OverlayWorkspace {
             // `.git`: it is build or dependency output, never part of a search, and no
             // ignore file is needed to say so.
             if (hasGitComponent(rel) || ALWAYS_IGNORED_DIRS.has(name)) continue;
-            if (!isIgnoredByRules(activeRules, rel, true)) await walk(rel);
+            if (!isIgnoredByRules(activeRules, rel, true)) await walk(rel, view.opaque);
             continue;
           }
           if (!globAllowsPath(globs, rel)) continue;
@@ -1858,7 +2116,8 @@ export class OverlayWorkspace {
       // An explicit `path` that is a symlink to a directory inside the repository
       // (`srclink -> src`) is walked at its canonical repository-relative path: the link name
       // is not a directory in either layer, so a walk rooted at it would find nothing.
-      await walk(canonicalRelative ?? relative);
+      const walkRoot = canonicalRelative ?? relative;
+      await walk(walkRoot, await upperAncestorOpaque(this, walkRoot));
       if (candidates.length > 0) {
         // A candidate an overlay-written `.gitignore` explicitly un-ignored is left out of
         // the query: git cannot see the overlay's file and would hide it again.
@@ -2077,12 +2336,26 @@ export class OverlayWorkspace {
     // First copy-up of an inside-repo path: record what the repository held before this
     // workspace wrote it, so a merge knows the base this edit was made against.
     if (targetPath.inside === true) await this.recordBaseSnapshot(relative);
+    // A deletion marker standing at the path or at one of its ancestors is cleared first, so
+    // the edit lands where a previous `rm` left a whiteout (re-audit M07).
+    const deletions = targetPath.inside === true
+      ? await this.clearUpperDeletions(relative)
+      : { clearedAncestors: [], markOpaque: async () => {}, restore: async () => {}, commit: async () => {} };
     // Only the write that creates the upper copy inherits the repository's permission
     // bits; an upper file that already exists keeps the mode this workspace gave it, so a
     // `chmod +x` made in the overlay survives the next edit (review F08).
     const copyingUp = (await lstatOrUndefined(upperPath)) === undefined;
-    await fsp.mkdir(path.dirname(upperPath), { recursive: true });
-    await fsp.writeFile(upperPath, after, 'utf8');
+    try {
+      await fsp.mkdir(path.dirname(upperPath), { recursive: true });
+      // A directory recreated where a deleted one stood hides the lower tree itself, now that
+      // the whiteout that used to hide it is gone (re-audit M07/M08).
+      await deletions.markOpaque();
+      await fsp.writeFile(upperPath, after, 'utf8');
+    } catch (error) {
+      await deletions.restore();
+      return { content: `Error: Edit ${trimmed}: ${error.message}`, summary: `Edit ${trimmed}`, isError: true };
+    }
+    await deletions.commit();
     if (copyingUp) await preserveLowerMode(this.repoRoot, relative, upperPath);
     const diff = unifiedDiff(relative, before, after);
     const changed = after.split('\n').length - before.split('\n').length;
@@ -2157,18 +2430,31 @@ export class OverlayWorkspace {
     // First copy-up of an inside-repo path: record what the repository held before this
     // workspace wrote it, so a merge knows the base this write was made against.
     if (inside) await this.recordBaseSnapshot(relative);
+    // A path the worker removed (`rm f`) stands in the upper layer as a deletion marker — an
+    // overlayfs whiteout or a `.wh.<name>` marker — exactly where this write has to create
+    // the entry, so the marker is cleared first instead of failing the write (re-audit M07).
+    const deletions = inside
+      ? await this.clearUpperDeletions(relative)
+      : { clearedAncestors: [], markOpaque: async () => {}, restore: async () => {}, commit: async () => {} };
     // Only the write that creates the upper copy inherits the repository's permission
     // bits: rewriting an existing upper file keeps the mode this workspace gave it, so a
     // `chmod +x` made in the overlay survives the next write (review F08).
     const copyingUp = (await lstatOrUndefined(upperPath)) === undefined;
     try {
       await fsp.mkdir(path.dirname(upperPath), { recursive: true });
+      // A directory recreated where a deleted one stood has to hide the lower tree itself
+      // now that the whiteout that used to hide it is gone (re-audit M07/M08).
+      await deletions.markOpaque();
       await fsp.writeFile(upperPath, content, 'utf8');
     } catch (error) {
       // A parent component that is a file (`write('f.txt/inner', ...)`) fails with ENOTDIR:
-      // report it as a tool error rather than throwing out of the tool call.
+      // report it as a tool error rather than throwing out of the tool call. A deletion marker
+      // cleared for this write goes back where it was, so a failed recreation keeps the
+      // deletion instead of resurrecting the lower entry.
+      await deletions.restore();
       return { content: `Error: Write ${trimmed}: ${error.message}`, summary: `Write ${trimmed}`, isError: true };
     }
+    await deletions.commit();
     if (copyingUp) await preserveLowerMode(this.repoRoot, relative, upperPath);
     const lines = content.split('\n').length;
     const size = formatSize(Buffer.byteLength(content, 'utf8'));
@@ -2490,6 +2776,12 @@ export class OverlayWorkspace {
    * already had, or one a worker created) is never followed: it touches no disk, is
    * reported in `conflicts` as a `symlink` conflict, and is left out of
    * `modified_paths` so the caller cannot mistake it for an applied change.
+   *
+   * A change whose ancestor changed type in the repository between the write and the apply
+   * (a file the user saved where the overlay staged a directory, re-audit H07) is the same
+   * way: the repository's entry is kept, every change staged beneath it is reported as a
+   * `structural` conflict, and its incoming bytes are preserved at a flattened root-level
+   * `<rel with / → ~>.conflict` candidate, which is listed in `modified_paths`.
    */
   async applyToRepo() {
     const changes = await this.changedFiles();
@@ -2500,6 +2792,26 @@ export class OverlayWorkspace {
       blocked.add(rel);
       conflicts.push({ rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
     };
+    /**
+     * Ancestors whose live repository entry is no longer the entry this workspace wrote
+     * beneath (re-audit H07): the overlay staged `f/child` while `f` was absent (or a
+     * directory), and a regular file named `f` is in the repository now. Replacing it — which
+     * is what `mkdir` over it did — would delete work this worker never saw, so `f` is kept
+     * and the changes staged beneath it are preserved as candidates instead.
+     */
+    const ancestorMismatches = new Map();
+    for (const [prefix, recorded] of this.ancestorSnapshots) {
+      const current = await entryKindAt(path.join(this.repoRoot, prefix));
+      // Only an entry the apply would have to remove can be destroyed: a directory the
+      // repository now holds, or an entry still of the kind it had at write time (`rm f &&
+      // mkdir f` in the overlay), lands without loss.
+      if (current === 'dir' || current === 'absent' || current === recorded) continue;
+      ancestorMismatches.set(prefix, { recorded, current });
+    }
+    /** Ancestor directories the walk left standing, with the entry that replaced them. */
+    const keptAncestors = new Map();
+    /** Candidates written for changes that could not land: reported as modified files. */
+    const candidatePaths = new Set();
     const walkUpper = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
@@ -2525,6 +2837,14 @@ export class OverlayWorkspace {
         }
         if (stat.isDirectory()) {
           if (this.writeEscapesRepo(rel)) { block(rel); continue; }
+          const mismatch = ancestorMismatches.get(rel);
+          if (mismatch !== undefined) {
+            // The repository entry here changed type since this workspace wrote beneath it:
+            // leave it standing (do not descend) and preserve the changes below instead of
+            // replacing it (re-audit H07).
+            keptAncestors.set(rel, mismatch);
+            continue;
+          }
           // A directory landing where something other than a directory is now (`rm f2 &&
           // mkdir f2`): that entry has to go first, or `mkdir` fails with EEXIST.
           const destStat = await lstatOrUndefined(dest);
@@ -2569,6 +2889,44 @@ export class OverlayWorkspace {
       }
     };
     await walkUpper(this.upper, '');
+    // Every change staged beneath an ancestor that changed type in the repository is reported
+    // and preserved: its bytes go to a flattened root-level candidate, which needs no
+    // directory under the kept entry (re-audit H07). Nothing beneath it landed.
+    for (const [prefix, mismatch] of keptAncestors) {
+      const label = (kind) => ENTRY_KIND_LABEL[kind] ?? kind;
+      blocked.add(prefix);
+      const beneath = changes.filter(change => change.rel === prefix || change.rel.startsWith(`${prefix}/`));
+      if (beneath.length === 0) {
+        conflicts.push({
+          rel: prefix,
+          kind: 'structural',
+          reason: `structural conflict — the repository entry ${prefix} is ${label(mismatch.current)} now but was ${label(mismatch.recorded)} when this worker wrote beneath it; kept the repository's entry`,
+          candidates: [],
+        });
+        continue;
+      }
+      for (const change of beneath) {
+        blocked.add(change.rel);
+        const candidates = [];
+        if (change.kind !== 'deleted') {
+          const written = await writeRepoConflictCandidate(
+            this.repoRoot,
+            flattenedConflictCandidate(change.rel),
+            await upperCandidateBytes(change.after),
+          );
+          if (written !== undefined) {
+            candidates.push(written);
+            candidatePaths.add(written);
+          }
+        }
+        conflicts.push({
+          rel: change.rel,
+          kind: 'structural',
+          reason: `structural conflict — the repository entry ${prefix} is ${label(mismatch.current)} now but was ${label(mismatch.recorded)} when this worker wrote ${change.rel}; kept the repository's entry${candidates.length === 0 ? '' : ` and preserved this change as ${candidates.join(', ')}`}`,
+          candidates,
+        });
+      }
+    }
     // A blocked directory blocks everything under it as well: none of those changes landed.
     const isBlocked = (rel) => {
       if (blocked.has(rel)) return true;
@@ -2577,7 +2935,7 @@ export class OverlayWorkspace {
       }
       return false;
     };
-    const modified = [...new Set(changes.map(change => change.rel))]
+    const modified = [...new Set([...changes.map(change => change.rel), ...candidatePaths])]
       .filter(rel => !isBlocked(rel))
       .sort();
     conflicts.sort((left, right) => left.rel.localeCompare(right.rel));

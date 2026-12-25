@@ -160,18 +160,26 @@ const COMPACTION_FINISHED_REASONS = new Set(['', 'stop', 'end_turn', 'completed'
  *   `touched_files`) — a prose fragment or an empty answer must not replace the active
  *   history with a bare `Compacted session context:` line.
  *
+ * The schema check is the strict one `parseCompactionPayload` performs (re-audit H12): a
+ * handoff whose goal is blank, whose list items are not non-blank strings, or whose
+ * `touched_files` cite a path the session never touched is not a summary either — it would
+ * replace live history with an empty or fabricated handoff.
+ *
  * @param {any} completed the stream's `completed` event
  * @param {unknown} raw the accumulated output text
+ * @param {Iterable<string>} [touchedFiles] the paths the session touched, so citations are checked
  * @returns {string | undefined}
  */
-export function compactionRejectionReason(completed, raw) {
+export function compactionRejectionReason(completed, raw, touchedFiles = undefined) {
   const finish = typeof completed?.finish_reason === 'string' ? completed.finish_reason.trim().toLowerCase() : '';
   if (!COMPACTION_FINISHED_REASONS.has(finish)) {
     return `finish_reason ${JSON.stringify(finish)} is not a completed turn`;
   }
   const text = String(raw ?? '').trim();
   if (text.length === 0) return 'the compaction answer was empty';
-  if (parseCompactionPayload(text) === undefined) return 'the compaction answer does not match the required handoff schema';
+  if (parseCompactionPayload(text, touchedFiles) === undefined) {
+    return 'the compaction answer does not match the required handoff schema';
+  }
   return undefined;
 }
 
@@ -358,7 +366,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     // `Compacted session context:` line hides the selected span from every later request
     // (review F13). Summarize through the basic path instead — and when that fails too, the
     // error propagates so the caller keeps the history it has.
-    const rejection = compactionRejectionReason(completed, text);
+    const rejection = compactionRejectionReason(completed, text, touched);
     if (rejection !== undefined) {
       try {
         this.ctx?.logger?.info?.(`compaction: Flare summary rejected (${rejection}) — falling back to basic compaction`);

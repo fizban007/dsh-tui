@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
 import { FlareCompactionEngine, compactionRejectionReason, isContinuationUnavailableError } from '../compaction.js';
+import { formatCompactionHandoff, parseCompactionPayload } from '../src/catalog.js';
 
 test('isContinuationUnavailableError recognises grpc status codes and string forms', () => {
   // Numeric gRPC status: 5 = NOT_FOUND, 9 = FAILED_PRECONDITION.
@@ -352,6 +353,48 @@ test('a truncated, empty or schema-violating compaction answer falls back to bas
         ],
         reason: /required handoff schema/,
       },
+      {
+        // re-audit H12: every key present, every value blank — used to replace 5k tokens of
+        // live history with `Compacted session context:\nGoal: \n`.
+        name: 'stop with a blank goal and empty lists',
+        events: [
+          { text_delta: { text: '{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}' } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with non-string completed_edits items',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [{ text: 'edited a' }, null, '  '], open_issues: [], touched_files: [] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with a null open_issues item',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [null], touched_files: [] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with a touched_files item missing its note',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [], touched_files: [{ path: 'src/a.ts' }] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with a touched_files item whose path the session never touched',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [], touched_files: [{ path: 'hallucinated.ts', note: 'cited' }] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
     ];
     for (const entry of cases) {
       const starts = [];
@@ -359,10 +402,12 @@ test('a truncated, empty or schema-violating compaction answer falls back to bas
       const result = await engine.summarize({}, AGENT, undefined);
       assert.deepEqual(result, basic, `${entry.name} falls back to the basic path`);
       assert.equal(starts.length, 1, `${entry.name} still asked the Flare continuation first`);
-      // The rejection reason names what was wrong with the answer.
+      // The rejection reason names what was wrong with the answer. The touched-file set is
+      // passed as the engine passes it — this session touched no files, so any citation is
+      // ungrounded (re-audit H12).
       const completed = entry.events.at(-1).completed;
       const text = entry.events.find(event => event.text_delta)?.text_delta?.text ?? '';
-      assert.match(compactionRejectionReason(completed, text) ?? '', entry.reason, entry.name);
+      assert.match(compactionRejectionReason(completed, text, new Set()) ?? '', entry.reason, entry.name);
     }
     assert.equal(basicCalls, cases.length, 'every rejected answer is summarized by the basic path');
 
@@ -379,4 +424,71 @@ test('a truncated, empty or schema-violating compaction answer falls back to bas
   } finally {
     BasicCompactionEngine.prototype.summarize = original;
   }
+});
+
+test('a compaction handoff must carry nested content, not just the schema keys (H12)', () => {
+  // The re-audit's repro: every required key present, every value blank. It used to be
+  // accepted and persisted as `Compacted session context:\nGoal: \n` over live history.
+  const blank = '{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}';
+  assert.equal(parseCompactionPayload(blank), undefined);
+  assert.equal(formatCompactionHandoff(blank, new Set()), `Compacted session context:\n${blank}`);
+
+  const valid = (overrides = {}) => JSON.stringify({
+    goal: 'ship feature',
+    completed_edits: ['edited a'],
+    open_issues: ['test it'],
+    touched_files: [],
+    ...overrides,
+  });
+  assert.notEqual(parseCompactionPayload(valid()), undefined);
+
+  // Nested list items must be non-blank strings: `String(item)` used to print
+  // `[object Object]` and `null` straight into the handoff.
+  for (const bad of [
+    { completed_edits: [{ text: 'edited a' }] },
+    { completed_edits: [null] },
+    { completed_edits: [7] },
+    { completed_edits: [''] },
+    { completed_edits: ['   '] },
+    { open_issues: [{ issue: 'x' }] },
+    { open_issues: ['\t'] },
+    { open_issues: [null] },
+    { goal: '   ' },
+    { goal: 42 },
+  ]) {
+    assert.equal(parseCompactionPayload(valid(bad)), undefined, `rejects ${JSON.stringify(bad)}`);
+    assert.match(formatCompactionHandoff(valid(bad), new Set()), /^Compacted session context:\n\{/);
+  }
+
+  // touched_files: objects with a non-blank path and note, and only paths the session touched.
+  const touched = [{ path: 'src/a.ts', note: 'parser fix' }];
+  assert.notEqual(parseCompactionPayload(valid({ touched_files: touched })), undefined);
+  assert.notEqual(parseCompactionPayload(valid({ touched_files: touched }), new Set(['src/a.ts'])), undefined);
+  assert.notEqual(parseCompactionPayload(valid({ touched_files: [] }), new Set(['src/a.ts'])), undefined);
+  for (const bad of [
+    [{ path: 'src/a.ts' }],
+    [{ path: 'src/a.ts', note: '   ' }],
+    [{ path: '  ', note: 'note' }],
+    [{ path: 'src/a.ts', note: 42 }],
+    [null],
+    ['src/a.ts'],
+    [7],
+  ]) {
+    assert.equal(parseCompactionPayload(valid({ touched_files: bad })), undefined, `rejects ${JSON.stringify(bad)}`);
+  }
+  // A citation the session never touched is a schema violation (the schema's `enum`).
+  const hallucinated = [{ path: 'fake.ts', note: 'hallucinated' }];
+  assert.equal(parseCompactionPayload(valid({ touched_files: hallucinated }), new Set(['src/a.ts'])), undefined);
+  assert.match(
+    formatCompactionHandoff(valid({ touched_files: hallucinated }), new Set(['src/a.ts'])),
+    /^Compacted session context:\n\{/,
+  );
+
+  // A valid, grounded answer formats cleanly with no `[object Object]` residue.
+  const handoff = formatCompactionHandoff(valid({ touched_files: touched }), new Set(['src/a.ts']));
+  assert.match(handoff, /Goal: ship feature/);
+  assert.match(handoff, /Completed edits:\n- edited a/);
+  assert.match(handoff, /Open issues:\n- test it/);
+  assert.match(handoff, /Touched files:\n- src\/a\.ts: parser fix/);
+  assert.doesNotMatch(handoff, /object Object/);
 });

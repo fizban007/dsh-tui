@@ -346,19 +346,37 @@ function historyToolNames(messages) {
 }
 
 /**
- * Tool calls on the very last message when it is an assistant turn with no following tool
- * results yet (e.g. a resumed non-Flare session interrupted mid-tool-call).
+ * Split a derived transcript at its last assistant message: the prefix a minted `/btw` root
+ * is built from ends there, the tool calls that message declares are the calls the fork's
+ * delta answers, and everything the trunk wrote after it — the results it already recorded,
+ * and any user text of a turn it has not continued yet — is the fork's trailing context
+ * (review F15, re-audit M09).
+ *
+ * The prefix stops at that message rather than taking the whole transcript because a
+ * trailing user message or a partial set of tool results would otherwise be embedded in the
+ * root with its calls still unanswered: a call with no recorded result yet needs a message
+ * of its own in the delta (the side-question ignore directive), exactly as it does when the
+ * fork continues the trunk's own continuation. Without an assistant turn the whole
+ * transcript is the root and nothing trails it.
  */
-function trailingToolCalls(messages) {
-  const last = Array.isArray(messages) ? messages[messages.length - 1] : undefined;
-  if (last?.role !== 'assistant' || !Array.isArray(last.content)) return [];
-  return last.content
-    .filter(block => block.type === 'tool-call' && typeof block.id === 'string')
-    .map(block => ({
-      id: block.id,
-      name: block.name,
-      arguments: block.arguments,
-    }));
+function splitAtLastAssistant(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const message = list[index];
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue;
+    return {
+      prefix: list.slice(0, index + 1),
+      calls: message.content
+        .filter(block => block.type === 'tool-call' && typeof block.id === 'string')
+        .map(block => ({
+          id: block.id,
+          name: block.name,
+          arguments: block.arguments,
+        })),
+      trailing: list.slice(index + 1),
+    };
+  }
+  return { prefix: list, calls: [], trailing: [] };
 }
 
 /**
@@ -547,9 +565,16 @@ export function apply(ctx, config) {
     merge: async (workspaces, context, meta) => {
       const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, {
         owners: meta?.owners,
+        // What an earlier settlement of this batch already landed: a straggler merges alone,
+        // so its structural check needs these to see the entries it would replace (H08).
+        ...(meta?.landed instanceof Map && meta.landed.size > 0 ? { landed: meta.landed } : {}),
         ...(meta?.baseSnapshot === undefined
           ? {}
-          : { baseBytes: meta.baseSnapshot.bytes, baseModes: meta.baseSnapshot.modes }),
+          : {
+            baseBytes: meta.baseSnapshot.bytes,
+            baseModes: meta.baseSnapshot.modes,
+            ...(meta.baseSnapshot.ancestors instanceof Map ? { baseAncestors: meta.baseSnapshot.ancestors } : {}),
+          }),
       });
       // Conflicts are attributed to the sibling whose change could not be applied.
       // The awaiting last joiner reports its own in its tool result; every other
@@ -980,10 +1005,15 @@ export function apply(ctx, config) {
        */
       const mintBtwRoot = async () => {
         const history = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+        // The root is built through the last assistant message; what the transcript wrote
+        // after it — the results it recorded, and any user text of a turn it has not
+        // continued yet — rides the fork's delta, with the ignore directive standing in for
+        // every call that has no result yet (re-audit M09).
+        const split = splitAtLastAssistant(history);
         const rootId = await flareService.adapter.createRootContinuation({
           sessionId: session.id,
           systemText: trunkSystemPrompt(session),
-          messages: history,
+          messages: split.prefix,
           signal: runSignal,
           reasoningEffort: model?.reasoningEffort,
         });
@@ -996,7 +1026,7 @@ export function apply(ctx, config) {
           flareService.adapter.retireContinuation?.(previousRoot);
         }
         repinContinuation(rootId);
-        return { parentContinuationId: rootId, allTurnCalls: trailingToolCalls(history) };
+        return { parentContinuationId: rootId, allTurnCalls: split.calls, trailing: split.trailing };
       };
       // `/btw` leaves the same compact worker-log record as a worker tool call, so a
       // replayed session can show the side question too. Exactly one, however it ends.
@@ -1016,6 +1046,12 @@ export function apply(ctx, config) {
         const capabilities = await flareService.adapter.capabilities(runSignal);
         let parentContinuationId = anchor === undefined ? undefined : anchor.continuationId;
         let allTurnCalls = anchor === undefined ? [] : anchor.calls;
+        // What the trunk wrote after the continuation this fork continues: the results
+        // answering its tool calls and any user text of a turn it has not continued yet. The
+        // fork's delta replays it so a mid-turn side question sees the latest user message
+        // (review F15). A minted root ends at the last assistant message, so whatever the
+        // transcript wrote after that message trails it in the same way (re-audit M09).
+        let btwTrailing = anchor === undefined ? [] : anchor.trailing;
         if (parentContinuationId === undefined) {
           // Fresh session, in-flight first turn, or cross-profile resume without a Flare
           // continuation: mint a temporary continuation from the trunk system prompt plus
@@ -1023,12 +1059,8 @@ export function apply(ctx, config) {
           const minted = await mintBtwRoot();
           parentContinuationId = minted.parentContinuationId;
           allTurnCalls = minted.allTurnCalls;
+          btwTrailing = minted.trailing;
         }
-        // What the trunk wrote after the anchor continuation: the results answering its tool
-        // calls and any user text of a turn it has not continued yet. The fork's delta
-        // replays it so a mid-turn side question sees the latest user message (review F15).
-        // A minted root already embeds the whole history, so it carries no trailing context.
-        const btwTrailing = anchor === undefined ? [] : anchor.trailing;
         const btwToolNames = historyToolNames(
           typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [],
         );

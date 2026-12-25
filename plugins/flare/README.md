@@ -130,6 +130,17 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- A path a worker removed with `shell` (`rm f`) stays writable: the deletion
+  marker the overlay left in the upper layer — an overlayfs `0/0` whiteout or a
+  `.wh.<name>` marker — is cleared before the write, and put back when the write
+  fails, so a failed recreation keeps the deletion instead of resurrecting the
+  repository's file (re-audit M07). A directory recreated where a deleted one
+  stood is marked opaque (the `user.overlay.opaque` attribute plus the
+  `.wh..wh..opq` marker the merged-view readers understand), and the merged read
+  view carries that opacity down every level beneath it: after
+  `rm -rf d && mkdir -p d/sub && touch d/sub/new`, `read('d/sub/old')`, `grep`
+  and `edit` all agree with the change set that `d/sub/old` is gone (re-audit
+  M08).
 - Merge conflicts are reported, never hidden. A **text** conflict keeps the
   merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; a
   **binary** conflict (any side contains a NUL byte) never gets UTF-8 markers
@@ -144,6 +155,42 @@ thread registers only `scout`, `audit`, and `modify`:
   when the caller supplied owners — a worktree → owner map, which is what the
   batch passes; a conflict belongs to the incoming sibling whose change could not
   be applied.
+- **Structural conflicts** are decided before either sibling is applied. A
+  proposed leaf — a regular file *or* a symlink — and a path beneath it (`f` and
+  `f/child`) cannot both land, so the directory form owns the path, the leaf's
+  bytes (or its link target) are preserved as `<path>.conflict` beside it, and
+  both sides are reported as `kind: 'structural'` with their owners. A change
+  whose ancestor changed type in the repository after the worker wrote beneath it
+  — a regular file the user saved where the overlay staged a directory — is the
+  same kind of conflict: the repository's entry is kept, the change is left out
+  of `modified_paths`, and its incoming bytes are preserved at a flattened
+  root-level candidate (`<path with / as ~>.conflict`) that needs no directory
+  under the kept entry (re-audit H07). Ancestor entry kinds are recorded on the
+  first write (`OverlayWorkspace.ancestorSnapshots`) and in the batch's pre-batch
+  snapshot (`captureBaseSnapshot`), and revalidated before every apply and merge.
+  A sibling that reports after its batch flushed merges alone, so the paths the
+  earlier settlement already landed take part in the same rule: a landed `f` and a
+  late `f/child` (or the reverse) is a structural conflict with the directory form
+  owning the path, the lost leaf preserved as a candidate, and both sides reported
+  — the batch coordinator carries those landed paths and owners in its per-key
+  settled record (`meta.landed`, re-audit H08).
+  A deleted subtree — the whole-directory deletion an opaque re-created directory
+  (`rm -rf d && mkdir d`) or a whiteout puts in the change set — is compared
+  against every sibling path that lives beneath it (in the merge, or landed by an
+  earlier settlement) before anything is written. Its apply is a recursive `rm`,
+  so it would take a sibling's addition or edit with it; when a sibling still
+  lives beneath it the deletion is not applied, the subtree stays in the
+  repository, the sibling's version lands at its own path, and both participants
+  are reported as `kind: 'structural'` (re-audit H10).
+  A candidate name is reserved against the siblings' own proposals: every path a
+  sibling proposes and every directory prefix a proposal needs is claimed before
+  any candidate is allocated, so a third sibling writing `f.conflict/nested` (or
+  `f.conflict` itself) cannot turn the `f` conflict's `f.conflict` candidate into a
+  directory or overwrite it — the copy takes the next free suffixed name
+  (`f.conflict.1`), or the flattened root-level name when a sibling's leaf claims
+  that whole family. Every candidate a conflict reports is verified to exist after
+  apply; one a change still displaced is rewritten and renamed in its record
+  (re-audit H11).
 - Conflicts are reported on the worker that owns them (`src/conflicts.js`). Only
   the last sibling to join awaits the merge, so its `modify` tool result carries a
   `Conflicts (N):` section for **its own** conflicts and reports `success: false`
@@ -230,6 +277,16 @@ thread registers only `scout`, `audit`, and `modify`:
   back with nothing written. The fork uses `require_exact_prefix` on the
   first round when anchored to a parent transcript, matching flare-code.
   Temporary worker continuations are deleted after the worker completes.
+- A `/btw` fork's first delta answers every main-thread call the continuation ends
+  on (the recorded result, or an ignore directive while the call is still
+  running), then replays whatever the trunk wrote after that continuation — the
+  user text of a turn it has not continued yet included — then the side question.
+  A rebuilt root (the server no longer holds the parent continuation) is minted
+  through the last assistant message, so its delta carries the same results,
+  stand-ins and trailing text in that order (re-audit M09). Trailing messages are
+  mapped by the trunk adapter's own message mapping when the service has one, so
+  a trailing tool result and user message reach the fork with the real tool name
+  and `image_url` parts instead of an `[image]` placeholder (re-audit M10).
 - Every worker call — `scout`, `audit`, `modify` and `/btw` — also leaves one
   compact `plugin:flare/worker` record in the parent DSH session log
   (`src/worker-log.js`): the task, outcome (`succeeded` / `failed` /
@@ -309,7 +366,17 @@ thread registers only `scout`, `audit`, and `modify`:
   (`goal`, `completed_edits`, `open_issues`, grounded `touched_files`),
   replaces the history span with the DSH checkpoint, and lets the adapter
   rebuild a fresh anchored continuation. `/compact` and context-overflow
-  recovery share the same DSH transaction/lock.
+  recovery share the same DSH transaction/lock. The handoff answer is validated
+  strictly before it can replace history: a blank `goal`, a non-string or blank
+  `completed_edits`/`open_issues` item, or a `touched_files` entry missing its
+  `note` or citing a path the session never touched makes the answer invalid, so
+  it falls back to basic compaction instead of persisting an empty handoff.
+- Workspace tool arguments are validated before dispatch: a missing or mistyped
+  required string is a readable tool error and touches nothing. Name-like
+  fields (`path`, `command`) reject whitespace-only values, `write.content` and
+  `edit.replacement` accept an empty string, and the literal `edit.target` and
+  regex `grep.pattern` accept any non-empty string, whitespace included — a tab
+  is a valid thing to replace and a single space is a valid pattern.
 
 Verification of the migration:
 

@@ -15,6 +15,9 @@ import { makeWorkspace } from './support/workspaces.mjs';
  *   used to truncate the file to nothing (`String(content ?? '')`) and a missing
  *   `replacement` was interpolated into the file as the literal text `undefined`; an
  *   intentionally supplied empty string stays valid.
+ * - M06: the same validator trimmed `edit.target` and `grep.pattern`, so a whitespace-only
+ *   literal target or regex pattern was refused as empty; those two fields now check the
+ *   raw string length while name-like fields keep their trimmed check.
  * - F10: a cancellation that lands while the worker awaits its continuation cleanup or the
  *   diff discards the overlay and reports `cancelled` instead of committing the edit.
  * - F11: a shell command is never started once its signal has aborted — neither when the
@@ -194,6 +197,60 @@ test('an intentionally supplied empty string is still a valid write content and 
     // file and the edit deletes the target span.
     assert.equal(await fs.readFile(path.join(repo, 'h.txt'), 'utf8'), '');
     assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'beta\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a whitespace edit target and grep pattern are valid arguments (M06)', async () => {
+  const repo = await makeRepo();
+  try {
+    // A literal tab is exactly what the worker is asked to find and replace; trimming the
+    // argument turned it into "empty" and refused a valid edit and a valid match (re-audit
+    // M06). Name-like fields stay trimmed and the empty string stays missing.
+    await fs.writeFile(path.join(repo, 'tabs.txt'), 'a\tb\n', 'utf8');
+    const { service, starts } = serviceFor([
+      {
+        calls: [
+          { name: 'grep', args: { pattern: '\t', path: 'tabs.txt' } },
+          { name: 'edit', args: { path: 'tabs.txt', target: '\t', replacement: '  ' } },
+          { name: 'grep', args: { pattern: ' ', path: 'tabs.txt' } },
+          { name: 'edit', args: { path: 'tabs.txt', target: '', replacement: 'x' } },
+          { name: 'grep', args: { pattern: '', path: 'tabs.txt' } },
+          { name: 'shell', args: { command: '   ' } },
+          { name: 'write', args: { path: '  ', content: 'x' } },
+        ],
+      },
+      { calls: [FINISH] },
+    ]);
+    const { result } = await runModify(service, repo);
+    assert.match(result, /^success: true/, result);
+
+    const contents = toolResults(starts, 1);
+    // The tab pattern matched the tab in the file (the match line prints the tab verbatim).
+    assert.ok(
+      contents.some(content => content.startsWith('tabs.txt:1:a\tb')),
+      `expected the tab grep to match, got ${JSON.stringify(contents)}`,
+    );
+    // The tab target was replaced by two spaces, and the space pattern matched the result.
+    assert.ok(
+      contents.some(content => content.includes('[tabs.txt: updated (+1 -1)]')),
+      `expected the tab edit to apply, got ${JSON.stringify(contents)}`,
+    );
+    assert.ok(
+      contents.includes('tabs.txt:1:a  b'),
+      `expected the space grep to match the edited line, got ${JSON.stringify(contents)}`,
+    );
+    // Still rejected: the empty string for a literal, and whitespace-only name-like fields.
+    for (const expected of [
+      'Error: edit: target must not be empty',
+      'Error: grep: pattern must not be empty',
+      'Error: shell: command must not be empty',
+      'Error: write: path must not be empty',
+    ]) {
+      assert.ok(contents.includes(expected), `expected ${expected}, got ${JSON.stringify(contents)}`);
+    }
+    assert.equal(await fs.readFile(path.join(repo, 'tabs.txt'), 'utf8'), 'a  b\n');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

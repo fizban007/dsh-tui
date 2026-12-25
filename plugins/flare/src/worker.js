@@ -700,6 +700,22 @@ function dshToolCallId(message) {
 }
 
 /**
+ * Content block types the trunk adapter's message mapping understands. A trailing `/btw`
+ * message is filtered to these before it is mapped, so an unknown block drops out of the
+ * delta instead of making the whole message fall back to the plain text form (re-audit M10).
+ */
+const BTW_ADAPTER_BLOCKS = new Set([
+  'text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal', 'file', 'image',
+]);
+
+/** The blocks of a trailing `/btw` message the adapter mapping can carry (tool messages keep theirs). */
+function btwAdapterContent(message) {
+  const content = Array.isArray(message.content) ? message.content : [];
+  if (message.role === 'tool') return content;
+  return content.filter(block => BTW_ADAPTER_BLOCKS.has(block?.type));
+}
+
+/**
  * Wire message(s) for one DSH transcript message replayed in a `/btw` fork delta.
  *
  * The fork continues the anchor continuation, so anything the trunk wrote after it — the
@@ -707,13 +723,43 @@ function dshToolCallId(message) {
  * yet — has to be replayed for the side question to see the same conversation the user is
  * looking at (review F15). `toolNames` resolves a tool result's name from the calls the
  * whole history declares: the suffix alone does not name them (review F16).
+ *
+ * When the service has the adapter's own mapping (`FlareAdapter.mapMessages`, passed as
+ * `mapping`), it is the authority: a trailing message reaches the fork with the parts the
+ * trunk's own turns carry — the real tool name, and `image_url` entries for image blocks
+ * instead of an `[image]` placeholder (re-audit M10). The plain mapping below is the
+ * fallback for a service without it, or for a message it cannot map.
+ *
  * @param {any} message DSH transcript message
  * @param {Map<string, string> | undefined} toolNames
- * @returns {any[]} wire delta messages
+ * @param {((message: any) => Promise<any[]>) | undefined} [mapping] adapter-backed mapping
+ * @returns {Promise<any[]>} wire delta messages
  */
-function btwWireMessages(message, toolNames) {
+async function btwWireMessages(message, toolNames, mapping = undefined) {
   if (message === null || typeof message !== 'object') return [];
   const content = Array.isArray(message.content) ? message.content : [];
+  if (typeof mapping === 'function') {
+    const blocks = btwAdapterContent(message);
+    if (message.role !== 'tool' && blocks.length === 0) return [];
+    try {
+      const mapped = await mapping({ ...message, content: blocks });
+      const cleaned = [];
+      for (const entry of Array.isArray(mapped) ? mapped : []) {
+        if (entry?.role === ROLE.tool) {
+          cleaned.push(entry);
+          continue;
+        }
+        // `mapMessages` guarantees at least one part per message, emitting an empty text part
+        // for blocks that carried none: an empty trailing message reads as nothing.
+        const parts = (Array.isArray(entry?.parts) ? entry.parts : [])
+          .filter(part => !(part !== null && typeof part === 'object' && part.text === '' && Object.keys(part).length === 1));
+        if (parts.length > 0) cleaned.push({ ...entry, parts });
+      }
+      if (cleaned.length > 0) return cleaned;
+    } catch {
+      /* a message the adapter cannot map falls back to the plain text form below */
+    }
+  }
   if (message.role === 'tool') {
     const callId = dshToolCallId(message);
     const texts = [];
@@ -760,10 +806,17 @@ function btwWireMessages(message, toolNames) {
 /**
  * The first delta of a `/btw` fork: one result per main-thread call of the anchor turn
  * (the real result when the transcript already has it, the ignore directive for a call
- * still running), then every remaining message the trunk wrote after the anchor, then the
- * side question itself (review F15).
+ * still running — or for a call of a rebuilt root that has none), then every remaining
+ * message the trunk wrote after the anchor, then the side question itself (review F15,
+ * re-audit M09/M10).
+ *
+ * @param {any[]} allTurnCalls the calls the fork's continuation ends on
+ * @param {any[]} trailing transcript messages written after that continuation
+ * @param {Map<string, string> | undefined} toolNames
+ * @param {string} prompt the side question
+ * @param {((message: any) => Promise<any[]>) | undefined} [mapping] adapter-backed mapping
  */
-function btwForkDelta(allTurnCalls, trailing, toolNames, prompt) {
+async function btwForkDelta(allTurnCalls, trailing, toolNames, prompt, mapping = undefined) {
   const answers = new Map();
   for (const message of trailing) {
     if (message?.role !== 'tool') continue;
@@ -779,11 +832,11 @@ function btwForkDelta(allTurnCalls, trailing, toolNames, prompt) {
       continue;
     }
     consumed.add(answer);
-    deltas.push(...btwWireMessages(answer, toolNames));
+    deltas.push(...(await btwWireMessages(answer, toolNames, mapping)));
   }
   for (const message of trailing) {
     if (consumed.has(message)) continue;
-    deltas.push(...btwWireMessages(message, toolNames));
+    deltas.push(...(await btwWireMessages(message, toolNames, mapping)));
   }
   deltas.push(textMessage('user', prompt));
   return deltas;
@@ -925,32 +978,45 @@ function toolArgError(tool, field, requirement) {
   };
 }
 
-/** Validate one workspace tool call's required string arguments before dispatch. */
+/**
+ * Validate one workspace tool call's required string arguments before dispatch.
+ *
+ * Each field is checked against the emptiness rule its own semantics need (review F09,
+ * re-audit M06):
+ * - `'trimmed'` — a name-like field (`path`, `command`): whitespace alone names nothing.
+ * - `'raw'` — a literal (`edit.target`) or a regular expression (`grep.pattern`): a tab is
+ *   a perfectly good target to replace and a single space is a real pattern, so only the
+ *   empty string is missing. Trimming these rejected valid edits and matches.
+ * - `'any'` — a field whose empty value is meaningful (`write.content`, `edit.replacement`).
+ */
 function validateToolArgs(name, args) {
-  const requireString = (field, nonEmpty) => {
+  const requireString = (field, mode) => {
     const value = args?.[field];
     if (typeof value !== 'string') {
       const got = value === undefined ? 'missing' : `a ${value === null ? 'null' : typeof value}`;
       return toolArgError(name, field, `must be a string (argument is ${got})`);
     }
-    if (nonEmpty === true && value.trim().length === 0) {
+    if (mode === 'trimmed' && value.trim().length === 0) {
+      return toolArgError(name, field, 'must not be empty');
+    }
+    if (mode === 'raw' && value.length === 0) {
       return toolArgError(name, field, 'must not be empty');
     }
     return undefined;
   };
   switch (name) {
     case 'read':
-      return requireString('path', true);
+      return requireString('path', 'trimmed');
     case 'grep':
-      return requireString('pattern', true);
+      return requireString('pattern', 'raw');
     case 'edit':
-      return requireString('path', true) ?? requireString('target', true) ?? requireString('replacement', false);
+      return requireString('path', 'trimmed') ?? requireString('target', 'raw') ?? requireString('replacement', 'any');
     case 'write':
-      return requireString('path', true) ?? requireString('content', false);
+      return requireString('path', 'trimmed') ?? requireString('content', 'any');
     case 'shell':
-      return requireString('command', true);
+      return requireString('command', 'trimmed');
     case 'view_image':
-      return requireString('path', true);
+      return requireString('path', 'trimmed');
     default:
       return undefined;
   }
@@ -1052,17 +1118,28 @@ export async function runWorker({
       ? 'ACTIVE READ-ONLY TRANSACTION'
       : 'ACTIVE EDIT TRANSACTION';
   const prompt = workerUserPrompt(kind, assignment, capabilities);
-  // The transcript the trunk wrote after the `/btw` anchor continuation, replayed in the
-  // fork's first delta (review F15). A rebuilt root embeds the whole history, so it carries
-  // none of it.
+  // The transcript the trunk wrote after the continuation the `/btw` fork continues,
+  // replayed in the fork's first delta (review F15). A rebuilt root ends at the last
+  // assistant message, so whatever the transcript wrote after that message trails it too
+  // (re-audit M09).
   let btwTrailingMessages = kind === 'btw' && Array.isArray(btwTrailing) ? btwTrailing : [];
+  /**
+   * The trunk adapter's own message mapping for trailing `/btw` messages: the parts the
+   * trunk's turns carry — the real tool name from the history's call ids, and `image_url`
+   * entries for image blocks (re-audit M10). Absent on a service without it, in which case
+   * `btwWireMessages` falls back to its plain text mapping.
+   */
+  const btwImageCache = new Map();
+  const btwMapping = kind === 'btw' && typeof service.adapter?.mapMessages === 'function'
+    ? (message) => service.adapter.mapMessages([message], true, btwImageCache, btwToolNames)
+    : undefined;
   let deltaMessages;
   if (kind === 'btw') {
     // `/btw` side questions fork the live trunk read-only: every main-thread tool call of the
     // anchor turn is answered (the real result when the transcript has it, the ignore
     // directive while it is still running), then whatever the trunk wrote after the anchor —
     // a new user message included — then the side question itself.
-    deltaMessages = btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt);
+    deltaMessages = await btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt, btwMapping);
   } else {
     deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
   }
@@ -1322,8 +1399,10 @@ export async function runWorker({
         // The server no longer holds the parent continuation this fork asked to continue (a
         // restart, an eviction, a failed exact-prefix check): rebuild the side question once
         // on a root minted from the trunk prompt and history, exactly as the trunk adapter
-        // does for its own turns (review F15). A rebuilt root embeds the history, so its
-        // delta replays any unclosed trailing call and the question, nothing more.
+        // does for its own turns (review F15). That root ends at the last assistant message,
+        // so its delta answers the calls that message declares — with the recorded result, or
+        // the ignore directive when the call still has none — and replays whatever the
+        // transcript wrote after it before the question (re-audit M09).
         if (kind === 'btw'
           && !btwRebuildAttempted
           && round === 0
@@ -1341,8 +1420,8 @@ export async function runWorker({
           if (typeof rebuilt?.parentContinuationId === 'string' && rebuilt.parentContinuationId.length > 0) {
             currentContinuationId = rebuilt.parentContinuationId;
             allTurnCalls = Array.isArray(rebuilt.allTurnCalls) ? rebuilt.allTurnCalls : [];
-            btwTrailingMessages = [];
-            deltaMessages = btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt);
+            btwTrailingMessages = Array.isArray(rebuilt.trailing) ? rebuilt.trailing : [];
+            deltaMessages = await btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt, btwMapping);
             // The failed attempt consumed no round: retry as the same first round.
             round -= 1;
             continue;
