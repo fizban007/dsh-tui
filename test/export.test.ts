@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   defaultExportFilename,
@@ -353,11 +353,41 @@ describe('writeSessionExport', () => {
     expect(existsSync(join(cwd, 'fallback.md'))).toBe(false)
   })
 
-  it('returns ok false for a directory passed as the destination', () => {
+  it('refuses a directory destination cleanly instead of a raw EISDIR with a temp path', () => {
     const cwd = tempDir()
     const dir = join(cwd, 'folder')
     mkdirSync(dir)
-    const result = writeSessionExport('x\n', dir, cwd, 'fallback.md')
-    expect(result.ok).toBe(false)
+    // An existing directory (absolute, relative or file-looking) is refused up front.
+    for (const raw of [dir, 'folder', 'folder/', join('folder', '.')]) {
+      const result = writeSessionExport('x\n', raw, cwd, 'fallback.md')
+      expect(result.ok, `raw=${raw}`).toBe(false)
+      if (result.ok) continue
+      expect(result.error, `raw=${raw}`).toBe(`Cannot export to directory: ${resolve(dir)}`)
+      // No raw fs errno and no leaked temp-file name in the message.
+      expect(result.error).not.toMatch(/EISDIR|ENOTDIR|EACCES|\.dsh-export\./)
+    }
+    // An existing directory whose name looks like a file is a directory all the same.
+    const fileNamedDir = join(cwd, 'notes.md')
+    mkdirSync(fileNamedDir)
+    const named = writeSessionExport('x\n', 'notes.md', cwd, 'fallback.md')
+    expect(named).toEqual({ ok: false, error: `Cannot export to directory: ${resolve(fileNamedDir)}` })
+    // A trailing separator names a directory even before it exists: refused without
+    // creating anything and without writing a temp file beside it.
+    const fresh = writeSessionExport('x\n', 'fresh/', cwd, 'fallback.md')
+    expect(fresh).toEqual({ ok: false, error: `Cannot export to directory: ${resolve(join(cwd, 'fresh'))}` })
+    expect(existsSync(join(cwd, 'fresh'))).toBe(false)
+    // `~/` and `~` both name the home directory.
+    const home = tempDir()
+    const env = { HOME: home } as NodeJS.ProcessEnv
+    for (const raw of ['~/', '~', '~//', '~\\']) {
+      const result = writeSessionExport('x\n', raw, cwd, 'fallback.md', env)
+      expect(result, `raw=${raw}`).toEqual({ ok: false, error: `Cannot export to directory: ${resolve(home)}` })
+    }
+    // Nothing was written or left behind anywhere the refusal touched.
+    expect(readdirSync(cwd).sort()).toEqual(['folder', 'notes.md'])
+    expect(readdirSync(dir)).toEqual([])
+    expect(readdirSync(home)).toEqual([])
+    // A file path in the same tree still exports as usual.
+    expect(writeSessionExport('ok\n', 'folder/note.md', cwd, 'fallback.md').ok).toBe(true)
   })
 })

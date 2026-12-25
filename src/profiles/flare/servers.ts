@@ -25,13 +25,29 @@ const CONFIRM_SWITCH_VALUE = '__confirm_switch__'
 const CANCEL_SWITCH_VALUE = '__cancel_switch__'
 
 /**
- * The endpoint each controller's profile was configured with (`llm-flare.baseURL`),
- * remembered from the last `flare/discover-servers` reply — the only place the bridge
- * reports it. Remembering it lets a direct `/servers <configuredUrl>` skip the
- * credential-sending confirmation exactly the way picking the same server from the picker
- * does. Keyed by controller so nothing leaks between sessions (or between tests).
+ * The endpoint each profile was configured with (`llm-flare.baseURL`), remembered from the
+ * last `flare/discover-servers` reply — the only place the bridge reports it. Remembering
+ * it lets a direct `/servers <configuredUrl>` skip the credential-sending confirmation
+ * exactly the way picking the same server from the picker does.
+ *
+ * Keyed by the controller's `profileHost`, NOT by the `ProfileController` object: the TUI
+ * builds a fresh controller view for every slash command it dispatches, so a WeakMap keyed
+ * on that wrapper never matched between a `/servers` discovery and a later
+ * `/servers <url>`. `profileHost` is the one object the controller owns for its lifetime
+ * (and each test's host is its own object), so nothing leaks between sessions or tests.
  */
-const configuredEndpointByController = new WeakMap<object, string>()
+const configuredEndpointByHost = new WeakMap<object, string>()
+
+/** The configured endpoint remembered for this controller's host, if discovery reported one. */
+function rememberedConfiguredEndpoint(controller: ProfileController): string | undefined {
+  return configuredEndpointByHost.get(controller.profileHost)
+}
+
+/** Remember which endpoint the profile was configured with for this controller's host. */
+function rememberConfiguredEndpoint(controller: ProfileController, url: string): void {
+  if (url.length === 0) return
+  configuredEndpointByHost.set(controller.profileHost, url)
+}
 
 /** One ranked server as the bridge returns it (fields unknown until validated). */
 interface DiscoveredServer {
@@ -321,9 +337,11 @@ export async function requestSwitchFlareEndpoint(
       schemeDetail,
       'Your Flare API key will be sent to this server.',
     ].join('\n'),
+    // Cancel is row 0 — the picker's default selection — so a double-tapped Enter on an
+    // mDNS row can never send the API key to an unvetted host by accident.
     rows: [
-      { label: `Confirm switch to ${target}`, value: CONFIRM_SWITCH_VALUE },
       { label: 'Cancel', value: CANCEL_SWITCH_VALUE },
+      { label: `Confirm switch to ${target}`, value: CONFIRM_SWITCH_VALUE },
     ],
     filterable: false,
     onSelect: async (value: string) => {
@@ -393,10 +411,8 @@ async function discoverAndOpen(controller: ProfileController): Promise<void> {
   const reportedConfigured = typeof result?.configuredBaseUrl === 'string' ? result.configuredBaseUrl.trim() : ''
   const configuredUrl = reportedConfigured.length > 0
     ? canonicalUrl(reportedConfigured)
-    : (configuredEndpointByController.get(controller) ?? '')
-  if (reportedConfigured.length > 0 && configuredUrl.length > 0) {
-    configuredEndpointByController.set(controller, configuredUrl)
-  }
+    : (rememberedConfiguredEndpoint(controller) ?? '')
+  rememberConfiguredEndpoint(controller, configuredUrl)
   const rawServers = Array.isArray(result?.servers) ? result.servers as DiscoveredServer[] : []
   const servers: ServerRow[] = []
   for (const raw of rawServers) {
@@ -457,7 +473,7 @@ export async function runServersCommand(controller: ProfileController, args: str
   // A direct `/servers <url>` for the endpoint the profile was configured with (remembered
   // from an earlier discovery round) is a trusted switch: no credential-sending prompt,
   // just like selecting that same server from the picker.
-  const configuredUrl = configuredEndpointByController.get(controller)
+  const configuredUrl = rememberedConfiguredEndpoint(controller)
   await requestSwitchFlareEndpoint(
     controller,
     trimmed,

@@ -1,20 +1,25 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_UPDATE_REPO,
   UpdateInputError,
+  acquireUpdateLock,
   compareSemver,
+  defaultRunner,
   detectInstallMode,
   detectInstallModeDetail,
+  gitSafetyArgs,
   isGitCheckout,
   parseBaseSemver,
   parseSemver,
   pickLatestSemverTag,
+  resolveGitDir,
   resolveRepoUrl,
   runUpdate,
+  runsDetached,
   type UpdateRunner,
   type UpdateRunnerResult,
 } from '../src/commands/update.js'
@@ -160,7 +165,7 @@ function scriptedCheckout(
     noopMerge?: boolean
     onCall?: (call: Call) => void
     /** Per-call response for commands no rule matches (e.g. a build that fails once). */
-    respond?: (key: string, call: Call) => UpdateRunnerResult | undefined
+    respond?: (key: string, call: Call) => UpdateRunnerResult | Promise<UpdateRunnerResult> | undefined
   } = {},
 ): { runner: UpdateRunner; calls: Call[] } {
   const head = options.head ?? HEAD_COMMIT
@@ -196,7 +201,9 @@ function scriptedCheckout(
     if (answer === undefined) answer = options.respond?.(key, call)
     if (answer === undefined) answer = { ...OK }
     // Model the git state changes of the commands the update and its rollback run.
-    if (answer.ok) {
+    // (A `respond` hook may answer asynchronously; its state changes are modelled by the
+    // hook itself — the default table below only covers synchronous answers.)
+    if (!(answer instanceof Promise) && answer.ok) {
       if (key === 'git merge --ff-only FETCH_HEAD' && !options.noopMerge && onBranch !== null) {
         branchHead = moved
         currentHead = moved
@@ -740,7 +747,7 @@ describe('runUpdate: linked git checkout mode', () => {
       ...CHECKOUT_PREFIX,
       // Fetched from the resolved repo (never a hardcoded `origin`) for the exact tag that
       // `"ref"` reports, then `main` is fast-forwarded to FETCH_HEAD.
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       'git merge --ff-only FETCH_HEAD',
       // Where HEAD ended up: `main` moved to the release commit.
       'git rev-parse HEAD',
@@ -803,7 +810,7 @@ describe('runUpdate: linked git checkout mode', () => {
     expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.6.0'])
     expect(calls.map(callKey)).toEqual([
       ...CHECKOUT_PREFIX,
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.6.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.6.0`,
       'git rev-parse --verify --quiet refs/tags/v0.6.0',
       // A tag is checked out detached at the fetched commit: no local branch is touched.
       'git checkout --detach FETCH_HEAD',
@@ -827,7 +834,7 @@ describe('runUpdate: linked git checkout mode', () => {
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} release`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} release`,
       'git rev-parse --verify --quiet refs/tags/release',
       'git merge --ff-only FETCH_HEAD',
       'git rev-parse HEAD',
@@ -871,7 +878,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       'git merge --ff-only FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
@@ -966,7 +973,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${repo} v0.5.0`,
+      `git fetch --no-tags -- ${repo} v0.5.0`,
       'git merge --ff-only FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
@@ -997,7 +1004,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} release`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} release`,
       'git rev-parse --verify --quiet refs/tags/release',
       'git checkout --detach FETCH_HEAD',
       'git rev-parse HEAD',
@@ -1063,7 +1070,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} dev`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} dev`,
       'git rev-parse --verify --quiet refs/tags/dev',
       // Not the branch the user is on: the fetched commit is checked out detached, so the
       // local `dev` branch (with its unpushed commits) is never touched.
@@ -1115,7 +1122,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       'git rev-parse --verify --quiet refs/tags/v0.5.0',
       'git checkout --detach FETCH_HEAD',
       'git rev-parse HEAD',
@@ -1166,7 +1173,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       'git merge --ff-only FETCH_HEAD',
       'git rev-parse HEAD',
       // Forward install (frozen lockfile, as before).
@@ -1533,7 +1540,7 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       'git merge --ff-only FETCH_HEAD',
       'git rev-parse HEAD',
       'pnpm --version',
@@ -2339,4 +2346,700 @@ describe('runUpdate: default async runner (real subprocesses)', () => {
     // The sleeping child was killed on abort rather than waited out.
     expect(Date.now() - started).toBeLessThan(5_000)
   }, 20_000)
+})
+
+describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4, M5, M6)', () => {
+  const HEAD = HEAD_COMMIT
+  const MOVED = MOVED_COMMIT
+
+  it('traps SIGHUP with exit 129, cleans the temp clone and reports JSON under --json (M3)', async () => {
+    const baselineHup = new Set(process.listeners('SIGHUP'))
+    for (const json of [false, true]) {
+      const root = globalRoot()
+      let tmpDir = ''
+      const io = collect()
+      const code = await runUpdate({
+        packageRoot: root,
+        currentVersion: '0.4.0',
+        env: {},
+        ...(json ? { json: true } : {}),
+        runner: (cmd, args) => {
+          if (cmd === 'npm' && args[0] === 'prefix') return { ...OK, stdout: `${globalPrefixFor(root)}\n` }
+          if (cmd === 'git' && args[0] === 'ls-remote') return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+          if (cmd === 'git' && args[0] === 'clone') {
+            tmpDir = dirname(args.at(-1) ?? '')
+            // The clone (like a Ctrl-C) is interrupted by SIGHUP: a closed terminal must be
+            // treated exactly like SIGINT/SIGTERM — cleanup, no "Updated", exit 129.
+            return new Promise<UpdateRunnerResult>(resolve => {
+              process.kill(process.pid, 'SIGHUP')
+              setTimeout(() => { resolve({ ...OK }) }, 20)
+            })
+          }
+          return { ...OK }
+        },
+        stdout: io.stdout,
+        stderr: io.stderr,
+      })
+      expect(code, `json=${String(json)}`).toBe(129)
+      if (json) {
+        expect(io.lines).toEqual([JSON.stringify({ ok: false, error: 'update interrupted (SIGHUP)' }, null, 2)])
+        expect(io.errors).toEqual([])
+      } else {
+        expect(io.lines).toEqual([])
+        expect(io.errors).toEqual(['update interrupted (SIGHUP)'])
+      }
+      // The temp clone is gone and the SIGHUP handler was detached again.
+      expect(tmpDir.length).toBeGreaterThan(0)
+      expect(existsSync(tmpDir)).toBe(false)
+      expect(process.listeners('SIGHUP').every(listener => baselineHup.has(listener))).toBe(true)
+    }
+  })
+
+  it('rolls a checkout back when SIGHUP lands during the build (M3)', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    let signalled = false
+    const { runner, calls } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]], {
+      root,
+      respond: key => {
+        if (key !== 'npm run build') return undefined
+        if (signalled) {
+          touchDist(root)
+          return { ...OK }
+        }
+        signalled = true
+        return new Promise<UpdateRunnerResult>(resolve => {
+          process.kill(process.pid, 'SIGHUP')
+          setTimeout(() => { resolve({ ok: false, status: null, stdout: '', stderr: '', error: 'interrupted' }) }, 20)
+        })
+      },
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(129)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([`update interrupted (SIGHUP); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    const keys = calls.map(callKey)
+    expect(keys).toContain('git checkout --quiet main')
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
+  })
+
+  it('keeps a rollback failure and its recovery command when a signal lands during the rollback (M5)', async () => {
+    // No dist/ before the update: there is no backup to restore, so only the rollback's own
+    // failure message (and recovery command) can tell the user their install is broken.
+    const root = checkoutRoot('0.5.0')
+    let builds = 0
+    const { runner } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]], {
+      root,
+      respond: key => {
+        if (key !== 'npm run build') return undefined
+        builds += 1
+        if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+        // The rollback rebuild fails too, and a signal lands while it runs.
+        return new Promise<UpdateRunnerResult>(resolve => {
+          process.kill(process.pid, 'SIGINT')
+          setTimeout(() => { resolve({ ok: false, status: 1, stdout: '', stderr: 'tsc failed' }) }, 20)
+        })
+      },
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    // The recovery command survives the late signal instead of being flattened into a bare
+    // "update interrupted (SIGINT)".
+    expect(io.errors).toEqual([
+      `update interrupted (SIGINT) during rollback: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} but the install is broken (dist/ is missing or unusable) — recover with: cd ${root} && npm install --include=dev --no-package-lock && npm run build`,
+    ])
+  })
+
+  it('detaches local children but keeps network git in the parent session (M4)', () => {
+    if (process.platform === 'win32') {
+      // Windows has no session/process-group split: nothing is spawned detached.
+      expect(runsDetached('npm', ['install'])).toBe(false)
+      expect(runsDetached('git', ['fetch', '--', 'r', 'main'])).toBe(false)
+      return
+    }
+    // Network git keeps the parent's session so SSH passphrase / host-key prompts can open
+    // /dev/tty instead of hanging on a pipe.
+    expect(runsDetached('git', ['ls-remote', '--tags', '--refs', 'https://example.invalid/r.git'])).toBe(false)
+    expect(runsDetached('git', ['fetch', '--tags', '--', 'https://example.invalid/r.git', 'v0.5.0'])).toBe(false)
+    expect(runsDetached('git', ['clone', '--depth', '1', '--branch', 'v0.5.0', '--', 'https://example.invalid/r.git', '/tmp/x'])).toBe(false)
+    expect(runsDetached('/usr/bin/git', ['fetch', '--', 'r', 'main'])).toBe(false)
+    // Local git work and package-manager children run in their own process group, so an
+    // abort's group kill reaches the whole tree they spawn.
+    expect(runsDetached('git', ['merge', '--ff-only', 'FETCH_HEAD'])).toBe(true)
+    expect(runsDetached('git', ['checkout', '--detach', 'FETCH_HEAD'])).toBe(true)
+    expect(runsDetached('npm', ['install', '--include=dev', '--prefix', '/tmp/x'])).toBe(true)
+    expect(runsDetached('pnpm', ['install', '--frozen-lockfile'])).toBe(true)
+  })
+
+  it.skipIf(process.platform === 'win32')('spawns network git in the parent session and local children in their own (M4)', async () => {
+    const bin = temp('dsh-tui-update-m4-bin-')
+    const log = join(temp('dsh-tui-update-m4-log-'), 'calls.txt')
+    const git = join(bin, 'git')
+    // `defaultRunner` prepends `-c key=value` safety pairs, so the subcommand is the first
+    // positional argument — and a network command also carries `-c protocol.ext.allow=never`
+    // (the `ext` column below).
+    writeFileSync(git, [
+      '#!/bin/sh',
+      'sub=""',
+      'ext="no"',
+      'while [ $# -gt 0 ]; do',
+      '  arg="$1"',
+      '  shift',
+      '  case "$arg" in',
+      '    -c)',
+      '      if [ $# -gt 0 ]; then',
+      '        cfg="$1"',
+      '        shift',
+      '        if [ "$cfg" = "protocol.ext.allow=never" ]; then ext="yes"; fi',
+      '      fi',
+      '      ;;',
+      '    -*) ;;',
+      '    *) sub="$arg"; break ;;',
+      '  esac',
+      'done',
+      `echo "git $sub $ext $(ps -o sid= -p $$ | tr -d ' ') $$" >> '${log}'`,
+      'case "$sub" in',
+      "  ls-remote) printf '1111111111111111111111111111111111111111\\trefs/tags/v0.5.0\\n' ;;",
+      "  symbolic-ref) printf 'main\\n' ;;",
+      "  rev-parse) printf 'abc123def4567890abc123def4567890abc123de\\n' ;;",
+      'esac',
+      'exit 0',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(git, 0o755)
+    const npmShim = join(bin, 'npm')
+    writeFileSync(npmShim, [
+      '#!/bin/sh',
+      `echo "npm $1 - $(ps -o sid= -p $$ | tr -d ' ') $$" >> '${log}'`,
+      'exit 0',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(npmShim, 0o755)
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const io = collect()
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    const rows = readFileSync(log, 'utf8').trim().split('\n').map(line => line.split(' '))
+    expect(rows.length).toBeGreaterThan(0)
+    // A detached child leads its own session (sid === pid); an attached one shares the
+    // parent's session (sid !== pid). Columns: cmd, subcommand, ext-flag, sid, pid.
+    const detached = (row: string[]): boolean => row[3] === row[4]
+    const byCommand = (cmd: string, sub: string): string[][] =>
+      rows.filter(row => row[0] === cmd && row[1] === sub)
+    for (const row of [...byCommand('git', 'ls-remote'), ...byCommand('git', 'fetch'), ...byCommand('git', 'clone')]) {
+      expect(detached(row), 'network git must keep the controlling terminal').toBe(false)
+      expect(row[2], 'network git must forbid the ext:: transport').toBe('yes')
+    }
+    expect(byCommand('git', 'ls-remote').length).toBeGreaterThan(0)
+    expect(byCommand('git', 'fetch').length).toBeGreaterThan(0)
+    expect(byCommand('git', 'merge').every(detached)).toBe(true)
+    expect(byCommand('git', 'merge').length).toBeGreaterThan(0)
+    // Local git does not carry the network-only `ext::` flag.
+    expect(byCommand('git', 'merge').every(row => row[2] === 'no')).toBe(true)
+    expect(byCommand('npm', 'install').every(detached)).toBe(true)
+    expect(byCommand('npm', 'install').length).toBeGreaterThan(0)
+    expect(byCommand('npm', 'run').every(detached)).toBe(true)
+    expect(byCommand('npm', 'run').length).toBeGreaterThan(0)
+  }, 20_000)
+
+  it('runs the merge move on the non-abortable runner and rolls back once it completes (M6)', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const calls: Call[] = []
+    const signalOn = new Map<string, boolean>()
+    let moved = false
+    const runner: UpdateRunner = (cmd, args, opts) => {
+      calls.push({ cmd, args: [...args] })
+      const key = `${cmd} ${args.join(' ')}`
+      signalOn.set(key, opts.signal !== undefined)
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git status --porcelain') return { ...OK, stdout: '' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${moved ? MOVED : HEAD}\n` }
+      if (key === 'git merge --ff-only FETCH_HEAD') {
+        // The merge itself completes (it is not abortable) and the signal lands meanwhile.
+        return new Promise<UpdateRunnerResult>(resolve => {
+          process.kill(process.pid, 'SIGINT')
+          setTimeout(() => {
+            moved = true
+            resolve({ ...OK })
+          }, 20)
+        })
+      }
+      if (key === `git reset --hard ${HEAD}`) {
+        moved = false
+        return { ...OK }
+      }
+      if (key === 'git checkout --quiet main') return { ...OK }
+      if (key === 'npm run build') {
+        touchDist(root)
+        return { ...OK }
+      }
+      return { ...OK }
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    // The merge is a short local git operation: no abort signal is handed to it, so it
+    // cannot be torn in half — the interrupt is noticed right after and rolled back.
+    expect(signalOn.get('git merge --ff-only FETCH_HEAD')).toBe(false)
+    // The network fetch stays abortable so Ctrl-C during a slow fetch ends the run at once.
+    expect(signalOn.get(`git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`)).toBe(true)
+    const keys = calls.map(callKey)
+    expect(keys).toContain('git checkout --quiet main')
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys.at(-1)).toBe('npm run build')
+  })
+
+  it('stops before the move when a signal lands during the fetch (M6)', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const calls: Call[] = []
+    const runner: UpdateRunner = (cmd, args) => {
+      calls.push({ cmd, args: [...args] })
+      const key = `${cmd} ${args.join(' ')}`
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git status --porcelain') return { ...OK, stdout: '' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${HEAD}\n` }
+      if (key.startsWith('git fetch ')) {
+        return new Promise<UpdateRunnerResult>(resolve => {
+          process.kill(process.pid, 'SIGINT')
+          setTimeout(() => { resolve({ ...OK }) }, 20)
+        })
+      }
+      return { ...OK }
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual(['update interrupted (SIGINT)'])
+    const keys = calls.map(callKey)
+    expect(keys.some(key => key.startsWith('git merge'))).toBe(false)
+    expect(keys.some(key => key.startsWith('git checkout --detach'))).toBe(false)
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain('npm run build')
+    expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
+  })
+})
+
+describe('runUpdate: --ref validation, checkout lock, ext:: block and describeFailure (zero-bug A)', () => {
+  describe('--ref is a single tag or branch, never a refspec', () => {
+    const badRefs = [
+      '+refs/tags/v0.6.0:refs/heads/feature', // a forced refspec
+      'v0.6.0:refs/heads/feature', // a refspec
+      '+v0.6.0', // a leading + (forced update)
+      'v0.*', // a glob
+      'v0.4.0..v0.5.0', // a range
+      'v0.5.0 dev', // whitespace
+      'v0.5.0\tdev',
+      'v0.5.0\x01', // a control character
+    ]
+
+    it('refuses refspec, glob, range, whitespace and control values with exit 2 before running anything', async () => {
+      for (const ref of badRefs) {
+        const root = checkoutRoot('0.5.0')
+        const { runner, calls } = scriptedCheckout([])
+        const io = collect()
+        expect(await runUpdate({
+          packageRoot: root, currentVersion: '0.4.0', ref, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+        }), ref).toBe(2)
+        expect(io.errors, ref).toEqual([expect.stringMatching(/^--ref must /)])
+        // Bad input is refused before any command runs (no ls-remote, no status).
+        expect(calls, ref).toEqual([])
+      }
+    })
+
+    it('reports the refusal as JSON too and never echoes the value', async () => {
+      const root = checkoutRoot('0.5.0')
+      const { runner, calls } = scriptedCheckout([])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.4.0', ref: 'v0.6.0:refs/heads/secret-branch', json: true, env: {}, runner,
+        stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      const parsed = JSON.parse(io.lines.join('\n')) as { ok: boolean; error: string }
+      expect(parsed.ok).toBe(false)
+      expect(parsed.error).toMatch(/^--ref must name a single tag or branch/)
+      expect(parsed.error).not.toContain('secret-branch')
+      expect(calls).toEqual([])
+    })
+
+    it('still accepts a plain tag or branch name', async () => {
+      const tagRoot = checkoutRoot('0.6.0')
+      const tag = scriptedCheckout([
+        ['git rev-parse --verify --quiet refs/tags/v0.6.0', { stdout: 'abcdef1234567890\n' }],
+      ])
+      const tagIo = collect()
+      expect(await runUpdate({
+        packageRoot: tagRoot, currentVersion: '0.4.0', ref: 'v0.6.0', env: {}, runner: tag.runner,
+        stdout: tagIo.stdout, stderr: tagIo.stderr,
+      })).toBe(0)
+      const branchRoot = checkoutRoot('0.6.0')
+      const branch = scriptedCheckout([
+        ['git rev-parse --verify --quiet refs/tags/release', { ok: false, status: 1, stdout: '', stderr: '' }],
+      ], { branch: 'release' })
+      const branchIo = collect()
+      expect(await runUpdate({
+        packageRoot: branchRoot, currentVersion: '0.4.0', ref: 'release', env: {}, runner: branch.runner,
+        stdout: branchIo.stdout, stderr: branchIo.stderr,
+      })).toBe(0)
+    })
+  })
+
+  describe('per-checkout update lock', () => {
+    const LOCK_NAME = 'dsh-tui-update.lock'
+
+    it('resolves a worktree-style .git file to its target git dir', () => {
+      const dirRoot = temp('dsh-tui-gitdir-dir-')
+      mkdirSync(join(dirRoot, '.git'))
+      expect(resolveGitDir(dirRoot)).toBe(join(dirRoot, '.git'))
+      const fileRoot = temp('dsh-tui-gitdir-file-')
+      const real = temp('dsh-tui-gitdir-real-')
+      writeFileSync(join(fileRoot, '.git'), `gitdir: ${real}\n`)
+      expect(resolveGitDir(fileRoot)).toBe(real)
+    })
+
+    it('creates the lock atomically as 0600 with this pid and refuses a second holder', () => {
+      const gitDir = temp('dsh-tui-lock-')
+      const first = acquireUpdateLock(gitDir)
+      expect(first.ok).toBe(true)
+      const path = join(gitDir, LOCK_NAME)
+      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`)
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+      // A second acquire while this process lives is refused with the holder's pid.
+      const second = acquireUpdateLock(gitDir)
+      expect(second.ok).toBe(false)
+      if (!second.ok) expect(second.error).toContain(`already running for this checkout (pid ${process.pid})`)
+      rmSync(path, { force: true })
+    })
+
+    it('replaces a stale lock whose pid is gone', () => {
+      const gitDir = temp('dsh-tui-lock-stale-')
+      // Spawn a child that exits at once: its pid is certainly no longer alive.
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      writeFileSync(join(gitDir, LOCK_NAME), `${dead}\n`)
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(true)
+      expect(readFileSync(join(gitDir, LOCK_NAME), 'utf8')).toBe(`${process.pid}\n`)
+    })
+
+    it('refuses a second update while a live lock is held, without touching git', async () => {
+      const root = checkoutRoot('0.5.0')
+      const lockPath = join(root, '.git', LOCK_NAME)
+      writeFileSync(lockPath, `${process.pid}\n`)
+      const { runner, calls } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(1)
+      // Refused before any git command — not even the network ls-remote runs.
+      expect(calls).toEqual([])
+      expect(io.errors).toEqual([
+        `update failed: another dsh-tui update is already running for this checkout (pid ${process.pid})`,
+      ])
+      // The other update's lock is left alone.
+      expect(readFileSync(lockPath, 'utf8')).toBe(`${process.pid}\n`)
+    })
+
+    it('recovers from a stale lock and releases its own lock on success and on failure', async () => {
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      // Success after a stale lock: the update runs and the lock is gone afterwards.
+      const root = checkoutRoot('0.5.0')
+      const lockPath = join(root, '.git', LOCK_NAME)
+      writeFileSync(lockPath, `${dead}\n`)
+      let heldDuringBuild = ''
+      const ok = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]], {
+        respond: key => {
+          if (key === 'npm run build') heldDuringBuild = existsSync(lockPath) ? readFileSync(lockPath, 'utf8') : 'missing'
+          return undefined
+        },
+      })
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.4.0', env: {}, runner: ok.runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(0)
+      expect(heldDuringBuild).toBe(`${process.pid}\n`)
+      expect(existsSync(lockPath)).toBe(false)
+
+      // Failure: the lock is released after a failing build too.
+      const failRoot = checkoutRoot('0.5.0')
+      const failLock = join(failRoot, '.git', LOCK_NAME)
+      const bad = scriptedCheckout(
+        [
+          ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+          ['git diff --name-only', { stdout: '' }],
+        ],
+        { respond: key => (key === 'npm run build' ? { ok: false, status: 1, stdout: '', stderr: 'tsc failed' } : undefined) },
+      )
+      const failIo = collect()
+      expect(await runUpdate({
+        packageRoot: failRoot, currentVersion: '0.4.0', env: {}, runner: bad.runner, stdout: failIo.stdout, stderr: failIo.stderr,
+      })).toBe(1)
+      expect(existsSync(failLock)).toBe(false)
+
+      // Interrupt: a signal mid-build still releases the lock (the finally in runUpdate).
+      const sigRoot = checkoutRoot('0.5.0')
+      const sigLock = join(sigRoot, '.git', LOCK_NAME)
+      const sig = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]], {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          return new Promise<UpdateRunnerResult>(resolve => {
+            process.kill(process.pid, 'SIGINT')
+            setTimeout(() => { resolve({ ...OK }) }, 20)
+          })
+        },
+      })
+      const sigIo = collect()
+      expect(await runUpdate({
+        packageRoot: sigRoot, currentVersion: '0.4.0', env: {}, runner: sig.runner, stdout: sigIo.stdout, stderr: sigIo.stderr,
+      })).toBe(130)
+      expect(existsSync(sigLock)).toBe(false)
+    }, 20_000)
+
+    it('takes no lock for --check or for the global flow', async () => {
+      const root = checkoutRoot('0.5.0')
+      const { runner, calls } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.4.0', check: true, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(0)
+      expect(calls.map(callKey)).toEqual([`git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`])
+      expect(existsSync(join(root, '.git', LOCK_NAME))).toBe(false)
+
+      // A global install has no checkout to protect: a stray checkout lock file in some
+      // unrelated directory must not block it (and none is created).
+      const globalDir = globalRoot()
+      const { runner: globalRunner } = scripted(
+        [
+          ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+          ['npm pack', { stdout: 'dsh-tui-0.4.0.tgz\n' }],
+        ],
+        call => {
+          if (call.cmd === 'git' && call.args[0] === 'clone') {
+            const cloneDir = call.args.at(-1) ?? ''
+            mkdirSync(cloneDir, { recursive: true })
+            writeFileSync(join(cloneDir, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.4.0' }))
+          }
+        },
+      )
+      const globalIo = collect()
+      expect(await runUpdate({
+        packageRoot: globalDir, currentVersion: '0.3.2', env: {}, runner: globalRunner,
+        stdout: globalIo.stdout, stderr: globalIo.stderr,
+      })).toBe(0)
+      expect(existsSync(join(globalDir, '.git'))).toBe(false)
+    }, 20_000)
+  })
+
+  describe('ext:: transport and git safety flags', () => {
+    it('refuses an ext:: repository URL outright, before any command runs', async () => {
+      const root = checkoutRoot('0.5.0')
+      const { runner, calls } = scriptedCheckout([])
+      for (const repo of ['ext::sh -c "touch /tmp/pwned"', 'ext::/bin/sh', 'EXT::sh -c id']) {
+        const io = collect()
+        expect(await runUpdate({
+          packageRoot: root, currentVersion: '0.4.0', repo, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+        }), repo).toBe(2)
+        expect(io.errors[0], repo).toContain('must not use the ext:: transport')
+      }
+      expect(calls).toEqual([])
+      expect(() => resolveRepoUrl({ repo: 'ext::sh -c id', packageRoot: root, env: {} })).toThrow(UpdateInputError)
+    })
+
+    it('adds -c protocol.ext.allow=never to every network git command only', () => {
+      const network = ['-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never']
+      expect(gitSafetyArgs('git', ['ls-remote', '--tags', '--refs', 'https://example.invalid/r.git'])).toEqual(network)
+      expect(gitSafetyArgs('git', ['fetch', '--no-tags', '--', 'https://example.invalid/r.git', 'v0.5.0'])).toEqual(network)
+      expect(gitSafetyArgs('git', ['clone', '--depth', '1', '--branch', 'v0.5.0', '--', 'r', '/tmp/x'])).toEqual(network)
+      expect(gitSafetyArgs('/usr/bin/git', ['fetch', '--', 'r', 'main'])).toEqual(network)
+      // Local git work carries only the fsmonitor guard; npm/pnpm carry nothing.
+      expect(gitSafetyArgs('git', ['merge', '--ff-only', 'FETCH_HEAD'])).toEqual(['-c', 'core.fsmonitor=false'])
+      expect(gitSafetyArgs('git', ['status', '--porcelain'])).toEqual(['-c', 'core.fsmonitor=false'])
+      expect(gitSafetyArgs('npm', ['install'])).toEqual([])
+      expect(gitSafetyArgs('pnpm', ['install', '--frozen-lockfile'])).toEqual([])
+    })
+  })
+
+  describe('targeted fetch without --tags', () => {
+    it('fetches only the exact target ref so a divergent local tag cannot abort it', async () => {
+      const root = checkoutRoot('0.5.0')
+      const { runner, calls } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(0)
+      const fetch = calls.find(call => call.cmd === 'git' && call.args[0] === 'fetch')
+      expect(fetch?.args).toEqual(['fetch', '--no-tags', '--', DEFAULT_UPDATE_REPO, 'v0.5.0'])
+      expect(fetch?.args).not.toContain('--tags')
+    })
+
+    it.skipIf(process.platform === 'win32')('real git: --no-tags still fetches the tag while --tags aborts on a clobbered local tag', async () => {
+      const home = temp('dsh-tui-fetch-home-')
+      const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
+      const git = (cwd: string, args: string[]): string =>
+        execFileSync('git', args, { cwd, env, encoding: 'utf8' })
+      const remote = temp('dsh-tui-fetch-remote-')
+      git(remote, ['init', '--quiet', '-b', 'main'])
+      git(remote, ['config', 'user.email', 'test@example.invalid'])
+      git(remote, ['config', 'user.name', 'test'])
+      writeFileSync(join(remote, 'file.txt'), 'one\n')
+      git(remote, ['add', '-A'])
+      git(remote, ['commit', '-qm', 'one'])
+      git(remote, ['tag', 'v0.5.0'])
+
+      const local = temp('dsh-tui-fetch-local-')
+      git(local, ['clone', '--quiet', remote, '.'])
+      git(local, ['config', 'user.email', 'test@example.invalid'])
+      git(local, ['config', 'user.name', 'test'])
+      // A local commit plus a local tag with the same name but another target: a divergent tag.
+      git(local, ['commit', '--quiet', '--allow-empty', '-m', 'local'])
+      git(local, ['tag', '-f', 'v0.5.0'])
+
+      // The exact command `update` issues succeeds: the requested ref is fetched into
+      // FETCH_HEAD without touching the divergent local tag.
+      const targeted = await defaultRunner('git', ['fetch', '--no-tags', '--', remote, 'v0.5.0'], { cwd: local, env })
+      expect(targeted.ok, targeted.stderr).toBe(true)
+      // Control: the old `--tags` form aborts on the clobbered tag — the bug this avoids.
+      const legacy = await defaultRunner('git', ['fetch', '--tags', '--', remote, 'v0.5.0'], { cwd: local, env })
+      expect(legacy.ok).toBe(false)
+      expect(legacy.stderr).toMatch(/clobber|rejected/i)
+    }, 20_000)
+  })
+
+  describe('describeFailure prefers the real diagnostic', () => {
+    it('reports the fatal: line instead of cloning chatter', async () => {
+      const root = globalRoot()
+      const { runner } = scripted([
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+        ['git clone', {
+          ok: false, status: 128, stdout: '',
+          stderr: "Cloning into 'repo'...\nFrom https://example.invalid/r.git\nhint: try something else\nfatal: repository 'https://example.invalid/r.git' not found\n",
+        }],
+      ])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.3.2', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(1)
+      expect(io.errors).toEqual([
+        "update failed: git clone v0.4.0 failed: fatal: repository 'https://example.invalid/r.git' not found",
+      ])
+    })
+
+    it('prefers an error: line over noise, and skips hint/warning/progress lines without a fatal line', async () => {
+      const root = globalRoot()
+      const withError = scripted([
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+        ['git clone', {
+          ok: false, status: 128, stdout: '',
+          stderr: "Cloning into 'repo'...\nwarning: retrying after transient error\nremote: internal\nError: could not read from remote repository\n",
+        }],
+      ])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.3.2', env: {}, runner: withError.runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(1)
+      expect(io.errors).toEqual(['update failed: git clone v0.4.0 failed: Error: could not read from remote repository'])
+
+      const noisy = scripted([
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+        ['git clone', {
+          ok: false, status: 128, stdout: '',
+          stderr: "Cloning into 'repo'...\nFrom https://example.invalid/r.git\nhint: some advice\nRPC failed; curl 56\n",
+        }],
+      ])
+      const noisyIo = collect()
+      expect(await runUpdate({
+        packageRoot: root, currentVersion: '0.3.2', env: {}, runner: noisy.runner, stdout: noisyIo.stdout, stderr: noisyIo.stderr,
+      })).toBe(1)
+      expect(noisyIo.errors).toEqual(['update failed: git clone v0.4.0 failed: RPC failed; curl 56'])
+    })
+  })
+})
+
+describe('runUpdate: no-op move rollback, timeout and quoted recovery (zero-bug A)', () => {
+  it('skips the clean+rebuild when a failed move changed nothing and dist/ is intact', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner, calls } = scriptedCheckout(
+      [['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]],
+      {
+        respond: key => (key === 'git merge --ff-only FETCH_HEAD'
+          ? { ok: false, status: 1, stdout: '', stderr: 'fatal: Not possible to fast-forward, aborting.\n' }
+          : undefined),
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    // The fast-forward was refused before anything moved: HEAD and branch are unchanged and
+    // `dist/` is still the pre-update build, so there is nothing to reset and no reason to
+    // run `npm run clean && npm run build` during rollback.
+    expect(keys.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(keys.filter(key => key === 'npm run build')).toEqual([])
+    expect(io.errors).toEqual([
+      `update failed: cannot fast-forward main to v0.5.0: fatal: Not possible to fast-forward, aborting.; the checkout was already at ${HEAD_COMMIT.slice(0, 12)}`,
+    ])
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+  })
+
+  it('shell-quotes a package root with spaces in the recovery command', async () => {
+    if (process.platform === 'win32') return
+    const outer = temp('dsh-tui-update-space-')
+    const root = join(outer, 'my dsh tui')
+    mkdirSync(join(root, '.git'), { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.5.0' }))
+    const { runner } = scriptedCheckout(
+      [['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]],
+      {
+        respond: key => (key === 'npm run build'
+          ? { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          : undefined),
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    // Both builds failed and there was no backup dist/ to restore: the message must name the
+    // broken install and print a recovery command that still works for a path with spaces.
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rolled back to ${HEAD_COMMIT.slice(0, 12)} but the install is broken (dist/ is missing or unusable) — recover with: cd '${root}' && npm install --include=dev --no-package-lock && npm run build`,
+    ])
+  })
+
+  it('uses a 300 s default child timeout (a slow clone/install/build is not killed at 120 s)', async () => {
+    const delays: number[] = []
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      delays.push(typeof ms === 'number' ? ms : 0)
+      // Never fire the timer: only the requested delay matters here.
+      void fn
+      void rest
+      return { unref: () => {}, ref: () => {} } as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout)
+    try {
+      const result = await defaultRunner('sh', ['-c', 'true'], {})
+      expect(result.ok).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(delays).toContain(300_000)
+    expect(delays).not.toContain(120_000)
+  })
 })

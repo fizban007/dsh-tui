@@ -837,6 +837,130 @@ describe('profile picker and flash seam (Wave 1B)', () => {
   })
 })
 
+describe('Flare /servers through the mounted App (zero-bug A)', () => {
+  const CONFIGURED = 'http://127.0.0.1:8001'
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-app-servers-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  /**
+   * A mounted `<App />` with the real Flare profile on a fake controller whose `profileHost`
+   * answers discovery (reporting the configured endpoint) and the endpoint switch. The App
+   * hands the profile a ProfileController view per command, so anything `/servers` remembers
+   * across commands has to survive that.
+   */
+  function mountFlareServers(): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+    requests: Array<{ method: string; params?: unknown }>
+  } {
+    const { controller, set } = fakeController(baseState([], {
+      status: 'idle', inFlight: false,
+      bridgeMethods: ['flare/discover-servers', 'flare/set-endpoint'],
+    }))
+    const requests: Array<{ method: string; params?: unknown }> = []
+    const host = {
+      get state() { return controller.getSnapshot() },
+      set: (patch: Partial<SessionState>) => { set({ ...controller.getSnapshot(), ...patch }) },
+      addNotice: () => {},
+      append: () => {},
+      nextItemId: () => 1,
+      request: async (method: string, params?: unknown) => {
+        requests.push({ method, ...(params === undefined ? {} : { params }) })
+        if (method === 'flare/discover-servers') {
+          return {
+            currentUrl: CONFIGURED,
+            configuredBaseUrl: CONFIGURED,
+            servers: [
+              { url: CONFIGURED, name: 'local', modelId: 'flare-1', reachable: true, current: true, source: 'current' },
+              { url: 'http://10.0.0.5:8001', name: 'studio', modelId: 'flare-max', reachable: true, source: 'mdns' },
+            ],
+          }
+        }
+        if (method === 'flare/set-endpoint') {
+          const url = (params as { url?: string } | undefined)?.url ?? ''
+          return { url, modelId: 'flare-1' }
+        }
+        return {}
+      },
+    }
+    ;(controller as unknown as { profileHost?: unknown }).profileHost = host
+    ;(controller as unknown as { profile?: unknown }).profile = flareProfile
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout, requests }
+  }
+
+  it('skips credential confirmation for /servers <configuredUrl> typed after a discovery round', async () => {
+    const { app, stdin, stdout, requests } = mountFlareServers()
+    await tick()
+    // `/servers` with no arguments: discovery reports the configured endpoint, the picker opens.
+    stdin.write('/servers')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+    // Esc closes the picker without choosing an endpoint.
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 250) })
+    await tick()
+
+    // Now `/servers <configured URL>`, dispatched as a NEW slash command: the App hands the
+    // profile a fresh controller view, yet the configured endpoint remembered during discovery
+    // must still be found (it is keyed on the stable profileHost), so the switch happens
+    // directly with no "Send API key to this server?" confirmation.
+    stdin.write(`/servers ${CONFIGURED}/`)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/` } })
+    app.unmount()
+    await tick()
+    expect(stdout.text()).not.toContain('Send API key to this server?')
+  }, 20_000)
+
+  it('still confirms an unvetted mDNS host typed directly through the mounted App', async () => {
+    const { app, stdin, stdout, requests } = mountFlareServers()
+    await tick()
+    // Fresh mount, no discovery this time: the mDNS host is neither configured nor saved, so
+    // the App paints the confirmation picker with Cancel preselected (row 0) and sends nothing.
+    stdin.write('/servers http://10.0.0.5:8001')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(requests).toEqual([])
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Send API key to this server?')
+    expect(frame).toContain('Cancel')
+    expect(frame).toContain('Confirm switch to http://10.0.0.5:8001')
+  }, 20_000)
+})
+
 describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () => {
   // Ink buffers a lone ESC until its escape-sequence timeout flushes it, so the key needs
   // longer than the 20 ms `tick` used for plain text.

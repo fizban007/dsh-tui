@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -354,6 +354,70 @@ describe('readWorkingTreeDiff', () => {
     expect(res.unstagedDiff).toContain('+two')
   })
 
+  it('never runs a repository hook (post-index-change) during a /diff read', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-hook-markers-')
+    // `git diff` refreshes git's stat cache and REWRITES the index when a tracked file's
+    // mtime changed (same bytes, newer mtime) — and rewriting the index fires
+    // `post-index-change`. The hook writes a marker so its execution is observable.
+    const hook = join(repo, '.git', 'hooks', 'post-index-change')
+    writeFileSync(hook, `#!/bin/sh\ntouch '${join(markers, 'hook')}'\n`, 'utf8')
+    chmodSync(hook, 0o755)
+    const stale = (seconds: number): void => {
+      const stamp = new Date(Date.now() + seconds * 1_000)
+      utimesSync(join(repo, 'a.txt'), stamp, stamp)
+    }
+
+    // Control: with the repository's own hooks enabled a plain `git diff` runs the hook.
+    stale(100)
+    execFileSync('git', ['-C', repo, 'diff', '--no-ext-diff'], { encoding: 'utf8' })
+    expect(readdirSync(markers)).toEqual(['hook'])
+    rmSync(join(markers, 'hook'), { force: true })
+
+    // `readWorkingTreeDiff` neutralises `core.hooksPath`, so the refresh neither fires the
+    // hook nor fails the read.
+    stale(200)
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    expect(res.repoRoot.length).toBeGreaterThan(0)
+  })
+
+  it('fails closed on a non-UTF-8 driver name instead of running the filter', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-rawkey-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-rawkey-scripts-')
+    const clean = join(scripts, 'clean.sh')
+    writeFileSync(clean, `#!/bin/sh\ntouch '${join(markers, 'clean')}'\ncat\n`, 'utf8')
+    chmodSync(clean, 0o700)
+    // `[filter "a\xffb"] clean = …` — a subsection name with a byte that is not valid
+    // UTF-8. Written as raw bytes: a JavaScript string would have re-encoded it as U+FFFD
+    // and named a different driver. `.gitattributes` selects it for every `*.txt`.
+    const configPath = join(repo, '.git', 'config')
+    const filterLine = Buffer.concat([
+      Buffer.from('[filter "a'),
+      Buffer.from([0xff]),
+      Buffer.from(`b"]\n\tclean = ${clean}\n`),
+    ])
+    writeFileSync(configPath, Buffer.concat([readFileSync(configPath), filterLine]))
+    writeFileSync(
+      join(repo, '.gitattributes'),
+      Buffer.concat([Buffer.from('*.txt filter=a'), Buffer.from([0xff]), Buffer.from('b\n')]),
+    )
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+    // The listing sees the raw bytes (byte-wise C-locale matching) and refuses to decode
+    // them as a UTF-8 key, so the read fails closed before git diff can run the filter.
+    const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
+    expect(listed.ok).toBe(false)
+    expect(listed.error).toMatch(/not valid UTF-8/)
+    await expect(neutralConfigEntries(repo, isolatedGitEnv())).rejects.toThrow(/not valid UTF-8/)
+
+    const res = await readWorkingTreeDiff(repo)
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.error).toMatch(/could not neutralise git configuration: .*not valid UTF-8/)
+    expect(readdirSync(markers)).toEqual([])
+  })
+
   it('marks a diff stream that hits the 512 KiB cap as truncated instead of failing', async () => {
     const repo = gitRepo()
     const lines = Array.from({ length: 60_000 }, (_, index) => `line ${index}`).join('\n')
@@ -399,7 +463,7 @@ describe('git config neutraliser listing (B2)', () => {
     expect(listed).toEqual({ ok: true, stdout: '' })
     // Nothing to neutralise beyond the base entries: the call still succeeds.
     const entries = await neutralConfigEntries(repo, isolatedGitEnv())
-    expect(entries.map(entry => entry.key)).toEqual(['core.fsmonitor', 'diff.external', 'core.pager'])
+    expect(entries.map(entry => entry.key)).toEqual(['core.fsmonitor', 'diff.external', 'core.pager', 'core.hooksPath'])
   })
 
   it('lists only executable driver keys, so 100k inert diff.algorithm keys cannot hide them', async () => {

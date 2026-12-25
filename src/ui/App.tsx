@@ -1213,30 +1213,41 @@ export function App({
    * The `ProfileController` view handed to a profile's `handleCommand`: the controller's
    * own surface plus the core's picker and footer flash, so a profile can own its data
    * (e.g. a list of servers) while the core owns the chrome.
+   *
+   * Built once per mount and cached: a profile may key in-memory state on the controller
+   * object (a `WeakMap` remembering its configured endpoint, say), so every command has to
+   * receive the SAME view rather than a fresh object literal. The cached view delegates
+   * through `latest` so it always sees the current controller and render closures.
    */
-  const profileController = (): ProfileController => ({
-    profileHost: controller.profileHost,
-    getSnapshot: () => controller.getSnapshot(),
-    answerApproval: (outcome, id) => controller.answerApproval(outcome, id),
-    addInfo: lines => controller.addInfo(lines),
-    openPicker: (spec) => {
-      setPicker({
-        action: 'profile',
-        title: spec.title,
-        ...(spec.subtitle === undefined ? {} : { subtitle: spec.subtitle }),
-        rows: spec.rows.map(row => ({
-          label: row.label,
-          ...(row.detail === undefined ? {} : { detail: row.detail }),
-          value: row.value,
-        })),
-        index: 0,
-        filter: '',
-        filterable: spec.filterable !== false,
-        onSelect: spec.onSelect,
-      })
-    },
-    flash: (text, seconds) => showFlash(text, seconds),
-  })
+  const profileControllerRef = useRef<ProfileController | undefined>(undefined)
+  const profileControllerLatest = useRef({ controller, showFlash })
+  profileControllerLatest.current = { controller, showFlash }
+  const profileController = (): ProfileController => {
+    profileControllerRef.current ??= {
+      get profileHost() { return profileControllerLatest.current.controller.profileHost },
+      getSnapshot: () => profileControllerLatest.current.controller.getSnapshot(),
+      answerApproval: (outcome, id) => profileControllerLatest.current.controller.answerApproval(outcome, id),
+      addInfo: lines => profileControllerLatest.current.controller.addInfo(lines),
+      openPicker: (spec) => {
+        setPicker({
+          action: 'profile',
+          title: spec.title,
+          ...(spec.subtitle === undefined ? {} : { subtitle: spec.subtitle }),
+          rows: spec.rows.map(row => ({
+            label: row.label,
+            ...(row.detail === undefined ? {} : { detail: row.detail }),
+            value: row.value,
+          })),
+          index: 0,
+          filter: '',
+          filterable: spec.filterable !== false,
+          onSelect: spec.onSelect,
+        })
+      },
+      flash: (text, seconds) => profileControllerLatest.current.showFlash(text, seconds),
+    }
+    return profileControllerRef.current
+  }
 
   /**
    * `/diff`: read the working tree and open (or refresh) the overlay for `tab`.

@@ -8,8 +8,27 @@ const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
  * `@` — so a userinfo that itself contains an `@` (`ssh://user@foo:SECRET@evil.com/r.git`)
  * is matched whole up to the LAST `@` of the authority instead of leaking the password
  * after the first one.
+ *
+ * The lookbehind anchors the scheme at the start of a word (`git+ssh://` and `see:https://`
+ * still match, an `xhttps://` inside a longer run does not): without it every offset inside
+ * a long non-URL blob (`'a'.repeat(100_000)`) began a `[a-z0-9+.-]*` scan that ran to the
+ * end of the string, which made redaction quadratic — seconds for one 100 KB line.
  */
-const URL_USERINFO_SOURCE = '([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#]+)@'
+const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#]+)@'
+
+/**
+ * The same userinfo for the spellings WHATWG `new URL` accepts without a literal `//`:
+ * `https:user:pass@host`, `https:/\user:pass@host`, `https:\\user:pass@host` (special
+ * schemes treat `\` as `/`). Only an `http`/`https` base (with any npm `git+` prefixes) can
+ * parse a userinfo this way, and the userinfo run is bounded at 512 characters so a
+ * pathological string full of `http:` crumbs cannot go quadratic either.
+ */
+const URL_USERINFO_LOOSE_SOURCE =
+  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9+.-]*\\+)*https?:[\\\\/]*)([^\\s/?#]{1,512})@'
+
+/** Anchored single-match testers (no `g`: a shared global regex carries `lastIndex`). */
+const URL_USERINFO_TEST = new RegExp(URL_USERINFO_SOURCE, 'i')
+const URL_USERINFO_LOOSE_TEST = new RegExp(URL_USERINFO_LOOSE_SOURCE, 'i')
 
 export interface SecretScanOptions {
   /** Ignore values that are filesystem paths (used when scanning an inherited environment). */
@@ -49,14 +68,73 @@ export function effectiveSecretValues(targetEnv: Record<string, string> = {}, ba
   return environmentSecretValues({ ...base, ...targetEnv })
 }
 
-/** Whether a value embeds URL credentials (`scheme://user[:pass]@host`). */
-export function urlHasCredentials(value: string): boolean {
-  return new RegExp(URL_USERINFO_SOURCE, 'i').test(value)
+/** `git+https://…`, `git+git+https://…`: npm's shorthand for the URL underneath. */
+function stripGitPrefixes(token: string): string {
+  let out = token
+  while (/^git\+/i.test(out)) out = out.slice('git+'.length)
+  return out
 }
 
-/** Replace URL credentials' userinfo with `[redacted]`. */
+/**
+ * Whether a value embeds URL credentials (`scheme://user[:pass]@host`).
+ *
+ * Also catches the spellings `new URL(...)` accepts without a literal `//`
+ * (`https:user:pass@host`, `https:/\user:pass@host`, `https:\\user:pass@host`) and npm's
+ * repeated `git+` prefixes: every whitespace-separated token is parsed with `new URL` (after
+ * the prefixes are stripped) and any userinfo counts.
+ */
+export function urlHasCredentials(value: string): boolean {
+  const text = String(value ?? '')
+  if (text.length === 0) return false
+  if (URL_USERINFO_TEST.test(text) || URL_USERINFO_LOOSE_TEST.test(text)) return true
+  for (const token of text.split(/\s+/)) {
+    if (token.length === 0) continue
+    let url: URL
+    try {
+      url = new URL(stripGitPrefixes(token))
+    } catch {
+      continue
+    }
+    if (url.username.length > 0 || url.password.length > 0) return true
+  }
+  return false
+}
+
+/**
+ * Sensitive query-string parameter names: a token in `?access_token=…` is as good as one in
+ * the userinfo, and error/warning messages print repository URLs. Anchored on a `?` or `&`
+ * so `?monkey=1` never matches `key`.
+ */
+const SENSITIVE_QUERY_NAMES = [
+  'access_token',
+  'token',
+  'key',
+  'secret',
+  'auth',
+  'password',
+  'api_key',
+  'apikey',
+  'private_token',
+]
+const SENSITIVE_QUERY_SOURCE = `([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[^&#\\s"']+`
+
+/** Replace the value of every sensitive query parameter with `[redacted]`. */
+function redactSensitiveQueryParams(text: string): string {
+  if (!text.includes('=')) return text
+  return text.replace(new RegExp(SENSITIVE_QUERY_SOURCE, 'gi'), '$1[redacted]')
+}
+
+/** Replace URL credentials' userinfo with `[redacted]` and sensitive query values too. */
 export function redactUrlCredentials(text: string): string {
-  return text.replace(new RegExp(URL_USERINFO_SOURCE, 'gi'), '$1[redacted]@')
+  if (text.length === 0) return text
+  // No `@`, no userinfo: skip both userinfo scans entirely (a fast path for URL-free text).
+  let out = text
+  if (out.includes('@')) {
+    out = out
+      .replace(new RegExp(URL_USERINFO_SOURCE, 'gi'), '$1[redacted]@')
+      .replace(new RegExp(URL_USERINFO_LOOSE_SOURCE, 'gi'), '$1[redacted]@')
+  }
+  return redactSensitiveQueryParams(out)
 }
 
 /**

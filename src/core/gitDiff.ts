@@ -6,8 +6,9 @@
  * The module is defensive in three directions. Every `git` call runs through the shared
  * neutraliser (`src/state/checkpoints.ts`): the environment drops inherited repository
  * pointers, `GIT_CONFIG*` and `GIT_EXTERNAL_DIFF` and sets `GIT_NO_LAZY_FETCH=1` /
- * `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor`, `diff.external`, `core.pager`, every
- * configured `filter.<driver>.*` and `diff.<driver>.(textconv|command)` are nulled — and
+ * `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor`, `diff.external`, `core.pager`,
+ * `core.hooksPath`, every configured `filter.<driver>.*` and
+ * `diff.<driver>.(textconv|command)` are nulled — and
  * the diff calls add `--no-ext-diff` and `--no-textconv` on top, so a repository the
  * agent can write cannot run a command through `.git/config` or `.gitattributes`.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
@@ -32,12 +33,20 @@ const GIT_LISTING_MAX_BYTES = 4 * 1024 * 1024
 const GIT_SMALL_MAX_BYTES = 64 * 1024
 
 /**
- * Flags every invocation carries: no fsmonitor hook, no external diff driver and no
- * pager, so repository configuration can never spawn a command for a `/diff` read.
- * (`--no-ext-diff` is what actually disables an external driver; `-c diff.external=`
- * clears the configured value as well, and `core.pager=cat` keeps output plain.)
+ * Flags every invocation carries: no fsmonitor hook, no external diff driver, no pager and
+ * no repository hooks, so repository configuration can never spawn a command for a `/diff`
+ * read. (`--no-ext-diff` is what actually disables an external driver; `-c diff.external=`
+ * clears the configured value as well, `core.pager=cat` keeps output plain, and
+ * `core.hooksPath=/dev/null` points hook lookup at a file so no hook — e.g.
+ * `post-index-change`, which `git diff` itself runs when it refreshes and rewrites the
+ * index — can execute.)
  */
-const SAFE_GIT_FLAGS = ['-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat']
+const SAFE_GIT_FLAGS = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'diff.external=',
+  '-c', 'core.pager=cat',
+  '-c', 'core.hooksPath=/dev/null',
+]
 
 /** One changed file in the working tree, as the summary block lists it. */
 export interface DiffFileSummary {

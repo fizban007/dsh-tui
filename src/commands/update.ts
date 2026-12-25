@@ -16,9 +16,9 @@
  * touching the network or the real global prefix.
  */
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, sep } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { redactUrlCredentials } from '../core/redact.js'
 import { VERSION } from '../version.js'
 
@@ -192,14 +192,49 @@ function hasEmbeddedUrlCredentials(url: string): boolean {
   return false
 }
 
-/** Validate a repository URL: never flag-like, never carrying embedded credentials. */
+/**
+ * Validate a repository URL: never flag-like, never an `ext::` transport (which runs an
+ * arbitrary local command: `ext::sh -c …`), never carrying embedded credentials.
+ */
 function validateRepoUrl(url: string): void {
   if (url.startsWith('-')) {
     throw new UpdateInputError('repository URL must not start with "-"')
   }
+  // `ext::` (and any remote helper whose transport is `ext`) hands its address to a local
+  // command, and git itself refuses `protocol.ext.allow=never` on network commands — but
+  // this repository is a user-facing input, so refuse it before anything runs at all.
+  for (const token of url.split(/\s+/)) {
+    if (/^ext::/i.test(token)) {
+      throw new UpdateInputError('repository URL must not use the ext:: transport')
+    }
+  }
   if (hasEmbeddedUrlCredentials(url)) {
     // Never echo the value: it carries a password or token.
     throw new UpdateInputError('repository URL must not embed credentials (scheme://user:pass@host): use ssh or a credential helper instead')
+  }
+}
+
+/**
+ * Validate a `--ref` value: it names ONE tag or branch, nothing else.
+ *
+ * The value is handed to `git fetch`/`git checkout`, so any refspec syntax would let a ref
+ * pick another ref or destination (`+refs/tags/v0.6.0:refs/heads/feature`), a glob would
+ * match several, `..` names a range, and whitespace or control bytes have no business in a
+ * ref name. All of those are bad input (exit 2) rather than something git gets to interpret.
+ */
+function validateRefValue(ref: string): void {
+  // A ref is handed to `git checkout`/`git clone --branch`: never let it be read as a flag.
+  if (ref.startsWith('-')) {
+    throw new UpdateInputError('--ref must not start with "-"')
+  }
+  if (ref.startsWith('+')) {
+    throw new UpdateInputError('--ref must name a single tag or branch (a leading "+" is a forced refspec)')
+  }
+  if (/[\x00-\x1f\x7f]/.test(ref) || /\s/.test(ref)) {
+    throw new UpdateInputError('--ref must not contain whitespace or control characters')
+  }
+  if (ref.includes(':') || ref.includes('*') || ref.includes('..')) {
+    throw new UpdateInputError('--ref must name a single tag or branch (no ":", "*" or "..")')
   }
 }
 
@@ -327,19 +362,58 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * Whether a command runs in its own session / process group (`detached: true`).
+ *
+ * Local build and install children run detached so an abort can kill the whole tree they
+ * spawn (npm → node → esbuild, …). Network git (`ls-remote`, `fetch`, `clone`) must NOT be
+ * detached: a new session has no controlling terminal, so an SSH passphrase prompt or an
+ * unknown-host-key question could not open `/dev/tty` and would hang on a pipe nobody can
+ * answer. Those children keep the parent's session and are signalled directly by PID.
+ */
+export function runsDetached(cmd: string, args: readonly string[]): boolean {
+  if (process.platform === 'win32') return false
+  const isGit = cmd === 'git' || cmd.endsWith('/git') || cmd.endsWith('\\git.exe') || cmd === 'git.exe'
+  if (!isGit) return true
+  return !isNetworkGitArgs(args)
+}
+
+/** Whether `args` name a git command that talks to a remote repository. */
+function isNetworkGitArgs(args: readonly string[]): boolean {
+  return args.some(arg => arg === 'ls-remote' || arg === 'fetch' || arg === 'clone')
+}
+
+/**
+ * The `-c` flags every git invocation carries: no repository fsmonitor hook, and — for the
+ * commands that reach a remote (`ls-remote`, `fetch`, `clone`) — `protocol.ext.allow=never`
+ * so an `ext::` URL can never run a local command even when the user's git config sets
+ * `protocol.allow=always`. (The URL validator also refuses `ext::` up front.)
+ */
+export function gitSafetyArgs(cmd: string, args: readonly string[]): string[] {
+  const isGit = cmd === 'git' || cmd.endsWith('/git') || cmd.endsWith('\\git.exe') || cmd === 'git.exe'
+  if (!isGit) return []
+  return isNetworkGitArgs(args)
+    ? ['-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never']
+    : ['-c', 'core.fsmonitor=false']
+}
+
+/**
  * Default runner: an async `spawn` with a deadline and a non-interactive git environment.
  *
  * The child is tracked through the call's `AbortSignal`: aborting it kills the child with
  * SIGTERM (escalating to SIGKILL after a grace period) and the promise settles when the
- * child exits. That is what lets a SIGINT/SIGTERM delivered to this process alone interrupt
- * a running git/pnpm/npm child instead of waiting for it to finish.
+ * child exits. That is what lets a SIGINT/SIGTERM/SIGHUP delivered to this process alone
+ * interrupt a running git/pnpm/npm child instead of waiting for it to finish.
+ *
+ * Exported for tests that inspect the exact argv a real child receives.
  */
-const defaultRunner: UpdateRunner = (cmd, args, opts) => {
-  const isGit = cmd === 'git' || cmd.endsWith('/git') || cmd.endsWith('\\git.exe') || cmd === 'git.exe'
-  const finalArgs = isGit ? ['-c', 'core.fsmonitor=false', ...args] : args
+export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
+  const finalArgs = [...gitSafetyArgs(cmd, args), ...args]
   const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }
-  const timeoutMs = opts.timeoutMs ?? 120_000
+  // Clone + full install + build on a slow network/laptop can take minutes; a shorter default
+  // kills a healthy update halfway through its build.
+  const timeoutMs = opts.timeoutMs ?? 300_000
   const signal = opts.signal
+  const detached = runsDetached(cmd, args)
   return new Promise<UpdateRunnerResult>((resolve) => {
     let settled = false
     let child: ReturnType<typeof spawn> | undefined
@@ -375,15 +449,22 @@ const defaultRunner: UpdateRunner = (cmd, args, opts) => {
         ...(reason === undefined ? {} : { error: reason }),
       }
     }
-    /** Signal the child's whole process group (falling back to the child alone). */
+    /**
+     * Signal the child. A detached child leads its own process group, so the group kill
+     * reaches its whole tree; a non-detached (network git) child shares ours and must be
+     * signalled by PID alone — `kill(-pid)` would signal our own group.
+     */
     const signalChild = (sig: NodeJS.Signals): void => {
       if (child === undefined) return
-      try {
-        if (process.platform !== 'win32' && child.pid !== undefined) process.kill(-child.pid, sig)
-        else child.kill(sig)
-        return
-      } catch {
-        /* fall through to the child handle */
+      if (detached) {
+        try {
+          if (child.pid !== undefined) {
+            process.kill(-child.pid, sig)
+            return
+          }
+        } catch {
+          /* fall through to the child handle */
+        }
       }
       try {
         child.kill(sig)
@@ -444,8 +525,9 @@ const defaultRunner: UpdateRunner = (cmd, args, opts) => {
         ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
-        // A new process group, so a kill reaches the whole tree (sh → git/npm → children).
-        detached: process.platform !== 'win32',
+        // A new process group for local build/install children, so a kill reaches their
+        // whole tree (sh → git/npm → children). Network git keeps our controlling terminal.
+        detached,
       })
     } catch (error) {
       finish({ ok: false, status: null, stdout: '', stderr: '', error: messageOf(error) })
@@ -484,11 +566,26 @@ function localBuildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return next
 }
 
-/** One line describing a failed command, preferring the child's own message. */
+/** Progress chatter git prints before the line that actually explains the failure. */
+const NOISY_GIT_LINE = /^(?:Cloning into |From |hint:|warning:|remote:|Receiving |Resolving |Counting |Compressing |Total )/i
+
+/**
+ * One line describing a failed command, preferring the child's own message.
+ *
+ * A git failure usually prints progress chatter first (`Cloning into '…'`, `From https://…`,
+ * `hint: …`) and the real diagnostic — `fatal: …` or `error: …` — somewhere below it, so
+ * stderr is scanned for those lines first; a single-line stderr behaves exactly as before.
+ */
 function describeFailure(result: UpdateRunnerResult): string {
   if (result.error !== undefined && result.error.length > 0) return result.error
   const stderr = result.stderr.trim()
-  if (stderr.length > 0) return stderr.split('\n')[0] ?? stderr
+  if (stderr.length > 0) {
+    const lines = stderr.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+    const diagnostic = lines.find(line => /^(?:fatal|error):/i.test(line))
+    if (diagnostic !== undefined) return diagnostic
+    const useful = lines.find(line => !NOISY_GIT_LINE.test(line))
+    return useful ?? lines[0] ?? stderr
+  }
   const stdout = result.stdout.trim()
   if (stdout.length > 0) return stdout.split('\n').at(-1) ?? stdout
   return `exit ${result.status === null ? 'unknown' : String(result.status)}`
@@ -552,7 +649,7 @@ function nonDefaultRepoWarning(repo: string | undefined, resolved: string): stri
 /**
  * Run `dsh-tui update`. Returns the process exit code: 0 on success (including "already up
  * to date" and `--check`), 1 on a failed step, 2 on bad input, 130 when interrupted by
- * SIGINT and 143 when interrupted by SIGTERM.
+ * SIGINT, 143 when interrupted by SIGTERM and 129 when interrupted by SIGHUP.
  */
 export async function runUpdate(options: UpdateOptions): Promise<number> {
   const env = options.env ?? process.env
@@ -567,9 +664,15 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
    * human text a JSON consumer cannot parse.
    */
   let failure = ''
-  const err = (line: string): void => { failure = line }
+  /** True when `failure` came from a rollback step (see `finalize`). */
+  let failureInRollback = false
+  const err = (line: string): void => { failure = line; failureInRollback = false }
+  /** Record a rollback failure: a signal arriving meanwhile must keep it (see `finalize`). */
+  const rollbackErr = (line: string): void => { failure = line; failureInRollback = true }
   /** Set when an explicit `--repo` is not the default repository (see `nonDefaultRepoWarning`). */
   let repoWarning: string | undefined
+  /** Path of the per-checkout update lock held by this run, when it took one. */
+  let updateLock: string | undefined
   const finish = (code: number): number => {
     if (code === 0) return 0
     const line = failure.length > 0 ? failure : 'update failed'
@@ -587,12 +690,12 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
 
   // ---- Interrupt plumbing ------------------------------------------------------------- //
   //
-  // Subprocesses are asynchronous (see `defaultRunner`), so a SIGINT/SIGTERM delivered to
-  // this process — even to its PID alone, not the whole process group — is handled while
-  // git/pnpm/npm is still running: the abort signal kills the active child, every later
-  // runner call resolves to an interrupted result instead of starting anything new, and the
-  // flow unwinds through its own cleanup (rollback in checkout mode, temp-dir removal in
-  // global mode) before returning 130 (SIGINT) or 143 (SIGTERM).
+  // Subprocesses are asynchronous (see `defaultRunner`), so a SIGINT/SIGTERM/SIGHUP
+  // delivered to this process — even to its PID alone, not the whole process group — is
+  // handled while git/pnpm/npm is still running: the abort signal kills the active child,
+  // every later runner call resolves to an interrupted result instead of starting anything
+  // new, and the flow unwinds through its own cleanup (rollback in checkout mode, temp-dir
+  // removal in global mode) before returning 130 (SIGINT), 143 (SIGTERM) or 129 (SIGHUP).
   const controller = new AbortController()
   let interrupted: NodeJS.Signals | undefined
   const abortedResult = (signal: NodeJS.Signals): UpdateRunnerResult => ({
@@ -618,16 +721,28 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
   }
   const onSigint = (): void => { interrupt('SIGINT') }
   const onSigterm = (): void => { interrupt('SIGTERM') }
-  /** Map a flow result onto the interrupt exit code when a signal arrived during the run. */
+  const onSighup = (): void => { interrupt('SIGHUP') }
+  /**
+   * Map a flow result onto the interrupt exit code when a signal arrived during the run.
+   *
+   * A signal that lands while a rollback failure is already recorded must NOT flatten that
+   * failure (and its recovery command) into a bare "update interrupted": the user needs to
+   * know the install is broken and how to repair it.
+   */
   const finalize = (code: number): number => {
     if (interrupted === undefined) return finish(code)
     const exit = signalExitCode(interrupted)
     if (code === exit) return finish(code)
+    if (failureInRollback && failure.length > 0) {
+      err(`update interrupted (${interrupted}) during rollback: ${failure.replace(/^update failed: /, '')}`)
+      return finish(exit)
+    }
     err(`update interrupted (${interrupted})`)
     return finish(exit)
   }
   process.on('SIGINT', onSigint)
   process.on('SIGTERM', onSigterm)
+  process.on('SIGHUP', onSighup)
 
   try {
     const repoUrl = resolveRepoUrl({
@@ -645,10 +760,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       if (requestedRef === undefined || requestedRef.length === 0) {
         throw new UpdateInputError('--ref needs a value: dsh-tui update --ref <tag|branch>')
       }
-      // A ref is handed to `git checkout`/`git clone --branch`: never let it be read as a flag.
-      if (requestedRef.startsWith('-')) {
-        throw new UpdateInputError('--ref must not start with "-"')
-      }
+      validateRefValue(requestedRef)
     }
     if (repoWarning !== undefined && !json) writeError(`warning: ${repoWarning}`)
     const refExplicit = requestedRef !== undefined
@@ -665,6 +777,20 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       const why = unsupportedReason === undefined ? '' : ` (${unsupportedReason})`
       err(`cannot self-update this installation at ${options.packageRoot}${why}; update it with the package manager that installed it`)
       return finalize(1)
+    }
+
+    // A checkout update takes the per-checkout lock BEFORE anything else runs (no network
+    // call either): two concurrent updates against the same checkout would race on the git
+    // move, the install and the `dist/` backup. `--check` is read-only and takes no lock.
+    // The lock is released in the `finally` below on every exit path (success, failure,
+    // rollback and signal alike).
+    if (options.check !== true && mode === 'checkout') {
+      const lock = acquireUpdateLock(resolveGitDir(options.packageRoot))
+      if (!lock.ok) {
+        err(`update failed: ${lock.error}`)
+        return finalize(1)
+      }
+      updateLock = lock.path
     }
 
     // ---- Step 1: which ref to move to ------------------------------------------------ //
@@ -753,6 +879,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       interrupted: () => interrupted,
       out,
       err,
+      rollbackErr,
       json,
       current,
       repoUrl,
@@ -778,6 +905,9 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
   } finally {
     process.off('SIGINT', onSigint)
     process.off('SIGTERM', onSigterm)
+    process.off('SIGHUP', onSighup)
+    // Every exit path (success, failure, rollback, interrupt) hands the checkout lock back.
+    if (updateLock !== undefined) releaseUpdateLock(updateLock)
   }
 }
 
@@ -792,6 +922,8 @@ interface ModeContext {
   interrupted: () => NodeJS.Signals | undefined
   out: (line: string) => void
   err: (line: string) => void
+  /** Report a rollback failure: a signal arriving meanwhile must not overwrite it. */
+  rollbackErr?: (line: string) => void
   json: boolean
   current: string
   repoUrl: string
@@ -805,7 +937,9 @@ interface ModeContext {
 
 /** The exit status for an interrupted run: the shell's 128+signal convention. */
 function signalExitCode(signal: NodeJS.Signals): number {
-  return signal === 'SIGINT' ? 130 : 143
+  if (signal === 'SIGINT') return 130
+  if (signal === 'SIGHUP') return 129
+  return 143
 }
 
 /**
@@ -885,12 +1019,105 @@ function removeDistBackup(backupDir: string | undefined): void {
   }
 }
 
+/**
+ * Quote one shell word so a recovery command can be pasted verbatim even when the package
+ * root contains spaces or other shell metacharacters.
+ */
+function shellQuote(value: string): string {
+  if (process.platform === 'win32') {
+    return /^[A-Za-z0-9_./\\:-]+$/.test(value) ? value : `"${value.replace(/"/g, '""')}"`
+  }
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+
 /** The exact command sequence that rebuilds a broken checkout install by hand. */
 function installRecoveryCommand(packageRoot: string): string {
   const install = existsSync(join(packageRoot, 'pnpm-lock.yaml'))
     ? 'pnpm install --frozen-lockfile'
     : 'npm install --include=dev --no-package-lock'
-  return `cd ${packageRoot} && ${install} && npm run build`
+  return `cd ${shellQuote(packageRoot)} && ${install} && npm run build`
+}
+
+/** Lock file name kept inside the checkout's git directory while an update runs. */
+const UPDATE_LOCK_NAME = 'dsh-tui-update.lock'
+
+/**
+ * The checkout's git directory without asking git: `<root>/.git` when it is a directory, or
+ * the `gitdir:` target of a `.git` file (linked worktree / submodule). Falls back to
+ * `<root>/.git` so a lock attempt still happens for anything unusual.
+ */
+export function resolveGitDir(packageRoot: string): string {
+  const dotGit = join(packageRoot, '.git')
+  try {
+    if (statSync(dotGit).isDirectory()) return dotGit
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))
+    if (match?.[1] !== undefined) return resolve(packageRoot, match[1].trim())
+  } catch {
+    /* fall through to the conventional path */
+  }
+  return dotGit
+}
+
+/** Whether a process with `pid` exists (`EPERM` still means it is alive). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === 'EPERM'
+  }
+}
+
+/**
+ * Take the per-checkout update lock: an atomically created (`O_EXCL`) file in the git
+ * directory holding this process's PID.
+ *
+ * Two updates running against the same checkout would race on `git checkout`, `npm install`
+ * and the `dist/` backup, corrupting the build; the lock makes the second one fail cleanly.
+ * A lock whose PID is no longer alive (a previous update killed hard) is stale and is
+ * removed, so a crash never wedges future updates.
+ */
+export function acquireUpdateLock(gitDir: string): { ok: true; path: string } | { ok: false; path: string; error: string } {
+  const path = join(gitDir, UPDATE_LOCK_NAME)
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(path, `${process.pid}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      return { ok: true, path }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'EEXIST') return { ok: false, path, error: `could not create the update lock: ${messageOf(error)}` }
+      let holder = Number.NaN
+      try {
+        holder = Number.parseInt(readFileSync(path, 'utf8').trim(), 10)
+      } catch {
+        /* unreadable lock: treat as stale */
+      }
+      if (Number.isFinite(holder) && holder > 0 && processAlive(holder)) {
+        return {
+          ok: false,
+          path,
+          error: `another dsh-tui update is already running for this checkout (pid ${holder})`,
+        }
+      }
+      // Stale lock (the holder is gone, or the file is unreadable): remove it and try once more.
+      try {
+        rmSync(path, { force: true })
+      } catch {
+        /* the retry below reports the real failure */
+      }
+    }
+  }
+  return { ok: false, path, error: 'could not acquire the update lock (another update holds it)' }
+}
+
+/** Remove an update lock file (best effort; never fails a run). */
+function releaseUpdateLock(path: string): void {
+  try {
+    rmSync(path, { force: true })
+  } catch {
+    /* best effort cleanup */
+  }
 }
 
 /**
@@ -903,10 +1130,18 @@ function installRecoveryCommand(packageRoot: string): string {
  * runs `git reset --hard` on a branch THIS run actually fast-forwarded. `dist/` is backed up
  * before anything changes so a rollback can restore a working install even when the rollback
  * rebuild itself fails.
+ *
+ * `runUpdate` holds the per-checkout lock file (see {@link acquireUpdateLock}) for this flow.
  */
 async function updateCheckout(ctx: ModeContext): Promise<number> {
   const { packageRoot, env, runner, plainRunner, out, err, json, current, repoUrl, targetRef } = ctx
   const signalNow = (): NodeJS.Signals | undefined => ctx.interrupted()
+  /**
+   * Rollback failures are recorded as rollback failures: a signal arriving during the
+   * rollback must keep the failure (and its recovery command) instead of replacing it with
+   * a bare "update interrupted" (see `finalize` in `runUpdate`).
+   */
+  const reportRollback = ctx.rollbackErr ?? err
   /** A failed step before anything moved: interrupted runs report the signal, others the failure. */
   const failed = (reason: string): number => {
     const signal = signalNow()
@@ -995,7 +1230,15 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       if (backupDir !== undefined && (buildStarted || !existsSync(join(packageRoot, 'dist')))) {
         restoreDistBackup(packageRoot, backupDir)
       }
-      err(label)
+      reportRollback(label)
+      return code
+    }
+    // Nothing moved and the build never started: the failed step was the move itself (a
+    // refused merge/checkout) or an install on a no-op fast-forward, and `dist/` is still
+    // the pre-update build. There is nothing to restore in git and no reason to run a full
+    // clean+rebuild — the checkout was already at the right commit.
+    if (!movedHead && !branchChanged && !buildStarted && existsSync(join(packageRoot, 'dist'))) {
+      reportRollback(`${label}; the checkout was already at ${restoreLabel}`)
       return code
     }
     // Dependency manifests changed with the move? Then node_modules built for the failed
@@ -1056,7 +1299,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       }
     }
     if (!restored) {
-      err(`${label}; rollback failed (${gitFailure}) — recover with: cd ${packageRoot} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
+      reportRollback(`${label}; rollback failed (${gitFailure}) — recover with: cd ${shellQuote(packageRoot)} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
       return code
     }
     const moved = movedHead || branchChanged
@@ -1068,53 +1311,66 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
         // `dist/` may already be gone: put the pre-update dist/ back when there is one, and
         // always name the missing dist and the exact recovery command.
         if (restoreDistBackup(packageRoot, backupDir)) {
-          err(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) — restored the previous dist/; recover with: ${recovery}`)
+          reportRollback(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) — restored the previous dist/; recover with: ${recovery}`)
         } else {
-          err(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) and dist/ is missing or unusable — recover with: ${recovery}`)
+          reportRollback(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) and dist/ is missing or unusable — recover with: ${recovery}`)
         }
         return code
       }
     }
     const rebuilt = await plainRunner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
     if (rebuilt.ok && existsSync(join(packageRoot, 'dist'))) {
-      err(`${label}; ${atLabel} and rebuilt`)
+      reportRollback(`${label}; ${atLabel} and rebuilt`)
       return code
     }
     // The rollback build did not leave a usable `dist/`: put the pre-update backup back.
     const rebuildNote = rebuilt.ok ? 'the rebuild left no dist/' : `the rebuild failed (${describeFailure(rebuilt)})`
     if (restoreDistBackup(packageRoot, backupDir)) {
-      err(`${label}; ${atLabel}; ${rebuildNote} — restored the previous dist/`)
+      reportRollback(`${label}; ${atLabel}; ${rebuildNote} — restored the previous dist/`)
       return code
     }
-    err(`${label}; ${atLabel} but the install is broken (dist/ is missing or unusable) — recover with: ${recovery}`)
+    reportRollback(`${label}; ${atLabel} but the install is broken (dist/ is missing or unusable) — recover with: ${recovery}`)
     return code
   }
 
   try {
     // Fetch from the repository this run resolved (never a hardcoded `origin`: `--repo` and
     // DSH_TUI_UPDATE_REPO must be honoured) for the exact ref being installed.
-    const fetched = await runner('git', ['fetch', '--tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
+    //
+    // `--no-tags`: fetch only the requested ref. `--tags` would also fetch every tag on the
+    // remote, and a local tag that diverged from a remote one makes git ABORT the whole
+    // fetch ("would clobber existing tag") — an unrelated local tag must never break the
+    // update. The target itself is named explicitly, so a tag target is still fetched (into
+    // `FETCH_HEAD`, which is what the move below uses).
+    const fetched = await runner('git', ['fetch', '--no-tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
     if (!fetched.ok) return failed(`git fetch ${targetRef} from ${displayRepoUrl(repoUrl)} failed: ${describeFailure(fetched)}`)
+
+    // A signal that landed while the fetch ran means nothing has moved yet: stop here
+    // instead of starting the move.
+    if (signalNow() !== undefined) return await rollback('interrupted')
 
     // Move to the target. Only a fast-forward of the branch the user is already on moves a
     // branch; every other target (a tag, another branch, a commit) is checked out detached
     // at the fetched commit, so no local branch is ever moved or later reset by this update.
-    // From here on every failure goes through `rollback`: the move command may have finished
-    // just as a signal aborted its runner call, so only git can say whether HEAD moved.
+    //
+    // These are short LOCAL git operations, so they run on the non-abortable `plainRunner`:
+    // aborting a merge or checkout half-way would leave a half-written working tree. They
+    // finish cleanly, the interrupt check below notices the signal, and `rollback` puts the
+    // checkout (and `dist/`) back exactly as git reports it.
     if (ctx.refExplicit === true) {
-      const tagProbe = await runner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
+      const tagProbe = await plainRunner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
       if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
-        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
       } else if (previousBranch !== null && targetRef === previousBranch) {
-        const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!merged.ok) return await rollback(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
       } else {
-        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
       }
     } else {
-      const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+      const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
       if (!merged.ok) return await rollback(`cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
     }
 

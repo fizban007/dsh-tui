@@ -513,9 +513,10 @@ export function checkpointMissReason(sessionId: string, turn: number, env: NodeJ
 // Both can name commands git runs for ordinary operations: `core.fsmonitor` runs a hook on
 // worktree operations, `filter.<driver>.clean|smudge|process` run on add/checkout
 // (`git add -A`, `git checkout-index`), `diff.external` and `diff.<driver>.textconv|command`
-// run during `git diff`, and `core.pager` runs on interactive output. None of them prompt
-// for approval, so every background git call scrubs the inherited git environment and
-// nulls the configured drivers before it runs.
+// run during `git diff`, `core.pager` runs on interactive output, and hooks under
+// `core.hooksPath` (`post-index-change` runs on every index write, e.g. `git add -A`)
+// run commands too. None of them prompt for approval, so every background git call scrubs
+// the inherited git environment and nulls the configured hooks and drivers before it runs.
 //
 // The neutralising entries travel through `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_<n>` +
 // `GIT_CONFIG_VALUE_<n>` rather than `-c`, because `-c` is parsed as `key=value` at the
@@ -550,6 +551,10 @@ export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
   { key: 'core.fsmonitor', value: 'false' },
   { key: 'diff.external', value: '' },
   { key: 'core.pager', value: 'cat' },
+  // Hooks are repository-configured commands too (`post-index-change` runs on every index
+  // write, e.g. `git add -A` during a snapshot). Pointing the hooks path at a file instead
+  // of a directory makes every hook lookup miss, so no repository hook can run.
+  { key: 'core.hooksPath', value: '/dev/null' },
 ]
 
 /**
@@ -639,7 +644,40 @@ function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   for (const key of Object.keys(out)) {
     if (key.startsWith('GIT_CONFIG')) delete out[key]
   }
+  // Byte-wise matching and messages: a driver's subsection name may hold non-UTF-8 bytes,
+  // and in a UTF-8 locale git's regex engine refuses to match such a key — so the listing
+  // would come back EMPTY and the driver would never be neutralised. The C locale treats
+  // the key as bytes, lists it, and our own UTF-8 validation then fails closed. It also
+  // keeps git's error wording in English, which the error paths parse.
+  out.LC_ALL = 'C'
+  out.LANG = 'C'
   return out
+}
+
+/**
+ * Decode the NUL-separated key listing into one string, or `undefined` when ANY key is
+ * not valid UTF-8.
+ *
+ * The listing is bytes: a subsection name is arbitrary bytes in `.git/config`. A key that
+ * is not valid UTF-8 cannot be round-tripped through a JavaScript string (it would come
+ * back with U+FFFD replacement characters, naming a different config key), so it cannot be
+ * neutralised faithfully either — and a repository that hides a driver behind invalid
+ * bytes must not be run at all. The bytes are validated with a round-trip comparison.
+ */
+function decodeConfigListingKeys(raw: Buffer): string | undefined {
+  let decoded = ''
+  let start = 0
+  for (let index = 0; index <= raw.length; index += 1) {
+    if (index < raw.length && raw[index] !== 0) continue
+    const key = raw.subarray(start, index)
+    if (key.length > 0) {
+      const text = key.toString('utf8')
+      if (Buffer.compare(Buffer.from(text, 'utf8'), key) !== 0) return undefined
+      decoded += `${text}\0`
+    }
+    start = index + 1
+  }
+  return decoded
 }
 
 /**
@@ -672,17 +710,27 @@ export function listNeutralisableConfig(
       execFile('git', [
         '-C', cwd,
         '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
+        '-c', 'core.hooksPath=/dev/null',
         'config', '--get-regexp', '--name-only', '--null', NEUTRALISABLE_CONFIG_PATTERN,
       ], {
         cwd,
         env: gitConfigListingEnv(env),
         timeout: timeoutMs,
         maxBuffer,
+        // Raw bytes: a subsection name may hold non-UTF-8 bytes, and decoding before the
+        // UTF-8 validation would replace them with U+FFFD instead of detecting them.
+        encoding: 'buffer',
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-      }, (error, stdout, stderr) => {
-        const out = String(stdout ?? '')
+      }, (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => {
         if (error === null) {
-          resolve({ ok: true, stdout: out })
+          const raw = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ''), 'utf8')
+          const keys = decodeConfigListingKeys(raw)
+          if (keys === undefined) {
+            // A key that is not valid UTF-8 cannot be neutralised faithfully: fail closed.
+            resolve({ ok: false, stdout: '', error: 'git config listing contains a driver key that is not valid UTF-8' })
+            return
+          }
+          resolve({ ok: true, stdout: keys })
           return
         }
         if (isAbortError(error) || options.signal?.aborted === true) {
@@ -713,7 +761,8 @@ export function listNeutralisableConfig(
         // git's own first stderr line (`fatal: bad config line 6 in file .git/config`) is
         // the useful, single-line reason; `error.message` is a multi-line
         // `Command failed: …` + stderr dump and is only the fallback.
-        const detail = firstNonEmptyLine(String(stderr ?? ''))
+        const stderrText = Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? '')
+        const detail = firstNonEmptyLine(stderrText)
           || firstNonEmptyLine(error.message)
           || 'git config listing failed'
         resolve({ ok: false, stdout: '', error: detail })
@@ -726,8 +775,8 @@ export function listNeutralisableConfig(
 
 /**
  * Config that stops repository configuration from running a command: the base entries
- * (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`) plus every configured
- * `filter.<driver>.(clean|smudge|process|required=false)` and
+ * (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`, `core.hooksPath=/dev/null`)
+ * plus every configured `filter.<driver>.(clean|smudge|process|required=false)` and
  * `diff.<driver>.(textconv|command)` nulled out.
  *
  * Throws when the driver listing could not be trusted (overflow, timeout, abort, git
@@ -842,6 +891,7 @@ async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, o
     return {
       ok: false, code: null, stdout: '',
       stderr: error instanceof Error ? error.message : String(error),
+      neutraliseError: true,
       ...(enoent ? { enoent: true } : {}),
     }
   }
@@ -861,6 +911,7 @@ async function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv,
     return {
       ok: false, code: null, stdout: '',
       stderr: error instanceof Error ? error.message : String(error),
+      neutraliseError: true,
       ...(enoent ? { enoent: true } : {}),
     }
   }
@@ -940,7 +991,7 @@ export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Pro
   // permission problem or a corrupt `.git` still falls through to the error below.
   if (result.enoent === true) return { kind: 'not-repo' }
   if (result.code === 128 && NOT_A_REPO_MESSAGES.some(pattern => pattern.test(result.stderr))) return { kind: 'not-repo' }
-  return { kind: 'error', error: `git rev-parse --show-toplevel: ${gitDetail(result.stderr, 'failed')}` }
+  return { kind: 'error', error: gitStepError('git rev-parse --show-toplevel', result) }
 }
 
 /**
@@ -1180,10 +1231,10 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     if (isAborted(signal)) return abortedSnapshot()
     const added = await gitChecked(['add', '-A'], root, env, signal === undefined ? {} : { signal })
     if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
-    if (!added.ok) return { ok: false, error: `git add -A: ${gitDetail(added.stderr, 'failed')}` }
+    if (!added.ok) return { ok: false, error: gitStepError('git add -A', added) }
     const wrote = await gitChecked(['write-tree'], root, env, signal === undefined ? {} : { signal })
     if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()
-    if (!wrote.ok) return { ok: false, error: `git write-tree: ${gitDetail(wrote.stderr, 'failed')}` }
+    if (!wrote.ok) return { ok: false, error: gitStepError('git write-tree', wrote) }
     const tree = wrote.stdout.trim()
     if (!isTreeId(tree)) return { ok: false, error: `git write-tree returned ${gitDetail(tree, 'nothing')}` }
     // The repository's own exclude patterns travel with the tree (audit S10): they live in
@@ -2014,6 +2065,18 @@ export function gitDetail(text: string | undefined, fallback: string): string {
 }
 
 /**
+ * One-line failure text for a git step: `label: <detail>` — except when the step never ran
+ * because the repository configuration could not be neutralised (`result.neutraliseError`).
+ * The neutraliser's own message (`cannot neutralise git configuration: …`) is then the whole
+ * truth; prefixing it with the command that was never started (`git rev-parse
+ * --show-toplevel: …`) points the reader at the wrong failure.
+ */
+function gitStepError(label: string, result: GitRunCode, fallback = 'failed'): string {
+  const detail = gitDetail(result.stderr, fallback)
+  return result.neutraliseError === true ? detail : `${label}: ${detail}`
+}
+
+/**
  * Run `git` as given (no neutralising config args), keeping stdout verbatim, the
  * exit code and why it failed. Callers that touch the worktree go through
  * {@link gitChecked} instead, so repository config cannot run a command.
@@ -2106,7 +2169,7 @@ export async function gitTreePathsResult(cwd: string, tree: string, options: Git
       error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call`,
     }
   }
-  return { ok: false, error: `git ls-tree could not list tree ${tree}: ${gitDetail(result.stderr, 'failed')}` }
+  return { ok: false, error: gitStepError(`git ls-tree could not list tree ${tree}`, result) }
 }
 
 /**
@@ -2169,7 +2232,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
   const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
   if (!plain.ok) {
     if (plain.overflow === true) return overflow()
-    return { ok: false, error: `git ls-tree could not list tree ${tree}: ${gitDetail(plain.stderr, 'failed')}` }
+    return { ok: false, error: gitStepError(`git ls-tree could not list tree ${tree}`, plain) }
   }
   const paths: string[] = []
   const gitlinks = new Set<string>()
@@ -2233,6 +2296,11 @@ interface GitRunCode extends GitRun {
   aborted?: boolean
   /** No `git` binary on PATH (`ENOENT`): a host without git, not a git failure. */
   enoent?: boolean
+  /**
+   * The step never started: the repository configuration could not be neutralised, so
+   * `stderr` holds the neutraliser's own message rather than anything git said.
+   */
+  neutraliseError?: boolean
 }
 
 /**
@@ -2467,7 +2535,7 @@ async function differingFromTree(
 ): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
   const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...paths], root, env)
   if (!result.ok) {
-    return { ok: false, error: `could not compare the working tree with tree ${tree}: ${gitDetail(result.stderr, 'git diff failed')}` }
+    return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, result, 'git diff failed') }
   }
   return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
 }
@@ -2592,8 +2660,12 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   const fail = (error: string): RestoreResult => ({ ok: false, restored: 0, removed: 0, error })
   if (typeof cwd !== 'string' || cwd.length === 0) return fail('cwd must not be empty')
   if (!isTreeId(tree)) return fail(`not a git tree id: ${String(tree)}`)
-  const root = await gitRepoRoot(cwd)
-  if (root === undefined) return fail(`${cwd} is not a git work tree`)
+  // The probe's verdict is kept apart: only a directory that really has no work tree is
+  // "not a git work tree"; a neutraliser failure or a broken `.git` is reported as itself.
+  const inspected = await inspectGitRepoRoot(cwd)
+  if (inspected.kind === 'not-repo') return fail(`${cwd} is not a git work tree`)
+  if (inspected.kind !== 'repo') return fail(inspected.kind === 'error' ? inspected.error : 'the repository root probe was cancelled')
+  const root = inspected.root
   // A checkpoint belongs to the work tree it was captured in: worktrees share the object
   // store, so restoring another worktree's tree here would write that tree's files over
   // this one's. Refuse before listing, checking out or deleting anything.
@@ -2649,7 +2721,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   try {
     const env = cleanGitEnv({ indexPath: join(dir, 'index') })
     const read = await gitChecked(['read-tree', tree], root, env)
-    if (!read.ok) return fail(`git read-tree ${tree}: ${gitDetail(read.stderr, 'failed')}`)
+    if (!read.ok) return fail(gitStepError(`git read-tree ${tree}`, read))
     // The fresh index has no skip-worktree bits: put them back for the target's
     // out-of-cone paths so `checkout-index` does not materialise files the user chose to
     // leave out of their sparse checkout.
@@ -2664,7 +2736,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
         env,
         `${[...targetGitlinks].join('\0')}\0`,
       )
-      if (!dropped.ok) return fail(`git update-index: ${gitDetail(dropped.stderr, 'failed')}`)
+      if (!dropped.ok) return fail(gitStepError('git update-index', dropped))
     }
     // Before anything is written: an ignored file the checkout would overwrite or
     // delete is in no checkpoint (captures leave ignored output out), so losing it is
@@ -2680,7 +2752,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     )
     if (!hazard.ok) return fail(hazard.error)
     const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
-    if (!checkout.ok) return fail(`git checkout-index: ${gitDetail(checkout.stderr, 'failed')}`)
+    if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout))
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })

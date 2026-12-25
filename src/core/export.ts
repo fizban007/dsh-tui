@@ -11,7 +11,7 @@
  * tool text is fenced with a backtick run strictly longer than any run it contains, so a
  * reply that itself contains a fenced code block cannot break the export.
  */
-import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { ProfileExtension } from '../profiles/types.js'
@@ -338,6 +338,30 @@ function resolveExportPath(rawPath: string | undefined, cwd: string, fallbackNam
   return isAbsolute(trimmed) ? trimmed : join(cwd, trimmed)
 }
 
+/** Whether `path` is an existing directory (following symlinks); false on any error. */
+function isExistingDirectory(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Why an explicit `/export <path>` destination cannot be written, when it names a
+ * directory: the raw path ends with a path separator (`notes/`, `~/public_html/`, `~/`), or
+ * the resolved path is an existing directory. Writing there would attempt the atomic rename
+ * onto a directory and fail with a raw `EISDIR`/`ENOTDIR` after a temp file was written, so
+ * the destination is refused up front with a clear message and nothing is created.
+ */
+function directoryDestinationError(rawPath: string | undefined, target: string): string | undefined {
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (trimmed.length === 0) return undefined
+  const trailingSeparator = trimmed.endsWith('/') || trimmed.endsWith('\\')
+  if (!trailingSeparator && !isExistingDirectory(target)) return undefined
+  return `Cannot export to directory: ${resolve(target)}`
+}
+
 /**
  * The directories `mkdirSync(dir, { recursive: true })` would create, shallowest first.
  * A directory that already exists is never in the list: it belongs to the user.
@@ -379,6 +403,11 @@ export function writeSessionExport(
 ): ExportWriteResult {
   try {
     const target = resolveExportPath(rawPath, cwd, fallbackName, env)
+    // A directory destination is refused before anything is created: the rename onto a
+    // directory would otherwise fail with a raw EISDIR/ENOTDIR after the temp file was
+    // written (and its path would surface in the error).
+    const notAFile = directoryDestinationError(rawPath, target)
+    if (notAFile !== undefined) return { ok: false, error: notAFile }
     const dir = dirname(target)
     // Which directories this call is about to create, before creating them: only those
     // (and the default exports directory itself) may be set to 0700 below.

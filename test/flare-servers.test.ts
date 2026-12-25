@@ -149,9 +149,13 @@ describe('Wave 1B-2: /servers', () => {
     expect(pickers[1]!.subtitle).toContain('Target: http://10.0.0.5:8001')
     expect(pickers[1]!.subtitle).toContain('http:// (cleartext)')
     expect(pickers[1]!.subtitle).toContain('Your Flare API key will be sent to this server.')
+    // Cancel is row 0 — the picker's default selection — so a double-tapped Enter on the
+    // mDNS row safely cancels instead of sending the API key to an unvetted host.
     expect(pickers[1]!.rows.map(row => row.label)).toEqual([
-      'Confirm switch to http://10.0.0.5:8001', 'Cancel',
+      'Cancel', 'Confirm switch to http://10.0.0.5:8001',
     ])
+    expect(pickers[1]!.rows[0]!.value).toBe('__cancel_switch__')
+    expect(pickers[1]!.rows[1]!.value).toBe('__confirm_switch__')
 
     await pickers[1]!.onSelect('__confirm_switch__')
 
@@ -734,6 +738,37 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     expect(pickers).toHaveLength(2)
     expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/` } })
     expect(flashes.at(-1)).toEqual({ text: `Switched Flare server to ${CONFIGURED}/ · flare-max`, seconds: 4 })
+  })
+
+  it('remembers the configured endpoint per profile host, not per controller wrapper', async () => {
+    // The TUI builds a fresh `ProfileController` view for every slash command it dispatches
+    // (App.tsx's `profileController()`), so anything the profile remembers across commands
+    // must be keyed on the stable `profileHost` underneath — never on the wrapper object.
+    updatePreferences({ servers: [] })
+    const { controller, host, pickers, requests } = harness({
+      'flare/discover-servers': () => discovery({ url: 'https://gpu.lan:8443', name: 'secure' }),
+      'flare/set-endpoint': (params: { url?: string }) => switchReply(params?.url ?? ''),
+    })
+    // Discovery teaches the host which endpoint the profile was configured with.
+    await runServersCommand(controller, '')
+    expect(pickers).toHaveLength(1)
+
+    // A second, distinct view over the same host: a different object identity, exactly like
+    // the next `/servers` command in the real app.
+    const nextCommandView: ProfileController = {
+      profileHost: host,
+      getSnapshot: () => controller.getSnapshot(),
+      answerApproval: () => {},
+      addInfo: () => {},
+      openPicker: spec => { pickers.push(spec) },
+      flash: () => {},
+    }
+    expect(nextCommandView).not.toBe(controller)
+
+    await runServersCommand(nextCommandView, CONFIGURED)
+    // Typed the configured endpoint: no credential-confirmation prompt, straight switch.
+    expect(pickers).toHaveLength(1)
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED } })
   })
 
   it('warns instead of switching when there is no picker seam to confirm through', async () => {

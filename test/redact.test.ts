@@ -58,6 +58,69 @@ describe('diagnostic redaction', () => {
     expect(urlHasCredentials('https://host/a@b')).toBe(false)
     expect(redactUrlCredentials('https://host/a@b?x=c@d')).toBe('https://host/a@b?x=c@d')
   })
+
+  it('redacts URL userinfo behind a word prefix and multiple git+ shorthands', () => {
+    // `see:https://…` (a URL inside prose) and repeated `git+` prefixes still carry userinfo.
+    expect(redactUrlCredentials('see:https://user:pw@host/r.git')).toBe('see:https://[redacted]@host/r.git')
+    expect(redactUrlCredentials('git+git+https://user:pw@host/r.git')).toBe('git+git+https://[redacted]@host/r.git')
+    expect(urlHasCredentials('see:https://user:pw@host')).toBe(true)
+    expect(urlHasCredentials('git+git+https://token@host/r.git')).toBe(true)
+    // A scheme must start a word: `1https://…` is not a URL (it does not even parse), so
+    // the lookbehind keeps it untouched while `https://…` after a bare `:` still matches.
+    expect(redactUrlCredentials('1https://user:pw@host')).toBe('1https://user:pw@host')
+    expect(urlHasCredentials('1https://user:pw@host')).toBe(false)
+  })
+
+  it('catches the credential spellings new URL parses without a literal //', () => {
+    // WHATWG `new URL` treats `\` as `/` for special schemes and accepts `https:user@host`:
+    // each of these carries a username/password even though the string has no `scheme://`.
+    const forms = [
+      'https:user:SECRET@host',
+      'https:/\\user:SECRET@host',
+      'https:\\\\user:SECRET@host',
+      'git+https:/\\user:SECRET@host',
+      'git+git+https:user:SECRET@host',
+      'https:token@host',
+    ]
+    for (const form of forms) {
+      expect(urlHasCredentials(form), form).toBe(true)
+      const redacted = redactUrlCredentials(form)
+      expect(redacted, form).not.toContain('SECRET')
+      expect(redacted, form).not.toContain('token')
+      expect(redacted, form).toContain('[redacted]@')
+      expect(redactSecrets(`clone ${form} now`, [])).not.toContain('SECRET')
+    }
+    // Plain URLs without userinfo and ordinary prose stay unredacted.
+    expect(urlHasCredentials('https://host:8001/v1')).toBe(false)
+    expect(urlHasCredentials('not a url at all')).toBe(false)
+    expect(redactUrlCredentials('https://host:8001/v1')).toBe('https://host:8001/v1')
+  })
+
+  it('redacts sensitive query parameters (tokens in ?access_token=… and friends)', () => {
+    expect(redactUrlCredentials('https://host/r.git?access_token=tok123')).toBe('https://host/r.git?access_token=[redacted]')
+    // Every sensitive name is covered, in any case, and the rest of the query survives.
+    const many = 'https://host/r.git?token=a&x=1&api_key=b&apikey=c&private_token=d&secret=e&auth=f&password=g&key=h'
+    expect(redactUrlCredentials(many)).toBe(
+      'https://host/r.git?token=[redacted]&x=1&api_key=[redacted]&apikey=[redacted]&private_token=[redacted]'
+      + '&secret=[redacted]&auth=[redacted]&password=[redacted]&key=[redacted]',
+    )
+    // Case-insensitive, stops at the fragment, keeps an inert parameter whose name merely
+    // contains a sensitive one (`monkey` must not be redacted as `key`).
+    expect(redactUrlCredentials('https://host/r.git?Token=abc#frag')).toBe('https://host/r.git?Token=[redacted]#frag')
+    expect(redactUrlCredentials('https://host/r.git?monkey=1&ref=main')).toBe('https://host/r.git?monkey=1&ref=main')
+    // `redactSecrets` (the pass used before printing) applies the same query redaction.
+    expect(redactSecrets('clone https://host/r.git?access_token=tok123', [])).toBe('clone https://host/r.git?access_token=[redacted]')
+    expect(redactUrlCredentials('https://host/r.git?a=1')).toBe('https://host/r.git?a=1')
+  })
+
+  it('redacts a 100k-character non-URL blob in linear time (no catastrophic backtracking)', () => {
+    const blob = 'a'.repeat(100_000)
+    const started = performance.now()
+    expect(redactSecrets(blob, [])).toBe(blob)
+    expect(redactUrlCredentials(blob)).toBe(blob)
+    expect(urlHasCredentials(blob)).toBe(false)
+    expect(performance.now() - started).toBeLessThan(100)
+  })
 })
 
 describe('effective secret values', () => {

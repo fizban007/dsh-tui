@@ -248,21 +248,23 @@ describe('rewind checkpoints', () => {
     writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent/repository\n', 'utf8')
     const inspected = await inspectGitRepoRoot(broken)
     expect(inspected.kind).toBe('error')
-    expect(inspected.kind === 'error' ? inspected.error : '').toContain('git rev-parse --show-toplevel')
+    expect(inspected.kind === 'error' ? inspected.error : '').toContain('cannot neutralise git configuration')
+    expect(inspected.kind === 'error' ? inspected.error : '').toContain('gitfile does not point to a valid repository')
 
     const snapshot = await snapshotWorkingTree(broken)
     expect(snapshot.ok).toBe(false)
     expect(snapshot.notGitWorkTree).toBeUndefined()
     expect(snapshot.aborted).toBeUndefined()
-    expect(snapshot.error).toContain('git rev-parse --show-toplevel')
+    expect(snapshot.error).toContain('cannot neutralise git configuration')
 
     const { env } = stateEnv()
     const failed = await captureTurnCheckpoint({ sessionId: 'session-broken', turn: 1, cwd: broken, env })
     expect(failed.ok).toBe(false)
     expect(failed.skipped).toBeUndefined()
     expect(failed.aborted).toBeUndefined()
-    expect(failed.error).toContain('git rev-parse --show-toplevel')
-    expect(captureFailureFor('session-broken', 1, env)?.error).toContain('git rev-parse --show-toplevel')
+    expect(failed.error).toContain('cannot neutralise git configuration')
+    expect(failed.error).not.toContain('git rev-parse --show-toplevel')
+    expect(captureFailureFor('session-broken', 1, env)?.error).toContain('cannot neutralise git configuration')
     expect(checkpointMissReason('session-broken', 1, env)).toMatchObject({ reason: 'capture-failed' })
 
     // The classifications the rest of the capture path relies on.
@@ -331,8 +333,9 @@ describe('rewind checkpoints', () => {
     const failed = await captureTurnCheckpoint({ sessionId: 'session-corrupt-git', turn: 1, cwd: broken, env })
     expect(failed.ok).toBe(false)
     expect(failed.skipped).toBeUndefined()
-    expect(failed.error).toContain('git rev-parse --show-toplevel')
-    expect(captureFailureFor('session-corrupt-git', 1, env)?.error).toContain('git rev-parse --show-toplevel')
+    expect(failed.error).toContain('cannot neutralise git configuration')
+    expect(failed.error).not.toContain('git rev-parse --show-toplevel')
+    expect(captureFailureFor('session-corrupt-git', 1, env)?.error).toContain('cannot neutralise git configuration')
     expect(checkpointMissReason('session-corrupt-git', 1, env)).toMatchObject({ reason: 'capture-failed' })
   })
 
@@ -1061,6 +1064,91 @@ describe('repository-configured commands (audit S11)', () => {
     expect(readFileSync(join(repo, 'ls.txt'), 'utf8')).toBe('turn 1\n')
     expect(readFileSync(join(repo, 'ps.txt'), 'utf8')).toBe('turn 1\n')
     expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
+  it('never runs a repository post-index-change hook during capture or restore', async () => {
+    // `git add -A` (the snapshot) and `checkout-index` (the restore) rewrite the index, and
+    // a configured `post-index-change` hook runs on every index write.
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const markers = tempDir('dsh-tui-checkpoint-hook-markers-')
+    const hook = join(repo, '.git', 'hooks', 'post-index-change')
+    writeFileSync(hook, `#!/bin/sh\ntouch '${join(markers, 'hook')}'\n`, { encoding: 'utf8', mode: 0o755 })
+    chmodSync(hook, 0o755)
+    const fired = (): boolean => existsSync(join(markers, 'hook'))
+
+    // Control: with the repository's own hooks in force a plain `git add -A` runs the hook.
+    writeFileSync(join(repo, 'control.txt'), 'x\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'], { encoding: 'utf8' })
+    expect(fired()).toBe(true)
+    execFileSync('git', ['-C', repo, 'reset', '-q'], { encoding: 'utf8' })
+    rmSync(join(markers, 'hook'), { force: true })
+    rmSync(join(repo, 'control.txt'), { force: true })
+
+    writeFileSync(join(repo, 'a.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await captureTurnCheckpoint({ sessionId: 's-hook', turn: 1, cwd: repo, env })
+    expect(turn1.ok).toBe(true)
+    expect(fired()).toBe(false)
+
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await captureTurnCheckpoint({ sessionId: 's-hook', turn: 2, cwd: repo, env })
+    expect(turn2.ok).toBe(true)
+    expect(fired()).toBe(false)
+    const restored = await restoreGitTree(repo, turn1.checkpoint?.tree as string, { currentTree: turn2.checkpoint?.tree })
+    expect(restored.ok).toBe(true)
+    expect(fired()).toBe(false)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
+  it('fails closed on a non-UTF-8 driver name during capture and restore', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const markers = tempDir('dsh-tui-checkpoint-rawkey-markers-')
+    const clean = join(repo, 'clean.sh')
+    const smudge = join(repo, 'smudge.sh')
+    markerScript(clean, join(markers, 'clean'), true)
+    markerScript(smudge, join(markers, 'smudge'), true)
+    // A baseline tree captured before the hostile configuration exists, so the restore has
+    // a real target tree to refuse.
+    writeFileSync(join(repo, 'a.txt'), 'turn 1\n', 'utf8')
+    const baseline = await captureTurnCheckpoint({ sessionId: 's-raw-base', turn: 1, cwd: repo, env })
+    expect(baseline.ok).toBe(true)
+    const tree = baseline.checkpoint?.tree as string
+
+    // `[filter "a\xffb"] clean = …` — a subsection name with a byte that is not valid UTF-8,
+    // selected for every `*.txt`. Written as raw bytes so it stays exactly those bytes
+    // (a JS string would have re-encoded it as U+FFFD and named another driver).
+    const configFile = join(repo, '.git', 'config')
+    writeFileSync(configFile, Buffer.concat([
+      readFileSync(configFile),
+      Buffer.from('[filter "a'),
+      Buffer.from([0xff]),
+      Buffer.from(`b"]\n\tclean = ${clean}\n\tsmudge = ${smudge}\n`),
+    ]))
+    writeFileSync(
+      join(repo, '.gitattributes'),
+      Buffer.concat([Buffer.from('*.txt filter=a'), Buffer.from([0xff]), Buffer.from('b\n')]),
+    )
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+
+    // Capture: fails closed before git can run the clean filter, and the error names the
+    // neutraliser failure itself — not a `git rev-parse --show-toplevel:` step that never ran.
+    writeFileSync(join(repo, 'a.txt'), 'turn 2\n', 'utf8')
+    const failed = await captureTurnCheckpoint({ sessionId: 's-raw', turn: 2, cwd: repo, env })
+    expect(failed.ok).toBe(false)
+    expect(failed.skipped).toBeUndefined()
+    expect(failed.error).toMatch(/cannot neutralise git configuration: .*not valid UTF-8/)
+    expect(failed.error).not.toContain('git rev-parse --show-toplevel')
+    expect(seen()).toEqual([])
+
+    // Restore: the same refusal, with nothing checked out.
+    const restored = await restoreGitTree(repo, tree)
+    expect(restored.ok).toBe(false)
+    if (!restored.ok) expect(restored.error).toMatch(/cannot neutralise git configuration: .*not valid UTF-8/)
+    expect(seen()).toEqual([])
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('turn 2\n')
   })
 
   it('sets GIT_NO_LAZY_FETCH so a partial clone cannot fetch during a restore', async () => {
