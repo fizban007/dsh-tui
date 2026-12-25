@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
@@ -2914,6 +2914,18 @@ describe('SessionController', () => {
 describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
   /** Let the drain's `queueMicrotask(() => submit(...))` run to completion. */
   const flush = async (): Promise<void> => { await new Promise(resolve => { setImmediate(resolve) }) }
+  /**
+   * Wait until `ready` holds, then let one more macrotask pass.
+   *
+   * A drained prompt now waits for the just-finished turn's background checkpoint capture
+   * (review S06), so its `session/query` goes out a few milliseconds after the idle
+   * notification rather than on the next tick.
+   */
+  const until = async (ready: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline && !ready()) await flush()
+    await flush()
+  }
 
   it('enqueues, pops the newest and clears prompts', () => {
     const { connection } = fakeConnection()
@@ -2974,7 +2986,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
 
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => calls.filter(call => call[0] === 'session/query').length >= 2)
     expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
       { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
@@ -2986,7 +2998,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     notify('session.status', { sessionId, status: 'running' })
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => calls.filter(call => call[0] === 'session/query').length >= 3)
     expect(calls.filter(call => call[0] === 'session/query').map(call => call[1])).toEqual([
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
       { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
@@ -3072,7 +3084,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     expect(controller.enqueuePrompt('second')).toBe(true)
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => queries().length >= 2)
     // The queue already submitted `second`: two queries are outstanding now.
     expect(queries()).toEqual([
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
@@ -3121,7 +3133,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     // The turn completes and the queue drains `second` as a third outstanding query.
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => queries().length >= 3)
     expect(queries()).toEqual([
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
       { sessionId, contentBlocks: [{ type: 'text', text: 'nudge' }] },
@@ -3180,7 +3192,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     notify('session.status', { sessionId, status: 'running' })
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => queries().length >= 4)
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
     expect(queries()).toEqual([
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
@@ -3213,7 +3225,7 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     notify('session.status', { sessionId, status: 'running' })
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
     notify('session.status', { sessionId, status: 'idle' })
-    await flush()
+    await until(() => queries().some(query => JSON.stringify(query).includes('only edited')))
     expect(queries().at(-1)).toEqual({ sessionId, contentBlocks: [{ type: 'text', text: 'only edited' }] })
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
   })
@@ -3766,6 +3778,235 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
       expect(readFileSync(join(control.repo, 'a.txt'), 'utf8')).toBe('two\n')
     } finally {
       control.restore()
+    }
+  })
+})
+
+describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
+  /** A git repository at `a.txt = one` plus an isolated checkpoint state dir. */
+  function fixture(prefix: string): { repo: string; restore: () => void } {
+    const repo = mkdtempSync(join(tmpdir(), `${prefix}repo-`))
+    const state = mkdtempSync(join(tmpdir(), `${prefix}state-`))
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    return {
+      repo,
+      restore: () => {
+        if (previousState === undefined) delete process.env.XDG_STATE_HOME
+        else process.env.XDG_STATE_HOME = previousState
+        rmSync(repo, { recursive: true, force: true })
+        rmSync(state, { recursive: true, force: true })
+      },
+    }
+  }
+
+  const noticesOf = (controller: SessionController): string[] => controller.getSnapshot().items
+    .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+    .map(item => item.text)
+
+  /** Poll until `ready` holds, so a background capture's outcome can be observed. */
+  const until = async (ready: () => boolean, label: string): Promise<void> => {
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline && !ready()) await new Promise(resolve => { setTimeout(resolve, 10) })
+    expect(ready(), `timed out waiting for ${label}`).toBe(true)
+  }
+
+  it('keeps the only saved undo swap destination, and prints no "Restored", when /rewind 0 is refused (S05)', async () => {
+    const fx = fixture('dsh-tui-s05-')
+    try {
+      // The pre-rewind undo tree the checkpoint's `rewind` points at: `.env` is tracked.
+      writeFileSync(join(fx.repo, '.env'), 'SECRET=one\n', 'utf8')
+      execFileSync('git', ['-C', fx.repo, 'add', '-A'])
+      execFileSync('git', ['-C', fx.repo, 'commit', '-qm', 'track env'])
+      const undoTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+
+      // The state the session holds now: `.env` untracked, ignored and edited by hand, so
+      // no snapshot can hold those bytes. Restoring the undo tree would overwrite them.
+      execFileSync('git', ['-C', fx.repo, 'rm', '-q', '--cached', '.env'])
+      writeFileSync(join(fx.repo, '.gitignore'), '.env\n', 'utf8')
+      writeFileSync(join(fx.repo, '.env'), 'SECRET=edited by hand\n', 'utf8')
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+      expect(saveRewindState(sessionId, 1, undoTree, undefined, () => 4242, fx.repo).ok).toBe(true)
+
+      const info = await controller.rewindSession(0)
+      expect(info).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: false })
+      // Nothing on disk changed: the ignored hand edit still holds its bytes.
+      expect(readFileSync(join(fx.repo, '.env'), 'utf8')).toBe('SECRET=edited by hand\n')
+      // The transcript reports the refusal and never announces a restore that did not run.
+      const notices = noticesOf(controller)
+      expect(notices.some(text => text.startsWith('Restored '))).toBe(false)
+      expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
+      // The only saved undo swap destination is untouched — not replaced by the snapshot.
+      const entry = loadCheckpoints(sessionId).find(item => item.turn === 1)
+      expect(entry?.rewind).toMatchObject({ tree: undoTree, createdAt: 4242 })
+      expect(entry?.tree).toBe(checkpointTree)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('waits for the predecessor turn\'s checkpoint capture before admitting the next prompt (S06)', async () => {
+    const fx = fixture('dsh-tui-s06-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started: number[] = []
+    const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      started.push(input.turn)
+      await gate
+      return await realCapture(input)
+    })
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const queries: Array<{ sessionId: string }> = []
+      const { connection, notify } = fakeConnection({
+        'session/query': (params: any) => {
+          queries.push(params)
+          // The queued turn mutates the tracked file the moment its prompt is admitted.
+          if (queries.length === 1) writeFileSync(join(fx.repo, 'f.txt'), 'fourth\n', 'utf8')
+          return {}
+        },
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+
+      // Turn 3 ends with `f=third`; a follow-up is already queued behind it.
+      expect(controller.enqueuePrompt('make fourth')).toBe(true)
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      notify('session.status', { sessionId, status: 'idle' })
+      // Let the queue drain run as far as it can while the capture is still gated: with
+      // prompt admission ungated, turn 4's query would go out now (writing `fourth` before
+      // the capture snapshots the tree).
+      for (let i = 0; i < 50; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+      expect(started).toEqual([4])
+      expect(queries).toEqual([])
+
+      release()
+      await until(() => queries.length >= 1, 'the drained prompt to reach dsh')
+      const checkpoint = loadCheckpoints(sessionId).find(entry => entry.turn === 4)
+      expect(checkpoint).toBeDefined()
+      // Turn 3's tree holds the file as it stood when the turn ended — never `fourth`.
+      expect(execFileSync('git', ['-C', fx.repo, 'show', `${checkpoint?.tree ?? ''}:f.txt`], { encoding: 'utf8' }))
+        .toBe('third\n')
+      // The admission did mutate the file — after the capture had settled.
+      expect(readFileSync(join(fx.repo, 'f.txt'), 'utf8')).toBe('fourth\n')
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('never overwrites stored checkpoints when a stock-mode resume replays no history (S07)', async () => {
+    const fx = fixture('dsh-tui-s07-stock-')
+    try {
+      // Two turns of an earlier run are on disk: turn 1 = `one`, turn 2 = `two`.
+      writeFileSync(join(fx.repo, 'a.txt'), 'one\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'stock-session', turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'stock-session', turn: 2, seq: 5, tree: tree2, createdAt: 2, repoRoot: fx.repo })
+
+      // A stock bridge advertises no `session/history`: the resume replays nothing at all.
+      const { connection, notify, calls } = fakeConnection({
+        'session/resume': () => ({}),
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
+      }, { methods: ['session/close', 'session/set-config', 'session/fork'] })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      await controller.resumeSession('stock-session')
+
+      // A third prompt runs and ends: numbered 1 from the empty replay, the number turn 1
+      // already holds. Recording it would displace the original first tree and boundary.
+      writeFileSync(join(fx.repo, 'a.txt'), 'third\n', 'utf8')
+      notify('session.event', { sessionId: 'stock-session', event: { type: 'turn/end', seq: 38, data: { reason: { kind: 'completed' } } } })
+      await until(
+        () => noticesOf(controller).some(text => text.includes('checkpoint for turn 1 not recorded')),
+        'the turn-1 checkpoint skip notice',
+      )
+      const stored = loadCheckpoints('stock-session')
+      expect(stored.map(entry => entry.turn)).toEqual([1, 2])
+      expect(stored.find(entry => entry.turn === 1)).toMatchObject({ tree: tree1, seq: 2 })
+      expect(stored.find(entry => entry.turn === 2)).toMatchObject({ tree: tree2, seq: 5 })
+      // The skip names the cause, and a numbered rewind refuses instead of cutting at a guess.
+      expect(noticesOf(controller).some(text => text.includes('stock bridge'))).toBe(true)
+      await expect(controller.rewindSession(1)).rejects.toThrow(/rewind cannot number the session's turns/)
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('never overwrites stored checkpoints when an older history page fails to load (S07)', async () => {
+    const fx = fixture('dsh-tui-s07-page-')
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'one\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'page-session', turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'page-session', turn: 2, seq: 5, tree: tree2, createdAt: 2, repoRoot: fx.repo })
+
+      // The newest page arrives (one `turn/end`, really turn 4); the older page fails, so
+      // the replay is a suffix and `countTurnEnds` numbers that turn 1.
+      const newest = [
+        { type: 'turn/start', seq: 20, time: 3000, data: { turn: 4 } },
+        { type: 'user/message', seq: 21, time: 3001, data: { content: [{ type: 'text', text: 'fourth' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 22, time: 3500, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection, notify } = fakeConnection({
+        'session/resume': () => ({}),
+        'session/history': (params: any) => {
+          if (typeof params?.before === 'number') throw new Error('history page failed')
+          return { sessionId: 'page-session', header: { cwd: fx.repo }, total: 12, events: newest, nextCursor: 5 }
+        },
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      writeFileSync(join(fx.repo, 'a.txt'), 'baseline at resume\n', 'utf8')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('page-session')
+      // The baseline's turn number (1) is a guess: the stored turn-1 checkpoint is kept.
+      expect(loadCheckpoints('page-session').find(entry => entry.turn === 1)).toMatchObject({ tree: tree1, seq: 2 })
+      expect(noticesOf(controller).some(text => text.includes('checkpoint baseline for turn 1 not recorded'))).toBe(true)
+
+      // The next turn is numbered 2 from the suffix; turn 2's real checkpoint stays put.
+      writeFileSync(join(fx.repo, 'a.txt'), 'fifth\n', 'utf8')
+      notify('session.event', { sessionId: 'page-session', event: { type: 'turn/end', seq: 30, data: { reason: { kind: 'completed' } } } })
+      await until(
+        () => noticesOf(controller).some(text => text.includes('checkpoint for turn 2 not recorded')),
+        'the turn-2 checkpoint skip notice',
+      )
+      const stored = loadCheckpoints('page-session')
+      expect(stored.find(entry => entry.turn === 1)).toMatchObject({ tree: tree1, seq: 2 })
+      expect(stored.find(entry => entry.turn === 2)).toMatchObject({ tree: tree2, seq: 5 })
+      expect(noticesOf(controller).some(text => text.includes('history page failed'))).toBe(true)
+    } finally {
+      fx.restore()
     }
   })
 })

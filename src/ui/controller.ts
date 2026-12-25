@@ -33,6 +33,7 @@ import {
   verifyCheckpointRepoRoot,
   type CheckpointResult,
   type PendingRewindRecord,
+  type RewindState,
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
@@ -294,6 +295,21 @@ export class SessionController {
    */
   private turnCount = 0
   /**
+   * Whether {@link turnCount} is the session's authoritative absolute turn count.
+   *
+   * It is known for a session opened fresh here (the count starts at 0 and every `turn/end`
+   * increments it) and after a complete history replay. It is unknown when a resume could
+   * not read the whole log — a stock bridge with no `session/history`, a page that failed,
+   * or a log longer than the replay limit — because the next `turn/end` would then be
+   * numbered from a count that does not name the same boundaries dsh does, and its
+   * checkpoint would displace the one already stored for that number (review S07). While
+   * the count is unknown a numbered checkpoint write never overwrites an existing entry
+   * and a numbered `/rewind` refuses with {@link turnCountUnknownReason}.
+   */
+  private turnCountAuthoritative = true
+  /** Why {@link turnCountAuthoritative} is false; undefined while the count is known. */
+  private turnCountUnknownReason: string | undefined
+  /**
    * Aborts the checkpoint captures this session started. A capture runs in the
    * background against the working tree, so closing the session or switching to
    * another one kills the `git` child that is running instead of leaving it behind
@@ -475,6 +491,16 @@ export class SessionController {
   private async captureCheckpoint(turn: number, seq: number | undefined): Promise<void> {
     const sessionId = this.state.sessionId
     const cwd = this.state.cwd
+    // A turn number derived from an incomplete replay does not name the boundary dsh gave
+    // that turn: writing it would displace the checkpoint stored under it (review S07).
+    // The stored entry — its tree, its fork point — is kept, and the skip is surfaced.
+    if (!this.turnCountAuthoritative && loadCheckpoints(sessionId).some(entry => entry.turn === turn)) {
+      this.addNotice(
+        `checkpoint for turn ${turn} not recorded: ${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — the existing checkpoint was kept`,
+        'warn',
+      )
+      return
+    }
     let result: CheckpointResult
     try {
       result = await captureTurnCheckpoint({
@@ -870,6 +896,18 @@ export class SessionController {
     // drain a follow-up onto the turn that is starting now.
     this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
+    // A previous turn's checkpoint capture may still be snapshotting the working tree in
+    // the background: a prompt that reaches dsh before it finishes can mutate the tree and
+    // be captured as that turn's own state (review S06). Wait for the capture here — the
+    // composer stays responsive, because typing never waits on `submit`.
+    const requestSessionId = this.state.sessionId
+    await this.settleCapture()
+    if (this.closing || this.state.sessionId !== requestSessionId) {
+      // The session went away (or was replaced) while waiting: this prompt belongs to a
+      // session that is gone.
+      this.set({ inFlight: false })
+      return
+    }
     // Counted before the request goes out so a `session.query.completed` that arrives
     // before the promise resolves still sees the right number of outstanding queries.
     this.pendingQueryCompletions += 1
@@ -901,6 +939,12 @@ export class SessionController {
     }
     this.append({ id: this.nextId++, kind: 'user', text: clean })
     this.set({ hint: '' })
+    // A steer can race the capture a just-ended turn left running: wait for it so the
+    // steered prompt cannot mutate the tree the capture is snapshotting (review S06). The
+    // transcript already shows what was typed, so typing stays responsive while this waits.
+    const steerSessionId = this.state.sessionId
+    await this.settleCapture()
+    if (this.closing || this.state.sessionId !== steerSessionId) return
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
     // own `session.query.completed` will arrive. It must be counted like `submit`'s query —
@@ -952,6 +996,9 @@ export class SessionController {
       // A capture still running reads the tree of the session we are leaving.
       this.resetCaptureAbort()
       this.turnCount = 0
+      // A brand-new session starts at turn 0 with nothing before it: the count is exact.
+      this.turnCountAuthoritative = true
+      this.turnCountUnknownReason = undefined
       const sessionId = randomUUID()
       this.set({
         sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
@@ -1142,6 +1189,10 @@ export class SessionController {
     let permissionPreset: string | undefined
     let preset: string | undefined
     let replayError: string | undefined
+    /** Whether `session/history` was reachable at all (a stock bridge has none). */
+    let historyAvailable = false
+    /** Whether the paging walk reached the head of the log rather than the page limit. */
+    let pagesComplete = false
     try {
       const dir = await this.connection.client.request('session/working-directory/get', { sessionId }) as { cwd?: unknown }
       if (typeof dir?.cwd === 'string' && dir.cwd.length > 0) liveCwd = dir.cwd
@@ -1150,6 +1201,7 @@ export class SessionController {
     // header is the directory the session was *created* in, so it is only a fallback.
     if (liveCwd !== undefined) cwd = liveCwd
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) {
+      historyAvailable = true
       try {
         // Walk the log backwards from the newest page: the bridge answers with a
         // window of events plus `nextCursor` (the `before` value for the page before
@@ -1192,7 +1244,11 @@ export class SessionController {
           }
           pages.unshift(Array.isArray(history?.events) ? history.events : [])
           const cursor = history?.nextCursor
-          if (typeof cursor !== 'number' || cursor <= 0) break
+          if (typeof cursor !== 'number' || cursor <= 0) {
+            // The walk reached the head of the log: every event is in `pages`.
+            pagesComplete = true
+            break
+          }
           before = cursor
         }
         events = pages.flat()
@@ -1220,6 +1276,27 @@ export class SessionController {
     // only turns with visible content (an empty aborted turn would shift every
     // boundary after it).
     this.turnCount = countTurnEnds(events)
+    // The count is only the session's absolute turn count when the whole log was replayed
+    // (review S07): a stock bridge has no `session/history` at all, a failed page leaves a
+    // suffix, and a log past the replay limit leaves its oldest pages behind. Numbering a
+    // new turn from a suffix would store its checkpoint under a turn that already holds a
+    // different tree, displacing the earlier turn's boundary.
+    if (!historyAvailable) {
+      this.turnCountAuthoritative = false
+      this.turnCountUnknownReason = 'the session history is unavailable in this profile (stock bridge)'
+    } else if (replayError !== undefined) {
+      this.turnCountAuthoritative = false
+      this.turnCountUnknownReason = `the session history could not be replayed (${replayError})`
+    } else if (!pagesComplete) {
+      this.turnCountAuthoritative = false
+      this.turnCountUnknownReason = 'the session history is longer than the replay limit'
+    } else if (eventTotal !== undefined && events.length < eventTotal) {
+      this.turnCountAuthoritative = false
+      this.turnCountUnknownReason = `only ${events.length} of ${eventTotal} history events were replayed`
+    } else {
+      this.turnCountAuthoritative = true
+      this.turnCountUnknownReason = undefined
+    }
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
@@ -1295,9 +1372,21 @@ export class SessionController {
     // that anything the caller writes afterwards (a rewind's carried-over
     // checkpoints) lands on top of it.
     if (this.turnCount >= 1) {
-      await captureBaselineCheckpoint({
-        sessionId, turn: this.turnCount, cwd, signal: this.captureAbort.signal,
-      }).catch(() => { /* a baseline checkpoint never disturbs a resume */ })
+      // With an unknown absolute count the baseline's turn number is a guess: writing it
+      // over an existing checkpoint for that turn would replace the earlier turn's real
+      // tree with the current working tree (review S07), so the stored entry is kept.
+      const displaces = !this.turnCountAuthoritative
+        && loadCheckpoints(sessionId).some(entry => entry.turn === this.turnCount)
+      if (displaces) {
+        this.addNotice(
+          `checkpoint baseline for turn ${this.turnCount} not recorded: ${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — the existing checkpoint was kept`,
+          'warn',
+        )
+      } else {
+        await captureBaselineCheckpoint({
+          sessionId, turn: this.turnCount, cwd, signal: this.captureAbort.signal,
+        }).catch(() => { /* a baseline checkpoint never disturbs a resume */ })
+      }
     }
     void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
@@ -1416,6 +1505,14 @@ export class SessionController {
     if (n === 0) return await this.restoreLatestCheckpoint(from, cwd, checkpoints)
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionFork)) {
       throw new Error('rewind needs the sessionData service in this profile')
+    }
+    // A numbered rewind cuts at `turnCount - n` and names that turn's `turn/end` in the log:
+    // when the absolute count is unknown (an incomplete replay) the number names the wrong
+    // boundary, so the rewind refuses instead of cutting at a guess (review S07).
+    if (!this.turnCountAuthoritative) {
+      throw new Error(
+        `rewind cannot number the session's turns: ${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — /rewind 0 still restores the latest checkpoint`,
+      )
     }
     const target = this.turnCount - n
     if (target < 1) {
@@ -1690,6 +1787,7 @@ export class SessionController {
     // from, which is what makes a second `/rewind 0` swap back to the state this one
     // displaced (audit B18). A failed save refuses the restore — nothing is
     // overwritten with no way back (audit S9).
+    const previousRewind = latest.rewind
     const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
     if (!recorded.ok) {
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
@@ -1702,8 +1800,14 @@ export class SessionController {
     const label = latest.rewind === undefined
       ? `turn ${latest.turn}`
       : `the state before the rewind at turn ${latest.turn}`
-    this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
-    if (!restored.ok) {
+    if (restored.ok) {
+      this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
+    } else {
+      // The restore never ran (a preflight refusal, a worktree mismatch, a tree the
+      // repository does not hold): the swap destination the entry held before this attempt
+      // is put back, so a refused `/rewind 0` cannot consume the only saved undo state, and
+      // the transcript never claims a restore that did not happen (review S05).
+      this.restoreUndoDestination(from, latest.turn, previousRewind)
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
     return {
@@ -1714,6 +1818,30 @@ export class SessionController {
       turnsBack: 0,
       treeRestored: restored.ok,
       ...(restored.ok ? { restoredFiles: restored.restored, removedFiles: restored.removed } : {}),
+    }
+  }
+
+  /**
+   * Put back the undo destination a refused `/rewind 0` displaced (review S05).
+   *
+   * `saveRewindState` has to run before the restore so a snapshot that cannot be recorded
+   * refuses the restore (audit S9). When the restore is then refused, the new snapshot has
+   * already replaced the entry's `rewind` tree — the only place the previous swap
+   * destination lived — so the displaced tree, its capture time and its worktree/exclude
+   * metadata are written back here. With no previous rewind there is nothing to restore:
+   * the snapshot then names the tree that is still on disk, so a later `/rewind 0` is a
+   * no-op rather than a loss.
+   */
+  private restoreUndoDestination(sessionId: string, turn: number, previous: RewindState | undefined): void {
+    if (previous === undefined) return
+    const put = saveRewindState(
+      sessionId, turn, previous.tree, undefined, () => previous.createdAt, previous.repoRoot, previous.infoExclude,
+    )
+    if (!put.ok) {
+      this.addNotice(
+        `rewind: the undo state for turn ${turn} was not restored (${put.error ?? 'unknown error'})`,
+        'warn',
+      )
     }
   }
 

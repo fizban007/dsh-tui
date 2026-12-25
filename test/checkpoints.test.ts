@@ -1574,6 +1574,150 @@ describe('ignored files the restore would destroy (audit S18)', () => {
   })
 })
 
+describe('type conflicts a forced checkout would resolve destructively (v0.5.3 S01, S02)', () => {
+  it('keeps a file standing in for a target directory: an ignored obstruction refuses the restore (S01)', async () => {
+    const repo = gitRepo()
+    // Turn 1: `obj/` is a directory holding a tracked file.
+    mkdirSync(join(repo, 'obj'))
+    writeFileSync(join(repo, 'obj', 'a'), 'compiled output\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'obj/a is tracked')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).toContain('obj/a')
+
+    // Turn 2: `obj/` is replaced by a regular file of the same name holding unique bytes,
+    // and it is ignored — so the recovery snapshot knows nothing about those bytes.
+    rmSync(join(repo, 'obj'), { recursive: true, force: true })
+    writeFileSync(join(repo, 'obj'), 'UNIQUE BLOB BYTES\n', 'utf8')
+    writeFileSync(join(repo, '.gitignore'), 'obj\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).not.toContain('obj')
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('a.txt')
+
+    // The leaf `obj/a` is absent (`ENOTDIR`), so a leaf-only look sees nothing to lose and
+    // the forced checkout would delete `obj` to make the directory.
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/needs obj to be a directory/)
+    expect(restored.error).toContain('move obj aside')
+    expect(restored.restored).toBe(0)
+    expect(restored.removed).toBe(0)
+    // The file keeps its exact bytes; nothing was checked out or removed.
+    expect(lstatSync(join(repo, 'obj')).isFile()).toBe(true)
+    expect(readFileSync(join(repo, 'obj'), 'utf8')).toBe('UNIQUE BLOB BYTES\n')
+    expect(existsSync(join(repo, 'obj', 'a'))).toBe(false)
+    expect(readFileSync(join(repo, '.gitignore'), 'utf8')).toBe('obj\n')
+  })
+
+  it('replaces an obstructing file the recovery tree holds, so the swap can be undone (S01)', async () => {
+    const repo = gitRepo()
+    // Turn 1: `obj/a` is a tracked file in a directory.
+    mkdirSync(join(repo, 'obj'))
+    writeFileSync(join(repo, 'obj', 'a'), 'directory content\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'obj/a is tracked')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    // Turn 2: `obj` is a tracked regular file (not ignored), so the recovery tree holds
+    // its bytes and `/rewind 0` can bring them back.
+    rmSync(join(repo, 'obj'), { recursive: true, force: true })
+    writeFileSync(join(repo, 'obj'), 'tracked file bytes\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'obj is a file')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('obj')
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(lstatSync(join(repo, 'obj')).isDirectory()).toBe(true)
+    expect(readFileSync(join(repo, 'obj', 'a'), 'utf8')).toBe('directory content\n')
+
+    // And the recovery tree puts the file back: the swap is reversible.
+    const undone = await restoreGitTree(repo, turn2.tree as string, { currentTree: turn1.tree as string })
+    expect(undone.ok).toBe(true)
+    expect(lstatSync(join(repo, 'obj')).isFile()).toBe(true)
+    expect(readFileSync(join(repo, 'obj'), 'utf8')).toBe('tracked file bytes\n')
+  })
+
+  it('keeps an embedded git repository a target file would replace (S02)', async () => {
+    const repo = gitRepo()
+    // Turn 1: `d` is a regular tracked file.
+    writeFileSync(join(repo, 'd'), 'plain file\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'd is a file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).toContain('d')
+
+    // Turn 2: `d` is a nested git repository with a local commit. The recovery snapshot
+    // records only a gitlink (160000) — never the nested `.git` object database.
+    rmSync(join(repo, 'd'), { force: true })
+    mkdirSync(join(repo, 'd'))
+    git(join(repo, 'd'), 'init', '-q')
+    git(join(repo, 'd'), 'config', 'user.email', 'test@example.invalid')
+    git(join(repo, 'd'), 'config', 'user.name', 'Test')
+    writeFileSync(join(repo, 'd', 'nested.txt'), 'inner work\n', 'utf8')
+    git(join(repo, 'd'), 'add', '-A')
+    git(join(repo, 'd'), 'commit', '-qm', 'nested commit')
+    const nestedHead = git(join(repo, 'd'), 'rev-parse', 'HEAD')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    const listing = await gitTreeEntriesResult(repo, turn2.tree as string)
+    expect(listing.ok).toBe(true)
+    if (!listing.ok) return
+    expect(listing.gitlinks.has('d')).toBe(true)
+    expect(listing.paths).not.toContain('d/nested.txt')
+
+    // Writing the `d` file back would delete `d/` — the nested working tree and its `.git`
+    // database, which no checkpoint can reconstruct.
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/embeds? git repository|embedded git repository/)
+    expect(restored.error).toContain('d')
+    expect(restored.restored).toBe(0)
+    expect(restored.removed).toBe(0)
+    // The nested repository, its commit and its work are completely intact.
+    expect(lstatSync(join(repo, 'd')).isDirectory()).toBe(true)
+    expect(existsSync(join(repo, 'd', '.git'))).toBe(true)
+    expect(git(join(repo, 'd'), 'rev-parse', 'HEAD')).toBe(nestedHead)
+    expect(readFileSync(join(repo, 'd', 'nested.txt'), 'utf8')).toBe('inner work\n')
+    expect(git(join(repo, 'd'), 'status', '--porcelain')).toBe('')
+  }, 30_000)
+
+  it('keeps an embedded repository created after the recovery snapshot too (S02)', async () => {
+    const repo = gitRepo()
+    // Turn 1: `d` is a regular tracked file.
+    writeFileSync(join(repo, 'd'), 'plain file\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'd is a file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    // A nested repository that no tree lists at all (created after the recovery snapshot):
+    // its path is `d` in the target tree, so the checkout would delete it.
+    rmSync(join(repo, 'd'), { force: true })
+    mkdirSync(join(repo, 'd'))
+    git(join(repo, 'd'), 'init', '-q')
+    git(join(repo, 'd'), 'config', 'user.email', 'test@example.invalid')
+    git(join(repo, 'd'), 'config', 'user.name', 'Test')
+    writeFileSync(join(repo, 'd', 'nested.txt'), 'inner work\n', 'utf8')
+    git(join(repo, 'd'), 'add', '-A')
+    git(join(repo, 'd'), 'commit', '-qm', 'nested commit')
+    const nestedHead = git(join(repo, 'd'), 'rev-parse', 'HEAD')
+    // The recovery point is turn 1 itself (nothing gitlinks `d` yet).
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn1.tree as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/embedded git repository/)
+    expect(restored.restored).toBe(0)
+    expect(git(join(repo, 'd'), 'rev-parse', 'HEAD')).toBe(nestedHead)
+    expect(readFileSync(join(repo, 'd', 'nested.txt'), 'utf8')).toBe('inner work\n')
+  }, 30_000)
+})
+
 describe('git failure text in notices (audit B25)', () => {
   it('keeps only the first non-empty line of git stderr, with its whitespace collapsed', () => {
     // Git prints as many lines as it likes for one failure; a notice carries one line.

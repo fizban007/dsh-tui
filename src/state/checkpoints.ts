@@ -2910,6 +2910,107 @@ async function restoreHazards(
 }
 
 /**
+ * Type conflicts a forced checkout would resolve destructively (v0.5.3 S01, S02).
+ *
+ * `checkout-index -a -f` writes files wherever the target tree says, removing whatever sits
+ * in the way: a file where the target needs a directory, or a whole directory where the
+ * target has a file. When what is removed is a plain file at a plain-file path, the
+ * overwrite is the point of the restore; the cases below are the ones where the *shape*
+ * of the path changes and the displaced content can be lost for good unless the recovery
+ * point (`currentTree`) holds it:
+ *
+ * - **An obstructing ancestor (S01).** The target tree holds `obj/a`, and on disk `obj` is
+ *   a regular file (an ignored build artifact standing where the old directory was): the
+ *   leaf `obj/a` is absent (`ENOTDIR`), so a leaf-only look says there is nothing to lose
+ *   and the forced checkout deletes `obj` to make the directory. Every ancestor component
+ *   of every target path is inspected on disk (`lstat`), and a non-directory whose path the
+ *   recovery point does not hold refuses the restore.
+ * - **A directory where the target has a file (S01, S02).** Everything under it goes, so
+ *   any file the recovery point does not hold refuses — and an embedded git repository
+ *   (a `.git` inside it) refuses on its own: the recovery tree records at most a gitlink
+ *   (`160000`), which is only a commit id and cannot recreate the nested object database.
+ * - **An embedded git repository in the recovery listing (S02).** `git ls-tree` reports a
+ *   nested repository as a gitlink and nothing under it, so the pre-rewind listing is
+ *   asked too: a target path at, under, or above a recovery gitlink would replace that
+ *   repository, and refuses before anything is written.
+ */
+function restoreObstructions(
+  root: string,
+  target: readonly string[],
+  recovery: readonly string[] | undefined,
+  currentGitlinks: ReadonlySet<string>,
+): { ok: true } | { ok: false; error: string } {
+  const recoverySet = new Set(recovery ?? [])
+  // (S02) A gitlink in the pre-rewind tree is an embedded git repository: replacing it,
+  // writing into it, or putting a file where its directory stands destroys commits no
+  // checkpoint holds (the tree carries only the commit id).
+  for (const link of [...currentGitlinks].sort()) {
+    const clash = target.find(rel => rel === link || rel.startsWith(`${link}/`) || link.startsWith(`${rel}/`))
+    if (clash === undefined) continue
+    return {
+      ok: false,
+      error: `refusing to restore: ${link} is an embedded git repository in the pre-rewind tree (a gitlink cannot recreate its .git database) and the target tree's ${clash} would replace it — move it aside or commit its work, then rewind again`,
+    }
+  }
+  // (S01) Every ancestor component of a target path, shortest first: a non-directory there
+  // is deleted by `checkout-index` to make the directory the target path needs.
+  const ancestors = new Set<string>()
+  for (const rel of target) {
+    const segments = rel.split('/')
+    for (let index = 1; index < segments.length; index += 1) ancestors.add(segments.slice(0, index).join('/'))
+  }
+  for (const prefix of [...ancestors].sort()) {
+    let stat
+    try {
+      stat = lstatSync(resolve(root, prefix))
+    } catch {
+      continue // absent, or below a non-directory ancestor already refused above
+    }
+    if (stat.isDirectory()) continue
+    if (recoverySet.has(prefix)) continue // the recovery point can put it back
+    const kind = stat.isSymbolicLink() ? 'symlink' : stat.isFile() ? 'file' : 'special file'
+    return {
+      ok: false,
+      error: `refusing to restore: the target tree needs ${prefix} to be a directory, and the ${kind} on disk would be destroyed to make it (its current content is in no checkpoint) — move ${prefix} aside, then rewind again`,
+    }
+  }
+  // (S01/S02) A target file where a directory stands on disk: the checkout removes the
+  // directory with everything under it.
+  for (const rel of target) {
+    let stat
+    try {
+      stat = lstatSync(resolve(root, rel))
+    } catch {
+      continue
+    }
+    if (!stat.isDirectory()) continue
+    const absolute = resolve(root, rel)
+    let embedded = false
+    try {
+      lstatSync(join(absolute, '.git'))
+      embedded = true
+    } catch { /* an ordinary directory */ }
+    if (embedded) {
+      return {
+        ok: false,
+        error: `refusing to restore: ${rel} is an embedded git repository (its .git database is in no checkpoint) and the target tree replaces it with a file — move ${rel} aside or commit its work, then rewind again`,
+      }
+    }
+    const under: string[] = []
+    listFilesUnder(absolute, rel, under)
+    const lost = under.filter(inner => !recoverySet.has(inner)).sort()
+    if (lost.length === 0) continue
+    const count = lost.length
+    const shown = lost.length > 8 ? `${lost.slice(0, 8).join(', ')}, …` : lost.join(', ')
+    return {
+      ok: false,
+      error: `refusing to restore: the target tree would replace ${rel} (a directory) with a file, destroying ${count} file${count === 1 ? '' : 's'} whose current content is in no checkpoint (${shown}) — move them aside, then rewind again`,
+    }
+  }
+  return { ok: true }
+}
+
+/**
  * Put the working tree at `cwd` back into the state `tree` records.
  *
  * Everything happens at the **repository root** (`git rev-parse --show-toplevel`), so
@@ -2937,6 +3038,12 @@ async function restoreHazards(
  * inside a directory the tree replaces with a file, is a hazard when the recovery point
  * (`options.currentTree`) cannot bring it back — the restore then refuses with the
  * paths named, and nothing is written.
+ *
+ * A forced checkout never resolves a type conflict destructively either (v0.5.3 S01, S02):
+ * a file or symlink standing where a target path needs a directory, a directory (or an
+ * embedded git repository) where a target path is a file, and any target path overlapping
+ * a nested repository the recovery listing reports as a gitlink all refuse before
+ * `checkout-index` runs unless the recovery point holds what would be replaced.
  *
  * A checkpoint also belongs to one work tree: `options.expectedRepoRoot` names the
  * work tree it was captured in, and a restore that would run in a different worktree of
@@ -2993,12 +3100,18 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   // while the UI said the rewind worked (audit S17). Refuse the restore instead —
   // nothing is checked out and nothing is deleted.
   let current: string[] | undefined
+  // The pre-rewind tree's gitlinks are kept, not dropped (v0.5.3 S02): a nested repository
+  // in that tree is only a commit id in the listing, and the object database under its
+  // `.git` is in no tree — a forced checkout over it would destroy commits no checkpoint
+  // can bring back.
+  const currentGitlinks = new Set<string>()
   if (options.currentTree !== undefined) {
     const currentListing = await gitTreeEntriesResult(root, options.currentTree, listing)
     if (!currentListing.ok) {
       return fail(`the pre-rewind tree could not be listed, so files a later turn created would be left behind: ${currentListing.error}`)
     }
     current = currentListing.paths
+    for (const link of currentListing.gitlinks) currentGitlinks.add(link)
   }
 
   // Sparse-checkout paths (`skip-worktree`) are tracked but deliberately absent from disk:
@@ -3047,6 +3160,18 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
       env,
     )
     if (!hazard.ok) return fail(hazard.error)
+    // Type conflicts come next (v0.5.3 S01, S02): a file standing where the target needs a
+    // directory, a directory (or embedded repository) where the target has a file, or a
+    // path overlapping a nested repository the recovery point lists hold content the
+    // recovery tree cannot recreate, so the forced checkout must not run. Run after the
+    // ignore-hazard check so the ignored-file refusal above keeps naming its files.
+    const obstruction = restoreObstructions(
+      root,
+      target.filter(rel => !skipped.has(rel)),
+      current?.filter(rel => !skipped.has(rel)),
+      currentGitlinks,
+    )
+    if (!obstruction.ok) return fail(obstruction.error)
     const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
     if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout))
   } finally {
@@ -3060,7 +3185,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     // Never delete a submodule directory (a gitlink in either tree) or an out-of-cone
     // sparse-checkout path: neither is a file a later turn created in the work tree
     // (audit B21/B22).
-    const keep = new Set([...target, ...targetGitlinks, ...skipped])
+    const keep = new Set([...target, ...targetGitlinks, ...currentGitlinks, ...skipped])
     const candidates = current.filter(rel => !keep.has(rel))
     // The target's `.gitignore` files are on disk now (just checked out), so git can
     // say which of these paths the target itself would ignore: a file a later turn

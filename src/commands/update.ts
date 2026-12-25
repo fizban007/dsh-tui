@@ -1772,6 +1772,45 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     }
   }
 
+  /**
+   * Where the forward move put the checkout: the commit it landed on and whether that was a
+   * detached checkout (a tag or another ref) rather than a fast-forward of the branch the
+   * user was on. Empty / false until the move runs, so a rollback that fires before the
+   * move compares against the starting state alone.
+   */
+  let movedTo = ''
+  let moveDetached = false
+
+  /**
+   * Why the checkout can no longer be reset safely, or undefined when a rollback would only
+   * undo this run's own fast-forward.
+   *
+   * The clean-tree check that let the update start predates the move and the install. A
+   * tracked file edited (or a commit made) while the install ran would be destroyed by the
+   * `git checkout` + `git reset --hard` of a rollback, so the expected branch, the expected
+   * HEAD, the index and the working tree are all verified first.
+   */
+  const rollbackObstruction = async (state: { head: string; branch: string | null }): Promise<string | undefined> => {
+    const expectedBranch = moveDetached ? null : previousBranch
+    if (state.branch !== expectedBranch) {
+      return `the checkout moved to ${state.branch === null ? 'a detached HEAD' : `branch ${state.branch}`} instead of ${expectedBranch === null ? 'the detached checkout the update moved to' : `branch ${expectedBranch}`}`
+    }
+    if (movedTo.length > 0 && state.head !== movedTo && state.head !== previousHead) {
+      return `HEAD is now at ${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'} instead of ${movedTo.slice(0, 12)}`
+    }
+    // `--untracked-files=no`: a reset only touches tracked content, so an untracked file is
+    // not a change the rollback could discard.
+    const status = await plainRunner('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    if (!status.ok) return `git status failed: ${describeFailure(status)}`
+    const changes = status.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+    if (changes.length > 0) {
+      const shown = changes.slice(0, 5).join(', ')
+      const more = changes.length > 5 ? `, +${changes.length - 5} more` : ''
+      return `the checkout has changes made after the fast-forward (${shown}${more})`
+    }
+    return undefined
+  }
+
   // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
   // it back; whichever way the run ends, the backup directory is removed.
   const backupDir = backupDist(packageRoot)
@@ -1828,6 +1867,15 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // clean+rebuild — the checkout was already at the right commit.
     if (!movedHead && !branchChanged && !buildStarted && existsSync(join(packageRoot, 'dist'))) {
       reportRollback(`${label}; the checkout was already at ${restoreLabel}`)
+      return code
+    }
+    // The clean check that let the update start says nothing about what changed while it ran:
+    // a tracked file edited (or a commit made) during the install would be discarded by the
+    // `git checkout` + `git reset --hard` below. When the checkout is no longer where the
+    // move left it, the rollback stops with the user's work intact instead of resetting it.
+    const obstruction = await rollbackObstruction(state)
+    if (obstruction !== undefined) {
+      reportRollback(`${label}; rollback stopped before touching git: ${obstruction} — your changes were kept; roll back by hand with: cd ${shellQuote(packageRoot)} && git stash --include-untracked && git checkout ${shellQuote(previousBranch ?? previousHead)} && git reset --hard ${shellQuote(previousHead)} && npm run build && git stash pop`)
       return code
     }
     // A signal that landed after the move but before the forward install or build ever
@@ -1965,12 +2013,14 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
         const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
+        moveDetached = true
       } else if (previousBranch !== null && targetRef === previousBranch) {
         const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!merged.ok) return await rollback(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
       } else {
         const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
+        moveDetached = true
       }
     } else {
       const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
@@ -1979,8 +2029,10 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
 
     // Where HEAD ended up, through the non-abortable runner: a signal can land as the move
     // finishes, and whether HEAD actually moved decides whether anything must be rolled
-    // back (`rollback` re-reads the state itself).
-    await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    // back (`rollback` re-reads the state itself). The commit is kept so the rollback can
+    // tell this run's own move from a commit the user made while the install ran.
+    const movedHeadProbe = await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    movedTo = movedHeadProbe.ok ? movedHeadProbe.stdout.trim() : ''
     if (signalNow() !== undefined) return await rollback('interrupted')
 
     // From here HEAD (or the working tree) has changed: an install or build failure must roll

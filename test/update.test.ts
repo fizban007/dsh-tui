@@ -908,11 +908,13 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
       // B3: the failed build puts the checkout back on the branch it fast-forwarded. The
-      // rollback reads git's real state first (HEAD + branch), compares dependency manifests
-      // between the two commits, checks the branch out again, sees its HEAD still moved and
-      // resets it to the commit it was on, verifies the restore actually landed…
+      // rollback reads git's real state first (HEAD + branch), re-checks that the checkout is
+      // still clean and where the move left it (B07), compares dependency manifests between
+      // the two commits, checks the branch out again, sees its HEAD still moved and resets it
+      // to the commit it was on, verifies the restore actually landed…
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -966,10 +968,11 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
-    expect(calls.map(callKey).slice(-11)).toEqual([
+    expect(calls.map(callKey).slice(-12)).toEqual([
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1102,10 +1105,12 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
-      // Rollback: read git's real state, compare manifests, then back onto `main`. `main`
-      // never moved, so its HEAD is already previousHead and nothing is reset.
+      // Rollback: read git's real state, confirm the checkout is still clean (B07), compare
+      // manifests, then back onto `main`. `main` never moved, so its HEAD is already
+      // previousHead and nothing is reset.
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1153,9 +1158,10 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
       // The starting branch is restored rather than leaving the user on a detached HEAD;
-      // it never moved, so there is no hard reset.
+      // it never moved, so there is no hard reset. The cleanliness re-check runs first (B07).
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1204,11 +1210,12 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'pnpm --version',
       'pnpm install --frozen-lockfile',
       'npm run build',
-      // Rollback: state read, manifests compared, git restored (and verified), then
-      // node_modules reinstalled for the previous commit (still frozen — never an unfrozen
-      // pnpm install), then the rebuild.
+      // Rollback: state read, cleanliness re-checked (B07), manifests compared, git restored
+      // (and verified), then node_modules reinstalled for the previous commit (still frozen —
+      // never an unfrozen pnpm install), then the rebuild.
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1570,9 +1577,11 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       'pnpm --version',
       'pnpm install --frozen-lockfile',
       // The frozen failure fails the update (and rolls it back); an unfrozen `pnpm install`
-      // would rewrite `pnpm-lock.yaml` inside the linked checkout, so it is never tried.
+      // would rewrite `pnpm-lock.yaml` inside the linked checkout, so it is never tried. The
+      // rollback re-checks the checkout is still clean before resetting (B07).
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
+      'git status --porcelain --untracked-files=no',
       `git diff --name-only ${HEAD} ${MOVED_COMMIT} -- package.json pnpm-lock.yaml package-lock.json`,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1600,6 +1609,157 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
     const install = calls.find(call => call.cmd === 'npm' && call.args[0] === 'install')
     expect(install?.args).toEqual(['install', '--include=dev', '--prefix', root, '--no-package-lock'])
   })
+})
+
+/**
+ * A real linked checkout plus a local "release" repository, so the whole update
+ * (ls-remote → fetch → fast-forward → install → rollback) runs against real git.
+ *
+ * The checkout starts on `main` at the v0.5.2 commit; the source gains a v0.6.0 commit
+ * (package.json + `notes.txt` = `two`) that the update fast-forwards onto.
+ */
+function realRollbackFixture(): {
+  source: string
+  checkout: string
+  previous: string
+  env: NodeJS.ProcessEnv
+  git: (args: string[], cwd?: string) => string
+} {
+  const home = temp('dsh-tui-rollback-home-')
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  }
+  delete env.DSH_TUI_UPDATE_REPO
+  delete env.DSH_TUI_UPDATE_REF
+  const git = (args: string[], cwd?: string): string =>
+    execFileSync('git', cwd === undefined ? args : ['-C', cwd, ...args], {
+      ...(cwd === undefined ? {} : { cwd }),
+      env,
+      encoding: 'utf8',
+    }).trim()
+
+  const source = temp('dsh-tui-rollback-source-')
+  git(['init', '--quiet', '-b', 'main'], source)
+  git(['config', 'user.email', 'test@example.invalid'], source)
+  git(['config', 'user.name', 'test'], source)
+  writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.5.2' }))
+  writeFileSync(join(source, '.gitignore'), 'dist/\nnode_modules/\n')
+  writeFileSync(join(source, 'notes.txt'), 'one\n')
+  git(['add', '-A'], source)
+  git(['commit', '-qm', 'v0.5.2'], source)
+  git(['tag', 'v0.5.2'], source)
+
+  const checkout = temp('dsh-tui-rollback-checkout-')
+  git(['clone', '--quiet', source, '.'], checkout)
+  git(['config', 'user.email', 'test@example.invalid'], checkout)
+  git(['config', 'user.name', 'test'], checkout)
+  touchDist(checkout)
+  const previous = git(['rev-parse', 'HEAD'], checkout)
+
+  // The newer release the update moves the checkout onto.
+  writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.6.0' }))
+  writeFileSync(join(source, 'notes.txt'), 'two\n')
+  git(['add', '-A'], source)
+  git(['commit', '-qm', 'v0.6.0'], source)
+  git(['tag', 'v0.6.0'], source)
+  return { source, checkout, previous, env, git }
+}
+
+describe('runUpdate: rollback keeps edits made during the install (B07)', () => {
+  /** Real git for every git command; `npm` is scripted (the install is the failing step). */
+  function realGitRunner(
+    env: NodeJS.ProcessEnv,
+    onNpm: (args: string[]) => UpdateRunnerResult,
+  ): { runner: UpdateRunner; calls: string[] } {
+    const calls: string[] = []
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      calls.push(`${cmd} ${args.join(' ')}`)
+      if (cmd === 'npm' || cmd === 'pnpm') return onNpm(args)
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    return { runner, calls }
+  }
+
+  it('keeps a tracked edit made while the install ran instead of hard-resetting over it', async () => {
+    const { source, checkout, previous, env, git } = realRollbackFixture()
+    const { runner, calls } = realGitRunner(env, (args) => {
+      if (args[0] === 'install') {
+        // The user edits a tracked file while the install is running, and the install fails.
+        writeFileSync(join(checkout, 'notes.txt'), 'edited during install\n')
+        return { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' }
+      }
+      if (args[0] === 'run' && args[1] === 'build') {
+        touchDist(checkout)
+        return { ...OK }
+      }
+      return { ...OK }
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    })).toBe(1)
+
+    // The edit survived: the rollback stopped before `git checkout` / `git reset --hard`.
+    expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('edited during install\n')
+    const moved = git(['rev-parse', 'HEAD'], checkout)
+    expect(moved).not.toBe(previous)
+    // The fast-forwarded branch was left where it was too: the edit sits on the commit it
+    // was made against, rather than being reverted onto the old bytes.
+    expect(git(['rev-parse', 'main'], checkout)).toBe(moved)
+    expect(calls.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(calls.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
+
+    const message = io.errors.join('\n')
+    expect(message).toContain('update failed: npm install failed: ENOSPC')
+    expect(message).toContain('rollback stopped before touching git: the checkout has changes made after the fast-forward (M notes.txt)')
+    expect(message).toContain('your changes were kept')
+    // The recovery command names the commit to go back to and preserves the edits first.
+    expect(message).toContain(`git stash --include-untracked && git checkout main && git reset --hard ${previous} && npm run build && git stash pop`)
+  }, 30_000)
+
+  it('still rolls a clean checkout back to the previous commit (real git control)', async () => {
+    const { source, checkout, previous, env, git } = realRollbackFixture()
+    let installs = 0
+    const { runner, calls } = realGitRunner(env, (args) => {
+      if (args[0] === 'install') {
+        installs += 1
+        // The forward install fails; the rollback's reinstall (manifests changed) succeeds.
+        return installs === 1 ? { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' } : { ...OK }
+      }
+      if (args[0] === 'run' && args[1] === 'build') {
+        touchDist(checkout)
+        return { ...OK }
+      }
+      return { ...OK }
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    })).toBe(1)
+
+    // No edit: the rollback resets the fast-forwarded branch back and restores the old bytes.
+    expect(git(['rev-parse', 'main'], checkout)).toBe(previous)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
+    expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('one\n')
+    expect(calls).toContain(`git reset --hard ${previous}`)
+    expect(io.errors.join('\n'))
+      .toContain(`update failed: npm install failed: ENOSPC; rolled back to ${previous.slice(0, 12)} and rebuilt`)
+  }, 30_000)
 })
 
 describe('runUpdate: SIGINT/SIGTERM handling', () => {
