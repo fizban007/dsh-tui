@@ -567,13 +567,14 @@ const GIT_CONFIG_LIST_MAX_BYTES = 4 * 1024 * 1024
  * so a repository padded with hundreds of thousands of harmless keys cannot overflow the
  * listing or slow every git call down.
  *
- * The driver name is `.+` (greedy, anchored on the FINAL executable key name), exactly
+ * The driver name is `.*` (greedy, anchored on the FINAL executable key name), exactly
  * like the parser in {@link neutralConfigEntries}: git subsection names may contain dots
- * (`[filter "a.b"] clean = …` is listed as `filter.a.b.clean`), and a `[^.]+` driver name
- * would silently skip those drivers and let them run.
+ * (`[filter "a.b"] clean = …` is listed as `filter.a.b.clean`) or be EMPTY
+ * (`[filter ""] clean = …` is listed as `filter..clean`), and a `[^.]+` or `.+` driver
+ * name would silently skip those drivers and let them run.
  */
 export const NEUTRALISABLE_CONFIG_PATTERN =
-  '^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command))$'
+  '^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(textconv|command))$'
 
 export interface CleanGitEnvOptions {
   /** The environment to start from (default `process.env`). */
@@ -623,6 +624,15 @@ export interface GitConfigListResult {
   enoent?: boolean
 }
 
+/** The first non-empty line of `text` (trimmed), or `''` — keeps errors to a single line. */
+function firstNonEmptyLine(text: string): string {
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  return ''
+}
+
 /** The environment for the config listing itself: inherited command-scope config scrubbed. */
 function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env }
@@ -635,6 +645,10 @@ function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /**
  * List the configured executable-driver keys (`filter.<driver>.(clean|smudge|process)`,
  * `diff.<driver>.(textconv|command)`) of the repository containing `cwd`.
+ *
+ * The listing is emitted with `--null`, so `stdout` is a sequence of NUL-terminated key
+ * names: a subsection name may contain `\r`, `\u2028`, `\u2029` or even a newline, and a
+ * line-oriented listing would split or trim those keys and drop the driver.
  *
  * `git config --get-regexp` exits 1 when nothing matches, which is the common case and
  * is reported as `{ ok: true, stdout: '' }`. Every other failure — an overflowed output
@@ -658,14 +672,14 @@ export function listNeutralisableConfig(
       execFile('git', [
         '-C', cwd,
         '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
-        'config', '--get-regexp', '--name-only', NEUTRALISABLE_CONFIG_PATTERN,
+        'config', '--get-regexp', '--name-only', '--null', NEUTRALISABLE_CONFIG_PATTERN,
       ], {
         cwd,
         env: gitConfigListingEnv(env),
         timeout: timeoutMs,
         maxBuffer,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-      }, (error, stdout) => {
+      }, (error, stdout, stderr) => {
         const out = String(stdout ?? '')
         if (error === null) {
           resolve({ ok: true, stdout: out })
@@ -696,7 +710,12 @@ export function listNeutralisableConfig(
           resolve({ ok: false, stdout: '', error: 'git config listing timed out' })
           return
         }
-        const detail = error.message.length > 0 ? error.message : 'git config listing failed'
+        // git's own first stderr line (`fatal: bad config line 6 in file .git/config`) is
+        // the useful, single-line reason; `error.message` is a multi-line
+        // `Command failed: …` + stderr dump and is only the fallback.
+        const detail = firstNonEmptyLine(String(stderr ?? ''))
+          || firstNonEmptyLine(error.message)
+          || 'git config listing failed'
         resolve({ ok: false, stdout: '', error: detail })
       })
     } catch (error) {
@@ -733,16 +752,20 @@ export async function neutralConfigEntries(
   }
   const filterDrivers = new Set<string>()
   const diffDrivers = new Set<string>()
-  for (const line of listed.stdout.split('\n')) {
-    const key = line.trim()
+  // NUL-separated (`--null`), so a subsection containing a newline is still one key, and
+  // NO trimming: a subsection ending in `\r` is part of the driver's name. The `/s`
+  // (dotAll) flag lets `.` match `\r`, `\u2028` and `\u2029` inside the subsection — the
+  // default `.` stops at line terminators and would drop `[filter "a\rb"] clean`.
+  for (const key of listed.stdout.split('\0')) {
     if (key.length === 0) continue
-    const filter = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(key)
-    if (filter?.[1] !== undefined && filter[1].length > 0) {
-      filterDrivers.add(filter[1])
+    const filter = /^filter\.(.*)\.(clean|smudge|process|required)$/s.exec(key)
+    if (filter !== null) {
+      // An empty subsection (`[filter ""]` lists as `filter..clean`) is a real driver.
+      filterDrivers.add(filter[1] ?? '')
       continue
     }
-    const diff = /^diff\.(.+)\.(textconv|command)$/.exec(key)
-    if (diff?.[1] !== undefined && diff[1].length > 0) diffDrivers.add(diff[1])
+    const diff = /^diff\.(.*)\.(textconv|command)$/s.exec(key)
+    if (diff !== null) diffDrivers.add(diff[1] ?? '')
   }
   for (const driver of [...filterDrivers].sort()) {
     entries.push(

@@ -976,6 +976,93 @@ describe('repository-configured commands (audit S11)', () => {
     expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
   })
 
+  it('neutralises an empty filter subsection (filter "") on capture and restore', async () => {
+    // `[filter ""] clean = …` is valid git config and lists as `filter..clean`;
+    // `.gitattributes` selects it with an empty attribute value (`filter=`). A `.+` driver
+    // name in the neutraliser would skip it and let the clean/smudge scripts run.
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const markers = tempDir('dsh-tui-checkpoint-empty-markers-')
+    const clean = join(repo, 'clean.sh')
+    const smudge = join(repo, 'smudge.sh')
+    markerScript(clean, join(markers, 'clean'), true)
+    markerScript(smudge, join(markers, 'smudge'), true)
+
+    writeFileSync(join(repo, '.gitattributes'), 'empty.txt filter=\n', 'utf8')
+    writeFileSync(join(repo, 'empty.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    git(repo, 'config', 'filter..clean', clean)
+    git(repo, 'config', 'filter..smudge', smudge)
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+
+    // Capture: `git add -A` would run the clean filter.
+    writeFileSync(join(repo, 'empty.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await captureTurnCheckpoint({ sessionId: 's-empty', turn: 1, cwd: repo, env })
+    expect(turn1.ok).toBe(true)
+    expect(seen()).toEqual([])
+
+    // Restore: `checkout-index` would run the smudge filter.
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await captureTurnCheckpoint({ sessionId: 's-empty', turn: 2, cwd: repo, env })
+    expect(turn2.ok).toBe(true)
+    expect(seen()).toEqual([])
+    const restored = await restoreGitTree(repo, turn1.checkpoint?.tree as string, { currentTree: turn2.checkpoint?.tree })
+    expect(restored.ok).toBe(true)
+    expect(seen()).toEqual([])
+    expect(readFileSync(join(repo, 'empty.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
+  it('neutralises filter subsections containing U+2028, U+2029 or CR on capture and restore', async () => {
+    // U+2028, U+2029 and CR are line terminators to JavaScript's `.`: without the dotAll
+    // flag, and with a line-split listing that trims keys, these drivers were dropped.
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const markers = tempDir('dsh-tui-checkpoint-linesep-markers-')
+    const ls = join(repo, 'ls.sh')
+    const ps = join(repo, 'ps.sh')
+    markerScript(ls, join(markers, 'ls'), true)
+    markerScript(ps, join(markers, 'ps'), true)
+
+    writeFileSync(join(repo, '.gitattributes'), 'ls.txt filter=a\u2028b\nps.txt filter=a\u2029b\n', 'utf8')
+    writeFileSync(join(repo, 'ls.txt'), 'one\n', 'utf8')
+    writeFileSync(join(repo, 'ps.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    // Written raw: `git config`'s dotted-key CLI form cannot carry these subsection names
+    // (and a CR would be trimmed by a line-oriented config writer).
+    const configFile = join(repo, '.git', 'config')
+    writeFileSync(
+      configFile,
+      `${readFileSync(configFile, 'utf8')}`
+        + `[filter "a\u2028b"]\n\tclean = ${ls}\n\trequired = true\n`
+        + `[filter "a\u2029b"]\n\tclean = ${ps}\n\trequired = true\n`
+        + `[filter "a\rb"]\n\tclean = ${ls}\n`,
+      'utf8',
+    )
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+
+    writeFileSync(join(repo, 'ls.txt'), 'turn 1\n', 'utf8')
+    writeFileSync(join(repo, 'ps.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await captureTurnCheckpoint({ sessionId: 's-linesep', turn: 1, cwd: repo, env })
+    expect(turn1.ok).toBe(true)
+    expect(seen()).toEqual([])
+
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await captureTurnCheckpoint({ sessionId: 's-linesep', turn: 2, cwd: repo, env })
+    expect(turn2.ok).toBe(true)
+    expect(seen()).toEqual([])
+    const restored = await restoreGitTree(repo, turn1.checkpoint?.tree as string, { currentTree: turn2.checkpoint?.tree })
+    expect(restored.ok).toBe(true)
+    expect(seen()).toEqual([])
+    expect(readFileSync(join(repo, 'ls.txt'), 'utf8')).toBe('turn 1\n')
+    expect(readFileSync(join(repo, 'ps.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
   it('sets GIT_NO_LAZY_FETCH so a partial clone cannot fetch during a restore', async () => {
     const repo = gitRepo()
     const blob = git(repo, 'rev-parse', 'HEAD:a.txt')

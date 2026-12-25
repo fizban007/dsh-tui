@@ -701,6 +701,41 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     expect(requests).toHaveLength(1)
   })
 
+  it('/servers <configuredUrl> skips confirmation once discovery has reported the configured endpoint', async () => {
+    updatePreferences({ servers: [] })
+    const { controller, flashes, pickers, requests } = harness({
+      'flare/discover-servers': () => discovery({ url: 'https://gpu.lan:8443', name: 'secure' }),
+      'flare/set-endpoint': (params: { url?: string }) => switchReply(params?.url ?? ''),
+    })
+
+    // Discovery teaches this controller which endpoint the profile was configured with.
+    await runServersCommand(controller, '')
+    expect(pickers).toHaveLength(1)
+
+    // An unknown host still needs confirmation even now that the configured URL is known.
+    await runServersCommand(controller, 'http://10.0.0.77:8001')
+    expect(pickers).toHaveLength(2)
+    expect(pickers[1]!.title).toBe('Send API key to this server?')
+    expect(requests).toEqual([{ method: 'flare/discover-servers', params: { saved: [] } }])
+
+    // The remembered endpoint is per controller: a fresh one has not been told yet and
+    // still asks before sending the key to the configured URL (which is not saved yet).
+    const fresh = harness({
+      'flare/set-endpoint': () => { throw new Error('must not be called without confirmation') },
+    })
+    await runServersCommand(fresh.controller, CONFIGURED)
+    expect(fresh.pickers).toHaveLength(1)
+    expect(fresh.pickers[0]!.title).toBe('Send API key to this server?')
+    expect(fresh.requests).toEqual([])
+
+    // Typing the configured endpoint itself switches directly — any spelling of it (here
+    // with a trailing slash) — exactly like selecting that server from the picker.
+    await runServersCommand(controller, `${CONFIGURED}/`)
+    expect(pickers).toHaveLength(2)
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/` } })
+    expect(flashes.at(-1)).toEqual({ text: `Switched Flare server to ${CONFIGURED}/ · flare-max`, seconds: 4 })
+  })
+
   it('warns instead of switching when there is no picker seam to confirm through', async () => {
     updatePreferences({ servers: [] })
     const { controller, notices, requests } = harness(

@@ -24,6 +24,15 @@ const RESCAN_VALUE = '__rescan__'
 const CONFIRM_SWITCH_VALUE = '__confirm_switch__'
 const CANCEL_SWITCH_VALUE = '__cancel_switch__'
 
+/**
+ * The endpoint each controller's profile was configured with (`llm-flare.baseURL`),
+ * remembered from the last `flare/discover-servers` reply — the only place the bridge
+ * reports it. Remembering it lets a direct `/servers <configuredUrl>` skip the
+ * credential-sending confirmation exactly the way picking the same server from the picker
+ * does. Keyed by controller so nothing leaks between sessions (or between tests).
+ */
+const configuredEndpointByController = new WeakMap<object, string>()
+
 /** One ranked server as the bridge returns it (fields unknown until validated). */
 interface DiscoveredServer {
   url?: unknown
@@ -379,8 +388,15 @@ async function discoverAndOpen(controller: ProfileController): Promise<void> {
     return
   }
   // The endpoint the profile was configured with (`llm-flare.baseURL`): switching back to
-  // it never needs the credential-sending confirmation.
-  const configuredUrl = canonicalUrl(typeof result?.configuredBaseUrl === 'string' ? result.configuredBaseUrl : '')
+  // it never needs the credential-sending confirmation. Remembered for this controller so
+  // a later direct `/servers <configuredUrl>` is recognised as trusted too.
+  const reportedConfigured = typeof result?.configuredBaseUrl === 'string' ? result.configuredBaseUrl.trim() : ''
+  const configuredUrl = reportedConfigured.length > 0
+    ? canonicalUrl(reportedConfigured)
+    : (configuredEndpointByController.get(controller) ?? '')
+  if (reportedConfigured.length > 0 && configuredUrl.length > 0) {
+    configuredEndpointByController.set(controller, configuredUrl)
+  }
   const rawServers = Array.isArray(result?.servers) ? result.servers as DiscoveredServer[] : []
   const servers: ServerRow[] = []
   for (const raw of rawServers) {
@@ -438,5 +454,14 @@ export async function runServersCommand(controller: ProfileController, args: str
     removeSavedServer(controller, target)
     return
   }
-  await requestSwitchFlareEndpoint(controller, trimmed)
+  // A direct `/servers <url>` for the endpoint the profile was configured with (remembered
+  // from an earlier discovery round) is a trusted switch: no credential-sending prompt,
+  // just like selecting that same server from the picker.
+  const configuredUrl = configuredEndpointByController.get(controller)
+  await requestSwitchFlareEndpoint(
+    controller,
+    trimmed,
+    undefined,
+    configuredUrl === undefined ? {} : { configuredUrl },
+  )
 }

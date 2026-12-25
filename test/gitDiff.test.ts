@@ -48,6 +48,17 @@ function okDiff(result: Awaited<ReturnType<typeof readWorkingTreeDiff>>): Workin
   return result
 }
 
+/** The NUL-terminated keys `listNeutralisableConfig` returned, sorted (no trimming). */
+function listedKeys(stdout: string): string[] {
+  return stdout.split('\0').filter(key => key.length > 0).sort()
+}
+
+/** Append raw `[section]` text to a repository's `.git/config` (for odd subsection names). */
+function appendGitConfig(repo: string, text: string): void {
+  const file = join(repo, '.git', 'config')
+  writeFileSync(file, `${readFileSync(file, 'utf8')}${text}`, 'utf8')
+}
+
 describe('summarizeUnifiedDiff', () => {
   it('counts added and removed lines per file', () => {
     const diff = [
@@ -289,6 +300,60 @@ describe('readWorkingTreeDiff', () => {
     expect(res.files.map(file => file.path)).toEqual(expect.arrayContaining(['a.ab', 'a.tc']))
   })
 
+  it('neutralises an empty filter subsection ([filter ""] lists as filter..clean)', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-empty-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-empty-scripts-')
+    const clean = join(scripts, 'clean.sh')
+    writeFileSync(clean, `#!/bin/sh\ntouch '${join(markers, 'clean')}'\ncat\n`, 'utf8')
+    chmodSync(clean, 0o700)
+
+    writeFileSync(join(repo, '.gitattributes'), 'f.txt filter=\n', 'utf8')
+    writeFileSync(join(repo, 'f.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    // `[filter ""]` is valid git config (listed as `filter..clean`) and `.gitattributes`
+    // selects it with an empty attribute value (`filter=`): a `.+` driver name in the
+    // neutraliser would skip that driver and let it run.
+    appendGitConfig(repo, `[filter ""]\n\tclean = ${clean}\n\trequired = true\n`)
+    git(repo, 'config', 'filter..smudge', clean)
+    writeFileSync(join(repo, 'f.txt'), 'two\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    expect(res.unstagedDiff).toContain('f.txt')
+    expect(res.unstagedDiff).toContain('+two')
+  })
+
+  it('neutralises driver subsections containing U+2028 and U+2029 line separators', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-linesep-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-linesep-scripts-')
+    const ls = join(scripts, 'ls.sh')
+    const ps = join(scripts, 'ps.sh')
+    writeFileSync(ls, `#!/bin/sh\ntouch '${join(markers, 'ls')}'\ncat\n`, 'utf8')
+    writeFileSync(ps, `#!/bin/sh\ntouch '${join(markers, 'ps')}'\ncat\n`, 'utf8')
+    chmodSync(ls, 0o700)
+    chmodSync(ps, 0o700)
+
+    // U+2028 / U+2029 inside a subsection name are line terminators to JavaScript's `.`:
+    // without the dotAll flag (and without `--null` splitting) these drivers are dropped.
+    writeFileSync(join(repo, '.gitattributes'), 'ls.txt filter=a\u2028b\nps.txt filter=a\u2029b\n', 'utf8')
+    writeFileSync(join(repo, 'ls.txt'), 'one\n', 'utf8')
+    writeFileSync(join(repo, 'ps.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    appendGitConfig(repo, `[filter "a\u2028b"]\n\tclean = ${ls}\n[filter "a\u2029b"]\n\tclean = ${ps}\n`)
+    writeFileSync(join(repo, 'ls.txt'), 'two\n', 'utf8')
+    writeFileSync(join(repo, 'ps.txt'), 'two\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    expect(res.unstagedDiff).toContain('ls.txt')
+    expect(res.unstagedDiff).toContain('ps.txt')
+    expect(res.unstagedDiff).toContain('+two')
+  })
+
   it('marks a diff stream that hits the 512 KiB cap as truncated instead of failing', async () => {
     const repo = gitRepo()
     const lines = Array.from({ length: 60_000 }, (_, index) => `line ${index}`).join('\n')
@@ -350,7 +415,7 @@ describe('git config neutraliser listing (B2)', () => {
 
     const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
     expect(listed.ok).toBe(true)
-    const keys = listed.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0).sort()
+    const keys = listedKeys(listed.stdout)
     expect(keys).toEqual(['filter.fx.clean', 'filter.fx.smudge'])
     expect(listed.stdout).not.toContain('diff.algorithm')
 
@@ -370,7 +435,7 @@ describe('git config neutraliser listing (B2)', () => {
     const env = isolatedGitEnv()
     const listed = await listNeutralisableConfig(repo, env)
     expect(listed.ok).toBe(true)
-    const keys = listed.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0).sort()
+    const keys = listedKeys(listed.stdout)
     expect(keys).toEqual(['diff.t.c.textconv', 'filter.a.b.clean', 'filter.a.b.smudge'])
     const entries = await neutralConfigEntries(repo, env)
     const pairs = new Map(entries.map(entry => [entry.key, entry.value]))
@@ -381,6 +446,57 @@ describe('git config neutraliser listing (B2)', () => {
     expect(pairs.get('diff.t.c.textconv')).toBe('')
     expect(pairs.get('diff.t.c.command')).toBe('')
     expect(pairs.has('diff.algorithm')).toBe(false)
+  })
+
+  it('lists empty and line-terminator driver subsections and neutralises every one of them', async () => {
+    const repo = gitRepo()
+    appendGitConfig(repo, [
+      '[filter ""]', '\tclean = /bin/true', '\tsmudge = /bin/true',
+      '[filter "a\u2028b"]', '\tclean = /bin/true',
+      '[filter "a\u2029b"]', '\tclean = /bin/true',
+      '[filter "a\rb"]', '\tclean = /bin/true',
+      '[diff "t\u2028c"]', '\ttextconv = /bin/true',
+      '',
+    ].join('\n'))
+    const env = isolatedGitEnv()
+    const listed = await listNeutralisableConfig(repo, env)
+    expect(listed.ok).toBe(true)
+    // The listing is NUL-terminated (`--null`) and untrimmed, so keys whose subsection is
+    // empty or contains `\r` / U+2028 / U+2029 survive verbatim.
+    expect(listedKeys(listed.stdout)).toEqual([
+      'diff.t\u2028c.textconv',
+      'filter..clean',
+      'filter..smudge',
+      'filter.a\rb.clean',
+      'filter.a\u2028b.clean',
+      'filter.a\u2029b.clean',
+    ].sort())
+    const pairs = new Map((await neutralConfigEntries(repo, env)).map(entry => [entry.key, entry.value]))
+    expect(pairs.get('filter..clean')).toBe('')
+    expect(pairs.get('filter..smudge')).toBe('')
+    expect(pairs.get('filter..process')).toBe('')
+    expect(pairs.get('filter..required')).toBe('false')
+    expect(pairs.get('filter.a\rb.clean')).toBe('')
+    expect(pairs.get('filter.a\u2028b.clean')).toBe('')
+    expect(pairs.get('filter.a\u2029b.clean')).toBe('')
+    expect(pairs.get('diff.t\u2028c.textconv')).toBe('')
+    expect(pairs.get('diff.t\u2028c.command')).toBe('')
+  })
+
+  it('reports a corrupt .git/config as a single-line neutraliser error', async () => {
+    const repo = gitRepo()
+    appendGitConfig(repo, 'this is not valid git config [[[\n')
+    const res = await readWorkingTreeDiff(repo)
+    expect(res.ok).toBe(false)
+    if (!res.ok) {
+      expect(res.error).toMatch(/could not neutralise git configuration/)
+      expect(res.error).toMatch(/bad config line/)
+      // `git` prints the failing command plus stderr (multi-line); the report is one line.
+      expect(res.error).not.toContain('\n')
+      expect(res.error).not.toContain('\r')
+    }
+    await expect(neutralConfigEntries(repo, isolatedGitEnv()))
+      .rejects.toThrow(/^cannot neutralise git configuration: fatal: bad config line \d+ in file .*\.git\/config$/)
   })
 
   it('fails closed when the driver listing overflows or git errors instead of running un-neutralised git', async () => {

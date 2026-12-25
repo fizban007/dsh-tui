@@ -143,9 +143,12 @@ function touchDist(root: string): void {
 
 /**
  * A scripted checkout runner whose git state behaves like a real repository:
- * - `symbolic-ref --quiet --short HEAD` reports `branch` (or fails → detached start);
- * - `rev-parse HEAD` reports the starting commit until a merge or detached checkout has
- *   happened, then the moved commit (a no-op merge leaves it at the starting commit);
+ * - `symbolic-ref --quiet --short HEAD` reports the branch HEAD is on (detached → fails);
+ * - `rev-parse HEAD` reports the current commit;
+ * - a merge or detached checkout moves HEAD (a no-op merge leaves it where it was), and the
+ *   rollback commands (`git checkout --quiet <branch>`, `git reset --hard <sha>`,
+ *   `git checkout --detach --quiet <sha>`) move it back exactly as git would — so the
+ *   rollback's own verification reads see real state;
  * - everything else comes from the `rules` (first matching prefix wins) or succeeds.
  */
 function scriptedCheckout(
@@ -163,7 +166,9 @@ function scriptedCheckout(
   const head = options.head ?? HEAD_COMMIT
   const moved = options.moved ?? MOVED_COMMIT
   const branch = options.branch === undefined ? 'main' : options.branch
-  let movedYet = false
+  let onBranch: string | null = branch
+  let branchHead = head
+  let currentHead = head
   const calls: Call[] = []
   const runner: UpdateRunner = (cmd, args, opts) => {
     const call: Call = {
@@ -175,21 +180,43 @@ function scriptedCheckout(
     calls.push(call)
     options.onCall?.(call)
     const key = `${cmd} ${args.join(' ')}`
-    if (key === 'git merge --ff-only FETCH_HEAD' || key === 'git checkout --detach FETCH_HEAD') {
-      if (!options.noopMerge) movedYet = true
-    }
+    let answer: UpdateRunnerResult | undefined
     for (const [prefix, patch] of rules) {
-      if (key.startsWith(prefix)) return { ...OK, ...patch }
+      if (key.startsWith(prefix)) {
+        answer = { ...OK, ...patch }
+        break
+      }
     }
-    if (key === 'git symbolic-ref --quiet --short HEAD') {
-      return branch === null
+    if (answer === undefined && key === 'git symbolic-ref --quiet --short HEAD') {
+      answer = onBranch === null
         ? { ok: false, status: 1, stdout: '', stderr: '' }
-        : { ...OK, stdout: `${branch}\n` }
+        : { ...OK, stdout: `${onBranch}\n` }
     }
-    if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${movedYet ? moved : head}\n` }
-    const answered = options.respond?.(key, call)
-    if (answered !== undefined) return answered
-    return { ...OK }
+    if (answer === undefined && key === 'git rev-parse HEAD') answer = { ...OK, stdout: `${currentHead}\n` }
+    if (answer === undefined) answer = options.respond?.(key, call)
+    if (answer === undefined) answer = { ...OK }
+    // Model the git state changes of the commands the update and its rollback run.
+    if (answer.ok) {
+      if (key === 'git merge --ff-only FETCH_HEAD' && !options.noopMerge && onBranch !== null) {
+        branchHead = moved
+        currentHead = moved
+      } else if (key === 'git checkout --detach FETCH_HEAD' && !options.noopMerge) {
+        currentHead = moved
+        onBranch = null
+      } else if (key.startsWith('git checkout --quiet ')) {
+        const name = key.slice('git checkout --quiet '.length).trim()
+        onBranch = name
+        currentHead = name === branch ? branchHead : head
+      } else if (key.startsWith('git checkout --detach --quiet ')) {
+        currentHead = key.slice('git checkout --detach --quiet '.length).trim()
+        onBranch = null
+      } else if (key.startsWith('git reset --hard ')) {
+        const target = key.slice('git reset --hard '.length).trim()
+        currentHead = target
+        if (onBranch !== null) branchHead = target
+      }
+    }
+    return answer
   }
   return { runner, calls }
 }
@@ -849,13 +876,20 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
-      // B3: the failed build put the checkout back on the branch it fast-forwarded (first
-      // comparing dependency manifests between the two commits), reset that branch to the
-      // commit it was on…
+      // B3: the failed build puts the checkout back on the branch it fast-forwarded. The
+      // rollback reads git's real state first (HEAD + branch), compares dependency manifests
+      // between the two commits, checks the branch out again, sees its HEAD still moved and
+      // resets it to the commit it was on, verifies the restore actually landed…
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       MANIFEST_DIFF,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       `git reset --hard ${HEAD}`,
-      // …and rebuilt `dist/` from it.
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
+      // …and rebuilds `dist/` from it.
       'npm run build',
     ])
     expect(io.errors).toEqual([`update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
@@ -878,9 +912,9 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(io.errors).toEqual([
       `update failed: npm run build failed: tsc failed; rollback failed (git reset --hard ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
     ])
-    // No rebuild was attempted once the reset failed.
+    // No rebuild was attempted once the reset failed, and no rollback was claimed.
     expect(calls.filter(call => callKey(call) === 'npm run build')).toHaveLength(1)
-    expect(calls.map(callKey).slice(-2)).toEqual(['git checkout --quiet main', `git reset --hard ${HEAD}`])
+    expect(calls.map(callKey).at(-1)).toBe(`git reset --hard ${HEAD}`)
   })
 
   it('rolls back when installing dependencies fails after the merge', async () => {
@@ -901,11 +935,17 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
-    expect(calls.map(callKey).slice(-5)).toEqual([
+    expect(calls.map(callKey).slice(-11)).toEqual([
       `npm install --include=dev --prefix ${root} --no-package-lock`,
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       MANIFEST_DIFF,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       `git reset --hard ${HEAD}`,
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       'npm run build',
     ])
     expect(io.errors).toEqual([`update failed: npm install failed: ENOSPC; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
@@ -1031,10 +1071,14 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
-      // Rollback: compare manifests, then back onto `main`. `main` never moved, so nothing
-      // is reset.
+      // Rollback: read git's real state, compare manifests, then back onto `main`. `main`
+      // never moved, so its HEAD is already previousHead and nothing is reset.
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       MANIFEST_DIFF,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       'npm run build',
     ])
     expect(keys).not.toContain('git checkout dev')
@@ -1079,8 +1123,12 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'npm run build',
       // The starting branch is restored rather than leaving the user on a detached HEAD;
       // it never moved, so there is no hard reset.
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       MANIFEST_DIFF,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       'npm run build',
     ])
     expect(keys).not.toContain(`git reset --hard ${HEAD}`)
@@ -1125,11 +1173,18 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'pnpm --version',
       'pnpm install --frozen-lockfile',
       'npm run build',
-      // Rollback: manifests compared, git restored, then node_modules reinstalled for the
-      // previous commit (still frozen — never an unfrozen pnpm install), then the rebuild.
+      // Rollback: state read, manifests compared, git restored (and verified), then
+      // node_modules reinstalled for the previous commit (still frozen — never an unfrozen
+      // pnpm install), then the rebuild.
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       MANIFEST_DIFF,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       `git reset --hard ${HEAD}`,
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       'pnpm --version',
       'pnpm install --frozen-lockfile',
       'npm run build',
@@ -1485,9 +1540,15 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       'pnpm install --frozen-lockfile',
       // The frozen failure fails the update (and rolls it back); an unfrozen `pnpm install`
       // would rewrite `pnpm-lock.yaml` inside the linked checkout, so it is never tried.
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       `git diff --name-only ${HEAD} ${MOVED_COMMIT} -- package.json pnpm-lock.yaml package-lock.json`,
       'git checkout --quiet main',
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       `git reset --hard ${HEAD}`,
+      'git rev-parse HEAD',
+      'git symbolic-ref --quiet --short HEAD',
       'npm run build',
     ])
     expect(calls.some(call => callKey(call) === 'pnpm install')).toBe(false)
@@ -1606,6 +1667,10 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
         movedYet = true
         return { ...OK }
       }
+      if (key === `git reset --hard ${HEAD}`) {
+        movedYet = false
+        return { ...OK }
+      }
       if (key === 'npm run build') {
         buildCalls += 1
         if (buildCalls === 1) {
@@ -1629,7 +1694,12 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
     // No success was reported; the rollback ran with the plain runner and rebuilt dist.
     expect(io.lines).toEqual([])
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
-    expect(calls.map(callKey).slice(-3)).toEqual(['git checkout --quiet main', `git reset --hard ${HEAD}`, 'npm run build'])
+    const keys = calls.map(callKey)
+    // The rollback ran with the plain runner: branch restored, branch reset to previousHead,
+    // verified back at previousHead, then rebuilt.
+    expect(keys).toContain('git checkout --quiet main')
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys.at(-1)).toBe('npm run build')
   })
 
   it('aborts a global install on SIGTERM delivered to this process, cleans up and never reports Updated', async () => {
@@ -1877,6 +1947,271 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       packageRoot: root, currentVersion: '0.4.0', check: true, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
     expect(io.lines).toEqual(['no release tags found; will track main'])
+  })
+  it('rejects credentials hidden before a fragment or query, and repeated git+ prefixes, without echoing them', async () => {
+    const empty = globalRoot()
+    const rejected = [
+      // The credential sits before a fragment/query that itself carries a scheme: only
+      // scanning EVERY `://` occurrence finds it.
+      'https://SECRET_TOKEN@evil.com/r.git#http://x',
+      'https://SECRET_TOKEN@evil.com/r.git?next=https://ok',
+      // npm git shorthand with more than one `git+` prefix.
+      'git+git+https://SECRET_TOKEN@evil.com/r.git',
+      'git+git+ssh://user:SECRET@evil.com/r.git',
+    ] as const
+    for (const repo of rejected) {
+      let caught: unknown
+      try {
+        resolveRepoUrl({ repo, packageRoot: empty, env: {} })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, repo).toBeInstanceOf(UpdateInputError)
+      expect((caught as Error).message).toContain('must not embed credentials')
+      expect((caught as Error).message).not.toContain('SECRET')
+      expect((caught as Error).message).not.toContain(repo)
+
+      const { runner, calls } = scripted()
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      expect(calls).toHaveLength(0)
+      expect(io.errors.join('\n')).toContain('must not embed credentials')
+      expect(io.errors.join('\n')).not.toContain('SECRET')
+
+      const jsonIo = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, json: true, runner, stdout: jsonIo.stdout, stderr: jsonIo.stderr,
+      })).toBe(2)
+      const printed = jsonIo.lines.join('\n')
+      expect(printed).not.toContain('SECRET')
+      expect(JSON.parse(printed).ok).toBe(false)
+    }
+    // Benign URLs that merely contain a second scheme in a fragment/query stay allowed, as
+    // do repeated `git+` prefixes without any credential.
+    expect(resolveRepoUrl({ repo: 'https://evil.com/r.git#http://x', packageRoot: empty, env: {} }))
+      .toBe('https://evil.com/r.git#http://x')
+    expect(resolveRepoUrl({ repo: 'https://evil.com/r.git?next=https://ok', packageRoot: empty, env: {} }))
+      .toBe('https://evil.com/r.git?next=https://ok')
+    expect(resolveRepoUrl({ repo: 'git+git+https://github.com/org/repo.git', packageRoot: empty, env: {} }))
+      .toBe('git+git+https://github.com/org/repo.git')
+  })
+
+  it('redacts embedded userinfo before printing a repository URL in warnings and JSON reports', async () => {
+    const root = globalRoot()
+    // `ssh://git@host` is a legitimate repository URL (a user name, no password), so it is
+    // accepted — but the userinfo is still redacted wherever the URL is printed.
+    const repo = 'ssh://git@example.com/fork/dsh-tui.git'
+    const { runner } = scripted([['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }]])
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, repo, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    expect(io.errors).toEqual(['warning: using a non-default repository: ssh://[redacted]@example.com/fork/dsh-tui.git'])
+
+    const json = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, json: true, repo, runner, stdout: json.stdout, stderr: json.stderr,
+    })).toBe(0)
+    const report = JSON.parse(json.lines.join('\n')) as { repoUrl: string; warning: string }
+    expect(report.repoUrl).toBe('ssh://[redacted]@example.com/fork/dsh-tui.git')
+    expect(report.warning).toBe('using a non-default repository: ssh://[redacted]@example.com/fork/dsh-tui.git')
+  })
+})
+
+describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3, L3)', () => {
+
+  const HEAD = HEAD_COMMIT
+  const MOVED = MOVED_COMMIT
+
+  /**
+   * A checkout runner modelling git's branch/HEAD state across the update and its rollback.
+   * `onMerge` runs inside the merge command (so a test can deliver a signal at that exact
+   * moment); `onAfterMove` runs inside the post-merge `rev-parse HEAD` read (the `afterMove`
+   * probe); `mergeMoves: false` models an interrupted merge that never moved HEAD;
+   * `stubbornReset` makes `git reset --hard` claim success without moving HEAD back.
+   */
+  function statefulCheckout(options: {
+    root: string
+    onMerge?: () => Promise<void> | void
+    onAfterMove?: () => Promise<void> | void
+    mergeMoves?: boolean
+    buildFails?: boolean
+    stubbornReset?: boolean
+    lockfile?: boolean
+    reinstallFails?: boolean
+  }): { runner: UpdateRunner; calls: Call[] } {
+    const calls: Call[] = []
+    let moved = false
+    let revParses = 0
+    let frozenInstalls = 0
+    const runner: UpdateRunner = (cmd, args) => {
+      calls.push({ cmd, args: [...args] })
+      const key = `${cmd} ${args.join(' ')}`
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git status --porcelain') return { ...OK, stdout: '' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git rev-parse HEAD') {
+        revParses += 1
+        const headOut = `${moved ? MOVED : HEAD}\n`
+        // The second read is the post-move check right after the merge/checkout.
+        if (revParses === 2 && options.onAfterMove !== undefined) {
+          const hook = options.onAfterMove
+          return Promise.resolve(hook()).then(() => ({ ...OK, stdout: headOut }))
+        }
+        return { ...OK, stdout: headOut }
+      }
+      if (key === 'git merge --ff-only FETCH_HEAD') {
+        const moves = options.mergeMoves !== false
+        if (options.onMerge !== undefined) {
+          const hook = options.onMerge
+          return Promise.resolve(hook()).then(() => {
+            if (moves) moved = true
+            return { ...OK }
+          })
+        }
+        if (moves) moved = true
+        return { ...OK }
+      }
+      if (key === 'git checkout --quiet main') return { ...OK }
+      if (key === `git reset --hard ${HEAD}`) {
+        if (options.stubbornReset !== true) moved = false
+        return { ...OK }
+      }
+      if (key.startsWith('git diff --name-only')) {
+        return { ...OK, stdout: options.lockfile === true ? 'pnpm-lock.yaml\n' : '' }
+      }
+      if (key === 'pnpm --version') return { ...OK, stdout: '10.0.0\n' }
+      if (key === 'pnpm install --frozen-lockfile') {
+        frozenInstalls += 1
+        if (options.reinstallFails === true && frozenInstalls > 1) {
+          return { ok: false, status: 1, stdout: '', stderr: 'lockfile broken' }
+        }
+        return { ...OK }
+      }
+      if (key === 'npm run build') {
+        if (options.buildFails === true) {
+          // The broken target's build wiped the old output on its way to failing.
+          rmSync(join(options.root, 'dist'), { recursive: true, force: true })
+          return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+        }
+        touchDist(options.root)
+        return { ...OK }
+      }
+      return { ...OK }
+    }
+    return { runner, calls }
+  }
+
+  it('rolls a moved branch back when SIGINT arrives as the merge finishes', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner, calls } = statefulCheckout({
+      root,
+      onMerge: () => new Promise<void>(resolve => {
+        process.kill(process.pid, 'SIGINT')
+        setTimeout(resolve, 20)
+      }),
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    const keys = calls.map(callKey)
+    expect(keys).toContain('git checkout --quiet main')
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys.at(-1)).toBe('npm run build')
+  })
+
+  it('rolls back when SIGINT arrives at the post-merge HEAD read (afterMove)', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner, calls } = statefulCheckout({
+      root,
+      onAfterMove: () => new Promise<void>(resolve => {
+        process.kill(process.pid, 'SIGINT')
+        setTimeout(resolve, 20)
+      }),
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    const keys = calls.map(callKey)
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    // The forward install/build never ran: the only build is the rollback's.
+    expect(keys.filter(key => key === 'npm run build')).toHaveLength(1)
+  })
+
+  it('does not claim a rollback or rebuild when SIGINT interrupts the merge before HEAD moves', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner, calls } = statefulCheckout({
+      root,
+      mergeMoves: false,
+      onMerge: () => new Promise<void>(resolve => {
+        process.kill(process.pid, 'SIGINT')
+        setTimeout(resolve, 20)
+      }),
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.errors).toEqual(['update interrupted (SIGINT)'])
+    const keys = calls.map(callKey)
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain('npm run build')
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+  })
+
+  it('never claims a rollback when the reset did not actually restore previousHead', async () => {
+    const root = checkoutRoot('0.5.0')
+    const { runner, calls } = statefulCheckout({ root, buildFails: true, stubbornReset: true })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rollback failed (HEAD is at ${MOVED.slice(0, 12)} instead of ${HEAD.slice(0, 12)}) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
+    ])
+    expect(io.errors.join('\n')).not.toContain('rolled back to')
+    expect(calls.map(callKey)).toContain(`git reset --hard ${HEAD}`)
+  })
+
+  it('restores the backed-up dist/ when the rollback reinstall fails', async () => {
+    const root = checkoutRoot('0.5.0')
+    writeFileSync(join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    touchDist(root)
+    const { runner } = statefulCheckout({ root, buildFails: true, lockfile: true, reinstallFails: true })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} but reinstalling dependencies failed (pnpm install --frozen-lockfile failed: lockfile broken) — restored the previous dist/; recover with: cd ${root} && pnpm install --frozen-lockfile && npm run build`,
+    ])
+  })
+
+  it('names the missing dist/ and the recovery command when the rollback reinstall fails with no backup', async () => {
+    const root = checkoutRoot('0.5.0')
+    writeFileSync(join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    // No dist/ before the update: there is nothing to restore from a backup.
+    const { runner } = statefulCheckout({ root, buildFails: true, lockfile: true, reinstallFails: true })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(existsSync(join(root, 'dist'))).toBe(false)
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} but reinstalling dependencies failed (pnpm install --frozen-lockfile failed: lockfile broken) and dist/ is missing or unusable — recover with: cd ${root} && pnpm install --frozen-lockfile && npm run build`,
+    ])
   })
 })
 

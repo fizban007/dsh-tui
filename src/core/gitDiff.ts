@@ -279,9 +279,13 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
     env = await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS })
   } catch (error) {
     // `neutralGitEnv` already explains the failure as `cannot neutralise git configuration:
-    // <detail>`; strip that lead-in so the phrase is not said twice in the final message.
-    const detail = (error instanceof Error ? error.message : String(error))
-      .replace(/^cannot neutralise git configuration:\s*/, '')
+    // <detail>`; strip that lead-in so the phrase is not said twice in the final message,
+    // and keep only the first line so a multi-line git error (a corrupt `.git/config`
+    // prints the offending line and a caret) stays one readable report line.
+    const detail = firstLine(
+      (error instanceof Error ? error.message : String(error))
+        .replace(/^cannot neutralise git configuration:\s*/, ''),
+    )
     return { ok: false, error: `could not neutralise git configuration: ${detail}` }
   }
   const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES, env)

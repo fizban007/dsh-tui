@@ -297,26 +297,25 @@ function isLinkLocalV6(address) {
   return /^fe[89ab]/.test(address.toLowerCase());
 }
 
-/** The four octets of an IPv4 literal, or `undefined` when it is not one. */
+/**
+ * The four octets of a CANONICAL dotted-quad IPv4 literal, or `undefined` for anything
+ * else. Only `a.b.c.d` with one to three decimal digits per part and no leading zeros
+ * beyond `0` itself is accepted: `169.254.43518`, `0251.0376.0376.0251`, `0xa9fea9fe` and
+ * `2852039166` are alternative IPv4 spellings glibc / curl / browsers still resolve, so
+ * they must never be mistaken for "not an IPv4 address" (see `isUnsafeAddress`, which
+ * fails closed on `undefined`).
+ */
 function ipv4Octets(address) {
   const parts = address.split('.');
   if (parts.length !== 4) return undefined;
   const octets = [];
   for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return undefined;
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return undefined;
     const value = Number(part);
     if (value > 255) return undefined;
     octets.push(value);
   }
   return octets;
-}
-
-/** The numeric value of an IPv6 literal's first group (`::`-prefixed means a zero group). */
-function firstIpv6Group(address) {
-  const head = address.split(':')[0] ?? '';
-  if (head.length === 0) return 0;
-  const parsed = Number.parseInt(head, 16);
-  return Number.isNaN(parsed) ? undefined : parsed;
 }
 
 /** Expand an IPv6 literal into its eight 16-bit groups, or `undefined` when malformed. */
@@ -377,14 +376,21 @@ function octetsFromGroups(high, low) {
  * The IPv4 address an IPv6 wrapper stands for, or `undefined` when the address does not
  * carry one (or carries it somewhere that must never be dialled regardless).
  *
- * Three wrappers put a real IPv4 target behind an IPv6 literal, so judging only the IPv6
- * text would let the cloud metadata range, multicast or the unspecified address slip past:
+ * Several wrappers put a real IPv4 target behind an IPv6 literal, so judging only the
+ * IPv6 text would let the cloud metadata range, multicast or the unspecified address slip
+ * past as "just another global IPv6":
  *
  * - IPv4-mapped `::ffff:0:0/96` (`::ffff:a9fe:a9fe`, `::ffff:169.254.169.254`): the IPv4
  *   address is the low 32 bits;
+ * - IPv4-translated `::ffff:0:0:0/96` (`::ffff:0:a9fe:a9fe`): same low 32 bits, behind
+ *   the `ffff:0` prefix;
+ * - IPv4-compatible `::/96` (`::a9fe:a9fe`): the low 32 bits again — every one of these is
+ *   rejected outright except `::1` (the loopback address, `null` means "always unsafe");
+ * - Teredo `2001:0000::/32`: rejected outright — its IPv4 bits are obfuscated (XORed with
+ *   the port and inverted) and it exists to tunnel through NAT, never a LAN gateway;
  * - NAT64 `64:ff9b::/96` (`64:ff9b::a9fe:a9fe`): the well-known prefix, again the low 32
  *   bits — and the local-use `64:ff9b:1::/48` prefix, whose IPv4 bits have no fixed
- *   position, is rejected outright (`null` means "always unsafe");
+ *   position, is rejected outright;
  * - 6to4 `2002::/16` (`2002:a9fe:a9fe::`): bytes 2–5, i.e. the second and third groups.
  * @param {number[]} groups eight 16-bit IPv6 groups.
  * @returns {number[] | null | undefined} IPv4 octets, `null` to reject outright, else undefined.
@@ -392,8 +398,19 @@ function octetsFromGroups(high, low) {
 function embeddedIpv4(groups) {
   const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
-    return octetsFromGroups(g6, g7);
+    return octetsFromGroups(g6, g7); // IPv4-mapped ::ffff:0:0/96
   }
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return octetsFromGroups(g6, g7); // IPv4-translated ::ffff:0:0:0/96
+  }
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    // IPv4-compatible ::/96. `::1` is the ordinary IPv6 loopback and stays allowed (the
+    // caller's normal link-local/multicast rules decide what to do with it); every other
+    // `::x` is an obsolete IPv4-compatible address and must never be dialled.
+    if (g6 === 0 && g7 === 1) return undefined;
+    return null;
+  }
+  if (g0 === 0x2001 && g1 === 0) return null; // Teredo 2001:0000::/32
   if (g0 === 0x0064 && g1 === 0xff9b) {
     if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return octetsFromGroups(g6, g7);
     return null; // `64:ff9b:1::/48` local-use NAT64: the IPv4 target is not well-defined
@@ -410,9 +427,17 @@ function embeddedIpv4(groups) {
  * multicast (`224.0.0.0/4`, `ff00::/8`), the unspecified addresses (`0.0.0.0`, `::`),
  * broadcast (`255.255.255.255`) and the rest of the reserved IPv4 space are dropped so a
  * crafted reply can never turn a `/servers` browse into an SSRF probe. An IPv6 wrapper
- * that carries an IPv4 address — IPv4-mapped (`::ffff:…`), NAT64 (`64:ff9b::/96`) or 6to4
- * (`2002::/16`) — is decoded to the IPv4 address it stands for and judged by the same
- * IPv4 rules.
+ * that carries an IPv4 address — IPv4-mapped (`::ffff:…`), IPv4-translated
+ * (`::ffff:0:…`), NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) — is decoded to the IPv4
+ * address it stands for and judged by the same IPv4 rules (a wrapped loopback address is
+ * refused too), while IPv4-compatible `::/96` (except `::1`) and Teredo `2001:0000::/32`
+ * are refused outright.
+ *
+ * Anything that does not parse as a canonical dotted-quad IPv4 or a plain IPv6 literal —
+ * alternative IPv4 spellings (`169.254.43518`, `0251.0376.0251.0376`, `0xa9fea9fe`,
+ * `2852039166`), zone-qualified or bracketed forms — is treated as unsafe (fail closed):
+ * a resolver would still accept those spellings, so "did not parse" must never mean
+ * "assume it is fine".
  * @param {string} address candidate IP literal.
  * @returns {boolean} true when the address must be ignored.
  */
@@ -420,25 +445,31 @@ function isUnsafeAddress(address) {
   const text = String(address ?? '').trim();
   if (text.length === 0) return true;
   if (!text.includes(':')) {
+    // Only a canonical dotted-quad is understood. Anything else — `169.254.43518`,
+    // `0251.0376.0251.0376`, `0xa9fea9fe`, `2852039166` — is an alternative IPv4 spelling
+    // that glibc, curl and browsers still resolve, so it must never fall through as
+    // "not an IPv4 address, therefore fine": fail closed.
     const octets = ipv4Octets(text);
-    return octets === undefined ? false : ipv4Unsafe(octets);
+    return octets === undefined ? true : ipv4Unsafe(octets);
   }
   const lowered = text.toLowerCase();
   if (lowered === '::' || lowered === '0:0:0:0:0:0:0:0') return true; // unspecified
   const groups = ipv6Groups(lowered);
-  if (groups !== undefined) {
-    const wrapped = embeddedIpv4(groups);
-    if (wrapped === null) return true;
-    if (wrapped !== undefined) return ipv4Unsafe(wrapped);
-    const first = groups[0] ?? 0;
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    return false;
+  // Anything that does not parse as eight 16-bit groups — a zone-qualified address
+  // (`::ffff:a9fe:a9fe%eth0`), a bracketed literal (`[::ffff:a9fe:a9fe]`), a malformed
+  // spelling — fails closed rather than being assumed benign.
+  if (groups === undefined) return true;
+  const wrapped = embeddedIpv4(groups);
+  if (wrapped === null) return true;
+  if (wrapped !== undefined) {
+    // A loopback IPv4 address behind an IPv6 wrapper is not the honest `127.x` loopback
+    // `preferredAddress` keeps as a last resort: inside NAT64/6to4/mapped form it would
+    // masquerade as a global IPv6 gateway, so it is refused with the rest.
+    return ipv4Unsafe(wrapped) || wrapped[0] === 127;
   }
-  const group = firstIpv6Group(lowered);
-  if (group === undefined) return false;
-  if ((group & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((group & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  const first = groups[0] ?? 0;
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   return false;
 }
 

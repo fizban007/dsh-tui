@@ -19,6 +19,7 @@ import { spawn } from 'node:child_process'
 import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
+import { redactUrlCredentials } from '../core/redact.js'
 import { VERSION } from '../version.js'
 
 /** Where releases live when nothing else names a repository. */
@@ -134,36 +135,53 @@ function readPackageName(root: string): string | undefined {
 }
 
 /**
- * Whether any `scheme://` segment of a repository URL embeds credentials.
+ * A repository URL safe to print: any embedded userinfo is replaced with `[redacted]`.
  *
- * Only the segment after the LAST `://` of each token is inspected, so git remote helpers
- * (`https::https://token@host/repo.git`) are caught as well as plain URLs
- * (`https://user:pass@host`, `ssh://user:pass@host`). A leading `git+` (npm's git-host
- * shorthand: `git+https://TOKEN@host/repo.git`, `git+ssh://user:pass@host`) is stripped
- * before the scheme is judged, so those forms are held to the same rules as the bare
- * scheme. For `http`/`https` any userinfo is a credential (a token or `user:pass@`); for
+ * `resolveRepoUrl` already refuses credentialed URLs, so this is defence in depth for
+ * warnings, error lines and JSON reports alike — a token or password must never reach the
+ * terminal even if a URL carrying one slips through some other path.
+ */
+function displayRepoUrl(url: string): string {
+  return redactUrlCredentials(url)
+}
+
+/**
+ * Whether ANY `scheme://` segment of a repository URL embeds credentials.
+ *
+ * Every `://` occurrence in each whitespace token is inspected (not just the last one): a
+ * credential can hide before a fragment or query that itself contains a scheme
+ * (`https://TOKEN@evil.com/r.git#http://x`, `https://TOKEN@evil.com/r.git?next=https://ok`),
+ * and git remote helpers (`https::https://token@host/repo.git`) work the same way. Any
+ * number of leading `git+` prefixes (npm's git-host shorthand: `git+https://TOKEN@host`,
+ * `git+git+https://TOKEN@host`, `git+ssh://user:pass@host`) is stripped before the scheme
+ * is judged. For `http`/`https` any userinfo is a credential (a token or `user:pass@`); for
  * every other scheme a `user:pass@` password is rejected while the normal `ssh://git@host`
  * user name stays allowed. A scp-like `git@host:path` has no `://` and is the ordinary ssh
  * form, never a credential.
  */
 function hasEmbeddedUrlCredentials(url: string): boolean {
   for (const token of url.split(/\s+/)) {
-    const schemeEnd = token.lastIndexOf('://')
-    if (schemeEnd < 0) continue
-    let start = schemeEnd
-    while (start > 0 && /[a-z0-9+.-]/i.test(token[start - 1] ?? '')) start -= 1
-    const scheme = token.slice(start, schemeEnd).toLowerCase()
-    // `git+https` / `git+ssh` are npm/flitter git shorthands for the same scheme underneath.
-    const baseScheme = scheme.startsWith('git+') ? scheme.slice('git+'.length) : scheme
-    const rest = token.slice(schemeEnd + 3)
-    const userinfoEnd = rest.indexOf('@')
-    if (userinfoEnd <= 0) continue
-    // An `@` inside the path/query (`https://host/a@b`) is not userinfo.
-    const authorityEnd = rest.search(/[/?#]/)
-    if (authorityEnd >= 0 && userinfoEnd > authorityEnd) continue
-    const userinfo = rest.slice(0, userinfoEnd)
-    if (baseScheme === 'http' || baseScheme === 'https') return true
-    if (userinfo.includes(':')) return true
+    let from = 0
+    for (;;) {
+      const schemeEnd = token.indexOf('://', from)
+      if (schemeEnd < 0) break
+      from = schemeEnd + 1
+      let start = schemeEnd
+      while (start > 0 && /[a-z0-9+.-]/i.test(token[start - 1] ?? '')) start -= 1
+      const scheme = token.slice(start, schemeEnd).toLowerCase()
+      // `git+https`, `git+git+https`, … are npm/flitter git shorthands for the scheme underneath.
+      let baseScheme = scheme
+      while (baseScheme.startsWith('git+')) baseScheme = baseScheme.slice('git+'.length)
+      const rest = token.slice(schemeEnd + 3)
+      const userinfoEnd = rest.indexOf('@')
+      if (userinfoEnd <= 0) continue
+      // An `@` inside the path/query (`https://host/a@b`) is not userinfo.
+      const authorityEnd = rest.search(/[/?#]/)
+      if (authorityEnd >= 0 && userinfoEnd > authorityEnd) continue
+      const userinfo = rest.slice(0, userinfoEnd)
+      if (baseScheme === 'http' || baseScheme === 'https') return true
+      if (userinfo.includes(':')) return true
+    }
   }
   return false
 }
@@ -521,7 +539,8 @@ interface UpdateReport {
 /** The warning text for an explicit `--repo` that is not the default repository. */
 function nonDefaultRepoWarning(repo: string | undefined, resolved: string): string | undefined {
   if (repo === undefined || resolved === DEFAULT_UPDATE_REPO) return undefined
-  return `using a non-default repository: ${resolved}`
+  // Printed (and put in every JSON report): redact any userinfo as defence in depth.
+  return `using a non-default repository: ${displayRepoUrl(resolved)}`
 }
 
 /**
@@ -652,7 +671,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
     } else {
       const listed = await runner('git', ['ls-remote', '--tags', '--refs', repoUrl], { cwd: options.packageRoot, env, timeoutMs: 30_000 })
       if (!listed.ok) {
-        err(`update failed: git ls-remote ${repoUrl} failed: ${describeFailure(listed)}`)
+        err(`update failed: git ls-remote ${displayRepoUrl(repoUrl)} failed: ${describeFailure(listed)}`)
         return finalize(1)
       }
       const latest = pickLatestSemverTag(listed.stdout)
@@ -686,7 +705,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
         targetRef,
         ...(latestVersion === undefined ? {} : { targetVersion: latestVersion }),
         upToDate,
-        repoUrl,
+        repoUrl: displayRepoUrl(repoUrl),
         ...(repoWarning === undefined ? {} : { warning: repoWarning }),
       }
       if (json) {
@@ -712,7 +731,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
         targetRef,
         ...(latestVersion === undefined ? {} : { targetVersion: latestVersion }),
         upToDate: true,
-        repoUrl,
+        repoUrl: displayRepoUrl(repoUrl),
         ...(repoWarning === undefined ? {} : { warning: repoWarning }),
       }
       if (json) out(JSON.stringify(report, null, 2))
@@ -882,7 +901,7 @@ function installRecoveryCommand(packageRoot: string): string {
 async function updateCheckout(ctx: ModeContext): Promise<number> {
   const { packageRoot, env, runner, plainRunner, out, err, json, current, repoUrl, targetRef } = ctx
   const signalNow = (): NodeJS.Signals | undefined => ctx.interrupted()
-  /** A failed step: interrupted runs report the signal, others the step failure. */
+  /** A failed step before anything moved: interrupted runs report the signal, others the failure. */
   const failed = (reason: string): number => {
     const signal = signalNow()
     if (signal !== undefined) {
@@ -901,7 +920,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
   }
 
   // Which branch the user is on (null when detached): the rollback restores this branch, and
-  // only a branch this run actually fast-forwarded may ever be hard-reset.
+  // only the branch the user is on may ever be moved or reset by this update.
   const symbolic = await runner('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
   const previousBranch = symbolic.ok && symbolic.stdout.trim().length > 0 ? symbolic.stdout.trim() : null
   if (ctx.refExplicit !== true && previousBranch !== 'main') {
@@ -918,114 +937,179 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
   const previousHead = headBefore.ok ? headBefore.stdout.trim() : ''
   if (previousHead.length === 0) return failed(`cannot read the current HEAD: ${describeFailure(headBefore)}`)
 
+  const restoreLabel = previousHead.slice(0, 12)
+  const buildEnv = localBuildEnv(env)
+  const recovery = installRecoveryCommand(packageRoot)
+
+  /**
+   * Read the checkout's real HEAD and branch through the non-abortable `plainRunner`: the
+   * abortable runner cannot answer once a signal stopped it, and rollback must know what
+   * the run actually changed rather than trust a state captured before the move.
+   */
+  const readCheckoutState = async (): Promise<{ head: string; branch: string | null }> => {
+    const head = await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    const branch = await plainRunner('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    return {
+      head: head.ok ? head.stdout.trim() : '',
+      branch: branch.ok && branch.stdout.trim().length > 0 ? branch.stdout.trim() : null,
+    }
+  }
+
   // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
   // it back; whichever way the run ends, the backup directory is removed.
   const backupDir = backupDist(packageRoot)
-  try {
-    // Fetch from the repository this run resolved (never a hardcoded `origin`: `--repo` and
-    // DSH_TUI_UPDATE_REPO must be honoured) for the exact ref being installed.
-    const fetched = await runner('git', ['fetch', '--tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
-    if (!fetched.ok) return failed(`git fetch ${targetRef} from ${repoUrl} failed: ${describeFailure(fetched)}`)
 
-    // Only a fast-forward of the branch the user is already on moves a branch; every other
-    // target (a tag, another branch, a commit) is checked out detached at the fetched
-    // commit, so no local branch is ever moved or later reset by this update.
-    let mergedIntoBranch = false
-    if (ctx.refExplicit === true) {
-      const tagProbe = await runner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
-      if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
-        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
-        if (!checkedOut.ok) return failed(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
-      } else if (previousBranch !== null && targetRef === previousBranch) {
-        const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
-        if (!merged.ok) return failed(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
-        mergedIntoBranch = true
-      } else {
-        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
-        if (!checkedOut.ok) return failed(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
-      }
-    } else {
-      const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
-      if (!merged.ok) return failed(`cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
-      mergedIntoBranch = true
+  /**
+   * Put the checkout back where it was before the move and leave a working `dist/` behind.
+   *
+   * `reason` names the step that failed; an interrupted run reports the signal (and its
+   * 130/143 exit code) instead. Everything here runs on `plainRunner`, so it completes even
+   * after an interrupt aborted the flow — and git is asked where HEAD and the branch really
+   * are, so the function never claims a rollback it did not actually perform.
+   */
+  const rollback = async (reason: string): Promise<number> => {
+    const signal = signalNow()
+    const label = signal === undefined ? `update failed: ${reason}` : `update interrupted (${signal})`
+    const code = signal === undefined ? 1 : signalExitCode(signal)
+    const state = await readCheckoutState()
+    const movedHead = state.head.length > 0 && state.head !== previousHead
+    const branchChanged = state.branch !== previousBranch
+    // Nothing moved (the failed step was the move itself, or the merge was a no-op). Under a
+    // signal there is nothing to undo and no forward step ran, so report and stop; without
+    // one a failed forward build may still have damaged `dist/`, which the tail restores.
+    if (!movedHead && !branchChanged && signal !== undefined) {
+      err(label)
+      return code
     }
-
-    // Where HEAD is now: a no-op fast-forward (already up to date, or the branch was ahead)
-    // leaves `didMovePreviousBranch` false so rollback never resets unpushed commits.
-    const afterMove = await runner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-    const newHead = afterMove.ok ? afterMove.stdout.trim() : ''
-    const didMovePreviousBranch = mergedIntoBranch && newHead.length > 0 && newHead !== previousHead
-    const restoreLabel = previousHead.slice(0, 12)
-
-    // From here HEAD (or the working tree) has changed: an install or build failure must roll
-    // the checkout back. The rollback uses the plain runner: it has to finish even when a
-    // signal interrupted the run.
-    const buildEnv = localBuildEnv(env)
-    const rollback = async (reason: string): Promise<number> => {
-      const signal = signalNow()
-      const label = signal === undefined ? `update failed: ${reason}` : `update interrupted (${signal})`
-      const code = signal === undefined ? 1 : signalExitCode(signal)
-      // Dependency manifests changed with the move? Then node_modules built for the failed
-      // target does not match previousHead and must be reinstalled before the rollback build.
-      let manifestsChanged = false
-      if (newHead.length > 0 && newHead !== previousHead) {
-        const changed = await plainRunner(
-          'git',
-          ['diff', '--name-only', previousHead, newHead, '--', ...DEPENDENCY_MANIFESTS],
-          { cwd: packageRoot, env, timeoutMs: 30_000 },
-        )
-        manifestsChanged = changed.ok && changed.stdout.trim().length > 0
-      }
-      // Restore git state: the branch is checked out again, and a hard reset happens ONLY on
-      // the branch this run fast-forwarded — never on a branch it did not move.
-      let restored = true
-      let gitFailure = ''
-      if (previousBranch !== null) {
-        const back = await plainRunner('git', ['checkout', '--quiet', previousBranch], { cwd: packageRoot, env })
-        if (!back.ok) {
+    // Dependency manifests changed with the move? Then node_modules built for the failed
+    // target does not match previousHead and must be reinstalled before the rollback build.
+    let manifestsChanged = false
+    if (movedHead) {
+      const changed = await plainRunner(
+        'git',
+        ['diff', '--name-only', previousHead, state.head, '--', ...DEPENDENCY_MANIFESTS],
+        { cwd: packageRoot, env, timeoutMs: 30_000 },
+      )
+      manifestsChanged = changed.ok && changed.stdout.trim().length > 0
+    }
+    // Restore git state: back onto the branch the user was on (a detached checkout is undone
+    // by that checkout; no other branch is ever touched), then reset THAT branch hard only
+    // when its own HEAD still differs from `previousHead` — a branch this run never moved
+    // (or a no-op merge) is already at `previousHead` and its unpushed commits stay put.
+    let restored = true
+    let verified = false
+    let gitFailure = ''
+    if (previousBranch !== null) {
+      const back = await plainRunner('git', ['checkout', '--quiet', previousBranch], { cwd: packageRoot, env })
+      if (!back.ok) {
+        restored = false
+        gitFailure = `git checkout ${previousBranch} failed: ${describeFailure(back)}`
+      } else {
+        const onBranch = await readCheckoutState()
+        if (onBranch.branch !== previousBranch) {
           restored = false
-          gitFailure = `git checkout ${previousBranch} failed: ${describeFailure(back)}`
-        } else if (didMovePreviousBranch) {
+          gitFailure = `HEAD is not on branch ${previousBranch}`
+        } else if (onBranch.head !== previousHead) {
           const reset = await plainRunner('git', ['reset', '--hard', previousHead], { cwd: packageRoot, env })
           if (!reset.ok) {
             restored = false
             gitFailure = `git reset --hard ${restoreLabel} failed: ${describeFailure(reset)}`
           }
-        }
-      } else {
-        const detached = await plainRunner('git', ['checkout', '--detach', '--quiet', previousHead], { cwd: packageRoot, env })
-        if (!detached.ok) {
-          restored = false
-          gitFailure = `git checkout --detach ${restoreLabel} failed: ${describeFailure(detached)}`
+        } else {
+          verified = true
         }
       }
-      const recovery = installRecoveryCommand(packageRoot)
-      if (!restored) {
-        err(`${label}; rollback failed (${gitFailure}) — recover with: cd ${packageRoot} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
-        return code
+    } else {
+      const detached = await plainRunner('git', ['checkout', '--detach', '--quiet', previousHead], { cwd: packageRoot, env })
+      if (!detached.ok) {
+        restored = false
+        gitFailure = `git checkout --detach ${restoreLabel} failed: ${describeFailure(detached)}`
       }
-      if (manifestsChanged) {
-        const reinstallError = await installDependencies(plainRunner, packageRoot, buildEnv, 'checkout')
-        if (reinstallError !== undefined) {
-          err(`${label}; rolled back to ${restoreLabel} but reinstalling dependencies failed (${reinstallError}) — recover with: ${recovery}`)
-          return code
-        }
+    }
+    // Verify the restore really landed before claiming it: a checkout or reset that reported
+    // success but left HEAD elsewhere is a failed rollback, not a rollback.
+    if (restored && !verified) {
+      const finalState = await readCheckoutState()
+      if (finalState.head === '' || finalState.head !== previousHead) {
+        restored = false
+        gitFailure = `HEAD is at ${finalState.head.length > 0 ? finalState.head.slice(0, 12) : 'an unknown commit'} instead of ${restoreLabel}`
+      } else if (previousBranch !== null && finalState.branch !== previousBranch) {
+        restored = false
+        gitFailure = `HEAD is not on branch ${previousBranch}`
       }
-      const rebuilt = await plainRunner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
-      if (rebuilt.ok && existsSync(join(packageRoot, 'dist'))) {
-        err(`${label}; rolled back to ${restoreLabel} and rebuilt`)
-        return code
-      }
-      // The rollback build did not leave a usable `dist/`: put the pre-update backup back.
-      const rebuildNote = rebuilt.ok ? 'the rebuild left no dist/' : `the rebuild failed (${describeFailure(rebuilt)})`
-      if (restoreDistBackup(packageRoot, backupDir)) {
-        err(`${label}; rolled back to ${restoreLabel}; ${rebuildNote} — restored the previous dist/`)
-        return code
-      }
-      err(`${label}; rolled back to ${restoreLabel} but the install is broken (dist/ is missing or unusable) — recover with: ${recovery}`)
+    }
+    if (!restored) {
+      err(`${label}; rollback failed (${gitFailure}) — recover with: cd ${packageRoot} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
       return code
     }
+    const moved = movedHead || branchChanged
+    const atLabel = moved ? `rolled back to ${restoreLabel}` : `the checkout was already at ${restoreLabel}`
+    if (manifestsChanged) {
+      const reinstallError = await installDependencies(plainRunner, packageRoot, buildEnv, 'checkout')
+      if (reinstallError !== undefined) {
+        // The rollback reinstall failed, so node_modules may not match this commit while
+        // `dist/` may already be gone: put the pre-update dist/ back when there is one, and
+        // always name the missing dist and the exact recovery command.
+        if (restoreDistBackup(packageRoot, backupDir)) {
+          err(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) — restored the previous dist/; recover with: ${recovery}`)
+        } else {
+          err(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) and dist/ is missing or unusable — recover with: ${recovery}`)
+        }
+        return code
+      }
+    }
+    const rebuilt = await plainRunner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
+    if (rebuilt.ok && existsSync(join(packageRoot, 'dist'))) {
+      err(`${label}; ${atLabel} and rebuilt`)
+      return code
+    }
+    // The rollback build did not leave a usable `dist/`: put the pre-update backup back.
+    const rebuildNote = rebuilt.ok ? 'the rebuild left no dist/' : `the rebuild failed (${describeFailure(rebuilt)})`
+    if (restoreDistBackup(packageRoot, backupDir)) {
+      err(`${label}; ${atLabel}; ${rebuildNote} — restored the previous dist/`)
+      return code
+    }
+    err(`${label}; ${atLabel} but the install is broken (dist/ is missing or unusable) — recover with: ${recovery}`)
+    return code
+  }
 
+  try {
+    // Fetch from the repository this run resolved (never a hardcoded `origin`: `--repo` and
+    // DSH_TUI_UPDATE_REPO must be honoured) for the exact ref being installed.
+    const fetched = await runner('git', ['fetch', '--tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
+    if (!fetched.ok) return failed(`git fetch ${targetRef} from ${displayRepoUrl(repoUrl)} failed: ${describeFailure(fetched)}`)
+
+    // Move to the target. Only a fast-forward of the branch the user is already on moves a
+    // branch; every other target (a tag, another branch, a commit) is checked out detached
+    // at the fetched commit, so no local branch is ever moved or later reset by this update.
+    // From here on every failure goes through `rollback`: the move command may have finished
+    // just as a signal aborted its runner call, so only git can say whether HEAD moved.
+    if (ctx.refExplicit === true) {
+      const tagProbe = await runner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
+      if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
+        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
+      } else if (previousBranch !== null && targetRef === previousBranch) {
+        const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!merged.ok) return await rollback(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
+      } else {
+        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
+      }
+    } else {
+      const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+      if (!merged.ok) return await rollback(`cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
+    }
+
+    // Where HEAD ended up, through the non-abortable runner: a signal can land as the move
+    // finishes, and whether HEAD actually moved decides whether anything must be rolled
+    // back (`rollback` re-reads the state itself).
+    await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    if (signalNow() !== undefined) return await rollback('interrupted')
+
+    // From here HEAD (or the working tree) has changed: an install or build failure must roll
+    // the checkout back. The rollback uses the plain runner: it has to finish even when a
+    // signal interrupted the run.
     const installError = await installDependencies(runner, packageRoot, buildEnv, 'checkout')
     if (installError !== undefined) return await rollback(installError)
     const built = await runner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
@@ -1036,7 +1120,8 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
 
     const next = readPackageVersion(packageRoot) ?? ctx.latestVersion ?? current
     const report: UpdateReport = {
-      ok: true, mode: 'checkout', previousVersion: current, version: next, ref: targetRef, repoUrl,
+      ok: true, mode: 'checkout', previousVersion: current, version: next, ref: targetRef,
+      repoUrl: displayRepoUrl(repoUrl),
       ...(ctx.warning === undefined ? {} : { warning: ctx.warning }),
     }
     if (json) out(JSON.stringify(report, null, 2))
@@ -1120,7 +1205,8 @@ async function updateGlobal(ctx: ModeContext): Promise<number> {
 
     const next = readPackageVersion(cloneDir) ?? ctx.latestVersion ?? current
     const report: UpdateReport = {
-      ok: true, mode: 'global', previousVersion: current, version: next, ref: targetRef, repoUrl,
+      ok: true, mode: 'global', previousVersion: current, version: next, ref: targetRef,
+      repoUrl: displayRepoUrl(repoUrl),
       ...(ctx.warning === undefined ? {} : { warning: ctx.warning }),
     }
     if (json) {

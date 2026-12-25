@@ -1276,6 +1276,95 @@ test('NAT64 and 6to4 IPv6 wrappers are unwrapped to the IPv4 address they carry 
   });
 });
 
+test('IPv4-translated, IPv4-compatible, Teredo and loopback-wrapped IPv6 addresses are refused (M1)', () => {
+  // Wrappers that still carried the metadata / multicast / loopback range past the check:
+  // IPv4-translated (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`), Teredo (`2001:0000::/32`),
+  // and a loopback IPv4 address hidden inside NAT64 / 6to4 / mapped form (which would rank
+  // as a "global" IPv6 gateway even though 127/8 is not a gateway at all).
+  const unsafe = [
+    '::ffff:0:a9fe:a9fe', // IPv4-translated 169.254.169.254 (cloud metadata)
+    '::ffff:0:169.254.169.254', // IPv4-translated, dotted-quad form
+    '::FFFF:0:0.0.0.0', // IPv4-translated unspecified
+    '::ffff:0:e000:1', // IPv4-translated multicast
+    '::ffff:0:7f00:1', // IPv4-translated loopback
+    '::a9fe:a9fe', // IPv4-compatible 169.254.169.254
+    '::169.254.169.254', // IPv4-compatible, dotted-quad form
+    '::e000:1', // IPv4-compatible multicast
+    '::7f00:1', // IPv4-compatible loopback
+    '::2', // any IPv4-compatible `::x` other than `::1` is obsolete and refused
+    '::ffff:127.0.0.1', // IPv4-mapped loopback
+    '::ffff:7f00:1',
+    '64:ff9b::7f00:1', // NAT64 of 127.0.0.1
+    '2002:7f00:1::1', // 6to4 of 127.0.0.1
+    '2001:0000:4136:e378:8000:63bf:3fff:fdd2', // Teredo
+    '2001:0:a9fe:a9fe::', // Teredo carrying the metadata address bits
+    '2001::1', // Teredo `2001:0000::/32` in shortened form
+  ];
+  assert.equal(preferredAddress(unsafe), undefined, 'no wrapped address may be chosen');
+  assert.equal(preferredAddress([...unsafe, '10.0.0.7']), '10.0.0.7');
+
+  // Honest addresses keep working: `::1` is the IPv6 loopback, plain `127.0.0.1` the IPv4
+  // one, and ordinary global / LAN / Tailscale addresses stay selectable.
+  const safe = [
+    '::1',
+    '127.0.0.1',
+    '::ffff:10.0.0.5',
+    '64:ff9b::10.0.0.5',
+    '2002:0a00:0005::1',
+    '2001:db8::1',
+    '100.64.0.1',
+    '192.168.1.9',
+  ];
+  for (const address of safe) {
+    assert.equal(preferredAddress([address]), address, `${address} is an ordinary host`);
+  }
+
+  // mDNS instances whose only addresses are wrapped metadata / loopback ones are never
+  // dialled and never probed.
+  const assembled = assembleDiscoveredServices([
+    { name: AI_GATEWAY_SERVICE_TYPE, type: TYPE_PTR, target: `translated.${AI_GATEWAY_SERVICE_TYPE}` },
+    { name: `translated.${AI_GATEWAY_SERVICE_TYPE}`, type: TYPE_SRV, port: 8001, target: 'translated.local' },
+    { name: 'translated.local', type: TYPE_AAAA, address: '::ffff:0:a9fe:a9fe' },
+    { name: 'translated.local', type: TYPE_AAAA, address: '64:ff9b::7f00:1' },
+    { name: 'translated.local', type: TYPE_AAAA, address: '2001::1' },
+  ]);
+  assert.equal(assembled.length, 1);
+  assert.equal(assembled[0].preferredIp, undefined);
+  assert.equal(assembled[0].toUrl, undefined, 'a wrapped-unsafe-only instance has no URL to probe');
+  const neverProbe = async () => { throw new Error('an unsafe instance must never be probed'); };
+  return discoverServers({
+    discoverMdns: async () => assembled,
+    probeCapabilities: neverProbe,
+  }).then(({ servers }) => {
+    assert.deepEqual(servers, []);
+  });
+});
+
+test('non-canonical IP spellings and unparseable literals fail closed (M1)', () => {
+  // Every spelling a resolver or HTTP client would still accept for 169.254.169.254 (or
+  // any other address) must be refused rather than treated as "not an IP, therefore fine".
+  const unsafe = [
+    '169.254.43518', // shorthand last-part form of 169.254.169.254
+    '0251.0376.0251.0376', // octal spelling
+    '0xa9fea9fe', // 32-bit hex literal
+    '2852039166', // 32-bit decimal literal
+    '010.0.0.1', // octal octet
+    '169.254.169.254.', // trailing dot
+    '[::ffff:a9fe:a9fe]', // bracketed literal
+    '::ffff:a9fe:a9fe%eth0', // zone-qualified
+    'fe80::1%eth0', // zone-qualified link-local
+    'not-an-ip',
+    '1:2:3', // truncated IPv6
+    'fe80::1::2', // malformed IPv6
+  ];
+  assert.equal(preferredAddress(unsafe), undefined, 'no unparseable or non-canonical literal may be chosen');
+  assert.equal(preferredAddress([...unsafe, '10.0.0.7']), '10.0.0.7');
+
+  // The canonical spellings of the same hosts are still judged by the normal rules.
+  assert.equal(preferredAddress(['169.254.169.254']), undefined);
+  assert.equal(preferredAddress(['10.0.0.7']), '10.0.0.7');
+});
+
 test('assembleDiscoveredServices strips control and bidi characters from advertised names (H3)', () => {
   const hostile = '\u202Eevil\u0007name';
   const services = assembleDiscoveredServices([
