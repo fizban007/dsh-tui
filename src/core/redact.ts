@@ -22,9 +22,14 @@ const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#
  * schemes treat `\` as `/`). Only an `http`/`https` base (with any npm `git+` prefixes) can
  * parse a userinfo this way, and the userinfo run is bounded at 512 characters so a
  * pathological string full of `http:` crumbs cannot go quadratic either.
+ *
+ * The inner scheme class deliberately omits `+`: a repeated `git+` prefix is `[a-z][a-z0-9.-]*\+`,
+ * and allowing `+` inside that run as well gave every `+` in a token like `a+a+a+…@` two ways
+ * to be consumed (inside the class, or as the prefix separator), which made a non-matching
+ * token backtrack exponentially. Keeping `+` out leaves one way to split each prefix.
  */
 const URL_USERINFO_LOOSE_SOURCE =
-  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9+.-]*\\+)*https?:[\\\\/]*)([^\\s/?#]{1,512})@'
+  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)([^\\s/?#]{1,512})@'
 
 /** Anchored single-match testers (no `g`: a shared global regex carries `lastIndex`). */
 const URL_USERINFO_TEST = new RegExp(URL_USERINFO_SOURCE, 'i')

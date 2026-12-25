@@ -75,6 +75,17 @@ function trimDots(name) {
 export function normalizeServerUrl(raw) {
   const trimmed = String(raw ?? '').trim().replace(/\/+$/, '');
   if (trimmed.length === 0) throw new Error('server URL is empty');
+  // A backslash is never part of an `http`/`https` URL this plugin dials: WHATWG `new URL`
+  // treats `\` as `/` for special schemes, so `https:/\user:SECRET@host/repo.git` and
+  // `https:\\user:SECRET@host/repo.git` would parse as credential-carrying URLs (or smuggle
+  // a different authority past the scheme check) instead of being refused. Never echoed in
+  // the message: the input may carry a password or a token.
+  if (trimmed.includes('\\')) throw new Error('invalid server URL');
+  // A scheme that is not followed by `//` — and is not a bare `host:port` authority — is
+  // not a URL this accepts: WHATWG `new URL('https:user:pass@host')` parses as a credential
+  // URL, while `normalizeServerUrl` only takes `scheme://host[:port][/path]` or a schemeless
+  // `host:port` (digits, optionally followed by `/`) that gets `http://` prepended.
+  if (/^[a-z][a-z0-9+.-]*:(?!\/\/|\d+(?:\/|$))/i.test(trimmed)) throw new Error('invalid server URL');
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
   let url;
   try {

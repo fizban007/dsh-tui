@@ -805,6 +805,45 @@ export function escapePreviewControls(text: string): { text: string; hasControl:
 }
 
 /**
+ * Escape every control/bidi character in an approval preview and lead it with the warning
+ * row, so the modal renders such a payload visibly whichever source produced it.
+ *
+ * `approvalPreview` (the core's read of a tool call) already escapes its own command/path,
+ * but a profile can supply its own preview — Flare's `flare_shell` / `flare_file_op` safety
+ * previews come from `customizeApproval` and never went through that path. Every
+ * `action: 'approval'` preview is normalised here (the compact modal and the `v` full-command
+ * view both render the result), so an OSC/APC/DCS-wrapped payload or a `\r` overwrite can
+ * never hide behind a stripped escape, no matter who built the preview.
+ *
+ * Idempotent: escaping already-escaped text finds nothing to replace, and a preview that
+ * already carries the warning row keeps exactly one warning.
+ */
+export function normalizeApprovalPreview(preview: readonly Span[][] | undefined): Span[][] | undefined {
+  if (preview === undefined) return undefined
+  if (preview.length === 0) return []
+  const escapedRows: Span[][] = []
+  let hasControl = false
+  for (const row of preview) {
+    const spans: Span[] = []
+    for (const span of row) {
+      const result = escapePreviewControls(span.text)
+      if (result.hasControl) {
+        hasControl = true
+        spans.push({ ...span, text: result.text })
+      } else {
+        spans.push({ ...span })
+      }
+    }
+    escapedRows.push(spans)
+  }
+  // A preview that already states the warning keeps its own row(s); escape anything that
+  // slipped through but never add a second warning.
+  const warned = preview.some(row => plain(row).includes(CONTROL_WARNING_TEXT))
+  if (warned || !hasControl) return escapedRows
+  return [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...escapedRows]
+}
+
+/**
  * The preview as rendered rows: each logical line is compacted onto one line, wrapped to
  * the picker body and drawn behind a ` │ ` rail (three cells of decoration, like a code
  * block). Blank logical lines never take a row. A preview longer than `maxRows` rows
@@ -1078,8 +1117,14 @@ export function pickerLines(
       for (const wrapped of wrapWords(line.trim(), labelWidth)) subtitleLines.push(wrapped)
     }
   }
-  const hasPreview = picker.preview !== undefined && picker.preview.length > 0
-  const previewAll = hasPreview && picker.preview !== undefined ? previewWrappedRows(picker.preview, width) : []
+  // Every approval preview is escaped + warned centrally (profile-supplied previews like
+  // Flare's shell/file safety previews included): the compact modal and the `v` inspect
+  // view both render these rows, so neither can hide a control-character payload.
+  const previewSource: readonly Span[][] | undefined = picker.action === 'approval'
+    ? normalizeApprovalPreview(picker.preview)
+    : picker.preview
+  const hasPreview = previewSource !== undefined && previewSource.length > 0
+  const previewAll = hasPreview && previewSource !== undefined ? previewWrappedRows(previewSource, width) : []
   const inspect = view.inspect === true && picker.action === 'approval' && previewAll.length > 0
   let subtitleShown: string[] = subtitleLines
   let previewOut: RenderedLine[] = []
@@ -1206,8 +1251,8 @@ export function pickerLines(
       if (left >= 2) { spacer = true; blankBeforeHint = true; left -= 2 }
       else if (left === 1) { blankBeforeHint = true; left -= 1 }
     }
-  } else if (hasPreview && picker.preview !== undefined) {
-    previewOut = previewRows(picker.preview, width, previewMax)
+  } else if (hasPreview && previewSource !== undefined) {
+    previewOut = previewRows(previewSource, width, previewMax)
     hint = '↑↓ move · v full command · enter · esc'
   }
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'

@@ -2070,6 +2070,63 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
     expect(report.repoUrl).toBe('ssh://[redacted]@example.com/fork/dsh-tui.git')
     expect(report.warning).toBe('using a non-default repository: ssh://[redacted]@example.com/fork/dsh-tui.git')
   })
+
+  it('rejects loose-scheme HTTP(S) credential URLs (no literal //) without echoing the secret', async () => {
+    const empty = globalRoot()
+    // WHATWG `new URL` accepts an http(s) authority with zero or backslash separators
+    // (`https:user:pass@host`, `https:/\user:pass@host`, `https:\\user:pass@host`); none of
+    // those carries a `://` for the scheme scan to find, yet each still sends a credential.
+    const rejected = [
+      'https:/\\user:SECRET@host/repo.git',
+      'https:\\\\user:SECRET@host/repo.git',
+      'https:user:SECRET@host/repo.git',
+      'git+https:/\\user:SECRET@host/repo.git',
+      'git+https:user:SECRET@host/repo.git',
+      'GIT+HTTPS:\\\\user:SECRET@host/repo.git',
+    ] as const
+    for (const repo of rejected) {
+      let caught: unknown
+      try {
+        resolveRepoUrl({ repo, packageRoot: empty, env: {} })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, repo).toBeInstanceOf(UpdateInputError)
+      const message = (caught as Error).message
+      expect(message).toContain('must not embed credentials')
+      expect(message).not.toContain('SECRET')
+      expect(message).not.toContain(repo)
+
+      const { runner, calls } = scripted()
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      expect(calls).toHaveLength(0)
+      expect(io.errors.join('\n')).toContain('must not embed credentials')
+      expect(io.errors.join('\n')).not.toContain('SECRET')
+
+      const jsonIo = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, json: true, runner, stdout: jsonIo.stdout, stderr: jsonIo.stderr,
+      })).toBe(2)
+      expect(calls).toHaveLength(0)
+      const printed = jsonIo.lines.join('\n')
+      expect(printed).not.toContain('SECRET')
+      expect(JSON.parse(printed).ok).toBe(false)
+    }
+    // Passwordless ssh and scp-like remotes stay allowed, as do plain http(s) URLs with no
+    // userinfo (and an `@` in the path).
+    for (const allowed of [
+      'ssh://git@github.com/fizban007/dsh-tui.git',
+      'git@github.com:fizban007/dsh-tui.git',
+      'git+https://github.com/fizban007/dsh-tui.git',
+      'https://example.com/fizban007/dsh-tui.git',
+      'https://example.com/~user@host/repo.git',
+    ]) {
+      expect(resolveRepoUrl({ repo: allowed, packageRoot: empty, env: {} }), allowed).toBe(allowed)
+    }
+  })
 })
 
 describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3, L3)', () => {

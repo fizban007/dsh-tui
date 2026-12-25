@@ -121,6 +121,22 @@ describe('diagnostic redaction', () => {
     expect(urlHasCredentials(blob)).toBe(false)
     expect(performance.now() - started).toBeLessThan(100)
   })
+
+  it('keeps repeated "+" runs in one token linear (no backtracking over the git+ prefix group)', () => {
+    // The loose-scheme pattern has a `(?:[a-z][...]*\+)*` prefix group. With `+` inside the
+    // inner class every `+` in `a+a+a+…@` could be read either as part of the scheme run or
+    // as the prefix separator, so a non-matching token backtracked exponentially (seconds for
+    // 30 repetitions). `+` is excluded from the inner run now: one way to split each prefix.
+    const tricky = `${'a+'.repeat(30)}@`
+    const started = performance.now()
+    expect(urlHasCredentials(tricky)).toBe(false)
+    expect(redactUrlCredentials(tricky)).toBe(tricky)
+    expect(redactSecrets(tricky, [])).toBe(tricky)
+    expect(performance.now() - started).toBeLessThan(50)
+    // Repeated `git+` prefixes still parse and still carry their userinfo.
+    expect(urlHasCredentials('git+git+https://token@host/r.git')).toBe(true)
+    expect(redactUrlCredentials('git+git+https://token@host/r.git')).toBe('git+git+https://[redacted]@host/r.git')
+  })
 })
 
 describe('effective secret values', () => {

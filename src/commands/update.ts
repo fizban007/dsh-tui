@@ -146,6 +146,14 @@ function displayRepoUrl(url: string): string {
 }
 
 /**
+ * An `http:`/`https:` URL with embedded userinfo but no literal `//`: `https:user:pass@host`,
+ * `https:/\user:pass@host`, `https:\\user:pass@host` (special schemes treat `\` as `/`), and
+ * any npm `git+` prefixes in front. The userinfo run stops at whitespace or a path/query/
+ * fragment delimiter and is bounded, so a long string of unrelated text stays linear.
+ */
+const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*\+)*https?:[\\/]*[^\s/?#]{1,512}@/i
+
+/**
  * Whether ANY `scheme://` segment of a repository URL embeds credentials.
  *
  * Every `://` occurrence in each whitespace token is inspected (not just the last one): a
@@ -162,9 +170,15 @@ function displayRepoUrl(url: string): string {
  * Only the authority — the text before the first `/`, `?` or `#` — can hold userinfo, and a
  * userinfo can itself contain an `@` (`ssh://user@foo:SECRET@evil.com/r.git`), so the
  * credential separator is the LAST `@` of the authority rather than the first.
+ *
+ * A `scheme://` scan never sees the loose HTTP(S) spellings WHATWG `new URL` also accepts
+ * (`https:user:pass@host`, `https:/\user:pass@host`, `https:\\user:pass@host`, with any npm
+ * `git+` prefixes): they carry a userinfo without a literal `//`, so they are matched
+ * separately — for `http`/`https` any userinfo is a credential.
  */
 function hasEmbeddedUrlCredentials(url: string): boolean {
   for (const token of url.split(/\s+/)) {
+    if (token.length > 0 && LOOSE_HTTP_CREDENTIALS.test(token)) return true
     let from = 0
     for (;;) {
       const schemeEnd = token.indexOf('://', from)

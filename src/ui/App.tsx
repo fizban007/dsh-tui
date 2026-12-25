@@ -26,7 +26,8 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerShown, PREVIEW_MAX_ROWS, previewFullRowCount,
+  menuLines, normalizeApprovalPreview, pickerInspectWindow, pickerLineBudget, pickerLines, pickerShown, PREVIEW_MAX_ROWS,
+  previewFullRowCount,
   profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
@@ -1607,10 +1608,13 @@ export function App({
   const approvalName = approval === undefined ? '' : (approvalView?.title ?? approval.toolName)
   const approvalSubtitle = approvalView?.subtitle ?? approval?.reason
   // The profile may spell out what is being approved; otherwise the core reads the
-  // command or path off the tool call the request belongs to.
+  // command or path off the tool call the request belongs to. Either way the preview is
+  // escaped + warned here too (idempotent), so the row count used for the `v` scroll math
+  // matches the normalised rows the picker paints — profile previews (Flare's shell/file
+  // safety previews) get the same control-character escaping as the core's own.
   const approvalPreviewRows = approval === undefined
     ? undefined
-    : (approvalView?.preview ?? approvalPreview(approval, state.items))
+    : normalizeApprovalPreview(approvalView?.preview ?? approvalPreview(approval, state.items))
   const activePicker: Picker | undefined = approval !== undefined
     ? {
         action: 'approval', title: `Allow ${approvalName}?`,

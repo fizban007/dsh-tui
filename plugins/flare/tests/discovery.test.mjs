@@ -164,6 +164,38 @@ test('normalizeServerUrl rejects empty input, other schemes and garbage', () => 
   assert.throws(() => normalizeServerUrl('http://exa mple.com'), /invalid server URL/);
 });
 
+test('normalizeServerUrl rejects backslash and loose-scheme URLs without echoing secrets', () => {
+  // WHATWG `new URL` treats `\` as `/` for special schemes and accepts `https:user:pass@host`
+  // without a `//` — so `https:/\user:SECRET@host/repo.git`, `https:\\user:SECRET@host` and
+  // `https:user:SECRET@host` would otherwise parse as credential-carrying URLs (or smuggle
+  // an authority past the scheme check) instead of being refused outright.
+  const attempts = [
+    'https:/\\user:SECRET_TOKEN@host/repo.git',
+    'https:\\\\user:SECRET_TOKEN@host/repo.git',
+    'https:user:SECRET_TOKEN@host',
+    'http:/\\alice:SECRET_TOKEN@127.0.0.1:8001',
+    'HTTPS:\\user:SECRET_TOKEN@host:8001',
+    'http:\\\\evil.example/SECRET_TOKEN',
+  ];
+  for (const attempt of attempts) {
+    assert.throws(
+      () => normalizeServerUrl(attempt),
+      (error) => {
+        assert.match(error.message, /invalid server URL/, attempt);
+        assert.ok(!error.message.includes('SECRET_TOKEN'), `the secret must never be echoed (${attempt})`);
+        assert.ok(!error.message.includes('host'), `the input must never be echoed (${attempt})`);
+        return true;
+      },
+      attempt,
+    );
+  }
+  // A bare `host:port` (optionally with a path) is still a schemeless authority and gets
+  // `http://` prepended: the digits after the colon are what tells it apart from a scheme.
+  assert.equal(normalizeServerUrl('gpu.lan:8001/'), 'http://gpu.lan:8001');
+  assert.equal(normalizeServerUrl('10.0.0.5:8001/api'), 'http://10.0.0.5:8001/api');
+  assert.equal(normalizeServerUrl('https://flare.example.com/'), 'https://flare.example.com');
+});
+
 // ---------------------------------------------------------------------------
 // encodeMdnsPtrQuery
 // ---------------------------------------------------------------------------
