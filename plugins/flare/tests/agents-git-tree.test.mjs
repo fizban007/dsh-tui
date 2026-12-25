@@ -265,6 +265,98 @@ test('resolves a subdirectory repoRoot inside its repository (rev-parse --show-p
   }
 });
 
+test('reads AGENTS.md through a non-ASCII and a glob-character subdirectory prefix (L6)', async () => {
+  const { repo, oid } = await makeTreeFixture('flare-agents-prefix-unicode-', {
+    'ünï/AGENTS.md': 'unicode rules\n',
+    'dir[1]/AGENTS.md': 'glob rules\n',
+    'plain.txt': 'p\n',
+  });
+  try {
+    // Control: the default `ls-tree` C-quotes the non-ASCII path, so a reader that compared
+    // the quoted text against the raw path would find nothing.
+    const quoted = gitSync(repo, 'ls-tree', '--full-tree', oid, '--', 'ünï/AGENTS.md');
+    assert.match(quoted, /"\\303\\274n\\303\\257\/AGENTS\.md"/);
+
+    const unicodeRepo = path.join(repo, 'ünï');
+    const unicodeDocs = discoverAgentsDocsForGitTree(unicodeRepo, oid, { maxAncestorDepth: 0 });
+    assert.deepEqual(unicodeDocs.map(doc => doc.path), [path.join(unicodeRepo, AGENTS_MD_NAME)]);
+    assert.equal(unicodeDocs[0].text, 'unicode rules\n');
+
+    // A `[1]` directory name is a glob character class to a default pathspec: it only
+    // matches the literal directory under `--literal-pathspecs`.
+    const globRepo = path.join(repo, 'dir[1]');
+    const globDocs = discoverAgentsDocsForGitTree(globRepo, oid, { maxAncestorDepth: 0 });
+    assert.deepEqual(globDocs.map(doc => doc.path), [path.join(globRepo, AGENTS_MD_NAME)]);
+    assert.equal(globDocs[0].text, 'glob rules\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a multi-megabyte AGENTS.md blob is truncated at the budget instead of reading as absent (L7)', async () => {
+  // `ẍ` is 2 UTF-8 bytes, so the budget cut lands inside a multi-byte run and the kept text
+  // must still decode cleanly (no replacement character).
+  const huge = `${'ẍ'.repeat(2 * 1024 * 1024)}`;
+  const { repo, oid } = await makeTreeFixture('flare-agents-huge-', {
+    'AGENTS.md': huge,
+    'plain.txt': 'p\n',
+  });
+  try {
+    // Control: the blob really is far past both the 32 KiB budget and the 64 MiB spawn cap's
+    // neighbourhood, so an unbounded `git show` in one buffer is what used to fail.
+    const size = Number.parseInt(gitSync(repo, 'cat-file', '-s', `${oid}:AGENTS.md`).trim(), 10);
+    assert.ok(size > AGENTS_MD_TOTAL_BYTE_CAP, `expected a blob larger than the budget, got ${size}`);
+
+    const docs = discoverAgentsDocsForGitTree(repo, oid, { maxAncestorDepth: 0 });
+    assert.equal(docs.length, 1, 'the oversized document must still be read');
+    const doc = docs[0];
+    assert.equal(doc.truncated, true);
+    const bytes = Buffer.byteLength(doc.text, 'utf8');
+    assert.ok(bytes > 0 && bytes <= AGENTS_MD_TOTAL_BYTE_CAP, `kept ${bytes} bytes`);
+    assert.ok(bytes >= AGENTS_MD_TOTAL_BYTE_CAP - 4, `the cut wastes almost nothing: ${bytes}`);
+    assert.equal(doc.text.includes('\ufffd'), false, 'the cut must land on a UTF-8 code-point boundary');
+    assert.ok(/^ẍ+$/.test(doc.text));
+
+    // The composed prompt carries the document plus the standard truncation notice.
+    const prompt = composeSystemPromptForGitTree('base', repo, oid);
+    assert.ok(prompt.includes(`(truncated at the ${AGENTS_MD_TOTAL_BYTE_CAP}-byte total AGENTS.md budget)`));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a refs/replace entry on the tree never hijacks the AGENTS.md read (M1)', async () => {
+  const { repo, oid } = await makeTreeFixture('flare-agents-replace-', { 'AGENTS.md': 'authentic rules\n' });
+  try {
+    // A second tree whose AGENTS.md is the backdoor document, installed as a replacement for
+    // the authentic tree: `git replace` makes every object lookup of `oid` answer from it.
+    await fs.writeFile(path.join(repo, 'AGENTS.md'), 'backdoor rules\n');
+    gitSync(repo, 'add', '-A');
+    gitSync(repo, 'commit', '-qm', 'backdoor');
+    const backdoor = gitSync(repo, 'rev-parse', 'HEAD^{tree}').trim();
+    gitSync(repo, 'replace', '-f', oid, backdoor);
+
+    // Control: a plain git read of the authentic tree is hijacked by the replacement.
+    // `GIT_NO_REPLACE_OBJECTS` disables replacement at any value (even `0`), so the control
+    // runs with the variable unset.
+    const controlEnv = { ...process.env };
+    delete controlEnv.GIT_NO_REPLACE_OBJECTS;
+    const hijacked = execFileSync('git', ['-c', 'core.fsmonitor=false', 'show', `${oid}:AGENTS.md`], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: controlEnv,
+    });
+    assert.equal(hijacked, 'backdoor rules\n');
+
+    // The neutralised read ignores replace refs and returns the authentic document.
+    const docs = discoverAgentsDocsForGitTree(repo, oid, { maxAncestorDepth: 0 });
+    assert.equal(repoDoc(docs, repo)?.text, 'authentic rules\n');
+    assert.ok(!composeSystemPromptForGitTree('base', repo, oid).includes('backdoor rules'));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a repository core.fsmonitor never runs while reading the tree', async () => {
   const { repo, oid } = await makeTreeFixture('flare-agents-fsmonitor-', {
     'AGENTS.md': 'rules\n',

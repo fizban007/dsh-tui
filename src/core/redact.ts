@@ -192,12 +192,24 @@ const SENSITIVE_QUERY_NAMES = [
   'secret',
   'token',
   'id_token',
+  'jwt',
   'auth',
   'code',
   'key',
   'sig',
 ]
 const SENSITIVE_QUERY_SET = new Set(SENSITIVE_QUERY_NAMES)
+
+/**
+ * Names that are also ordinary words in code and logs, so a `?name=` on them only counts as
+ * a query parameter inside a path-like token (see {@link isPathLikeToken}).
+ *
+ * The unambiguous names above are redacted in any token: `access_token=…` is a credential
+ * wherever it appears, while `code`, `key`, `sig` and `auth` are spelled like variables,
+ * HTTP statuses and signals (`return a?code=1:2}`, `status?code=404`, `foo.c;sig=SIGSEGV`,
+ * `cfg?auth=none`), so they are only trusted after a path.
+ */
+const AMBIGUOUS_QUERY_NAMES = new Set(['auth', 'code', 'key', 'sig'])
 
 /**
  * Closing punctuation that belongs to the prose around a URL/path, never to a token value:
@@ -262,13 +274,43 @@ function queryParamName(raw: string): string {
  */
 const TEXT_TOKEN_SEPARATOR = /([ \t\r\n\f\v]+)/
 
-/** Whether a whitespace-delimited token is a URL (`scheme://…`) and may carry a query. */
-function isUrlToken(token: string): boolean {
-  return token.includes('://')
+/**
+ * A cheap pre-scan for the unambiguous parameter names (plus the `x-amz-`/`x-goog-` families):
+ * when none of them appears anywhere in the text and the text carries no `/`, no token can be
+ * redacted, so the token cut and the query regex are skipped entirely.
+ */
+const UNIQUE_QUERY_NAME_SCAN = /access_token|refresh_token|private_token|id_token|client_secret|access_key|api[_-]key|x-amz-|x-goog-|password|secret|token|jwt/i
+
+/**
+ * Whether a whitespace-delimited token carries a path before its query/fragment: a URL
+ * (`scheme://host/path?…`), a root- or dot-relative path (`/oauth/cb?code=…`, `./cb?key=…`),
+ * a scheme-less host (`www.h.com/cb?code=…`, `host:8080/x?token=…`) or a Markdown link
+ * destination (`[link](/cb?token=…)`).
+ *
+ * The prefix is the part before the first `?`, `#` or `;`: a token like `status?code=404` has
+ * no `/` there, so its `code=` is not a query parameter.
+ */
+function isPathLikeToken(token: string): boolean {
+  let cut = token.length
+  for (const separator of ['?', '#', ';']) {
+    const at = token.indexOf(separator)
+    if (at >= 0 && at < cut) cut = at
+  }
+  return token.slice(0, cut).includes('/')
 }
 
-function replaceSensitiveQueryParam(match: string, separator: string, name: string, value: string): string {
-  if (!SENSITIVE_QUERY_SET.has(queryParamName(name))) return match
+function replaceSensitiveQueryParam(
+  pathLike: boolean,
+  match: string,
+  separator: string,
+  name: string,
+  value: string,
+): string {
+  const key = queryParamName(name)
+  if (!SENSITIVE_QUERY_SET.has(key)) return match
+  // A generic name (`code`, `key`, `sig`, `auth`) is a query parameter only in a path-like
+  // token; elsewhere it is a word in code or a log line (`status?code=404`).
+  if (AMBIGUOUS_QUERY_NAMES.has(key) && !pathLike) return match
   const trimmed = trimTrailingValuePunctuation(value)
   // A value made only of closing punctuation (`?token=)`) names no secret: leave it.
   if (trimmed.length === 0) return match
@@ -276,27 +318,41 @@ function replaceSensitiveQueryParam(match: string, separator: string, name: stri
 }
 
 /**
- * Replace the value of every sensitive query/fragment parameter of a URL with `[redacted]`.
+ * Replace the value of every sensitive query/fragment parameter with `[redacted]`.
  *
- * Only tokens carrying a URL scheme (`scheme://…`) are scanned: the same spelling in ordinary
- * code, a log line or a TSV cell is not a URL query, and rewriting it corrupted `/export`
- * transcripts (`return a?code=1:2}`, `x=1;code=5;y=2`, `status?code=404`,
- * `foo.c;sig=SIGSEGV`, `ts=4;key=val`, `a&key=b`, `cfg?auth=none`). Generic parameter names
- * (`code`, `key`, `sig`, `auth`) are safe to redact inside a URL token, and only there.
+ * Two rules decide what is a query parameter:
+ *
+ * - **Unambiguous names** (`access_token`, `password`, `token`, `jwt`, `x-amz-*`, …) redact in
+ *   any token, so a bare `redirect_uri=/cb?access_token=SECRET` or `Location: /login#token=…`
+ *   is covered without a `scheme://` in sight.
+ * - **Generic names** (`code`, `key`, `sig`, `auth`) redact only in a path-like token — one
+ *   carrying a `/` before its `?`/`#`/`;` (see {@link isPathLikeToken}). That keeps ordinary
+ *   code and log text byte-identical (`return a?code=1:2}`, `x=1;code=5;y=2`,
+ *   `status?code=404`, `foo.c;sig=SIGSEGV`, `ts=4;key=val`, `a&key=b`, `cfg?auth=none`), which
+ *   a whole-text scan used to mangle inside `/export` transcripts.
  *
  * Linear: the text is cut on whitespace once and each token is visited once; a token without
- * `://` or `=` is skipped without a regex, and the query pattern inside a token cannot cross
- * the whitespace boundary.
+ * `=` — or, when the text has no `/`, one without an unambiguous name — is skipped without the
+ * query regex, and the query pattern inside a token cannot cross the whitespace boundary.
  */
 function redactSensitiveQueryParams(text: string): string {
-  if (!text.includes('=') || !text.includes('://')) return text
+  if (!text.includes('=')) return text
+  const hasSlash = text.includes('/')
+  if (!hasSlash && !UNIQUE_QUERY_NAME_SCAN.test(text)) return text
   return text
     .split(TEXT_TOKEN_SEPARATOR)
-    .map((token) => (
-      token.length === 0 || !isUrlToken(token) || !token.includes('=')
-        ? token
-        : token.replace(SENSITIVE_QUERY_PARAM, replaceSensitiveQueryParam)
-    ))
+    .map((token) => {
+      if (token.length === 0 || !token.includes('=')) return token
+      const pathLike = isPathLikeToken(token)
+      // A non-path token can only carry an unambiguous name: skip the query regex otherwise.
+      if (!pathLike && !UNIQUE_QUERY_NAME_SCAN.test(token)) return token
+      return token.replace(
+        SENSITIVE_QUERY_PARAM,
+        (match: string, separator: string, name: string, value: string) => (
+          replaceSensitiveQueryParam(pathLike, match, separator, name, value)
+        ),
+      )
+    })
     .join('')
 }
 

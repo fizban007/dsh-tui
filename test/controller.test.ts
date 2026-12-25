@@ -3303,7 +3303,7 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
     }
   })
 
-  it('keeps the pending rewind on disk when the tree restore fails', async () => {
+  it('clears the pending rewind when the live tree restore fails (H1)', async () => {
     const fx = fixture('dsh-tui-pending-fail-')
     try {
       // A tree this repository does not hold: the restore is attempted and fails.
@@ -3314,20 +3314,12 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
       ;(controller as unknown as { turnCount: number }).turnCount = 2
       saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: missingTree, createdAt: 1, repoRoot: fx.repo })
       writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
-      // The pre-rewind snapshot the rewind takes is of exactly this working tree.
-      const tree2 = await gitTreeSnapshot(fx.repo)
 
       const info = await controller.rewindSession(1)
       expect(info).toMatchObject({ sessionId: 'child-fail', treeRestored: false })
-      // The marker stays: a later enterSession can finish the restore it records.
-      expect(loadPendingRewind('child-fail')).toMatchObject({
-        fromSessionId: parent,
-        childSessionId: 'child-fail',
-        targetTurn: 1,
-        tree: missingTree,
-        currentTree: tree2,
-        repoRoot: fx.canonicalRepo,
-      })
+      // The live attempt settled: its failure is already on screen, so the marker must not
+      // outlive it. `pendingRewind` on disk means the process died mid-restore, nothing else.
+      expect(loadPendingRewind('child-fail')).toBeUndefined()
       // The tree is untouched and the transcript does not claim it was restored.
       expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
       const notices = noticesOf(controller)
@@ -3335,6 +3327,199 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
       expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
     } finally {
       fx.restore()
+    }
+  })
+
+  it('clears the marker after a restore-hazard refusal and keeps edits made in the child (H1)', async () => {
+    const fx = fixture('dsh-tui-pending-hazard-')
+    try {
+      // An ignored file the turn-1 tree holds: the turn-2 snapshot cannot bring its edited
+      // bytes back, so the restore refuses before touching anything (audit S18).
+      writeFileSync(join(fx.repo, '.gitignore'), 'env.local\n', 'utf8')
+      writeFileSync(join(fx.repo, 'env.local'), 'in-tree\n', 'utf8')
+      execFileSync('git', ['-C', fx.repo, 'add', '-f', '.gitignore', 'env.local'])
+      execFileSync('git', ['-C', fx.repo, 'commit', '-qm', 'add ignored env'])
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      // Turn 2 un-tracks the file (keeping it on disk) and edits it, so no snapshot holds
+      // the edited bytes.
+      execFileSync('git', ['-C', fx.repo, 'rm', '-q', '--cached', 'env.local'])
+      writeFileSync(join(fx.repo, 'env.local'), 'edited after turn 1\n', 'utf8')
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-hazard')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+
+      const info = await controller.rewindSession(1)
+      expect(info).toMatchObject({ sessionId: 'child-hazard', treeRestored: false })
+      expect(noticesOf(controller).some(text => text.includes('refusing to restore'))).toBe(true)
+      // The refusal was reported, so the marker must not be replayed on the next resume.
+      expect(loadPendingRewind('child-hazard')).toBeUndefined()
+      expect(readFileSync(join(fx.repo, 'env.local'), 'utf8')).toBe('edited after turn 1\n')
+
+      // Work done in the child afterwards is never clobbered by a resumed recovery.
+      writeFileSync(join(fx.repo, 'a.txt'), 'CHILD WORK\n', 'utf8')
+      const resumed = bridge(fx.repo, twoTurnLog, 'child-unused')
+      const next = new SessionController(resumed.connection)
+      await next.resumeSession('child-hazard')
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('CHILD WORK\n')
+      expect(readFileSync(join(fx.repo, 'env.local'), 'utf8')).toBe('edited after turn 1\n')
+      const nextNotices = noticesOf(next)
+      expect(nextNotices.some(text => text.startsWith('rewind recovery'))).toBe(false)
+      expect(nextNotices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('leaves a working tree edited after a crashed rewind alone and warns (H1)', async () => {
+    const fx = fixture('dsh-tui-pending-diverge-')
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      const stagedTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'parent-diverge', turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      expect(savePendingRewind('child-diverge', {
+        fromSessionId: 'parent-diverge',
+        childSessionId: 'child-diverge',
+        targetTurn: 1,
+        tree: tree1,
+        currentTree: stagedTree,
+        repoRoot: fx.canonicalRepo,
+        createdAt: Date.now(),
+      }).ok).toBe(true)
+      // The user edited the tree after the crash: an automatic restore would destroy it.
+      writeFileSync(join(fx.repo, 'a.txt'), 'edited after crash\n', 'utf8')
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('child-diverge')
+
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('edited after crash\n')
+      const notices = noticesOf(controller)
+      expect(notices.some(text => text.startsWith('rewind recovery skipped: the working tree changed'))).toBe(true)
+      expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+      // The marker is kept: the rewind never ran, so an explicit `/rewind` can still take it.
+      expect(loadPendingRewind('child-diverge')).toMatchObject({ tree: tree1, currentTree: stagedTree })
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('clears a staged marker quietly when the tree already holds the target (H1)', async () => {
+    const fx = fixture('dsh-tui-pending-done-')
+    const realRestore = checkpointState.restoreGitTree
+    const restoreCalls: string[] = []
+    const spy = vi.spyOn(checkpointState, 'restoreGitTree').mockImplementation(
+      async (cwd: string, tree: string, options?: any) => {
+        restoreCalls.push(tree)
+        return await realRestore(cwd, tree, options)
+      },
+    )
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      const stagedTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'parent-done', turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      expect(savePendingRewind('child-done', {
+        fromSessionId: 'parent-done',
+        childSessionId: 'child-done',
+        targetTurn: 1,
+        tree: tree1,
+        currentTree: stagedTree,
+        repoRoot: fx.canonicalRepo,
+        createdAt: Date.now(),
+      }).ok).toBe(true)
+      // The restore had already run before the crash: the tree is back at turn 1.
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('child-done')
+
+      // Nothing was checked out, the marker is gone and the recovery stayed quiet.
+      expect(restoreCalls).toEqual([])
+      expect(loadPendingRewind('child-done')).toBeUndefined()
+      expect(noticesOf(controller).some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+      // The bookkeeping the crash also skipped was filled in, so `/rewind 0` can undo it.
+      const carried = loadCheckpoints('child-done')
+      expect(carried.find(entry => entry.turn === 1)?.tree).toBe(tree1)
+      expect(carried.find(entry => entry.turn === 1)?.rewind?.tree).toBe(stagedTree)
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  })
+
+  it('does not auto-restore a staged rewind older than the recovery window (H1)', async () => {
+    const fx = fixture('dsh-tui-pending-expired-')
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      const stagedTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      const stage = (createdAt: number): void => {
+        expect(savePendingRewind('child-old', {
+          fromSessionId: 'parent-old',
+          childSessionId: 'child-old',
+          targetTurn: 1,
+          tree: tree1,
+          currentTree: stagedTree,
+          repoRoot: fx.canonicalRepo,
+          createdAt,
+        }).ok).toBe(true)
+      }
+      const twoDays = 2 * 24 * 60 * 60 * 1000
+
+      // Two days old with the tree exactly as staged: the marker is stale evidence rather
+      // than a pending crash, so nothing is restored and the marker is cleared with a warning.
+      stage(Date.now() - twoDays)
+      const first = new SessionController(bridge(fx.repo, twoTurnLog, 'child-unused').connection)
+      await first.resumeSession('child-old')
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('three\n')
+      expect(loadPendingRewind('child-old')).toBeUndefined()
+      const firstNotices = noticesOf(first)
+      expect(firstNotices.some(text => text.startsWith('rewind recovery skipped: the staged rewind to turn 1 is older than'))).toBe(true)
+      expect(firstNotices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+
+      // The window is a field, so a caller that needs a longer one still restores the marker.
+      stage(Date.now() - twoDays)
+      const second = new SessionController(bridge(fx.repo, twoTurnLog, 'child-unused').connection)
+      ;(second as unknown as { pendingRewindMaxAgeMs: number }).pendingRewindMaxAgeMs = 7 * 24 * 60 * 60 * 1000
+      await second.resumeSession('child-old')
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(loadPendingRewind('child-old')).toBeUndefined()
+      expect(noticesOf(second)).toContain('Completed interrupted rewind to turn 1')
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('refuses a checkpoint whose recorded seq is not a valid event position (H1/L9)', async () => {
+    for (const [label, seq] of [['negative', -1], ['unsafe', 2 ** 53]] as const) {
+      const fx = fixture(`dsh-tui-unreplayable-${label}-seq-`)
+      try {
+        const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+        const { connection, calls } = bridge(fx.repo, twoTurnLog, 'child-badseq')
+        const controller = new SessionController(connection)
+        const parent = controller.getSnapshot().sessionId
+        ;(controller as unknown as { turnCount: number }).turnCount = 2
+        saveCheckpoint({ sessionId: parent, turn: 1, seq, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+        writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+        await expect(controller.rewindSession(1)).rejects.toThrow(/CHECKPOINT_UNREPLAYABLE.*not a valid event position/)
+        // Refused before anything moves: no fork, no staged marker, the tree untouched.
+        expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+        expect(loadPendingRewind('child-badseq')).toBeUndefined()
+        expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+        expect(controller.getSnapshot().sessionId).toBe(parent)
+      } finally {
+        fx.restore()
+      }
     }
   })
 
@@ -3357,7 +3542,8 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
         tree: tree1,
         currentTree: tree2,
         repoRoot: fx.canonicalRepo,
-        createdAt: 5,
+        // Freshly staged: a marker inside the 24h recovery window.
+        createdAt: Date.now(),
       }).ok).toBe(true)
 
       const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')
@@ -3400,7 +3586,8 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
         tree: 'c'.repeat(40),
         currentTree,
         repoRoot: otherCanonical,
-        createdAt: 5,
+        // Freshly staged: a marker inside the 24h recovery window.
+        createdAt: Date.now(),
       }).ok).toBe(true)
 
       const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')

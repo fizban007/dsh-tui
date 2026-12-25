@@ -32,6 +32,7 @@ import {
   snapshotWorkingTree,
   verifyCheckpointRepoRoot,
   type CheckpointResult,
+  type PendingRewindRecord,
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
@@ -64,6 +65,15 @@ const REPLAY_PAGE_SIZE = 5_000
  * of the log must not hang startup. Reaching it is noted as truncated replay.
  */
 const REPLAY_MAX_PAGES = 200
+/**
+ * How long a staged `/rewind` marker may sit on disk before recovery stops trusting it.
+ *
+ * A marker older than this is no longer evidence that the process died mid-restore: the
+ * state directory may have been copied, restored from a backup, or simply left alone for
+ * days, and auto-restoring then would revert a working tree nobody asked to move. Recovery
+ * refuses the auto-restore and clears the marker instead of overwriting anything.
+ */
+export const PENDING_REWIND_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 /**
  * One session-log event with the absolute index it occupies in the merged log, so a
@@ -223,6 +233,12 @@ export class SessionController {
   private readonly listeners = new Set<() => void>()
   private nextId = 1
   private closing = false
+  /**
+   * How old a staged `/rewind` marker may be before recovery refuses to auto-restore it
+   * ({@link PENDING_REWIND_MAX_AGE_MS}). A field rather than a constant so a caller — a
+   * test, or a future profile knob — can tighten or widen the window without a fake clock.
+   */
+  private pendingRewindMaxAgeMs = PENDING_REWIND_MAX_AGE_MS
   /**
    * The outcome of the last `turn/end` in this session (`completed`, `interrupted`, `error`…).
    * Only a completed turn lets the queued follow-up prompts drain automatically; a failed or
@@ -1491,8 +1507,8 @@ export class SessionController {
     // fork and the checkout otherwise leaves a child whose conversation is rewound while
     // the working tree still holds the later turns, with nothing recording what was
     // owed: the marker (`pendingRewind`) is what a later `enterSession` reads to finish
-    // the restore. It is cleared only once `restoreGitTree` reports success, so a failed
-    // restore keeps that next attempt possible.
+    // the restore. It is cleared once the restore settles in either direction, so the
+    // marker means "crashed mid-restore" and never "watched a restore fail".
     let pendingStaged = false
     if (restoreTree && checkpoint !== undefined && snapshotTree !== undefined) {
       const staged = savePendingRewind(childId, {
@@ -1525,11 +1541,17 @@ export class SessionController {
           ...(checkpoint.infoExclude === undefined ? {} : { targetInfoExclude: checkpoint.infoExclude }),
         })
       : undefined
-    if (restored !== undefined && restored.ok && pendingStaged) {
+    // The live attempt has settled, so the marker must not outlive it: a restore that
+    // succeeded is done, and one that failed or was refused has already been reported
+    // (the error notice below) and answered the question the marker exists to ask. A
+    // marker still on disk means the process died between the fork and this checkout —
+    // nothing else — so a later resume never re-runs a restore the user already watched
+    // fail, and never reverts edits made after it.
+    if (restored !== undefined && pendingStaged) {
       const cleared = clearPendingRewind(childId)
       if (!cleared.ok) {
         this.addNotice(
-          `rewind: the completed restore was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
+          `rewind: the restore outcome was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
           'warn',
         )
       }
@@ -1756,17 +1778,29 @@ export class SessionController {
    * Where a rewind's `session/fork` must cut the log — the checkpoint's own `seq`, or the
    * target turn's `turn/end` boundary — or a `CHECKPOINT_UNREPLAYABLE` refusal.
    *
-   * Two conditions make a checkpoint unreplayable: its `seq` names a position past the
-   * end of the session log (the log was truncated or rewritten, so the recorded boundary
-   * names nothing), and a compaction boundary sits after the target (the model's history
-   * was summarized there, so the turns before it are no longer the surface a fork would
-   * replay). Both refuse before the tree is snapshotted or `session/fork` is called.
+   * A checkpoint is unreplayable in three cases: its `seq` is not a valid event position
+   * (negative, fractional, or outside the safe-integer range), its `seq` names a position
+   * past the end of the session log (the log was truncated or rewritten, so the recorded
+   * boundary names nothing), or a compaction boundary sits after the target (the model's
+   * history was summarized there, so the turns before it are no longer the surface a fork
+   * would replay). All three refuse before the tree is snapshotted or `session/fork` is
+   * called.
    */
   private async resolveRewindBoundary(target: number, checkpoint: TurnCheckpoint | undefined): Promise<number> {
     const log = await this.readSessionLog()
     let at: number | undefined
-    if (checkpoint !== undefined && typeof checkpoint.seq === 'number' && Number.isFinite(checkpoint.seq)) {
-      at = Math.trunc(checkpoint.seq)
+    if (checkpoint !== undefined && typeof checkpoint.seq === 'number') {
+      const seq = checkpoint.seq
+      // A recorded `seq` is an event position in the session log: a negative, fractional,
+      // NaN or out-of-safe-range value names no event a fork can cut at, so it is refused
+      // here — before the tree is snapshotted or `session/fork` is called — rather than
+      // rejected (or truncated) by the bridge.
+      if (!Number.isSafeInteger(seq) || seq < 0) {
+        throw new Error(
+          `CHECKPOINT_UNREPLAYABLE: the checkpoint for turn ${target} records session seq ${String(seq)}, which is not a valid event position — the checkpoint cannot be replayed`,
+        )
+      }
+      at = seq
       // An empty log contradicts nothing: a bridge that answers with no events at all
       // leaves the recorded boundary as the only evidence of where the turn ended, and
       // the fork itself reports a boundary the log no longer has. The bounds check is
@@ -1796,22 +1830,74 @@ export class SessionController {
   }
 
   /**
-   * Finish a `/rewind` that was staged on `sessionId`'s store but never completed — the
-   * process died between `session/fork` and the working-tree checkout, or a restore
-   * failed and left the marker for a later attempt.
+   * Finish — or refuse to finish — a `/rewind` that was staged on `sessionId`'s store but
+   * never completed: the process died between `session/fork` and the working-tree checkout.
    *
-   * The marker names both trees, so the restore is exactly the one the rewind would have
-   * run. The marker is cleared only once that restore succeeded; a wrong work tree or a
-   * failed restore keeps it (and says so) rather than claiming the tree was put back.
+   * The marker names both trees, so recovery first snapshots the live working tree and
+   * then decides, without guessing:
+   * - the live tree already equals the marker's `tree`: the rewind finished before the
+   *   crash, so the marker is cleared quietly and nothing is checked out;
+   * - the live tree equals the marker's `currentTree`: nothing moved since staging, so the
+   *   restore the rewind owed is completed and the marker cleared;
+   * - the live tree matches neither: files changed after the crash, so the working tree is
+   *   left exactly as it is and the marker kept, with a warning naming the skipped rewind.
+   *
+   * A marker older than {@link PENDING_REWIND_MAX_AGE_MS} is stale evidence rather than a
+   * pending crash — the state directory may have been copied or left alone for days — so
+   * it is cleared with a warning instead of reverting a repository nobody asked to move.
+   * A failed snapshot or restore keeps the marker so a later resume can try again.
    */
   private async recoverPendingRewind(sessionId: string, cwd: string): Promise<void> {
     const pending = loadPendingRewind(sessionId)
     if (pending === undefined) return
+    const turn = pending.targetTurn
+    const maxAgeMs = this.pendingRewindMaxAgeMs
+    const ageMs = Date.now() - pending.createdAt
+    if (!Number.isFinite(ageMs) || Math.abs(ageMs) > maxAgeMs) {
+      const hours = Math.max(1, Math.round(maxAgeMs / 3_600_000))
+      this.addNotice(
+        `rewind recovery skipped: the staged rewind to turn ${turn} is older than the ${hours}h recovery window — the working tree was not restored; run /rewind explicitly if you still want turn ${turn}`,
+        'warn',
+      )
+      this.clearRecoveredPendingRewind(sessionId)
+      return
+    }
     const verdict = await verifyCheckpointRepoRoot(cwd, pending.repoRoot)
     if (!verdict.ok) {
       this.addNotice(
-        `rewind recovery failed: ${verdict.error ?? 'the staged rewind names no work tree'} — turn ${pending.targetTurn} was not restored`,
+        `rewind recovery failed: ${verdict.error ?? 'the staged rewind names no work tree'} — turn ${turn} was not restored`,
         'err',
+      )
+      return
+    }
+    // The live tree is the evidence: the marker records what the working tree held when
+    // the rewind was staged (`currentTree`) and where it was going (`tree`), so only a tree
+    // still matching one of those two is safe to move. The snapshot runs neutralised like
+    // every other checkpoint read, so a repository config cannot run code here either.
+    const live = await snapshotWorkingTree(cwd)
+    if (!live.ok || live.tree === undefined) {
+      this.addNotice(
+        `rewind recovery failed: could not snapshot the working tree (${live.error ?? 'unknown error'}) — turn ${turn} was not restored`,
+        'err',
+      )
+      return
+    }
+    const liveTree = live.tree.toLowerCase()
+    if (liveTree === pending.tree.toLowerCase()) {
+      // The restore the crash interrupted had already finished: nothing is checked out and
+      // nothing is overwritten. Only the bookkeeping the crash can also have skipped is
+      // filled in (the carried-over checkpoints and the undo point), then the marker goes.
+      this.recordRecoveredRewind(sessionId, pending)
+      this.clearRecoveredPendingRewind(sessionId)
+      return
+    }
+    if (liveTree !== pending.currentTree.toLowerCase()) {
+      // Files changed after the crash: a restore from `currentTree` would overwrite them,
+      // so the working tree is left exactly as it is. The marker stays — the rewind never
+      // ran — and the warning names the explicit `/rewind` that still can.
+      this.addNotice(
+        `rewind recovery skipped: the working tree changed since the interrupted rewind to turn ${turn} was staged — the working tree was not restored; run /rewind explicitly if you still want turn ${turn}`,
+        'warn',
       )
       return
     }
@@ -1822,15 +1908,23 @@ export class SessionController {
     })
     if (!restored.ok) {
       this.addNotice(
-        `rewind recovery failed: ${restored.error ?? 'the working tree was not restored'} — turn ${pending.targetTurn} was not restored`,
+        `rewind recovery failed: ${restored.error ?? 'the working tree was not restored'} — turn ${turn} was not restored`,
         'err',
       )
       return
     }
-    // The marker is what the crash left behind, so the checkpoints the rewind owed and
-    // the pre-rewind state may never have been written. Record whichever is missing: the
-    // parent's entry at the target turn is what `/rewind` then has to work from, and the
-    // pre-rewind tree is what `/rewind 0` in this session undoes.
+    this.recordRecoveredRewind(sessionId, pending)
+    this.clearRecoveredPendingRewind(sessionId)
+    this.addNotice(`Completed interrupted rewind to turn ${turn}`, 'dim')
+  }
+
+  /**
+   * The checkpoints a crashed rewind still owed: the parent's entries at or before the
+   * target turn, and the pre-rewind tree as this session's undo point. Each is written only
+   * when missing, so a recovery that runs after the rewind got further never overwrites
+   * newer state.
+   */
+  private recordRecoveredRewind(sessionId: string, pending: PendingRewindRecord): void {
     const have = new Set(loadCheckpoints(sessionId).map(entry => entry.turn))
     if (!have.has(pending.targetTurn)) {
       for (const entry of loadCheckpoints(pending.fromSessionId)) {
@@ -1843,14 +1937,17 @@ export class SessionController {
     if (target?.rewind === undefined) {
       saveRewindState(sessionId, pending.targetTurn, pending.currentTree, undefined, undefined, pending.repoRoot, pending.infoExclude)
     }
+  }
+
+  /** Clear a recovery marker whose outcome is known, warning when the clear itself fails. */
+  private clearRecoveredPendingRewind(sessionId: string): void {
     const cleared = clearPendingRewind(sessionId)
     if (!cleared.ok) {
       this.addNotice(
-        `rewind: the completed restore was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
+        `rewind: the recovery outcome was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may act on the marker again`,
         'warn',
       )
     }
-    this.addNotice(`Completed interrupted rewind to turn ${pending.targetTurn}`, 'dim')
   }
 
   async listPresets(): Promise<PresetList> {

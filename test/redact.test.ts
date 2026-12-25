@@ -283,6 +283,75 @@ describe('diagnostic redaction', () => {
     expect(performance.now() - started).toBeLessThan(50)
   })
 
+  it('redacts relative-path and host:port URL queries without touching code (v0.4.5 L12)', () => {
+    // The scheme-only rule (`scheme://…`) left every relative URL unredacted: an HTTP request
+    // line, a `Location:` header, a redirect target and a Markdown link all carry a path in
+    // front of the query without a scheme. Unambiguous names redact in any token; generic
+    // names (`code`, `key`, `sig`, `auth`) need a path before the `?`/`#` to count.
+    const forms: Array<[string, string]> = [
+      ['GET /oauth/cb?code=SECRET HTTP/1.1', 'GET /oauth/cb?code=[redacted] HTTP/1.1'],
+      ['redirect_uri=/cb?access_token=SECRET', 'redirect_uri=/cb?access_token=[redacted]'],
+      ['Location: /login#access_token=SECRET', 'Location: /login#access_token=[redacted]'],
+      ['www.h.com/cb?code=SECRET', 'www.h.com/cb?code=[redacted]'],
+      ['host:8080/x?token=SECRET', 'host:8080/x?token=[redacted]'],
+      // The Markdown link's closing `)` belongs to the prose and survives the redaction.
+      ['[link](/cb?token=SECRET)', '[link](/cb?token=[redacted])'],
+      ['./cb?key=SECRET', './cb?key=[redacted]'],
+      ['/x?jwt=SECRET', '/x?jwt=[redacted]'],
+      ['cfg?jwt=SECRET', 'cfg?jwt=[redacted]'],
+      ['GET /cb?sig=SECRET&auth=OTHER HTTP/1.1', 'GET /cb?sig=[redacted]&auth=[redacted] HTTP/1.1'],
+    ]
+    for (const [form, expected] of forms) {
+      expect(redactUrlCredentials(form), form).toBe(expected)
+      expect(redactSecrets(form, []), form).toBe(expected)
+      // Redacting twice is a no-op: `[redacted]` never matches again.
+      expect(redactUrlCredentials(expected), form).toBe(expected)
+    }
+
+    // Ordinary code and log text stays byte-identical: no path before the `?`/`#`/`;`, so a
+    // generic name there is a word rather than a query parameter.
+    for (const code of [
+      'return a?code=1:2}',
+      'x=1;code=5;y=2',
+      'status?code=404',
+      'foo.c;sig=SIGSEGV',
+      'ts=4;key=val',
+      'a&key=b',
+      'cfg?auth=none',
+      // A bare parameter with no token character before its separator is still not a query.
+      '?token=abc',
+      'what ?key=value and ?token=abc',
+      'is &token=abc preceded by prose?',
+    ]) {
+      expect(redactUrlCredentials(code), code).toBe(code)
+      expect(redactSecrets(code, []), code).toBe(code)
+    }
+
+    // A relative URL and a code fragment on the same line are handled independently.
+    expect(redactUrlCredentials('GET /oauth/cb?code=SECRET then return a?code=1:2}'))
+      .toBe('GET /oauth/cb?code=[redacted] then return a?code=1:2}')
+    expect(redactSecrets('status?code=404 and host:8080/x?token=SECRET', []))
+      .toBe('status?code=404 and host:8080/x?token=[redacted]')
+  })
+
+  it('keeps the path-scoped query scan linear on 200k characters (v0.4.5 L12)', () => {
+    const relative = 'GET /oauth/cb?code=SECRET host:8080/x?token=SECRET '.repeat(4_000)
+    const slashRun = `${'/'.repeat(200_000)}`
+    const oneBigValue = `/x?key=${'a'.repeat(200_000)}`
+    const manySeparators = `/x?${'a=&'.repeat(70_000)}`
+    expect(relative.length).toBeGreaterThanOrEqual(200_000)
+    expect(slashRun.length).toBeGreaterThanOrEqual(200_000)
+    expect(oneBigValue.length).toBeGreaterThanOrEqual(200_000)
+    expect(manySeparators.length).toBeGreaterThanOrEqual(200_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(relative))
+      .toBe(relative.replaceAll('code=SECRET', 'code=[redacted]').replaceAll('token=SECRET', 'token=[redacted]'))
+    expect(redactUrlCredentials(slashRun)).toBe(slashRun)
+    expect(redactUrlCredentials(oneBigValue)).toBe('/x?key=[redacted]')
+    expect(redactUrlCredentials(manySeparators)).toBe(manySeparators)
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('detects and redacts horizontal/unicode whitespace inside user:pass@ userinfo (Round 3 follow-up)', () => {
     // WHATWG `new URL` strips tabs and a terminal cannot show NBSP/U+2028/U+3000/BOM either, so
     // a userinfo carrying a `:` password separator and split by them is still a credential —

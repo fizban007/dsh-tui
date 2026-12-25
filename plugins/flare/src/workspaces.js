@@ -495,6 +495,9 @@ function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
           delete env[key];
         }
       }
+      // A `refs/replace/*` ref rewrites object lookups, so a replace ref on a tree or blob
+      // would answer about a different object than the one named here.
+      env.GIT_NO_REPLACE_OBJECTS = '1';
       child = spawn('git', [
         '-c', 'core.excludesFile=/dev/null',
         // `check-ignore` reads the index, and reading the index runs `core.fsmonitor`,

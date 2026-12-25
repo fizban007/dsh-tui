@@ -1,6 +1,7 @@
 /** Flare Code trunk system prompt and repository AGENTS.md composition. */
 import { spawnSync } from 'node:child_process';
 import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const FLARE_INTRO = 'You are Flare Code, a decisive coding agent and confident coordinator who delegates repository work to autonomous specialists.';
@@ -91,9 +92,25 @@ export const PROGRESS_UPDATES = `Progress updates:
 - Keep updates factual and concise in the user's language—no internal deliberation, no narrating a single call, no invented progress, no repeating an update when nothing has changed; finish with the result rather than a promise to keep working.
 - Put each update in the same response as the next dispatch; a reply without a tool call ends your turn.`;
 
+/**
+ * The longest prefix of `bytes` that fits `cap` bytes and ends on a UTF-8 code-point
+ * boundary. A buffer that already stops mid-sequence (a bounded blob read cut at the budget)
+ * loses its incomplete trailing code point too.
+ */
 function truncateUtf8(bytes, cap) {
-  if (bytes.length <= cap) return bytes.subarray(0, bytes.length);
-  let end = cap;
+  let end = Math.min(bytes.length, Math.max(0, cap));
+  if (end === bytes.length) {
+    // Find the lead byte of the final code point and drop it when its continuation bytes
+    // are missing.
+    let start = end - 1;
+    while (start >= 0 && (bytes[start] & 0xc0) === 0x80) start -= 1;
+    if (start >= 0) {
+      const lead = bytes[start];
+      const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+      if (end - start < expected) end = start;
+    }
+    return bytes.subarray(0, end);
+  }
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
   return bytes.subarray(0, end);
 }
@@ -184,6 +201,11 @@ const NEUTRAL_GIT_FLAGS = [
   '-c', 'core.excludesFile=/dev/null',
 ];
 
+/** How long one read-only git command may run before it is abandoned. */
+const NEUTRAL_GIT_TIMEOUT_MS = 5_000;
+/** Default stdout cap for a git call that streams its whole result into memory. */
+const NEUTRAL_GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
 function neutralGitEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -191,15 +213,23 @@ function neutralGitEnv() {
   }
   env.GIT_NO_LAZY_FETCH = '1';
   env.GIT_TERMINAL_PROMPT = '0';
+  // `git replace` rewrites object lookups through `refs/replace/*`: a replace ref on a
+  // tree OID would hand back a different `AGENTS.md` than the tree names. Reading the
+  // authentic object is the whole point of reading a historical tree.
+  env.GIT_NO_REPLACE_OBJECTS = '1';
   return env;
 }
 
-/** Run one neutralised read-only git command in `repoRoot`; undefined when git cannot run. */
-function neutralGit(repoRoot, args) {
+/**
+ * Run one neutralised read-only git command in `repoRoot`; undefined when git cannot run
+ * (missing binary, timeout, or a stdout buffer larger than `maxBuffer`).
+ */
+function neutralGit(repoRoot, args, options = {}) {
   const result = spawnSync('git', ['-C', repoRoot, ...NEUTRAL_GIT_FLAGS, ...args], {
     env: neutralGitEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: options.maxBuffer ?? NEUTRAL_GIT_MAX_BUFFER,
+    timeout: NEUTRAL_GIT_TIMEOUT_MS,
   });
   if (result.error !== undefined && result.error !== null) return undefined;
   return result;
@@ -234,32 +264,104 @@ function agentsMdIsBlobInGitTree(repoRoot, targetGitTreeOid, prefix) {
   const gitPath = `${prefix}${AGENTS_MD_NAME}`;
   // `--full-tree` keeps the pathspec repository-relative: `repoRoot` may be a subdirectory
   // of the work tree, where a bare `ls-tree` would resolve `pkg/AGENTS.md` to
-  // `pkg/pkg/AGENTS.md` and report the document absent.
-  const result = neutralGit(repoRoot, ['ls-tree', '--full-tree', targetGitTreeOid, '--', gitPath]);
+  // `pkg/pkg/AGENTS.md` and report the document absent. `--literal-pathspecs` (a git-wide
+  // option, so it precedes the subcommand) makes a directory whose name carries glob
+  // characters match literally, `-c core.quotePath=false` stops git C-quoting non-ASCII
+  // paths, and `-z` terminates entries with NUL so the raw path compares byte for byte.
+  const result = neutralGit(repoRoot, [
+    '-c', 'core.quotePath=false',
+    '--literal-pathspecs',
+    'ls-tree', '-z', '--full-tree', targetGitTreeOid, '--', gitPath,
+  ]);
   if (result === undefined || result.status !== 0) return false;
-  const text = Buffer.isBuffer(result.stdout) ? result.stdout.toString('utf8') : String(result.stdout ?? '');
-  for (const line of text.split('\n')) {
-    if (line.length === 0) continue;
+  const raw = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout ?? ''), 'utf8');
+  for (const entry of raw.toString('utf8').split('\0')) {
+    if (entry.length === 0) continue;
     // `<mode> SP <type> SP <object> TAB <path>`
-    const tab = line.indexOf('\t');
+    const tab = entry.indexOf('\t');
     if (tab < 0) continue;
-    if (line.slice(tab + 1) !== gitPath) continue;
-    const [mode, type] = line.slice(0, tab).trim().split(/\s+/);
+    if (entry.slice(tab + 1) !== gitPath) continue;
+    const [mode, type] = entry.slice(0, tab).trim().split(/\s+/);
     if (type === 'blob' && AGENTS_MD_BLOB_MODES.has(mode ?? '')) return true;
   }
   return false;
 }
 
-/** The raw bytes of `AGENTS.md` in `targetGitTreeOid` at `prefix`, or undefined when absent. */
-function readAgentsFromGitTree(repoRoot, targetGitTreeOid, prefix) {
+/**
+ * The size `git cat-file -s` reports for one object, in bytes; undefined when git cannot
+ * answer (absent object, timeout, unparseable output).
+ */
+function gitBlobSize(repoRoot, spec) {
+  const result = neutralGit(repoRoot, ['cat-file', '-s', spec]);
+  if (result === undefined || result.status !== 0) return undefined;
+  const parsed = Number.parseInt(String(result.stdout ?? '').trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/**
+ * Read at most `maxBytes` bytes of one git blob, without ever buffering a huge blob in
+ * memory: a blob that fits the budget is read whole, a larger one is streamed by git into
+ * a private temp file and only its leading bytes are read back.
+ *
+ * @returns {{ bytes: Buffer, truncated: boolean } | undefined}
+ */
+function readGitBlobPrefix(repoRoot, spec, maxBytes) {
+  const size = gitBlobSize(repoRoot, spec);
+  if (size !== undefined && size <= maxBytes) {
+    const result = neutralGit(repoRoot, ['show', spec], { maxBuffer: size + 4_096 });
+    if (result === undefined || result.status !== 0) return undefined;
+    const bytes = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout ?? ''), 'utf8');
+    return { bytes: bytes.subarray(0, Math.min(bytes.length, maxBytes)), truncated: bytes.length > maxBytes };
+  }
+  // Larger than the budget (or of unknown size): let git write the blob to a private temp
+  // file and read only its head, so a 70 MiB `AGENTS.md` cannot exhaust the spawn buffer
+  // and read as "no document".
+  let dir;
+  let fd;
+  try {
+    dir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'flare-agents-md-'));
+    const file = path.join(dir, 'blob');
+    fd = fsSync.openSync(file, 'w', 0o600);
+    const result = spawnSync('git', ['-C', repoRoot, ...NEUTRAL_GIT_FLAGS, 'show', spec], {
+      env: neutralGitEnv(),
+      stdio: ['ignore', fd, 'pipe'],
+      timeout: NEUTRAL_GIT_TIMEOUT_MS,
+    });
+    if (result.error !== undefined && result.error !== null) return undefined;
+    if (result.status !== 0) return undefined;
+    const total = fsSync.statSync(file).size;
+    const want = Math.min(total, maxBytes);
+    const buffer = Buffer.alloc(want);
+    const readFd = fsSync.openSync(file, 'r');
+    try {
+      const read = fsSync.readSync(readFd, buffer, 0, want, 0);
+      return { bytes: buffer.subarray(0, read), truncated: total > read };
+    } finally {
+      fsSync.closeSync(readFd);
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { fsSync.closeSync(fd); } catch { /* already closed */ }
+    }
+    if (dir !== undefined) {
+      try { fsSync.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
+/**
+ * The leading bytes of `AGENTS.md` in `targetGitTreeOid` at `prefix` (at most `maxBytes`),
+ * or undefined when the tree has no regular-file `AGENTS.md`.
+ */
+function readAgentsFromGitTree(repoRoot, targetGitTreeOid, prefix, maxBytes) {
   // A directory or symlink at that path is not the document: classify the entry before
   // reading it, so `show` only ever returns a real file's bytes.
   if (!agentsMdIsBlobInGitTree(repoRoot, targetGitTreeOid, prefix)) return undefined;
   // `show <tree>:<path>` reads the historical blob: an absent file is a non-zero status,
   // never a fall back to the working tree's copy.
-  const result = neutralGit(repoRoot, ['show', `${targetGitTreeOid}:${prefix}${AGENTS_MD_NAME}`]);
-  if (result === undefined || result.status !== 0) return undefined;
-  return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout ?? '');
+  return readGitBlobPrefix(repoRoot, `${targetGitTreeOid}:${prefix}${AGENTS_MD_NAME}`, maxBytes);
 }
 
 /**
@@ -273,6 +375,12 @@ function readAgentsFromGitTree(repoRoot, targetGitTreeOid, prefix) {
  * to {@link MAX_ANCESTOR_DEPTH} of them, within the same {@link AGENTS_MD_TOTAL_BYTE_CAP}
  * byte budget. The returned order and shape match {@link discoverAgentsDocs}: outermost
  * ancestor first, the repository's own document last.
+ *
+ * The trunk prompt itself ({@link composeSystemPrompt}, driven from `plugins/flare/agent.js`)
+ * reads the live disk because a DSH session carries no tree OID: `/rewind` runs
+ * `restoreGitTree` to completion before the child session is entered, so the disk the trunk
+ * prompt reads is already the target tree. This reader is the seam for a host that can name
+ * the target tree before the restore lands.
  *
  * @param {string} repoRoot work tree whose `AGENTS.md` is read from the tree.
  * @param {string} targetGitTreeOid hex tree OID (40–64 hex characters).
@@ -295,10 +403,12 @@ export function discoverAgentsDocsForGitTree(repoRoot, targetGitTreeOid, options
     // The repository's own AGENTS.md: from the git tree, never from the working tree.
     const prefix = gitRepoPrefix(root);
     if (prefix !== undefined && remaining > 0) {
-      const bytes = readAgentsFromGitTree(root, targetGitTreeOid, prefix);
-      if (bytes !== undefined) {
-        const kept = truncateUtf8(bytes, remaining);
-        const truncated = kept.length < bytes.length;
+      // Only the budget's leading bytes are read: a multi-megabyte document is cut at the
+      // budget with the standard truncation notice instead of failing the read outright.
+      const read = readAgentsFromGitTree(root, targetGitTreeOid, prefix, remaining);
+      if (read !== undefined) {
+        const kept = truncateUtf8(read.bytes, remaining);
+        const truncated = read.truncated || kept.length < read.bytes.length;
         remaining -= kept.length;
         docs.push({
           path: path.join(root, AGENTS_MD_NAME),

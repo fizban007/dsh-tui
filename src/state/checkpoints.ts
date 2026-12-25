@@ -41,10 +41,11 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
  * `GIT_CONFIG_VALUE_<n>` (not `-c`, because `-c` splits at the first `=` and a driver
  * named `a=b` would escape it), and whose environment drops `GIT_CONFIG*`,
  * `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_EXTERNAL_DIFF` and sets
- * `GIT_NO_LAZY_FETCH=1` / `GIT_TERMINAL_PROMPT=0` (so a partial clone cannot fetch, and
- * run its promisor remote's `uploadpack`, during a restore) — so a repository config or
- * `.gitattributes` the agent wrote cannot run a hook or filter on every snapshot with no
- * approval.
+ * `GIT_NO_LAZY_FETCH=1` / `GIT_TERMINAL_PROMPT=0` / `GIT_NO_REPLACE_OBJECTS=1` (so a
+ * partial clone cannot fetch, and run its promisor remote's `uploadpack`, during a
+ * restore, and a `refs/replace/*` graft the agent wrote cannot swap the tree being
+ * restored for a different one) — so a repository config or `.gitattributes` the agent
+ * wrote cannot run a hook or filter on every snapshot with no approval.
  *
  * The store is a JSON file per session, written **atomically** as a versioned envelope
  * (`{ "version": 2, "entries": [...] }`; a bare array from an older build still reads and
@@ -60,12 +61,16 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
  * kept rather than overwritten; a store written by a newer build is left untouched and
  * every writer refuses instead.
  *
- * A `/rewind` that is still owed a working-tree restore rides in that same envelope as an
- * optional `pendingRewind` marker: staged after the fork and before the restore, cleared
- * only once the restore succeeds, and preserved by every other writer. A rewind cut short
- * by a crash therefore leaves the marker on disk for the next session that opens the child
- * to finish the restore — or to say that it was not finished, rather than pretending the
- * tree came back.
+ * A `/rewind` that is still owed a working-tree restore is recorded in its own `0600`
+ * sidecar (`<session>.pending-rewind.json`, written atomically under the same store lock):
+ * staged after the fork and before the restore, cleared once the rewind is done with it. A
+ * rewind cut short by a crash therefore leaves the marker on disk for the next session
+ * that opens the child to finish the restore — or to say that it was not finished, rather
+ * than pretending the tree came back. The sidecar is separate from the checkpoint store on
+ * purpose: a build that predates the marker writes `{ "version": 2, "entries": [...] }`
+ * over `<session>.json` without knowing the field exists, and an inline marker would be
+ * dropped by that ordinary save. A marker written inside the store envelope by an earlier
+ * build still reads, and every store writer carries it through.
  *
  * Two reasons a turn has *no* checkpoint are not checkpoints, so they live in a
  * sidecar beside the store (`<session>.meta.json`, written under the same lock and
@@ -296,6 +301,60 @@ function parsePendingRewind(parsed: unknown): PendingRewindRecord | undefined {
     repoRoot,
     ...(typeof infoExclude === 'string' && infoExclude.length > 0 ? { infoExclude } : {}),
     createdAt,
+  }
+}
+
+/** Version of the `pendingRewind` sidecar envelope; a newer one reads as no marker. */
+const PENDING_REWIND_SIDECAR_VERSION = 1
+
+/**
+ * The sidecar holding a staged `/rewind` marker: `<session>.pending-rewind.json`.
+ *
+ * Separate from `<session>.json` so no checkpoint writer can drop the marker, and named
+ * after the store the way {@link checkpointMetaPath} names the capture-failure sidecar.
+ */
+export function pendingRewindPath(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
+  const file = checkpointsPath(sessionId, env)
+  return file.endsWith('.json')
+    ? `${file.slice(0, -'.json'.length)}.pending-rewind.json`
+    : `${file}.pending-rewind.json`
+}
+
+/**
+ * Read the staged-rewind sidecar: `undefined` when it is missing, unreadable, from a newer
+ * build, or carries a record that fails validation.
+ */
+function readPendingRewindSidecar(sessionId: string, env: NodeJS.ProcessEnv): PendingRewindRecord | undefined {
+  let text: string
+  try {
+    text = readFileSync(pendingRewindPath(sessionId, env), 'utf8')
+  } catch {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const envelope = parsed as { version?: unknown; pendingRewind?: unknown }
+    if (envelope.version !== undefined) {
+      if (typeof envelope.version !== 'number' || !Number.isFinite(envelope.version)) return undefined
+      if (Math.trunc(envelope.version) > PENDING_REWIND_SIDECAR_VERSION) return undefined
+    }
+    return parsePendingRewind(envelope.pendingRewind)
+  } catch {
+    return undefined
+  }
+}
+
+/** Write the staged-rewind sidecar atomically at `0600`; never throws. */
+function writePendingRewindSidecar(sessionId: string, env: NodeJS.ProcessEnv, record: PendingRewindRecord): SaveResult {
+  try {
+    writeAtomic(
+      pendingRewindPath(sessionId, env),
+      `${JSON.stringify({ version: PENDING_REWIND_SIDECAR_VERSION, pendingRewind: record }, null, 2)}\n`,
+    )
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
 }
 
@@ -680,8 +739,10 @@ export interface CleanGitEnvOptions {
  * (`GIT_DIR`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, …), no injected command-scope config
  * (`GIT_CONFIG*`), no inherited external diff driver (`GIT_EXTERNAL_DIFF`), no lazy
  * promisor fetch (`GIT_NO_LAZY_FETCH=1`: a partial clone must not fetch a missing object
- * from its remote during a restore, running that remote's `uploadpack`) and no terminal
- * prompt (`GIT_TERMINAL_PROMPT=0`).
+ * from its remote during a restore, running that remote's `uploadpack`), no replace-ref
+ * substitution (`GIT_NO_REPLACE_OBJECTS=1`: a `refs/replace/<oid>` graft written into the
+ * repository would otherwise let git read a different tree or blob than the one the
+ * checkpoint names) and no terminal prompt (`GIT_TERMINAL_PROMPT=0`).
  */
 export function cleanGitEnv(options: CleanGitEnvOptions = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) }
@@ -690,6 +751,9 @@ export function cleanGitEnv(options: CleanGitEnvOptions = {}): NodeJS.ProcessEnv
     if (GIT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) delete env[key]
   }
   env.GIT_NO_LAZY_FETCH = '1'
+  // Set rather than scrubbed: an inherited `GIT_NO_REPLACE_OBJECTS=0` would re-enable
+  // replace refs, so the value has to be forced.
+  env.GIT_NO_REPLACE_OBJECTS = '1'
   if (options.terminalPrompt !== false) env.GIT_TERMINAL_PROMPT = '0'
   if (options.indexPath !== undefined) env.GIT_INDEX_FILE = options.indexPath
   return env
@@ -1833,10 +1897,11 @@ function writeAtomic(target: string, text: string): void {
  * Write one session's checkpoint list atomically as a versioned envelope (see
  * {@link writeAtomic} and {@link CHECKPOINT_STORE_VERSION}).
  *
- * A staged `/rewind` marker rides in the same envelope, so the two can never disagree:
- * a marker written beside an older entry list is not a state any crash could leave behind.
- * The field is omitted entirely when there is none, so a store that never stages a rewind
- * keeps the exact shape it wrote before it existed.
+ * A staged `/rewind` marker lives in its own sidecar ({@link pendingRewindPath}); the
+ * optional `pendingRewind` argument only carries a marker an earlier build wrote inside
+ * the envelope through this rewrite, so a legacy inline marker is never dropped by an
+ * ordinary save. The field is omitted when there is none, so a store that never staged a
+ * rewind keeps the exact shape it wrote before it existed.
  */
 function writeStore(file: string, kept: readonly TurnCheckpoint[], pendingRewind?: PendingRewindRecord): SaveResult {
   try {
@@ -2117,10 +2182,11 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
         if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
         return { ok: true }
       }
-      // A pruned-away store is removed outright — unless it still carries a staged
-      // `/rewind` marker, which is the record of a restore this session owes, not a
-      // checkpoint. Deleting the file would lose it; an empty entry list beside the marker
-      // is a valid store.
+      // A pruned-away store is removed outright — unless it carries a marker an earlier
+      // build wrote inside the envelope, which is the record of a restore this session
+      // owes, not a checkpoint. Deleting the file would lose it; an empty entry list beside
+      // that marker is a valid store. (A marker in the sidecar is a separate file and
+      // survives the store being pruned away.)
       if (kept.length === 0 && pendingRewind === undefined) {
         rmSync(file, { force: true })
       } else {
@@ -2136,19 +2202,21 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
 }
 
 /**
- * Stage a `/rewind` on `sessionId`'s store: the record that this session's working tree
- * still has to be restored to `record.tree`, with `record.currentTree` as the recovery
- * point if the restore has to be undone.
+ * Stage a `/rewind` on `sessionId`: the record that this session's working tree still has
+ * to be restored to `record.tree`, with `record.currentTree` as the recovery point if the
+ * restore has to be undone.
  *
  * Written before the restore runs, so a process that dies mid-rewind leaves the marker
  * behind for the next session that opens the child to finish (or report) the job. The
- * marker rides in the same v2 envelope as the checkpoints, under the same store lock and
- * atomic rename, so it is either fully there or not there at all. `sessionId` is the child
- * session the marker belongs to; `record.childSessionId` is not required to match it, but
- * both are non-empty.
+ * marker lives in its own `0600` sidecar ({@link pendingRewindPath}), written atomically
+ * under the same store lock, so it is either fully there or not there at all — and a
+ * checkpoint save from a build that has never heard of the marker rewrites only
+ * `<session>.json` and cannot drop it. `sessionId` is the child session the marker belongs
+ * to; `record.childSessionId` is not required to match it, but both are non-empty.
  *
  * Refuses a malformed record — a non-hex tree id or an empty repository root — instead of
- * staging something a recovery could act on wrongly. Never throws.
+ * staging something a recovery could act on wrongly, and refuses while the store belongs
+ * to a newer build. Never throws.
  */
 export function savePendingRewind(
   sessionId: string,
@@ -2163,11 +2231,10 @@ export function savePendingRewind(
     if (validated === undefined) {
       return { ok: false, error: 'a pending rewind needs valid tree ids and a repository root' }
     }
-    return withStoreLock(sessionId, env, (file) => {
-      const { entries, corrupt, unsupportedVersion } = readStore(sessionId, env)
+    return withStoreLock(sessionId, env, () => {
+      const { unsupportedVersion } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
-      if (corrupt) preserveCorruptStore(file)
-      return writeStore(file, entries, validated)
+      return writePendingRewindSidecar(sessionId, env, validated)
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -2175,23 +2242,29 @@ export function savePendingRewind(
 }
 
 /**
- * The staged `/rewind` on `sessionId`'s store, when there is a valid one.
+ * The staged `/rewind` on `sessionId`, when there is a valid one.
  *
- * `undefined` for a missing, corrupt or newer-build store, and for a marker whose tree
- * ids or repository root do not validate: a recovery decides whether to restore from
- * this record, and a record it cannot trust is no record at all.
+ * The sidecar wins; a marker an earlier build wrote inside the store envelope
+ * (`<session>.json`'s `pendingRewind` field) still reads, so an upgraded TUI finishes a
+ * rewind that was staged before the upgrade. `undefined` for a missing, corrupt or
+ * newer-build store, and for a marker whose tree ids or repository root do not validate:
+ * a recovery decides whether to restore from this record, and a record it cannot trust is
+ * no record at all.
  */
 export function loadPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = process.env): PendingRewindRecord | undefined {
+  const sidecar = readPendingRewindSidecar(sessionId, env)
+  if (sidecar !== undefined) return sidecar
   return readStore(sessionId, env).pendingRewind
 }
 
 /**
- * Drop the staged `/rewind` marker from `sessionId`'s store — the restore it recorded has
- * been completed (or the rewind was abandoned).
+ * Drop the staged `/rewind` marker for `sessionId` — the restore it recorded has been
+ * completed (or the rewind was abandoned).
  *
- * Only the marker goes: every checkpoint entry stays exactly as it was, and a store left
- * with no entries and no marker is removed, as any empty store is. A store written by a
- * newer build is left untouched and the clear refuses. Never throws.
+ * Only the marker goes: every checkpoint entry stays exactly as it was. The sidecar is
+ * removed, and a legacy marker inside the store envelope is cleared out of it (a store
+ * left holding nothing but that marker is removed, as any empty store is). A store written
+ * by a newer build is left untouched and the clear refuses. Never throws.
  */
 export function clearPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
@@ -2201,8 +2274,14 @@ export function clearPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = p
     return withStoreLock(sessionId, env, (file) => {
       const { entries, corrupt, unsupportedVersion, pendingRewind } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
-      if (corrupt) preserveCorruptStore(file)
+      const sidecar = pendingRewindPath(sessionId, env)
+      const hadSidecar = existsSync(sidecar)
+      if (!hadSidecar && pendingRewind === undefined) return { ok: true }
+      if (hadSidecar) rmSync(sidecar, { force: true })
       if (pendingRewind === undefined) return { ok: true }
+      // A marker written inside the store by an earlier build: drop it from the envelope
+      // the same way an ordinary clear did, keeping every entry.
+      if (corrupt) preserveCorruptStore(file)
       if (entries.length === 0) {
         rmSync(file, { force: true })
         return { ok: true }

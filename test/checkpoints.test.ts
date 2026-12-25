@@ -13,8 +13,10 @@ import {
   checkpointMissReason,
   checkpointsDir,
   checkpointsPath,
+  cleanGitEnv,
   clearPendingRewind,
   loadPendingRewind,
+  pendingRewindPath,
   savePendingRewind,
   type PendingRewindRecord,
   GIT_LISTING_MAX_BYTES,
@@ -1176,6 +1178,34 @@ describe('repository-configured commands (audit S11)', () => {
     await restoreGitTree(repo, tree)
     expect(existsSync(marker)).toBe(false)
   })
+
+  it('ignores refs/replace grafts so a restore reads the tree the checkpoint names (M1)', async () => {
+    const repo = gitRepo()
+    const authentic = (await snapshotWorkingTree(repo)).tree as string
+    expect(git(repo, 'show', `${authentic}:a.txt`)).toBe('one')
+
+    // A second tree in the same object store, holding different content.
+    writeFileSync(join(repo, 'a.txt'), 'backdoor\n', 'utf8')
+    const backdoor = (await snapshotWorkingTree(repo)).tree as string
+    expect(git(repo, 'show', `${backdoor}:a.txt`)).toBe('backdoor')
+
+    // The graft an agent could write: `refs/replace/<authentic>` → the backdoor tree.
+    git(repo, 'replace', '-f', authentic, backdoor)
+    // Control: with replace refs live, git answers the authentic tree id with the graft's
+    // content, so a restore that did not disable them would check the backdoor out.
+    expect(git(repo, 'show', `${authentic}:a.txt`)).toBe('backdoor')
+    expect(cleanGitEnv().GIT_NO_REPLACE_OBJECTS).toBe('1')
+    expect(cleanGitEnv({ env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '0' } as NodeJS.ProcessEnv }).GIT_NO_REPLACE_OBJECTS)
+      .toBe('1')
+
+    // Move the working tree on, then restore the authentic tree: it must come back as it
+    // was captured, not as the graft swapped it.
+    writeFileSync(join(repo, 'a.txt'), 'current\n', 'utf8')
+    const current = (await snapshotWorkingTree(repo)).tree as string
+    const restored = await restoreGitTree(repo, authentic, { currentTree: current })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+  })
 })
 
 describe('tree path listings (audit S13)', () => {
@@ -1984,12 +2014,15 @@ describe('staged pending rewind marker', () => {
     } as PendingRewindRecord
   }
 
-  it('rides inside the v2 envelope at 0600 and survives every other writer', () => {
+  it('writes a 0600 sidecar that survives every checkpoint writer and a legacy store rewrite', () => {
     const { env } = stateEnv()
     expect(saveCheckpoint({ sessionId: 'child-s', turn: 1, tree: 'c'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
     expect(savePendingRewind('child-s', pending(), env).ok).toBe(true)
 
     const file = checkpointsPath('child-s', env)
+    const sidecar = pendingRewindPath('child-s', env)
+    expect(sidecar).toBe(join(dirname(file), 'child-s.pending-rewind.json'))
+    // The marker lives beside the store, never inside it: the v2 envelope is untouched.
     const raw = JSON.parse(readFileSync(file, 'utf8')) as {
       version: number
       entries: unknown[]
@@ -1998,41 +2031,71 @@ describe('staged pending rewind marker', () => {
     expect(CHECKPOINT_STORE_VERSION).toBe(2)
     expect(raw.version).toBe(2)
     expect(raw.entries).toHaveLength(1)
-    expect(raw.pendingRewind).toEqual(pending())
-    // The store (marker included) stays owner-private.
-    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(raw.pendingRewind).toBeUndefined()
+    // The sidecar stays owner-private.
+    expect(statSync(sidecar).mode & 0o777).toBe(0o600)
     expect(loadPendingRewind('child-s', env)).toEqual(pending())
 
-    // Every other writer carries the marker through rather than dropping it: a new
+    // Every other writer leaves the sidecar alone rather than dropping it: a new
     // checkpoint, a rewind state, and a prune that empties the entry list.
     expect(saveCheckpoint({ sessionId: 'child-s', turn: 2, tree: 'd'.repeat(40), createdAt: 2 }, env).ok).toBe(true)
     expect(loadPendingRewind('child-s', env)).toEqual(pending())
     expect(saveRewindState('child-s', 2, 'e'.repeat(40), env).ok).toBe(true)
     expect(loadPendingRewind('child-s', env)).toEqual(pending())
     expect(pruneCheckpoints('child-s', 0, env).ok).toBe(true)
-    expect(existsSync(file)).toBe(true)
     expect(loadPendingRewind('child-s', env)).toEqual(pending())
     expect(loadCheckpoints('child-s', env)).toEqual([])
+
+    // L8: a build that predates the marker rewrites the store as a bare
+    // `{ version: 2, entries: [...] }` envelope — it has never heard of `pendingRewind` —
+    // and the marker survives because it was never in that file.
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${JSON.stringify({
+      version: 2,
+      entries: [{ sessionId: 'child-s', turn: 1, tree: 'c'.repeat(40), createdAt: 1 }],
+    }, null, 2)}\n`, 'utf8')
+    expect(loadPendingRewind('child-s', env)).toEqual(pending())
+    expect(loadCheckpoints('child-s', env).map(entry => entry.turn)).toEqual([1])
   })
 
-  it('clears only the marker, keeps the entries, and removes a store left with nothing', () => {
+  it('clears only the marker, keeps the entries, and never invents a store', () => {
     const { env } = stateEnv()
     expect(saveCheckpoint({ sessionId: 'clear-s', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
     expect(savePendingRewind('clear-s', pending(), env).ok).toBe(true)
 
     expect(clearPendingRewind('clear-s', env).ok).toBe(true)
     expect(loadPendingRewind('clear-s', env)).toBeUndefined()
+    expect(existsSync(pendingRewindPath('clear-s', env))).toBe(false)
     // The checkpoint entries are exactly as they were.
     expect(loadCheckpoints('clear-s', env).map(entry => entry.turn)).toEqual([1])
     // Clearing an absent marker is a no-op, not a failure.
     expect(clearPendingRewind('clear-s', env).ok).toBe(true)
 
-    // A store holding nothing but the marker is removed once the marker goes.
+    // A marker staged for a session with no checkpoints creates only the sidecar;
+    // clearing it takes the sidecar and leaves no store behind.
     expect(savePendingRewind('lonely-s', pending(), env).ok).toBe(true)
-    expect(existsSync(checkpointsPath('lonely-s', env))).toBe(true)
-    expect(clearPendingRewind('lonely-s', env).ok).toBe(true)
+    expect(existsSync(pendingRewindPath('lonely-s', env))).toBe(true)
     expect(existsSync(checkpointsPath('lonely-s', env))).toBe(false)
+    expect(clearPendingRewind('lonely-s', env).ok).toBe(true)
+    expect(existsSync(pendingRewindPath('lonely-s', env))).toBe(false)
     expect(loadPendingRewind('lonely-s', env)).toBeUndefined()
+
+    // A marker an earlier build wrote inside the envelope clears out of it too, keeping
+    // every entry; a store holding nothing but that marker is removed.
+    const { env: legacyEnv } = stateEnv()
+    const legacyStore = checkpointsPath('legacy-s', legacyEnv)
+    mkdirSync(dirname(legacyStore), { recursive: true })
+    writeFileSync(legacyStore, `${JSON.stringify({
+      version: 2,
+      entries: [{ sessionId: 'legacy-s', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }],
+      pendingRewind: pending(),
+    }, null, 2)}\n`, 'utf8')
+    expect(loadPendingRewind('legacy-s', legacyEnv)).toEqual(pending())
+    expect(clearPendingRewind('legacy-s', legacyEnv).ok).toBe(true)
+    expect(loadPendingRewind('legacy-s', legacyEnv)).toBeUndefined()
+    const cleaned = JSON.parse(readFileSync(legacyStore, 'utf8')) as { entries: unknown[]; pendingRewind?: unknown }
+    expect(cleaned.pendingRewind).toBeUndefined()
+    expect(cleaned.entries).toHaveLength(1)
   })
 
   it('rejects malformed markers and drops a corrupt one from disk without losing entries', () => {
@@ -2052,8 +2115,9 @@ describe('staged pending rewind marker', () => {
       expect(result.ok, JSON.stringify(record)).toBe(false)
       expect(result.error, JSON.stringify(record)).toBeTruthy()
     }
-    // Nothing was staged by any of the refused writes.
+    // Nothing was staged by any of the refused writes: no sidecar, no store.
     expect(loadPendingRewind('bad-s', env)).toBeUndefined()
+    expect(existsSync(pendingRewindPath('bad-s', env))).toBe(false)
     expect(existsSync(checkpointsPath('bad-s', env))).toBe(false)
 
     // Uppercase and 64-hex object ids are accepted (git takes either spelling).
@@ -2077,5 +2141,32 @@ describe('staged pending rewind marker', () => {
     }, null, 2)}\n`, 'utf8')
     expect(loadPendingRewind('corrupt-s', corruptEnv)).toBeUndefined()
     expect(loadCheckpoints('corrupt-s', corruptEnv).map(entry => entry.turn)).toEqual([1])
+
+    // A marker inside the store envelope (written by an earlier build, sidecar absent) is
+    // still read — an upgrade finishes a rewind staged before it — and the sidecar wins
+    // when both exist.
+    const { env: inlineEnv } = stateEnv()
+    const inlineStore = checkpointsPath('inline-s', inlineEnv)
+    mkdirSync(dirname(inlineStore), { recursive: true })
+    writeFileSync(inlineStore, `${JSON.stringify({
+      version: 2,
+      entries: [{ sessionId: 'inline-s', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }],
+      pendingRewind: pending(),
+    }, null, 2)}\n`, 'utf8')
+    expect(loadPendingRewind('inline-s', inlineEnv)).toEqual(pending())
+    const staged = pending({ tree: 'f'.repeat(40), targetTurn: 2 })
+    expect(savePendingRewind('inline-s', staged, inlineEnv).ok).toBe(true)
+    expect(loadPendingRewind('inline-s', inlineEnv)).toEqual(staged)
+
+    // A corrupt sidecar is dropped the same way: the entries stay, the marker does not.
+    const { env: sidecarEnv } = stateEnv()
+    expect(saveCheckpoint({ sessionId: 'bad-sidecar', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, sidecarEnv).ok).toBe(true)
+    const sidecarFile = pendingRewindPath('bad-sidecar', sidecarEnv)
+    writeFileSync(sidecarFile, `${JSON.stringify({ version: 1, pendingRewind: { ...pending(), tree: 'oops' } })}\n`, 'utf8')
+    expect(loadPendingRewind('bad-sidecar', sidecarEnv)).toBeUndefined()
+    expect(loadCheckpoints('bad-sidecar', sidecarEnv).map(entry => entry.turn)).toEqual([1])
+    // A sidecar from a newer build reads as no marker rather than as a record to act on.
+    writeFileSync(sidecarFile, `${JSON.stringify({ version: 99, pendingRewind: pending() })}\n`, 'utf8')
+    expect(loadPendingRewind('bad-sidecar', sidecarEnv)).toBeUndefined()
   })
 })
