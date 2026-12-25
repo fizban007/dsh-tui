@@ -16,6 +16,7 @@ import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { markTuiExiting, resetTuiExiting } from '../src/ui/shutdown.js'
+import { ALIASES } from '../src/core/commands.js'
 import type { ProfileExtension, ProfilePickerSpec } from '../src/profiles/types.js'
 import { cellWidth, plain } from '../src/ui/lines.js'
 import { selectionText } from '../src/ui/selection.js'
@@ -4835,5 +4836,93 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     await tick()
     expect(sent).toEqual(['abcd'])
     expect(sent.join('')).not.toContain('\x07')
+  }, 20_000)
+
+  it('refuses disabled native commands and /compact with arguments instead of leaking them to the LLM', async () => {
+    const { controller, sent, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => new Set(['/compact', '/permission'])
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'flare', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    // Disabled native commands (/plan, /goal) warn locally and are never submitted to the model.
+    stdin.write('/plan make a plan')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    stdin.write('/goal ship it')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // `/compact` with arguments shows usage locally instead of leaking as a user prompt.
+    stdin.write('/compact keep auth')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // Bare `/compact` is still submitted to the backend native command handler.
+    stdin.write('/compact')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+
+    expect(sent).toEqual(['/compact'])
+    expect(notices).toEqual([
+      ['/plan is not available in this profile', 'warn'],
+      ['/goal is not available in this profile', 'warn'],
+      ['Usage: /compact (no arguments)', 'dim'],
+    ])
+  }, 20_000)
+
+  it('resolves an alias to its canonical command before the native-command checks (L2)', async () => {
+    // No built-in alias names a native command today, so this test registers one for its
+    // own duration: `/shrink` stands for `/compact`, and the profile's row is keyed on
+    // `/compact`. Without normalisation the alias skipped both the argument rule and the
+    // profile gate and was submitted verbatim.
+    ALIASES['/shrink'] = '/compact'
+    try {
+      const submitAlias = async (names: ReadonlySet<string>) => {
+        const fake = fakeController(baseState([], { status: 'idle', inFlight: false }))
+        ;(fake.controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => names
+        const stdin = fakeStdin()
+        const stdout = new Capture()
+        const app = render(React.createElement(App, { controller: fake.controller, targetName: 'test', fullscreen: false }), {
+          stdout: stdout as unknown as NodeJS.WritableStream,
+          stdin: stdin as unknown as NodeJS.ReadableStream,
+          stderr: new Capture() as unknown as NodeJS.WritableStream,
+          exitOnCtrlC: false,
+          interactive: false,
+          patchConsole: false,
+        })
+        await tick()
+        stdin.write('/shrink keep auth')
+        await tick()
+        stdin.write('\r')
+        await tick()
+        app.unmount()
+        await tick()
+        return fake
+      }
+
+      // The alias of an offered `/compact` obeys `/compact`'s rule: usage locally, no submit.
+      const offered = await submitAlias(new Set(['/compact', '/permission']))
+      expect(offered.sent).toEqual([])
+      expect(offered.notices).toEqual([['Usage: /compact (no arguments)', 'dim']])
+
+      // A profile that hides `/compact` hides its alias too, naming the spelling typed.
+      const hidden = await submitAlias(new Set(['/permission']))
+      expect(hidden.sent).toEqual([])
+      expect(hidden.notices).toEqual([['/shrink is not available in this profile', 'warn']])
+    } finally {
+      delete ALIASES['/shrink']
+    }
   }, 20_000)
 })

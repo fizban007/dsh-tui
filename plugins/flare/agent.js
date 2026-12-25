@@ -1,4 +1,5 @@
 /** Flare Code agent profile plugin: system prompt and scout/audit/modify workers. */
+import path from 'node:path';
 import { importHostDsh } from './src/host-dsh.js';
 import {
   composeSystemPrompt,
@@ -11,7 +12,7 @@ const [{ default: z }, { defineTool }] = await Promise.all([
   importHostDsh('@deepseek-ai/dsh-tools'),
 ]);
 import { MAX_FORK_PROMPT_CHARS, SOFT_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
-import { runWorker } from './src/worker.js';
+import { MAX_IMAGE_PIN_TOTAL_BYTES, MAX_IMAGE_PINS, runWorker } from './src/worker.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin, createModifyPreflight } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
@@ -64,10 +65,193 @@ export const Config = z.object({
   safetyThreshold: z.number().default(DEFAULT_SAFE_THRESHOLD),
 });
 
-const TEXT_OUTPUT = {
-  schema: { type: 'string' },
-  render: (_args, value) => [{ type: 'text', text: value }],
+/** Raster formats the host attachment store accepts as image references. */
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/**
+ * One image reference as the plain JSON object the host stores: the shape
+ * `@deepseek-ai/dsh-tool-fs`'s `read_image` declares for its own output
+ * (`{ attachmentId, mediaType, bytes, width, height, name?, originalDimensions? }`).
+ *
+ * A worker tool result crosses the `dsh-tools` pipeline, which snapshots the value as
+ * lossless JSON and validates it against the tool's output schema, so a branded or exotic
+ * object from the attachment store is rebuilt here from its scalar fields. `undefined` when
+ * the reference is missing a required field.
+ *
+ * @param {unknown} ref
+ * @returns {{ attachmentId: string, mediaType: string, bytes: number, width: number, height: number, name?: string, originalDimensions?: { width: number, height: number } } | undefined}
+ */
+function plainImageRef(ref) {
+  if (ref === null || typeof ref !== 'object') return undefined;
+  const source = /** @type {Record<string, unknown>} */ (ref);
+  const attachmentId = typeof source.attachmentId === 'string' ? source.attachmentId : '';
+  const mediaType = typeof source.mediaType === 'string' && IMAGE_MEDIA_TYPES.has(source.mediaType)
+    ? source.mediaType
+    : undefined;
+  const { bytes, width, height } = source;
+  if (attachmentId.length === 0 || mediaType === undefined) return undefined;
+  if (!Number.isInteger(bytes) || !Number.isInteger(width) || !Number.isInteger(height)) return undefined;
+  const original = source.originalDimensions;
+  const dimensions = original !== null && typeof original === 'object'
+    && Number.isInteger(/** @type {{ width?: unknown }} */ (original).width)
+    && Number.isInteger(/** @type {{ height?: unknown }} */ (original).height)
+    ? { width: Number(/** @type {{ width?: unknown }} */ (original).width), height: Number(/** @type {{ height?: unknown }} */ (original).height) }
+    : undefined;
+  return {
+    attachmentId,
+    mediaType,
+    bytes: /** @type {number} */ (bytes),
+    width: /** @type {number} */ (width),
+    height: /** @type {number} */ (height),
+    ...(typeof source.name === 'string' && source.name.length > 0 ? { name: source.name } : {}),
+    ...(dimensions === undefined ? {} : { originalDimensions: dimensions }),
+  };
+}
+
+/**
+ * One stored image reference in the tool output's value-schema DSL.
+ *
+ * Declared per property (`required: true` on the mandated fields) because `defineTool`
+ * compiles `output.schema` from the value-schema DSL, whose object nodes take mandatory
+ * `additionalProperties` and no array-valued `required`.
+ */
+const WORKER_IMAGE_REF_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    attachmentId: { type: 'string', required: true },
+    mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'], required: true },
+    bytes: { type: 'integer', required: true },
+    width: { type: 'integer', required: true },
+    height: { type: 'integer', required: true },
+    name: { type: 'string' },
+    originalDimensions: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        width: { type: 'integer', required: true },
+        height: { type: 'integer', required: true },
+      },
+    },
+  },
 };
+
+const WORKER_OUTPUT = {
+  // A worker tool yields either the worker's text (the common case) or, when the worker
+  // pinned images, that text plus the admitted image references. The `dsh-tools` pipeline
+  // validates the returned value against this schema before `render`, so a bare
+  // `{ type: 'string' }` rejected every image-bearing result with `ToolOutputError`.
+  schema: {
+    oneOf: [
+      { type: 'string' },
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true },
+          images: { type: 'array', required: true, items: WORKER_IMAGE_REF_SCHEMA },
+        },
+      },
+    ],
+  },
+  render: (_args, value) => {
+    if (typeof value === 'string') return [{ type: 'text', text: value }];
+    /** @type {Array<{ type: 'text', text: string } | { type: 'image', attachment: any }>} */
+    const blocks = [{ type: 'text', text: String(value?.text ?? '') }];
+    for (const attachment of Array.isArray(value?.images) ? value.images : []) {
+      if (attachment !== null && typeof attachment === 'object') {
+        blocks.push({ type: 'image', attachment });
+      }
+    }
+    return blocks;
+  },
+};
+
+/**
+ * Whether the session's DSH sandbox policy is currently `read-only` (`/permission read-only`).
+ * Flare workers run inside their own CoW `OverlayWorkspace` rather than DSH's `fs-sandbox`,
+ * so `modify` checks the session policy directly and refuses edits while read-only is active.
+ */
+function sessionIsReadOnly(ctx, session) {
+  if (session === undefined) return false;
+  const policy = ctx?.get?.('sandboxPolicy');
+  if (policy === undefined) return false;
+  try {
+    const resolved = typeof policy.resolve === 'function' ? policy.resolve({ session }) : undefined;
+    if (typeof resolved?.mode === 'string') return resolved.mode === 'read-only';
+    if (typeof policy.overrideOf === 'function') return policy.overrideOf(session) === 'read-only';
+  } catch {
+    /* ignore policy lookup errors */
+  }
+  return false;
+}
+
+/**
+ * Admit hydrated worker `image_pins` into the host attachment store so the main-thread tool
+ * result carries real `{ type: 'image', attachment }` blocks (matching `read_image`).
+ *
+ * The batch is bounded before it reaches the store — by the store's own `imageLimits` when
+ * it advertises them (`maxImagesPerMessage`, `maxMessageImageBytes`), else by
+ * {@link MAX_IMAGE_PINS} / {@link MAX_IMAGE_PIN_TOTAL_BYTES} — because a worker returns
+ * whatever it pinned and one over-limit batch would be refused whole. Pins are saved
+ * through `saveImages(...)` when the store offers it (its batch admission path), falling
+ * back to per-image `saveImage(...)` so a single rejected pin cannot drop the rest.
+ *
+ * Each stored reference is normalized to a plain JSON object ({@link plainImageRef}): the
+ * tool output crosses the `dsh-tools` pipeline, which snapshots the value as lossless JSON
+ * and validates it against {@link WORKER_OUTPUT}'s schema. A pin the store cannot describe
+ * (or rejects) keeps only its text summary line in the worker's result.
+ */
+async function admitWorkerImagePins(ctx, pins) {
+  if (!Array.isArray(pins) || pins.length === 0) return [];
+  const attachments = ctx?.get?.('attachments');
+  if (attachments === undefined || typeof attachments.saveImage !== 'function') return [];
+  const limits = attachments.imageLimits;
+  const maxImages = Number.isFinite(limits?.maxImagesPerMessage)
+    ? Math.max(0, Math.trunc(limits.maxImagesPerMessage))
+    : MAX_IMAGE_PINS;
+  const maxTotalBytes = Number.isFinite(limits?.maxMessageImageBytes)
+    ? Math.max(0, Math.trunc(limits.maxMessageImageBytes))
+    : MAX_IMAGE_PIN_TOTAL_BYTES;
+  /** @type {Array<{ data: Buffer, mediaType: string, name: string }>} */
+  const inputs = [];
+  let totalBytes = 0;
+  for (const pin of pins) {
+    if (inputs.length >= maxImages) break;
+    if (!Buffer.isBuffer(pin?.bytes) || typeof pin?.mimeType !== 'string') continue;
+    if (totalBytes + pin.bytes.length > maxTotalBytes) continue;
+    totalBytes += pin.bytes.length;
+    inputs.push({
+      data: pin.bytes,
+      mediaType: pin.mimeType,
+      name: path.basename(String(pin.path ?? 'image')),
+    });
+  }
+  if (inputs.length === 0) return [];
+  const admitted = [];
+  const collect = (refs) => {
+    for (const ref of refs) {
+      const plain = plainImageRef(ref);
+      if (plain !== undefined) admitted.push(plain);
+    }
+  };
+  if (typeof attachments.saveImages === 'function') {
+    try {
+      collect(await attachments.saveImages(inputs));
+      return admitted;
+    } catch {
+      /* one bad pin refuses the whole batch: fall back to per-image admission below */
+    }
+  }
+  for (const input of inputs) {
+    try {
+      collect([await attachments.saveImage(input)]);
+    } catch {
+      /* a pin rejected by the attachment store keeps its text summary line */
+    }
+  }
+  return admitted;
+}
 
 function currentRepoRoot(ctx, session) {
   const workingDirectory = ctx.get('workingDirectory');
@@ -466,7 +650,7 @@ export function apply(ctx, config) {
           description: spec.parameterDescription,
         },
       },
-      output: TEXT_OUTPUT,
+      output: WORKER_OUTPUT,
       isConcurrencySafe: () => true,
       execute: async (args, exec) => {
         // The 0 ms pre-flight barrier for `modify`. Validation is synchronous, and the
@@ -479,7 +663,10 @@ export function apply(ctx, config) {
           const aborted = exec.signal?.aborted === true;
           // A pre-aborted call reports no validation failure, so a cancelled sibling never
           // bounces the calls that are still able to run.
-          const preflightError = aborted ? null : forkPromptPreflightError(kind, args);
+          const readOnlyError = sessionIsReadOnly(ctx, exec.agent?.session)
+            ? 'modify is disabled while the session permission preset is read-only; switch with /permission workspace-write to allow edits'
+            : null;
+          const preflightError = aborted ? null : (readOnlyError ?? forkPromptPreflightError(kind, args));
           const verdict = await modifyPreflight.enroll(typeof sessionId === 'string' ? sessionId : '', preflightError);
           if (aborted) throw new Error('flare modify was cancelled before starting');
           if ('firstError' in verdict) {
@@ -561,6 +748,7 @@ export function apply(ctx, config) {
             signal: exec.signal,
             untrustedEndpoint: endpointUntrusted,
           });
+          let hydratedImages = [];
           const result = await runWorker({
             service: ctx.get('flare'),
             kind,
@@ -587,13 +775,18 @@ export function apply(ctx, config) {
               });
             },
             onSummary: meta => record(meta),
+            onImagePins: (pins) => {
+              hydratedImages = pins;
+            },
           });
           // `runWorker` reports before it returns; this is only a safety net so a future
           // exit that forgets to cannot lose the record silently.
           await record({ outcome: 'failed', reason: 'worker ended without reporting an outcome', endedAt: Date.now() }).catch(() => {});
           // Over the soft limit (and inside the hard cap) the worker still ran: the result
           // carries a one-line reminder so the next brief is shorter.
-          return `${result}${forkPromptSoftNote(kind, assignmentLength)}`;
+          const text = `${result}${forkPromptSoftNote(kind, assignmentLength)}`;
+          const images = await admitWorkerImagePins(ctx, hydratedImages);
+          return images.length > 0 ? { text, images } : text;
         } catch (error) {
           await record({
             outcome: exec.signal?.aborted === true ? 'cancelled' : 'failed',

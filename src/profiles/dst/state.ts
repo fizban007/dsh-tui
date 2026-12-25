@@ -11,6 +11,8 @@
  * state, which is what lets a resumed, forked or rewound session show what the live one
  * did.
  */
+import type { Item } from '../../core/session.js'
+import { cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 
 /** The status values `dsh-tool-todo` writes for one checklist entry. */
@@ -315,6 +317,22 @@ export function applyDstNotification(
   const childId = typeof params?.childId === 'string' ? params.childId : ''
   if (childId.length === 0) return true
   const phase = typeof params.phase === 'string' ? params.phase : ''
+  // A running `/btw` card receives its child tool steps on the same channel, keyed by its
+  // `btwId` (`childId`). Update the card directly instead of opening a subagent lane.
+  const btw = host.state.items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.btwId === childId)
+  if (btw !== undefined) {
+    if (phase === 'tool') {
+      const step = subagentStep(params)
+      if (step !== undefined && btw.steps[btw.steps.length - 1] !== step.text) {
+        const steps = [...btw.steps, step.text]
+        while (steps.length > 6) steps.shift()
+        host.set({
+          items: host.state.items.map(item => item === btw ? { ...btw, steps } : item),
+        })
+      }
+    }
+    return true
+  }
   const current = dstState(host.state)
   const previous = current.subagents[childId]
   // Only a `start` opens a lane: a step, tool or end for a child this session never saw
@@ -373,4 +391,51 @@ export function applyDstNotification(
   if (sameSubagent(previous, next)) return true
   host.set({ profileState: { ...current, subagents: { ...current.subagents, [childId]: next } } })
   return true
+}
+
+/** Ask a read-only side question off the live session without touching the main transcript. */
+export async function askDstBtw(host: ProfileNotificationHost, question: string): Promise<void> {
+  const clean = question.trim()
+  if (clean.length === 0) {
+    host.addNotice('Usage: /btw <question>', 'dim')
+    return
+  }
+  if (!host.state.bridgeMethods.includes('dst/btw')) {
+    host.addNotice('btw needs the dsh-tui bridge in this profile', 'warn')
+    return
+  }
+  const sessionId = host.state.sessionId
+  const itemId = host.nextItemId()
+  const btwId = `btw-${itemId}`
+  const startedAt = Date.now()
+  host.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
+  try {
+    const result = await host.request('dst/btw', {
+      sessionId, question: clean, callId: btwId,
+    }) as { output?: unknown }
+    if (host.state.sessionId !== sessionId) return
+    const output = typeof result?.output === 'string' ? result.output : ''
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? (item.status === 'cancelled' ? item : { ...item, status: 'done', output, durationMs })
+        : item),
+    })
+  } catch (error) {
+    if (host.state.sessionId !== sessionId) return
+    const message = error instanceof Error ? error.message : String(error)
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? (item.status === 'cancelled' || item.status === 'cancelling'
+            ? item
+            : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
+        : item),
+    })
+  }
+}
+
+/** Cancel running `/btw` side questions on a DSH-base profile. */
+export async function cancelDstBtw(host: ProfileNotificationHost): Promise<boolean> {
+  return cancelBtwWith(host, 'dst/btw-cancel', 'btw cancel needs the dsh-tui bridge in this profile')
 }

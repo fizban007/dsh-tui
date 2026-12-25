@@ -14,6 +14,7 @@ import {
 } from '../../ui/text.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../core/session.js'
+import { renderBtwCard } from '../btw.js'
 import type { LogContext, ToolEntry, ToolResultItem } from '../types.js'
 import { flareWorkerRecordFor, type FlareWorkerRecord, type FlareWorkerStep } from './state.js'
 import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorkerResult } from './tools.js'
@@ -537,21 +538,6 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   return out
 }
 
-/**
- * The `/btw` card's frame: indented to column 4 so a side answer reads apart from
- * the main transcript. Inside an agent turn the leading four columns carry the
- * main thread's ` │  ` rail so the turn's vertical flow stays unbroken; when idle
- * they are four plain spaces (`    `). Either way every frame glyph and leading
- * column is decoration (`decor`), so drag-select copies the card's text alone.
- */
-const BTW_LEAD_IDLE = '    '
-const BTW_LEAD_TURN = ' │  '
-const BTW_TAG = '▾ ◇ btw · '
-const BTW_TAG_BARE = '▾ ◇ btw'
-
-/** How many live steps / shell lines a running `/btw` card shows. */
-const BTW_ROLL_ROWS = 3
-
 /** One `/btw` card: framed question header, live steps or answer body, and a status footer. */
 export function btwLines(
   item: Extract<Item, { kind: 'btw' }>,
@@ -560,140 +546,21 @@ export function btwLines(
   expanded = false,
   inTurn = false,
 ): RenderedLine[] {
-  const lead = inTurn ? BTW_LEAD_TURN : BTW_LEAD_IDLE
-  const btwGutter = `${lead}│  `
-  const btwTop = `${lead}╭─ `
-  const btwCont = `${lead}│    `
-  const btwClose = `${lead}╰─ `
-  const btwSpacer = `${lead}│`
-  const btwFold = `${lead}─ `
-  const out: RenderedLine[] = []
-  const gutterWidth = cellWidth(btwGutter)
-  const failed = item.status === 'error'
-  // The whole card folds behind its own click target, keyed apart from the pins toggle
-  // (`item.btwId`) so folding the card and folding its pins stay independent.
-  const cardKey = `btw-card:${item.btwId}`
-  const cardOpen = folds?.tools?.get(cardKey) ?? true
-  const cardTarget: ClickTarget = { kind: 'tool', key: cardKey, expanded: cardOpen }
-  const question = item.question.trim()
-  const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
-  /** The card's status phrase: `✓ done · 3.2s`, `running`, `cancelling`, `cancelled · 1.2s`, `failed · 1.2s`. */
-  const statusSpans = (): Span[] => {
-    if (item.status === 'running') return [{ text: 'running', color: 'accent' }]
-    if (item.status === 'cancelling') return [{ text: 'cancelling', dim: true }]
-    if (item.status === 'cancelled') return [{ text: `cancelled${elapsed}`, dim: true }]
-    if (failed) return [{ text: `failed${elapsed}`, color: 'err' }]
-    return [
-      { text: '✓ ', color: 'ok' },
-      { text: 'done', color: 'ok' },
-      ...(elapsed.length === 0 ? [] : [{ text: elapsed, dim: true }]),
-    ]
-  }
-  /** Clip to the terminal width while keeping every span's styling. */
-  const clipSpans = (spans: Span[], limit: number): Span[] => {
-    const clipped: Span[] = []
-    let used = 0
-    for (const span of spans) {
-      let text = ''
-      for (const ch of span.text) {
-        const cells = cellWidth(ch)
-        if (used + cells > limit) break
-        text += ch
-        used += cells
-      }
-      if (text.length > 0) clipped.push({ ...span, text })
-    }
-    return clipped
-  }
-
-  // ---- folded: one compact clickable row, so a folded card still names its question ---- //
-  if (!cardOpen) {
-    const tagSpans: Span[] = [{ text: btwFold, color: 'rule' }, { text: '▸ ', color: 'accent' }, { text: '◇ btw', color: 'accent', bold: true }]
-    const status = statusSpans()
-    // The status outranks the question: a long question shortens to `…` instead of pushing it off.
-    const frameWidth = cellWidth(plain(tagSpans)) + 3 + cellWidth(plain(status))
-    const questionRoom = width - frameWidth - 3
-    const spans: Span[] = [...tagSpans]
-    if (question.length > 0 && questionRoom > 1) {
-      spans.push({ text: ' · ', color: 'rule' }, { text: fitText(question, questionRoom), bold: true })
-    }
-    spans.push({ text: ' · ', color: 'rule' }, ...status)
-    return [{
-      spans: clipSpans(mergeSpans(spans), width),
-      decor: Math.min(cellWidth(btwFold), width),
-      click: cardTarget,
-    }]
-  }
-
-  /** One body row behind the card's pipe gutter, wrapped to the terminal width. */
-  const pushBody = (body: Span[]): void => {
-    for (const row of wrapParagraphs(body, Math.max(4, width - gutterWidth))) {
-      out.push({
-        spans: mergeSpans([{ text: btwGutter, color: 'rule' }, ...row.spans]),
-        decor: gutterWidth,
-        ...(row.softWrap === true ? { softWrap: true } : {}),
+  return renderBtwCard(item, width, {
+    ...(folds === undefined ? {} : { folds }),
+    expanded,
+    inTurn,
+    markdownBody: false,
+    renderSettledBody({ output, width: cardWidth, gutter: btwGutter, failed, folds: cardFolds, expanded: cardExpanded }) {
+      const flare = flareWorkerResult('scout', output)
+      if (flare === undefined) return undefined
+      const pinsOpen = cardFolds?.tools?.get(item.btwId) ?? cardExpanded
+      const pinsTarget: ClickTarget = { kind: 'tool', key: item.btwId, expanded: pinsOpen }
+      return flareResultLines(flare, cardWidth, failed || flare.success === false, undefined, {
+        indent: btwGutter,
+        dim: false,
+        pinsFold: { open: pinsOpen, target: pinsTarget },
       })
-    }
-  }
-  /** A frame row: never wider than the terminal, its leading glyph/pipe column decoration. */
-  const pushFrame = (spans: Span[], decor: number, opts: { click?: ClickTarget; softWrap?: boolean } = {}): void => {
-    const merged = mergeSpans(spans)
-    out.push({
-      spans: cellWidth(plain(merged)) <= width ? merged : [{ text: fitText(plain(merged), Math.max(4, width)) }],
-      decor: Math.min(decor, width),
-      ...(opts.click === undefined ? {} : { click: opts.click }),
-      ...(opts.softWrap === true ? { softWrap: true } : {}),
-    })
-  }
-  // ---- header: `    ╭─ ▾ ◇ btw · <question>` (or ` │  ╭─ ...` inside a turn) ---- //
-  const hasQuestion = question.length > 0
-  const tag = hasQuestion ? BTW_TAG : BTW_TAG_BARE
-  const headRoom = Math.max(4, width - cellWidth(btwTop) - cellWidth(tag))
-  wrapParagraphs([{ text: item.question, bold: true }], headRoom).forEach((row, index) => {
-    if (index === 0) {
-      pushFrame([{ text: btwTop, color: 'rule' }, { text: tag, color: 'accent', bold: true }, ...row.spans], cellWidth(btwTop), { click: cardTarget })
-    } else {
-      pushFrame([{ text: btwCont, color: 'rule' }, ...row.spans], cellWidth(btwCont), { click: cardTarget, softWrap: row.softWrap === true })
-    }
+    },
   })
-
-  // ---- footer: the card's status, with the elapsed time once the card settled ---- //
-  const emitFooter = (): void => {
-    if (item.status === 'running') {
-      pushFrame([{ text: btwClose, color: 'rule' }, ...statusSpans(), { text: ' · esc to cancel', dim: true }], cellWidth(btwClose), { click: cardTarget })
-    } else {
-      pushFrame([{ text: btwClose, color: 'rule' }, ...statusSpans()], cellWidth(btwClose), { click: cardTarget })
-    }
-  }
-
-  // Still ours while the cancel is in flight: keep the live steps and shell output,
-  // without the `round N` bookkeeping — the activity line already carries the round.
-  if (item.status === 'running' || item.status === 'cancelling') {
-    const steps = item.steps.filter(step => !ROUND_STEP.test(step)).slice(-BTW_ROLL_ROWS)
-    for (const step of steps) pushBody([{ text: `↳ ${step}` }])
-    for (const line of (item.shellOutput ?? []).slice(-BTW_ROLL_ROWS)) pushBody([{ text: `$ ${line}`, color: 'code' }])
-    emitFooter()
-    return out
-  }
-
-  // ---- settled: the answer in the normal color, with the pins folded by default ---- //
-  const output = (item.output ?? '').replace(/\n+$/, '')
-  const flare = output.length > 0 ? flareWorkerResult('scout', output) : undefined
-  if (flare !== undefined || output.length > 0) {
-    // A breathing row between the header and the body: the answer is the card's content.
-    out.push({ spans: [{ text: btwSpacer, color: 'rule' }], decor: cellWidth(btwSpacer) })
-  }
-  if (flare !== undefined) {
-    const pinsOpen = folds?.tools?.get(item.btwId) ?? expanded
-    const pinsTarget: ClickTarget = { kind: 'tool', key: item.btwId, expanded: pinsOpen }
-    out.push(...flareResultLines(flare, width, failed || flare.success === false, undefined, {
-      indent: btwGutter,
-      dim: false,
-      pinsFold: { open: pinsOpen, target: pinsTarget },
-    }))
-  } else if (output.length > 0) {
-    pushBody([{ text: output, ...(failed ? { color: 'err' } : {}) }])
-  }
-  emitFooter()
-  return out
 }

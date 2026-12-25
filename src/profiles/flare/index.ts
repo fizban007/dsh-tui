@@ -6,10 +6,10 @@
  * The core knows none of this: it resolves the active profile through
  * `resolveProfile()` and calls these hooks.
  */
-import { markdownFence } from '../../core/export.js'
-import type { Item, SessionState } from '../../core/session.js'
+import type { SessionState } from '../../core/session.js'
 import { APPROVAL_TRUNCATED_WARNING_TEXT, approvalWarningRow, escapePreviewControls } from '../../ui/chrome.js'
 import { duration, type Span } from '../../ui/text.js'
+import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, runningBtw } from '../btw.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
 import { runServersCommand } from './servers.js'
@@ -21,13 +21,6 @@ import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './to
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
-}
-
-function runningBtw(state: SessionState): Extract<SessionState['items'][number], { kind: 'btw' }> | undefined {
-  return [...state.items].reverse().find(
-    (item): item is Extract<SessionState['items'][number], { kind: 'btw' }> =>
-      item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'),
-  )
 }
 
 const FLARE_APPROVAL_TITLES: Record<string, string> = {
@@ -288,13 +281,6 @@ function inlineCodeSpan(text: string): string {
   return `${fence}${pad}${value}${pad}${fence}`
 }
 
-/** A fenced Markdown block around `text`, with a fence longer than anything inside it. */
-function fencedMarkdown(text: string, language = 'text'): string {
-  const body = text.endsWith('\n') ? text.slice(0, -1) : text
-  const fence = markdownFence(body)
-  return `${fence}${language}\n${body}\n${fence}`
-}
-
 /** Sub-second-friendly duration for exported Markdown (`240ms`, `4.2s`, `2m 05s`). */
 function exportDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '0s'
@@ -342,16 +328,11 @@ function workerTraceMarkdown(record: FlareWorkerRecord): string {
   return parts.join('\n\n')
 }
 
-/** A `/btw` side-question card as a Markdown section for `/export`. */
-function btwCardMarkdown(item: Extract<Item, { kind: 'btw' }>): string {
-  const parts: string[] = ['### Side question (`/btw`)']
-  parts.push(`**Question:** ${item.question}`)
-  const statusBits: string[] = [item.status]
-  if (item.durationMs !== undefined) statusBits.push(exportDuration(item.durationMs))
-  parts.push(`**Status:** ${statusBits.join(' · ')}`)
-  const output = item.output ?? ''
-  if (output.trim().length > 0) parts.push(fencedMarkdown(output))
-  return parts.join('\n\n')
+function flareFooterBadges(state: SessionState, width: number): Span[] {
+  const preset = state.permissionPreset
+  if (preset === undefined || preset.length === 0 || preset === 'default' || width < 115) return []
+  const color = /(default|read|plan|safe|restrict|manual|ask|none)/i.test(preset) ? 'dim' : 'warn'
+  return [{ text: ` · perm ${preset}`, color }]
 }
 
 export const flareProfile: ProfileExtension = {
@@ -367,6 +348,7 @@ export const flareProfile: ProfileExtension = {
     // Enter steers the running turn, Tab queues a follow-up for the next one, `/btw` asks a
     // read-only side question — the three things a busy composer can do.
     busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
+    footerBadges: (state, width) => flareFooterBadges(state, width),
     activityStatus(state, runningTool, nowMs): ActivityStatus | undefined {
       const mainBusy = busyState(state)
       const worker = runningTool === undefined ? undefined : state.workerProgress?.[runningTool.callId]
@@ -384,18 +366,7 @@ export const flareProfile: ProfileExtension = {
         const label = thinking.length > 0 ? thinking : rows[rows.length - 1]?.text
         return { doing: label === undefined || label.length === 0 ? verb : `${verb} · ${label}` }
       }
-      const btw = runningBtw(state)
-      if (!mainBusy && btw !== undefined) {
-        const last = btw.steps[btw.steps.length - 1]
-        return {
-          doing: last === undefined ? 'btw' : `btw · ${last}`,
-          parts: [
-            duration(Math.max(0, (nowMs - btw.startedAt) / 1000)),
-            btw.status === 'cancelling' ? 'cancelling' : 'esc to cancel',
-          ],
-        }
-      }
-      return undefined
+      return btwActivityStatus(state, nowMs)
     },
   },
   approval: {
@@ -451,7 +422,7 @@ export const flareProfile: ProfileExtension = {
     },
   },
   items: {
-    isLiveItem: item => item.kind === 'btw' && (item.status === 'running' || item.status === 'cancelling'),
+    isLiveItem: item => isLiveBtwItem(item),
     renderCustomItem(item, ctx, folds) {
       if (item.kind !== 'btw') return undefined
       return btwLines(item, ctx.width, folds, ctx.expanded, ctx.inTurn === true)

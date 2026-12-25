@@ -38,6 +38,29 @@ const CANCEL_SWITCH_VALUE = '__cancel_switch__'
  */
 const configuredEndpointByHost = new WeakMap<object, string>()
 
+/**
+ * Monotonic switch generation per controller host: every `switchFlareEndpoint` call takes
+ * the next number, and only the newest generation may paint state. Two switches in flight at
+ * once (a fast `/servers <b>` after a slow `/servers <a>`) therefore settle in the order the
+ * user asked for, never in the order the bridge happened to answer: a stale completion is
+ * dropped instead of overwriting the newer endpoint's context window, route model or
+ * `session/set-config`. Keyed like {@link configuredEndpointByHost} so each host (and each
+ * test's host) is its own counter.
+ */
+const switchGenerationByHost = new WeakMap<object, number>()
+
+/** Take the next switch generation for this host. */
+function nextSwitchGeneration(host: ProfileNotificationHost): number {
+  const next = (switchGenerationByHost.get(host) ?? 0) + 1
+  switchGenerationByHost.set(host, next)
+  return next
+}
+
+/** The newest switch generation taken for this host. */
+function currentSwitchGeneration(host: ProfileNotificationHost): number {
+  return switchGenerationByHost.get(host) ?? 0
+}
+
 /** The configured endpoint remembered for this controller's host, if discovery reported one. */
 function rememberedConfiguredEndpoint(controller: ProfileController): string | undefined {
   return configuredEndpointByHost.get(controller.profileHost)
@@ -257,10 +280,69 @@ export async function switchFlareEndpoint(controller: ProfileController, url: st
     return false
   }
   const cleanName = typeof name === 'string' && sanitizeDisplay(name).length > 0 ? sanitizeDisplay(name) : undefined
+  const generation = nextSwitchGeneration(host)
+  const startSessionId = host.state.sessionId
+  /**
+   * Whether this switch is still the one the TUI is waiting for: the newest generation (no
+   * later switch superseded it while the probe was in flight), no session switch in progress,
+   * and the same session it started in — so a `/rewind` or `/resume` that landed while the
+   * probe was running never gets a stale route painted over it.
+   */
+  const stillLive = (): boolean => currentSwitchGeneration(host) === generation
+    && !host.state.switching
+    && host.state.sessionId === startSessionId
   try {
-    const result = await host.request('flare/set-endpoint', { url }) as { url?: unknown; modelId?: unknown }
+    const result = await host.request('flare/set-endpoint', { url }) as {
+      url?: unknown
+      modelId?: unknown
+      servedNames?: unknown
+      maxModelLen?: unknown
+    }
+    // A newer switch was requested while this probe ran, or the session moved on: this
+    // answer is stale, so it paints nothing — the live switch owns the TUI state.
+    if (!stillLive()) return false
     const activeUrl = typeof result?.url === 'string' && result.url.length > 0 ? result.url : url
     const modelId = typeof result?.modelId === 'string' ? result.modelId : ''
+    const servedNames = Array.isArray(result?.servedNames)
+      ? result.servedNames.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+      : []
+    const currentRoute = host.state.route
+    // The context window belongs to the Flare route: a session on another provider keeps the
+    // window that provider reported, however the Flare endpoint switch went.
+    const flareRoute = currentRoute.provider === 'flare'
+    if (flareRoute && result !== null && typeof result === 'object' && 'maxModelLen' in result) {
+      const windowSize = typeof result.maxModelLen === 'number' && Number.isFinite(result.maxModelLen) && result.maxModelLen > 0
+        ? Math.trunc(result.maxModelLen)
+        : undefined
+      host.set({ contextWindow: windowSize })
+    }
+    const shouldSwitchModel = modelId.length > 0
+      && flareRoute
+      && currentRoute.model !== modelId
+      && (servedNames.length === 0 || !servedNames.includes(currentRoute.model))
+    if (shouldSwitchModel) {
+      if (host.state.bridgeMethods.includes('session/set-config')) {
+        let switched = false
+        try {
+          await host.request('session/set-config', {
+            sessionId: startSessionId,
+            provider: currentRoute.provider,
+            model: modelId,
+          })
+          switched = true
+        } catch {
+          /* the endpoint switched but the session could not take the new model: keep the
+             route the user was on rather than claiming a model the session never selected */
+        }
+        if (!stillLive()) return false
+        // The route model is painted only once the session accepted it.
+        if (switched) host.set({ route: { ...currentRoute, model: modelId } })
+      } else {
+        // No `session/set-config` on this bridge: the endpoint switch is the only signal, so
+        // the route follows the server's model directly.
+        host.set({ route: { ...currentRoute, model: modelId } })
+      }
+    }
     const saved = persistSelection(activeUrl, cleanName, modelId)
     const label = cleanName ?? activeUrl
     const modelSuffix = modelId.length > 0 ? ` · ${modelId}` : ''

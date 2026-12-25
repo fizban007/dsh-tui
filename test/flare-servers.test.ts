@@ -160,6 +160,8 @@ describe('Wave 1B-2: /servers', () => {
     await pickers[1]!.onSelect('__confirm_switch__')
 
     expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } })
+    expect(controller.getSnapshot().contextWindow).toBe(1_000_000)
+    expect(controller.getSnapshot().route.model).toBe('flare-max')
     expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to studio · flare-max', seconds: 4 })
     expect(notices).toEqual([{ text: 'Flare server: studio · flare-max', style: 'dim' }])
     // The endpoint joins `servers` and becomes `lastServer`; nothing else on disk moves.
@@ -787,5 +789,179 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     expect(notices).toEqual([
       { text: 'switching to an unverified Flare server needs confirmation, but this TUI has no picker', style: 'warn' },
     ])
+  })
+
+  it('refreshes TUI contextWindow, route.model and session/set-config on endpoint switch', async () => {
+    const { controller, host, requests } = harness({
+      'flare/set-endpoint': () => ({
+        url: 'http://10.0.0.5:8001',
+        modelId: 'flare-next',
+        servedNames: ['flare-next'],
+        maxModelLen: 65536,
+      }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'flare-next' } }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({
+      route: { provider: 'flare', model: 'local-model' },
+      contextWindow: 131072,
+    })
+
+    const ok = await switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'studio')
+
+    expect(ok).toBe(true)
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'flare-next' })
+    expect(requests).toEqual([
+      { method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } },
+      { method: 'session/set-config', params: { sessionId: 's1', provider: 'flare', model: 'flare-next' } },
+    ])
+
+    // Switching to an endpoint that reports maxModelLen: 0 clears a stale contextWindow,
+    // and keeps the current route.model when it is already among servedNames.
+    const second = harness({
+      'flare/set-endpoint': () => ({
+        url: 'http://10.0.0.6:8001',
+        modelId: 'flare-other',
+        servedNames: ['flare-next', 'flare-other'],
+        maxModelLen: 0,
+      }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    second.host.set({
+      route: { provider: 'flare', model: 'flare-next' },
+      contextWindow: 65536,
+    })
+    await switchFlareEndpoint(second.controller, 'http://10.0.0.6:8001')
+    expect(second.controller.getSnapshot().contextWindow).toBeUndefined()
+    expect(second.controller.getSnapshot().route.model).toBe('flare-next')
+    expect(second.requests.map(r => r.method)).toEqual(['flare/set-endpoint'])
+  })
+})
+
+describe('v0.5.0: switch state hygiene (M4)', () => {
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-servers-m4-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  it('leaves a non-Flare route its own context window and model', async () => {
+    const { controller, host, requests } = harness({
+      'flare/set-endpoint': () => ({
+        url: 'http://10.0.0.5:8001', modelId: 'flare-next', servedNames: ['flare-next'], maxModelLen: 65536,
+      }),
+      'session/set-config': () => ({ selection: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    // The session is on a different provider: the Flare endpoint switch must not rewrite the
+    // context window or the model the user selected for that provider.
+    host.set({
+      route: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      contextWindow: 131072,
+    })
+
+    const ok = await switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'studio')
+
+    expect(ok).toBe(true)
+    expect(controller.getSnapshot().contextWindow).toBe(131072)
+    expect(controller.getSnapshot().route).toEqual({ provider: 'deepseek-official', model: 'deepseek-chat' })
+    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } }])
+  })
+
+  it('drops a stale switch completion when a newer switch is already live', async () => {
+    let releaseSlow: ((value: unknown) => void) | undefined
+    const { controller, flashes, notices, requests } = harness({
+      'flare/set-endpoint': (params: any) => {
+        if (params.url === 'http://10.0.0.5:8001') {
+          return new Promise(resolve => { releaseSlow = resolve })
+        }
+        return {
+          url: 'http://10.0.0.6:8001', modelId: 'model-B', servedNames: ['model-B'], maxModelLen: 65536,
+        }
+      },
+      'session/set-config': (params: any) => ({ selection: { provider: 'flare', model: params.model } }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    controller.profileHost.set({
+      route: { provider: 'flare', model: 'local-model' },
+      contextWindow: 131072,
+    })
+
+    // The first switch is slow; the second one answers immediately and wins.
+    const slow = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'A')
+    await Promise.resolve()
+    const fast = await switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')
+    expect(fast).toBe(true)
+    expect(controller.getSnapshot().route.model).toBe('model-B')
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+
+    // The stale probe now resolves: it paints nothing, configures nothing and says nothing.
+    releaseSlow?.({
+      url: 'http://10.0.0.5:8001', modelId: 'model-A', servedNames: ['model-A'], maxModelLen: 16384,
+    })
+    await expect(slow).resolves.toBe(false)
+    expect(controller.getSnapshot().route.model).toBe('model-B')
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+    expect(requests.filter(entry => entry.method === 'session/set-config').map(entry => entry.params)).toEqual([
+      { sessionId: 's1', provider: 'flare', model: 'model-B' },
+    ])
+    expect(flashes).toEqual([{ text: 'Switched Flare server to B · model-B', seconds: 4 }])
+    expect(notices).toEqual([{ text: 'Flare server: B · model-B', style: 'dim' }])
+  })
+
+  it('paints nothing when the session changed or a session switch is in progress', async () => {
+    for (const move of ['session', 'switching'] as const) {
+      let release: ((value: unknown) => void) | undefined
+      const { controller, host, flashes, notices, requests } = harness({
+        'flare/set-endpoint': () => new Promise(resolve => { release = resolve }),
+        'session/set-config': () => { throw new Error('must not be called') },
+      }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+      host.set({ route: { provider: 'flare', model: 'local-model' }, contextWindow: 131072 })
+
+      const pending = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'studio')
+      await Promise.resolve()
+      // The session moved on while the probe was in flight: `/resume`, `/rewind` or a switch.
+      if (move === 'session') host.set({ sessionId: 's2' })
+      else host.set({ switching: true })
+      release?.({ url: 'http://10.0.0.5:8001', modelId: 'flare-next', servedNames: ['flare-next'], maxModelLen: 65536 })
+
+      await expect(pending, move).resolves.toBe(false)
+      expect(controller.getSnapshot().contextWindow, move).toBe(131072)
+      expect(controller.getSnapshot().route, move).toEqual({ provider: 'flare', model: 'local-model' })
+      expect(requests.map(entry => entry.method), move).toEqual(['flare/set-endpoint'])
+      expect(flashes, move).toEqual([])
+      expect(notices, move).toEqual([])
+      expect(loadPreferences().prefs, move).toEqual({})
+    }
+  })
+
+  it('keeps the current route model when session/set-config fails', async () => {
+    const { controller, host, flashes, notices, requests } = harness({
+      'flare/set-endpoint': () => ({
+        url: 'http://10.0.0.5:8001', modelId: 'flare-next', servedNames: ['flare-next'], maxModelLen: 65536,
+      }),
+      'session/set-config': () => { throw new Error('session is busy') },
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({
+      route: { provider: 'flare', model: 'local-model' },
+      contextWindow: 131072,
+    })
+
+    const ok = await switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'studio')
+
+    // The endpoint switched, so the context window follows it — but the route keeps the model
+    // the session actually has, not one the session refused to select.
+    expect(ok).toBe(true)
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'local-model' })
+    expect(requests.map(entry => entry.method)).toEqual(['flare/set-endpoint', 'session/set-config'])
+    expect(flashes.at(-1)?.text).toBe('Switched Flare server to studio · flare-next')
+    expect(notices.map(notice => notice.style)).toEqual(['dim'])
   })
 })

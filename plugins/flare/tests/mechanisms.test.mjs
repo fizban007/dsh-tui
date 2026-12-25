@@ -1844,10 +1844,12 @@ test('pins of a queued modify worker are labelled as pre-batch disk', async () =
   };
 
   // An early joiner of a parallel batch: its edits are queued, not in the repository yet, so
-  // the pinned snippets came from the pre-batch tree and the label has to say so.
+  // the pinned snippets came from the pre-batch tree and the label has to say so. Image
+  // pins resolve in the worker's overlay first (a file it just created lives only there),
+  // then in the pre-batch repository (this `shot.png` was already on disk).
   const queuedResult = await run(releasing(undefined));
   assert.match(queuedResult, /Pins \(verbatim from pre-batch disk; this worker's edits are queued\):/);
-  assert.match(queuedResult, /Image pins \(attached visually in order from pre-batch disk; this worker's edits are queued\):/);
+  assert.match(queuedResult, /Image pins \(attached visually in order from this worker's overlay or the pre-batch disk; this worker's edits are queued\):/);
   assert.match(queuedResult, /--- a\.txt:1-2 \(context\) ---\nL1: line 1\nL2: line 2/);
   assert.match(queuedResult, /\[image 1\] shot\.png \(image\/png, 4 B\) — visual/);
 

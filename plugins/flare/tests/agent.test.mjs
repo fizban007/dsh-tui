@@ -1550,3 +1550,128 @@ test('fork prompt length is counted in Unicode code points, matching JSON schema
     error => error.message === 'scout question is 1201 chars (1 over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.',
   );
 });
+
+test('finish.image_pins admits real image blocks via ctx.attachments and renders them on the main thread', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-image-pins-'));
+  try {
+    // 1x1 valid PNG bytes.
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    await fs.writeFile(path.join(repo, 'shot.png'), pngBytes);
+
+    const saved = [];
+    const tools = new Map();
+    const client = {
+      baseURL: 'http://127.0.0.1:8001',
+      async *sessionTurn() {
+        yield {
+          tool_call_delta: {
+            call_index: 0,
+            id: 'fin-1',
+            name: 'finish',
+            completed: true,
+            arguments_json: JSON.stringify({
+              success: true,
+              summary: 'Captured screenshot',
+              pins: [],
+              image_pins: [{ path: 'shot.png', note: 'final view' }],
+            }),
+          },
+        };
+        yield { completed: { continuation: { continuation_id: 'w-1' }, finish_reason: 'tool_calls' } };
+      },
+      async deleteContinuation() {},
+    };
+    const flare = {
+      client,
+      configuredBaseURL: 'http://127.0.0.1:8001',
+      adapter: {
+        capabilitiesCache: { value: { supports_vision: true } },
+        async capabilities() { return { supports_vision: true, max_image_bytes: 16 * 1024 * 1024 }; },
+      },
+      emitWorkerProgress() {},
+    };
+    const attachments = {
+      async saveImage({ data, mediaType, name }) {
+        saved.push({ bytes: data.length, mediaType, name });
+        return { attachmentId: 'att-1', mediaType, bytes: data.length, width: 1, height: 1, name };
+      },
+    };
+    const ctx = {
+      get(service) {
+        if (service === 'flare') return flare;
+        if (service === 'attachments') return attachments;
+        if (service === 'workingDirectory') return { get: () => repo };
+        return undefined;
+      },
+      on() { return () => {}; },
+      systemPrompt: { section() {} },
+      tools: { register(def) { tools.set(def.name, def); } },
+    };
+    applyAgent(ctx, AgentConfig({ safetyEnabled: false }));
+
+    const session = {
+      id: 'sess-img',
+      header: { cwd: repo },
+      deriveMessages: () => [{
+        role: 'assistant',
+        source: { replayState: { response: { continuationId: 'trunk-1', baseURL: 'http://127.0.0.1:8001' } } },
+        content: [{ type: 'tool-call', id: 'c1', name: 'scout', arguments: '{"question":"check shot"}' }],
+      }],
+    };
+    const agent = { session, model: { current: () => ({ provider: 'flare', model: 'local-model' }) } };
+    const scoutTool = tools.get('scout');
+    const result = await scoutTool.execute({ question: 'check shot' }, { agent, callId: 'c1' });
+
+    assert.equal(typeof result, 'object');
+    assert.match(result.text, /Captured screenshot/);
+    assert.match(result.text, /\[image 1\] shot\.png/);
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0], { bytes: pngBytes.length, mediaType: 'image/png', name: 'shot.png' });
+    const rendered = scoutTool.output.render({ question: 'check shot' }, result);
+    assert.equal(rendered.length, 2);
+    assert.equal(rendered[0].type, 'text');
+    assert.deepEqual(rendered[1], {
+      type: 'image',
+      attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: pngBytes.length, width: 1, height: 1, name: 'shot.png' },
+    });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('modify refuses at pre-flight when session sandboxPolicy is read-only', async () => {
+  const tools = new Map();
+  let turnCalled = false;
+  const flare = {
+    client: {
+      baseURL: 'http://127.0.0.1:8001',
+      async *sessionTurn() { turnCalled = true; },
+    },
+    configuredBaseURL: 'http://127.0.0.1:8001',
+    adapter: { async capabilities() { return {}; } },
+    emitWorkerProgress() {},
+  };
+  const ctx = {
+    get(service) {
+      if (service === 'flare') return flare;
+      if (service === 'sandboxPolicy') return { resolve: () => ({ mode: 'read-only' }) };
+      return undefined;
+    },
+    on() { return () => {}; },
+    systemPrompt: { section() {} },
+    tools: { register(def) { tools.set(def.name, def); } },
+  };
+  applyAgent(ctx, AgentConfig({ safetyEnabled: false }));
+  const agent = {
+    session: { id: 'sess-ro', header: { cwd: process.cwd() }, deriveMessages: () => [] },
+    model: { current: () => ({ provider: 'flare', model: 'local-model' }) },
+  };
+  await assert.rejects(
+    () => tools.get('modify').execute({ task: 'edit a.txt' }, { agent, callId: 'm1' }),
+    /modify is disabled while the session permission preset is read-only/,
+  );
+  assert.equal(turnCalled, false);
+});

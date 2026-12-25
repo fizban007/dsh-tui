@@ -4,7 +4,8 @@
  * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
- * `agentPresets`, and the whole `flare/*` surface needs the Flare provider).
+ * `agentPresets`, `dst/btw` needs `sessionData` plus `agents`, and the whole `flare/*`
+ * surface needs the Flare provider).
  * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
  * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
  * this plugin is still subscribed.
@@ -16,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
+import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
 import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
@@ -62,16 +64,27 @@ async function importFromDsh(root: string, specifier: string): Promise<any> {
 }
 
 const dshRoot = findDshRoot()
-const [serverModule, protocolModule, cordisModule, llmModule] = await Promise.all([
+const [serverModule, protocolModule, cordisModule, llmModule, sessionModule, sessionDataModule, sandboxPolicyModule] = await Promise.all([
   importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-jsonrpc-server'),
   importFromDsh(dshRoot, '@deepseek-ai/dsh-sdk-protocol'),
   importFromDsh(dshRoot, '@deepseek-ai/cordis'),
   importFromDsh(dshRoot, '@deepseek-ai/dsh-llm'),
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-session'),
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-session-data'),
+  importFromDsh(dshRoot, '@deepseek-ai/dsh-sandbox-policy').catch(() => undefined),
 ])
 const BaseServer = serverModule.HarnessSdkJsonRpcServer as new (ctx: any, transport: any, options?: any) => any
 const JsonRpcLineTransport = protocolModule.JsonRpcLineTransport as new (input: any, output: any) => any
 const CordisContext = cordisModule.Context ?? cordisModule.default?.Context
 const createUserMessage = llmModule.createUserMessage
+const dstBtwDsh = {
+  createUserMessage,
+  ArraySessionData: sessionDataModule.ArraySessionData,
+  buildSessionHeader: sessionModule.buildSessionHeader,
+  buildForkSeed: sessionModule.buildForkSeed,
+  checkSessionLog: sessionModule.checkSessionLog,
+  ...(typeof sandboxPolicyModule?.setSandboxMode === 'function' ? { setSandboxMode: sandboxPolicyModule.setSandboxMode } : {}),
+}
 
 /** Resolve a Cordis service without tripping its inject guard when the service is absent. */
 function serviceOf(ctx: any, name: string): any {
@@ -88,10 +101,25 @@ function serviceOf(ctx: any, name: string): any {
 
 class BridgeServer extends BaseServer {
   private readonly ctxRef: any
+  private readonly dstBtw: DstBtwRunner
 
   constructor(ctx: any, transport: any, options: any) {
     super(ctx, transport, options)
     this.ctxRef = ctx
+    this.dstBtw = createDstBtwRunner({
+      ctx,
+      agentFor: async (sessionId: unknown) => (await this.ensureRecord(sessionId)).handle.agent,
+      hasSession: (sessionId: string) => this.sessionsMap().has(sessionId),
+      notify: (method: string, payload: unknown) => {
+        try { transport.notify(method, payload) } catch { /* transport closed */ }
+      },
+      dsh: dstBtwDsh,
+    })
+  }
+
+  async shutdown(): Promise<void> {
+    this.dstBtw.cancelAll()
+    await super.shutdown()
   }
 
   async initialize(params: any): Promise<any> {
@@ -124,6 +152,7 @@ class BridgeServer extends BaseServer {
     const permissionPresets = serviceOf(this.ctxRef, 'permissionPresets')
     const agentPresets = serviceOf(this.ctxRef, 'agentPresets')
     const flare = serviceOf(this.ctxRef, 'flare')
+    const agents = serviceOf(this.ctxRef, 'agents')
     return {
       sessionData: sessionData !== undefined && typeof sessionData.open === 'function',
       permissionPresets: permissionPresets !== undefined && typeof permissionPresets.catalog === 'function',
@@ -137,6 +166,10 @@ class BridgeServer extends BaseServer {
       // The subagent runner (`@deepseek-ai/dsh-subagent`): its lifecycle and child-session
       // activity are relayed on `dsh-tui/subagent-progress` only when it is mounted.
       subagents: serviceOf(this.ctxRef, 'subagents') !== undefined,
+      // `agents` with `createFromData` (`@deepseek-ai/dsh-agent-loop`) is what spins up the
+      // ephemeral child a `dst/btw` side question runs on: without it the verb would only
+      // fail, so it is advertised together with `sessionData` only when this probe holds.
+      agents: agents !== undefined && typeof agents.createFromData === 'function',
     }
   }
 
@@ -155,6 +188,7 @@ class BridgeServer extends BaseServer {
     // The Flare provider's verbs live in ./flare.ts; an unadvertised `flare/*` call still
     // reaches them and fails with its own explanation instead of a silent no-op.
     if (isFlareMethod(method)) return await flareRequest(this.flareHost(), method, params)
+    if (isDstMethod(method)) return await this.dstBtw.request(method, params)
     switch (method) {
       case BRIDGE_METHODS.sessionCancel: return this.cancelSession(params)
       case BRIDGE_METHODS.sessionClose: return this.closeSession(params)
@@ -234,6 +268,9 @@ class BridgeServer extends BaseServer {
     const sessions = this.sessionsMap()
     const record = sessions.get(sessionId)
     try { (this as any).sessionCreations?.delete?.(sessionId) } catch { /* optional private map */ }
+    // A `/btw` run the client started on this session outlives the record: cancel it before
+    // the record is dropped, so closing a session never leaves a child agent running.
+    this.dstBtw.cancelSession(sessionId)
     if (record === undefined) return { closed: false }
     sessions.delete(sessionId)
     await record.handle.dispose()

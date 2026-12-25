@@ -22,6 +22,11 @@
  * streams it would never emit. It applies the other way round to the subagent stream:
  * `dsh-tui/subagent-progress` relays the `subagents` service's lifecycle, which a
  * DSH-base profile mounts and a Flare profile does not.
+ *
+ * An entry may also need several services at once (`needs: [...]`), and it is advertised
+ * only when every one of them is present: the DST `/btw` verbs fork a transcript through
+ * `sessionData` and start the ephemeral child through `agents`, so neither service alone
+ * is enough to serve them.
  */
 
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
@@ -43,7 +48,13 @@ export const NOTIFICATIONS = [
 ] as const
 
 /** Optional profile services an advertised verb or channel can depend on. */
-export type BridgeServiceName = 'sessionData' | 'permissionPresets' | 'agentPresets' | 'flare' | 'subagents'
+export type BridgeServiceName =
+  | 'sessionData'
+  | 'permissionPresets'
+  | 'agentPresets'
+  | 'flare'
+  | 'subagents'
+  | 'agents'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -57,12 +68,21 @@ export interface BridgeServiceAvailability {
   flare?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
+  /**
+   * The profile provides the `agents` service with `createFromData` (`@deepseek-ai/dsh-agent-loop`):
+   * the one probe that says an ephemeral child agent can be spun up at all.
+   */
+  agents?: boolean
 }
 
-/** One advertised entry and the service it needs (if any). */
+/** One advertised entry and the services it needs (if any). */
 interface GatedEntry {
-  /** Set when serving the entry requires a service the profile may not mount. */
-  needs?: BridgeServiceName
+  /**
+   * Set when serving the entry requires services the profile may not mount. A list means
+   * every listed service must be present (the DST `/btw` verbs need `sessionData` *and*
+   * `agents`); absent means the entry is unconditional.
+   */
+  needs?: BridgeServiceName | readonly BridgeServiceName[]
 }
 
 /** One extension verb, in advertisement order, and the service it needs (if any). */
@@ -87,6 +107,11 @@ const METHODS: readonly MethodEntry[] = [
   { method: BRIDGE_METHODS.permissionCatalog, needs: 'permissionPresets' },
   { method: BRIDGE_METHODS.presetList, needs: 'agentPresets' },
   { method: BRIDGE_METHODS.presetSelect, needs: 'agentPresets' },
+  // `dst/btw` forks the parent transcript into an in-memory ephemeral child agent: it needs
+  // `sessionData` for the fork and `agents` (`createFromData`) to start that child. It never
+  // touches the subagent runner, so `subagents` gates only the progress stream below.
+  { method: 'dst/btw', needs: ['sessionData', 'agents'] },
+  { method: 'dst/btw-cancel', needs: ['sessionData', 'agents'] },
   { method: 'flare/allow-session', needs: 'flare' },
   { method: 'flare/btw', needs: 'flare' },
   { method: 'flare/btw-cancel', needs: 'flare' },
@@ -121,8 +146,11 @@ export interface BridgeCapabilities {
   notifications: string[]
 }
 
-function available(availability: BridgeServiceAvailability, needs: BridgeServiceName | undefined): boolean {
-  return needs === undefined || availability[needs] === true
+/** Whether every service `needs` names is mounted (an absent requirement is always met). */
+function available(availability: BridgeServiceAvailability, needs: GatedEntry['needs']): boolean {
+  if (needs === undefined) return true
+  const required: readonly BridgeServiceName[] = typeof needs === 'string' ? [needs] : needs
+  return required.every(name => availability[name] === true)
 }
 
 /**

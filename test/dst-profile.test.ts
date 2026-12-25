@@ -1,10 +1,12 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { advertisedNotifications, bridgeCapabilities } from '../src/bridge/capabilities.js'
-import { compactOneLineArgs, subscribeSubagentProgress, type SubagentProgressEvent } from '../src/bridge/dst.js'
+import { compactOneLineArgs, createDstBtwRunner, DST_BTW_ALLOWED_TOOLS, subscribeSubagentProgress, type SubagentProgressEvent } from '../src/bridge/dst.js'
+import { exportSessionMarkdown } from '../src/core/export.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstActivityStatus, dstFooterBadges, renderPlanExitResult, renderSubagentLane, renderTodoResult, todoListLines } from '../src/profiles/dst/render.js'
-import { applyDstNotification, applyDstSessionEvent, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstTodo } from '../src/profiles/dst/state.js'
+import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstTodo } from '../src/profiles/dst/state.js'
 import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
 import { activityLines, footerLine } from '../src/ui/chrome.js'
@@ -197,10 +199,19 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
   })
 
   it('advertises the subagent stream only for a profile that mounts the runner', () => {
-    // The DSH-base profile (`dsh-base` + subagents).
-    const dst = bridgeCapabilities({ sessionData: true, permissionPresets: true, agentPresets: true, subagents: true })
+    // The DSH-base profile (`dsh-base` + subagents + the agent loop's `agents`).
+    const dst = bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true, subagents: true, agents: true,
+    })
     expect(dst.notifications).toEqual(['dsh-tui/stream', 'dsh-tui/subagent-progress'])
     expect(dst.methods).not.toContain('flare/btw')
+    // The DST `/btw` verbs need `agents` beside `sessionData`: the subagent runner on its
+    // own advertises neither verb, so the pair is only offered where it can run.
+    expect(dst.methods).toContain('dst/btw')
+    expect(dst.methods).toContain('dst/btw-cancel')
+    expect(bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true, subagents: true,
+    }).methods).not.toContain('dst/btw')
     // A Flare profile mounts no subagent runner: its capabilities never advertise the channel.
     const flare = bridgeCapabilities({ flare: true })
     expect(flare.notifications).not.toContain('dsh-tui/subagent-progress')
@@ -610,7 +621,13 @@ describe('dstProfile session state (live, replay, reset)', () => {
       data: { todos: [{ content: 'not Flare business', status: 'pending' }] },
     }, flareHost, { replaying: false })
     expect(flareSnapshot().profileState).toBeUndefined()
-    expect(flareProfile.chrome?.footerBadges).toBeUndefined()
+    // Flare renders only the permission preset badge, never DST's PLAN/goal/todos badges.
+    expect(flareProfile.chrome?.footerBadges?.(stateWith({ permissionPreset: 'danger-full-access' }), 130))
+      .toEqual([{ text: ' · perm danger-full-access', color: 'warn' }])
+    expect(flareProfile.chrome?.footerBadges?.(stateWith({ permissionPreset: 'read-only' }), 130))
+      .toEqual([{ text: ' · perm read-only', color: 'dim' }])
+    expect(flareProfile.chrome?.footerBadges?.(stateWith({ permissionPreset: 'default' }), 130)).toEqual([])
+    expect(flareProfile.chrome?.footerBadges?.(stateWith({ permissionPreset: 'danger-full-access' }), 100)).toEqual([])
     expect(flareProfile.tools?.isLaneTool?.('scout')).toBe(true)
     expect(flareProfile.tools?.isLaneTool?.('subagent')).toBeFalsy()
     expect(flareProfile.commands?.map(command => command.name)).toEqual(['/btw', '/servers'])
@@ -762,7 +779,7 @@ describe('/todos command', () => {
 
   it('leaves every other command to the core', () => {
     const { controller, info } = commandController(stateWith())
-    expect(dstProfile.handleCommand?.('/btw', '/btw why', 'why', controller)).toBe(false)
+    expect(dstProfile.handleCommand?.('/servers', '/servers', '', controller)).toBe(false)
     expect(dstProfile.handleCommand?.('/help', '/help', '', controller)).toBe(false)
     expect(info).toEqual([])
   })
@@ -1216,3 +1233,540 @@ describe('dst rendering keeps the fullscreen row invariant', () => {
 /** Compile-time guard: the DST profile still satisfies the seam. */
 const _dst: ProfileExtension = dstProfile
 void _dst
+
+// ---- DST /btw & /export parity ------------------------------------------------------------------------------------ //
+
+describe('dst /btw side questions (profile + bridge runner)', () => {
+  it('asks via dst/btw, streams steps from subagent-progress, renders markdown cards and cancels on Esc', async () => {
+    const requests: Array<{ method: string; params?: unknown }> = []
+    let resolveBtw: ((value: { output: string }) => void) | undefined
+    const state = stateWith({ sessionId: 's1', bridgeMethods: ['dst/btw', 'dst/btw-cancel'] })
+    const fake = fakeHost(state)
+    fake.host.append = (item) => { fake.host.set({ items: [...fake.snapshot().items, item] }) }
+    fake.host.request = (method: string, params?: unknown) => {
+      requests.push({ method, params })
+      if (method === 'dst/btw') return new Promise(resolve => { resolveBtw = resolve })
+      if (method === 'dst/btw-cancel') return Promise.resolve({ cancelled: 1 })
+      return Promise.resolve({})
+    }
+
+    // Empty question prints usage without making a request.
+    await askDstBtw(fake.host, '   ')
+    expect(requests).toEqual([])
+    expect(fake.notices.at(-1)?.text).toBe('Usage: /btw <question>')
+
+    // Live run: appends card, updates steps from dsh-tui/subagent-progress, resolves answer.
+    const pending = askDstBtw(fake.host, 'where is retry defined?')
+    const card = fake.snapshot().items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw')
+    expect(card).toMatchObject({ kind: 'btw', question: 'where is retry defined?', status: 'running' })
+    expect(dstProfile.isActivityAnimating?.(fake.snapshot())).toBe(true)
+
+    applyDstNotification('dsh-tui/subagent-progress', {
+      childId: card!.btwId, phase: 'tool', tool: 'grep', summary: 'retry',
+    }, fake.host)
+    const updatedCard = fake.snapshot().items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw')
+    expect(updatedCard?.steps).toEqual(['grep retry'])
+    // Progress for a btw card never invents a subagent lane.
+    expect(dstState(fake.snapshot()).subagents).toEqual({})
+
+    resolveBtw?.({ output: 'Defined in `src/retry.ts:12`.' })
+    await pending
+    const doneCard = fake.snapshot().items.find((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw')
+    expect(doneCard).toMatchObject({ status: 'done', output: 'Defined in `src/retry.ts:12`.' })
+
+    // Renders within width bounds and exports to Markdown.
+    const rendered = dstProfile.items?.renderCustomItem?.(doneCard!, logCtx(60), {}) ?? []
+    expect(rendered.length).toBeGreaterThan(2)
+    expectRowsFit(rendered, 60, 'dst btw card')
+    expect(rowTexts(rendered).join('\n')).toContain('Defined in src/retry.ts:12.')
+    const exported = exportSessionMarkdown(fake.snapshot(), { profile: dstProfile })
+    expect(exported).toContain('### Side question (`/btw`)')
+    expect(exported).toContain('**Question:** where is retry defined?')
+    expect(exported).toContain('Defined in `src/retry.ts:12`.')
+
+    // Esc cancels a running card via dst/btw-cancel without falling through.
+    const runningPending = askDstBtw(fake.host, 'second question')
+    const controller = { profileHost: fake.host } as unknown as SessionController
+    const escaped = await dstProfile.onEscape?.(fake.snapshot(), controller)
+    expect(escaped).toEqual({ flash: 'btw cancelled' })
+    expect(requests.at(-1)).toEqual({ method: 'dst/btw-cancel', params: { sessionId: 's1' } })
+    resolveBtw?.({ output: 'late' })
+    await runningPending
+    const cancelledCard = fake.snapshot().items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw').at(-1)
+    expect(cancelledCard?.status).toBe('cancelled')
+
+    // Missing capability warns cleanly.
+    const noCap = fakeHost(stateWith({ sessionId: 's1', bridgeMethods: ['session/cancel'] }))
+    await askDstBtw(noCap.host, 'test')
+    expect(noCap.notices.at(-1)?.text).toContain('dsh-tui bridge')
+    expect(await cancelDstBtw(noCap.host)).toBe(false)
+  })
+
+  it('bridge runner forks completed turns in memory, enforces read-only tools, streams steps and disposes', async () => {
+    const handlers = new Map<string, Array<(...args: any[]) => any>>()
+    const notifications: Array<{ method: string; payload: unknown }> = []
+    let disposed = false
+    let sandboxModeSet: string | undefined
+    let createdData: any
+    let createdChildId = ''
+
+    const ctx = {
+      on(event: string, fn: (...args: any[]) => any) {
+        const list = handlers.get(event) ?? []
+        list.push(fn)
+        handlers.set(event, list)
+        return () => { handlers.set(event, (handlers.get(event) ?? []).filter(f => f !== fn)) }
+      },
+      get(name: string) {
+        if (name === 'sessionData') return { kind: 'fake-session-data' }
+        if (name === 'workingDirectory') return { get: () => '/repo', set: async () => {} }
+        if (name === 'agents') {
+          return {
+            async createFromData(data: any, options: any) {
+              createdData = data
+              createdChildId = data.log.header.id
+              const child = {
+                id: createdChildId,
+                session: { id: createdChildId },
+                followup() {
+                  // Simulate: blocked bash call, allowed read call, assistant reply, turn/end.
+                  queueMicrotask(async () => {
+                    const preExec = handlers.get('tools/pre-execute') ?? []
+                    const bashVerdict = await preExec[0]({ name: 'bash', agent: child }, () => ({ kind: 'allow' }))
+                    expect(bashVerdict).toMatchObject({ kind: 'deny' })
+                    const readVerdict = await preExec[0]({ name: 'read', agent: child }, () => ({ kind: 'allow' }))
+                    expect(readVerdict).toEqual({ kind: 'allow' })
+                    expect(DST_BTW_ALLOWED_TOOLS.has('read')).toBe(true)
+                    expect(DST_BTW_ALLOWED_TOOLS.has('bash')).toBe(false)
+
+                    for (const fn of [...(handlers.get('session/event') ?? [])]) {
+                      fn({ id: createdChildId }, { type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ path: 'README.md' }) } })
+                      fn({ id: createdChildId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Answer from fork.' }] } } })
+                      fn({ id: createdChildId }, { type: 'turn/end', data: { reason: 'completed' } })
+                    }
+                  })
+                },
+                cancel() {},
+              }
+              await options.setup?.(ctx, child)
+              return { agent: child, async dispose() { disposed = true } }
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const parentEvents = [
+      { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: 'hi' }] } },
+      { type: 'turn/end', seq: 1, data: { reason: 'completed' } },
+      { type: 'user/message', seq: 2, data: { content: [{ type: 'text', text: 'in flight turn' }] } },
+    ]
+    const runner = createDstBtwRunner({
+      ctx,
+      agentFor: async () => ({
+        session: { id: 'parent-1', seq: 3, header: { cwd: '/repo' }, readEvents: async () => parentEvents },
+        model: { current: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) },
+      }),
+      hasSession: id => id === 'parent-1',
+      notify: (method, payload) => { notifications.push({ method, payload }) },
+      dsh: {
+        createUserMessage: input => input,
+        ArraySessionData: class { constructor(public log: unknown, public service: unknown) {} },
+        buildSessionHeader: (id, fields) => ({ id, ...(fields ?? {}) }),
+        buildForkSeed: (events, at) => events.slice(0, at + 1),
+        checkSessionLog: (_id, header, seed, inherited) => ({ header, seed, inherited }),
+        setSandboxMode: (_session, mode) => { sandboxModeSet = mode },
+      },
+    })
+
+    const result = await runner.request('dst/btw', {
+      sessionId: 'parent-1', question: 'what is in README?', callId: 'btw-1',
+    })
+    expect(result).toEqual({ output: 'Answer from fork.' })
+    expect(disposed).toBe(true)
+    expect(sandboxModeSet).toBe('read-only')
+    // Forked at completed turn/end seq 1 (excluding the in-flight seq 2 event).
+    expect(createdData.log.inherited).toBe(2)
+    expect(createdData.log.seed).toHaveLength(2)
+    expect(notifications).toEqual([{
+      method: 'dsh-tui/subagent-progress',
+      payload: {
+        sessionId: 'parent-1', childId: 'btw-1', runId: 'btw-1', provider: 'btw',
+        phase: 'tool', tool: 'read', summary: 'README.md',
+      },
+    }])
+    // Listeners were detached cleanly.
+    expect(handlers.get('tools/pre-execute')).toEqual([])
+    expect(handlers.get('session/event')).toEqual([])
+  })
+
+  it('enriches /export with todo_write checklists and exit_plan_mode plans', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 't1', name: 'todo_write', args: JSON.stringify({ todos: [{ content: 'build', status: 'completed' }, { content: 'test', status: 'in_progress' }] }), startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 't1', name: 'todo_write', status: 'ok', output: 'saved' },
+      { id: 3, kind: 'tool-call', callId: 'p1', name: 'exit_plan_mode', args: JSON.stringify({ plan: '# Ship it\n\n- step 1' }), startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'p1', name: 'exit_plan_mode', status: 'ok', output: 'approved' },
+    ]
+    const md = exportSessionMarkdown(stateWith({ items }), { profile: dstProfile })
+    expect(md).toContain('**Checklist:**\n\n- [x] build\n- [ ] test _(in progress)_')
+    expect(md).toContain('**Plan:**\n\n# Ship it\n\n- step 1')
+  })
+})
+
+/**
+ * A fake bridge context for the `/btw` runner tests: listeners by event name (honouring
+ * `{ prepend: true }`), plus the `agents`, `sessionData` and `workingDirectory` services.
+ */
+function btwRunnerHarness(options: {
+  /** Runs once the parent message is delivered to the fake child agent. */
+  drive?: (tools: { emit: (event: string, ...args: any[]) => void; child: any }) => void | Promise<void>
+  /** The child context handed to `createFromData`'s setup hook (defaults to the bridge ctx). */
+  childCtx?: (ctx: any, child: any) => any
+  /** Called with the notification list so a test can assert the streamed steps. */
+  onNotify?: (notifications: Array<{ method: string; payload: unknown }>) => void
+  /** Awaited inside `agentFor` before the parent agent resolves (a startup-await gate). */
+  agentForGate?: () => Promise<void>
+  /** Whether the fake connection claims to hold a session (default: only `parent-1`). */
+  hasSession?: (sessionId: string) => boolean
+  /** The parent transcript the fork reads (default: one completed turn). */
+  parentEvents?: Array<Record<string, unknown>>
+} = {}) {
+  const handlers = new Map<string, Array<(...args: any[]) => any>>()
+  const notifications: Array<{ method: string; payload: unknown }> = []
+  const state = {
+    disposed: false,
+    childId: '',
+    sandboxMode: undefined as string | undefined,
+    /** Every header the runner built, in call order. */
+    headers: [] as Array<Record<string, unknown>>,
+    /** How many ephemeral child agents were created. */
+    created: 0,
+    /** Whether the fake child's `cancel()` was invoked. */
+    childCancelled: false,
+  }
+  const emit = (event: string, ...args: any[]): void => {
+    for (const handler of [...(handlers.get(event) ?? [])]) handler(...args)
+  }
+  const ctx: any = {
+    on(event: string, fn: (...args: any[]) => any, opts?: { prepend?: boolean }) {
+      const list = handlers.get(event) ?? []
+      if (opts?.prepend === true) list.unshift(fn)
+      else list.push(fn)
+      handlers.set(event, list)
+      return () => { handlers.set(event, (handlers.get(event) ?? []).filter(entry => entry !== fn)) }
+    },
+    get(name: string) {
+      if (name === 'sessionData') return { kind: 'fake-session-data' }
+      if (name === 'workingDirectory') return { get: () => '/repo', set: async () => {} }
+      if (name !== 'agents') return undefined
+      return {
+        async createFromData(data: any, createOptions: any) {
+          state.childId = data.log.header.id
+          state.created += 1
+          const child: any = {
+            id: state.childId,
+            session: { id: state.childId },
+            followup() {
+              queueMicrotask(() => { void Promise.resolve(options.drive?.({ emit, child })) })
+            },
+            cancel() { state.childCancelled = true },
+          }
+          await createOptions.setup?.(options.childCtx?.(ctx, child) ?? ctx, child)
+          return { agent: child, async dispose() { state.disposed = true } }
+        },
+      }
+    },
+  }
+  const parentEvents = options.parentEvents ?? [
+    { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: 'hi' }] } },
+    { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } },
+  ]
+  const runner = createDstBtwRunner({
+    ctx,
+    agentFor: async () => {
+      await options.agentForGate?.()
+      return {
+        session: { id: 'parent-1', seq: 2, header: { cwd: '/repo' }, readEvents: async () => parentEvents },
+        model: { current: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) },
+      }
+    },
+    hasSession: options.hasSession ?? (id => id === 'parent-1'),
+    notify: (method, payload) => {
+      notifications.push({ method, payload })
+      options.onNotify?.(notifications)
+    },
+    dsh: {
+      createUserMessage: input => input,
+      ArraySessionData: class { constructor(public log: unknown, public service: unknown) {} },
+      buildSessionHeader: (id, fields) => {
+        const header = { id, ...(fields ?? {}) }
+        state.headers.push(header)
+        return header
+      },
+      buildForkSeed: (events, at) => events.slice(0, at + 1),
+      checkSessionLog: (_id, header, seed, inherited) => ({ header, seed, inherited }),
+      setSandboxMode: (_session, mode) => { state.sandboxMode = mode },
+    },
+  })
+  return { runner, handlers, notifications, state, emit, ctx }
+}
+
+const ask = (runner: ReturnType<typeof createDstBtwRunner>) =>
+  runner.request('dst/btw', { sessionId: 'parent-1', question: 'why?', callId: 'btw-1' })
+
+describe('dst /btw runner: failed turns and read-only tool enforcement (review H2, H3)', () => {
+  it('fails the run when the child turn ends with a real error reason (H2)', async () => {
+    // Real dsh ends a failed turn with `reason: { kind: 'error', error: { message, code } }`;
+    // the runner only looked for a never-emitted `session/event` of type `error`, so a failed
+    // /btw resolved as an empty `✓ done`.
+    const failing = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial' }] } } })
+        emit('session/event', { id: child.id }, {
+          type: 'turn/end',
+          data: { reason: { kind: 'error', error: { message: 'upstream 500', code: 'server' } } },
+        })
+      },
+    })
+    await expect(ask(failing.runner)).rejects.toThrow('upstream 500')
+    expect(failing.state.disposed).toBe(true)
+
+    // The bare `reason: 'error'` spelling, and an error reason with no message text.
+    for (const reason of ['error', { kind: 'error' }, { kind: 'error', error: {} }] as const) {
+      const harness = btwRunnerHarness({
+        drive: ({ emit, child }) => {
+          emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason } })
+        },
+      })
+      await expect(ask(harness.runner), JSON.stringify(reason)).rejects.toThrow('btw turn failed')
+    }
+
+    // Failing the step through `agent/error` fails the run even without a `turn/end`.
+    const agentError = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        emit('agent/error', { agent: child, turn: 1, step: 1, error: new Error('agent exploded') })
+      },
+    })
+    await expect(ask(agentError.runner)).rejects.toThrow('agent exploded')
+
+    // An `agent/error` for a different agent is ignored: the run still completes normally.
+    const otherAgent = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        emit('agent/error', { agent: { id: 'someone-else', session: { id: 'someone-else' } }, turn: 1, step: 1, error: new Error('unrelated') })
+        emit('session/event', { id: child.id }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'answered' }] } } })
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(otherAgent.runner)).resolves.toEqual({ output: 'answered' })
+
+    // Abort reasons still read as a cancel rather than a failure.
+    const aborted = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+      },
+    })
+    await expect(ask(aborted.runner)).rejects.toThrow('btw cancelled')
+  })
+
+  it('hides mutating tools from the child schema and denies them behind a prepended allow listener (H3)', async () => {
+    // Real @deepseek-ai/dsh-tools: a Cordis context with the tools service and a minimal
+    // root registry, so `restrict`/`guard`/`execute` behave exactly as the host's do.
+    const { createRequire } = await import('node:module')
+    const { pathToFileURL } = await import('node:url')
+    const requireFromTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools'))
+    const { Context } = await import(pathToFileURL(requireFromTools.resolve('@deepseek-ai/cordis')).href) as any
+    const { createScope } = await import(pathToFileURL(requireFromTools.resolve('@deepseek-ai/dsh-scope')).href) as any
+    const toolsModule = await import('@deepseek-ai/dsh-tools') as any
+    const ToolsService = toolsModule.default
+
+    const root: any = (() => {
+      const includes: Array<{ get: Function; getAll: Function }> = []
+      return {
+        register: () => () => {},
+        include: (registry: any) => { includes.push(registry); return () => {} },
+        get: (name: string, scope?: unknown) => {
+          for (const registry of includes) {
+            const entry = registry.get(name, scope)
+            if (entry !== undefined) return entry
+          }
+          return undefined
+        },
+        getAll: (scope?: unknown) => includes.flatMap(registry => [...registry.getAll(scope)]),
+      }
+    })()
+
+    const runs: string[] = []
+    const baseCtx: any = new Context()
+    // Only the system-prompt registration the tools service performs is stubbed.
+    baseCtx.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, context: () => () => {}, getSectionOrder: () => 0 })
+    new ToolsService(baseCtx)
+    baseCtx.tools.setRoot(root)
+    for (const name of ['read', 'bash', 'write']) {
+      baseCtx.tools.register(toolsModule.defineTool({
+        name,
+        description: name,
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args: any, value: string) => [{ type: 'text', text: value }] },
+        execute: async () => { runs.push(name); return `${name}-ran` },
+      }))
+    }
+    const childKey = {}
+    const childScope = createScope(baseCtx, childKey)
+
+    const harness = btwRunnerHarness({
+      childCtx: () => childScope.ctx,
+      drive: async ({ emit, child }) => {
+        // `setup` ran with the child's scoped context: the mutating tools are gone from the
+        // schema the child's model would see, and cannot be resolved by name.
+        expect(childScope.ctx.tools.getAll(childKey).map((definition: any) => definition.name)).toEqual(['read'])
+        expect(baseCtx.tools.get('bash', childKey)).toBeUndefined()
+        expect(baseCtx.tools.get('write', childKey)).toBeUndefined()
+
+        // A `{ prepend: true }` policy listener that allows everything runs before the guard;
+        // the monotonic guard still denies the mutating call, so its body never runs.
+        childScope.ctx.on('tools/pre-execute', () => ({ kind: 'allow' }), { prepend: true })
+        const batch = await baseCtx.tools.execute({
+          calls: [
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'rm -rf /' }) },
+            { type: 'tool-call', id: 'c2', name: 'read', arguments: JSON.stringify({ path: 'README.md' }) },
+          ],
+          signal: new AbortController().signal,
+          agent: childKey,
+        })
+        const outcomes = batch.results as Array<{ callId: string; result: { isError: boolean; content?: Array<{ text?: string }> } }>
+        const bash = outcomes.find(entry => entry.callId === 'c1')
+        const read = outcomes.find(entry => entry.callId === 'c2')
+        expect(bash?.result.isError).toBe(true)
+        expect(bash?.result.content?.[0]?.text ?? '').not.toContain('bash-ran')
+        expect(read?.result.isError).toBe(false)
+        expect(runs).toEqual(['read'])
+
+        emit('session/event', { id: child.id }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'read only answer' }] } } })
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+
+    await expect(ask(harness.runner)).resolves.toEqual({ output: 'read only answer' })
+    // Only the read-only tool body ran: the mutating call was denied before dispatch.
+    expect(runs).toEqual(['read'])
+    await childScope.dispose()
+  })
+
+  it('keeps the prepended pre-execute denial as defense in depth when the child has no tools service', async () => {
+    const harness = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        const listeners = harness.handlers.get('tools/pre-execute') ?? []
+        expect(listeners).toHaveLength(1)
+        const verdict = listeners[0]!({ name: 'bash', agent: child }, () => ({ kind: 'allow' }))
+        expect(verdict).toMatchObject({ kind: 'deny' })
+        expect(String((verdict as { reason?: string }).reason)).toContain('not callable in a read-only /btw side question')
+        const allowed = listeners[0]!({ name: 'read', agent: child }, () => ({ kind: 'allow' }))
+        expect(allowed).toEqual({ kind: 'allow' })
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(harness.runner)).resolves.toEqual({ output: '' })
+  })
+})
+
+/** Poll until `predicate` holds, so a test can observe an in-flight run at a known point. */
+async function waitUntil(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+describe('dst /btw runner: startup cancellation, close-session cleanup and the side header (review M2, M3, M6)', () => {
+  it('cancels a /btw run that is still inside its startup awaits (M3)', async () => {
+    let releaseAgentFor: () => void = () => {}
+    const agentForGate = new Promise<void>((resolve) => { releaseAgentFor = resolve })
+    const harness = btwRunnerHarness({
+      agentForGate: () => agentForGate,
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    // The run is inside `agentFor` — its first await — and must already be cancellable.
+    const pending = ask(harness.runner)
+    expect(await harness.runner.request('dst/btw-cancel', { sessionId: 'parent-1' })).toEqual({ cancelled: 1 })
+    releaseAgentFor()
+    await expect(pending).rejects.toThrow('btw cancelled')
+    // The cancel landed before any child existed: no ephemeral agent was ever created.
+    expect(harness.state.created).toBe(0)
+    // The tracked run is gone: a second cancel finds nothing to cancel.
+    expect(await harness.runner.request('dst/btw-cancel', { sessionId: 'parent-1' })).toEqual({ cancelled: 0 })
+  })
+
+  it('cancels a tracked run for a session the connection no longer holds (M2)', async () => {
+    const harness = btwRunnerHarness({
+      hasSession: () => false,
+      drive: () => { /* hold the turn open until the cancel lands */ },
+    })
+    const pending = ask(harness.runner)
+    await waitUntil(() => harness.state.created === 1, 'the ephemeral child to start')
+    // `hasSession` is false, yet the live run is tracked and cancellable.
+    expect(await harness.runner.request('dst/btw-cancel', { sessionId: 'parent-1' })).toEqual({ cancelled: 1 })
+    await expect(pending).rejects.toThrow('btw cancelled')
+    expect(harness.state.childCancelled).toBe(true)
+    expect(harness.state.disposed).toBe(true)
+  })
+
+  it('cancels tracked runs through cancelSession, which closeSession calls before dropping the record (M2)', async () => {
+    const harness = btwRunnerHarness({
+      hasSession: () => false,
+      drive: () => { /* hold the turn open until the session closes */ },
+    })
+    const pending = ask(harness.runner)
+    await waitUntil(() => harness.state.created === 1, 'the ephemeral child to start')
+    expect(harness.runner.cancelSession('parent-1')).toBe(1)
+    await expect(pending).rejects.toThrow('btw cancelled')
+    expect(harness.state.childCancelled).toBe(true)
+    expect(harness.runner.cancelSession('parent-1')).toBe(0)
+    // A session with no tracked run is a no-op, and an empty id cancels nothing.
+    expect(harness.runner.cancelSession('other-session')).toBe(0)
+    expect(harness.runner.cancelSession('')).toBe(0)
+
+    // BridgeServer.closeSession cancels the session's `/btw` runs before it drops the record.
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    const start = source.indexOf('private async closeSession(')
+    expect(start).toBeGreaterThan(0)
+    const closeSession = source.slice(start)
+    const cancelAt = closeSession.indexOf('this.dstBtw.cancelSession(sessionId)')
+    const deleteAt = closeSession.indexOf('sessions.delete(sessionId)')
+    expect(cancelAt).toBeGreaterThan(0)
+    expect(deleteAt).toBeGreaterThan(cancelAt)
+  })
+
+  it('marks both child header shapes as a seeded side session of the parent (M6)', async () => {
+    // A parent whose only turn is still in flight: no `turn/end` to fork at, so the runner
+    // takes the unseeded header path.
+    const unseeded = btwRunnerHarness({
+      parentEvents: [{ type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: 'hi' }] } }],
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(unseeded.runner)).resolves.toEqual({ output: '' })
+    expect(unseeded.state.headers).toHaveLength(1)
+    // `origin: 'side'` plus `parentSession` name the child; `isSeeded: true` is what keeps
+    // `dsh-session-title` from scheduling a background title completion for it.
+    expect(unseeded.state.headers[0]).toMatchObject({
+      cwd: '/repo', isSeeded: true, parentSession: 'parent-1', origin: 'side',
+    })
+
+    // The seeded (forked) header carries the same side-session identity.
+    const seeded = btwRunnerHarness({
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(seeded.runner)).resolves.toEqual({ output: '' })
+    expect(seeded.state.headers).toHaveLength(1)
+    expect(seeded.state.headers[0]).toMatchObject({
+      cwd: '/repo', isSeeded: true, parentSession: 'parent-1', origin: 'side',
+    })
+  })
+})

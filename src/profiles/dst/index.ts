@@ -10,17 +10,32 @@
  * state in `SessionState.profileState`, passes it to the renderers and never reads its
  * shape.
  */
+import { parseArgs } from '../../core/tools.js'
+import type { SessionState } from '../../core/session.js'
+import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
 import type { ProfileExtension } from '../types.js'
-import { dstActivityStatus, dstArgSummary, dstFooterBadges, renderPlanExitResult, renderSubagentLane, renderTodoResult, todoListLines } from './render.js'
-import { applyDstNotification, applyDstSessionEvent, dstState } from './state.js'
+import {
+  dstActivityStatus, dstArgSummary, dstFooterBadges, planMarkdown, renderPlanExitResult, renderSubagentLane,
+  renderTodoResult, todoListLines,
+} from './render.js'
+import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
+
+function busyState(state: SessionState): boolean {
+  return state.inFlight || state.status === 'running'
+}
 
 export const dstProfile: ProfileExtension = {
   id: 'dst',
   commands: [
+    { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
     { name: '/todos', about: 'show the current session todo checklist', group: 'Session', kind: 'local' },
   ],
+  shortcutOverrides: {
+    esc: 'stop the model or /btw',
+  },
   chrome: {
-    activityStatus: (state, runningTool, nowMs) => dstActivityStatus(state, runningTool, nowMs),
+    busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
+    activityStatus: (state, runningTool, nowMs) => dstActivityStatus(state, runningTool, nowMs) ?? btwActivityStatus(state, nowMs),
     footerBadges: (state, width) => dstFooterBadges(state, width),
   },
   tools: {
@@ -34,6 +49,41 @@ export const dstProfile: ProfileExtension = {
       return undefined
     },
   },
+  items: {
+    isLiveItem: item => isLiveBtwItem(item),
+    renderCustomItem(item, ctx, folds) {
+      if (item.kind !== 'btw') return undefined
+      return renderBtwCard(item, ctx.width, {
+        ...(folds === undefined ? {} : { folds }),
+        expanded: ctx.expanded,
+        inTurn: ctx.inTurn === true,
+      })
+    },
+  },
+  exportToolDetails(call, result, state) {
+    if (call.name === 'todo_write' && result?.status !== 'error') {
+      const args = parseArgs(call.args)
+      const fromCall = args === undefined ? [] : normalizeTodos(args.todos)
+      const todos = fromCall.length > 0 ? fromCall : dstState(state).todos
+      if (todos.length === 0) return undefined
+      const lines = todos.map(todo => {
+        const mark = todo.status === 'completed' ? 'x' : ' '
+        const note = todo.status === 'in_progress' ? ' _(in progress)_' : ''
+        return `- [${mark}] ${todo.content}${note}`
+      })
+      return `**Checklist:**\n\n${lines.join('\n')}`
+    }
+    if (call.name === 'exit_plan_mode') {
+      const plan = planMarkdown({ call, ...(result === undefined ? {} : { result }) })
+      if (plan === undefined || plan.trim().length === 0) return undefined
+      return `**Plan:**\n\n${plan.trim()}`
+    }
+    return undefined
+  },
+  exportCustomItem(item, _state) {
+    if (item.kind !== 'btw') return undefined
+    return btwCardMarkdown(item)
+  },
   onSessionEvent(event, host, options) {
     applyDstSessionEvent(event, host, options ?? {})
   },
@@ -44,7 +94,17 @@ export const dstProfile: ProfileExtension = {
     if (host.state.profileState !== undefined) host.set({ profileState: undefined })
   },
   onNotification: (method, params, host) => applyDstNotification(method, params, host),
-  handleCommand(name, _raw, _args, controller) {
+  async onEscape(state, controller) {
+    if (runningBtw(state) === undefined) return undefined
+    const cancelled = await cancelDstBtw(controller.profileHost)
+    return cancelled ? { flash: 'btw cancelled' } : {}
+  },
+  isActivityAnimating: state => runningBtw(state) !== undefined,
+  handleCommand(name, _raw, args, controller) {
+    if (name === '/btw') {
+      void askDstBtw(controller.profileHost, args)
+      return true
+    }
     if (name !== '/todos') return false
     const todos = dstState(controller.getSnapshot()).todos
     if (todos.length === 0) {

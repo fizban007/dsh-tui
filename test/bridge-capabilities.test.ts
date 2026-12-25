@@ -20,14 +20,20 @@ const ALWAYS_AVAILABLE = [
   'llm/model',
 ]
 
-/** Verbs each optional service adds, in advertisement order. */
+/**
+ * Verbs each optional service adds on its own, in advertisement order.
+ *
+ * `subagents` and `agents` add none by themselves: the subagent runner gates only its
+ * progress channel, and the DST `/btw` verbs need `sessionData` *and* `agents` together
+ * (see the composite-requirement test below).
+ */
 const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   sessionData: ['session/fork'],
   permissionPresets: ['permission/catalog'],
   agentPresets: ['preset/list', 'preset/select'],
   flare: ['flare/allow-session', 'flare/btw', 'flare/btw-cancel', 'flare/discover-servers', 'flare/set-endpoint'],
-  // The subagent runner gates a notification channel, not a verb.
   subagents: [],
+  agents: [],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -37,6 +43,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   agentPresets: [],
   flare: ['dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
   subagents: ['dsh-tui/subagent-progress'],
+  agents: [],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -53,6 +60,8 @@ const ALL_METHODS = [
   'permission/catalog',
   'preset/list',
   'preset/select',
+  'dst/btw',
+  'dst/btw-cancel',
   'flare/allow-session',
   'flare/btw',
   'flare/btw-cancel',
@@ -73,6 +82,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agentPresets: false,
       flare: false,
       subagents: false,
+      agents: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -102,9 +112,52 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agentPresets: true,
       flare: true,
       subagents: true,
+      agents: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(17)
+    expect(advertisedMethods(all)).toHaveLength(19)
+  })
+
+  it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
+    // `/btw` on a DSH-base profile forks the transcript through `sessionData` and starts
+    // the ephemeral child through `agents.createFromData`; the subagent runner is only
+    // what emits `dsh-tui/subagent-progress`. Neither half of the pair is enough, and the
+    // runner alone adds no verb at all.
+    const half = [
+      { sessionData: true },
+      { agents: true },
+      { subagents: true },
+      { sessionData: true, subagents: true },
+      { agents: true, subagents: true },
+      { flare: true, sessionData: true },
+    ] as BridgeServiceAvailability[]
+    for (const availability of half) {
+      const methods = advertisedMethods(availability)
+      expect(methods, JSON.stringify(availability)).not.toContain('dst/btw')
+      expect(methods, JSON.stringify(availability)).not.toContain('dst/btw-cancel')
+    }
+    const both = [
+      { sessionData: true, agents: true },
+      { sessionData: true, agents: true, subagents: true },
+      { sessionData: true, agents: true, flare: true },
+    ] as BridgeServiceAvailability[]
+    for (const availability of both) {
+      const methods = advertisedMethods(availability)
+      expect(methods, JSON.stringify(availability)).toContain('dst/btw')
+      expect(methods, JSON.stringify(availability)).toContain('dst/btw-cancel')
+    }
+    // The pair is advertised in declaration order, after `preset/select` and before the
+    // `flare/*` verbs, whichever other services are mounted alongside.
+    const ordered = advertisedMethods({ sessionData: true, agents: true, flare: true })
+    expect(ordered.indexOf('dst/btw')).toBeLessThan(ordered.indexOf('flare/allow-session'))
+    expect(ordered.indexOf('dst/btw-cancel')).toBe(ordered.indexOf('dst/btw') + 1)
+    // The runner gates only its own stream: a profile with `sessionData` + `agents` but no
+    // `subagents` advertises the verbs and no subagent channel.
+    expect(advertisedNotifications({ sessionData: true, agents: true })).toEqual(['dsh-tui/stream'])
+    expect(advertisedNotifications({ subagents: true })).toEqual([
+      'dsh-tui/stream',
+      'dsh-tui/subagent-progress',
+    ])
   })
 
   it('each optional service unlocks exactly its own notification channels', () => {
@@ -174,36 +227,43 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     })
     // A plain DSH profile (all services off): core verbs only, stream only.
     expect(bridgeCapabilities({
-      sessionData: false, permissionPresets: false, agentPresets: false, flare: false, subagents: false,
+      sessionData: false, permissionPresets: false, agentPresets: false, flare: false, subagents: false, agents: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
-    // A Flare profile (everything the Flare provider needs, no subagent runner): all
-    // verbs, and only its own two streams.
+    // A Flare profile (everything the Flare provider needs, no subagent runner and no
+    // ephemeral-agent probe): all the Flare verbs, and only its own two streams.
     const flareProfile = bridgeCapabilities({
       sessionData: true,
       permissionPresets: true,
       agentPresets: true,
       flare: true,
       subagents: false,
+      agents: false,
     })
     expect(flareProfile).toEqual({
       version: PROTOCOL_VERSION,
-      methods: ALL_METHODS,
+      methods: advertisedMethods({ sessionData: true, permissionPresets: true, agentPresets: true, flare: true }),
       notifications: ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
     })
-    // A DSH-base profile (`dsh-base` + `subagents`): the core verbs,
-    // session/fork and the subagent stream.
+    expect(flareProfile.methods).not.toContain('dst/btw')
+    // A DSH-base profile (`dsh-base` + `subagents` + the agent loop's `agents`): the core
+    // verbs, session/fork, dst/btw and the subagent stream.
     const dstProfile = bridgeCapabilities({
       sessionData: true,
       permissionPresets: true,
       agentPresets: true,
       flare: false,
       subagents: true,
+      agents: true,
     })
     expect(dstProfile).toEqual({
       version: PROTOCOL_VERSION,
-      methods: advertisedMethods({ sessionData: true, permissionPresets: true, agentPresets: true }),
+      methods: advertisedMethods({
+        sessionData: true, permissionPresets: true, agentPresets: true, subagents: true, agents: true,
+      }),
       notifications: ['dsh-tui/stream', 'dsh-tui/subagent-progress'],
     })
+    expect(dstProfile.methods).toContain('dst/btw')
+    expect(dstProfile.methods).toContain('dst/btw-cancel')
     expect(dstProfile.methods).not.toContain('flare/btw')
   })
 })

@@ -1580,9 +1580,22 @@ export function App({
           return
         }
         if (isNativeCommand(parsed.name)) {
+          // The profile row and the per-command rules are keyed by the canonical name: an
+          // alias resolves to the command it stands for, so a profile that hides `/compact`
+          // hides its alias too and `/compact`'s argument rule still applies to what the
+          // user actually typed. The notice names the spelling the user typed.
+          const canonical = resolveCommand(parsed.name)?.name ?? parsed.name
           controller.addCommand(trimmed)
+          if (nativeCommands !== undefined && !nativeCommands.has(canonical)) {
+            controller.addNotice(`${parsed.name} is not available in this profile`, 'warn')
+            return
+          }
+          if (canonical === '/compact' && parsed.args.length > 0) {
+            controller.addNotice('Usage: /compact (no arguments)', 'dim')
+            return
+          }
           remember(trimmed)
-          if (parsed.name === '/permission' && parsed.args.length === 0) {
+          if (canonical === '/permission' && parsed.args.length === 0) {
             void openPermissionPicker()
             return
           }

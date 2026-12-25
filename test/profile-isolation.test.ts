@@ -59,26 +59,26 @@ describe('profile resolution (capability first, never the name alone)', () => {
 })
 
 describe('dst profile: no Flare surface', () => {
-  it('owns only its own /todos command and no shortcut overrides, so /btw never appears', () => {
+  it('owns /btw and /todos and never exposes Flare-only /servers', () => {
     expect(dstProfile.id).toBe('dst')
-    // Phase 3 adds the DSH-base `/todos` checklist; nothing Flare-shaped joins it.
-    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/todos'])
-    expect(dstProfile.shortcutOverrides).toBeUndefined()
-    expect(menuMatches('/b', undefined, dstProfile.commands).map(command => command.name)).not.toContain('/btw')
-    expect(menuMatches('/btw', undefined, dstProfile.commands)).toEqual([])
+    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/btw', '/todos'])
+    expect(dstProfile.shortcutOverrides).toEqual({ esc: 'stop the model or /btw' })
+    expect(menuMatches('/bt', undefined, dstProfile.commands).map(command => command.name)).toContain('/btw')
+    expect(menuMatches('/ser', undefined, dstProfile.commands)).toEqual([])
     const names = shownCommands(undefined, dstProfile.commands, ['session/cancel', 'preset/list']).map(c => c.name)
-    expect(names).not.toContain('/btw')
+    expect(names).toContain('/btw')
     expect(names).toContain('/todos')
+    expect(names).not.toContain('/servers')
   })
 
-  it('shows the core placeholder and core shortcut wording, never a /btw hint', () => {
+  it('shows the /btw busy placeholder and esc wording while keeping the core default neutral', () => {
     const shortcuts = profileShortcuts(dstProfile.shortcutOverrides, dstProfile.extraShortcuts)
     const esc = shortcuts.find(([key]) => key === 'esc')
-    expect(esc).toEqual(['esc', 'stop the model'])
-    expect(shortcuts.some(([, what]) => what.includes('/btw'))).toBe(false)
-    expect(dstProfile.chrome?.busyPlaceholder).toBeUndefined()
-    // The core falls back to its own neutral placeholder when the profile has no hook.
-    const coreDefault = "Steer (Enter) · queue next (Tab)"
+    expect(esc).toEqual(['esc', 'stop the model or /btw'])
+    expect(dstProfile.chrome?.busyPlaceholder?.(stateWith({ status: 'running', inFlight: true }))).toContain('/btw')
+    expect(dstProfile.chrome?.busyPlaceholder?.(stateWith())).toBeUndefined()
+    // The core still falls back to its own neutral placeholder when a profile has no hook.
+    const coreDefault = 'Steer (Enter) · queue next (Tab)'
     expect(srcOf('ui/App.tsx')).toContain(coreDefault)
   })
 
@@ -88,21 +88,21 @@ describe('dst profile: no Flare surface', () => {
     expect(dstProfile.approval?.customizeApproval?.(approval, stateWith({ bridgeMethods: ['flare/allow-session'] }))).toBeUndefined()
   })
 
-  it('has no worker lane tools, no worker failure predicate and no /btw activity state', () => {
+  it('has no Flare worker lane tools or failure envelopes, and owns DST /btw lifecycle', () => {
     // Its only lane tool is the DSH-base `subagent` call; a Flare worker is never one.
     expect(dstProfile.tools?.isLaneTool?.('subagent')).toBe(true)
     expect(dstProfile.tools?.isLaneTool?.('scout')).toBe(false)
     expect(dstProfile.tools?.isLaneTool?.('audit')).toBe(false)
     expect(dstProfile.tools?.isLaneTool?.('modify')).toBe(false)
     expect(dstProfile.tools?.isToolResultFailure).toBeUndefined()
-    expect(dstProfile.items).toBeUndefined()
-    expect(dstProfile.isActivityAnimating).toBeUndefined()
-    const state = stateWith({
-      items: [{ id: 1, kind: 'btw', btwId: 'b1', question: 'q', status: 'running', steps: ['read a'], startedAt: 0 }],
-      status: 'running', inFlight: true,
-    })
-    expect(dstProfile.chrome?.activityStatus?.(state, undefined, 1000)).toBeUndefined()
-    expect(dstProfile.handleCommand?.('/btw', '/btw q', 'q', {} as never)).toBe(false)
+    const btwItem: SessionState['items'][number] = {
+      id: 1, kind: 'btw', btwId: 'b1', question: 'q', status: 'running', steps: ['read a'], startedAt: 0,
+    }
+    const idleBtw = stateWith({ items: [btwItem] })
+    expect(dstProfile.isActivityAnimating?.(idleBtw)).toBe(true)
+    expect(dstProfile.isActivityAnimating?.(stateWith())).toBe(false)
+    expect(dstProfile.chrome?.activityStatus?.(idleBtw, undefined, 5000)?.doing).toBe('btw · read a')
+    expect(dstProfile.handleCommand?.('/servers', '/servers', '', {} as never)).toBe(false)
   })
 
   it('keeps DSH-base tool argument summaries (web_search, subagent, todo_write)', () => {
@@ -141,6 +141,7 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
 
   it('upgrades the esc shortcut wording while the core keeps its neutral one', () => {
     expect(SHORTCUTS.find(([key]) => key === 'esc')).toEqual(['esc', 'stop the model'])
+    expect(SHORTCUTS.some(([key]) => key === 'ctrl+v')).toBe(false)
     const shortcuts = profileShortcuts(flareProfile.shortcutOverrides, flareProfile.extraShortcuts)
     expect(shortcuts.find(([key]) => key === 'esc')).toEqual(['esc', 'stop the model or /btw'])
   })

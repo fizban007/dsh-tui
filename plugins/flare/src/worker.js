@@ -42,6 +42,13 @@ export const WORKER_REASONING_TAIL_CHARS = 512;
  * every 100 ms keeps a live preview without one notification per token.
  */
 export const WORKER_REASONING_FLUSH_INTERVAL_MS = 100;
+/**
+ * The most image pins one worker result may carry, and the combined encoded-byte budget
+ * across all of them. A worker returns whatever it pinned, so both are bounded before any
+ * file is read and before the host attachment store sees the batch.
+ */
+export const MAX_IMAGE_PINS = 8;
+export const MAX_IMAGE_PIN_TOTAL_BYTES = 16 * 1024 * 1024;
 
 /**
  * The last `maxChars` Unicode code points of `text` — the trailing window the expanded
@@ -253,7 +260,7 @@ function formatImagePinsBlock(pins, dropped, queued = false) {
   let out = '';
   if (pins.length > 0) {
     out += queued
-      ? "\n\nImage pins (attached visually in order from pre-batch disk; this worker's edits are queued):"
+      ? "\n\nImage pins (attached visually in order from this worker's overlay or the pre-batch disk; this worker's edits are queued):"
       : '\n\nImage pins (attached visually in order from disk):';
     for (let index = 0; index < pins.length; index += 1) {
       const pin = pins[index];
@@ -385,6 +392,55 @@ export function formatSiblingConflictsBlock(conflicts) {
  */
 export const BATCH_QUEUED_NOTE = "\n\nBatch: this change is merged with the sibling modify workers' changes before your next step; a conflict it causes is listed under \"Sibling conflicts\" in the result of the sibling that finished last.";
 
+/** The path segments of a repository-relative path, on either separator. */
+function pathSegments(rel) {
+  return rel.split(/[\\/]+/).filter(segment => segment.length > 0);
+}
+
+/**
+ * Where a pin path lands inside `root`, or undefined when it leaves the root or names a
+ * `.git` segment. This is the lexical half only — a symlink is checked again after
+ * {@link resolvePinFile} resolves it.
+ */
+function pinLexicalPath(root, raw) {
+  const absolute = path.isAbsolute(raw) ? raw : path.resolve(root, raw);
+  const rel = path.relative(root, absolute);
+  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+  if (pathSegments(rel).includes('.git')) return undefined;
+  return absolute;
+}
+
+/**
+ * Resolve one in-repository pin to the real file it names, or undefined when it may not be
+ * read: outside `root`, inside `.git/` (before or after symlink resolution), not a regular
+ * file, or larger than `maxBytes`.
+ *
+ * The `.git` check runs on the resolved path as well as the lexical one: a repository
+ * symlink (`leak.png -> .git/hidden.png`) is clean until it is followed. `stat` follows
+ * symlinks too, so a FIFO, socket, device or directory is refused here, before any read —
+ * `readFile` on a FIFO with no writer never returns.
+ */
+async function resolvePinFile(root, absolute, maxBytes) {
+  let resolved;
+  try {
+    resolved = await fsp.realpath(absolute);
+  } catch {
+    return undefined;
+  }
+  const rel = path.relative(root, resolved);
+  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+  if (pathSegments(rel).includes('.git')) return undefined;
+  let st;
+  try {
+    st = await fsp.stat(resolved);
+  } catch {
+    return undefined;
+  }
+  if (!st.isFile()) return undefined;
+  if (!Number.isFinite(st.size) || st.size > maxBytes) return undefined;
+  return resolved;
+}
+
 async function hydratePins(repoRoot, requested) {
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const pins = [];
@@ -395,15 +451,14 @@ async function hydratePins(repoRoot, requested) {
       dropped += 1;
       continue;
     }
-    const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalRoot, raw);
-    const rel = path.relative(canonicalRoot, absolute);
-    if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split('/').includes('.git')) {
+    const absolute = pinLexicalPath(canonicalRoot, raw);
+    if (absolute === undefined) {
       dropped += 1;
       continue;
     }
     try {
-      const resolved = await fsp.realpath(absolute);
-      if (!resolved.startsWith(`${canonicalRoot}${path.sep}`) && resolved !== canonicalRoot) {
+      const resolved = await resolvePinFile(canonicalRoot, absolute, Number.POSITIVE_INFINITY);
+      if (resolved === undefined) {
         dropped += 1;
         continue;
       }
@@ -428,55 +483,96 @@ async function hydratePins(repoRoot, requested) {
   return { pins, dropped };
 }
 
-async function hydrateImagePins(repoRoot, requested, maxBytes) {
+/** The image formats a pin may name, by file extension. */
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+/**
+ * Hydrate the image pins a worker asked for, bounded in count, per-image bytes and
+ * aggregate bytes.
+ *
+ * Each pin resolves inside `repoRoot`, and — for an early joiner of a parallel `modify`
+ * batch, whose overlay has not been applied yet — inside `options.overlayRoot` first, so
+ * an image the worker created in its overlay is still attached instead of silently
+ * dropped. Every root is checked the same way: lexical containment, no `.git` segment,
+ * `realpath` containment and `.git` re-check, then `stat` (regular file, size within the
+ * remaining budget) before any bytes are read.
+ *
+ * @param {string} repoRoot repository the pin paths are relative to.
+ * @param {Array<{ path?: unknown, note?: unknown }>} requested image pins the worker asked for.
+ * @param {number} maxBytes per-image byte budget.
+ * @param {{ overlayRoot?: string, maxPins?: number, maxTotalBytes?: number }} [options]
+ */
+export async function hydrateImagePins(repoRoot, requested, maxBytes, options = {}) {
+  const maxPins = Number.isFinite(options?.maxPins)
+    ? Math.max(0, Math.trunc(options.maxPins))
+    : MAX_IMAGE_PINS;
+  const maxTotalBytes = Number.isFinite(options?.maxTotalBytes)
+    ? Math.max(0, Math.trunc(options.maxTotalBytes))
+    : MAX_IMAGE_PIN_TOTAL_BYTES;
+  const perImageBytes = Number.isFinite(maxBytes) ? Math.max(0, Math.trunc(maxBytes)) : 0;
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
+  const overlayRoot = typeof options?.overlayRoot === 'string' && options.overlayRoot.length > 0
+    ? await fsp.realpath(options.overlayRoot).catch(() => path.resolve(options.overlayRoot))
+    : undefined;
+  // The overlay is tried first (a file the worker just created lives only there), then the
+  // repository (an image that was already on disk when the worker started).
+  const roots = overlayRoot === undefined || overlayRoot === canonicalRoot
+    ? [canonicalRoot]
+    : [overlayRoot, canonicalRoot];
   const pins = [];
   let dropped = 0;
-  const mimeByExt = {
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.gif': 'image/gif',
-  };
+  let totalBytes = 0;
   for (const pin of requested) {
     const raw = String(pin.path ?? '').trim();
     if (raw.length === 0) {
       dropped += 1;
       continue;
     }
-    const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalRoot, raw);
-    const rel = path.relative(canonicalRoot, absolute);
-    if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split('/').includes('.git')) {
-      dropped += 1;
-      continue;
-    }
-    const mimeType = mimeByExt[path.extname(absolute).toLowerCase()];
+    const mimeType = IMAGE_MIME_BY_EXT[path.extname(raw).toLowerCase()];
     if (mimeType === undefined) {
       dropped += 1;
       continue;
     }
-    try {
-      const resolved = await fsp.realpath(absolute);
-      if (!resolved.startsWith(`${canonicalRoot}${path.sep}`)) {
-        dropped += 1;
-        continue;
-      }
-      const bytes = await fsp.readFile(resolved);
-      if (bytes.length > maxBytes) {
-        dropped += 1;
-        continue;
-      }
-      pins.push({
-        path: raw,
-        note: pin.note ?? '',
-        mimeType,
-        byteLen: bytes.length,
-        dataUrl: `data:${mimeType};base64,${bytes.toString('base64')}`,
-      });
-    } catch {
+    // Count and aggregate-byte caps, applied before any file is read: a worker returns
+    // whatever it pinned, and an unbounded batch would be read (and handed to the host
+    // attachment store) in full.
+    const room = Math.min(perImageBytes, maxTotalBytes - totalBytes);
+    if (pins.length >= maxPins || room <= 0) {
       dropped += 1;
+      continue;
     }
+    let bytes;
+    for (const root of roots) {
+      const absolute = pinLexicalPath(root, raw);
+      if (absolute === undefined) continue;
+      const resolved = await resolvePinFile(root, absolute, room);
+      if (resolved === undefined) continue;
+      try {
+        bytes = await fsp.readFile(resolved);
+      } catch {
+        bytes = undefined;
+      }
+      if (bytes !== undefined) break;
+    }
+    if (bytes === undefined || bytes.length > room) {
+      dropped += 1;
+      continue;
+    }
+    totalBytes += bytes.length;
+    pins.push({
+      path: raw,
+      note: pin.note ?? '',
+      mimeType,
+      byteLen: bytes.length,
+      bytes,
+      dataUrl: `data:${mimeType};base64,${bytes.toString('base64')}`,
+    });
   }
   return { pins, dropped };
 }
@@ -641,6 +737,7 @@ export async function runWorker({
   authorizer,
   onProgress,
   onSummary,
+  onImagePins = undefined,
   maxRounds = MAX_ROUNDS,
 }) {
   // 128 rounds by default. The loop guard (a repetition loop breaks twice then terminates,
@@ -1291,9 +1388,27 @@ export async function runWorker({
         // is named here and reported again through the batch notice.
         const { own: conflicts, siblings: siblingConflicts } = partitionConflicts(applied?.conflicts, activeCallId);
         const hydrated = await hydratePins(repoRoot, workerReturn.pins);
+        // An early joiner's work is still queued in the batch, so an image the worker
+        // created exists only in its overlay: those pins resolve there first (the
+        // repository stays the fallback for an image that was already on disk).
+        const overlayRoot = queued && typeof workspace.upper === 'string' && workspace.upper.length > 0
+          ? workspace.upper
+          : undefined;
         const imagePins = capabilities?.supports_vision
-          ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
+          ? await hydrateImagePins(
+              repoRoot,
+              workerReturn.image_pins ?? [],
+              Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024),
+              overlayRoot === undefined ? {} : { overlayRoot },
+            )
           : { pins: [], dropped: 0 };
+        if (imagePins.pins.length > 0 && typeof onImagePins === 'function') {
+          try {
+            await onImagePins(imagePins.pins);
+          } catch {
+            /* an attachment observer never interrupts a worker */
+          }
+        }
         // A capped worker is never reported as a success, even when its diff applied
         // cleanly and no conflict was found: the trunk is told to continue from the
         // result, not that the mission completed.
@@ -1302,8 +1417,9 @@ export async function runWorker({
           ? partialRoundLimitSummary(workerReturn.summary, diff)
           : workerReturn.summary.trim();
         let content = `success: ${succeeded ? 'true' : 'false'}\nSummary: ${summary}`;
-        // Pins are hydrated from the repository: when this worker's work is still queued in
-        // the batch, that repository is the pre-batch tree and the label says so.
+        // Text pins are hydrated from the repository: when this worker's work is still queued
+        // in the batch, that repository is the pre-batch tree and the label says so. Image
+        // pins of a queued worker additionally resolve in its overlay (`workspace.upper`).
         content += formatPinsBlock(hydrated.pins, hydrated.dropped, queued);
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped, queued);
         content += formatDiffSection(diff);
@@ -1351,6 +1467,13 @@ export async function runWorker({
     const imagePins = capabilities?.supports_vision
       ? await hydrateImagePins(repoRoot, workerReturn.image_pins ?? [], Number(capabilities.max_image_bytes ?? 16 * 1024 * 1024))
       : { pins: [], dropped: 0 };
+    if (imagePins.pins.length > 0 && typeof onImagePins === 'function') {
+      try {
+        await onImagePins(imagePins.pins);
+      } catch {
+        /* an attachment observer never interrupts a worker */
+      }
+    }
     const readOnlyOutcome = loopDetected
       ? 'loop-detected'
       : signal?.aborted

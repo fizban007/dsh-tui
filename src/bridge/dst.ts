@@ -1,5 +1,6 @@
 /**
- * The DSH-base bridge surface: the subagent progress stream.
+ * The DSH-base bridge surface: the subagent progress stream and read-only `/btw`
+ * side-question runner.
  *
  * `@deepseek-ai/dsh-subagent` provides a `subagents` Cordis service that emits
  * `subagent/start` and `subagent/end` for each child run it launches, and each child
@@ -8,11 +9,17 @@
  * stream, so the TUI can draw a live lane for a running `subagent` tool call without
  * knowing anything about the service.
  *
+ * `dst/btw` and `dst/btw-cancel` run an ephemeral, in-memory, read-only forked agent
+ * off the live session's completed turns (without writing to disk or mutating the parent
+ * transcript), relaying its tool calls on `dsh-tui/subagent-progress` and returning the
+ * assistant's final answer.
+ *
  * Kept apart from `./plugin.ts` (and free of any dsh import) so it can be tested
  * against a fake Cordis context: the plugin hands in its own `ctx` and only wires the
  * subscription when the `subagents` service is actually mounted. A profile that does not
  * mount it (Flare) gets no listener and no advertised channel.
  */
+import { randomUUID } from 'node:crypto'
 
 /** One normalized subagent-progress event, as the TUI's DST profile consumes it. */
 export interface SubagentProgressEvent {
@@ -72,8 +79,13 @@ export function hasSubagentsService(ctx: any): boolean {
  * Register one listener and answer a disposer, whichever way this Cordis build reports
  * cleanup: most return a disposer from `ctx.on`, older ones expect `ctx.off`.
  */
-function listen(ctx: any, event: string, handler: (...args: any[]) => void): () => void {
-  const dispose = ctx.on(event, handler)
+function listen(
+  ctx: any,
+  event: string,
+  handler: (...args: any[]) => void,
+  options?: { prepend?: boolean },
+): () => void {
+  const dispose = options === undefined ? ctx.on(event, handler) : ctx.on(event, handler, options)
   if (typeof dispose === 'function') return () => { try { dispose() } catch { /* already detached */ } }
   return () => { try { ctx.off?.(event, handler) } catch { /* already detached */ } }
 }
@@ -221,5 +233,482 @@ export function subscribeSubagentProgress(
     offEnd()
     offEvent()
     children.clear()
+  }
+}
+
+// ---- DSH-base `/btw` read-only side questions -------------------------------------------------------------------- //
+
+/** The DST bridge verbs this module serves, in advertisement order. */
+export const DST_METHODS = [
+  'dst/btw',
+  'dst/btw-cancel',
+] as const
+
+/** Whether a method name belongs to the DST bridge surface. */
+export function isDstMethod(method: string): boolean {
+  return (DST_METHODS as readonly string[]).includes(method)
+}
+
+/**
+ * Tools a read-only `/btw` side question may call on a DSH-base profile.
+ * Everything else (shell, file edits/writes, subagents, workflows, todos, goals, plan exit)
+ * is denied in `tools/pre-execute` before approval modals or workspace mutations can run.
+ */
+export const DST_BTW_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'read_image',
+  'glob',
+  'grep',
+  'web_search',
+  'web_fetch',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+  'get_goal',
+  'list_agents',
+])
+
+/** DSH primitives the bridge plugin dynamically loads and passes into the DST `/btw` runner. */
+export interface DstBtwDshPrimitives {
+  createUserMessage(input: { content: Array<{ type: 'text'; text: string }>; source: { kind: 'user' } }): unknown
+  ArraySessionData: new (log: unknown, service: unknown) => unknown
+  buildSessionHeader(id: string, fields?: Record<string, unknown>): unknown
+  buildForkSeed(events: readonly unknown[], at: number): readonly unknown[]
+  checkSessionLog(id: string, header: unknown, seed?: readonly unknown[], inheritedEventCount?: number): unknown
+  setSandboxMode?: (session: unknown, mode: string) => void
+}
+
+/** What the DST `/btw` runner needs from the bridge server. */
+export interface DstBridgeHost {
+  /** The Cordis context carrying `agents`, `sessionData`, `workingDirectory` and event hooks. */
+  ctx: any
+  /** Resolve (or lazily provision) the parent session's live agent. */
+  agentFor(sessionId: unknown): Promise<any>
+  /**
+   * Whether this connection holds a live session record for the id. Part of the shared host
+   * contract (`./flare.ts` needs it to answer `flare/btw-cancel`); `dst/btw-cancel` and
+   * `cancelSession` deliberately do NOT gate on it, because a session's record can be gone
+   * while its `/btw` child is still running.
+   */
+  hasSession?(sessionId: string): boolean
+  /** Emit a JSON-RPC notification (used to stream `btw` tool steps on `dsh-tui/subagent-progress`). */
+  notify(method: string, payload: unknown): void
+  /** Dynamically loaded DSH session/message helpers. */
+  dsh: DstBtwDshPrimitives
+}
+
+interface ActiveDstBtw {
+  sessionId: string
+  callId: string
+  cancelled: boolean
+  cancel?: () => void
+}
+
+export interface DstBtwRunner {
+  request(method: string, params: any): Promise<any>
+  /**
+   * Cancel every tracked `/btw` run of one session — including runs still inside their
+   * startup awaits, which a `dst/btw-cancel` could not reach before the run was registered.
+   * Returns how many live runs were cancelled.
+   */
+  cancelSession(sessionId: string): number
+  cancelAll(): void
+}
+
+function btwPrompt(question: string): string {
+  return [
+    '[SIDE QUESTION (/btw)] Answer ONLY the user\'s side question below.',
+    'This exchange is read-only and will NOT be added to the main conversation history.',
+    'You may only use read-only inspection tools (read, glob, grep, read_image, web_search, web_fetch) — never edit files, run shell commands, or delegate.',
+    'Give a concise, direct, self-contained answer.',
+    '',
+    question,
+  ].join('\n')
+}
+
+function textFromAssistantBlocks(blocks: unknown): string {
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .filter((block: any) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text as string)
+    .join('')
+}
+
+function isAbortTurnReason(reason: unknown): boolean {
+  if (typeof reason === 'string') return reason === 'aborted' || reason === 'cancelled'
+  if (reason !== null && typeof reason === 'object') {
+    const kind = (reason as { kind?: unknown }).kind
+    return kind === 'aborted' || kind === 'cancelled'
+  }
+  return false
+}
+
+/**
+ * The failure message a real `turn/end` reason names, or undefined when the turn did not
+ * fail. DSH ends a failed turn with `{ kind: 'error', error: { message, code } }` (and an
+ * older spelling uses the bare string `'error'`); `aborted` / `cancelled` are handled as
+ * cancellation, not failure, so the caller can tell them apart.
+ */
+function turnFailureMessage(reason: unknown): string | undefined {
+  if (typeof reason === 'string') return reason === 'error' ? 'btw turn failed' : undefined
+  if (reason === null || typeof reason !== 'object') return undefined
+  const failure = reason as { kind?: unknown; error?: unknown }
+  if (failure.kind !== 'error') return undefined
+  const error = failure.error
+  if (typeof error === 'string' && error.length > 0) return error
+  if (error !== null && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string' && message.length > 0) return message
+  }
+  return 'btw turn failed'
+}
+
+/** Whether a rejected turn promise is an abort rather than an error. */
+function isAbortError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown; message?: unknown }
+  if (candidate.name === 'AbortError' || candidate.code === 'ABORT_ERR') return true
+  return typeof candidate.message === 'string' && /^(aborted|cancelled|btw cancelled)$/i.test(candidate.message)
+}
+
+/** The denial reason for a tool outside the read-only `/btw` allowlist. */
+function btwToolDeniedReason(toolName: string): string {
+  return `Tool \`${toolName}\` is not callable in a read-only /btw side question; use read-only tools (${[...DST_BTW_ALLOWED_TOOLS].join(', ')}) or answer directly.`
+}
+
+/**
+ * Defense in depth for the read-only `/btw` child, registered while its agent is set up:
+ *
+ * 1. `tools.restrict` narrows the inherited tool set to the read-only allowlist, so a
+ *    mutating tool is absent from the child's tool schema (`tools.getAll()`) and cannot be
+ *    called by name at all.
+ * 2. `tools.guard` is a monotonic denial evaluated after every `tools/pre-execute` listener,
+ *    so a prepended listener returning `allow` cannot resurrect a mutating call.
+ *
+ * Both are optional services on the child context: a profile without them keeps the
+ * `tools/pre-execute` listener below, and a restriction error never fails the run.
+ */
+function restrictChildTools(childCtx: any, childId: string, childAgent?: unknown): void {
+  const tools = childCtx?.tools
+  if (tools === undefined || tools === null) return
+  try {
+    if (typeof tools.getAll === 'function' && typeof tools.restrict === 'function') {
+      // The child agent is the scope key its own view is registered under; fall back to the
+      // unscoped listing when the composition keys scopes another way.
+      let listed: readonly unknown[] | undefined
+      if (childAgent !== undefined && childAgent !== null) {
+        try { listed = tools.getAll(childAgent) } catch { listed = undefined }
+      }
+      if (listed === undefined) listed = tools.getAll()
+      const offered: string[] = []
+      for (const definition of listed ?? []) {
+        const name = (definition as { name?: unknown } | undefined)?.name
+        if (typeof name === 'string' && name.length > 0) offered.push(name)
+      }
+      // `restrict` rejects an allow name the scope does not offer, so the mask is the
+      // intersection with what this composition actually registers.
+      tools.restrict({ allow: offered.filter(name => DST_BTW_ALLOWED_TOOLS.has(name)) })
+    }
+  } catch { /* the guard and the pre-execute listener still deny */ }
+  try {
+    if (typeof tools.guard === 'function') {
+      tools.guard((exec: any) => {
+        const execSessionId = exec?.agent?.session?.id ?? exec?.agent?.id
+        if (typeof execSessionId === 'string' && execSessionId.length > 0 && execSessionId !== childId) return undefined
+        const toolName = typeof exec?.name === 'string' ? exec.name : ''
+        if (DST_BTW_ALLOWED_TOOLS.has(toolName)) return undefined
+        return btwToolDeniedReason(toolName)
+      })
+    }
+  } catch { /* the pre-execute listener still denies */ }
+}
+
+/**
+ * Create the per-bridge `/btw` runner for DSH-base profiles.
+ *
+ * Each `dst/btw` call forks the parent session's completed turns into an in-memory
+ * `ArraySessionData` (so nothing is written to disk and the parent transcript is untouched),
+ * spins up an ephemeral agent through `ctx.agents.createFromData`, enforces the read-only
+ * tool allowlist via `tools/pre-execute`, relays tool steps on `dsh-tui/subagent-progress`,
+ * and disposes the child on completion or `dst/btw-cancel`.
+ */
+export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
+  const runs = new Map<string, ActiveDstBtw>()
+
+  const runBtw = async (params: any): Promise<{ output: string }> => {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new TypeError('sessionId must be a non-empty string')
+    }
+    const question = typeof params?.question === 'string' ? params.question.trim() : ''
+    if (question.length === 0) throw new TypeError('dst/btw requires a non-empty question')
+    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : `btw-${Date.now()}`
+    const agents = serviceOf(host.ctx, 'agents')
+    if (agents === undefined || typeof agents.createFromData !== 'function') {
+      throw new Error('dst/btw needs the agents service with createFromData in this profile')
+    }
+    const sessionData = serviceOf(host.ctx, 'sessionData')
+    if (sessionData === undefined) {
+      throw new Error('dst/btw needs the sessionData service in this profile')
+    }
+    // Track the run BEFORE the first await: the parent lookup, the transcript fork and the
+    // child's creation are all async, and a `dst/btw-cancel` (or a session close) that lands
+    // in any of those windows has to reach THIS run instead of finding nothing to cancel.
+    const key = `${sessionId}\u0000${callId}`
+    const active: ActiveDstBtw = { sessionId, callId, cancelled: false }
+    runs.set(key, active)
+    /** A cancel that lands while the run is still starting stops it at the next await. */
+    const checkCancelled = (): void => {
+      if (active.cancelled) throw new Error('btw cancelled')
+    }
+
+    let offPreExec: () => void = () => {}
+    let offEvent: () => void = () => {}
+    let offAgentError: () => void = () => {}
+    let handle: any
+
+    try {
+      const parent = await host.agentFor(sessionId)
+      checkCancelled()
+      const parentSession = parent?.session
+      if (parentSession === undefined) {
+        throw new Error('dst/btw requires a live parent session')
+      }
+      const workingDirectory = serviceOf(host.ctx, 'workingDirectory')
+      let cwd: string = process.cwd()
+      try {
+        const liveCwd = workingDirectory?.get?.(parentSession)
+        if (typeof liveCwd === 'string' && liveCwd.length > 0) cwd = liveCwd
+        else if (typeof parentSession.header?.cwd === 'string' && parentSession.header.cwd.length > 0) cwd = parentSession.header.cwd
+      } catch {
+        if (typeof parentSession.header?.cwd === 'string' && parentSession.header.cwd.length > 0) cwd = parentSession.header.cwd
+      }
+      const model = typeof parent?.model?.current === 'function' ? parent.model.current() : undefined
+      const agentOptions: Record<string, unknown> = {}
+      if (typeof model?.provider === 'string' && model.provider.length > 0) agentOptions.provider = model.provider
+      if (typeof model?.model === 'string' && model.model.length > 0) agentOptions.model = model.model
+      if (typeof model?.reasoningEffort === 'string' && model.reasoningEffort.length > 0) agentOptions.reasoningEffort = model.reasoningEffort
+
+      // Fork the parent's completed turns into an ephemeral in-memory ArraySessionData.
+      const parentEvents: any[] = typeof parentSession.readEvents === 'function'
+        ? [...await parentSession.readEvents(0, parentSession.seq)]
+        : typeof parentSession.snapshotEvents === 'function'
+          ? [...parentSession.snapshotEvents()]
+          : []
+      checkCancelled()
+      let forkAt: number | undefined
+      for (let index = parentEvents.length - 1; index >= 0; index -= 1) {
+        const ev = parentEvents[index]
+        if (ev?.type === 'turn/end' && typeof ev.seq === 'number' && Number.isFinite(ev.seq)) {
+          forkAt = ev.seq
+          break
+        }
+      }
+      const childId = randomUUID()
+      const { ArraySessionData, buildSessionHeader, buildForkSeed, checkSessionLog, createUserMessage, setSandboxMode } = host.dsh
+      // Both header shapes name the side origin and the parent session, and both are seeded:
+      // `dsh-session-title` schedules a background title completion for any session whose
+      // header is unseeded and not `origin: 'subagent'`, so `isSeeded: true` is what keeps an
+      // ephemeral `/btw` child from spending a hidden title request.
+      const headerFields = { cwd, isSeeded: true, parentSession: parentSession.id, origin: 'side' }
+      let data: unknown
+      if (forkAt !== undefined) {
+        const header = buildSessionHeader(childId, headerFields)
+        const seed = buildForkSeed(parentEvents, forkAt)
+        const log = checkSessionLog(childId, header, [...seed], forkAt + 1)
+        data = new ArraySessionData(log, sessionData)
+      } else {
+        const header = buildSessionHeader(childId, headerFields)
+        const log = checkSessionLog(childId, header)
+        data = new ArraySessionData(log, sessionData)
+      }
+
+      let lastAssistantText = ''
+      let resolveTurn: ((reason: unknown) => void) | undefined
+      let rejectTurn: ((error: Error) => void) | undefined
+      const turnDone = new Promise<unknown>((resolve, reject) => {
+        resolveTurn = resolve
+        rejectTurn = reject
+      })
+      let turnSettled = false
+      const finishTurn = (reason: unknown): void => {
+        if (turnSettled) return
+        turnSettled = true
+        resolveTurn?.(reason)
+      }
+      const failTurn = (error: Error): void => {
+        if (turnSettled) return
+        turnSettled = true
+        rejectTurn?.(error)
+      }
+
+      // Strict read-only guard for this child session only. Prepended so it runs before any
+      // policy listener a profile contributes; `tools.restrict` and `tools.guard` (below, in
+      // the child's setup) are the monotonic layers that cannot be outvoted at all.
+      offPreExec = typeof host.ctx?.on === 'function'
+        ? listen(host.ctx, 'tools/pre-execute', (exec: any, next: () => unknown) => {
+            const execSessionId = exec?.agent?.session?.id ?? exec?.agent?.id
+            if (execSessionId !== childId) return next()
+            const toolName = typeof exec?.name === 'string' ? exec.name : ''
+            if (!DST_BTW_ALLOWED_TOOLS.has(toolName)) {
+              return { kind: 'deny', reason: btwToolDeniedReason(toolName) }
+            }
+            return next()
+          }, { prepend: true })
+        : () => {}
+
+      // Observe child tool calls, assistant replies and turn completion.
+      offEvent = typeof host.ctx?.on === 'function'
+        ? listen(host.ctx, 'session/event', (session: any, event: any) => {
+            if (session?.id !== childId) return
+            const type = typeof event?.type === 'string' ? event.type : ''
+            if (type === 'tool/call') {
+              const eventData = event?.data ?? {}
+              const tool = typeof eventData.name === 'string' && eventData.name.length > 0 ? eventData.name : 'tool'
+              const summary = compactOneLineArgs(eventData.arguments)
+              try {
+                host.notify('dsh-tui/subagent-progress', {
+                  sessionId,
+                  childId: callId,
+                  runId: callId,
+                  provider: 'btw',
+                  phase: 'tool',
+                  tool,
+                  summary,
+                })
+              } catch { /* notification failure never breaks /btw */ }
+            } else if (type === 'assistant/message') {
+              const text = textFromAssistantBlocks(event?.data?.message?.content).trim()
+              if (text.length > 0) lastAssistantText = text
+            } else if (type === 'turn/end') {
+              const reason = event?.data?.reason
+              const failure = turnFailureMessage(reason)
+              if (failure !== undefined) failTurn(new Error(failure))
+              else finishTurn(reason)
+            } else if (type === 'error') {
+              const msg = event?.data?.message ?? event?.data?.error?.message ?? 'btw turn failed'
+              failTurn(new Error(typeof msg === 'string' ? msg : JSON.stringify(msg)))
+            }
+          })
+        : () => {}
+
+      // A failed step emits `agent/error` (payload `{ agent, turn, step, error }`); a host that
+      // ends the turn without a `turn/end` reason still fails this run through it.
+      offAgentError = typeof host.ctx?.on === 'function'
+        ? listen(host.ctx, 'agent/error', (payload: any) => {
+            const errorAgent = payload?.agent
+            if (errorAgent?.session?.id !== childId && errorAgent?.id !== childId) return
+            const error = payload?.error
+            const message = typeof error === 'string' && error.length > 0
+              ? error
+              : (error !== null && typeof error === 'object'
+                  && typeof (error as { message?: unknown }).message === 'string'
+                  && ((error as { message: string }).message.length > 0)
+                ? (error as { message: string }).message
+                : 'btw turn failed')
+            failTurn(new Error(message))
+          })
+        : () => {}
+
+      checkCancelled()
+      handle = await agents.createFromData(data, {
+        mode: 'create',
+        agentOptions,
+        setup: async (childCtx: any, child: any) => {
+          try { await workingDirectory?.set?.(child, cwd) } catch { /* working-directory optional */ }
+          try { setSandboxMode?.(child.session, 'read-only') } catch { /* sandbox policy optional */ }
+          // Hide mutating tools from this child's schema and register a monotonic denial
+          // that a prepended `tools/pre-execute` listener cannot outvote.
+          restrictChildTools(childCtx, childId, child)
+        },
+      })
+      const child = handle?.agent
+      if (child === undefined) throw new Error('dst/btw failed to start ephemeral agent')
+      active.cancel = () => {
+        try { child.cancel?.({ kind: 'user' }) } catch { /* already settled */ }
+        finishTurn('aborted')
+      }
+      if (active.cancelled) {
+        active.cancel()
+        throw new Error('btw cancelled')
+      }
+      const message = createUserMessage({
+        content: [{ type: 'text', text: btwPrompt(question) }],
+        source: { kind: 'user' },
+      })
+      if (typeof child.followup === 'function') child.followup(message)
+      else if (typeof child.submit === 'function') child.submit(message)
+      else throw new Error('dst/btw agent does not support followup/submit')
+
+      let reason: unknown
+      try {
+        reason = await turnDone
+      } catch (error) {
+        // A cancel that lands while the failed turn is rejecting still reads as a cancel, not
+        // as the error the child happened to report.
+        if (active.cancelled || isAbortError(error)) throw new Error('btw cancelled')
+        throw error
+      }
+      if (active.cancelled || isAbortTurnReason(reason)) {
+        throw new Error('btw cancelled')
+      }
+      return { output: lastAssistantText }
+    } finally {
+      runs.delete(key)
+      offPreExec()
+      offEvent()
+      offAgentError()
+      if (handle !== undefined && typeof handle.dispose === 'function') {
+        await Promise.resolve(handle.dispose()).catch(() => {})
+      }
+    }
+  }
+
+  /** Mark every live run of `sessionId` cancelled, optionally narrowed to one `callId`. */
+  const cancelRuns = (sessionId: string, callId?: string): number => {
+    let cancelled = 0
+    for (const run of [...runs.values()]) {
+      if (run.sessionId !== sessionId) continue
+      if (callId !== undefined && run.callId !== callId) continue
+      if (run.cancelled) continue
+      run.cancelled = true
+      run.cancel?.()
+      cancelled += 1
+    }
+    return cancelled
+  }
+
+  const cancelBtw = (params: any): { cancelled: number } => {
+    const sessionId = params?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new TypeError('sessionId must be a non-empty string')
+    }
+    const callId = typeof params?.callId === 'string' && params.callId.length > 0 ? params.callId : undefined
+    // Tracked runs are cancelled even when the connection no longer holds the session
+    // record (`closeSession` drops it before an in-flight cancel lands): what the caller is
+    // cancelling is the live `/btw` run, not the session record.
+    return { cancelled: cancelRuns(sessionId, callId) }
+  }
+
+  return {
+    async request(method: string, params: any): Promise<any> {
+      switch (method) {
+        case 'dst/btw': return await runBtw(params)
+        case 'dst/btw-cancel': return cancelBtw(params)
+        default: throw new Error(`unhandled dst method ${method}`)
+      }
+    },
+    cancelSession(sessionId: string): number {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return 0
+      return cancelRuns(sessionId)
+    },
+    cancelAll(): void {
+      for (const run of [...runs.values()]) {
+        if (run.cancelled) continue
+        run.cancelled = true
+        run.cancel?.()
+      }
+      runs.clear()
+    },
   }
 }

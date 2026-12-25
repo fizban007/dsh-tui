@@ -8,6 +8,7 @@
  * progress or `/btw` logic of its own.
  */
 import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../core/session.js'
+import { cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 import { flareWorkerResult } from './tools.js'
 
@@ -279,49 +280,7 @@ export async function askBtw(host: ProfileNotificationHost, question: string): P
  * them running and a completion that arrives first still wins.
  */
 export async function cancelBtw(host: ProfileNotificationHost): Promise<boolean> {
-  const running = host.state.items.filter((item): item is Extract<Item, { kind: 'btw' }> => item.kind === 'btw' && item.status === 'running')
-  if (running.length === 0) return false
-  if (!host.state.bridgeMethods.includes('flare/btw-cancel')) {
-    host.addNotice('btw cancel needs the flare provider and bridge in this profile', 'warn')
-    return false
-  }
-  const sessionId = host.state.sessionId
-  const ids = new Set(running.map(item => item.btwId))
-  const setStatus = (from: 'running' | 'cancelling', to: 'running' | 'cancelling' | 'cancelled'): number => {
-    const now = Date.now()
-    let changed = 0
-    host.set({
-      items: host.state.items.map(item => {
-        if (item.kind !== 'btw' || !ids.has(item.btwId) || item.status !== from) return item
-        changed += 1
-        return to === 'cancelled'
-          ? { ...item, status: 'cancelled', durationMs: Math.max(0, now - item.startedAt) }
-          : { ...item, status: to }
-      }),
-    })
-    return changed
-  }
-  setStatus('running', 'cancelling')
-  let cancelled = 0
-  try {
-    const result = await host.request('flare/btw-cancel', { sessionId }) as { cancelled?: unknown }
-    cancelled = typeof result?.cancelled === 'number' && Number.isFinite(result.cancelled)
-      ? Math.max(0, Math.trunc(result.cancelled))
-      : 0
-  } catch (error) {
-    // The request never reached a worker: nothing was stopped, so put the cards back.
-    setStatus('cancelling', 'running')
-    host.addNotice(`btw cancel failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
-    return false
-  }
-  if (cancelled === 0) {
-    // No run was in flight any more — it finished first. Its answer is what the
-    // card should show, so let the completion land instead of forcing `cancelled`.
-    setStatus('cancelling', 'running')
-    host.addNotice('btw cancel: nothing was running', 'dim')
-    return false
-  }
-  return setStatus('cancelling', 'cancelled') > 0
+  return cancelBtwWith(host, 'flare/btw-cancel', 'btw cancel needs the flare provider and bridge in this profile')
 }
 
 /**

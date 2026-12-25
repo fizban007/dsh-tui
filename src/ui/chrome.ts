@@ -26,7 +26,7 @@ export const SHORTCUTS: Array<[string, string]> = [
   ['enter', 'send'], ['alt+enter', 'new line'], ['tab', 'queue while busy'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
   ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
   ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
-  ['ctrl+v', 'paste an image'], ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
+  ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
   ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'], ['ctrl+d', 'quit'],
 ]
 
