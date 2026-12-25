@@ -428,3 +428,164 @@ test('a repository core.fsmonitor never runs during grep', async () => {
     await cleanup();
   }
 });
+
+test('an explicit path the overlay deleted is missing, never read from the repository (RT-M1)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  const workspace = makeWorkspace(repo);
+  try {
+    await writeFiles(repo, {
+      'gone.txt': 'needle in a deleted file\n',
+      'deleted-device.txt': 'needle behind a char-device whiteout\n',
+      'deldir/old.txt': 'needle in a file under a recreated directory\n',
+    });
+    // Both files are readable before the overlay deletes them.
+    assert.equal((await workspace.grep({ pattern: 'needle', path: 'gone.txt' })).isError, false);
+    assert.equal((await workspace.grep({ pattern: 'needle', path: 'deleted-device.txt' })).isError, false);
+    assert.equal((await workspace.grep({ pattern: 'needle', path: 'deldir/old.txt' })).isError, false);
+
+    // 1. A `.wh.<name>` marker deletes the entry in the merged view.
+    await fs.writeFile(path.join(workspace.upper, '.wh.gone.txt'), '');
+    const marker = await workspace.grep({ pattern: 'needle', path: 'gone.txt' });
+    assert.equal(marker.isError, true);
+    assert.equal(marker.content, 'Error: grep: path gone.txt does not exist inside the repository workspace');
+
+    // 2. An overlayfs char-device whiteout deletes the entry too (needs mknod privileges).
+    let charDevice = true;
+    try {
+      execFileSync('mknod', [path.join(workspace.upper, 'deleted-device.txt'), 'c', '0', '0'], { stdio: 'ignore' });
+    } catch {
+      charDevice = false;
+    }
+    if (charDevice) {
+      const device = await workspace.grep({ pattern: 'needle', path: 'deleted-device.txt' });
+      assert.equal(device.isError, true);
+      assert.equal(device.content, 'Error: grep: path deleted-device.txt does not exist inside the repository workspace');
+    }
+
+    // 3. `rm -rf deldir && mkdir deldir` in an overlayfs leaves the recreated upper directory
+    //    opaque (`.wh..wh..opq`): every lower entry beneath it is gone, an upper file remains.
+    await fs.mkdir(path.join(workspace.upper, 'deldir'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, 'deldir', '.wh..wh..opq'), '');
+    await fs.writeFile(path.join(workspace.upper, 'deldir', 'fresh.txt'), 'needle in a recreated directory\n');
+    const opaqueLeaf = await workspace.grep({ pattern: 'needle', path: 'deldir/old.txt' });
+    assert.equal(opaqueLeaf.isError, true);
+    assert.equal(opaqueLeaf.content, 'Error: grep: path deldir/old.txt does not exist inside the repository workspace');
+    const opaqueDir = await workspace.grep({ pattern: 'needle', path: 'deldir' });
+    assert.equal(opaqueDir.isError, false);
+    assert.equal(opaqueDir.content, 'deldir/fresh.txt:1:needle in a recreated directory');
+
+    // Control: an upper-recreated file is still searchable through its explicit path.
+    const fresh = await workspace.grep({ pattern: 'needle', path: 'deldir/fresh.txt' });
+    assert.equal(fresh.isError, false);
+    assert.equal(fresh.content, 'deldir/fresh.txt:1:needle in a recreated directory');
+  } finally {
+    await workspace.dispose();
+    await cleanup();
+  }
+});
+
+test('a trailing newline does not add a phantom empty last line (RT-L1)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, { 'upper.txt': 'MODIFIED_UPPER\n', 'two.txt': 'one\n\ntwo\n' });
+    // `^$` matches an empty line, and `MODIFIED_UPPER\n` has none: without the fix the
+    // split left a phantom `''` element that reported a match on the nonexistent line 2.
+    const empty = await grepIn(repo, { pattern: '^$', path: 'upper.txt' });
+    assert.equal(empty.isError, false);
+    assert.equal(empty.content, 'no matches');
+    assert.equal(empty.summary, '^$ (no matches)');
+
+    // A real blank line in the middle is still reported, at its true 1-based line number.
+    const middle = await grepIn(repo, { pattern: '^$', path: 'two.txt' });
+    assert.equal(middle.content, 'two.txt:2:');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('chained leading inline flag groups compile instead of failing (RT-L2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, { 'a.txt': 'modified\nModified in prose\nunchanged\n' });
+    const chained = await grepIn(repo, { pattern: '(?i)(?m)^modified', path: '.' });
+    assert.equal(chained.isError, false);
+    assert.equal(chained.content, 'a.txt:1:modified\na.txt:2:Modified in prose');
+    // A single leading group and a three-group chain behave the same way.
+    const single = await grepIn(repo, { pattern: '(?i)^modified', path: '.' });
+    assert.equal(single.content, 'a.txt:1:modified\na.txt:2:Modified in prose');
+    const triple = await grepIn(repo, { pattern: '(?i)(?m)(?s)^MODIFIED', path: '.' });
+    assert.equal(triple.isError, false);
+    assert.equal(triple.content, 'a.txt:1:modified\na.txt:2:Modified in prose');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a non-git directory still honours .gitignore and always-ignored directory names (RT-M2)', async () => {
+  // No `git init`: this is a plain directory, so `git check-ignore` cannot answer at all
+  // and the walk itself is the only thing standing between the search and the ignored tree.
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-grep-plain-')));
+  try {
+    assert.throws(
+      () => execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, stdio: 'ignore' }),
+      'the fixture directory must not be inside a git work tree',
+    );
+    await writeFiles(root, {
+      '.gitignore': 'build/\n*.log\n',
+      'src/app.ts': 'needle in src\n',
+      'build/out.js': 'needle in build output\n',
+      'nested/build/out.js': 'needle in a nested build output\n',
+      'debug.log': 'needle in a log file\n',
+      // No ignore file mentions these: `ALWAYS_IGNORED_DIRS` prunes them on its own.
+      'node_modules/pkg/index.js': 'needle in a dependency\n',
+      'target/debug/out.txt': 'needle in target output\n',
+    });
+
+    const result = await grepIn(root, { pattern: 'needle' });
+    assert.equal(result.isError, false);
+    assert.equal(result.content, 'src/app.ts:1:needle in src');
+    assert.equal(result.summary, 'needle (1 matches in 1 file(s))');
+    // The ignored subtrees really do hold matching content, so the pruning is what removed
+    // them rather than an absent match.
+    const everything = await grepIn(root, { pattern: 'needle', path: 'node_modules' });
+    assert.equal(everything.content, 'node_modules/pkg/index.js:1:needle in a dependency');
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('an upper .gitignore negation un-ignores a file the repository ignores (RT-M2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  const workspace = makeWorkspace(repo);
+  try {
+    await writeFiles(repo, {
+      '.gitignore': '*.log\n',
+      'ignored.log': 'needle in the log file\n',
+      'kept.txt': 'needle in a kept file\n',
+    });
+    // Control: git itself ignores the log file, so the ignore query would hide it if the
+    // overlay's negation never reached the walk.
+    assert.doesNotThrow(
+      () => execFileSync('git', ['check-ignore', '--no-index', 'ignored.log'], { cwd: repo, stdio: 'ignore' }),
+      'the repository .gitignore must ignore ignored.log',
+    );
+    const before = await workspace.grep({ pattern: 'needle' });
+    assert.equal(before.content, 'kept.txt:1:needle in a kept file');
+
+    // The overlay rewrites `.gitignore` to un-ignore the log file: the upper copy shadows
+    // the repository's own one, and git (which cannot see the overlay) must not re-hide it.
+    await workspace.write('.gitignore', '!ignored.log\n');
+    const after = await workspace.grep({ pattern: 'needle' });
+    assert.equal(after.isError, false);
+    assert.equal(after.content, [
+      'ignored.log:1:needle in the log file',
+      'kept.txt:1:needle in a kept file',
+    ].join('\n'));
+    assert.equal(after.summary, 'needle (2 matches in 2 file(s))');
+    // The repository's own file is untouched: only the overlay changed.
+    assert.equal(await fs.readFile(path.join(repo, '.gitignore'), 'utf8'), '*.log\n');
+  } finally {
+    await workspace.dispose();
+    await cleanup();
+  }
+});

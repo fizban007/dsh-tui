@@ -284,10 +284,13 @@ const GREP_INLINE_FLAGS = /^\(\?([ims]+)\)/;
 function compileGrepPattern(pattern) {
   let flags = '';
   let source = pattern;
-  const inline = GREP_INLINE_FLAGS.exec(pattern);
-  if (inline !== null) {
+  // A Rust pattern may chain several leading flag groups — `(?i)(?m)^modified` — so every
+  // group at the head is lifted, not just the first one.
+  let inline = GREP_INLINE_FLAGS.exec(source);
+  while (inline !== null) {
     for (const flag of inline[1] ?? '') if (!flags.includes(flag)) flags += flag;
-    source = pattern.slice(inline[0].length);
+    source = source.slice(inline[0].length);
+    inline = GREP_INLINE_FLAGS.exec(source);
   }
   try {
     return { regex: new RegExp(source, flags) };
@@ -356,6 +359,28 @@ function isIgnoredByRules(rules, rel, isDir) {
     if (rule.regex.test(subject)) ignored = !rule.negated;
   }
   return ignored;
+}
+
+/**
+ * Whether any of `rules` (the `!` negations of an overlay-written `.gitignore`) un-ignores
+ * the file `rel`.
+ *
+ * `git check-ignore` only reads the repository's own ignore files, so a negation the
+ * overlay added to the upper layer is invisible to it: a file the overlay explicitly
+ * un-ignored is kept out of the ignore query instead of being hidden again by the
+ * repository's own rule.
+ */
+function matchesNegatedRule(rules, rel) {
+  for (const rule of rules) {
+    if (rule.dirOnly) continue;
+    let subject = rel;
+    if (rule.base.length > 0) {
+      if (!rel.startsWith(`${rule.base}/`)) continue;
+      subject = rel.slice(rule.base.length + 1);
+    }
+    if (rule.regex.test(subject)) return true;
+  }
+  return false;
 }
 
 /** Read `name` from an overlay directory view: the upper copy shadows the repository's. */
@@ -1053,18 +1078,26 @@ export class OverlayWorkspace {
     const relative = path.relative(this.repoRoot, lexical).replace(/\\/g, '/');
     if (relative.length > 0 && hasGitComponent(relative)) return fail(scopeReason);
 
-    // What the overlay's view of the target is: an upper entry (minus a whiteout char
-    // device) shadows the repository's own.
-    const upperPath = relative.length === 0 ? this.upper : path.join(this.upper, relative);
-    const lowerPath = relative.length === 0 ? this.repoRoot : path.join(this.repoRoot, relative);
-    const upperStat = await lstatOrUndefined(upperPath);
-    const upperVisible = upperStat !== undefined && !upperStat.isCharacterDevice();
-    const lowerStat = await lstatOrUndefined(lowerPath);
-    const chosenStat = upperVisible ? upperStat : lowerStat;
-    const chosenPath = upperVisible ? upperPath : lowerPath;
-    if (chosenStat === undefined) {
-      return fail(`path ${rawPath} does not exist inside the repository workspace`);
+    // What the overlay's live view of the target is. Every segment is resolved through the
+    // merged view — upper entries shadow the repository's, a char-device whiteout or a
+    // `.wh.<name>` marker deletes the lower entry, and an opaque upper directory drops the
+    // whole lower layer beneath it — so a path the overlay deleted is missing here even
+    // though the repository itself still holds it.
+    const missingPath = () => fail(`path ${rawPath} does not exist inside the repository workspace`);
+    let chosen = { kind: 'dir', absolute: this.repoRoot };
+    if (relative.length > 0) {
+      let walked = '';
+      for (const segment of relative.split('/')) {
+        const entries = await readEffectiveDirectory(this, walked);
+        const entry = entries.get(segment);
+        if (entry === undefined) return missingPath();
+        chosen = entry;
+        walked = walked.length === 0 ? segment : `${walked}/${segment}`;
+      }
     }
+    const chosenPath = chosen.absolute;
+    const chosenStat = await lstatOrUndefined(chosenPath);
+    if (chosenStat === undefined) return missingPath();
     // An explicit `path` that is itself a symlink is resolved once, so a link pointing
     // outside the repository (or into `.git/`) is refused instead of searched.
     let resolvedPath = chosenPath;
@@ -1108,19 +1141,34 @@ export class OverlayWorkspace {
       if (globAllowsPath(globs, relative)) candidates.push({ rel: relative, absolute: resolvedPath });
     } else {
       // Directory walk: the active ignore rules grow per directory (a deeper `.ignore` or
-      // an overlay-only `.gitignore` overrides an ancestor's) and are unwound on the way out.
+      // `.gitignore` overrides an ancestor's) and are unwound on the way out.
       const activeRules = [];
+      /**
+       * The `!` negations an overlay-written `.gitignore` contributed. The repository's
+       * own copy of that file is what `git check-ignore` reads (the overlay is invisible
+       * to git), so these rules are remembered to keep their un-ignored files out of the
+       * later ignore query.
+       */
+      const overlayNegations = [];
       const walk = async (relativeDir) => {
         const depth = activeRules.length;
         const upperDir = relativeDir.length === 0 ? this.upper : path.join(this.upper, relativeDir);
         const lowerDir = relativeDir.length === 0 ? this.repoRoot : path.join(this.repoRoot, relativeDir);
         const ignoreText = await readOverlayTextFile(upperDir, lowerDir, '.ignore');
         if (ignoreText !== undefined) activeRules.push(...parseIgnoreRules(ignoreText, relativeDir));
-        // A `.gitignore` the workspace wrote exists only in the overlay, where git cannot
-        // see it: read that one here and apply its rules with the rest.
-        if ((await lstatOrUndefined(path.join(upperDir, '.gitignore')))?.isFile() === true) {
-          const gitignoreText = await fsp.readFile(path.join(upperDir, '.gitignore'), 'utf8').catch(() => undefined);
-          if (gitignoreText !== undefined) activeRules.push(...parseIgnoreRules(gitignoreText, relativeDir));
+        // `.gitignore` is read through the merged view, so a directory rule in the
+        // repository's own file (`node_modules/`, `dist/`, `target/`) prunes the subtree
+        // before descending, an upper file shadows the lower one in the same directory
+        // (including its `!` negations), and a directory that is not a git work tree — or
+        // a host without git — still honours the ignore files it carries.
+        const upperGitignore = (await lstatOrUndefined(path.join(upperDir, '.gitignore')))?.isFile() === true;
+        const gitignoreText = await readOverlayTextFile(upperDir, lowerDir, '.gitignore');
+        if (gitignoreText !== undefined) {
+          const gitignoreRules = parseIgnoreRules(gitignoreText, relativeDir);
+          activeRules.push(...gitignoreRules);
+          if (upperGitignore) {
+            for (const rule of gitignoreRules) if (rule.negated) overlayNegations.push(rule);
+          }
         }
         const entries = await readEffectiveDirectory(this, relativeDir);
         for (const name of [...entries.keys()].sort()) {
@@ -1132,7 +1180,11 @@ export class OverlayWorkspace {
           if (entry.kind !== 'file' && entry.kind !== 'dir') continue;
           const rel = relativeDir.length === 0 ? name : `${relativeDir}/${name}`;
           if (entry.kind === 'dir') {
-            if (!hasGitComponent(rel) && !isIgnoredByRules(activeRules, rel, true)) await walk(rel);
+            // An always-ignored directory name (`node_modules`, `target`, …) is pruned like
+            // `.git`: it is build or dependency output, never part of a search, and no
+            // ignore file is needed to say so.
+            if (hasGitComponent(rel) || ALWAYS_IGNORED_DIRS.has(name)) continue;
+            if (!isIgnoredByRules(activeRules, rel, true)) await walk(rel);
             continue;
           }
           if (!globAllowsPath(globs, rel)) continue;
@@ -1143,11 +1195,16 @@ export class OverlayWorkspace {
       };
       await walk(relative);
       if (candidates.length > 0) {
-        const ignored = await gitIgnoredRelPaths(
-          this.repoRoot,
-          candidates.map(candidate => candidate.rel),
-          { noIndex: true },
-        );
+        // A candidate an overlay-written `.gitignore` explicitly un-ignored is left out of
+        // the query: git cannot see the overlay's file and would hide it again.
+        const query = candidates.filter(candidate => !matchesNegatedRule(overlayNegations, candidate.rel));
+        const ignored = query.length === 0
+          ? new Set()
+          : await gitIgnoredRelPaths(
+            this.repoRoot,
+            query.map(candidate => candidate.rel),
+            { noIndex: true },
+          );
         if (ignored !== undefined) {
           for (let index = candidates.length - 1; index >= 0; index -= 1) {
             if (ignored.has(candidates[index].rel)) candidates.splice(index, 1);
@@ -1184,7 +1241,11 @@ export class OverlayWorkspace {
       }
       // A NUL byte makes the file binary: quit it at once, without failing the search.
       if (bytes.includes(0)) continue;
-      const fileLines = bytes.toString('utf8').split('\n');
+      const text = bytes.toString('utf8');
+      const fileLines = text.split('\n');
+      // A trailing newline terminates the last line rather than starting an empty one:
+      // dropping the phantom element keeps `^$` from matching past the end of the file.
+      if (text.endsWith('\n')) fileLines.pop();
       for (let index = 0; index < fileLines.length; index += 1) {
         if (signal?.aborted) return cancelled;
         const value = (fileLines[index] ?? '').replace(/\s+$/u, '');

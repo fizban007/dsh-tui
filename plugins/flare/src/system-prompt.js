@@ -217,8 +217,44 @@ function gitRepoPrefix(repoRoot) {
   return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
+/** The tree modes that name a regular file blob: a plain file or an executable script. */
+const AGENTS_MD_BLOB_MODES = new Set(['100644', '100755']);
+
+/**
+ * Whether `<prefix>AGENTS.md` is a regular file blob in `targetGitTreeOid`.
+ *
+ * `git show <oid>:<path>` alone cannot answer that: it exits 0 for a directory too (printing
+ * the raw `tree <oid>:<path>` listing plus the entry names) and for a symlink (printing the
+ * link target), so either shape would be injected into the prompt as if it were the
+ * document. `ls-tree` classifies the entry first: only a `blob` with mode `100644` or
+ * `100755` is `AGENTS.md`; a `040000 tree` directory, a `120000` symlink or a missing path
+ * all mean the tree has no document.
+ */
+function agentsMdIsBlobInGitTree(repoRoot, targetGitTreeOid, prefix) {
+  const gitPath = `${prefix}${AGENTS_MD_NAME}`;
+  // `--full-tree` keeps the pathspec repository-relative: `repoRoot` may be a subdirectory
+  // of the work tree, where a bare `ls-tree` would resolve `pkg/AGENTS.md` to
+  // `pkg/pkg/AGENTS.md` and report the document absent.
+  const result = neutralGit(repoRoot, ['ls-tree', '--full-tree', targetGitTreeOid, '--', gitPath]);
+  if (result === undefined || result.status !== 0) return false;
+  const text = Buffer.isBuffer(result.stdout) ? result.stdout.toString('utf8') : String(result.stdout ?? '');
+  for (const line of text.split('\n')) {
+    if (line.length === 0) continue;
+    // `<mode> SP <type> SP <object> TAB <path>`
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    if (line.slice(tab + 1) !== gitPath) continue;
+    const [mode, type] = line.slice(0, tab).trim().split(/\s+/);
+    if (type === 'blob' && AGENTS_MD_BLOB_MODES.has(mode ?? '')) return true;
+  }
+  return false;
+}
+
 /** The raw bytes of `AGENTS.md` in `targetGitTreeOid` at `prefix`, or undefined when absent. */
 function readAgentsFromGitTree(repoRoot, targetGitTreeOid, prefix) {
+  // A directory or symlink at that path is not the document: classify the entry before
+  // reading it, so `show` only ever returns a real file's bytes.
+  if (!agentsMdIsBlobInGitTree(repoRoot, targetGitTreeOid, prefix)) return undefined;
   // `show <tree>:<path>` reads the historical blob: an absent file is a non-zero status,
   // never a fall back to the working tree's copy.
   const result = neutralGit(repoRoot, ['show', `${targetGitTreeOid}:${prefix}${AGENTS_MD_NAME}`]);

@@ -718,6 +718,70 @@ describe('worker lane thinking preview', () => {
     }
   })
 
+  it('keeps the thinking preview alive across coalesced reasoning flushes (RT-H1)', () => {
+    const base = { callId: 'w1', kind: 'scout', round: 1 }
+    // One reasoning stream drives two progress channels: `phase: 'thinking'` snapshots
+    // carrying the trailing window, and the coalesced `phase: 'reasoning'` flushes (120 ms /
+    // 512 chars) that feed the activity line's title. The flush must not wipe the live
+    // preview the expanded lane is rendering.
+    const midThought = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'weighing the parser' },
+      { ...base, phase: 'reasoning', text: 'weighing the parser layout' },
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'weighing the parser layout' },
+      { ...base, phase: 'reasoning', text: 'and the token stream' },
+    ])
+    expect(midThought.thinking).toBe(true)
+    expect(midThought.reasoningTail).toBe('weighing the parser layout')
+    // The head reasoning the activity line reads still absorbed both deltas.
+    expect(midThought.reasoning).toContain('weighing the parser layout')
+
+    // A reasoning event with no snapshot of its own still keeps the phase alive, so the
+    // expanded lane keeps painting its header and rail rows.
+    const lane = renderLane({ ...runningEntry(), progress: midThought }, 100, false, undefined, 'full')
+    const laneRows = rowTexts(lane)
+    expect(laneRows.some(text => text.includes('Thinking…'))).toBe(true)
+    expect(laneRows.some(text => text.includes(TAIL_RAIL))).toBe(true)
+    expectRowsFit(lane, 100)
+
+    // An explicit `thinking: false` clear ends the phase, and a later reasoning flush from
+    // the same stream cannot revive it.
+    const cleared = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'weighing the parser layout' },
+      { ...base, phase: 'reasoning', text: 'still reasoning' },
+      { ...base, phase: 'thinking', thinking: false, reasoningTail: '' },
+      { ...base, phase: 'reasoning', text: 'a late flush' },
+    ])
+    expect(cleared.thinking).toBeUndefined()
+    expect(cleared.reasoningTail).toBeUndefined()
+
+    // A tool call ends it too — even straight after a mid-thought flush.
+    const tooled = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'weighing the parser layout' },
+      { ...base, phase: 'reasoning', text: 'mid-thought flush' },
+      { ...base, phase: 'tool', tool: 'read', summary: 'src/parser.ts:1-40' },
+    ])
+    expect(tooled.thinking).toBeUndefined()
+    expect(tooled.reasoningTail).toBeUndefined()
+    expect(rowTexts(renderLane({ ...runningEntry(), progress: tooled }, 100, false, undefined, 'full'))
+      .some(text => text.includes('Thinking…'))).toBe(false)
+
+    // Every other boundary clears as well: a new round, shell output, a nudge, a restart.
+    for (const phase of ['round', 'output', 'nudge', 'start'] as const) {
+      const after = foldedProgress([
+        { ...base, phase: 'thinking', thinking: true, reasoningTail: 'weighing the parser' },
+        { ...base, phase: 'reasoning', text: 'mid-thought flush' },
+        {
+          ...base,
+          phase,
+          ...(phase === 'output' ? { tool: 'shell', text: 'out' } : {}),
+          ...(phase === 'nudge' ? { message: 'loop guard nudge' } : {}),
+        },
+      ])
+      expect(after.thinking, phase).toBeUndefined()
+      expect(after.reasoningTail, phase).toBeUndefined()
+    }
+  })
+
   it('keeps every thinking row one sanitized screen row at narrow and wide widths', () => {
     // Multi-line, emoji (astral + ZWJ + flag), ANSI/OSC sequences and control bytes.
     const pathological = [

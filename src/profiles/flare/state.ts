@@ -124,8 +124,9 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   // The thinking phase is explicit: the worker opens it with the first reasoning delta,
   // refreshes a trailing window while that reasoning streams (each snapshot replaces the
   // previous one), and clears it the moment a tool call starts, a tool result lands, or
-  // the run finishes or is cancelled. Any phase other than `thinking` therefore also ends
-  // the phase here, so a worker that died mid-thought can never leave a live preview.
+  // the run finishes or is cancelled. Any phase other than `thinking` — or a coalesced
+  // `reasoning` flush from the very stream that opened the phase — therefore also ends it
+  // here, so a worker that died mid-thought can never leave a live preview.
   const thinkingEvent = phase === 'thinking'
   const thinkingActive = thinkingEvent && p.thinking === true
   const tailSource = thinkingEvent && typeof p.reasoningTail === 'string' ? p.reasoningTail : ''
@@ -172,6 +173,16 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     const text = (priorReasoning ?? '') + reasoningDelta
     reasoning = text.length > WORKER_REASONING_LIMIT ? text.slice(0, WORKER_REASONING_LIMIT) : text
   }
+  // A coalesced `reasoning` flush (120 ms / 512 chars) rides inside the thinking phase the
+  // worker opened with its `phase: 'thinking'` snapshots, so it must not wipe the live
+  // preview the expanded lane is rendering. Every other non-`thinking` phase — `start`,
+  // `round`, `tool`, `nudge`, `output`, and the explicit `thinking: false` clear that closes
+  // the phase on finish or cancellation — ends it and drops both fields.
+  const preservesThinking = phase === 'reasoning'
+  const keptThinking = preservesThinking && previous?.thinking === true
+  const keptTail = preservesThinking && typeof previous?.reasoningTail === 'string' ? previous.reasoningTail : ''
+  const nextThinking = thinkingActive || keptThinking
+  const nextTail = reasoningTail.length > 0 ? reasoningTail : keptTail
   const next: WorkerProgress = {
     kind, phase, round, steps,
     ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
@@ -180,10 +191,10 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     ...(output.length > 0 ? { output } : {}),
     ...(roll.length > 0 ? { roll } : {}),
     ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
-    // Both fields are rebuilt from scratch on every event, so a phase that is not a live
-    // `thinking` snapshot clears them without an extra branch.
-    ...(thinkingActive ? { thinking: true } : {}),
-    ...(reasoningTail.length === 0 ? {} : { reasoningTail }),
+    // Rebuilt on every event: a `thinking` snapshot sets them, a `reasoning` flush keeps
+    // the phase alive, and any other phase clears both.
+    ...(nextThinking ? { thinking: true } : {}),
+    ...(nextTail.length === 0 ? {} : { reasoningTail: nextTail }),
   }
   host.set({ workerProgress: { ...(host.state.workerProgress ?? {}), [callId]: next } })
 }

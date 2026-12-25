@@ -119,14 +119,37 @@ function turnBoundaryIn(log: SessionLogView | undefined, turn: number): number |
 }
 
 /**
+ * Whether a session event is a compaction boundary: the model's history was replaced
+ * there, so what a fork would replay of the target's turns is no longer the surface the
+ * checkpoint was captured on.
+ *
+ * `compaction/summary` is the completed summary itself. `compaction/end` closes one
+ * attempt and is only a boundary when that attempt actually replaced history:
+ * - `data.error` set marks an unsuccessful attempt — nothing was replaced, and a failed
+ *   compaction leaves every turn's surface exactly as the checkpoint saw it.
+ * - `data.turn === null` marks a standalone transaction between turns; without a
+ *   `compaction/summary` in the log (a prune-only or failed standalone compaction) no
+ *   turn range was rewritten, so nothing a fork replays has changed.
+ */
+function isCompactionBoundary(event: Record<string, any> | undefined, hasSummary: boolean): boolean {
+  const type = event?.type
+  if (type === 'compaction/summary') return true
+  if (type !== 'compaction/end') return false
+  const data = (event?.data ?? {}) as { error?: unknown; turn?: unknown }
+  if (Boolean(data.error)) return false
+  if (data.turn === null && !hasSummary) return false
+  return true
+}
+
+/**
  * The position of the first compaction boundary strictly after `position`, when the log
  * has one: the model's history was summarized there, so what a fork would replay of the
  * target's turns is no longer the surface the checkpoint was captured on.
  */
 function compactionBoundaryAfter(log: SessionLogView, position: number): number | undefined {
+  const hasSummary = log.entries.some(entry => entry.event?.type === 'compaction/summary')
   for (const entry of log.entries) {
-    const type = entry.event?.type
-    if (type !== 'compaction/summary' && type !== 'compaction/end') continue
+    if (!isCompactionBoundary(entry.event, hasSummary)) continue
     const at = eventPosition(entry)
     if (at > position) return at
   }

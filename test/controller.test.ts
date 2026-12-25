@@ -3475,4 +3475,83 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
       }
     }
   })
+
+  it('does not treat a failed or standalone error-free compaction as a boundary (RT-M3)', async () => {
+    // `compaction/end` closes one attempt, and only an attempt that actually replaced
+    // history is a boundary: `error` marks a failed attempt (nothing replaced), and a
+    // standalone (`turn: null`) transaction between turns that wrote no `compaction/summary`
+    // (a prune-only compaction) leaves every turn's surface as the checkpoint saw it.
+    const turn1 = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const turn2 = [
+      { type: 'turn/start', time: 3000, data: { turn: 2 } },
+      { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+    ]
+    const nonBoundaries: Array<{ name: string; childId: string; event: Record<string, unknown> }> = [
+      {
+        name: 'failed',
+        childId: 'child-rtm3-failed',
+        // A compaction attempt that errored: `data.error` is truthy.
+        event: { type: 'compaction/end', time: 2500, data: { compactionId: 'c1', turn: null, error: 'model timeout' } },
+      },
+      {
+        name: 'standalone',
+        childId: 'child-rtm3-standalone',
+        // Error-free but standalone (`turn: null`) with no `compaction/summary` anywhere.
+        event: { type: 'compaction/end', time: 2500, data: { compactionId: 'c1', turn: null } },
+      },
+    ]
+    for (const { name, childId, event } of nonBoundaries) {
+      const fx = fixture(`dsh-tui-rtm3-${name}-`)
+      try {
+        const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+        const { connection, calls } = bridge(fx.repo, [...turn1, event, ...turn2], childId)
+        const controller = new SessionController(connection)
+        const parent = controller.getSnapshot().sessionId
+        ;(controller as unknown as { turnCount: number }).turnCount = 2
+        saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+        writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+        // The rewind goes through: the event was not a boundary, so the checkpoint is
+        // still replayable and the tree is restored to turn 1's content.
+        const info = await controller.rewindSession(1)
+        expect(info).toMatchObject({ sessionId: childId, turn: 1, treeRestored: true })
+        expect(calls.some(call => call[0] === 'session/fork')).toBe(true)
+        expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('one\n')
+      } finally {
+        fx.restore()
+      }
+    }
+
+    // Control: a completed `compaction/summary` in the same log is still a boundary, even
+    // when the standalone `compaction/end` that closes it carries `turn: null` — so the
+    // passing cases above mean the failed/standalone attempts were skipped, not that the
+    // guard stopped working.
+    const control = fixture('dsh-tui-rtm3-control-')
+    try {
+      const tree1 = (await gitTreeSnapshot(control.repo)) ?? ''
+      const events = [
+        ...turn1,
+        { type: 'compaction/summary', time: 2400, data: { compactionId: 'c1' } },
+        { type: 'compaction/end', time: 2500, data: { compactionId: 'c1', turn: null } },
+        ...turn2,
+      ]
+      const { connection, calls } = bridge(control.repo, events, 'child-rtm3-control')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: control.repo })
+      writeFileSync(join(control.repo, 'a.txt'), 'two\n', 'utf8')
+
+      await expect(controller.rewindSession(1)).rejects.toThrow(/CHECKPOINT_UNREPLAYABLE.*predates a compaction boundary/)
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(control.repo, 'a.txt'), 'utf8')).toBe('two\n')
+    } finally {
+      control.restore()
+    }
+  })
 })

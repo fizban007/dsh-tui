@@ -125,6 +125,56 @@ test('never falls back to the working-tree AGENTS.md when the tree has none', as
   }
 });
 
+test('a directory named AGENTS.md in the tree is not the document (RT-L3)', async () => {
+  const { repo, oid } = await makeTreeFixture('flare-agents-dir-', { 'AGENTS.md/nested.txt': 'nested\n' });
+  try {
+    // Control: a bare `git show <oid>:AGENTS.md` succeeds for a tree entry and prints the
+    // raw `tree <oid>:AGENTS.md` listing, so an unguarded read would inject that listing as
+    // if it were guidance rather than returning no document.
+    const raw = gitSync(repo, 'show', `${oid}:AGENTS.md`);
+    assert.match(raw, /^tree [0-9a-f]{40,64}:AGENTS\.md/);
+    assert.match(raw, /nested\.txt/);
+
+    const docs = discoverAgentsDocsForGitTree(repo, oid, { maxAncestorDepth: 0 });
+    assert.deepEqual(docs, [], 'a directory named AGENTS.md is not an AGENTS.md document');
+    assert.equal(composeSystemPromptForGitTree('base', repo, oid), 'base');
+    // The working tree still holds the directory, so the live reader sees the same absence.
+    assert.equal(repoDoc(discoverAgentsDocs(repo), repo), undefined);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a symlink named AGENTS.md in the tree is not the document (RT-L3)', async () => {
+  const { repo, oid } = await makeTreeFixture('flare-agents-link-', { 'real.txt': 'link target\n' });
+  try {
+    await fs.symlink('real.txt', path.join(repo, 'AGENTS.md'));
+    gitSync(repo, 'add', '-A');
+    gitSync(repo, 'commit', '-qm', 'symlink rules');
+    const withLink = gitSync(repo, 'rev-parse', 'HEAD^{tree}').trim();
+    assert.notEqual(withLink, oid);
+
+    // Control: `show <oid>:AGENTS.md` on a 120000 entry exits 0 and prints the link target.
+    assert.equal(gitSync(repo, 'show', `${withLink}:AGENTS.md`), 'real.txt');
+    // Mode 120000 is a symlink, not a regular-file blob: the tree has no document.
+    const entry = gitSync(repo, 'ls-tree', withLink, '--', 'AGENTS.md');
+    assert.match(entry, /^120000 blob /);
+
+    assert.deepEqual(discoverAgentsDocsForGitTree(repo, withLink, { maxAncestorDepth: 0 }), []);
+    assert.equal(composeSystemPromptForGitTree('base', repo, withLink), 'base');
+    // A real file blob at the same path in an earlier tree still reads (the guard is about
+    // the entry kind, not about the tree).
+    const { repo: fileRepo, oid: fileOid } = await makeTreeFixture('flare-agents-link-file-', { 'AGENTS.md': 'rules\n' });
+    try {
+      assert.equal(repoDoc(discoverAgentsDocsForGitTree(fileRepo, fileOid, { maxAncestorDepth: 0 }), fileRepo)?.text, 'rules\n');
+    } finally {
+      await fs.rm(fileRepo, { recursive: true, force: true });
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('rejects anything that is not a hex git tree oid', async () => {
   const { repo, oid } = await makeTreeFixture('flare-agents-oid-', { 'AGENTS.md': 'rules\n' });
   try {
