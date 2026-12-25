@@ -42,8 +42,11 @@ export const Config = z.object({
   systemPrompt: z.string().default(''),
   /** Append repository AGENTS.md guidance from the session working directory and its ancestors. */
   loadAgentsMd: z.boolean().default(true),
-  /** Insert Freehand's "Progress updates" block into the trunk system prompt (off by default). */
-  progressUpdates: z.boolean().default(false),
+  /**
+   * Insert the Flare-native "Progress updates" block into the trunk system prompt (on by
+   * default; set `false` to match flare-code's prompt exactly).
+   */
+  progressUpdates: z.boolean().default(true),
   /** Screen worker shell/external-file actions through /v1/systemone before execution. */
   safetyEnabled: z.boolean().default(true),
   /** Screen read-only worker actions too (off by default: a read never prompts for approval). */
@@ -121,12 +124,28 @@ function trailingToolCalls(messages) {
     }));
 }
 
-function parseAssignment(kind, args) {
+/**
+ * The over-limit rejection for a fork prompt (`scout`/`audit`/`modify` task or `/btw`
+ * question): the exact character count, the exact overage past the hard
+ * {@link MAX_FORK_PROMPT_CHARS} limit, and what to do about it. The model gets the numbers
+ * it needs to trim the right amount in one rewrite instead of guessing at "too long".
+ */
+export function forkPromptOverLimitMessage(
+  subject,
+  length,
+  recovery = 'trim to <=400 chars or split into smaller sequential calls',
+) {
+  const over = length - MAX_FORK_PROMPT_CHARS;
+  return `${subject} is ${length} chars (${over} over the ${MAX_FORK_PROMPT_CHARS}-char fork prompt limit); ${recovery}.`;
+}
+
+/** Validate and trim a worker assignment (`scout`/`audit` question, `modify` task). */
+export function parseAssignment(kind, args) {
   const key = kind === 'modify' ? 'task' : 'question';
   const value = typeof args?.[key] === 'string' ? args[key].trim() : '';
   if (value.length === 0) throw new Error(`${kind} ${key} must not be empty`);
   if (value.length > MAX_FORK_PROMPT_CHARS) {
-    throw new Error(`${kind} ${key} exceeds the ${MAX_FORK_PROMPT_CHARS}-character fork prompt limit`);
+    throw new Error(forkPromptOverLimitMessage(`${kind} ${key}`, value.length));
   }
   return value;
 }
@@ -480,7 +499,7 @@ export function apply(ctx, config) {
       const clean = String(question ?? '').trim();
       if (clean.length === 0) throw new Error('btw question must not be empty');
       if (clean.length > MAX_FORK_PROMPT_CHARS) {
-        throw new Error(`btw question exceeds the ${MAX_FORK_PROMPT_CHARS}-character fork prompt limit`);
+        throw new Error(forkPromptOverLimitMessage('btw question', clean.length, 'trim to <=400 chars'));
       }
       const repoRoot = currentRepoRoot(ctx, session);
       const model = agent.model.current();

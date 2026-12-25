@@ -24,12 +24,14 @@
     catalog: flare
 
 # Mount flare-code's system prompt and scout/audit/modify worker tools.
-# progressUpdates off: flare-code has no Freehand "Progress updates" block, so
-# the trunk prompt matches flare-code exactly.
+# progressUpdates on: the trunk prompt carries the Flare-native
+# "Progress updates" block (brief inter-dispatch status messages between
+# scout/audit/modify calls on multi-step tasks). Set false to match
+# flare-code's prompt exactly.
 - id: flare-agent
   disabled: false
   config:
-    progressUpdates: false
+    progressUpdates: true
     # Deliberate divergence from flare-code: a read-only worker action (an
     # out-of-repo `read`) never prompts for approval. Set true to screen reads
     # through SystemOne the way flare-code does.

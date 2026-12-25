@@ -12,7 +12,13 @@ import {
   mainToolSpec,
   parseWorkerReturnJson,
 } from '../src/catalog.js';
-import { Config as AgentConfig, apply as applyAgent, mainThreadDisallowedToolReason } from '../agent.js';
+import {
+  Config as AgentConfig,
+  apply as applyAgent,
+  forkPromptOverLimitMessage,
+  mainThreadDisallowedToolReason,
+  parseAssignment,
+} from '../agent.js';
 import {
   DEFAULT_MAIN_SYSTEM_PROMPT,
   PROGRESS_UPDATES,
@@ -50,9 +56,18 @@ test('flare system prompt matches flare-code default and composes AGENTS.md', as
   await fs.rm(root, { recursive: true, force: true });
 });
 
-test('progress updates block is the Freehand wording inserted before Specialists', () => {
+test('progress updates block is the Flare-native inter-dispatch wording inserted before Specialists', () => {
   assert.match(PROGRESS_UPDATES, /^## Progress updates\nBefore your first tool call/);
-  assert.match(PROGRESS_UPDATES, /not a promise\n?to keep working\.$/);
+  // Flare's two-level loop: an update is a brief status message BETWEEN dispatches, naming
+  // what the previous worker found or changed and what the next dispatch will do.
+  assert.match(PROGRESS_UPDATES, /two-level loop/);
+  assert.match(PROGRESS_UPDATES, /brief \(1-2 sentence\) user-facing status message between `scout`, `audit`, and `modify` dispatches/);
+  assert.match(PROGRESS_UPDATES, /what the previous worker found or changed, and what the next dispatch will do/);
+  assert.match(PROGRESS_UPDATES, /Skip updates for trivial single-dispatch replies\./);
+  // The block still closes on the same note as the rest of the prompt.
+  assert.match(PROGRESS_UPDATES, /Finish with the result, not a promise\s+to keep working\.$/);
+  // The old Freehand-specific "Before a lengthy operation" narration is gone.
+  assert.doesNotMatch(PROGRESS_UPDATES, /Before a lengthy operation/);
   const prompt = withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT);
   assert.ok(prompt.includes('\n\n## Progress updates\n'));
   assert.ok(prompt.indexOf('## Progress updates') > prompt.indexOf('Core operating rules:'));
@@ -1073,19 +1088,71 @@ test('the main thread refuses worker-only tools with flare-code\'s guiding error
   assert.equal(mainThreadDisallowedToolReason(''), undefined);
 });
 
-test('flare-agent progressUpdates defaults to false and stays opt-in via config', () => {
-  assert.equal(AgentConfig({}).progressUpdates, false);
+test('flare-agent progressUpdates defaults to true and can be disabled via config', () => {
+  assert.equal(AgentConfig({}).progressUpdates, true);
 
   const defaultLoaded = loadAgentPlugin();
   const defaultText = defaultLoaded.promptSections[0].text({ session: undefined });
-  assert.ok(!defaultText.includes('## Progress updates'));
-
-  const omittedLoaded = loadAgentPlugin({ progressUpdates: undefined });
-  const omittedText = omittedLoaded.promptSections[0].text({ session: undefined });
-  assert.ok(!omittedText.includes('## Progress updates'));
+  assert.ok(defaultText.includes('## Progress updates'));
+  assert.ok(defaultText.includes('between `scout`, `audit`, and `modify` dispatches'));
+  assert.equal(defaultText, withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT));
 
   const enabledLoaded = loadAgentPlugin({ progressUpdates: true });
   const enabledText = enabledLoaded.promptSections[0].text({ session: undefined });
   assert.ok(enabledText.includes('## Progress updates'));
   assert.equal(enabledText, withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT));
+
+  // Explicitly off: the block is omitted and the prompt is flare-code's verbatim.
+  const disabledLoaded = loadAgentPlugin({ progressUpdates: false });
+  const disabledText = disabledLoaded.promptSections[0].text({ session: undefined });
+  assert.ok(!disabledText.includes('## Progress updates'));
+  assert.equal(disabledText, DEFAULT_MAIN_SYSTEM_PROMPT);
+});
+
+test('scout/audit/modify task descriptions target <=400 chars under a 600-char hard cap', () => {
+  const catalog = buildFlareCatalog({ supports_vision: false });
+  for (const [name, key] of [['scout', 'question'], ['audit', 'question'], ['modify', 'task']]) {
+    const tool = catalog.find(entry => entry.name === name);
+    assert.ok(tool, `${name} must be in the catalog`);
+    const schema = tool.parameters.properties[key];
+    assert.equal(schema.maxLength, 600, `${name}.${key} keeps maxLength 600`);
+    assert.equal(schema.minLength, 1, `${name}.${key} keeps minLength 1`);
+    assert.match(schema.description, /target ≤400 chars/, `${name} names the 400-char working target`);
+    assert.match(schema.description, /hard cap 600 — calls over 600 fail/, `${name} names the 600-char hard cap`);
+    assert.match(schema.description, /never paste code blocks, diffs, or full specs/, `${name} forbids pasted payloads`);
+  }
+  const modify = catalog.find(entry => entry.name === 'modify').parameters.properties.task;
+  assert.match(modify.description, /2-4 short sentences/);
+  assert.match(modify.description, /If a change needs more detail than 2-4 short sentences, split it into smaller sequential `modify` calls\./);
+  // The registry's parameter description is the catalog's, verbatim (single source of truth).
+  assert.equal(mainToolSpec('modify').parameterDescription, modify.description);
+});
+
+test('over-600 fork prompts report the exact length and overage delta', () => {
+  assert.equal(parseAssignment('modify', { task: '  in range  ' }), 'in range');
+  assert.equal(parseAssignment('scout', { question: 'x'.repeat(600) }).length, 600);
+  assert.equal(parseAssignment('audit', { question: 'y'.repeat(600) }).length, 600);
+
+  const expected = (subject, length, over) =>
+    `${subject} is ${length} chars (${over} over the 600-char fork prompt limit); trim to <=400 chars or split into smaller sequential calls.`;
+  assert.throws(
+    () => parseAssignment('modify', { task: 'a'.repeat(601) }),
+    error => error.message === expected('modify task', 601, 1),
+  );
+  assert.throws(
+    () => parseAssignment('scout', { question: 'q'.repeat(617) }),
+    error => error.message === expected('scout question', 617, 17),
+  );
+  assert.throws(
+    () => parseAssignment('audit', { question: 'z'.repeat(900) }),
+    error => error.message === expected('audit question', 900, 300),
+  );
+  // Trimmed length decides: 600 characters plus surrounding spaces is accepted.
+  assert.equal(parseAssignment('modify', { task: `  ${'t'.repeat(600)}  ` }).length, 600);
+  assert.throws(() => parseAssignment('modify', { task: '   ' }), /modify task must not be empty/);
+  // `/btw` reports the same length/overage facts with its own recovery advice.
+  assert.equal(
+    forkPromptOverLimitMessage('btw question', 612, 'trim to <=400 chars'),
+    'btw question is 612 chars (12 over the 600-char fork prompt limit); trim to <=400 chars.',
+  );
 });

@@ -105,10 +105,14 @@ this with `includeHarnessIdentity: false`, `includeRuntimeContext: false`, and
 disabled `agent-instructions`, `working-directory-context`, skill, plan, and
 built-in tool rows.
 
-Optionally, setting `progressUpdates: true` on `flare-agent` inserts Freehand's
-verbatim `## Progress updates` block between the core operating rules and the
-`Specialists:` section, matching the block `dsh-tui` mounts as its
-`dsh-tui-progress` preset (off by default).
+`progressUpdates` is on by default: `flare-agent` inserts its `## Progress
+updates` block between the core operating rules and the `Specialists:` section.
+The block is written for Flare's two-level loop — a progress update is a brief
+(1-2 sentence) user-facing status message between `scout`, `audit`, and
+`modify` dispatches on a multi-step task, stating what the previous worker
+found or changed and what the next dispatch will do. Set
+`progressUpdates: false` on `flare-agent` to omit the block and match
+flare-code's prompt exactly.
 
 With `catalog: flare`, the adapter declares flare-code's immutable 8-tool
 (9-tool on vision cores) catalog once on continuation creation and mirrors

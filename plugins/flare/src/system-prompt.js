@@ -9,16 +9,18 @@ export const AGENTS_MD_NAME = 'AGENTS.md';
 export const AGENTS_MD_TOTAL_BYTE_CAP = 32 * 1024;
 const MAX_ANCESTOR_DEPTH = 8;
 
-/** Freehand's "Progress updates" prompt block, verbatim from dsh-tui. */
+/**
+ * Flare's "Progress updates" prompt block: what a progress update means in the two-level
+ * scout/audit/modify loop, in the same crisp, imperative voice as
+ * {@link DEFAULT_MAIN_SYSTEM_PROMPT}.
+ */
 export const PROGRESS_UPDATES = `## Progress updates
-Before your first tool call, state in one sentence what you are about to do. While working, give short updates at
-key moments: when you find something, change direction, or hit a blocker. Brief is good; silent is not. One sentence
-per update is almost always enough. Use the person's language.
-Share useful findings, decisions and next steps, not your internal deliberation. Group related operations into one
-update rather than narrating each tool call. Do not invent progress or repeat an update when nothing has changed.
-Before a lengthy operation, briefly say what you are doing and why. If work remains, include your update with the
-next tool call in the same response: a reply without a tool call ends your turn. Finish with the result, not a promise
-to keep working.`;
+Before your first tool call, state in one sentence what you are about to do. In Flare's two-level loop a progress
+update is a brief (1-2 sentence) user-facing status message between \`scout\`, \`audit\`, and \`modify\` dispatches on
+a multi-step task: what the previous worker found or changed, and what the next dispatch will do. Keep every update
+factual and concise — the person's language, no internal deliberation, no narrating a single call, no invented
+progress, no repeating an update when nothing has changed. Skip updates for trivial single-dispatch replies.
+Finish with the result, not a promise to keep working.`;
 
 function truncateUtf8(bytes, cap) {
   if (bytes.length <= cap) return bytes.subarray(0, bytes.length);
