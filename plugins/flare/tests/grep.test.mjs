@@ -1029,3 +1029,92 @@ test('the grep worker starts cleanly under a host launched with --input-type=mod
     await cleanup();
   }
 });
+
+test('star runs collapse and oversized glob/ignore lines are capped (M4)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, {
+      'a.ts': 'needle in a\n',
+      'x/b.ts': 'needle in b\n',
+      'x/y/c.ts': 'needle in c\n',
+      'ab': 'needle in ab\n',
+    });
+    const found = async (glob) => {
+      const result = await grepIn(repo, { pattern: 'needle', glob });
+      assert.equal(result.isError, false, JSON.stringify(glob).slice(0, 80));
+      if (result.content === 'no matches') return [];
+      return result.content.split('\n').map(line => line.split(':')[0]).sort();
+    };
+
+    // A run of `*` is one star shape whatever its length: `***` / `****` behave like `**`.
+    assert.deepEqual(await found(['**/*.ts']), ['a.ts', 'x/b.ts', 'x/y/c.ts']);
+    assert.deepEqual(await found(['***/*.ts']), ['a.ts', 'x/b.ts', 'x/y/c.ts']);
+    assert.deepEqual(await found(['****/*.ts']), ['a.ts', 'x/b.ts', 'x/y/c.ts']);
+    // …and `*` keeps its single-segment meaning.
+    assert.deepEqual(await found(['x/*.ts']), ['x/b.ts']);
+    // Duplicate `**/` segments collapse to the same path set: `**/**/b.ts` is `**/b.ts`.
+    assert.deepEqual(await found(['**/**/b.ts']), ['x/b.ts']);
+    assert.deepEqual(await found(['**/**/*.ts']), ['a.ts', 'x/b.ts', 'x/y/c.ts']);
+
+    // A long-but-legal star run (under the 4 KiB cap) collapses to one instruction and
+    // answers at once: it matches any name ending in `b`.
+    const longRun = `${'*'.repeat(2000)}b`;
+    assert.equal((await grepIn(repo, { pattern: 'needle', glob: [longRun] })).isError, false);
+    assert.deepEqual(await found([longRun]), ['ab']);
+
+    // A pattern past the 4 KiB cap is refused as an invalid glob instead of building a
+    // 20,000-instruction matcher: it returns in milliseconds.
+    const huge = `${'*'.repeat(20_000)}b`;
+    const startedGlob = performance.now();
+    const oversized = await grepIn(repo, { pattern: 'needle', glob: [huge] });
+    const globMs = performance.now() - startedGlob;
+    assert.equal(oversized.isError, true);
+    assert.match(oversized.content, /^Error: grep: invalid glob /);
+    assert.ok(globMs < (CI_RUN ? 2000 : 500), `an oversized glob took ${globMs.toFixed(1)} ms`);
+
+    // The same shape in a `.gitignore` line is skipped rather than compiled: the walk still
+    // honours the other lines and finishes in milliseconds.
+    await writeFiles(repo, {
+      '.gitignore': `${huge}\nkeep-out.txt\n`,
+      'keep-out.txt': 'needle in kept-out\n',
+      'visible.txt': 'needle in visible\n',
+    });
+    const startedIgnore = performance.now();
+    const ignored = await grepIn(repo, { pattern: 'kept|visible' });
+    const ignoreMs = performance.now() - startedIgnore;
+    assert.equal(ignored.isError, false);
+    assert.equal(ignored.content, 'visible.txt:1:needle in visible');
+    assert.ok(ignoreMs < (CI_RUN ? 2000 : 500), `an oversized .gitignore line took ${ignoreMs.toFixed(1)} ms`);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('colon-prefixed filenames are ignored accurately by the git ignore query (L2)', async () => {
+  // `git check-ignore` reads a pathspec starting with `:` as pathspec magic: `:!x/a.txt` is an
+  // exclude pathspec (fatal for this command) and `:/y` means "y from the repository root".
+  // A fatal answer resolved as `undefined` (no git filtering), so real files of those names
+  // leaked into grep results. `.git/info/exclude` is read by git alone — the JS rule parser
+  // only reads `.gitignore` / `.ignore` — so this exercises the git query directly.
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, {
+      ':!x/a.txt': 'needle in the exclude-named file\n',
+      ':/y': 'needle in the root-named file\n',
+      'keep.txt': 'needle in keep\n',
+    });
+    await fs.writeFile(path.join(repo, '.git', 'info', 'exclude'), ':!x/a.txt\n:/y\n');
+
+    const result = await grepIn(repo, { pattern: 'needle' });
+    assert.equal(result.isError, false);
+    assert.equal(result.content, 'keep.txt:1:needle in keep');
+
+    // The `./`-prefixed specs still match ordinary ignored paths too.
+    await writeFiles(repo, { '.gitignore': 'ordinary.log\n', 'ordinary.log': 'needle in a log\n' });
+    const withOrdinary = await grepIn(repo, { pattern: 'needle' });
+    assert.equal(withOrdinary.isError, false);
+    assert.equal(withOrdinary.content, 'keep.txt:1:needle in keep');
+  } finally {
+    await cleanup();
+  }
+});

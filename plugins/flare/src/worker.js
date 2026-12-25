@@ -9,7 +9,7 @@ import {
   scoutAllowedTools,
   strictToolsEnabled,
 } from './catalog.js';
-import { OverlayWorkspace } from './workspaces.js';
+import { OverlayWorkspace, readFileBounded, resolveEffectiveEntry } from './workspaces.js';
 import { LoopGuard, WorkerProgressGuard } from './loop-guard.js';
 import { addTouchedFiles } from './state.js';
 import { ownerLabel, partitionConflicts } from './conflicts.js';
@@ -49,6 +49,14 @@ export const WORKER_REASONING_FLUSH_INTERVAL_MS = 100;
  */
 export const MAX_IMAGE_PINS = 8;
 export const MAX_IMAGE_PIN_TOTAL_BYTES = 16 * 1024 * 1024;
+/**
+ * The bounds one text pin batch is hydrated under: at most 16 snippets, 128 KiB read from
+ * a single file and 512 KiB across the batch. Every pin reference is a file read, so an
+ * unbounded batch (a worker is free to return any count) would read the whole repository.
+ */
+export const MAX_TEXT_PINS = 16;
+export const MAX_TEXT_PIN_FILE_BYTES = 128 * 1024;
+export const MAX_TEXT_PIN_TOTAL_BYTES = 512 * 1024;
 
 /**
  * The last `maxChars` Unicode code points of `text` — the trailing window the expanded
@@ -411,25 +419,38 @@ function pinLexicalPath(root, raw) {
 }
 
 /**
+ * The roots a pin may live in: the overlay's upper layer first when the worker's work is
+ * still queued in a batch, then the repository itself.
+ */
+function pinRoots(canonicalRoot, overlayRoot) {
+  return overlayRoot === undefined || overlayRoot === canonicalRoot
+    ? [canonicalRoot]
+    : [overlayRoot, canonicalRoot];
+}
+
+/**
  * Resolve one in-repository pin to the real file it names, or undefined when it may not be
- * read: outside `root`, inside `.git/` (before or after symlink resolution), not a regular
- * file, or larger than `maxBytes`.
+ * read: outside every allowed root, inside `.git/` (before or after symlink resolution),
+ * not a regular file, or larger than `maxBytes`.
  *
  * The `.git` check runs on the resolved path as well as the lexical one: a repository
  * symlink (`leak.png -> .git/hidden.png`) is clean until it is followed. `stat` follows
  * symlinks too, so a FIFO, socket, device or directory is refused here, before any read —
  * `readFile` on a FIFO with no writer never returns.
  */
-async function resolvePinFile(root, absolute, maxBytes) {
+async function resolvePinFile(roots, absolute, maxBytes) {
+  const allowed = Array.isArray(roots) ? roots : [roots];
   let resolved;
   try {
     resolved = await fsp.realpath(absolute);
   } catch {
     return undefined;
   }
-  const rel = path.relative(root, resolved);
-  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
-  if (pathSegments(rel).includes('.git')) return undefined;
+  const contained = allowed.some((root) => {
+    const rel = path.relative(root, resolved);
+    return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !pathSegments(rel).includes('.git');
+  });
+  if (!contained) return undefined;
   let st;
   try {
     st = await fsp.stat(resolved);
@@ -441,29 +462,87 @@ async function resolvePinFile(root, absolute, maxBytes) {
   return resolved;
 }
 
-async function hydratePins(repoRoot, requested) {
+/** `raw` as a `/`-separated path relative to `root`, or undefined when it leaves `root`. */
+function pinRelativeIn(root, raw) {
+  const absolute = pinLexicalPath(root, raw);
+  if (absolute === undefined) return undefined;
+  return path.relative(root, absolute).split(path.sep).join('/');
+}
+
+/**
+ * The file a pin names in the overlay's merged view, or undefined when that view shows no
+ * such path.
+ *
+ * The lookup goes through {@link resolveEffectiveEntry}: an upper entry shadows the
+ * repository's copy, and a char-device whiteout, a `.wh.<name>` marker or an opaque upper
+ * directory (`.wh..wh..opq` / `trusted.overlay.opaque`) removes the lower one — so an
+ * early joiner's pin never resurrects a file its worker deleted.
+ */
+async function resolveMergedPin(merged, roots, canonicalRoot, overlayRoot, raw, maxBytes) {
+  const rel = pinRelativeIn(canonicalRoot, raw) ?? pinRelativeIn(overlayRoot, raw);
+  if (rel === undefined) return undefined;
+  const entry = await resolveEffectiveEntry(merged, rel);
+  if (entry === undefined) return undefined;
+  if (entry.kind !== 'file' && entry.kind !== 'symlink') return undefined;
+  return await resolvePinFile(roots, entry.absolute, maxBytes);
+}
+
+/**
+ * Hydrate the text pins a worker asked for, bounded in pin count, per-file bytes and
+ * aggregate bytes.
+ *
+ * Each file is read through an open descriptor ({@link readFileBounded}): the type and size
+ * checked are the ones of the bytes returned, so a FIFO cannot hang the read and a file
+ * swapped for a symlink between a stat and a read cannot redirect it. A pin that leaves the
+ * repository, names `.git/`, is not a regular file, or does not fit the remaining budget is
+ * dropped and counted.
+ *
+ * @param {string} repoRoot repository the pin paths are relative to.
+ * @param {Array<{ path?: unknown, note?: unknown, start_line?: unknown, end_line?: unknown }>} requested text pins
+ * @param {{ maxPins?: number, perFileBytes?: number, maxTotalBytes?: number }} [options]
+ */
+export async function hydratePins(repoRoot, requested, options = {}) {
+  const maxPins = Number.isFinite(options?.maxPins) ? Math.max(0, Math.trunc(options.maxPins)) : MAX_TEXT_PINS;
+  const perFileBytes = Number.isFinite(options?.perFileBytes)
+    ? Math.max(0, Math.trunc(options.perFileBytes))
+    : MAX_TEXT_PIN_FILE_BYTES;
+  const maxTotalBytes = Number.isFinite(options?.maxTotalBytes)
+    ? Math.max(0, Math.trunc(options.maxTotalBytes))
+    : MAX_TEXT_PIN_TOTAL_BYTES;
   const canonicalRoot = await fsp.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const pins = [];
   let dropped = 0;
+  let totalBytes = 0;
   for (const pin of requested) {
     const raw = String(pin.path ?? '').trim();
     if (raw.length === 0) {
       dropped += 1;
       continue;
     }
-    const absolute = pinLexicalPath(canonicalRoot, raw);
-    if (absolute === undefined) {
+    // Count and byte caps, checked before any read: a worker returns whatever pin
+    // references it chose, and every one of them is a file read.
+    const room = Math.min(perFileBytes, maxTotalBytes - totalBytes);
+    if (pins.length >= maxPins || room <= 0) {
       dropped += 1;
       continue;
     }
     try {
-      const resolved = await resolvePinFile(canonicalRoot, absolute, Number.POSITIVE_INFINITY);
+      const absolute = pinLexicalPath(canonicalRoot, raw);
+      if (absolute === undefined) {
+        dropped += 1;
+        continue;
+      }
+      const resolved = await resolvePinFile([canonicalRoot], absolute, room);
       if (resolved === undefined) {
         dropped += 1;
         continue;
       }
-      const text = await fsp.readFile(resolved, 'utf8');
-      const lines = text.split(/\r?\n/);
+      const read = await readFileBounded(resolved, room);
+      if (!read.ok) {
+        dropped += 1;
+        continue;
+      }
+      const lines = read.bytes.toString('utf8').split(/\r?\n/);
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
       const start = Math.max(1, Number(pin.start_line));
       const end = Math.min(lines.length, Number(pin.end_line));
@@ -475,6 +554,7 @@ async function hydratePins(repoRoot, requested) {
       for (let lineNo = start; lineNo <= end; lineNo += 1) {
         snippet += `L${lineNo}: ${lines[lineNo - 1]}\n`;
       }
+      totalBytes += read.bytes.length;
       pins.push({ ...pin, path: raw, snippet });
     } catch {
       dropped += 1;
@@ -483,25 +563,50 @@ async function hydratePins(repoRoot, requested) {
   return { pins, dropped };
 }
 
-/** The image formats a pin may name, by file extension. */
-const IMAGE_MIME_BY_EXT = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
+/** The magic-byte signatures of the image formats a worker may pin or view. */
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const GIF87A_MAGIC = Buffer.from('GIF87a', 'ascii');
+const GIF89A_MAGIC = Buffer.from('GIF89a', 'ascii');
+const RIFF_MAGIC = Buffer.from('RIFF', 'ascii');
+const WEBP_MAGIC = Buffer.from('WEBP', 'ascii');
+
+function matchesMagic(bytes, magic, offset = 0) {
+  if (bytes.length < offset + magic.length) return false;
+  for (let index = 0; index < magic.length; index += 1) {
+    if (bytes[offset + index] !== magic[index]) return false;
+  }
+  return true;
+}
+
+/**
+ * The MIME type an image's own magic bytes name, or undefined when they name no image.
+ *
+ * A file extension is only a claim the worker (or a stray file) makes: `shot.png` holding
+ * prose is not an image, and a JPEG named `shot.png` is a JPEG. The bytes decide, and the
+ * verified format is what the pin is labelled with.
+ */
+function sniffImageMime(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 3) return undefined;
+  if (matchesMagic(bytes, PNG_MAGIC)) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (matchesMagic(bytes, GIF87A_MAGIC) || matchesMagic(bytes, GIF89A_MAGIC)) return 'image/gif';
+  if (matchesMagic(bytes, RIFF_MAGIC) && matchesMagic(bytes, WEBP_MAGIC, 8)) return 'image/webp';
+  return undefined;
+}
 
 /**
  * Hydrate the image pins a worker asked for, bounded in count, per-image bytes and
  * aggregate bytes.
  *
  * Each pin resolves inside `repoRoot`, and — for an early joiner of a parallel `modify`
- * batch, whose overlay has not been applied yet — inside `options.overlayRoot` first, so
- * an image the worker created in its overlay is still attached instead of silently
- * dropped. Every root is checked the same way: lexical containment, no `.git` segment,
- * `realpath` containment and `.git` re-check, then `stat` (regular file, size within the
- * remaining budget) before any bytes are read.
+ * batch, whose overlay has not been applied yet — through the overlay's merged view
+ * (`options.overlayRoot`): an image the worker created lives only in its upper layer, an
+ * upper edit shadows the repository's copy, and a whiteout or an opaque upper directory
+ * hides the lower file, so a pin never resurrects an image the worker deleted. Bytes come
+ * from one opened descriptor ({@link readFileBounded}), the format from the file's own
+ * magic bytes ({@link sniffImageMime}), and every root is checked the same way: lexical
+ * containment, no `.git` segment, `realpath` containment and `.git` re-check, then `stat`
+ * (regular file, size within the remaining budget) before any bytes are read.
  *
  * @param {string} repoRoot repository the pin paths are relative to.
  * @param {Array<{ path?: unknown, note?: unknown }>} requested image pins the worker asked for.
@@ -520,22 +625,19 @@ export async function hydrateImagePins(repoRoot, requested, maxBytes, options = 
   const overlayRoot = typeof options?.overlayRoot === 'string' && options.overlayRoot.length > 0
     ? await fsp.realpath(options.overlayRoot).catch(() => path.resolve(options.overlayRoot))
     : undefined;
-  // The overlay is tried first (a file the worker just created lives only there), then the
-  // repository (an image that was already on disk when the worker started).
-  const roots = overlayRoot === undefined || overlayRoot === canonicalRoot
-    ? [canonicalRoot]
-    : [overlayRoot, canonicalRoot];
+  const roots = pinRoots(canonicalRoot, overlayRoot);
+  // With an overlay, every pin is looked up in its merged view rather than by trying each
+  // layer in turn: trying the repository after the overlay is what would resurrect a file
+  // the overlay deleted (a whiteout) or hid (an opaque directory).
+  const merged = overlayRoot === undefined || overlayRoot === canonicalRoot
+    ? undefined
+    : { repoRoot: canonicalRoot, upper: overlayRoot };
   const pins = [];
   let dropped = 0;
   let totalBytes = 0;
   for (const pin of requested) {
     const raw = String(pin.path ?? '').trim();
     if (raw.length === 0) {
-      dropped += 1;
-      continue;
-    }
-    const mimeType = IMAGE_MIME_BY_EXT[path.extname(raw).toLowerCase()];
-    if (mimeType === undefined) {
       dropped += 1;
       continue;
     }
@@ -547,20 +649,27 @@ export async function hydrateImagePins(repoRoot, requested, maxBytes, options = 
       dropped += 1;
       continue;
     }
-    let bytes;
-    for (const root of roots) {
-      const absolute = pinLexicalPath(root, raw);
-      if (absolute === undefined) continue;
-      const resolved = await resolvePinFile(root, absolute, room);
-      if (resolved === undefined) continue;
-      try {
-        bytes = await fsp.readFile(resolved);
-      } catch {
-        bytes = undefined;
-      }
-      if (bytes !== undefined) break;
+    let resolved;
+    if (merged !== undefined && overlayRoot !== undefined) {
+      resolved = await resolveMergedPin(merged, roots, canonicalRoot, overlayRoot, raw, room);
+    } else {
+      const absolute = pinLexicalPath(canonicalRoot, raw);
+      resolved = absolute === undefined ? undefined : await resolvePinFile(roots, absolute, room);
     }
-    if (bytes === undefined || bytes.length > room) {
+    if (resolved === undefined) {
+      dropped += 1;
+      continue;
+    }
+    const read = await readFileBounded(resolved, room);
+    if (!read.ok || read.bytes.length > room) {
+      dropped += 1;
+      continue;
+    }
+    const bytes = read.bytes;
+    // The format comes from the bytes, never from the extension: `text.png` holding prose
+    // is not an image, and a JPEG named `shot.png` is a JPEG.
+    const mimeType = sniffImageMime(bytes);
+    if (mimeType === undefined) {
       dropped += 1;
       continue;
     }
@@ -705,7 +814,19 @@ async function executeWorkspaceTool(workspace, capabilities, call, signal, onOut
         return { content: 'Error: refusing to read image files inside .git/ internals', summary: `View ${raw} (rejected)`, isError: true };
       }
       const maxBytes = capabilities.max_image_bytes ? Number(capabilities.max_image_bytes) : 16 * 1024 * 1024;
-      const hydrated = await hydrateImagePins(workspace.repoRoot, [{ path: raw, note: '' }], maxBytes);
+      // A worker's own overlay holds the images it just wrote: `view_image` reads through
+      // the overlay's merged view, so an image created (or replaced) in the workspace is
+      // the one that comes back, and one the worker deleted is gone rather than the
+      // repository's stale copy.
+      const overlayRoot = typeof workspace?.upper === 'string' && workspace.upper.length > 0
+        ? workspace.upper
+        : undefined;
+      const hydrated = await hydrateImagePins(
+        workspace.repoRoot,
+        [{ path: raw, note: '' }],
+        maxBytes,
+        overlayRoot === undefined ? {} : { overlayRoot },
+      );
       if (hydrated.pins.length === 0) {
         return { content: `Error: failed to read image ${raw}`, summary: `View ${raw}`, isError: true };
       }

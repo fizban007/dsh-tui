@@ -1785,7 +1785,8 @@ test('an aborted single-shell round deletes the eagerly appended continuation', 
 test('pins of a queued modify worker are labelled as pre-batch disk', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-pins-queued-'));
   await fs.writeFile(path.join(repo, 'a.txt'), 'line 1\nline 2\nline 3\n');
-  await fs.writeFile(path.join(repo, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  // A real PNG magic header: an image pin's format is sniffed from its bytes (L12).
+  await fs.writeFile(path.join(repo, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   const writeArgs = JSON.stringify({ path: 'a.txt', content: 'line 1\nchanged\nline 3\n' });
   const finishArgs = JSON.stringify({
     success: true,
@@ -1851,7 +1852,7 @@ test('pins of a queued modify worker are labelled as pre-batch disk', async () =
   assert.match(queuedResult, /Pins \(verbatim from pre-batch disk; this worker's edits are queued\):/);
   assert.match(queuedResult, /Image pins \(attached visually in order from this worker's overlay or the pre-batch disk; this worker's edits are queued\):/);
   assert.match(queuedResult, /--- a\.txt:1-2 \(context\) ---\nL1: line 1\nL2: line 2/);
-  assert.match(queuedResult, /\[image 1\] shot\.png \(image\/png, 4 B\) — visual/);
+  assert.match(queuedResult, /\[image 1\] shot\.png \(image\/png, 8 B\) — visual/);
 
   // A single modify applies as it reports: the pins see the disk as it stands.
   const appliedResult = await run(releasing({ modified_paths: ['a.txt'], conflicts: [] }));

@@ -35,6 +35,24 @@ const GREP_PATTERN_SUMMARY_CHARS = 40;
 export const GREP_SEARCH_TIMEOUT_MS = 15_000;
 /** The refusal every out-of-repository or `.git/` path gets from `grep`. */
 const GREP_PATH_SCOPE_REASON = 'grep searches only repository files';
+/**
+ * The longest glob pattern (or ignore-file line) compiled into a matcher.
+ *
+ * A pattern becomes one NFA instruction per atom, so a multi-kilobyte pattern — a hostile
+ * `glob` argument or a corrupt `.gitignore` line full of stars — would build a huge machine
+ * and make every walk step expensive. A longer pattern is refused (an invalid `glob`
+ * parameter) or skipped (an ignore-file line), bounding the cost of one rule.
+ */
+const GLOB_MAX_PATTERN_CHARS = 4096;
+/**
+ * The largest file `readEffective` loads into memory.
+ *
+ * A workspace reads content the worker (or the repository) chose, so a multi-gigabyte file
+ * would be decoded whole before the line cap applied. `read` reports the size instead of
+ * silently truncating it, and the read itself is bounded by a descriptor-level check so an
+ * oversized file is never read.
+ */
+const MAX_EFFECTIVE_READ_BYTES = 64 * 1024 * 1024;
 
 /**
  * Diagnostics for the `grep` regex worker: how many worker threads have been spawned and how
@@ -72,6 +90,85 @@ function lstatSyncOrUndefined(target) {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The file-descriptor flags a bounded workspace read opens with: read-only, non-blocking
+ * and not following a symlink at the final component.
+ *
+ * The three together close the stat-then-read window: a path swapped for a FIFO between a
+ * stat and a read cannot block (`O_NONBLOCK` makes a writer-less FIFO open return at once),
+ * and a path swapped for a symlink cannot redirect the read outside the repository
+ * (`O_NOFOLLOW` fails the open with `ELOOP`). A platform without a flag leaves it out.
+ */
+const BOUNDED_READ_FLAGS = fs.constants.O_RDONLY
+  | (fs.constants.O_NONBLOCK ?? 0)
+  | (fs.constants.O_NOFOLLOW ?? 0);
+
+/**
+ * Read a regular file's bytes through one open descriptor, bounded in size.
+ *
+ * The path is opened once with {@link BOUNDED_READ_FLAGS}, `fstat`-ed on that same
+ * descriptor, and read from it: the size and type checked are the ones of the bytes
+ * actually returned, so a file swapped between a separate stat and a read can neither
+ * redirect the read nor make it hang. At most `maxBytes` bytes come back; one byte past the
+ * cap is read so a file that grew while it was being read is reported too. The descriptor
+ * is always closed.
+ *
+ * @param {string} target absolute path to read
+ * @param {number} maxBytes largest acceptable file size
+ * @returns {Promise<{ ok: true, bytes: Buffer } | { ok: false, code: 'not-regular' | 'too-large' | 'symlink' | 'unreadable', size?: number, error: string }>}
+ */
+export async function readFileBounded(target, maxBytes) {
+  let handle;
+  try {
+    handle = await fsp.open(target, BOUNDED_READ_FLAGS);
+  } catch (error) {
+    const code = error?.code === 'ELOOP' ? 'symlink' : 'unreadable';
+    return { ok: false, code, error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const stat = await handle.stat();
+    if (stat.isFile() !== true) {
+      const kind = stat.isDirectory() ? 'directory' : stat.isFIFO() ? 'FIFO' : stat.isSymbolicLink() ? 'symlink' : 'special file';
+      return { ok: false, code: stat.isSymbolicLink() ? 'symlink' : 'not-regular', error: `${kind}, not a regular file` };
+    }
+    if (!Number.isFinite(stat.size) || stat.size > maxBytes) {
+      return { ok: false, code: 'too-large', size: stat.size, error: `file is too large (${stat.size} bytes; max ${maxBytes})` };
+    }
+    // One byte past the cap is enough to notice a file that grew after the `fstat`.
+    const limit = Math.max(0, Math.min(maxBytes, stat.size) + 1);
+    const buffer = Buffer.allocUnsafe(limit);
+    let offset = 0;
+    while (offset < limit) {
+      const { bytesRead } = await handle.read(buffer, offset, limit - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    if (offset > maxBytes) {
+      return { ok: false, code: 'too-large', size: offset, error: `file is too large (max ${maxBytes})` };
+    }
+    return { ok: true, bytes: buffer.subarray(0, offset) };
+  } catch (error) {
+    return { ok: false, code: 'unreadable', error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    try {
+      await handle.close();
+    } catch {
+      /* closing a handle that is already closed is not an error */
+    }
+  }
+}
+
+/**
+ * The error a failed bounded read of `label` reports: an oversized file names its size and
+ * the cap, anything else names the failure itself.
+ */
+function readEffectiveFailure(label, failure) {
+  if (failure.code === 'too-large') {
+    return `${label} is too large to read (${failure.size ?? 'unknown'} bytes; max ${MAX_EFFECTIVE_READ_BYTES})`;
+  }
+  return `failed to read ${label}: ${failure.error}`;
 }
 
 /**
@@ -259,6 +356,27 @@ function parseGlobAst(pattern) {
     return { type: 'alt', options };
   };
 
+  /** A whole-path (`**`) or directory-run (`**\/`) star node. */
+  const starish = (node) => node.type === 'dstar' || node.type === 'dstarDir';
+
+  /**
+   * Push one star node, folding a star node that sits directly next to another into one.
+   *
+   * `**` accepts anything (including `/`), so it absorbs a neighbouring `**` or `**\/`; two
+   * `**\/` runs stay one `**\/`. That is what a duplicated `**\/**` (or `**\/**\/`) pattern
+   * means, and collapsing it keeps each duplicate from adding another instruction.
+   */
+  const pushStar = (items, node) => {
+    const previous = items.length > 0 ? items[items.length - 1] : undefined;
+    if (previous !== undefined && starish(previous)) {
+      items[items.length - 1] = previous.type === 'dstar' || node.type === 'dstar'
+        ? { type: 'dstar' }
+        : { type: 'dstarDir' };
+      return;
+    }
+    items.push(node);
+  };
+
   /** A run of nodes; inside a brace group it stops at `,` or `}`. */
   const parseSequence = (inBraces) => {
     const items = [];
@@ -273,18 +391,23 @@ function parseGlobAst(pattern) {
         continue;
       }
       if (char === '*') {
-        if (pattern[index + 1] === '*') {
-          if (pattern[index + 2] === '/') {
-            items.push({ type: 'dstarDir' });
-            index += 3;
-            continue;
+        // Consume the whole run of `*` at once: `***` / `****` is the same shape as `**`, so
+        // a run of twenty thousand stars becomes one node instead of ten thousand of them.
+        let end = index;
+        while (pattern[end] === '*') end += 1;
+        const run = end - index;
+        if (run >= 2) {
+          if (pattern[end] === '/') {
+            pushStar(items, { type: 'dstarDir' });
+            index = end + 1;
+          } else {
+            pushStar(items, { type: 'dstar' });
+            index = end;
           }
-          items.push({ type: 'dstar' });
-          index += 2;
           continue;
         }
         items.push({ type: 'star' });
-        index += 1;
+        index = end;
         continue;
       }
       if (char === '?') {
@@ -323,7 +446,11 @@ function parseGlobAst(pattern) {
  * @returns {{ test: (subject: string) => boolean }}
  */
 function compileGlobMatcher(pattern) {
-  const ast = parseGlobAst(String(pattern ?? ''));
+  const text = String(pattern ?? '');
+  // An oversized pattern is refused rather than compiled: one instruction per atom would make
+  // a multi-kilobyte glob (or a corrupt ignore line) expensive on every walk step.
+  if (text.length > GLOB_MAX_PATTERN_CHARS) throw new Error('glob pattern too long');
+  const ast = parseGlobAst(text);
   // A literal-only pattern (the common `src/index.ts` case) is an equality check.
   if (ast.every(node => node.type === 'lit')) {
     const literal = ast.map(node => node.ch).join('');
@@ -642,6 +769,9 @@ function parseIgnoreRules(text, base) {
   for (const rawLine of String(text ?? '').split('\n')) {
     let line = rawLine.replace(/\r$/, '');
     if (line.length === 0 || line.startsWith('#')) continue;
+    // An oversized line (a corrupt or hostile ignore file) is skipped instead of compiled —
+    // the line cap keeps one rule from building a giant matcher for every walk.
+    if (line.length > GLOB_MAX_PATTERN_CHARS) continue;
     line = line.replace(/(?<!\\)[ \t]+$/, '');
     if (line.length === 0) continue;
     let negated = false;
@@ -739,7 +869,7 @@ function entryKindOf(stat) {
  * (char devices and `.wh.<name>` markers), minus the whole lower layer under an opaque
  * upper directory. Symlinks are reported as `symlink` so a walk never follows one.
  *
- * @param {OverlayWorkspace} workspace
+ * @param {{ repoRoot: string, upper: string }} workspace workspace or `{ repoRoot, upper }` pair
  * @param {string} relative repository-relative directory ('' for the repository root)
  * @returns {Promise<Map<string, { kind: string, absolute: string }>>}
  */
@@ -787,6 +917,43 @@ async function readEffectiveDirectory(workspace, relative) {
 }
 
 /**
+ * The overlay's live view of one repository-relative path — the single merged-view
+ * resolver every reader goes through (`read`, `grep`, image pins, `view_image`).
+ *
+ * Each segment is looked up in {@link readEffectiveDirectory}, so an upper entry shadows
+ * the repository's copy, a char-device whiteout or a `.wh.<name>` marker deletes the lower
+ * entry (even a whole directory the overlay recreated empty, which marks itself opaque), and
+ * an opaque upper directory drops every lower entry beneath it. A non-final segment that is
+ * not a directory in the merged view ends the walk: an upper file or symlink named `X`
+ * shadows the repository's `X/`, so nothing exists beneath it.
+ *
+ * Symlinks are reported as `kind: 'symlink'` and never followed here — callers canonicalize
+ * the path first, so a link that leaves the repository was already refused or authorized.
+ *
+ * @param {{ repoRoot: string, upper: string }} workspace workspace or `{ repoRoot, upper }` pair
+ * @param {string} relative repository-relative path (`''` is the repository root)
+ * @returns {Promise<{ kind: string, absolute: string } | undefined>} `undefined` when the
+ *   merged view does not show the path at all
+ */
+export async function resolveEffectiveEntry(workspace, relative) {
+  const trimmed = String(relative ?? '').replace(/^\.\/+/, '').replace(/\/+$/, '');
+  if (trimmed.length === 0) return { kind: 'dir', absolute: workspace.repoRoot };
+  const segments = trimmed.split('/').filter(segment => segment.length > 0);
+  let walked = '';
+  let entry = { kind: 'dir', absolute: workspace.repoRoot };
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index] ?? '';
+    const entries = await readEffectiveDirectory(workspace, walked);
+    const found = entries.get(segment);
+    if (found === undefined) return undefined;
+    if (index < segments.length - 1 && found.kind !== 'dir') return undefined;
+    entry = found;
+    walked = walked.length === 0 ? segment : `${walked}/${segment}`;
+  }
+  return entry;
+}
+
+/**
  * Which of `relPaths` git ignores, from one batched `git check-ignore`.
  *
  * Default (index-aware) mode: a tracked file stays in the change set even when a
@@ -807,6 +974,14 @@ async function readEffectiveDirectory(workspace, relative) {
 function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
   if (relPaths.length === 0) return Promise.resolve(new Set());
   return new Promise((resolve) => {
+    // A path handed to git as a pathspec that STARTS with `:` is pathspec magic, not a
+    // filename: `:!x/a.txt` reads as an exclude pathspec (fatal for `check-ignore`) and
+    // `:/y` as "y from the repository root", so a real file of that name would get an error
+    // or a wrong ignore verdict. Prefixing every path with `./` makes it a plain pathspec
+    // again; git echoes the paths it was handed, so each one maps back to the
+    // repository-relative path it came from.
+    const requested = relPaths.map(rel => ({ sent: `./${rel}`, rel }));
+    const bySpec = new Map(requested.map(entry => [entry.sent, entry.rel]));
     let child;
     try {
       // Ignore any repository the host process may have pinned through the environment
@@ -870,12 +1045,15 @@ function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
       }
       const ignored = new Set();
       for (const entry of Buffer.concat(chunks).toString('utf8').split('\0')) {
-        if (entry.length > 0) ignored.add(entry);
+        if (entry.length === 0) continue;
+        // The verbatim echo maps back to the path that went in; a git that normalises the
+        // echo (or drops the prefix it echoed) still resolves by stripping a leading `./`.
+        ignored.add(bySpec.get(entry) ?? (entry.startsWith('./') ? entry.slice('./'.length) : entry));
       }
       settle(ignored);
     });
     child.stdin.on('error', () => { /* child exited before reading stdin */ });
-    child.stdin.end(`${relPaths.join('\0')}\0`);
+    child.stdin.end(`${requested.map(entry => entry.sent).join('\0')}\0`);
   });
 }
 
@@ -1223,11 +1401,6 @@ export class OverlayWorkspace {
     };
   }
 
-  async isWhiteout(upperPath) {
-    const stat = await lstatOrUndefined(upperPath);
-    return stat !== undefined && stat.isCharacterDevice();
-  }
-
   /**
    * What the overlay's view of `relative` is right now: the upper entry when there is one
    * (a whiteout char-device means the path was deleted, so it is absent), otherwise the
@@ -1250,30 +1423,42 @@ export class OverlayWorkspace {
     return lowerStat.isFile() ? 'file' : 'other';
   }
 
+  /**
+   * The bytes `rel` names in the overlay's live view.
+   *
+   * The path resolves through {@link resolveEffectiveEntry}, the same merged-view walk
+   * `grep` uses: an upper edit shadows the repository's copy, a `.wh.<name>` marker or a
+   * char-device whiteout deletes it, and an opaque upper directory (the shape `rm -rf d &&
+   * mkdir d` leaves) drops everything the repository still holds beneath it. The bytes then
+   * come from one descriptor ({@link readFileBounded}), so the file's type and size are
+   * checked on the handle actually read.
+   */
   async readEffective(rel) {
     const target = this.resolveTarget(rel);
     if (!target.inside) {
       const decision = await this.authorizeExternal('read', target.absolute, target.raw);
       if (!decision.ok) throw new Error(decision.reason ?? 'unsafe action denied');
-      const stat = await lstatOrUndefined(target.absolute);
-      if (stat === undefined) throw new Error(`file not found: ${target.raw}`);
-      if (stat.isDirectory()) throw new Error(`${target.raw} is a directory`);
-      return { bytes: await fsp.readFile(target.absolute), relative: target.raw, path: target.absolute, external: true };
+      const bounded = await readFileBounded(target.absolute, MAX_EFFECTIVE_READ_BYTES);
+      if (bounded.ok === false) throw new Error(readEffectiveFailure(target.raw, bounded));
+      return { bytes: bounded.bytes, relative: target.raw, path: target.absolute, external: true };
     }
-    // Build the layer paths from the target `resolveTarget` just proved is inside the
-    // repository — the raw argument may be a symlinked-cwd absolute path `normalizeRel`
-    // would reject.
-    const { lowerPath, upperPath, relative } = this.effectivePaths(target.relative);
-    if (await this.isWhiteout(upperPath)) throw new Error(`file not found: ${rel}`);
-    const upperStat = await lstatOrUndefined(upperPath);
-    if (upperStat !== undefined) {
-      if (upperStat.isDirectory()) throw new Error(`${rel} is a directory`);
-      return { bytes: await fsp.readFile(upperPath), relative, path: upperPath };
-    }
-    const lowerStat = await lstatOrUndefined(lowerPath);
-    if (lowerStat === undefined) throw new Error(`file not found: ${rel}`);
-    if (lowerStat.isDirectory()) throw new Error(`${rel} is a directory`);
-    return { bytes: await fsp.readFile(lowerPath), relative, path: lowerPath, external: false };
+    // The relative path comes from `resolveTarget`, which already canonicalized symlinks and
+    // proved the path is inside the repository: the raw argument itself may be a
+    // symlinked-cwd absolute path `normalizeRel` would reject.
+    const { relative } = this.effectivePaths(target.relative);
+    const entry = await resolveEffectiveEntry(this, relative);
+    if (entry === undefined) throw new Error(`file not found: ${rel}`);
+    if (entry.kind === 'dir') throw new Error(`${rel} is a directory`);
+    if (entry.kind !== 'file') throw new Error(`${rel} is not a regular file`);
+    const bounded = await readFileBounded(entry.absolute, MAX_EFFECTIVE_READ_BYTES);
+    if (bounded.ok === false) throw new Error(readEffectiveFailure(rel, bounded));
+    return {
+      bytes: bounded.bytes,
+      relative,
+      path: entry.absolute,
+      // An entry that only the upper layer holds is the worker's own creation.
+      external: entry.absolute.startsWith(`${this.upper}${path.sep}`) ? undefined : false,
+    };
   }
 
   async read(rel, startLine, endLine) {
@@ -1420,23 +1605,11 @@ export class OverlayWorkspace {
     // whole lower layer beneath it — so a path the overlay deleted is missing here even
     // though the repository itself still holds it.
     const missingPath = () => fail(`path ${rawPath} does not exist inside the repository workspace`);
-    let chosen = { kind: 'dir', absolute: this.repoRoot };
-    if (relative.length > 0) {
-      const segments = relative.split('/');
-      let walked = '';
-      for (let index = 0; index < segments.length; index += 1) {
-        const segment = segments[index] ?? '';
-        const entries = await readEffectiveDirectory(this, walked);
-        const entry = entries.get(segment);
-        if (entry === undefined) return missingPath();
-        // Every segment but the last has to be a directory in the merged view: an upper
-        // file or symlink named `X` shadows the repository's `X/` directory, so nothing
-        // exists beneath it even though the lower layer still holds `X/old.txt`.
-        if (index < segments.length - 1 && entry.kind !== 'dir') return missingPath();
-        chosen = entry;
-        walked = walked.length === 0 ? segment : `${walked}/${segment}`;
-      }
-    }
+    // The same merged-view resolver `read` and image pins use: every segment is resolved
+    // through the overlay, so a path the overlay deleted — or an upper file/symlink that
+    // shadows a repository directory — is missing here.
+    const chosen = await resolveEffectiveEntry(this, relative);
+    if (chosen === undefined) return missingPath();
     const chosenPath = chosen.absolute;
     const chosenStat = await lstatOrUndefined(chosenPath);
     if (chosenStat === undefined) return missingPath();
@@ -1610,42 +1783,21 @@ export class OverlayWorkspace {
     try {
       for (const candidate of candidates) {
         if (signal?.aborted) return cancelled;
-        // The size is checked before the read: a 500 MB file is never pulled into memory,
-        // however many candidates a walk turned up. Oversized files inside a walk are skipped
-        // silently; an explicitly named one is what the worker asked for, so it is reported.
-        let stats;
-        try {
-          stats = await fsp.stat(candidate.absolute);
-        } catch (error) {
-          if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
-          continue;
-        }
-        if (stats.isFile() !== true) {
-          if (explicitFile) return fail(`path ${candidate.rel} is not a regular file or directory`);
-          continue;
-        }
-        if (stats.size > GREP_MAX_FILE_BYTES) {
-          if (explicitFile) {
-            return fail(`${candidate.rel} is too large to search (${stats.size} bytes; max ${GREP_MAX_FILE_BYTES})`);
+        // One bounded descriptor read: the file's type and size are checked on the handle
+        // actually read, so a 500 MB file is never pulled into memory and a path swapped for
+        // a FIFO or a symlink between a stat and a read can neither hang nor redirect it.
+        // Oversized or unreadable files inside a walk are skipped silently; an explicitly
+        // named one is what the worker asked for, so its failure is reported.
+        const bounded = await readFileBounded(candidate.absolute, GREP_MAX_FILE_BYTES);
+        if (bounded.ok === false) {
+          if (!explicitFile) continue;
+          if (bounded.code === 'not-regular') return fail(`path ${candidate.rel} is not a regular file or directory`);
+          if (bounded.code === 'too-large') {
+            return fail(`${candidate.rel} is too large to search (${bounded.size ?? 'unknown'} bytes; max ${GREP_MAX_FILE_BYTES})`);
           }
-          continue;
+          return fail(`failed to read ${candidate.rel}: ${bounded.error}`);
         }
-        let bytes;
-        try {
-          bytes = await fsp.readFile(candidate.absolute);
-        } catch (error) {
-          // An unreadable file inside a walk is simply skipped; an explicitly named one is
-          // what the worker asked for, so its failure is reported.
-          if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
-          continue;
-        }
-        // A file that grew past the cap between the stat and the read is treated the same way.
-        if (bytes.length > GREP_MAX_FILE_BYTES) {
-          if (explicitFile) {
-            return fail(`${candidate.rel} is too large to search (${bytes.length} bytes; max ${GREP_MAX_FILE_BYTES})`);
-          }
-          continue;
-        }
+        const bytes = bounded.bytes;
         // A NUL byte makes the file binary: quit it at once, without failing the search.
         if (bytes.includes(0)) continue;
         // Decoding is guarded too: one pathological file must never reject the whole search.

@@ -1,10 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { apply as applyAgent, forkPromptPreflightError } from '../agent.js';
-import { createModifyPreflight } from '../src/batch.js';
+import { pathToFileURL } from 'node:url';
+import { apply as applyAgent, forkPromptPreflightError, modifyPreflightError } from '../agent.js';
+
+/** The installed `@deepseek-ai/dsh-tools` package: the real tool pipeline the host runs. */
+const TOOLS_ROUTE = new URL('../../../node_modules/@deepseek-ai/dsh-tools', import.meta.url);
+
+/**
+ * A minimal but real `ToolsService` on a cordis context, with a native root registry — the
+ * pipeline a host actually dispatches `modify` calls through (staged prepare/commitReady, so
+ * its scheduler decides when each sibling's body starts).
+ */
+async function realToolRuntime() {
+  const toolsReal = await fs.realpath(TOOLS_ROUTE);
+  const require = createRequire(`${toolsReal}/lib/index.js`);
+  const cordis = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')).href);
+  const tools = await import('@deepseek-ai/dsh-tools');
+  const pipeline = await import('@deepseek-ai/dsh-tools/pipeline');
+  const ctx = new cordis.Context();
+  ctx.provide('systemPrompt', { tools: () => () => {}, section: () => () => {} });
+  await ctx.plugin(tools.ToolsService);
+  await new Promise(resolve => { setTimeout(resolve, 10); });
+  ctx.tools.setRoot(new pipeline.NativeToolRegistry('modify pre-flight test root'));
+  return { ctx, tools };
+}
 
 /**
  * Shared CI runners add scheduling noise to a wall-clock ceiling; `CI=true`/`CI=1` widens the
@@ -47,15 +70,19 @@ async function makeRepo(prefix) {
   return repo;
 }
 
-/** Apply the Flare plugin against `service` and return the registered tools and listeners. */
-function loadPlugin(service) {
+/**
+ * Apply the Flare plugin against `service` and return the registered tools and listeners.
+ * `onRegister` also hands each definition to a real `ToolsService` when a test dispatches
+ * through the host pipeline instead of calling `execute` directly.
+ */
+function loadPlugin(service, onRegister) {
   const tools = new Map();
   const handlers = new Map();
   applyAgent({
     get: name => (name === 'flare' ? service : undefined),
     on: (name, handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
     systemPrompt: { section() {} },
-    tools: { register: tool => { tools.set(tool.name, tool); } },
+    tools: { register: tool => { tools.set(tool.name, tool); onRegister?.(tool); } },
   }, {
     systemPrompt: '',
     loadAgentsMd: false,
@@ -105,35 +132,36 @@ function sessionFor(repo, sessionId, calls, continuationId = 'trunk-cont') {
 
 const execFor = (agent, callId, signal = new AbortController().signal) => ({ agent, callId, signal });
 
-test('the pre-flight batch seals on the next microtask and clears its session slot', async () => {
-  const preflight = createModifyPreflight();
-  assert.equal(preflight.pending(), 0);
+test('the pre-flight verdict covers the call itself and every sibling in transcript order (M3)', () => {
+  const good = { task: 'change a.txt' };
+  const empty = { task: '   ' };
+  const overCap = { task: 'SECRET_TASK ' + 'x'.repeat(1190) };
+  const overCapError = 'modify task is 1202 chars (2 over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.';
+  const bounce = firstError => `Cancelled before starting because a sibling modify call failed pre-flight validation (${firstError}); fix the invalid call and re-dispatch.`;
 
-  // Two registrations in the same tick join one batch, so one failure bounces both. The
-  // registration is synchronous: the batch is open before either call awaits its seal.
-  const failed = preflight.enroll('s1', 'modify task must not be empty');
-  const sibling = preflight.enroll('s1', null);
-  assert.equal(preflight.pending(), 1, 'both calls registered in the same open batch');
-  const bounced = { ok: false, firstError: 'modify task must not be empty' };
-  assert.deepEqual(await failed, bounced);
-  assert.deepEqual(await sibling, bounced);
-  assert.equal(preflight.pending(), 0, 'the seal cleared the session slot');
+  // A call with no failing sibling may run; the verdict is synchronous (no batching).
+  assert.equal(modifyPreflightError(good, [good, good]), null);
+  assert.equal(modifyPreflightError(good, []), null);
+  // A prompt over the soft limit but inside the hard cap passes pre-flight.
+  assert.equal(modifyPreflightError({ task: 'x'.repeat(601) }, [good]), null);
 
-  // A registration after the seal gets a fresh batch: no stale failure bounces it.
-  assert.deepEqual(await preflight.enroll('s1', null), { ok: true });
+  // A valid call with an invalid sibling gets the bounce naming the FIRST failing sibling,
+  // wherever that sibling sits in the transcript.
+  assert.equal(modifyPreflightError(good, [good, empty, overCap]), bounce('modify task must not be empty'));
+  assert.equal(modifyPreflightError(good, [overCap, empty]), bounce(overCapError));
+  // The invalid call itself reports its own exact error, whatever its siblings are.
+  assert.equal(modifyPreflightError(empty, [good, good]), 'modify task must not be empty');
+  assert.equal(modifyPreflightError(overCap, [good]), overCapError);
+  assert.equal(modifyPreflightError({ task: 42 }, [good]), 'modify task must be a string');
+  // The bounce never echoes prompt text.
+  assert.ok(!bounce(overCapError).includes('SECRET_TASK'));
 
-  // A clean batch proceeds, and sessions never share a batch.
-  const other = preflight.enroll('s2', null);
-  const clean = preflight.enroll('s3', null);
-  assert.equal(preflight.pending(), 2);
-  assert.deepEqual(await other, { ok: true });
-  assert.deepEqual(await clean, { ok: true });
-
-  // dispose releases a caller waiting on an open batch instead of stranding it.
-  const waiting = preflight.enroll('s4', null);
-  preflight.dispose();
-  assert.deepEqual(await waiting, { ok: true });
-  assert.equal(preflight.pending(), 0);
+  // A read-only session preset refuses every modify call, valid or not.
+  const readOnly = 'modify is disabled while the session permission preset is read-only; switch with /permission workspace-write to allow edits';
+  assert.equal(modifyPreflightError(good, [good], true), readOnly);
+  assert.equal(modifyPreflightError(empty, [good], true), readOnly);
+  // …and when the preset is writable the same calls validate normally.
+  assert.equal(modifyPreflightError(good, [good], false), null);
 });
 
 test('pre-flight validation names the rejected field, count, overage and type only', () => {
@@ -398,5 +426,84 @@ test('a pre-aborted modify call reports cancellation without bouncing its siblin
     assert.equal(await fs.readFile(path.join(repo, 'c.txt'), 'utf8'), 'one\n');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('through the real dsh-tools scheduler an invalid modify still bounces every sibling (M3)', async () => {
+  // Real `@deepseek-ai/dsh-tools` awaits each call's preparation before the next sibling's
+  // body starts, so a microtask-sealed batch never saw the siblings: the first call ran
+  // minutes of work while the invalid sibling it shared a turn with stayed unprepared. The
+  // pre-flight now reads every `modify` call out of the assistant message itself, so all
+  // three dispatches bounce in any order the scheduler picks.
+  const overCapTask = `SECRET_TASK ${'x'.repeat(1190)}`;
+  const overCapError = 'modify task is 1202 chars (2 over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.';
+  const bounce = `Cancelled before starting because a sibling modify call failed pre-flight validation (${overCapError}); fix the invalid call and re-dispatch.`;
+  const orders = [
+    {
+      name: 'good,bad',
+      calls: [{ id: 'call-a', task: 'change a.txt' }, { id: 'call-b', task: overCapTask }],
+      invalid: 'call-b',
+    },
+    {
+      name: 'bad,good',
+      calls: [{ id: 'call-a', task: overCapTask }, { id: 'call-b', task: 'change b.txt' }],
+      invalid: 'call-a',
+    },
+    {
+      name: 'good,good,bad',
+      calls: [
+        { id: 'call-a', task: 'change a.txt' },
+        { id: 'call-c', task: 'change c.txt' },
+        { id: 'call-b', task: overCapTask },
+      ],
+      invalid: 'call-b',
+    },
+  ];
+  for (const order of orders) {
+    const repo = await makeRepo(`flare-preflight-tools-${order.name.replace(/,/g, '-')}-`);
+    const { ctx: toolCtx } = await realToolRuntime();
+    try {
+      const turns = [];
+      // Any worker stream fails the run: the bounce happens before the client is reached.
+      const service = fakeService(function* sessionTurn() {
+        throw new Error('no worker may start for a bounced batch');
+      }, turns);
+      const { tools } = loadPlugin(service, tool => toolCtx.tools.register(tool));
+      assert.ok(tools.get('modify'), 'the flare plugin registers modify');
+
+      const session = sessionFor(
+        repo,
+        `sess-tools-${order.name}`,
+        order.calls.map(call => ({ id: call.id, args: { task: call.task } })),
+      );
+      const agent = { session, model: { current: () => ({}) } };
+      const batch = await toolCtx.tools.execute({
+        calls: order.calls.map(call => ({
+          type: 'tool-call',
+          id: call.id,
+          name: 'modify',
+          arguments: { task: call.task },
+        })),
+        signal: new AbortController().signal,
+        agent,
+      });
+
+      assert.equal(batch.results.length, order.calls.length, `${order.name}: one outcome per call`);
+      assert.equal(turns.length, 0, `${order.name}: no worker LLM stream may be opened`);
+      for (let index = 0; index < order.calls.length; index += 1) {
+        const call = order.calls[index];
+        const outcome = batch.results[index]?.result;
+        assert.ok(outcome, `${order.name}: ${call.id} produced an outcome`);
+        assert.equal(outcome.isError, true, `${order.name}: ${call.id} must fail pre-flight`);
+        const expected = call.id === order.invalid ? overCapError : bounce;
+        assert.equal(outcome.error?.message, expected, `${order.name}: ${call.id}`);
+      }
+      // Zero overlays ran: every file is exactly as the fixture left it.
+      for (const name of ['a.txt', 'b.txt', 'c.txt']) {
+        assert.equal(await fs.readFile(path.join(repo, name), 'utf8'), 'one\n', `${order.name}: ${name}`);
+      }
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
   }
 });

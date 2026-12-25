@@ -18,8 +18,10 @@ import {
  * overlay instead of dropping them.
  */
 
-/** A tiny valid-looking PNG payload; the hydrator only checks the extension and bytes. */
+/** A tiny PNG payload: a real PNG magic header, which is what the hydrator sniffs. */
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** A 17-byte GIF payload the worker's `write` tool can carry as UTF-8 text. */
+const GIF_CONTENT = `GIF89a${'x'.repeat(11)}`;
 
 async function makeRepo(prefix = 'flare-image-pins-') {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -74,8 +76,9 @@ test('a FIFO or oversized image pin is refused before any bytes are read (M1)', 
     assert.equal(dirResult.dropped, 1);
 
     // Size is checked from `stat` before the read: one byte past the budget is dropped and
-    // the exact budget is admitted.
-    await fs.writeFile(path.join(repo, 'big.png'), Buffer.alloc(PNG_BYTES.length + 1, 1));
+    // the exact budget is admitted (the fixture keeps the PNG magic so only the size
+    // decides).
+    await fs.writeFile(path.join(repo, 'big.png'), Buffer.concat([PNG_BYTES, Buffer.from([0x01])]));
     const over = await hydrateImagePins(repo, [{ path: 'big.png' }], PNG_BYTES.length);
     assert.equal(over.pins.length, 0);
     assert.equal(over.dropped, 1);
@@ -274,12 +277,12 @@ test('an early joiner of a parallel modify batch keeps an image its worker creat
   const overlayRoots = [];
   try {
     await fs.writeFile(path.join(repo, 'a.txt'), 'line 1\n');
-    const writeArgs = JSON.stringify({ path: 'shot.png', content: 'overlay-png-bytes' });
+    const writeArgs = JSON.stringify({ path: 'shot.gif', content: GIF_CONTENT });
     const finishArgs = JSON.stringify({
       success: true,
-      summary: 'wrote a.txt and rendered shot.png',
+      summary: 'wrote a.txt and rendered shot.gif',
       pins: [],
-      image_pins: [{ path: 'shot.png', note: 'new overlay image' }],
+      image_pins: [{ path: 'shot.gif', note: 'new overlay image' }],
     });
     let round = 0;
     const client = {
@@ -311,7 +314,7 @@ test('an early joiner of a parallel modify batch keeps an image its worker creat
     const result = await runWorker({
       service,
       kind: 'modify',
-      assignment: 'Write a.txt and render shot.png',
+      assignment: 'Write a.txt and render shot.gif',
       allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
       activeCallId: 'call-modify',
       repoRoot: repo,
@@ -325,12 +328,12 @@ test('an early joiner of a parallel modify batch keeps an image its worker creat
     });
 
     assert.match(result, /Image pins \(attached visually in order from this worker's overlay or the pre-batch disk; this worker's edits are queued\):/);
-    assert.match(result, /\[image 1\] shot\.png \(image\/png, 17 B\) — new overlay image/);
+    assert.match(result, /\[image 1\] shot\.gif \(image\/gif, 17 B\) — new overlay image/);
     assert.equal(/dropped \d+ invalid\/out-of-repo\/oversized image pin reference/.test(result), false);
 
     // Control: the image exists only in the overlay — the repository never received it, so
     // a repo-root-only hydration drops the same pin.
-    const repoOnly = await hydrateImagePins(repo, [{ path: 'shot.png' }], 1024 * 1024);
+    const repoOnly = await hydrateImagePins(repo, [{ path: 'shot.gif' }], 1024 * 1024);
     assert.equal(repoOnly.pins.length, 0);
     assert.equal(repoOnly.dropped, 1);
   } finally {

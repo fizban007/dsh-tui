@@ -1426,6 +1426,60 @@ test('capability hydration never blocks or breaks a step when the probe is abort
   assert.equal(throwing.promptSections[0].text({ session: undefined }), nonVision);
 });
 
+test('capability hydration honours the 30 s TTL and backs off a failing endpoint for 10 s (L9)', async () => {
+  const decision = { kind: 'continue' };
+  const next = async () => decision;
+  const probes = [];
+  const service = capabilityService(async () => {
+    probes.push(Date.now());
+    service.adapter.capabilitiesCache = { at: Date.now(), value: { supports_vision: true } };
+  });
+  const { handlers } = loadAgentPlugin({}, { flare: service });
+  const [{ handler }] = handlers.get('agent/pre-step') ?? [];
+
+  // A cached answer older than the adapter's 30 s TTL is refreshed, not trusted forever.
+  service.adapter.capabilitiesCache = { at: Date.now() - 60_000, value: { supports_vision: false } };
+  assert.equal(await handler(preStepPayload(), next), decision);
+  assert.equal(probes.length, 1, 'a stale cache triggers one probe');
+  assert.equal(service.adapter.capabilitiesCache.value.supports_vision, true);
+  // Fresh again: the next step stays off the network.
+  assert.equal(await handler(preStepPayload(), next), decision);
+  assert.equal(probes.length, 1);
+
+  // A failing endpoint is probed once, then backed off instead of costing the probe timeout
+  // twice per step.
+  let failing = 0;
+  const broken = capabilityService(async () => { failing += 1; throw new Error('offline'); });
+  const brokenLoaded = loadAgentPlugin({}, { flare: broken });
+  const [{ handler: brokenPreStep }] = brokenLoaded.handlers.get('agent/pre-step') ?? [];
+  assert.equal(await brokenPreStep(preStepPayload(), next), decision);
+  assert.equal(failing, 1);
+  assert.equal(await brokenPreStep(preStepPayload(), next), decision);
+  assert.equal(await brokenPreStep(preStepPayload(), next), decision);
+  assert.equal(failing, 1, 'the failed probe is not repeated inside the negative-cache window');
+  assert.equal(brokenLoaded.promptSections[0].text({ session: undefined }), withProgressUpdates(defaultMainSystemPrompt(false)));
+
+  // A `/servers` switch bumps the adapter's endpoint generation: the backoff is dropped and
+  // the new endpoint is probed at once.
+  let switched = 0;
+  const switchable = capabilityService(async () => {
+    switched += 1;
+    if (switched === 1) throw new Error('offline');
+    switchable.adapter.capabilitiesCache = { at: Date.now(), value: { supports_vision: true } };
+  });
+  switchable.adapter.endpointGen = 0;
+  const switchedLoaded = loadAgentPlugin({}, { flare: switchable });
+  const [{ handler: switchedPreStep }] = switchedLoaded.handlers.get('agent/pre-step') ?? [];
+  assert.equal(await switchedPreStep(preStepPayload(), next), decision);
+  assert.equal(switched, 1);
+  assert.equal(await switchedPreStep(preStepPayload(), next), decision);
+  assert.equal(switched, 1, 'still backed off on the same endpoint');
+  switchable.adapter.endpointGen = 1;
+  assert.equal(await switchedPreStep(preStepPayload(), next), decision);
+  assert.equal(switched, 2, 'an endpoint change clears the backoff');
+  assert.equal(switchedLoaded.promptSections[0].text({ session: undefined }), withProgressUpdates(defaultMainSystemPrompt(true)));
+});
+
 test('working agreement 4 and user-facing prose 4 carry their concise carve-outs (L15)', () => {
   for (const supportsVision of [false, true]) {
     const prompt = defaultMainSystemPrompt(supportsVision);

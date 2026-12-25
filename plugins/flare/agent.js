@@ -14,7 +14,7 @@ const [{ default: z }, { defineTool }] = await Promise.all([
 import { MAX_FORK_PROMPT_CHARS, SOFT_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
 import { MAX_IMAGE_PIN_TOTAL_BYTES, MAX_IMAGE_PINS, runWorker } from './src/worker.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
-import { createModifyBatcher, createModifyJoin, createModifyPreflight } from './src/batch.js';
+import { createModifyBatcher, createModifyJoin } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
 import {
@@ -34,6 +34,29 @@ export const inject = ['flare', 'tools', 'systemPrompt'];
  * endpoint leaves the cache empty, which reads as a text-only core.
  */
 const CAPABILITY_HYDRATION_TIMEOUT_MS = 2000;
+
+/**
+ * How long a cached capability answer is trusted before the pre-step probe refreshes it:
+ * the same 30 s window `FlareAdapter.capabilities()` applies, so a `/servers` switch or a
+ * model change on the live endpoint reaches the trunk prompt without a probe on every step.
+ */
+const CAPABILITY_CACHE_TTL_MS = 30_000;
+
+/**
+ * How long a failed capability probe is remembered for one endpoint: a server that is
+ * offline or has no capability endpoint must not cost
+ * {@link CAPABILITY_HYDRATION_TIMEOUT_MS} twice per step. An endpoint change
+ * (`adapter.endpointGen` moves on every committed `/servers` switch) clears it at once.
+ */
+const CAPABILITY_NEGATIVE_CACHE_MS = 10_000;
+
+/**
+ * The last failed capability probe per adapter: `{ at, gen }`. Keyed on the adapter object so
+ * two profiles sharing one adapter share the backoff, and stamped with the adapter's
+ * `endpointGen` so a `/servers` switch (which bumps it) clears the backoff immediately.
+ * @type {WeakMap<object, { at: number, gen: unknown }>}
+ */
+const failedCapabilityProbes = new WeakMap();
 
 /**
  * flare-code's guiding refusal for a worker-only tool called on the main thread: sold in
@@ -393,6 +416,59 @@ function modifySiblingBounceMessage(firstError) {
   return `Cancelled before starting because a sibling modify call failed pre-flight validation (${firstError}); fix the invalid call and re-dispatch.`;
 }
 
+/** The refusal while the session's permission preset is read-only (`/permission read-only`). */
+const READ_ONLY_MODIFY_ERROR = 'modify is disabled while the session permission preset is read-only; switch with /permission workspace-write to allow edits';
+
+/**
+ * A sibling tool call's arguments as the transcript recorded them: DSH stores them as a JSON
+ * string, an older replay state may carry the object itself. Anything unreadable is `{}`, so
+ * a malformed sibling call fails validation like an empty one instead of throwing here.
+ */
+function transcriptCallArgs(raw) {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || raw.length === 0) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The deterministic pre-flight verdict for one `modify` call, from the assistant message's
+ * own tool calls — no timing and no batching.
+ *
+ * `ToolsService` runs a turn's parallel tool calls through a staged scheduler that awaits
+ * each call's preparation before the next one's body starts, so a microtask-sealed batch can
+ * never see the siblings: the first call would run minutes of work while the invalid sibling
+ * it shares a turn with was still unprepared. The transcript already holds every `modify`
+ * call of this assistant turn (`anchor.calls`), so the whole fan-out is validated up front:
+ *
+ * - the call's own error (`read-only` preset, empty or over-cap task, wrong argument type)
+ *   is thrown as-is;
+ * - an otherwise valid call whose sibling fails returns the bounce naming the first failing
+ *   sibling's error — nothing has been created, fetched or sent yet.
+ *
+ * Neither message echoes prompt text.
+ *
+ * @param {Record<string, unknown>} args the call's own arguments
+ * @param {readonly Record<string, unknown>[]} [siblingArgs] every other `modify` call's
+ *   arguments in the same assistant message, in transcript order
+ * @param {boolean} [readOnly] the session preset is read-only
+ * @returns {string | null} the exact error to throw, or `null` when the call may run
+ */
+export function modifyPreflightError(args, siblingArgs = [], readOnly = false) {
+  if (readOnly) return READ_ONLY_MODIFY_ERROR;
+  const own = forkPromptPreflightError('modify', args);
+  if (own !== null) return own;
+  for (const sibling of siblingArgs) {
+    const error = forkPromptPreflightError('modify', sibling);
+    if (error !== null) return modifySiblingBounceMessage(error);
+  }
+  return null;
+}
+
 /** One signal that aborts when either the caller's signal or our own cancel controller fires. */
 function linkSignals(signal, controller) {
   if (signal === undefined || signal === null) return controller.signal;
@@ -431,12 +507,6 @@ export function apply(ctx, config) {
     threshold: config.safetyThreshold,
   });
 
-  // The 0 ms pre-flight barrier: every `modify` call validates its arguments synchronously
-  // and waits one microtask for its siblings in the same turn. A sibling that failed
-  // validation bounces the whole modify fan-out before any overlay, git command or model
-  // stream exists, so the model re-dispatches at once instead of waiting out workers whose
-  // work would be discarded.
-  const modifyPreflight = createModifyPreflight();
   // Parallel `modify` workers in one turn settle as a batch: one accepted worktree
   // is applied, several are merged, and only the last joiner waits for it, so a
   // batch never holds a scheduler slot for a sibling that cannot start yet.
@@ -541,28 +611,51 @@ export function apply(ctx, config) {
     if (event?.type === 'turn/end') modifyBatches.flushPrefix(`${sessionId}:`);
   });
   /**
-   * Fill the endpoint's capability cache when nothing has probed it yet.
+   * Refresh the endpoint's capability cache when the cached answer is stale.
    *
    * The trunk system prompt is vision-conditional on the cached `supports_vision`, and its
    * section callback is synchronous, so the cache has to be warm before a step assembles the
    * prompt. `followParallelBudget` warms it at startup but only when `followMaxConcurrency`
    * is enabled; a profile that turns that off left a vision core on the text-only prompt for
-   * its first turn. The probe runs only while the cache is empty, is bounded by
-   * {@link CAPABILITY_HYDRATION_TIMEOUT_MS}, and swallows every failure: a server that is
-   * offline, slow or has no capability endpoint keeps the text-only prompt.
+   * its first turn.
+   *
+   * The adapter's own 30 s TTL decides freshness ({@link CAPABILITY_CACHE_TTL_MS}): a warm
+   * answer costs nothing, a stale one is refreshed, and a service that exposes only
+   * `cachedCapabilities` (no timestamp) is trusted as before. A failed probe is remembered
+   * for {@link CAPABILITY_NEGATIVE_CACHE_MS} against that adapter and endpoint generation, so
+   * an offline or slow server does not cost the probe's timeout twice per step; a committed
+   * `/servers` switch bumps the generation and clears the backoff. The probe is bounded by
+   * {@link CAPABILITY_HYDRATION_TIMEOUT_MS} and every failure is swallowed: a server with no
+   * capability answer keeps the text-only prompt.
    */
   const hydrateTrunkCapabilities = async () => {
     try {
       const flare = ctx.get('flare');
-      const cached = flare?.cachedCapabilities ?? flare?.adapter?.capabilitiesCache?.value;
-      if (cached !== undefined) return;
       const adapter = flare?.adapter;
       const probe = adapter?.capabilities;
       if (typeof probe !== 'function') return;
+      const now = Date.now();
+      const cache = adapter?.capabilitiesCache;
+      if (cache !== undefined && typeof cache.at === 'number') {
+        // Inside the adapter's own TTL: the cached answer is current.
+        if (now - cache.at < CAPABILITY_CACHE_TTL_MS) return;
+      } else if (cache?.value !== undefined || flare?.cachedCapabilities !== undefined) {
+        // No timestamp to age the answer: trust it, as the value-only getter always did.
+        return;
+      }
+      const gen = adapter?.endpointGen;
+      const failed = failedCapabilityProbes.get(adapter);
+      if (failed !== undefined && failed.gen === gen && now - failed.at < CAPABILITY_NEGATIVE_CACHE_MS) return;
       const signal = typeof AbortSignal.timeout === 'function'
         ? AbortSignal.timeout(CAPABILITY_HYDRATION_TIMEOUT_MS)
         : undefined;
-      await probe.call(adapter, signal);
+      try {
+        await probe.call(adapter, signal);
+        failedCapabilityProbes.delete(adapter);
+      } catch {
+        // No capability answer: keep the text-only prompt and back off for this endpoint.
+        failedCapabilityProbes.set(adapter, { at: Date.now(), gen });
+      }
     } catch {
       /* no capability answer: the trunk prompt stays text-only */
     }
@@ -653,32 +746,28 @@ export function apply(ctx, config) {
       output: WORKER_OUTPUT,
       isConcurrencySafe: () => true,
       execute: async (args, exec) => {
-        // The 0 ms pre-flight barrier for `modify`. Validation is synchronous, and the
-        // registration happens before the first await, so every sibling of one assistant
-        // turn's tool-call fan-out is in the same microtask batch. Nothing below this block
-        // has run yet: no overlay exists, no git or fs command has started, no model stream
-        // is open — which is what makes a bounced batch cost 0 ms.
-        if (kind === 'modify') {
-          const sessionId = exec.agent?.session?.id;
-          const aborted = exec.signal?.aborted === true;
-          // A pre-aborted call reports no validation failure, so a cancelled sibling never
-          // bounces the calls that are still able to run.
-          const readOnlyError = sessionIsReadOnly(ctx, exec.agent?.session)
-            ? 'modify is disabled while the session permission preset is read-only; switch with /permission workspace-write to allow edits'
-            : null;
-          const preflightError = aborted ? null : (readOnlyError ?? forkPromptPreflightError(kind, args));
-          const verdict = await modifyPreflight.enroll(typeof sessionId === 'string' ? sessionId : '', preflightError);
-          if (aborted) throw new Error('flare modify was cancelled before starting');
-          if ('firstError' in verdict) {
-            // The failing call gets its own exact error; a valid sibling gets the bounce,
-            // which names the first failure without echoing any prompt text.
-            throw new Error(preflightError ?? modifySiblingBounceMessage(verdict.firstError));
-          }
-        }
         const agent = exec.agent;
         if (agent === undefined) throw new Error(`flare ${kind} requires a live agent session`);
         const session = agent.session;
         const anchor = lastAssistantContinuation(session, ctx.get('flare')?.client?.baseURL);
+        // Deterministic pre-flight for `modify`, read straight from the transcript: every
+        // sibling `modify` call of this assistant message is validated here, synchronously,
+        // before any overlay, git command or model stream exists. Nothing waits on a sibling
+        // arriving, so an invalid sibling bounces the whole fan-out even when the scheduler
+        // has not reached it yet. A session with no forkable continuation has no siblings to
+        // read: its own arguments and the read-only preset are still refused here.
+        if (kind === 'modify') {
+          // A pre-aborted call reports no validation failure, so a cancelled sibling never
+          // bounces the calls that are still able to run.
+          if (exec.signal?.aborted === true) throw new Error('flare modify was cancelled before starting');
+          const siblingArgs = anchor === undefined
+            ? []
+            : anchor.calls
+              .filter(call => call.name === 'modify' && call.id !== exec.callId)
+              .map(call => transcriptCallArgs(call.arguments));
+          const blocked = modifyPreflightError(args, siblingArgs, sessionIsReadOnly(ctx, session));
+          if (blocked !== null) throw new Error(blocked);
+        }
         if (anchor === undefined) {
           throw new Error(`flare ${kind} requires a Flare assistant continuation in the session transcript`);
         }
@@ -966,8 +1055,6 @@ export function apply(ctx, config) {
     // A batch that never saw all its siblings would otherwise wait for the
     // deadline; flush what was accepted for this session now.
     modifyBatches.dispose(`${sessionId}:`);
-    // Release any pre-flight caller still waiting on a microtask seal.
-    modifyPreflight.dispose();
     // Retire the session's residual trunk leaf when asked to (`llm-flare.retireTrunkOnSessionClose`,
     // off by default like flare-code: keeping the leaf lets a resumed session reuse the
     // continuation instead of paying one full re-prefill via the `not_found` rebuild path).
