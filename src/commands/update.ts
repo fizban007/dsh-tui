@@ -182,8 +182,11 @@ export function displayRepoUrl(url: string): string {
     (match, scheme: string, userinfo: string) => {
       const base = scheme.replace(/^(?:git\+)+/i, '').toLowerCase()
       if (base === 'http://' || base === 'https://' || userinfo.includes(':')) return match
-      kept.push(match)
-      return `\u0000${kept.length - 1}\u0000`
+      // Only the `user@` part is shielded, never the scheme: the shared redactor scopes its
+      // query/fragment pass to URL tokens (`scheme://…`), so a placeholder that ate the
+      // `ssh://` prefix would leave `?access_token=…` unredacted.
+      kept.push(`${userinfo}@`)
+      return `${scheme}\u0000${kept.length - 1}\u0000`
     },
   )
   if (kept.length === 0) return redactUrlCredentials(url)

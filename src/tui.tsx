@@ -101,6 +101,11 @@ export function applyTuiSignal(
     actions.hardExit()
     return 'hard'
   }
+  // Mark the TUI exiting BEFORE the editor child is killed: the killed editor's exit resolves
+  // its `$EDITOR` handover, and every step of that teardown (`resume()` re-entering the alt
+  // screen, re-enabling mouse/paste reporting, Ink's `endSuspend()` repaint) reads this flag
+  // and must observe `true` the moment the signal lands.
+  markTuiExiting()
   // The editor child first, then its draft directory: a child that outlived the delete would
   // recreate and keep writing the file we just removed, and would hold the tty in raw mode.
   terminateExternalEditors()

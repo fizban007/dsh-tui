@@ -8,6 +8,7 @@
  */
 import { markdownFence } from '../../core/export.js'
 import type { Item, SessionState } from '../../core/session.js'
+import { APPROVAL_TRUNCATED_WARNING_TEXT } from '../../ui/chrome.js'
 import { duration, type Span } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
@@ -44,7 +45,8 @@ function flareApprovalTitle(toolName: string): string | undefined {
  *
  * `plugins/flare/src/safety.js` sends `${verdict} · ${describeActionDetail(action)}`, where
  * the action reads `command: <raw cmd> (cwd <dir>)` for a shell command or `<op>: <raw path>`
- * for a file operation. The separator is searched for at a point where what follows looks
+ * for a file operation, with `\n⚠ command truncated …` appended after the `(cwd …)` suffix
+ * once the payload hit its cap. The separator is searched for at a point where what follows looks
  * like one of those, so a ` · ` inside the command itself never splits in the wrong place.
  * Anything that does not match leaves the reason as the subtitle alone.
  *
@@ -77,24 +79,47 @@ function flareApprovalPreview(
     const shell = /^command: ?([\s\S]*)$/.exec(action)
     if (shell === null) return {}
     let body = shell[1] ?? ''
+    // `safety.js` stamps a capped payload with its truncation notice on its own line AFTER
+    // the `(cwd …)` suffix. Peel that line off first so the suffix stays last and the notice
+    // becomes a row the modal recognises and hoists to the top as the truncation warning.
+    let truncated = false
+    if (body.endsWith(`\n${APPROVAL_TRUNCATED_WARNING_TEXT}`)) {
+      truncated = true
+      body = body.slice(0, body.length - APPROVAL_TRUNCATED_WARNING_TEXT.length - 1)
+    }
     let cwd: string | undefined
     // A literal space separates the command from `(cwd <dir>)`: matching `\s+` would eat a
     // trailing `\r`/`\n` of the command itself, which is exactly what must stay visible.
-    const withCwd = / +\(cwd[ \t]+([^()]+)\)$/.exec(body)
+    // The prefix is greedy so the LAST ` (cwd ` splits (the suffix `safety.js` appends, not a
+    // `(cwd …)` inside the command), and the value is greedy so a directory carrying `(` or
+    // `)` (`a(b)`, `x)`) round-trips instead of failing the parse and leaking the suffix into
+    // the command rows.
+    const withCwd = /^(.*) +\(cwd[ \t]+(.+)\)$/s.exec(body)
     if (withCwd !== null) {
-      body = body.slice(0, withCwd.index)
-      cwd = withCwd[1]?.trim()
+      body = withCwd[1] ?? ''
+      cwd = withCwd[2]?.trim()
     }
     // One row per line. Pure space/tab lines are dropped (the renderer would drop them and
     // they hide the tail); a line carrying a control character is kept even if "blank".
     const lines = body.split('\n').filter(line => !/^[ \t]*$/.test(line))
     if (lines.length === 0) return {}
-    const preview: Span[][] = lines.map((line, index) => (
-      index === 0
-        ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
-        : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
-    ))
+    const preview: Span[][] = []
+    // The `cwd` row leads the payload: the modal's row cap keeps the FIRST rows, so a
+    // 5,000-line command would otherwise push the directory out of the preview entirely
+    // (safety.js appends it after the command, so it is the first row to be dropped).
     if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${cwd}`, dim: true }])
+    lines.forEach((line, index) => {
+      preview.push(
+        index === 0
+          ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
+          : [{ text: '  ', dim: true }, { text: line, color: 'code' }],
+      )
+    })
+    // The notice is a row of its own so `chrome.ts` hoists it to a top-level warning row
+    // instead of letting it read as one more line of the command.
+    if (truncated) {
+      preview.push([{ text: '  ', dim: true }, { text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'code' }])
+    }
     return { subtitle: verdict, preview }
   }
   const file = /^([A-Za-z][\w-]*):[ \t]*([\s\S]*)$/.exec(action)

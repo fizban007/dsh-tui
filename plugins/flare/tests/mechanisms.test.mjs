@@ -267,17 +267,26 @@ test('an oversized approval payload is capped with the truncation notice in the 
   assert.ok(linesReason.length < 300_000, `the reason must stay bounded, got ${linesReason.length} chars`);
   assert.ok(!linesReason.includes('line 49999'), 'the tail past the cap must not be stored');
   assert.ok(linesReason.includes('line 0 curl'), 'the kept prefix must be stored');
-  const linesBody = linesReason.slice(linesReason.indexOf('command: ') + 'command: '.length, linesReason.lastIndexOf('\n' + NOTICE));
+  const linesBody = linesReason.slice(
+    linesReason.indexOf('command: ') + 'command: '.length,
+    linesReason.lastIndexOf(' (cwd .)\n' + NOTICE),
+  );
   assert.ok(linesBody.split('\n').length <= 5000, `expected at most 5,000 lines, got ${linesBody.split('\n').length}`);
-  assert.ok(linesReason.includes(`\n${NOTICE} (cwd .)`), 'the cut is stamped on its own line before the cwd');
-  assert.ok(linesReason.endsWith(`\n${NOTICE} (cwd .)`));
+  // The `(cwd …)` suffix closes the command and the notice follows it on its own line: the
+  // TUI's profile parses that suffix from the END of the payload, and the modal only hoists a
+  // row that reads exactly the notice text (glued to `(cwd …)` it was neither).
+  assert.ok(linesReason.includes(` (cwd .)\n${NOTICE}`), 'the notice follows the cwd suffix on its own line');
+  assert.ok(linesReason.endsWith(` (cwd .)\n${NOTICE}`));
 
   // Byte cap: one long line is cut at 256 KiB of UTF-8 bytes, still carrying the notice.
   const lineReason = await captureReason({ kind: 'shell_command', command: hugeLine, cwd: '/repo', repo_root: '/repo' }, 'session-cap-bytes');
-  const lineBody = lineReason.slice(lineReason.indexOf('command: ') + 'command: '.length, lineReason.lastIndexOf('\n' + NOTICE));
+  const lineBody = lineReason.slice(
+    lineReason.indexOf('command: ') + 'command: '.length,
+    lineReason.lastIndexOf(' (cwd /repo)\n' + NOTICE),
+  );
   assert.ok(Buffer.byteLength(lineBody, 'utf8') <= MAX_BYTES, `payload exceeds the cap: ${Buffer.byteLength(lineBody, 'utf8')} bytes`);
   assert.ok(Buffer.byteLength(lineBody, 'utf8') > MAX_BYTES - 16, 'the cut wastes almost nothing');
-  assert.ok(lineReason.includes(`\n${NOTICE} (cwd /repo)`));
+  assert.ok(lineReason.endsWith(` (cwd /repo)\n${NOTICE}`));
   assert.ok(!lineReason.includes('a'.repeat(300_000)), 'the tail past the cap must not be stored');
 
   // A file-operation path is capped the same way (`write: <path>\n<notice>`).

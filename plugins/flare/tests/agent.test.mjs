@@ -59,18 +59,23 @@ test('flare system prompt matches flare-code default and composes AGENTS.md', as
 test('progress updates block is the Flare-native inter-dispatch wording inserted before Specialists', () => {
   const lines = PROGRESS_UPDATES.split('\n');
   assert.equal(lines[0], 'Progress updates:');
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
   for (const bullet of lines.slice(1)) {
     assert.ok(bullet.startsWith('- '), `expected unwrapped bullet line, got: ${bullet}`);
   }
   assert.doesNotMatch(PROGRESS_UPDATES, /^## /m);
-  assert.match(PROGRESS_UPDATES, /^Progress updates:\n- Before your first tool call, state in one sentence what you are about to do\.\n/);
+  // The opening rule is framed for multi-step tasks so a single-dispatch reply is never
+  // asked for a narration it does not need.
+  assert.match(PROGRESS_UPDATES, /^Progress updates:\n- On multi-step tasks, state in one sentence what you are about to do before your first tool call; skip updates for trivial single-dispatch replies\.\n/);
   // Flare's two-level loop: an update is a brief status message BETWEEN dispatches, naming
   // what the previous worker found or changed and what the next dispatch will do.
   assert.match(PROGRESS_UPDATES, /Between `scout`, `audit`, and `modify` dispatches on a multi-step task, emit a brief 1-2 sentence status update stating what the previous worker found or changed and what the next dispatch will do\./);
   assert.match(PROGRESS_UPDATES, /skip updates for trivial single-dispatch replies/);
   // The block still closes on the same note as the rest of the prompt.
-  assert.match(PROGRESS_UPDATES, /finish with the result rather than a promise to keep working\.$/);
+  assert.match(PROGRESS_UPDATES, /finish with the result rather than a promise to keep working\./);
+  // Turn-ending caveat: an update that rides in its own reply ends the turn, so it must
+  // share the response with the next dispatch.
+  assert.match(PROGRESS_UPDATES, /Put each update in the same response as the next dispatch; a reply without a tool call ends your turn\.$/);
   // The old Freehand-specific "Before a lengthy operation" narration is gone.
   assert.doesNotMatch(PROGRESS_UPDATES, /Before a lengthy operation/);
   const prompt = withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT);
@@ -1127,8 +1132,10 @@ test('scout/audit/modify task descriptions target <=400 chars under a 600-char h
     assert.match(schema.description, /never paste code blocks, diffs, or full specs/, `${name} forbids pasted payloads`);
   }
   const modify = catalog.find(entry => entry.name === 'modify').parameters.properties.task;
-  assert.match(modify.description, /2-4 short sentences/);
-  assert.match(modify.description, /If a change needs more detail than 2-4 short sentences, split it into smaller sequential `modify` calls\./);
+  // `modify` matches scout/audit: 1-2 short sentences, not a 2-4 sentence paragraph.
+  assert.match(modify.description, /1-2 short sentences/);
+  assert.doesNotMatch(modify.description, /2-4 short sentences/);
+  assert.match(modify.description, /If a change needs more detail than 1-2 short sentences, split it into smaller sequential `modify` calls\./);
   // The registry's parameter description is the catalog's, verbatim (single source of truth).
   assert.equal(mainToolSpec('modify').parameterDescription, modify.description);
 });
@@ -1159,5 +1166,22 @@ test('over-600 fork prompts report the exact length and overage delta', () => {
   assert.equal(
     forkPromptOverLimitMessage('btw question', 612, 'trim to <=400 chars'),
     'btw question is 612 chars (12 over the 600-char fork prompt limit); trim to <=400 chars.',
+  );
+});
+
+test('fork prompt length is counted in Unicode code points, matching JSON schema maxLength', () => {
+  // `'😀'.repeat(301)` is 602 UTF-16 code units but 301 code points — the unit JSON schema
+  // `maxLength` counts — so it must be accepted, not rejected as an over-limit prompt.
+  const emoji = '😀'.repeat(301);
+  assert.equal(emoji.length, 602);
+  assert.equal(parseAssignment('modify', { task: emoji }), emoji);
+  assert.equal(parseAssignment('scout', { question: emoji }), emoji);
+  assert.equal(parseAssignment('audit', { question: emoji }), emoji);
+  // The exact boundary is 600 code points, however many UTF-16 units that takes.
+  assert.equal(parseAssignment('modify', { task: '😀'.repeat(600) }).length, 1200);
+  // Over the limit, the reported count and overage are code points as well.
+  assert.throws(
+    () => parseAssignment('scout', { question: '😀'.repeat(601) }),
+    error => error.message === 'scout question is 601 chars (1 over the 600-char fork prompt limit); trim to <=400 chars or split into smaller sequential calls.',
   );
 });

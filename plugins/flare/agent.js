@@ -125,8 +125,16 @@ function trailingToolCalls(messages) {
 }
 
 /**
+ * Length of a fork prompt in Unicode code points — the unit JSON schema `maxLength` counts,
+ * so an emoji (a surrogate pair in UTF-16) is one character rather than two.
+ */
+function forkPromptLength(value) {
+  return [...value].length;
+}
+
+/**
  * The over-limit rejection for a fork prompt (`scout`/`audit`/`modify` task or `/btw`
- * question): the exact character count, the exact overage past the hard
+ * question): the exact code-point count, the exact overage past the hard
  * {@link MAX_FORK_PROMPT_CHARS} limit, and what to do about it. The model gets the numbers
  * it needs to trim the right amount in one rewrite instead of guessing at "too long".
  */
@@ -144,8 +152,9 @@ export function parseAssignment(kind, args) {
   const key = kind === 'modify' ? 'task' : 'question';
   const value = typeof args?.[key] === 'string' ? args[key].trim() : '';
   if (value.length === 0) throw new Error(`${kind} ${key} must not be empty`);
-  if (value.length > MAX_FORK_PROMPT_CHARS) {
-    throw new Error(forkPromptOverLimitMessage(`${kind} ${key}`, value.length));
+  const length = forkPromptLength(value);
+  if (length > MAX_FORK_PROMPT_CHARS) {
+    throw new Error(forkPromptOverLimitMessage(`${kind} ${key}`, length));
   }
   return value;
 }
@@ -498,8 +507,9 @@ export function apply(ctx, config) {
       }
       const clean = String(question ?? '').trim();
       if (clean.length === 0) throw new Error('btw question must not be empty');
-      if (clean.length > MAX_FORK_PROMPT_CHARS) {
-        throw new Error(forkPromptOverLimitMessage('btw question', clean.length, 'trim to <=400 chars'));
+      const cleanLength = forkPromptLength(clean);
+      if (cleanLength > MAX_FORK_PROMPT_CHARS) {
+        throw new Error(forkPromptOverLimitMessage('btw question', cleanLength, 'trim to <=400 chars'));
       }
       const repoRoot = currentRepoRoot(ctx, session);
       const model = agent.model.current();

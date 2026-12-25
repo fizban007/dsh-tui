@@ -208,6 +208,81 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials('https://h/x?monkey=1&state=1')).toBe('https://h/x?monkey=1&state=1')
   })
 
+  it('keeps non-URL code and log text out of query redaction (v0.4.3 M4)', () => {
+    // The query scan used to run over the whole text, so a generic parameter name behind a
+    // `?`, `;`, `&` or `#` rewrote ordinary code and log lines inside `/export` transcripts
+    // (`return a?code=1:2}` became `return a?code=[redacted]:2}`). Query/fragment redaction is
+    // scoped to URL tokens now: only a `scheme://…` token is a URL query.
+    for (const code of [
+      'return a?code=1:2}',
+      'x=1;code=5;y=2',
+      'status?code=404',
+      'foo.c;sig=SIGSEGV',
+      'ts=4;key=val',
+      'a&key=b',
+      'cfg?auth=none',
+    ]) {
+      expect(redactUrlCredentials(code), code).toBe(code)
+      expect(redactSecrets(code, []), code).toBe(code)
+    }
+    // A URL on the same line is still redacted — only the non-URL token is left alone.
+    expect(redactUrlCredentials('const u = "https://h/x?token=abc"; return a?code=1:2}'))
+      .toBe('const u = "https://h/x?token=[redacted]"; return a?code=1:2}')
+    expect(redactSecrets('curl https://h/x?code=abc\nstatus?code=404', []))
+      .toBe('curl https://h/x?code=[redacted]\nstatus?code=404')
+    expect(redactSecrets('ts=4;key=val https://h/x?password=p@ssw0rd', []))
+      .toBe('ts=4;key=val https://h/x?password=[redacted]')
+  })
+
+  it('stops userinfo scans at tabs so a TSV column is never eaten (v0.4.3 M4)', () => {
+    // A tab is the TSV column separator: `bob:pw@host` after one is a different cell, not a
+    // userinfo spliced onto the URL in front of it. The username run stops at the tab, so the
+    // line keeps all three columns.
+    const tsv = 'https://x.com\tbob:pw@host\tz'
+    expect(redactUrlCredentials(tsv)).toBe(tsv)
+    expect(redactSecrets(tsv, [])).toBe(tsv)
+    expect(urlHasCredentials(tsv)).toBe(false)
+    // A credentialed URL in a column still loses its userinfo, and the columns survive.
+    expect(redactUrlCredentials('https://u:pw@host\tz')).toBe('https://[redacted]@host\tz')
+    expect(redactUrlCredentials('a\thttps://u:pw@host\tz')).toBe('a\thttps://[redacted]@host\tz')
+    // A tab inside the password of a `user:pass@` is still one credential (WHATWG strips it).
+    expect(redactUrlCredentials('https://u:SE\tCRET@host')).toBe('https://[redacted]@host')
+    expect(urlHasCredentials('https://u:SE\tCRET@host')).toBe(true)
+  })
+
+  it('redacts URL fragments, Google signatures and Markdown-wrapped values (v0.4.3 M4)', () => {
+    expect(redactUrlCredentials('https://h/x#access_token=abc')).toBe('https://h/x#access_token=[redacted]')
+    expect(redactUrlCredentials('https://h/x?code=abc')).toBe('https://h/x?code=[redacted]')
+    expect(redactUrlCredentials('https://h/x?X-Goog-Signature=abc')).toBe('https://h/x?X-Goog-Signature=[redacted]')
+    expect(redactUrlCredentials('https://h/x?X-Amz-Signature=abc')).toBe('https://h/x?X-Amz-Signature=[redacted]')
+    expect(redactUrlCredentials('https://h/x?password=p@ssw0rd')).toBe('https://h/x?password=[redacted]')
+    // Markdown `)` and a wrapping backtick survive while the value is redacted whole.
+    expect(redactUrlCredentials('See [docs](https://h/x?password=p@ssw0rd) for more.'))
+      .toBe('See [docs](https://h/x?password=[redacted]) for more.')
+    expect(redactUrlCredentials('`curl https://h/x?password=p@ssw0rd`'))
+      .toBe('`curl https://h/x?password=[redacted]`')
+    expect(redactSecrets('See [docs](https://h/x?X-Goog-Signature=abc).', []))
+      .toBe('See [docs](https://h/x?X-Goog-Signature=[redacted]).')
+  })
+
+  it('keeps the URL-token query scan linear on 200k characters of code (v0.4.3 M4)', () => {
+    const code = 'status?code=404 foo.c;sig=SIGSEGV ts=4;key=val a&key=b '.repeat(4_000)
+    const urls = 'https://h/x?token=abc&state=1 '.repeat(7_000)
+    const mixed = `${code}https://h/x?token=abc`
+    expect(code.length).toBeGreaterThanOrEqual(200_000)
+    expect(urls.length).toBeGreaterThanOrEqual(200_000)
+    // Code with no URL scheme at all takes the fast path (no token cut, no regex).
+    const fastStarted = performance.now()
+    expect(redactUrlCredentials(code)).toBe(code)
+    expect(redactSecrets(code, [])).toBe(code)
+    expect(performance.now() - fastStarted).toBeLessThan(10)
+    // One URL among 200k characters of code still costs one linear token pass.
+    const started = performance.now()
+    expect(redactUrlCredentials(mixed)).toBe(`${code}https://h/x?token=[redacted]`)
+    expect(redactUrlCredentials(urls)).toBe(urls.replaceAll('token=abc', 'token=[redacted]'))
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('detects and redacts horizontal/unicode whitespace inside user:pass@ userinfo (Round 3 follow-up)', () => {
     // WHATWG `new URL` strips tabs and a terminal cannot show NBSP/U+2028/U+3000/BOM either, so
     // a userinfo carrying a `:` password separator and split by them is still a credential —

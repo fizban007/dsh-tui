@@ -715,6 +715,12 @@ export function App({
         let result: Awaited<ReturnType<typeof editExternal>> | undefined
         await suspendTerminal(async () => {
           result = await editExternal(draft, { cwd: state.cwd, suspend, resume })
+          // A fatal signal tore the TUI down while the editor owned the terminal: Ink's
+          // `suspendTerminal` runs `endSuspend()` in its `finally`, which re-enters the
+          // alternate screen and repaints a full frame — over the shell screen and into its
+          // scrollback, on top of a teardown that already left the alt screen. Park here so
+          // the callback never returns and `endSuspend()` never runs.
+          if (isTuiExiting()) await new Promise<never>(() => {})
         })
         if (result === undefined) return
         // A fatal signal tore the TUI down while the editor was open (the editor child was

@@ -11,11 +11,15 @@ const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
  * - `user@` with no colon — no whitespace at all (`[^\s/?#]`), so a host at the end of one
  *   line and an `@`-handle on the next stay separate.
  *
- * Neither shape allows a plain space, CR or LF. This redactor runs over multi-line
- * transcripts, `/export` Markdown, TSVs and logs, where the old `[^ /?#]+` class swallowed
- * the newline and `https://nodejs.org\n@types/node` became `https://[redacted]@types/node`
- * (and `https://example.com\nalice@example.com` lost the address). A newline is never part
- * of a match here; {@link hasWhitespaceSplitPassword} still flags a newline-split
+ * Neither shape allows a plain space, CR or LF, and the *username* run of the `user:pass@`
+ * shape stops at a tab as well: this redactor runs over multi-line transcripts, `/export`
+ * Markdown, TSVs and logs. The old `[^ /?#]+` class swallowed the newline and
+ * `https://nodejs.org\n@types/node` became `https://[redacted]@types/node` (and
+ * `https://example.com\nalice@example.com` lost the address); a tab in the username run ate
+ * a TSV column (`https://x.com\tbob:pw@host\tz` became `https://[redacted]@host\tz`). A tab
+ * therefore ends the username (while staying legal inside the password, where WHATWG `new
+ * URL` strips it: `https://u:SE\tCRET@host` is still one credential). A newline is never
+ * part of a match here; {@link hasWhitespaceSplitPassword} still flags a newline-split
  * `user:pass@` for `urlHasCredentials`.
  *
  * The userinfo run stops only at the authority delimiters (and the whitespace rules above) —
@@ -27,7 +31,7 @@ const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
  * {@link URL_USERINFO_LOOSE_SOURCE}); the `:` in the password shape is excluded from the
  * username class, so the username run stops at the first colon and cannot backtrack.
  */
-const URL_USERINFO_USERINFO = '(?:[^\\r\\n\\x20/?#:]+:[^\\r\\n\\x20/?#]*|[^\\s/?#]+)'
+const URL_USERINFO_USERINFO = '(?:[^\\r\\n\\t\\x20/?#:]+:[^\\r\\n\\x20/?#]*|[^\\s/?#]+)'
 
 /** `scheme://user[:pass]@host` — see {@link URL_USERINFO_USERINFO} for the whitespace rules. */
 const URL_USERINFO_SOURCE =
@@ -46,7 +50,7 @@ const URL_USERINFO_SOURCE =
  * token backtrack exponentially. Keeping `+` out leaves one way to split each prefix.
  */
 const URL_USERINFO_LOOSE_SOURCE =
-  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)(?:[^\\r\\n\\x20/?#:]{1,255}:[^\\r\\n\\x20/?#]{0,255}|[^\\s/?#]{1,512})@'
+  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)(?:[^\\r\\n\\t\\x20/?#:]{1,255}:[^\\r\\n\\x20/?#]{0,255}|[^\\s/?#]{1,512})@'
 
 /**
  * Whether `text` holds a `scheme://user:pass@` authority whose userinfo is split by
@@ -58,8 +62,10 @@ const URL_USERINFO_LOOSE_SOURCE =
  * newline), while `https://nodejs.org\n@types/node` is a host at the end of one line and an
  * `@`-handle on the next and must not be reported as a credential.
  *
- * Linear: the authority scan stops at `/`, `?`, `#` or a plain space, so the windows of
- * distinct `://` occurrences never overlap.
+ * Linear: the authority scan stops at `/`, `?`, `#`, a plain space or a tab, so the windows
+ * of distinct `://` occurrences never overlap. A tab is a boundary (not strippable
+ * whitespace like CR/LF here) because it is the TSV column separator: a `bob:pw@host` cell
+ * after a tab is a different column, not a userinfo spliced onto the URL before it.
  */
 function hasWhitespaceSplitPassword(text: string): boolean {
   let from = text.indexOf('://')
@@ -74,7 +80,7 @@ function hasWhitespaceSplitPassword(text: string): boolean {
       let lastAt = -1
       for (let index = start; index < text.length; index += 1) {
         const ch = text[index] ?? ''
-        if (ch === '/' || ch === '?' || ch === '#' || ch === ' ') break
+        if (ch === '/' || ch === '?' || ch === '#' || ch === ' ' || ch === '\t') break
         if (ch === '@') lastAt = index
       }
       if (lastAt > start && text.slice(start, lastAt).includes(':')) return true
@@ -175,6 +181,8 @@ const SENSITIVE_QUERY_NAMES = [
   'x-amz-security-token',
   'x-amz-credential',
   'x-amz-signature',
+  'x-goog-signature',
+  'x-goog-credential',
   'client_secret',
   'access_key',
   'api_key',
@@ -230,6 +238,10 @@ function trimTrailingValuePunctuation(value: string): string {
  *   empty preceding parameter (`?a=&access_token=…`), a doubled separator (`&&token=…`), an
  *   IPv6 authority (`https://[::1]?token=…`) and `?&token=…` are all anchored.
  *
+ * The pattern itself is only ever applied to a URL token (see
+ * {@link redactSensitiveQueryParams}), never to whole prose, so a `?code=` in code or a log
+ * line is not a query parameter at all.
+ *
  * All three constructs are fixed-width or single-character-class runs with no nested
  * quantifier, so the scan stays strictly linear in the input length.
  */
@@ -243,22 +255,55 @@ function queryParamName(raw: string): string {
     .toLowerCase()
 }
 
-/** Replace the value of every sensitive query/fragment parameter with `[redacted]`. */
-function redactSensitiveQueryParams(text: string): string {
-  if (!text.includes('=')) return text
-  return text.replace(
-    SENSITIVE_QUERY_PARAM,
-    (match, separator: string, name: string, value: string) => {
-      if (!SENSITIVE_QUERY_SET.has(queryParamName(name))) return match
-      const trimmed = trimTrailingValuePunctuation(value)
-      // A value made only of closing punctuation (`?token=)`) names no secret: leave it.
-      if (trimmed.length === 0) return match
-      return `${separator}${name}=[redacted]${value.slice(trimmed.length)}`
-    },
-  )
+/**
+ * ASCII whitespace — the boundary a shell, a terminal line or a TSV cell is split on. Used to
+ * cut the text into tokens before the query scan, so each URL is redacted as a URL rather
+ * than as a slice of prose.
+ */
+const TEXT_TOKEN_SEPARATOR = /([ \t\r\n\f\v]+)/
+
+/** Whether a whitespace-delimited token is a URL (`scheme://…`) and may carry a query. */
+function isUrlToken(token: string): boolean {
+  return token.includes('://')
 }
 
-/** Replace URL credentials' userinfo with `[redacted]` and sensitive query values too. */
+function replaceSensitiveQueryParam(match: string, separator: string, name: string, value: string): string {
+  if (!SENSITIVE_QUERY_SET.has(queryParamName(name))) return match
+  const trimmed = trimTrailingValuePunctuation(value)
+  // A value made only of closing punctuation (`?token=)`) names no secret: leave it.
+  if (trimmed.length === 0) return match
+  return `${separator}${name}=[redacted]${value.slice(trimmed.length)}`
+}
+
+/**
+ * Replace the value of every sensitive query/fragment parameter of a URL with `[redacted]`.
+ *
+ * Only tokens carrying a URL scheme (`scheme://…`) are scanned: the same spelling in ordinary
+ * code, a log line or a TSV cell is not a URL query, and rewriting it corrupted `/export`
+ * transcripts (`return a?code=1:2}`, `x=1;code=5;y=2`, `status?code=404`,
+ * `foo.c;sig=SIGSEGV`, `ts=4;key=val`, `a&key=b`, `cfg?auth=none`). Generic parameter names
+ * (`code`, `key`, `sig`, `auth`) are safe to redact inside a URL token, and only there.
+ *
+ * Linear: the text is cut on whitespace once and each token is visited once; a token without
+ * `://` or `=` is skipped without a regex, and the query pattern inside a token cannot cross
+ * the whitespace boundary.
+ */
+function redactSensitiveQueryParams(text: string): string {
+  if (!text.includes('=') || !text.includes('://')) return text
+  return text
+    .split(TEXT_TOKEN_SEPARATOR)
+    .map((token) => (
+      token.length === 0 || !isUrlToken(token) || !token.includes('=')
+        ? token
+        : token.replace(SENSITIVE_QUERY_PARAM, replaceSensitiveQueryParam)
+    ))
+    .join('')
+}
+
+/**
+ * Replace URL credentials' userinfo with `[redacted]` and the sensitive query values of every
+ * URL token too.
+ */
 export function redactUrlCredentials(text: string): string {
   if (text.length === 0) return text
   // No `@`, no userinfo: skip both userinfo scans entirely (a fast path for URL-free text).

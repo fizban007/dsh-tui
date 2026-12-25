@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { applyTuiSignal, createAltScreenSession } from '../src/tui.js'
 import { editInExternalEditor, type EditorRunResult } from '../src/core/editor.js'
+import { isTuiExiting, resetTuiExiting } from '../src/ui/shutdown.js'
 
 interface OpenEditor {
   /** The draft file the editor was handed. */
@@ -156,6 +157,34 @@ describe('TUI fatal signals around the external editor (M7)', () => {
     }
     expect(applyTuiSignal('SIGTERM', { exiting: true }, actions)).toBe('hard')
     expect(events).toEqual(['hard'])
+  })
+
+  it('marks the TUI exiting inside applyTuiSignal, before the editor child is killed (M2)', async () => {
+    // The `Ctrl+G` handover resolves the moment the editor child dies, and every step of that
+    // teardown — `resume()` re-entering the alt screen, re-enabling mouse/paste reporting,
+    // Ink's `endSuspend()` repaint — reads this flag. It must therefore be set by the signal
+    // handler itself, not by the `shutdown` action that runs after the child is gone: the
+    // stubbed actions here never touch it, so the flag can only come from `applyTuiSignal`.
+    resetTuiExiting()
+    const editor = await openEditor()
+    const actions = { shutdown: () => {}, hardExit: () => {} }
+    try {
+      expect(isTuiExiting()).toBe(false)
+      expect(applyTuiSignal('SIGTERM', { exiting: false }, actions)).toBe('shutdown')
+      expect(isTuiExiting()).toBe(true)
+      // An ignored SIGINT (the editor owns the terminal) must not arm the flag either.
+      resetTuiExiting()
+      const open = await openEditor()
+      try {
+        expect(applyTuiSignal('SIGINT', { exiting: false }, actions)).toBe('ignored')
+        expect(isTuiExiting()).toBe(false)
+      } finally {
+        await open.close()
+      }
+    } finally {
+      await editor.close()
+      resetTuiExiting()
+    }
   })
 })
 

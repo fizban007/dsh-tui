@@ -215,9 +215,16 @@ function capApprovalPayload(text) {
 function describeActionDetail(action) {
   if (action.kind === 'shell_command') {
     const capped = capApprovalPayload(action.command);
-    const command = capped.truncated ? `${capped.text}\n${APPROVAL_TRUNCATED_NOTICE}` : capped.text;
     const cwd = actionCwd(action);
-    return `command: ${command}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
+    // The `(cwd …)` suffix goes directly after the command and the truncation notice
+    // follows it on its own line: the TUI's Flare profile parses that suffix from the end
+    // of the payload, and the approval modal hoists a row reading exactly
+    // {@link APPROVAL_TRUNCATED_NOTICE} to the top. Gluing the suffix onto the notice line
+    // lost both — the notice stopped being recognised (it read `⚠ … (cwd …)`) and a
+    // directory carrying `(` / `)` broke the suffix parse.
+    const suffix = cwd === undefined ? '' : ` (cwd ${cwd})`;
+    const notice = capped.truncated ? `\n${APPROVAL_TRUNCATED_NOTICE}` : '';
+    return `command: ${capped.text}${suffix}${notice}`;
   }
   const capped = capApprovalPayload(action.path);
   const path = capped.truncated ? `${capped.text}\n${APPROVAL_TRUNCATED_NOTICE}` : capped.text;

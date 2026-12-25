@@ -2174,9 +2174,10 @@ describe('Wave 1C: approval modal previews', () => {
     }
   })
 
-  it('scrolls a Flare inspect view with a control-char verdict down to the cwd row (M2)', async () => {
-    // The Flare verdict is the subtitle: a control character there raises the warning row too,
-    // and the preview's last row is the `cwd` row. `End`/`↓` must reach it on every size.
+  it('scrolls a Flare inspect view with a control-char verdict to the tail and keeps cwd first (M2)', async () => {
+    // The Flare verdict is the subtitle: a control character there raises the warning row too.
+    // The `cwd` row now LEADS the payload (a 5,000-line command would otherwise have it dropped
+    // by the row cap), so `End` must reach the command's tail and `Home` must paint `cwd`.
     const command = Array.from({ length: 40 }, (_, index) => `w${index}`).join(' ') + ' | TAILX'
     const reason = `SystemOne score \x1b]0;HIDDEN\x07 0.38 is below threshold · command: ${command} (cwd /repo/app)`
     for (const [columns, rows] of [[30, 12], [40, 10], [80, 9]] as Array<[number, number]>) {
@@ -2203,7 +2204,6 @@ describe('Wave 1C: approval modal previews', () => {
       const atEnd = visibleRows(stdout.frames().at(-1) ?? '')
       const preview = atEnd.filter(row => row.startsWith(' │ '))
       expect(preview.map(row => row.replace(/^ │ /, '')).join(''), `tail at ${columns}x${rows}`).toContain('TAILX')
-      expect(preview.at(-1), `last row at ${columns}x${rows}: ${JSON.stringify(preview)}`).toContain('cwd /repo/app')
       expect(atEnd.length, `frame height at ${columns}x${rows}`).toBeLessThanOrEqual(rows)
       // A single ↓ from one row up lands on the same last line.
       stdin.write('\x1b[A')
@@ -2211,7 +2211,15 @@ describe('Wave 1C: approval modal previews', () => {
       stdin.write('\x1b[B')
       await tick()
       const afterDown = visibleRows(stdout.frames().at(-1) ?? '')
-      expect(afterDown.filter(row => row.startsWith(' │ ')).at(-1), `↓ at ${columns}x${rows}`).toContain('cwd /repo/app')
+      expect(afterDown.filter(row => row.startsWith(' │ ')), `↓ at ${columns}x${rows}`).toEqual(preview)
+      // `Home` returns to the head of the payload, where the `cwd` row sits right below the
+      // hoisted warning row (it leads the payload, so the row cap can never drop it).
+      stdin.write('\x1b[H')
+      await tick()
+      const atHome = visibleRows(stdout.frames().at(-1) ?? '')
+      const homePreview = atHome.filter(row => row.startsWith(' │ ')).map(row => row.replace(/^ │ /, ''))
+      expect(homePreview.join(''), `home at ${columns}x${rows}: ${JSON.stringify(homePreview)}`).toContain('cwd /repo/app')
+      expect(homePreview.join(''), `home at ${columns}x${rows}`).toContain('⚠ contains control characters')
       app.unmount()
       await tick()
     }
@@ -3152,6 +3160,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     controller: SessionController,
     editExternal: typeof editInExternalEditor,
     fullscreen = false,
+    interactive = false,
   ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
@@ -3162,7 +3171,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
       exitOnCtrlC: false,
-      interactive: false,
+      interactive,
       patchConsole: false,
     })
     return { app, stdin, stdout }
@@ -3353,6 +3362,92 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(restored).not.toContain('\x1b[?2004h')
     expect(restored).not.toContain('\x1b[?1000h')
     expect(afterEditor.lastIndexOf('\x1b[?1049h')).toBeLessThan(afterEditor.indexOf('\x1b[?1049l'))
+  }, 20_000)
+
+  it('parks the editor handover so Ink endSuspend() never repaints after a fatal signal (M2)', async () => {
+    // The same PID-only SIGTERM as the case above, but instead of relying on `resume()`'s own
+    // guard this pins the call that comes after it: Ink's `suspendTerminal` runs `endSuspend()`
+    // in its `finally`, which re-enters the alternate screen and repaints a full frame. By
+    // then the terminal belongs to the shell again, so that repaint lands on the shell screen
+    // and scrollback (and `endSuspend()`'s `resumeInput()` re-enables raw mode on fd 0). The
+    // handover callback must therefore PARK when the TUI is exiting, never returning.
+    // Mounted interactive: `endSuspend()` is a no-op in non-interactive mode, so only an
+    // interactive mount shows the repaint this guards against.
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const written: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk))
+      return true
+    }) as never)
+    // The App's own suspend/resume sequences go to `process.stdout`; Ink's frame repaint goes
+    // to the mounted stdout stream. Both are sampled at the instant the editor handover
+    // resolves, so anything after that sample can only come from Ink finishing
+    // `suspendTerminal` (or from the App's own post-handover restore).
+    let resolves = 0
+    let writesAtResolve = 0
+    let frameAtResolve = 0
+    let streamForResolve: Capture | undefined
+    let exitingOnResolve = false
+    const makeEditor = (exit: boolean): typeof editInExternalEditor => async (_initialText, opts) => {
+      // Both arms hand the terminal to the editor and take it back, exactly as a real editor
+      // run does: the only difference is whether the TUI began shutting down meanwhile.
+      opts.suspend?.()
+      if (exit) markTuiExiting()
+      // Sampled at the handover's turn-around point: everything after it belongs to the
+      // terminal restore (`resume()`) and to Ink finishing `suspendTerminal` (`endSuspend()`).
+      resolves += 1
+      writesAtResolve = written.length
+      frameAtResolve = streamForResolve?.text().length ?? 0
+      exitingOnResolve = exit
+      opts.resume?.()
+      return { ok: true, text: 'edited', changed: true, editor: 'vim' }
+    }
+    try {
+      // Control: an ordinary handover does let `endSuspend()` repaint, so the assertion below
+      // is checking a real consequence and not a stream that is silent anyway.
+      const control = mountEditor(controller, makeEditor(false), true, true)
+      streamForResolve = control.stdout
+      await tick()
+      control.stdin.write('\x07')
+      await tick()
+      await tick()
+      expect(resolves, 'control: the editor ran').toBe(1)
+      const controlRepaint = control.stdout.text().slice(frameAtResolve)
+      const controlWrites = written.slice(writesAtResolve).join('')
+      control.app.unmount()
+      await tick()
+      expect(exitingOnResolve).toBe(false)
+      expect(controlRepaint.length, 'control: endSuspend() repainted a frame').toBeGreaterThan(0)
+      // `endSuspend()` forces a full redraw of the pre-suspension frame (the draft restore that
+      // carries `edited` lands after `suspendTerminal` resolves, i.e. past this sample).
+      expect(controlRepaint, 'control: the repaint redraws the TUI frame').toContain('Ask anything')
+      expect(controlWrites, 'control: resume() re-enters the alt screen').toContain('\x1b[?1049h')
+
+      // Shutdown: the handover resolves with the TUI already gone, and nothing is written.
+      resolves = 0
+      const shutdown = mountEditor(controller, makeEditor(true), true, true)
+      streamForResolve = shutdown.stdout
+      await tick()
+      shutdown.stdin.write('\x07')
+      await tick()
+      await tick()
+      expect(resolves, 'shutdown: the editor ran once').toBe(1)
+      expect(exitingOnResolve).toBe(true)
+      // No frame repaint (no `1049h` re-entry, no repainted draft) and no App-side restore.
+      expect(shutdown.stdout.text().slice(frameAtResolve), 'endSuspend() never ran').toBe('')
+      expect(written.slice(writesAtResolve).join('')).toBe('')
+      // The parked callback never returns, so the handover never settles: a second Ctrl+G on
+      // a terminal that already belongs to the shell must not start another editor.
+      shutdown.stdin.write('\x07')
+      await tick()
+      await tick()
+      expect(resolves, 'a second Ctrl+G is refused while the handover is parked').toBe(1)
+      shutdown.app.unmount()
+      await tick()
+    } finally {
+      spy.mockRestore()
+      resetTuiExiting()
+    }
   }, 20_000)
 
   it('detaches and pauses the parent stdin listener while the editor owns the terminal', async () => {
