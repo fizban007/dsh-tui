@@ -6,13 +6,14 @@
  * gutters, headers, diffs) stay in `src/ui/lines.ts` and are composed here.
  */
 import { FOOTER_SPINNER } from '../../ui/chrome.js'
-import { diffViewLines, headerSpans, statusText, unifiedDiffLines } from '../../ui/lines.js'
+import { diffViewLines, statusText, unifiedDiffLines } from '../../ui/lines.js'
+import { parseArgs } from '../../core/tools.js'
 import { markdownLines } from '../../ui/markdown.js'
 import {
   cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, sanitizeRow, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { BRANCH, INDENT } from '../../ui/theme.js'
+import { INDENT } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../core/session.js'
 import { renderBtwCard } from '../btw.js'
 import type { LogContext, ToolEntry, ToolResultItem } from '../types.js'
@@ -20,7 +21,7 @@ import { flareWorkerRecordFor, type FlareWorkerRecord, type FlareWorkerStep } fr
 import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorkerResult } from './tools.js'
 
 interface FlareResultStyle {
-  /** Gutter printed on every row (worker lanes indent by a branch, `/btw` cards by a pipe). */
+  /** Gutter printed on every row (worker lanes hang off the worker rail, `/btw` cards by a pipe). */
   indent?: string
   /** Dim the body (worker lanes) or print it in the terminal's normal color (`/btw` cards). */
   dim?: boolean
@@ -180,10 +181,25 @@ export function statusTextFor(result: ToolResultItem, flare: FlareWorkerResult |
   return statusText(result)
 }
 
-/** Tool-call rows shown on a running lane by default — one line per call the worker made. */
-const LANE_ROLL_ROWS = 3
-/** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
-const LANE_ROLL_ROWS_EXPANDED = 10
+// ---- worker lane grammar (v0.5.4, stock-Flare inspired) ------------------------------------------------------------ //
+
+/** Tool-call rows a running lane shows by default: the newest five calls. */
+const RUNNING_TAIL_CALLS = 5
+/** Tool-call rows a finished lane shows by default: the newest four calls, still scannable. */
+const FINISHED_TAIL_CALLS = 4
+/**
+ * The single thin muted rail every row beneath a worker header hangs off. The header keeps
+ * its status glyph at column 0 and the role at column 2, so the rail sits right under the
+ * role's first letter — no box elbows, no nested rails (v0.5.4).
+ */
+const WORKER_RAIL = '  │ '
+/** The deeper mark an expanded thinking tail hangs off, inside the worker rail. */
+const THINKING_RAIL = '  │   '
+/** Deterministic spinner frame: a repaint must not flicker. */
+const WORKER_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+/** Per-call status glyphs: a call that finished cleanly, one that failed, one still running. */
+const CALL_OK = '✓'
+const CALL_FAIL = '✗'
 /**
  * Reasoning rows an expanded running lane's thinking block always reserves under its
  * `Thinking…` header: the newest wrapped lines of the worker's trailing reasoning window,
@@ -201,11 +217,62 @@ const ROUND_STEP = /^round \d+$/
 /** The flare worker catalog's tool names: a step starting with one is a tool call. */
 const WORKER_STEP_TOOLS = new Set(['shell', 'read', 'grep', 'edit', 'write', 'view_image', 'finish'])
 
+/** Title-Case role names for the worker tools a lane is opened for. */
+const WORKER_ROLE_TITLES: Record<string, string> = { scout: 'Scout', audit: 'Audit', modify: 'Modify' }
+
+/** Title-Case first letter of a name, for any role or verb the table does not know. */
+function titleCase(name: string): string {
+  const trimmed = String(name ?? '').trim()
+  if (trimmed.length === 0) return ''
+  return `${trimmed[0]!.toUpperCase()}${trimmed.slice(1)}`
+}
+
+/** `modify` renders as `Modify`, an unknown worker tool is only title-cased. */
+function workerRoleTitle(name: string): string {
+  const known = WORKER_ROLE_TITLES[name]
+  if (known !== undefined) return known
+  return titleCase(name) || 'Worker'
+}
+
 /**
- * A rolled step as a tool call, so the lane can render it with the main-thread
- * tool-call format. The controller attaches `tool`/`args` to every `phase: 'tool'`
- * step; a step that only carries text (a `steps`-ring fallback or older bridge data)
- * is recognised by its leading tool name. Nudges and anything else stay text steps.
+ * Title-Case verbs for worker tool calls: `✓ Run pnpm test`, `✓ Grep pattern, src`,
+ * `✓ Read src/a.ts`, `✓ Edit src/a.ts`, `✓ Write src/a.ts`, `✓ View shot.png`,
+ * `✓ Finish`.
+ */
+const WORKER_TOOL_VERBS: Record<string, string> = {
+  shell: 'Run',
+  bash: 'Run',
+  read: 'Read',
+  grep: 'Grep',
+  edit: 'Edit',
+  write: 'Write',
+  view_image: 'View',
+  finish: 'Finish',
+}
+
+function workerToolVerb(tool: string): string {
+  const known = WORKER_TOOL_VERBS[tool]
+  return known ?? (titleCase(tool) || 'Call')
+}
+
+/** `155ms` under a second, `1.2s` / `22.7s` from there on — crisp per-call durations. */
+function formatCallDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/** The run-level duration of a finished worker: `0.8s`, `1.2s`, `22.7s`. */
+function formatRunDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/**
+ * A rolled step as a tool call, so the lane can render it with the worker call grammar.
+ * The controller attaches `tool`/`args` to every `phase: 'tool'` step; a step that only
+ * carries text (a `steps`-ring fallback or older bridge data) is recognised by its leading
+ * tool name. Nudges and anything else stay text steps.
  */
 function workerStepRow(row: WorkerActivity): WorkerActivity {
   if (row.kind !== 'step' || row.tool !== undefined) return row
@@ -218,10 +285,9 @@ function workerStepRow(row: WorkerActivity): WorkerActivity {
 
 /**
  * The running worker's live tool calls in arrival order: one row per call, newest
- * last. Round counters are bookkeeping (the lane header carries `rN`), shell output
- * belongs to the `output` ring, and loop-guard nudges are not calls — so only
- * steps the worker made with a catalog tool survive. Falls back to the `steps` ring
- * when the server sent no roll.
+ * last. Round counters are bookkeeping, shell output belongs to the `output` ring,
+ * and loop-guard nudges are not calls — so only steps the worker made with a catalog
+ * tool survive. Falls back to the `steps` ring when the server sent no roll.
  */
 export function workerActivityRows(progress: WorkerProgress | undefined): WorkerActivity[] {
   if (progress === undefined) return []
@@ -245,42 +311,6 @@ export function workerThinkingTitle(reasoning: string | undefined): string {
   return title.replace(/\s+/g, ' ').trim()
 }
 
-/** Main-thread display name for a worker tool: the shell tool renders as bash (`$ command`). */
-function workerToolDisplayName(tool: string): string {
-  return tool === 'shell' ? 'bash' : tool
-}
-
-/**
- * One rolled tool call as a single line in the main-thread tool-call format: the
- * lane's indent plus the branch arm, then the bold tool name with its fitted
- * argument summary (or the coloured `$ ` prefix the main thread gives bash). The
- * row is clamped to the terminal width, so it is one line at every width.
- */
-function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
-  const gutterWidth = cellWidth(INDENT) + cellWidth(BRANCH)
-  const room = Math.max(8, width - gutterWidth)
-  if (entry.tool !== undefined) {
-    return clampRow([
-      { text: INDENT, color: 'rule' },
-      { text: BRANCH, color: 'rule' },
-      ...headerSpans(workerToolDisplayName(entry.tool), entry.args ?? '', room, undefined, flareToolArgSummary),
-    ], width)
-  }
-  return clampRow([{ text: INDENT, color: 'rule' }, { text: `↳ ${fitText(entry.text, room)}`, dim: true }], width)
-}
-
-/** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
-const LANE_GUTTER = ' │'
-/** The lane's body gutter (` │    `): decoration, not text. */
-const BODY_GUTTER = ' │    '
-/**
- * The lane's Thinking row: a fixed spinner frame (the lane renderer has no clock, and a
- * deterministic frame keeps a repaint from flickering) and the rail a wrapped reasoning
- * line hangs behind — indented to where a tool call's text starts.
- */
-const THINKING_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
-const THINKING_RAIL = '  │ '
-
 /**
  * The newest single line of a worker's trailing reasoning window, for the collapsed
  * thinking row: its last non-empty line with its runs of whitespace collapsed, so the
@@ -298,32 +328,214 @@ function lastThoughtLine(tail: string | undefined): string {
 }
 
 /**
- * The status label of a finished lane. A persisted record knows how the run really
- * ended — a capped worker that still applied its edits, a loop-guard stop, a cancel —
- * where a bare tool result only carries a duration or `worker failed`.
+ * The worker's mission on one line: the profile's own argument summary (the `question`
+ * of a scout/audit, the `task` of a modify) when the arguments are JSON, otherwise the
+ * raw arguments as given. Clipped to a single row by {@link fitText} at paint time.
  */
-function laneStatusSpans(
+function workerTaskText(argsJson: string, name: string): string {
+  const parsed = parseArgs(argsJson)
+  const summary = parsed === undefined ? undefined : flareToolArgSummary(name, parsed)
+  return (summary ?? argsJson).replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * The one-line argument text of one tool call for its rail row: the profile's summary of
+ * parsed JSON arguments (`command` for a shell, `pattern, path` for a grep, `path` for a
+ * file tool) or the plain summary text a persisted step carries.
+ */
+function workerCallArgs(tool: string, raw: string | undefined): string {
+  const text = String(raw ?? '')
+  if (text.length === 0) return ''
+  const parsed = parseArgs(text)
+  if (parsed !== undefined) {
+    const firstString = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const value = parsed[key]
+        if (typeof value === 'string' && value.trim().length > 0) return value
+      }
+      return undefined
+    }
+    const summary = flareToolArgSummary(tool, parsed)
+      ?? firstString('command', 'path', 'file_path', 'pattern')
+    if (summary !== undefined && summary.length > 0) return summary.replace(/\s+/g, ' ').trim()
+  }
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/** One resolved tool call: what it was, what it ran on, and how it ended. */
+interface WorkerCallFact {
+  tool: string
+  args: string
+  durationMs?: number
+  exitCode?: number
+  isError?: boolean
+  /** No completion fact has been reported: the call is still running. */
+  pending: boolean
+}
+
+function workerCallFactsFromActivity(row: WorkerActivity): WorkerCallFact {
+  const tool = row.tool ?? ''
+  const pending = row.durationMs === undefined && row.exitCode === undefined && row.isError === undefined
+  return {
+    tool,
+    args: workerCallArgs(tool, row.args ?? ''),
+    ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
+    ...(row.exitCode === undefined ? {} : { exitCode: row.exitCode }),
+    ...(row.isError === true ? { isError: true } : {}),
+    pending,
+  }
+}
+
+function workerCallFactsFromStep(step: Extract<FlareWorkerStep, { kind: 'tool' }>): WorkerCallFact {
+  return {
+    tool: step.tool,
+    args: workerCallArgs(step.tool, step.summary ?? ''),
+    ...(step.durationMs === undefined ? {} : { durationMs: step.durationMs }),
+    ...(step.exitCode === undefined ? {} : { exitCode: step.exitCode }),
+    ...(step.isError === true ? { isError: true } : {}),
+    pending: false,
+  }
+}
+
+/**
+ * One tool-call row inside the worker rail:
+ * `  │ ✓ Run pnpm test (exit 0) 155ms` — status glyph, bold Title-Case verb, accent
+ * argument text, a muted `(exit N)` for a Run, and the muted duration. Clamped to the
+ * terminal width, so it is always one screen row.
+ */
+function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
+  const railWidth = cellWidth(WORKER_RAIL)
+  const failed = call.isError === true || (call.exitCode !== undefined && call.exitCode !== 0)
+  const pending = call.pending && !failed
+  const glyph = pending ? WORKER_SPINNER : failed ? CALL_FAIL : CALL_OK
+  const glyphColor = pending ? 'accent' : failed ? 'err' : 'ok'
+  const verb = workerToolVerb(call.tool)
+  const notes: Span[] = []
+  if (call.exitCode !== undefined) {
+    notes.push({ text: ` (exit ${call.exitCode})`, dim: true, ...(call.exitCode !== 0 ? { color: 'err' } : {}) })
+  }
+  if (call.durationMs !== undefined) {
+    const duration = formatCallDuration(call.durationMs)
+    if (duration.length > 0) notes.push({ text: ` ${duration}`, dim: true })
+  }
+  const noteWidth = cellWidth(plain(notes))
+  const argsRoom = width - railWidth - 2 - cellWidth(verb) - noteWidth - 1
+  const args = call.args.length === 0 || argsRoom < 2 ? '' : fitText(call.args, argsRoom)
+  return clampRow([
+    { text: WORKER_RAIL, color: 'rule' },
+    { text: `${glyph} `, color: glyphColor },
+    { text: verb, bold: true },
+    ...(args.length === 0 ? [] : [{ text: ` ${args}`, color: 'accent' }]),
+    ...notes,
+  ], width)
+}
+
+/** A loop-guard nudge from the worker's recorded steps, inside the rail. */
+function workerNudgeRowSpans(message: string, width: number): Span[] {
+  const room = Math.max(1, width - cellWidth(WORKER_RAIL) - 7)
+  return clampRow([
+    { text: WORKER_RAIL, color: 'rule' },
+    { text: 'nudge: ', color: 'warn' },
+    { text: fitText(message, room), color: 'warn' },
+  ], width)
+}
+
+/** `… 3 earlier row(s)` / `… 3 earlier tool call(s)` — the elided rows above the tail. */
+function workerElisionSpans(label: string, width: number): Span[] {
+  return clampRow([
+    { text: WORKER_RAIL, color: 'rule' },
+    { text: `… ${label}`, dim: true },
+  ], width)
+}
+
+function earlierRowsLabel(count: number): string {
+  return `${count} earlier row${count === 1 ? '' : 's'}`
+}
+
+function earlierCallsLabel(count: number): string {
+  return `${count} earlier tool call${count === 1 ? '' : 's'}`
+}
+
+/** Separate the header's trailing muted notes with single blank cells (span-preserving). */
+function joinNotes(parts: Span[]): Span[] {
+  const out: Span[] = []
+  for (const part of parts) {
+    if (part.text.length === 0) continue
+    out.push({ text: ' ' }, part)
+  }
+  return out
+}
+
+/**
+ * The worker header row — status glyph, bold Title-Case role, the mission text, then any
+ * muted notes (pins, overlayfs, status, rounds, diff counts, duration). The mission is
+ * fitted into the room left once the notes are placed, so the notes always survive a
+ * narrow terminal and the row never exceeds `width`.
+ */
+function workerHeaderSpans(
+  glyph: string,
+  glyphColor: string,
+  role: string,
+  snippet: string,
+  notes: Span[],
+  snippetColor: string | undefined,
+  width: number,
+): Span[] {
+  const glyphText = `${glyph} `
+  const fixed = cellWidth(glyphText) + cellWidth(role) + cellWidth(plain(notes))
+  const room = width - fixed - 1
+  const shown = snippet.length === 0 || room < 2 ? '' : fitText(snippet, room)
+  return clampRow([
+    { text: glyphText, color: glyphColor },
+    { text: role, bold: true },
+    ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(snippetColor === undefined ? {} : { color: snippetColor }) }]),
+    ...notes,
+  ], width)
+}
+
+/**
+ * The notable status label of a finished lane, or `undefined` when it plainly succeeded
+ * (the header's green `✓` already says so). Merge conflicts stay the headline whatever
+ * the record's outcome says.
+ */
+function laneStatusLabel(
   result: ToolResultItem,
   flare: FlareWorkerResult | undefined,
   record: FlareWorkerRecord | undefined,
   failed: boolean,
-): Span[] {
+): Span | undefined {
   if (record !== undefined) {
     if ((flare?.conflicts.length ?? 0) > 0 || (record.conflicts?.length ?? 0) > 0) {
-      return [{ text: 'merge conflicts', color: 'err' }]
+      return { text: 'merge conflicts', color: 'err' }
     }
     if (record.outcome === 'round-limit') {
       // Partial edits that reached the repository are worth a warning; a cap that got
       // nothing out is an error.
       const applied = (flare?.files.length ?? 0) > 0 || record.filesChanged !== undefined
-      return [{ text: 'round limit', ...(applied ? { color: 'warn' } : { color: 'err' }) }]
+      return { text: 'round limit', ...(applied ? { color: 'warn' } : { color: 'err' }) }
     }
-    if (record.outcome === 'loop-detected') return [{ text: 'loop detected', color: 'err' }]
-    if (record.outcome === 'cancelled') return [{ text: 'cancelled', dim: true }]
+    if (record.outcome === 'loop-detected') return { text: 'loop detected', color: 'err' }
+    if (record.outcome === 'cancelled') return { text: 'cancelled', dim: true }
+    if (record.outcome === 'failed') return { text: 'worker failed', color: 'err' }
+    return undefined
   }
-  const label = statusTextFor(result, flare)
-  if (label.length === 0) return []
-  return [{ text: label, ...(failed ? { color: 'err' } : { dim: true }) }]
+  if ((flare?.conflicts.length ?? 0) > 0 && flare?.success === false) return { text: 'merge conflicts', color: 'err' }
+  if (result.status === 'ok' && flare?.success === false) return { text: 'worker failed', color: 'err' }
+  if (result.status === 'error' || failed) {
+    const why = (result.errorText ?? (flare?.success === false ? 'worker failed' : 'failed')).replace(/\s+/g, ' ').trim()
+    return { text: why.length > 0 ? why : 'failed', color: 'err' }
+  }
+  return undefined
+}
+
+/**
+ * Whether a finished lane's status glyph is the red `✗`: the result failed, or the persisted
+ * record says the run did not plainly succeed (merge conflicts, a cap, a loop stop, a cancel).
+ */
+function laneFailedForGlyph(failed: boolean, record: FlareWorkerRecord | undefined): boolean {
+  if (failed) return true
+  if (record === undefined) return false
+  return record.outcome !== 'succeeded'
 }
 
 /** The record's round counter: `r5`, or `r128/128` when the run was capped. */
@@ -334,94 +546,70 @@ function laneRoundLabel(record: FlareWorkerRecord): string | undefined {
 }
 
 /**
- * The header segments a finished lane takes from its record: the round count, plus the
- * duration when the transcript has none (a resumed session replays the tool result
- * without the timing it originally carried).
+ * Recorded steps inside the rail: the `… N earlier tool call(s)` elision for steps the
+ * 64-step record tail dropped, then one row per recorded step (a call row per tool call,
+ * a warn `nudge:` row per loop-guard nudge).
  */
-function laneMetaSpans(
-  result: ToolResultItem,
-  flare: FlareWorkerResult | undefined,
+function pushWorkerSteps(
   record: FlareWorkerRecord,
-  failed: boolean,
-): Span[] {
-  const segments: Span[][] = []
-  const status = laneStatusSpans(result, flare, record, failed)
-  if (status.length > 0) segments.push(status)
-  const rounds = laneRoundLabel(record)
-  if (rounds !== undefined) segments.push([{ text: rounds, dim: true }])
-  if (result.durationMs === undefined && record.durationMs > 0) {
-    segments.push([{ text: `${(record.durationMs / 1000).toFixed(1)}s`, dim: true }])
+  width: number,
+  push: (spans: Span[], decor?: number) => void,
+  railWidth: number,
+): void {
+  const dropped = record.stepsDropped ?? 0
+  if (dropped > 0) push(workerElisionSpans(earlierCallsLabel(dropped), width), railWidth)
+  for (const step of record.steps) {
+    if (step.kind === 'nudge') {
+      push(workerNudgeRowSpans(step.message, width), railWidth)
+      continue
+    }
+    push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
   }
-  const out: Span[] = []
-  for (const [index, segment] of segments.entries()) {
-    if (index > 0) out.push({ text: ' · ', dim: true })
-    out.push(...segment)
-  }
-  return out
-}
-
-/** One recorded worker step in the main-thread tool-call format the live lane uses. */
-function traceStepSpans(step: FlareWorkerStep, room: number): Span[] {
-  const round: Span = { text: `r${step.round} `, dim: true }
-  if (step.kind === 'tool') {
-    return [
-      round,
-      ...headerSpans(
-        workerToolDisplayName(step.tool),
-        step.summary ?? '',
-        Math.max(8, room - cellWidth(round.text)),
-        undefined,
-        flareToolArgSummary,
-      ),
-    ]
-  }
-  return [round, { text: `nudge: ${step.message}`, color: 'warn' }]
 }
 
 /**
- * The trace a finished worker left in the session log: its recorded steps, and — when
- * the result body does not already say it — why it stopped. Every row is one screen
- * row (gutter is decoration, text is clamped to the terminal width, nothing carries a
- * newline), so the fullscreen viewport never overflows.
+ * The reason a non-succeeded run stopped, when the result summary does not already carry
+ * it (a loop-guard detection, a cancel, a cap).
  */
-function pushWorkerTrace(
+function pushWorkerReason(
   record: FlareWorkerRecord,
   flare: FlareWorkerResult | undefined,
   width: number,
-  push: (spans: Span[], decor?: number) => void,
+  emit: (line: RenderedLine) => void,
+  target: ClickTarget,
+  railWidth: number,
 ): void {
-  if (record.steps.length === 0 && record.stepsDropped === undefined && record.reason === undefined) return
-  const gutter = BODY_GUTTER
-  const gutterWidth = cellWidth(gutter)
-  const room = Math.max(8, width - gutterWidth)
-  const row = (spans: Span[]): void => {
-    push(clampRow([{ text: gutter, color: 'rule' }, ...spans], width), gutterWidth)
+  if (record.outcome === 'succeeded' || record.reason === undefined || record.reason.length === 0) return
+  if ((flare?.summary ?? '').includes(record.reason)) return
+  const color = record.outcome === 'cancelled' ? undefined : record.outcome === 'round-limit' ? 'warn' : 'err'
+  const reasonSpan: Span = {
+    text: `reason: ${record.reason}`,
+    ...(color === undefined ? { dim: true } : { color }),
   }
-  const details: string[] = []
-  if (record.steps.length > 0) details.push(`${record.steps.length} ${record.steps.length === 1 ? 'step' : 'steps'}`)
-  if (record.stepsDropped !== undefined && record.stepsDropped > 0) details.push(`+${record.stepsDropped} earlier dropped`)
-  const rounds = laneRoundLabel(record)
-  if (rounds !== undefined) details.push(rounds)
-  row([
-    { text: 'Trace', bold: true },
-    ...(details.length === 0 ? [] : [{ text: ` (${details.join(' · ')})`, dim: true }]),
-  ])
-  if (record.outcome !== 'succeeded' && record.reason !== undefined && record.reason.length > 0) {
-    // The summary above already names the failure for most outcomes; only a reason it
-    // does not carry (a loop-guard detection, a cancel, a cap) is worth its own row.
-    if (!(flare?.summary ?? '').includes(record.reason)) {
-      const color = record.outcome === 'cancelled' ? undefined : record.outcome === 'round-limit' ? 'warn' : 'err'
-      const reasonSpan: Span = {
-        text: `reason: ${record.reason}`,
-        ...(color === undefined ? { dim: true } : { color }),
-      }
-      for (const line of wrapParagraphs([reasonSpan], room)) row(line.spans)
-    }
+  for (const row of gutter([{ text: WORKER_RAIL, color: 'rule' }], [reasonSpan], width)) {
+    // `gutter` wraps to a minimum body width: the paint gate clamps the row at a very
+    // narrow terminal so it never paints across two screen rows.
+    emit(sanitizeRow({ spans: mergeSpans(row.spans), click: target, decor: row.decor ?? railWidth }, width))
   }
-  for (const step of record.steps) row(traceStepSpans(step, room))
 }
 
-/** One Flare worker lane: header (round + newest activity), rolling tool rows, and the result body. */
+/**
+ * One Flare worker lane (v0.5.4 stock-Flare grammar):
+ *
+ * - a header row — `⠋ Scout find the parsers` while running, `✓ Scout find the parsers
+ *   (1 pin) 22.7s` when finished — with the status glyph at column 0 and the bold
+ *   Title-Case role beside it (no box elbows, no parentheses around the mission);
+ * - a single thin muted `  │ ` rail underneath it carrying the newest tool calls: the
+ *   last five while running, the last four once finished, each with a status glyph
+ *   (`✓` / `✗` / `⠋`), a bold Title-Case verb, the accent argument text, a muted
+ *   `(exit N)` for a Run and its muted duration (`155ms` / `2.3s`), preceded by an
+ *   elision row (`… N earlier row(s)` / `… N earlier tool call(s)`) when calls were cut;
+ * - the fixed-height running thinking preview inside the rail (one row collapsed, five
+ *   rows under `/thinking full`, none when finished or off);
+ * - click the header (or `Ctrl+O`) to expand: a running lane shows every recorded call,
+ *   a finished one every recorded call plus the full result body (pins, files,
+ *   conflicts, diff).
+ */
 export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
   const { width } = ctx
   const call = entry.call
@@ -431,15 +619,15 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const flare = result === undefined ? undefined : flareWorkerResult(call.name, result.output)
   const failed = result !== undefined && (result.status === 'error' || flare?.success === false)
   // The record this run left in the session log (a finished lane only): it carries the
-  // outcome, the round count and the trace that a bare tool result never had.
+  // outcome, the round count, the per-call facts and the tool-call trace a bare tool
+  // result never had.
   const record = call.callId.length > 0 ? flareWorkerRecordFor(ctx.profileState, call.callId) : undefined
   const key = call.callId.length > 0 ? call.callId : `worker-${call.id}`
   const override = folds.tools?.get(key)
   const open = override ?? ctx.expanded
-  // A running lane shows its rolling activity until the user clicks it shut; finished
-  // lanes keep the old default (folded, click or ctrl+o to expand).
-  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
+  const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const out: RenderedLine[] = []
+  const railWidth = cellWidth(WORKER_RAIL)
   const push = (spans: Span[], decor = 0): void => {
     out.push({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) })
   }
@@ -449,25 +637,24 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
    * row that skipped the gate could paint across two screen rows.
    */
   const pushSafe = (spans: Span[], decor = 0): void => {
-    const line: RenderedLine = { spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) }
-    out.push(sanitizeRow(line, width))
+    out.push(sanitizeRow({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) }, width))
   }
   /**
-   * The live thinking preview of a running worker, emitted after the rolling tool-row
-   * window so the window's clamp can never elide it — and always at a FIXED height, so a
-   * worker that alternates between reasoning and tool calls never shifts the rows below it:
+   * The live thinking preview of a running worker — always at a FIXED height inside the
+   * rail, so a worker that alternates between reasoning and tool calls never shifts the
+   * rows below it:
    *
    * - **collapsed** (`ctx.thinking !== 'full'`): exactly one row — the spinner and
    *   `Thinking…` plus, when the worker has reasoned, the newest single-line thought.
-   * - **expanded** (`/thinking full` or ctrl+o): exactly {@link WORKER_THINKING_EXPANDED_ROWS}
-   *   rows — the bare header plus {@link MAX_WORKER_THINKING_TAIL_LINES} rails carrying the
-   *   newest wrapped lines of the trailing reasoning window, with the unused rails kept as
-   *   quiet reserved rails.
+   * - **expanded** (`/thinking full`): exactly {@link WORKER_THINKING_EXPANDED_ROWS} rows
+   *   — the bare header plus {@link MAX_WORKER_THINKING_TAIL_LINES} deeper rails carrying
+   *   the newest wrapped lines of the trailing reasoning window, with the unused rails
+   *   kept as quiet reserved rails.
    *
    * The last thought a worker emitted stays on its progress entry between bursts, so a
    * tool call dims the preview instead of collapsing the lane. A lane with no progress yet
-   * still reserves the same rows. `/thinking off` reserves nothing, and a finished, failed
-   * or cancelled lane never reaches this function: its own summary replaces the live lane.
+   * still reserves the same rows. `/thinking off` reserves nothing, and a finished lane
+   * never reaches this function: its own summary replaces the live lane.
    */
   const pushThinking = (): void => {
     if (ctx.thinking === 'off') return
@@ -475,21 +662,21 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const tail = (progress?.reasoningTail ?? '').trim()
     const expanded = ctx.thinking === 'full'
     // Collapsed, the single row carries the newest thought; expanded, the thought moves
-    // behind the rails below a bare header.
+    // behind the deeper rails below a bare header.
     const snippet = expanded ? '' : lastThoughtLine(tail)
     pushSafe(clampRow([
-      { text: BODY_GUTTER, color: 'rule' },
-      { text: `${THINKING_SPINNER} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
+      { text: WORKER_RAIL, color: 'rule' },
+      { text: `${WORKER_SPINNER} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
       ...(snippet.length === 0 ? [] : [{ text: ` ${snippet}`, dim: true, italic: true }]),
-    ], width), cellWidth(BODY_GUTTER))
+    ], width), railWidth)
     if (!expanded) return
-    const railWidth = cellWidth(BODY_GUTTER) + cellWidth(THINKING_RAIL)
+    const tailWidth = cellWidth(THINKING_RAIL)
     // Wrap inside the rail with four cells of slack, then clamp: at a very narrow width
     // the wrap minimum (`12`) can exceed the room left, and the clamp is what keeps the
     // row one screen row wide.
     const wrapped = tail.length === 0
       ? []
-      : wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - railWidth) - 4))
+      : wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - tailWidth) - 4))
     const shown = wrapped.slice(-MAX_WORKER_THINKING_TAIL_LINES)
     // The newest lines sit at the bottom of the block; the rails above them stay reserved
     // (empty) until the tail fills the window, so the block's height never changes.
@@ -497,62 +684,78 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     for (let index = 0; index < MAX_WORKER_THINKING_TAIL_LINES; index += 1) {
       const line = index < lead ? undefined : shown[index - lead]
       if (line === undefined) {
-        pushSafe(clampRow([
-          { text: BODY_GUTTER, color: 'rule' },
-          { text: THINKING_RAIL, color: 'rule', dim: true },
-        ], width), railWidth)
+        pushSafe(clampRow([{ text: THINKING_RAIL, color: 'rule', dim: true }], width), tailWidth)
         continue
       }
       pushSafe(clampRow([
-        { text: BODY_GUTTER, color: 'rule' },
         { text: THINKING_RAIL, color: 'rule', dim: true },
         ...line.spans.map(span => ({ ...span, dim: true, italic: true })),
-      ], width), railWidth)
+      ], width), tailWidth)
     }
   }
-  // The header names the round and the newest activity, never a `round N` counter.
-  const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
-  const meta: Span[] = running
-    ? [{
-        text: `running${progress !== undefined && progress.round > 0 ? ` · r${progress.round}` : ''}${newestActivity !== undefined && newestActivity.length > 0 ? ` · ${fitText(newestActivity, 34)}` : ''}`,
-        color: 'accent',
-      }]
-    : record === undefined
-      ? [{ text: statusTextFor(result, flare), ...(failed ? { color: 'err' } : { dim: true }) }]
-      : laneMetaSpans(result, flare, record, failed)
-  if (!running && flare !== undefined) {
-    if (flare.added > 0) meta.push({ text: ` +${flare.added}`, color: 'ok' })
-    if (flare.removed > 0) meta.push({ text: ` −${flare.removed}`, color: 'err' })
-  }
-  push(clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, width, meta, flareToolArgSummary)], width), cellWidth(BRANCH))
+
+  const role = workerRoleTitle(call.name)
+  const mission = (record?.task ?? workerTaskText(call.args, call.name)).replace(/\s+/g, ' ').trim()
+
   if (running) {
-    // Clicking a running lane folds the rolling view away entirely (override === false);
-    // otherwise it rolls by default and shows more rows once expanded.
-    if (override === false) {
-      // Folding the roll window away never hides live thinking: it is not a tool row.
-      pushThinking()
-      return out
-    }
-    // Fixed-height window of one row per tool call: the window always occupies its full
-    // row count, padded with empty gutter rows, so a running lane keeps the same height
-    // as calls arrive (the viewport never jumps).
-    const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
-    const shown = workerActivityRows(progress).slice(-rollCount)
-    for (let i = shown.length; i < rollCount; i += 1) push([{ text: LANE_GUTTER, color: 'rule' }], cellWidth(LANE_GUTTER))
-    for (const row of shown) {
-      // The lane row is a gutter plus a tool call: the gutter is decoration, the call is text.
-      const decor = cellWidth(INDENT) + (row.tool !== undefined ? cellWidth(BRANCH) : 2)
-      push(workerActivitySpans(row, width), decor)
-    }
-    // The live thinking preview follows the roll window, outside its row clamp.
+    // `⠋ Scout find the parsers` — the newest activity lives in the rail rows themselves.
+    push(workerHeaderSpans(WORKER_SPINNER, 'accent', role, mission, [], 'accent', width))
+    const calls = workerActivityRows(progress)
+    // How many calls the ring has seen in total: `rollTotal` counts the ones it trimmed, so
+    // the elision row names every earlier call, not only those still in the window.
+    const total = Math.max(calls.length, progress?.rollTotal ?? 0)
+    const shown = open ? calls : calls.slice(-RUNNING_TAIL_CALLS)
+    const earlier = Math.max(0, total - shown.length)
+    if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width), railWidth)
+    for (const row of shown) push(workerCallRowSpans(workerCallFactsFromActivity(row), width), railWidth)
+    // The live thinking preview follows the call tail, outside any elision: it is not a call.
     pushThinking()
     return out
   }
+
+  // ---- finished lane ------------------------------------------------------------------------------------------------ //
+  const noteParts: Span[] = []
+  const status = laneStatusLabel(result, flare, record, failed)
+  if (status !== undefined) noteParts.push(status)
+  const recordedPins = (record?.pins ?? 0) + (record?.imagePins ?? 0)
+  const pins = recordedPins > 0 ? recordedPins : (flare === undefined ? 0 : flare.pins.length + flare.imagePins.length)
+  if (pins > 0) noteParts.push({ text: `(${pins} ${pins === 1 ? 'pin' : 'pins'})`, dim: true })
+  if (call.name === 'modify' || progress?.overlayfs === true || record?.kind === 'modify') {
+    noteParts.push({ text: '(overlayfs)', dim: true })
+  }
+  if (record !== undefined) {
+    const rounds = laneRoundLabel(record)
+    if (rounds !== undefined) noteParts.push({ text: rounds, dim: true })
+  }
+  if (flare !== undefined) {
+    if (flare.added > 0) noteParts.push({ text: `+${flare.added}`, color: 'ok' })
+    if (flare.removed > 0) noteParts.push({ text: `−${flare.removed}`, color: 'err' })
+  }
+  const durationMs = result.durationMs ?? (record !== undefined && record.durationMs > 0 ? record.durationMs : undefined)
+  if (durationMs !== undefined) {
+    const runTime = formatRunDuration(durationMs)
+    if (runTime.length > 0) noteParts.push({ text: runTime, dim: true })
+  }
+  const headerFailed = laneFailedForGlyph(failed, record)
+  push(workerHeaderSpans(headerFailed ? CALL_FAIL : CALL_OK, headerFailed ? 'err' : 'ok', role, mission, joinNotes(noteParts), undefined, width))
+
+  const toolSteps = (record?.steps ?? []).filter(
+    (step): step is Extract<FlareWorkerStep, { kind: 'tool' }> => step.kind === 'tool',
+  )
   if (open) {
+    // Expanded: every recorded tool call, then the full result body (or the raw output).
+    if (record !== undefined) {
+      pushWorkerSteps(record, width, push, railWidth)
+      pushWorkerReason(record, flare, width, line => { out.push(line) }, target, railWidth)
+    }
     if (flare !== undefined) {
-      out.push(...flareResultLines(flare, width, failed, target))
+      // The result body hangs off the same single rail; each row goes through the paint
+      // gate so a wrapped continuation narrower than its rail still fits the terminal.
+      for (const line of flareResultLines(flare, width, failed, target, { indent: WORKER_RAIL })) {
+        out.push(sanitizeRow(line, width))
+      }
       if (result.diffs !== undefined) {
-        for (const line of diffViewLines(result.diffs, width, open)) out.push({ ...line, click: target })
+        for (const line of diffViewLines(result.diffs, width, open)) out.push(sanitizeRow({ ...line, click: target }, width))
       }
     } else {
       const body = result.output.replace(/\n+$/, '')
@@ -560,27 +763,36 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       for (const line of shown) {
         // A raw (non-envelope) worker failure can be any line length: wrap it behind the
-        // body gutter instead of emitting a row wider than the terminal.
+        // rail instead of emitting a row wider than the terminal.
         for (const row of gutter(
-          [{ text: BODY_GUTTER, color: 'rule' }],
+          [{ text: WORKER_RAIL, color: 'rule' }],
           [{ text: line, ...(failed ? { color: 'err' } : { dim: true }) }],
           width,
         )) {
-          push(row.spans, row.decor ?? cellWidth(BODY_GUTTER))
+          out.push(sanitizeRow({ spans: mergeSpans(row.spans), click: target, decor: row.decor ?? railWidth }, width))
         }
       }
     }
-    // The trace the run left in the session log follows the result body.
-    if (record !== undefined) pushWorkerTrace(record, flare, width, push)
-  } else if (failed) {
+    return out
+  }
+
+  // Compact (the default for a finished lane too): the newest four tool calls stay visible
+  // so a finished worker remains scannable — its full body opens on click or ctrl+o.
+  if (toolSteps.length > 0) {
+    const shown = toolSteps.slice(-FINISHED_TAIL_CALLS)
+    const earlier = (record?.stepsDropped ?? 0) + (toolSteps.length - shown.length)
+    if (earlier > 0) push(workerElisionSpans(earlierCallsLabel(earlier), width), railWidth)
+    for (const step of shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
+  }
+  if (failed) {
     if (flare !== undefined) {
-      for (const line of markdownLines(flare.summary, Math.max(10, width - 8)).slice(0, 2)) {
-        push(clampRow([{ text: BODY_GUTTER, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], width), cellWidth(BODY_GUTTER))
+      for (const line of markdownLines(flare.summary, Math.max(10, width - railWidth)).slice(0, 2)) {
+        push(clampRow([{ text: WORKER_RAIL, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], width), railWidth)
       }
     } else {
       const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)
       for (const line of tail) {
-        push([{ text: BODY_GUTTER, color: 'rule' }, { text: fitText(line, Math.max(12, width - 8)), color: 'err', dim: true }], cellWidth(BODY_GUTTER))
+        push(clampRow([{ text: WORKER_RAIL, color: 'rule' }, { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
       }
     }
   }

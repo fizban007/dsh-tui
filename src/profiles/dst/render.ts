@@ -8,23 +8,32 @@
  * clamped as a last resort, so a narrow terminal can never make one row wrap into two.
  */
 import { parseArgs } from '../../core/tools.js'
-import { diffViewLines, headerSpans, statusText } from '../../ui/lines.js'
+import { FOOTER_SPINNER } from '../../ui/chrome.js'
+import { diffViewLines, statusText } from '../../ui/lines.js'
 import { markdownLines } from '../../ui/markdown.js'
 import {
   cellWidth, clampRow, fitText, mergeSpans, plain, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { BRANCH, INDENT } from '../../ui/theme.js'
+import { INDENT } from '../../ui/theme.js'
 import type { SessionState } from '../../core/session.js'
 import type { ActivityStatus, LogContext, ToolCallItem, ToolEntry } from '../types.js'
 import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
 
-/** The lane's gutter for a reserved (empty) row: keeps the vertical rule continuous. */
-const LANE_GUTTER = ' │'
-/** Child tool rows shown on a running subagent lane by default. */
-const LANE_ROLL_ROWS = 3
-/** Child tool rows shown when the lane is expanded (click it or ctrl+o). */
-const LANE_ROLL_ROWS_EXPANDED = 6
+/**
+ * The single thin muted rail every row beneath a subagent header hangs off (v0.5.4):
+ * the status glyph sits at column 0 and the role at column 2, so the rail sits right under
+ * the role's first letter — no box elbows, no nested rails. The same rail the Flare worker
+ * lanes use, duplicated here so the two profiles never import from each other.
+ */
+const DST_RAIL = '  │ '
+/** Child tool calls a running lane shows by default: the newest five. */
+const RUNNING_TAIL_CALLS = 5
+/** Deterministic spinner frame: a repaint must not flicker. */
+const SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+/** Per-call status glyphs: a call that finished cleanly, one that failed. */
+const CALL_OK = '✓'
+const CALL_FAIL = '✗'
 /** Markdown rows a finished lane or a plan card shows before it truncates. */
 const BODY_ROW_LIMIT = 200
 /** Widths below which the footer drops its optional badges (the identity spans keep the room). */
@@ -186,30 +195,135 @@ function liveChildFor(call: ToolCallItem, dst: DstState): DstSubagentProgress | 
   return running[running.length - 1]
 }
 
-/** One child tool call as a row in the main-thread tool-call format. */
-function childStepSpans(step: DstSubagentStep, width: number): Span[] {
-  const room = Math.max(8, width - cellWidth(INDENT) - cellWidth(BRANCH))
-  const gutter: Span[] = [{ text: INDENT, color: 'rule' }, { text: BRANCH, color: 'rule' }]
-  if (step.tool === undefined) {
-    return [...gutter, { text: `↳ ${fitText(step.text, room)}`, dim: true }]
+// ---- subagent lane grammar (v0.5.4) -------------------------------------------------------------------------------- //
+
+/** Title-Case a word: `explorer` → `Explorer`. */
+function titleCaseWord(word: string): string {
+  const trimmed = String(word ?? '').trim()
+  if (trimmed.length === 0) return ''
+  return `${trimmed[0]!.toUpperCase()}${trimmed.slice(1)}`
+}
+
+/** The mission fields a `subagent` call carries, as the summary hook reads them. */
+function subagentArgs(call: ToolCallItem): { agent: string; mission: string } {
+  const args = parseArgs(call.args)
+  const pick = (...keys: string[]): string => {
+    if (args === undefined) return ''
+    for (const key of keys) {
+      const value = args[key]
+      if (typeof value === 'string' && value.trim().length > 0) return value.replace(/\s+/g, ' ').trim()
+    }
+    return ''
   }
-  const shell = step.tool === 'bash' || step.tool === 'shell'
-  if (shell) {
-    return [...gutter, { text: '$ ', color: 'shell' }, { text: fitText(step.args ?? '', Math.max(8, room - 2)) }]
+  return {
+    agent: pick('agent', 'name', 'type'),
+    mission: pick('description', 'task', 'prompt', 'mission'),
   }
-  const args = step.args ?? ''
-  return [
-    ...gutter,
-    { text: step.tool, bold: true },
-    { text: `(${fitText(args, Math.max(8, room - step.tool.length - 2))})` },
-  ]
+}
+
+/** The lane's role: the agent's name in Title Case, or `Subagent` when the call named none. */
+function dstRoleTitle(agent: string): string {
+  if (agent.length === 0) return 'Subagent'
+  const first = agent.split(/[\s_-]+/).filter(part => part.length > 0).map(titleCaseWord).join(' ')
+  return first.length > 0 ? first : 'Subagent'
+}
+
+/** Title-Case tool verbs: `Run grep -n retry src`, `Read src/a.ts`, `Grep pattern`. */
+const DST_TOOL_VERBS: Record<string, string> = {
+  bash: 'Run',
+  shell: 'Run',
+  command: 'Run',
+  read: 'Read',
+  read_file: 'Read',
+  grep: 'Grep',
+  glob: 'Glob',
+  list: 'List',
+  ls: 'List',
+  edit: 'Edit',
+  edit_file: 'Edit',
+  write: 'Write',
+  write_file: 'Write',
+  view_image: 'View',
+  view: 'View',
+  apply_patch: 'Patch',
+}
+
+function dstToolVerb(tool: string): string {
+  const known = DST_TOOL_VERBS[tool]
+  if (known !== undefined) return known
+  const words = tool.split(/[\s_-]+/).filter(part => part.length > 0).map(titleCaseWord).join(' ')
+  return words.length > 0 ? words : 'Call'
 }
 
 /**
- * One `subagent` lane: a branch header naming the agent and its mission with the live
- * status (or the finished duration), a fixed-height rolling view of the child's recent
- * tool calls while it runs, and the markdown-rendered result when expanded (or a two
- * line error preview when it failed and is folded).
+ * The subagent header row — status glyph, bold Title-Case role, the mission text, then the
+ * lane's own status notes (running round/activity, or the finished status and duration).
+ * The mission is fitted into the room the notes leave, so the notes survive a narrow
+ * terminal and the row never exceeds `width`.
+ */
+function dstHeaderSpans(
+  glyph: string,
+  glyphColor: string,
+  role: string,
+  mission: string,
+  notes: Span[],
+  missionColor: string | undefined,
+  width: number,
+): Span[] {
+  const glyphText = `${glyph} `
+  const fixed = cellWidth(glyphText) + cellWidth(role) + cellWidth(plain(notes))
+  const room = width - fixed - 1
+  const shown = mission.length === 0 || room < 2 ? '' : fitText(mission, room)
+  return clampRow([
+    { text: glyphText, color: glyphColor },
+    { text: role, bold: true },
+    ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(missionColor === undefined ? {} : { color: missionColor }) }]),
+    ...notes,
+  ], width)
+}
+
+/**
+ * One child tool call inside the subagent rail:
+ * `  │ ✓ Read src/a.ts` / `  │ ⠋ Run grep -n retry src` — status glyph, bold Title-Case
+ * verb and the accent argument summary. A narration step (no tool) stays a quiet `↳ text`
+ * row on the same rail. Clamped to the terminal width, so it is always one screen row.
+ */
+function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string, width: number): Span[] {
+  const railWidth = cellWidth(DST_RAIL)
+  if (step.tool === undefined) {
+    return clampRow([
+      { text: DST_RAIL, color: 'rule' },
+      { text: `↳ ${fitText(step.text, Math.max(1, width - railWidth - 2))}`, dim: true },
+    ], width)
+  }
+  const verb = dstToolVerb(step.tool)
+  const glyphText = `${glyph} `
+  const args = step.args ?? ''
+  const argsRoom = width - railWidth - cellWidth(glyphText) - cellWidth(verb) - 1
+  const shown = args.length === 0 || argsRoom < 2 ? '' : fitText(args, argsRoom)
+  return clampRow([
+    { text: DST_RAIL, color: 'rule' },
+    { text: glyphText, color: glyphColor },
+    { text: verb, bold: true },
+    ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, color: 'accent' }]),
+  ], width)
+}
+
+/** `  │ … N earlier tool call(s)` — the child calls the compact tail leaves out. */
+function laneElisionSpans(count: number, width: number): Span[] {
+  return clampRow([
+    { text: DST_RAIL, color: 'rule' },
+    { text: `… ${count} earlier tool call${count === 1 ? '' : 's'}`, dim: true },
+  ], width)
+}
+
+/**
+ * One `subagent` lane: a status glyph, the bold Title-Case agent role and its mission with
+ * the lane's own status meta (round and newest activity while running, the status and
+ * duration once finished), then the child's tool calls on a single thin rail — the newest
+ * five by default with a `… N earlier tool call(s)` elision, every call once expanded —
+ * and the markdown-rendered result when expanded (or a two-line error preview when a
+ * folded lane failed).
  */
 export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] | undefined {
   const call = entry.call
@@ -222,50 +336,47 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
   const open = override ?? ctx.expanded
   const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
+  const railWidth = cellWidth(DST_RAIL)
   const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
   const active = running ? liveChildFor(call, dstState({ profileState: ctx.profileState })) : undefined
   const newest = active?.steps[active.steps.length - 1]
-  const meta: Span[] = running
-    ? [{
-        text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
-        color: 'accent',
-      }]
-    : [{ text: statusText(result), ...(result.status === 'error' ? { color: 'err' } : { dim: true }) }]
-  // The shared main-thread tool-call header, given the room the branch arm leaves, with
-  // the DST argument summary (agent · mission) and the lane's own status meta.
-  const headerWidth = Math.max(24, width - cellWidth(BRANCH))
-  push(
-    [{ text: BRANCH, color: 'rule' }, ...headerSpans(call.name, call.args, headerWidth, meta, dstArgSummary)],
-    cellWidth(BRANCH),
-  )
+  const { agent, mission } = subagentArgs(call)
+  const role = dstRoleTitle(agent)
   if (running) {
-    // Clicking a running lane folds the rolling view away entirely (override === false);
-    // otherwise it rolls by default and shows more rows once expanded.
+    const meta: Span[] = [{
+      text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
+      color: 'accent',
+    }]
+    push(dstHeaderSpans(SPINNER, 'accent', role, mission, meta, 'accent', width))
+    // Clicking a running lane folds the child rows away entirely (override === false);
+    // otherwise the newest five calls roll by default and ctrl+o or a click shows them all.
     if (override === false) return out
-    // Fixed-height window: one row per child tool call, padded with empty gutter rows, so
-    // a running lane keeps the same height as calls arrive and the viewport never jumps.
-    const rollCount = open ? LANE_ROLL_ROWS_EXPANDED : LANE_ROLL_ROWS
-    const shown = (active?.steps ?? []).slice(-rollCount)
-    for (let index = shown.length; index < rollCount; index += 1) {
-      push([{ text: LANE_GUTTER, color: 'rule' }], cellWidth(LANE_GUTTER))
-    }
-    for (const step of shown) {
-      const decor = cellWidth(INDENT) + (step.tool === undefined ? 2 : cellWidth(BRANCH))
-      push(childStepSpans(step, width), decor)
+    const steps = active?.steps ?? []
+    const shown = open ? steps : steps.slice(-RUNNING_TAIL_CALLS)
+    const earlier = steps.length - shown.length
+    if (earlier > 0) push(laneElisionSpans(earlier, width), railWidth)
+    for (let index = 0; index < shown.length; index += 1) {
+      const step = shown[index]!
+      // The child's newest step is the one it is on now (spinner); every earlier one has
+      // already been left behind (green tick). A narration step has no tool glyph at all.
+      const inFlight = index === shown.length - 1 && steps[steps.length - 1] === step
+      push(childStepSpans(step, inFlight ? SPINNER : CALL_OK, inFlight ? 'accent' : 'ok', width), railWidth)
     }
     return out
   }
   const failed = result.status === 'error'
+  const meta: Span[] = [{ text: statusText(result), ...(failed ? { color: 'err' } : { dim: true }) }]
+  push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width))
   if (open) {
     const body = result.output.replace(/\n+$/, '')
     if (body.trim().length > 0) {
-      const lines = markdownLines(body, Math.max(10, width - cellWidth(INDENT)))
+      const lines = markdownLines(body, Math.max(10, width - railWidth))
       const shown: RenderedLine[] = lines.length > BODY_ROW_LIMIT
         ? [...lines.slice(0, BODY_ROW_LIMIT), { spans: [{ text: `… +${lines.length - BODY_ROW_LIMIT} lines`, dim: true }] }]
         : lines
       for (const line of shown) {
         const spans = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
-        pushRow(out, [{ text: INDENT, color: 'rule' }, ...spans], cellWidth(INDENT), width, target, line.softWrap === true)
+        pushRow(out, [{ text: DST_RAIL, color: 'rule' }, ...spans], railWidth, width, target, line.softWrap === true)
       }
     }
     if (result.diffs !== undefined) {
@@ -277,7 +388,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     // A folded failure still says why, in two lines, rather than only in the header.
     const tail = result.output.replace(/\n+$/, '').split('\n').map(oneLine).filter(line => line.length > 0).slice(-2)
     for (const line of tail) {
-      push([{ text: INDENT, color: 'rule' }, { text: fitText(line, Math.max(12, width - cellWidth(INDENT))), color: 'err', dim: true }], cellWidth(INDENT))
+      push(clampRow([{ text: DST_RAIL, color: 'rule' }, { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
     }
   }
   return out

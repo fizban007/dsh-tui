@@ -933,15 +933,20 @@ function renderLogItems(
         if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
           const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
-          // pi's hidden thinking label: the block folds to one muted label and expands to the whole text.
-          out.push({
-            spans: [{ text: ' ◇ ', dim: true }, { text: 'Thinking...', dim: true, italic: true }],
-            click: target,
-            decor: 3,
-          })
+          // The block folds to one muted header naming how much was thought and how to open
+          // it, and expands to the whole text on a subtle rail. The leading triangle is
+          // upright (never italic) and is the same width folded or open, so `decor` (the
+          // cells a copy skips) is fixed.
+          const lines = item.text.split('\n').filter(line => line.trim().length > 0)
+          const count = lines.length
+          const spans: Span[] = [
+            { text: open ? ' ▾ ' : ' ▸ ', dim: true },
+            { text: `Thought (${count} ${count === 1 ? 'line' : 'lines'})`, dim: true },
+          ]
+          if (!open) spans.push({ text: ' · Ctrl-T to expand', dim: true })
+          out.push({ spans, click: target, decor: 3 })
           if (open) {
-            for (const line of item.text.split('\n')) {
-              if (line.trim().length === 0) continue
+            for (const line of lines) {
               out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w).map(rendered => ({ ...rendered, click: target })))
             }
           }

@@ -221,6 +221,97 @@ test('createWorkerRecorder keeps the tail of 64 steps and caps changed files at 
   assert.equal('filesChanged' in none, false);
 });
 
+test('a tool-done event attaches its duration, exit status and failure to the recorded step (v0.5.4)', () => {
+  const recorder = createWorkerRecorder({ callId: 'call-done', kind: 'modify', task: 'run tests', startedAt: 1000 });
+  recorder.onProgress({ phase: 'start', round: 0, overlayfs: true });
+  recorder.onProgress({ phase: 'tool', round: 1, tool: 'shell', summary: 'npm test', toolId: 1 });
+  // The completion event closes row 1: duration and the shell exit status land on the step
+  // its `tool` event already pushed, and no second step is recorded.
+  recorder.onProgress({ phase: 'tool-done', round: 1, tool: 'shell', summary: 'npm test', toolId: 1, durationMs: 2300, exitCode: 0, isError: false });
+  recorder.onProgress({ phase: 'tool', round: 2, tool: 'shell', summary: 'exit 3', toolId: 2 });
+  recorder.onProgress({ phase: 'tool-done', round: 2, tool: 'shell', summary: 'exit 3', toolId: 2, durationMs: 155, exitCode: 3, isError: true });
+  // A completion for a call whose `tool` event never arrived (or already left the 64-step
+  // tail) is ignored, and an event without a matching id never invents a step.
+  recorder.onProgress({ phase: 'tool-done', round: 3, tool: 'read', toolId: 99, durationMs: 5 });
+  recorder.onProgress({ phase: 'tool-done', round: 3, tool: 'read', durationMs: 5 });
+  const record = recorder.finish({ outcome: 'failed', reason: 'tests failed', endedAt: 5000, pins: 2, imagePins: 1 });
+
+  assertLosslessJson(record);
+  assert.deepEqual(record.steps, [
+    { round: 1, kind: 'tool', tool: 'shell', summary: 'npm test', durationMs: 2300, exitCode: 0 },
+    { round: 2, kind: 'tool', tool: 'shell', summary: 'exit 3', durationMs: 155, exitCode: 3, isError: true },
+  ]);
+  // How many pins the worker returned, recorded as counts for a finished lane's header.
+  assert.equal(record.pins, 2);
+  assert.equal(record.imagePins, 1);
+
+  // No pins and no completion: neither key nor outcome field is invented.
+  const bare = createWorkerRecorder({ callId: 'c-bare', kind: 'scout', task: 't', startedAt: 0 })
+    .finish({ outcome: 'succeeded', endedAt: 1, pins: 0, imagePins: 0 });
+  assert.equal('pins' in bare, false);
+  assert.equal('imagePins' in bare, false);
+});
+
+test('runWorker reports per-call durations and overlayfs in its progress stream (v0.5.4)', async () => {
+  const repo = await fsp.mkdtemp(path.join(os.tmpdir(), 'flare-worker-log-durations-'));
+  await fsp.writeFile(path.join(repo, 'a.txt'), 'one\ntwo\n');
+  try {
+    const events = [];
+    const client = scriptedClient([
+      { name: 'read', arguments: JSON.stringify({ path: 'a.txt' }) },
+      {
+        name: 'finish',
+        arguments: JSON.stringify({
+          success: true,
+          summary: 'read it',
+          pins: [{ path: 'a.txt', start_line: 1, end_line: 1, note: 'the first line' }],
+        }),
+      },
+    ]);
+    const { record } = await runRecorded(scoutOptions(repo, client.client, {
+      onProgress: (event) => { events.push(event); },
+    }), { callId: 'call-durations', kind: 'scout', task: 'read a.txt' });
+
+    // The worker's first event declares its workspace kind: read-only here.
+    const start = events.find(event => event.phase === 'start');
+    assert.equal(start?.overlayfs, false);
+    // Every announced tool call is closed by a `tool-done` carrying the same id.
+    const opened = events.filter(event => event.phase === 'tool');
+    const closed = events.filter(event => event.phase === 'tool-done');
+    assert.deepEqual(closed.map(event => event.toolId), opened.map(event => event.toolId));
+    assert.deepEqual(opened.map(event => event.tool), ['read', 'finish']);
+    assert.ok(opened.every(event => Number.isInteger(event.toolId) && event.toolId > 0));
+    const readDone = closed[0];
+    assert.equal(readDone.tool, 'read');
+    assert.equal(readDone.isError, false);
+    assert.equal(typeof readDone.durationMs, 'number');
+    assert.ok(readDone.durationMs >= 0);
+    assert.equal('exitCode' in readDone, false, 'a read has no shell exit status');
+    // `finish` reports its outcome without a measured duration.
+    const finishDone = closed[1];
+    assert.equal(finishDone.tool, 'finish');
+    assert.equal(finishDone.isError, false);
+    assert.equal('durationMs' in finishDone, false);
+    // The recorded steps carry the same facts, and the pin count reaches the record.
+    assert.equal(typeof record.steps[0]?.durationMs, 'number');
+    assert.equal(record.steps[0]?.isError, undefined);
+    assert.equal(record.pins, 1);
+
+    // A modify worker declares the overlayfs workspace on its first event.
+    const modifyEvents = [];
+    const modifyClient = scriptedClient([
+      { name: 'write', arguments: JSON.stringify({ path: 'a.txt', content: 'two\n' }) },
+      { name: 'finish', arguments: JSON.stringify({ success: true, summary: 'changed a.txt', pins: [] }) },
+    ]);
+    await runRecorded(modifyOptions(repo, modifyClient.client, {
+      onProgress: (event) => { modifyEvents.push(event); },
+    }), { callId: 'call-modify-durations', kind: 'modify', task: 'Change a.txt' });
+    assert.equal(modifyEvents.find(event => event.phase === 'start')?.overlayfs, true);
+  } finally {
+    await fsp.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('runWorker classifications: succeeded, failed, round-limit, loop-detected and cancelled', async () => {
   const repo = await fsp.mkdtemp(path.join(os.tmpdir(), 'flare-worker-log-'));
   await fsp.writeFile(path.join(repo, 'a.txt'), 'one\ntwo\n');

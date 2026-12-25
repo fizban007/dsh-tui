@@ -6,7 +6,7 @@ import { exportSessionMarkdown } from '../src/core/export.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstActivityStatus, dstFooterBadges, renderPlanExitResult, renderSubagentLane, renderTodoResult, todoListLines } from '../src/profiles/dst/render.js'
-import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstTodo } from '../src/profiles/dst/state.js'
+import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from '../src/profiles/dst/state.js'
 import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
 import { activityLines, footerLine } from '../src/ui/chrome.js'
@@ -865,42 +865,77 @@ const liveState = (subagents: Record<string, DstSubagentProgress>): DstState => 
 })
 
 describe('subagent lane rendering', () => {
-  it('draws a running lane with the live child tool rows in a fixed-height window', () => {
+  it('draws a running lane with a glyph header and the child tool rows on one rail', () => {
     const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper' }) }
     const folds = {}
     const ctx = logCtx(100, false, liveState({ kid: runningChild() }))
     const lines = renderSubagentLane(entry, ctx, folds)
     expect(lines).toBeDefined()
     const rows = rowTexts(lines!)
-    expect(rows[0]).toContain(' ├─ ')
-    expect(rows[0]).toContain('subagent(explorer · find the retry helper)')
+    // v0.5.4 header: spinner, bold Title-Case role, mission — no elbows, no parentheses.
+    expect(rows[0]).toContain('⠋ Explorer')
+    expect(rows[0]).toContain('find the retry helper')
     expect(rows[0]).toContain('running · r2 · bash grep -n retry src')
-    // Default window is three rows, padded with the lane's gutter when fewer steps arrived.
-    expect(lines).toHaveLength(1 + 3)
-    expect(rows[1]).toContain(' │')
-    expect(rows[2]).toContain('read(src/a.ts)')
-    expect(rows[3]).toContain('$ grep -n retry src')
+    expect(rows[0]).not.toContain('├─')
+    // The two calls hang off one thin rail: the older one ticked, the newest still running.
+    expect(lines).toHaveLength(3)
+    expect(rows[1]).toContain('  │ ')
+    expect(rows[1]).toContain('✓ Read src/a.ts')
+    expect(rows[2]).toContain('⠋ Run grep -n retry src')
     expectRowsFit(lines!, 100, 'running lane')
     // Every row is the lane's click target.
     expect(lines?.every(line => line.click?.kind === 'tool')).toBe(true)
   })
 
-  it('keeps the same height while child steps arrive and shows more rows when expanded', () => {
+  it('shows the newest five calls with an elision row, and every call when expanded', () => {
     const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find x' }) }
-    const empty = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: [] }) })), {})!
-    const full = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild() })), {})!
-    expect(empty).toHaveLength(full.length)
-    expect(empty).toHaveLength(4)
+    const step = (index: number): DstSubagentStep => ({ tool: 'read', args: `src/f${index}.ts`, text: `read src/f${index}.ts` })
+    const seven = Array.from({ length: 7 }, (_, index) => step(index))
+    const compact = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: seven }) })), {})!
+    const rows = rowTexts(compact)
+    // Header + elision + the newest five calls.
+    expect(compact).toHaveLength(7)
+    expect(rows[1]).toContain('  │ … 2 earlier tool calls')
+    expect(rows[2]).toContain('✓ Read src/f2.ts')
+    expect(rows[6]).toContain('⠋ Read src/f6.ts')
+    expectRowsFit(compact, 100, 'compact running lane')
 
-    const expanded = renderSubagentLane(entry, logCtx(100, true, liveState({ kid: runningChild() })), {})!
-    expect(expanded).toHaveLength(1 + 6)
+    // One hidden call uses the singular wording.
+    const oneHidden = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: seven.slice(0, 6) }) })), {})!
+    expect(rowTexts(oneHidden)[1]).toContain('… 1 earlier tool call')
+
+    // Expanded (ctrl+o or a click): every call, no elision row.
+    const expanded = renderSubagentLane(entry, logCtx(100, true, liveState({ kid: runningChild({ steps: seven }) })), {})!
+    expect(expanded).toHaveLength(1 + 7)
+    expect(rowTexts(expanded).join('\n')).not.toContain('earlier tool call')
+
+    // A child that has reported no steps yet draws the header alone.
+    const empty = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: [] }) })), {})!
+    expect(empty).toHaveLength(1)
+
     // Clicking a running lane folds the rolling view away entirely.
     const folded = renderSubagentLane(
       entry,
-      logCtx(100, true, liveState({ kid: runningChild() })),
+      logCtx(100, true, liveState({ kid: runningChild({ steps: seven }) })),
       { tools: new Map([['sub-1', false]]) },
     )!
     expect(folded).toHaveLength(1)
+  })
+
+  it('titles the role from the agent name and falls back to Subagent', () => {
+    const named = renderSubagentLane(
+      { call: subagentCall('sub-1', { agent: 'code-reviewer', task: 'review the diff' }) },
+      logCtx(100, false, liveState({})),
+      {},
+    )!
+    expect(rowTexts(named)[0]).toContain('⠋ Code Reviewer')
+    expect(rowTexts(named)[0]).toContain('review the diff')
+    const anonymous = renderSubagentLane(
+      { call: { id: 1, kind: 'tool-call', callId: 'sub-2', name: 'subagent', args: '{}', startedAt: 0 } },
+      logCtx(100, false, liveState({})),
+      {},
+    )!
+    expect(rowTexts(anonymous)[0]).toContain('⠋ Subagent')
   })
 
   it('follows the child whose provider matches the lane, and the newest child otherwise', () => {
@@ -914,29 +949,30 @@ describe('subagent lane rendering', () => {
       logCtx(100, false, dst),
       {},
     )!
-    expect(rowTexts(explorer).join('\n')).toContain('read(explore.ts)')
+    expect(rowTexts(explorer).join('\n')).toContain('Read explore.ts')
     const reviewer = renderSubagentLane(
       { call: subagentCall('c2', { agent: 'reviewer', task: 'review x' }) },
       logCtx(100, false, dst),
       {},
     )!
-    expect(rowTexts(reviewer).join('\n')).toContain('read(review.ts)')
+    expect(rowTexts(reviewer).join('\n')).toContain('Read review.ts')
     // An unmatched agent follows the newest running child instead of showing nothing.
     const other = renderSubagentLane(
       { call: subagentCall('c3', { agent: 'writer', task: 'write x' }) },
       logCtx(100, false, dst),
       {},
     )!
-    expect(rowTexts(other).join('\n')).toContain('read(explore.ts)')
-    // A finished child is not live progress: the lane shows its fixed empty window.
+    expect(rowTexts(other).join('\n')).toContain('Read explore.ts')
+    // A finished child is not live progress: the lane shows its header alone.
     const finished: DstState = { planActive: false, todos: [], subagents: { b: runningChild({ status: 'done' }) } }
     const waiting = renderSubagentLane(
       { call: subagentCall('c4', { agent: 'explorer', task: 'find x' }) },
       logCtx(100, false, finished),
       {},
     )!
-    expect(rowTexts(waiting).join('\n')).not.toContain('read(explore.ts)')
-    expect(waiting).toHaveLength(4)
+    expect(rowTexts(waiting).join('\n')).not.toContain('Read explore.ts')
+    expect(waiting).toHaveLength(1)
+    expect(rowTexts(waiting)[0]).toContain('⠋ Explorer')
   })
 
   it('renders a finished lane: header + duration, markdown when expanded, nothing when folded', () => {
@@ -967,6 +1003,31 @@ describe('subagent lane rendering', () => {
     expect(rows[2]).toContain('boom: the child crashed')
     expect(folded.every(line => line.click !== undefined)).toBe(true)
     expectRowsFit(folded, 100, 'failed lane')
+  })
+
+  it('titles unknown tool verbs and keeps narration steps on the rail', () => {
+    const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find x' }) }
+    const child = runningChild({
+      steps: [
+        { tool: 'web_search', args: 'retry helper docs', text: 'web_search retry helper docs' },
+        { args: 'searching the docs', text: 'searching the docs' },
+      ],
+    })
+    const rows = rowTexts(renderSubagentLane(entry, logCtx(100, false, liveState({ kid: child })), {})!)
+    expect(rows[1]).toContain('✓ Web Search retry helper docs')
+    // A narration step carries no tool glyph: a quiet `↳ text` row on the same rail.
+    expect(rows[2]).toContain('  │ ↳ searching the docs')
+  })
+
+  it('keeps one screen row per line at every width from 4 to 120', () => {
+    const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper across the repository' }) }
+    const finished = subagentResult('sub-1', 'A long line of output '.repeat(8), 'ok')
+    for (const width of [4, 8, 12, 20, 40, 80, 120]) {
+      expectRowsFit(renderSubagentLane(entry, logCtx(width, false, liveState({ kid: runningChild() })), {})!, width, `running@${width}`)
+      expectRowsFit(renderSubagentLane(entry, logCtx(width, true, liveState({ kid: runningChild() })), {})!, width, `expanded@${width}`)
+      expectRowsFit(renderSubagentLane(finished, logCtx(width, false), {})!, width, `finished@${width}`)
+      expectRowsFit(renderSubagentLane(finished, logCtx(width, true), {})!, width, `finished-open@${width}`)
+    }
   })
 
   it('declines every call that is not a subagent', () => {
@@ -1174,7 +1235,7 @@ describe('dst rendering keeps the fullscreen row invariant', () => {
       stateWith({ items, profileExtension: dstProfile, profileState: dstStateForTranscript() }),
       100, true, PALETTE,
     )).join('\n')
-    expect(open).toContain(' ├─ subagent(explorer · find every place')
+    expect(open).toContain('⠋ Explorer find every place')
     expect(open).toContain(' │    ◐ find the call sites')
     expect(open).toContain(' │    ✓ ')  // the todo card marks completed items
     expect(open).toContain('Plan')
@@ -1208,8 +1269,8 @@ describe('dst rendering keeps the fullscreen row invariant', () => {
       100, false, PALETTE, {}, cache,
     )
     const first = render(oneStep)
-    expect(rowTexts(first).join('\n')).toContain('read(src/a.ts)')
-    expect(rowTexts(first).join('\n')).not.toContain('$ grep -n retry src')
+    expect(rowTexts(first).join('\n')).toContain('Read src/a.ts')
+    expect(rowTexts(first).join('\n')).not.toContain('Run grep -n retry src')
 
     // The same state object and the same items: the cached array is reused verbatim.
     const same = render(oneStep)
@@ -1218,7 +1279,7 @@ describe('dst rendering keeps the fullscreen row invariant', () => {
     // A new step arrives: the lane re-renders, so the transcript does too.
     const updated = render(twoSteps)
     expect(updated).not.toBe(first)
-    expect(rowTexts(updated).join('\n')).toContain('$ grep -n retry src')
+    expect(rowTexts(updated).join('\n')).toContain('Run grep -n retry src')
     // The completed turn's rows are unchanged (the prefix was reused, not re-wrapped).
     expect(rowTexts(updated).slice(0, 3)).toEqual(rowTexts(first).slice(0, 3))
 

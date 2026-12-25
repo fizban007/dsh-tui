@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { conflictNotice, ownerLabel, partitionConflicts } from '../src/conflicts.js';
-import { makeWorkspace } from './support/workspaces.mjs';
+import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from '../src/merge.js';
 
 /** A canonical scratch repository directory (never created through a symlinked tempdir). */
@@ -349,7 +349,7 @@ test('a pre-batch ancestor snapshot protects a straggler merge too (H07)', async
   }
 });
 
-test('a shell-created directory above a saved repository file survives the merge (R11)', async () => {
+test('a shell-created directory above a saved repository file survives the merge (R11)', async (t) => {
   // From an empty base, a sibling creates `f/child` with a shell command (`mkdir f && echo A >
   // f/child`) while another sibling edits an unrelated `g.txt`. The shell bypasses the file
   // tools' write-time ancestor record, so the merge used to record the repository's live kind
@@ -361,6 +361,7 @@ test('a shell-created directory above a saved repository file survives the merge
     try {
       const shelled = makeWorkspace(repo);
       const other = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, shelled))) return;
       const ran = await shelled.shell('mkdir f && echo A > f/child', '.', 30);
       assert.equal(ran.isError, false, `${label}: ${ran.content}`);
       assert.deepEqual([...shelled.ancestorSnapshots], [['f', 'absent']], label);
@@ -1074,7 +1075,7 @@ test('a directory the editor created at a staged path survives the merge in both
   }
 });
 
-test('a re-created directory keeps the files the editor saved under it in the merge too (R14)', async () => {
+test('a re-created directory keeps the files the editor saved under it in the merge too (R14)', async (t) => {
   // `rm -rf d && mkdir d && touch d/fresh` deletes the repository's `d`; the editor then saves
   // `d/new.txt` (and edits `d/old.txt`) before the batch merges. The overlay recorded the tree
   // it removed, so the merge deletes only what stood there then and keeps the editor's files,
@@ -1095,6 +1096,7 @@ test('a re-created directory keeps the files the editor saved under it in the me
     try {
       await seed(repo);
       const deleting = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, deleting))) return;
       const removed = await deleting.shell('rm -rf d && mkdir d && touch d/fresh', '.', 30);
       assert.equal(removed.isError, false, `${label}: ${removed.content}`);
       assert.equal(deleting.deletionScopes.has('d'), true, `${label}: scope captured`);
@@ -1147,11 +1149,29 @@ test('a re-created directory keeps the files the editor saved under it in the me
  * finding that only reproduced in one of them is asserted in both (Round-4 structural
  * unification: one engine serves both).
  *
+ * A scenario whose `arrange` runs an overlay shell needs unprivileged user namespaces, which
+ * some CI runners refuse (`unshare: write failed /proc/self/uid_map`): pass the test context
+ * as `t` to probe that availability once in a throwaway workspace and skip the test when the
+ * overlay mount cannot start, leaving the scenario untouched where `unshare` works.
+ *
  * @param {string} prefix scratch-repo prefix
  * @param {(repo: string, workspace: any, mode: 'single' | 'parallel') => Promise<void>} arrange
  * @param {(repo: string, applied: any, mode: 'single' | 'parallel') => Promise<void>} assertApplied
+ * @param {import('node:test').TestContext} [t] test context for the overlay-shell probe
  */
-async function onBothApplyPaths(prefix, arrange, assertApplied) {
+async function onBothApplyPaths(prefix, arrange, assertApplied, t = undefined) {
+  if (t !== undefined) {
+    const probeRepo = await makeRepo(`${prefix}probe-`);
+    let available = true;
+    try {
+      const probe = makeWorkspace(probeRepo);
+      available = await requireOverlayShell(t, probe);
+      if (available) await probe.dispose().catch(() => {});
+    } finally {
+      await fs.rm(probeRepo, { recursive: true, force: true });
+    }
+    if (!available) return;
+  }
   for (const mode of ['single', 'parallel']) {
     const repo = await makeRepo(prefix);
     try {
@@ -1458,7 +1478,7 @@ test('a saved symlink candidate is attributed to the worker whose target it hold
   }
 });
 
-test('replacing a directory with a file keeps entries the editor added or changed under it (T12)', async () => {
+test('replacing a directory with a file keeps entries the editor added or changed under it (T12)', async (t) => {
   // Seed `f/old`; the worker runs `rm -rf f && echo A > f`; the editor adds `f/new` (or edits
   // `f/old`) before the apply. The recursive removal used to delete it with no conflict.
   for (const change of ['added', 'modified']) {
@@ -1496,6 +1516,7 @@ test('replacing a directory with a file keeps entries the editor added or change
         assert.equal(applied.modified_paths.includes('f'), false, label);
         assert.deepEqual(applied.modified_paths, ['f.conflict'], label);
       },
+      t,
     );
   }
 
@@ -1513,10 +1534,11 @@ test('replacing a directory with a file keeps entries the editor added or change
       assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'A\n', mode);
       assert.deepEqual(applied.conflicts, [], mode);
     },
+    t,
   );
 });
 
-test('replacing a directory with a symlink keeps entries the editor added under it (T12)', async () => {
+test('replacing a directory with a symlink keeps entries the editor added under it (T12)', async (t) => {
   await onBothApplyPaths(
     'flare-t12-link-',
     async (repo, workspace) => {
@@ -1537,6 +1559,7 @@ test('replacing a directory with a symlink keeps entries the editor added under 
       assert.equal(await fs.readFile(path.join(repo, 'd.conflict'), 'utf8'), 'target.txt', mode);
       assert.ok(applied.conflicts.some(entry => entry.rel === 'd/new'), `${mode}: ${JSON.stringify(applied.conflicts)}`);
     },
+    t,
   );
 
   // Control: the worker's own `rm -rf d && ln -s target d` with nothing added since lands.
@@ -1554,10 +1577,11 @@ test('replacing a directory with a symlink keeps entries the editor added under 
       assert.equal(await fs.readlink(path.join(repo, 'd')), 'target.txt', mode);
       assert.deepEqual(applied.conflicts, [], mode);
     },
+    t,
   );
 });
 
-test('a directory staged over a file the editor saved keeps the file (T13)', async () => {
+test('a directory staged over a file the editor saved keeps the file (T13)', async (t) => {
   // Repro A: the worker stages `mkdir f` while the repository has no `f`; the editor saves
   // a regular file `f` before the apply. The single apply used to delete it for an empty dir.
   await onBothApplyPaths(
@@ -1578,10 +1602,11 @@ test('a directory staged over a file the editor saved keeps the file (T13)', asy
         assert.deepEqual(applied.modified_paths, [], mode);
       }
     },
+    t,
   );
 });
 
-test('a directory staged over an edited file keeps the edit and preserves the child (T13)', async () => {
+test('a directory staged over an edited file keeps the edit and preserves the child (T13)', async (t) => {
   // Repro B: the repository held `f=old`; the worker staged `rm f && mkdir f && echo A > f/child`;
   // the editor saved `f=user` meanwhile. Comparing kinds alone saw file-vs-file and removed
   // the edit for the directory.
@@ -1604,6 +1629,7 @@ test('a directory staged over an edited file keeps the edit and preserves the ch
       assert.equal(await fs.readFile(path.join(repo, 'f~child.conflict'), 'utf8'), 'A\n', mode);
       assert.deepEqual(applied.modified_paths, ['f~child.conflict'], mode);
     },
+    t,
   );
 
   // Control: the same command with `f` untouched still converts the directory.
@@ -1619,6 +1645,7 @@ test('a directory staged over an edited file keeps the edit and preserves the ch
       assert.equal(await fs.readFile(path.join(repo, 'f', 'child'), 'utf8'), 'A\n', mode);
       assert.deepEqual(applied.conflicts, [], mode);
     },
+    t,
   );
 });
 
@@ -1825,7 +1852,7 @@ test('a candidate the filesystem refuses falls back to a writable flat name (U15
   }
 });
 
-test('a refused link creation or removal is a conflict, not a modification (U21)', async () => {
+test('a refused link creation or removal is a conflict, not a modification (U21)', async (t) => {
   // Link creation refused inside `f` (as a 0555 directory would answer): the change is
   // reported as a conflict and never added to `modified_paths`.
   const originalSymlink = fs.symlink;
@@ -1859,6 +1886,7 @@ test('a refused link creation or removal is a conflict, not a modification (U21)
         assert.equal(applied.modified_paths.includes('f/link'), false, mode);
         assert.equal(applied.modified_paths.includes('f/link.conflict'), true, mode);
       },
+      t,
     );
     // Removal refused: the old file is still there and the deletion is not claimed.
     await onBothApplyPaths(
@@ -1885,6 +1913,7 @@ test('a refused link creation or removal is a conflict, not a modification (U21)
         assert.match(conflict.reason, /could not remove the file f\/old \(EACCES/, mode);
         assert.equal(applied.modified_paths.includes('f/old'), false, mode);
       },
+      t,
     );
   } finally {
     fs.symlink = originalSymlink;
@@ -1892,7 +1921,7 @@ test('a refused link creation or removal is a conflict, not a modification (U21)
   }
 });
 
-test('a file replaced by an empty directory is a structural change in both apply paths (U22)', async () => {
+test('a file replaced by an empty directory is a structural change in both apply paths (U22)', async (t) => {
   // `rm f && mkdir f` over a regular `f`: the single apply created the directory, while the
   // sibling merge never saw the transition at all — the change walk only descended into the
   // empty upper directory and emitted nothing — and left the old regular file in place.
@@ -1913,6 +1942,7 @@ test('a file replaced by an empty directory is a structural change in both apply
       assert.deepEqual(applied.modified_paths, ['f'], mode);
       assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'g\n', mode);
     },
+    t,
   );
 
   // An editor save at that path after the staging is kept and reported in both paths.
@@ -1937,6 +1967,7 @@ test('a file replaced by an empty directory is a structural change in both apply
       );
       assert.deepEqual(applied.modified_paths, [], mode);
     },
+    t,
   );
 
   // The sibling merge with an unrelated worker writing `g.txt` behaves the same as the
@@ -1949,6 +1980,7 @@ test('a file replaced by an empty directory is a structural change in both apply
       await fs.writeFile(path.join(repo, 'f'), 'old\n');
       const shelled = makeWorkspace(repo);
       const other = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, shelled))) return;
       const ran = await shelled.shell('rm f && mkdir f', '.', 30);
       assert.equal(ran.isError, false, `${label}: ${ran.content}`);
       const edited = await other.write('g.txt', 'sibling edit\n');

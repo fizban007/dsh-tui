@@ -376,6 +376,18 @@ describe('queued follow-up strip (Wave 3A)', () => {
   it('advertises Tab in the shortcut grid', () => {
     expect(SHORTCUTS).toContainEqual(['tab', 'queue while busy'])
   })
+
+  it('advertises Ctrl-T in the shortcut grid', () => {
+    expect(SHORTCUTS).toContainEqual(['ctrl+t', 'toggle thinking'])
+    // The grid stays readable: Ctrl-T lands on a page with its description intact.
+    const first = helpGridLines(p, 80, 24, 0, false)
+    const rows: string[] = []
+    for (let page = 0; page < first.pages; page += 1) {
+      rows.push(...text(helpGridLines(p, 80, 24, page, false).lines))
+    }
+    // Columns pad the key to the widest one, so collapse the alignment before matching.
+    expect(rows.join(' ').replace(/\s+/g, ' ')).toContain('ctrl+t toggle thinking')
+  })
 })
 
 describe('picker (freehand picker_body)', () => {

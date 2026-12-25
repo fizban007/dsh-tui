@@ -25,6 +25,31 @@ export function makeWorkspace(repoRoot, options) {
 }
 
 /**
+ * Skip the calling test when unprivileged overlay mounts are unavailable here.
+ *
+ * `OverlayWorkspace.shell` runs its command inside `unshare -Ur -m`, so a test whose command
+ * has to actually execute in the overlay needs unprivileged user namespaces. GitHub's Ubuntu
+ * 24.04 runners restrict them through AppArmor (`unshare: write failed /proc/self/uid_map:
+ * Operation not permitted`), which failed every shell-on-overlay test there while passing on
+ * a developer machine. The probe runs `true` once in a throwaway mount: an error naming the
+ * namespace or mount setup skips the test with that reason instead of failing it, and a
+ * probe that works leaves the test untouched.
+ *
+ * @param {import('node:test').TestContext} t the test context (`t.skip`)
+ * @param {OverlayWorkspace} workspace the workspace the test is about to run a command in
+ * @returns {Promise<boolean>} true when the overlay shell works; false when the test was skipped
+ */
+export async function requireOverlayShell(t, workspace) {
+  const probe = await workspace.shell('true', '.', 30);
+  if (probe.isError && /unshare|overlay|Operation not permitted|Permission denied|Invalid argument/i.test(String(probe.content))) {
+    await workspace.dispose().catch(() => {});
+    t.skip('user-namespace overlay mounts are unavailable in this environment');
+    return false;
+  }
+  return true;
+}
+
+/**
  * A stand-in for the batch's `onModifyResult` callback.
  *
  * `runWorker` hands a modify worktree to `onModifyResult` and stops disposing it itself:

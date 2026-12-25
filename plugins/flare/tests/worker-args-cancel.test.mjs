@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runWorker } from '../src/worker.js';
-import { makeWorkspace } from './support/workspaces.mjs';
+import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 
 /**
  * F09, F10 and F11 of the review (Waves 2 and 4B):
@@ -302,10 +302,11 @@ test('a cancel during the awaited continuation cleanup discards the modify overl
   }
 });
 
-test('a shell command cancelled while its approval is pending never starts (F11)', async () => {
+test('a shell command cancelled while its approval is pending never starts (F11)', async (t) => {
   const repo = await makeRepo();
   try {
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     const controller = new AbortController();
     const seen = [];
     workspace.setAuthorizer(async (action) => {
@@ -331,10 +332,11 @@ test('a shell command cancelled while its approval is pending never starts (F11)
   }
 });
 
-test('a shell command given an already-aborted signal asks no approval and never starts (F11)', async () => {
+test('a shell command given an already-aborted signal asks no approval and never starts (F11)', async (t) => {
   const repo = await makeRepo();
   try {
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     const controller = new AbortController();
     controller.abort();
     const seen = [];

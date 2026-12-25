@@ -3226,10 +3226,14 @@ export class OverlayWorkspace {
     else if (result.aborted) trailer = `\n[cancelled; exit code: 130]`;
     else trailer = `\n[exit code: ${result.code}]`;
     const isError = result.code !== 0 || result.timedOut || result.aborted;
+    // The numeric exit status travels beside the prose summary, so a lane can show
+    // `(exit N)` and the worker log can record the code without parsing text.
+    const exitCode = result.timedOut ? 124 : result.aborted ? 130 : result.code;
     return {
       content: `${text}${trailer}`,
       summary: `${clampChars(commandText, 60)} (${result.timedOut ? `timed out after ${timeout}s` : result.aborted ? 'cancelled' : `exit ${result.code}`})`,
       isError,
+      exitCode,
     };
   }
 

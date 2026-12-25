@@ -288,7 +288,7 @@ interface PopupPress {
 type BottomPanel = 'picker' | 'search' | 'menu' | 'mention' | 'help' | 'footer'
 
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
-  titles: 'folded to “Thinking...” (the default; click to expand)',
+  titles: 'folded to “Thought (N lines)” (the default; click or Ctrl-T to expand)',
   full: 'each step’s whole reasoning shown',
   off: 'nothing anywhere',
 }
@@ -3456,6 +3456,18 @@ export function App({
         showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
         return next
       })
+      return
+    }
+    if (key.ctrl && chunk === 't') {
+      // Ctrl-T toggles thinking expansion: folded `▸ Thought (N lines) · Ctrl-T to expand`
+      // and expanded `▾ Thought (N lines)` on the main thread, and a running Flare worker's
+      // fixed-height thinking preview between its 1-row and 5-row windows. The expanded flag
+      // starts from the mode in force, so a per-block click override is cleared by the flip.
+      const next: ThinkingMode = state.thinking === 'full' ? 'titles' : 'full'
+      controller.setThinking(next)
+      persistPrefs({ thinking: next })
+      setReasoningOpen(new Map())
+      showFlash(next === 'full' ? 'Thoughts expanded · ctrl+t to fold' : 'Thoughts folded · ctrl+t to expand', 2)
       return
     }
     if (key.ctrl && chunk === 'r') { openHistoryPicker(); return }

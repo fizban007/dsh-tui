@@ -29,7 +29,7 @@ import {
   defaultMainSystemPrompt,
   withProgressUpdates,
 } from '../src/system-prompt.js';
-import { makeWorkspace, releasing } from './support/workspaces.mjs';
+import { makeWorkspace, releasing, requireOverlayShell } from './support/workspaces.mjs';
 import { formatConflictsBlock, formatSiblingConflictsBlock, runWorker } from '../src/worker.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 
@@ -247,10 +247,14 @@ test('parseWorkerReturnJson validates finish payloads', () => {
   assert.equal(parseWorkerReturnJson('not json'), undefined);
 });
 
-test('overlay workspace isolates edits and applies successful work', async () => {
+test('overlay workspace isolates edits and applies successful work', async (t) => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-repo-'));
   await fs.writeFile(path.join(repo, 'a.txt'), 'alpha\nbeta\n');
   const workspace = makeWorkspace(repo, { readOnly: false });
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   assert.match((await workspace.read('a.txt')).content, /L1: alpha/);
   assert.equal((await workspace.edit('a.txt', 'beta', 'BETA')).isError, false);
   assert.equal((await workspace.write('created.txt', 'new\n')).isError, false);
@@ -476,7 +480,7 @@ test('without git, the always-ignored directory names still filter the change se
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-test('a tracked file named like an ignored directory keeps its change', async () => {
+test('a tracked file named like an ignored directory keeps its change', async (t) => {
   const repo = await makeGitRepo('flare-target-file-', 'node_modules/\ntarget/\n');
   await fs.writeFile(path.join(repo, 'target'), 'file that happens to be called target\n');
   await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
@@ -493,6 +497,10 @@ test('a tracked file named like an ignored directory keeps its change', async ()
 
   // Deleting it is a real deletion, too.
   const deleting = makeWorkspace(repo);
+  if (!(await requireOverlayShell(t, deleting))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const removed = await deleting.shell('rm target', '.', 30);
   assert.equal(removed.isError, false);
   const deleted = await deleting.diff();
@@ -1033,13 +1041,17 @@ test('a last joiner reports a sibling\'s conflict without failing itself', async
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-test('applying a workspace leaves existing git objects alone and tolerates read-only internals', async () => {
+test('applying a workspace leaves existing git objects alone and tolerates read-only internals', async (t) => {
   const repo = await makeGitRepo('flare-apply-gitobjects-', 'node_modules/\n');
   await fs.writeFile(path.join(repo, 'app.js'), 'one\n');
   gitSync(repo, 'add', '-A');
   gitSync(repo, 'commit', '-qm', 'init');
 
   const workspace = makeWorkspace(repo);
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   await workspace.edit('app.js', 'one', 'ONE');
   await workspace.write('second.js', 'two\n');
   // A worker that commits inside its workspace writes loose objects into the upper layer.

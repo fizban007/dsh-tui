@@ -7,7 +7,7 @@ import {
   FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, applyWorkerProgress, emptyFlareState, flareState,
   flareWorkerRecordFor, parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
 } from '../src/profiles/flare/state.js'
-import type { WorkerProgress } from '../src/core/session.js'
+import type { WorkerActivity, WorkerProgress } from '../src/core/session.js'
 import type { ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item } from '../src/ui/controller.js'
 import {
@@ -211,6 +211,32 @@ describe('parseFlareWorkerRecord', () => {
     expect(parsed?.filesChanged?.created).toHaveLength(64)
     expect(parsed?.filesDropped).toBe(11)
   })
+
+  it('keeps per-call durations, exit codes, failure flags and pin counts (v0.5.4)', () => {
+    const parsed = parseFlareWorkerRecord({
+      ...record(),
+      pins: 3,
+      imagePins: 1,
+      steps: [
+        { round: 1, kind: 'tool', tool: 'shell', summary: 'npm test', durationMs: 2300, exitCode: 0 },
+        { round: 2, kind: 'tool', tool: 'shell', summary: 'exit 3', durationMs: 155, exitCode: 3, isError: true },
+        // Malformed outcome facts are dropped, not coerced: a negative duration, a string
+        // exit code, and an `isError` that is not literally true.
+        { round: 3, kind: 'tool', tool: 'read', summary: 'a.txt', durationMs: -5, exitCode: 'x', isError: 'yes' },
+      ],
+    })
+    expect(parsed?.pins).toBe(3)
+    expect(parsed?.imagePins).toBe(1)
+    expect(parsed?.steps).toEqual([
+      { round: 1, kind: 'tool', tool: 'shell', summary: 'npm test', durationMs: 2300, exitCode: 0 },
+      { round: 2, kind: 'tool', tool: 'shell', summary: 'exit 3', durationMs: 155, exitCode: 3, isError: true },
+      { round: 3, kind: 'tool', tool: 'read', summary: 'a.txt' },
+    ])
+    // Zero/absent pin counts and absent outcome fields stay absent.
+    const plainRecord = parseFlareWorkerRecord({ ...record(), pins: 0, imagePins: -1 })
+    expect(plainRecord && 'pins' in plainRecord).toBe(false)
+    expect(plainRecord && 'imagePins' in plainRecord).toBe(false)
+  })
 })
 
 // ---- state folding ------------------------------------------------------------------------------------------------- //
@@ -379,31 +405,26 @@ describe('worker lanes from persisted records', () => {
       withSteps,
     )
     const rows = rowTexts(expanded)
-    const text = rows.join('\n')
-    // The result body is still there, and the trace follows it.
-    expect(text).toContain('worker repeated identical tool calls across 4 consecutive rounds')
-    const heading = rows.find(row => row.includes('Trace ('))
-    expect(heading).toBeDefined()
-    expect(heading).toContain('4 steps')
-    expect(heading).toContain('+12 earlier dropped')
-    expect(heading).toContain('r5')
+    // Expanded: the header, the elision row for the dropped steps, every recorded call in
+    // one rail, then the result body.
+    expect(rows).toEqual([
+      '✗ Scout find the retry helper loop detected r5 1.2s',
+      '  │ … 12 earlier tool calls',
+      '  │ ✓ Read src/a.ts:1-40',
+      '  │ ✓ Run pnpm test',
+      '  │ nudge: Repeated identical tool call detected.',
+      '  │ ✓ Edit src/a.ts',
+      '  │ worker repeated identical tool calls across 4 consecutive rounds',
+    ])
     // The loop-guard reason is not duplicated: the summary above already carries it.
     expect(rows.some(row => row.includes('reason:'))).toBe(false)
-
-    const readRow = rows.find(row => row.includes('read(src/a.ts:1-40)'))
-    expect(readRow).toBeDefined()
-    expect(readRow).toContain('r1 ')
-    const shellRow = rows.find(row => row.includes('$ pnpm test'))
-    expect(shellRow).toBeDefined()
-    expect(shellRow).toContain('r2 ')
     const nudgeRow = expanded.find(line => plain(line.spans).includes('nudge: Repeated identical tool call detected.'))
     expect(nudgeRow).toBeDefined()
     expect(nudgeRow?.spans.find(span => span.text.includes('nudge:'))?.color).toBe('warn')
-    expect(rows.some(row => row.includes('edit(src/a.ts)'))).toBe(true)
 
-    // Trace rows carry the body gutter as decoration, so a drag-copy skips it.
-    const readLine = expanded.find(line => plain(line.spans).includes('read(src/a.ts:1-40)'))
-    expect(readLine?.decor).toBe(cellWidth(' │    '))
+    // Rail rows carry the thin rail as decoration, so a drag-copy skips it.
+    const readLine = expanded.find(line => plain(line.spans).includes('Read src/a.ts:1-40'))
+    expect(readLine?.decor).toBe(cellWidth('  │ '))
     // Every trace row is clickable like the rest of the lane.
     expect(readLine?.click).toEqual({ kind: 'tool', key: 'w1', expanded: true })
 
@@ -430,10 +451,9 @@ describe('worker lanes from persisted records', () => {
       ],
     })
     const rows = rowTexts(renderLane(workerEntry(), 100, true, withGrep))
-    const narrowed = rows.find(row => row.includes('grep(TODO, src)'))
-    expect(narrowed).toBeDefined()
-    expect(narrowed).toContain('r1 ')
-    expect(rows.some(row => row.includes('grep(json:parseArgs)'))).toBe(true)
+    expect(rows[1]).toBe('  │ ✓ Grep TODO, src')
+    expect(rows[2]).toBe('  │ ✓ Grep json:parseArgs')
+    expect(rows[3]).toBe('  │ ✓ Read src/a.ts:1-40')
     // The trace reads as tool calls, not as the worker's raw JSON arguments.
     expect(rows.some(row => row.includes('pattern'))).toBe(false)
   })
@@ -461,8 +481,8 @@ describe('worker lanes from persisted records', () => {
     }
     const lines = renderLane(entry, 100, true)
     const text = rowTexts(lines).join('\n')
-    expect(text).toContain('grep(a(b), src/a.ts)')
-    expect(text).toContain('grep(plain)')
+    expect(text).toContain('  │ ⠋ Grep a(b), src/a.ts')
+    expect(text).toContain('  │ ⠋ Grep plain')
     expectRowsFit(lines, 100)
   })
 
@@ -516,7 +536,7 @@ describe('worker lanes from persisted records', () => {
     const first = buildLogLines(state, 100, true, PALETTE, {}, cache)
     const second = buildLogLines(state, 100, true, PALETTE, {}, cache)
     expect(rowTexts(second)).toEqual(rowTexts(first))
-    expect(rowTexts(second).some(row => row.includes('read(src/a.ts)'))).toBe(true)
+    expect(rowTexts(second).some(row => row.includes('  │ ✓ Read src/a.ts'))).toBe(true)
     expectRowsFit(first, 100)
   })
 
@@ -525,11 +545,11 @@ describe('worker lanes from persisted records', () => {
     for (const width of [60, 40]) {
       const lines = renderLane(entry, width, true)
       expectRowsFit(lines, width, 'raw lane body')
-      // The long line wrapped: one gutter row per source line plus indented continuations.
+      // The long line wrapped: one rail row per source line plus indented continuations.
       const rows = rowTexts(lines)
-      expect(rows.filter(row => row.startsWith(' │    raw failure'))).toHaveLength(1)
-      expect(rows.filter(row => row.startsWith('      w')).length).toBeGreaterThan(1)
-      expect(rows.filter(row => row.startsWith('      v')).length).toBeGreaterThan(1)
+      expect(rows.filter(row => row.startsWith('  │ raw failure'))).toHaveLength(1)
+      expect(rows.filter(row => row.startsWith('    w')).length).toBeGreaterThan(1)
+      expect(rows.filter(row => row.startsWith('    v')).length).toBeGreaterThan(1)
     }
   })
 
@@ -546,10 +566,10 @@ describe('worker lanes from persisted records', () => {
 // ---- worker lane thinking preview ---------------------------------------------------------------------------------- //
 
 describe('worker lane thinking preview', () => {
-  /** The lane body gutter every thinking row sits behind. */
-  const BODY_GUTTER = ' │    '
-  /** The dim rail the expanded reasoning tail hangs off. */
-  const TAIL_RAIL = '  │ '
+  /** The single thin rail every row beneath a worker header hangs off. */
+  const BODY_GUTTER = '  │ '
+  /** The deeper mark the expanded reasoning tail hangs off, inside that rail. */
+  const TAIL_RAIL = '  │   '
   /** The head of the lane spinner: the thinking rows carry a deterministic frame. */
   const SPINNER = FOOTER_SPINNER[0] ?? '⠋'
 
@@ -642,9 +662,9 @@ describe('worker lane thinking preview', () => {
     expect(block[0]).toBe(`${BODY_GUTTER}${SPINNER} Thinking…`)
     const railRows = block.slice(1)
     expect(railRows).toHaveLength(MAX_WORKER_THINKING_TAIL_LINES)
-    for (const text of railRows) expect(text.startsWith(`${BODY_GUTTER}${TAIL_RAIL}`)).toBe(true)
+    for (const text of railRows) expect(text.startsWith(TAIL_RAIL)).toBe(true)
     // The newest reasoning fills the bottom rails; the oldest wrapped rows fell out.
-    const railPrefix = `${BODY_GUTTER}${TAIL_RAIL}`
+    const railPrefix = TAIL_RAIL
     const tailText = railRows.map(text => text.slice(railPrefix.length)).join('')
     expect(tailText).toContain('thought 20')
     expect(tailText.endsWith('about the parser')).toBe(true)
@@ -655,7 +675,7 @@ describe('worker lane thinking preview', () => {
     const railLines = expanded.slice(header + 1)
     for (const railLine of railLines) {
       expect(railLine.spans.find(span => span.text === TAIL_RAIL)?.dim).toBe(true)
-      expect(railLine.decor).toBe(cellWidth(BODY_GUTTER) + cellWidth(TAIL_RAIL))
+      expect(railLine.decor).toBe(cellWidth(TAIL_RAIL))
     }
     const bodySpans = railLines
       .flatMap(railLine => railLine.spans)
@@ -673,15 +693,15 @@ describe('worker lane thinking preview', () => {
       const bare = renderLane(runningEntry({ reasoningTail }), 40, false, undefined, 'full')
       const bareBlock = blockOf(bare)
       expect(bareBlock, JSON.stringify(reasoningTail)).toHaveLength(WORKER_THINKING_EXPANDED_ROWS)
-      for (const text of bareBlock.slice(1)) expect(text.startsWith(`${BODY_GUTTER}${TAIL_RAIL}`)).toBe(true)
+      for (const text of bareBlock.slice(1)) expect(text.startsWith(TAIL_RAIL)).toBe(true)
       expectRowsFit(bare, 40)
     }
     // An empty tail leaves every rail reserved and blank beside the rail glyph.
     const empty = renderLane(runningEntry({ reasoningTail: '   ' }), 40, false, undefined, 'full')
-    expect(blockOf(empty).slice(1)).toEqual(Array.from({ length: MAX_WORKER_THINKING_TAIL_LINES }, () => `${BODY_GUTTER}${TAIL_RAIL}`))
+    expect(blockOf(empty).slice(1)).toEqual(Array.from({ length: MAX_WORKER_THINKING_TAIL_LINES }, () => TAIL_RAIL))
   })
 
-  it('keeps a running lane the same height across thinking and tool phases', () => {
+  it('keeps the thinking block a fixed height across thinking and tool phases', () => {
     const base = { callId: 'w1', kind: 'scout', round: 1 }
     const phases: Array<{ name: string; events: Array<Record<string, unknown>> }> = [
       { name: 'no thought yet', events: [{ ...base, phase: 'start' }] },
@@ -715,48 +735,56 @@ describe('worker lane thinking preview', () => {
         ],
       },
     ]
-    for (const mode of ['titles', 'full'] as const) {
-      const heights = phases.map((phase) => renderLane(
-        { ...runningEntry(), progress: foldedProgress(phase.events) },
-        100, false, undefined, mode,
-      ).length)
-      // Zero vertical jitter: every phase of the run paints the same lane height.
-      for (let index = 1; index < heights.length; index += 1) {
-        expect(heights[index], `${mode}: ${phases[index]!.name}`).toBe(heights[0])
-      }
-    }
-    // Collapsed reserves exactly one thinking row and expanded exactly five, in every phase.
+    // Collapsed reserves exactly one thinking row and expanded exactly five, in every phase,
+    // and the block is always the lane's trailing rows — the call tail above it grows as
+    // calls arrive without ever pushing the block off or resizing it.
     for (const phase of phases) {
       const progress = foldedProgress(phase.events)
-      const collapsedRows = rowTexts(renderLane({ ...runningEntry(), progress }, 100, false, undefined, 'titles'))
-      expect(collapsedRows.length - collapsedRows.findIndex(text => text.includes('Thinking…')), phase.name).toBe(1)
-      const expandedRows = rowTexts(renderLane({ ...runningEntry(), progress }, 100, false, undefined, 'full'))
-      expect(expandedRows.length - expandedRows.findIndex(text => text.includes('Thinking…')), phase.name)
-        .toBe(WORKER_THINKING_EXPANDED_ROWS)
+      for (const mode of ['titles', 'full'] as const) {
+        const rows = rowTexts(renderLane({ ...runningEntry(), progress }, 100, false, undefined, mode))
+        expect(rows[0], `${mode}: ${phase.name}`).toBe('⠋ Scout find the parsers')
+        const header = rows.findIndex(text => text.includes('Thinking…'))
+        expect(header, `${mode}: ${phase.name}`).toBeGreaterThanOrEqual(1)
+        expect(rows.length - header, `${mode}: ${phase.name}`)
+          .toBe(mode === 'full' ? WORKER_THINKING_EXPANDED_ROWS : 1)
+        for (const row of rows.slice(1, header)) expect(row.startsWith(BODY_GUTTER), `${mode}: ${phase.name}`).toBe(true)
+      }
     }
+    // The two phases with the same number of calls paint the same height: only calls change it.
+    const heightOf = (name: string, mode: 'titles' | 'full') => renderLane(
+      { ...runningEntry(), progress: foldedProgress(phases.find(phase => phase.name === name)!.events) },
+      100, false, undefined, mode,
+    ).length
+    expect(heightOf('no thought yet', 'titles')).toBe(heightOf('short thought', 'titles'))
+    expect(heightOf('short thought', 'titles')).toBe(heightOf('long multiline thought', 'titles'))
+    expect(heightOf('short thought', 'full')).toBe(heightOf('long multiline thought', 'full'))
+    expect(heightOf('tool running', 'titles')).toBe(heightOf('thinking again', 'titles'))
   })
 
-  it('emits thinking rows outside the tool-row clamp, even with the roll folded away', () => {
+  it('emits the thinking rows after the compact call tail, even with the lane folded', () => {
     const roll = Array.from({ length: 16 }, (_value, index) => ({
       kind: 'step' as const, text: `read src/f${index}.ts:1-20`,
     }))
     const entry = runningEntry({ roll })
 
-    // Collapsed lane: the roll window shows three tool rows and the thinking row follows,
-    // outside the window's clamp.
+    // Compact lane: the newest five calls, an elision row for the eleven earlier ones, and
+    // the single thinking row last — outside the call tail.
     const collapsed = rowTexts(renderLane(entry, 100, false))
-    const collapsedHeader = collapsed.findIndex(text => text.includes('Thinking…'))
-    expect(collapsedHeader).toBe(collapsed.length - 1)
-    expect(collapsed.slice(0, collapsedHeader).filter(text => text.includes('read('))).toHaveLength(3)
+    expect(collapsed[0]).toBe('⠋ Scout find the parsers')
+    expect(collapsed[1]).toBe('  │ … 11 earlier rows')
+    expect(collapsed.filter(text => text.includes('Read src/f'))).toHaveLength(5)
+    expect(collapsed.filter(text => text.includes('Read src/f')).at(-1)).toBe('  │ ⠋ Read src/f15.ts:1-20')
+    expect(collapsed[collapsed.length - 1]).toContain('Thinking…')
 
-    // Expanded roll window (ten rows) still leaves the thinking row last.
+    // Expanded (click or ctrl+o): every call, no elision row, the thinking row still last.
     const wide = rowTexts(renderLane(entry, 100, true))
-    expect(wide.filter(text => text.includes('read('))).toHaveLength(10)
+    expect(wide.filter(text => text.includes('Read src/f'))).toHaveLength(16)
+    expect(wide.some(text => text.includes('earlier rows'))).toBe(false)
     expect(wide[wide.length - 1]).toContain('Thinking…')
 
-    // Folding the roll away hides the tool rows and keeps the live thinking preview.
+    // Clicking the lane shut keeps the compact tail and the live thinking preview.
     const folded = rowTexts(workerLaneLines(entry, logCtx(100, false), { tools: new Map([['w1', false]]) }))
-    expect(folded.some(text => text.includes('read('))).toBe(false)
+    expect(folded.filter(text => text.includes('Read src/f'))).toHaveLength(5)
     expect(folded[folded.length - 1]).toContain('Thinking…')
   })
 
@@ -816,7 +844,8 @@ describe('worker lane thinking preview', () => {
         const finished = renderLane(staleEntry, 100, expanded, undefined, mode)
         const finishedRows = rowTexts(finished)
         expect(finishedRows.some(text => text.includes('Thinking…')), `${mode}/${String(expanded)}`).toBe(false)
-        expect(finishedRows.some(text => text.includes(TAIL_RAIL)), `${mode}/${String(expanded)}`).toBe(false)
+        // no reserved thinking rail rows either (a blank rail row is the reserved tail slot)
+        expect(finishedRows.some(text => text.trim() === '│'), `${mode}/${String(expanded)}`).toBe(false)
         expect(finishedRows.some(text => text.includes('checking the retry helper'))).toBe(false)
         expectRowsFit(finished, 100)
       }
@@ -829,7 +858,7 @@ describe('worker lane thinking preview', () => {
     for (const mode of ['titles', 'full'] as const) {
       const rows = rowTexts(renderLane(failedEntry, 100, false, undefined, mode))
       expect(rows.some(text => text.includes('Thinking…')), mode).toBe(false)
-      expect(rows.some(text => text.includes(TAIL_RAIL)), mode).toBe(false)
+      expect(rows.some(text => text.trim() === '│'), mode).toBe(false)
     }
   })
 
@@ -924,7 +953,7 @@ describe('worker lane thinking preview', () => {
         const blockRows = rowTexts(lines)
         const blockHeight = thinking === 'full' ? WORKER_THINKING_EXPANDED_ROWS : 1
         for (const row of blockRows.slice(-blockHeight)) {
-          expect(row.startsWith(' │'), `w=${width} mode=${thinking}: ${JSON.stringify(row)}`).toBe(true)
+          expect(row.startsWith('  │ '), `w=${width} mode=${thinking}: ${JSON.stringify(row)}`).toBe(true)
         }
         // At a readable width the block's own text is present too.
         if (width >= 20) {
@@ -1623,3 +1652,196 @@ function fakeBridge(handlers: Record<string, (params: any) => unknown> = {}): {
   } as unknown as Connection
   return { connection, notify: (method, params) => onNotification(method, params) }
 }
+
+// ---- per-tool worker outcomes (v0.5.4) ----------------------------------------------------------------------------- //
+
+describe('worker progress tool outcomes (v0.5.4)', () => {
+  /** Fold raw `dsh-tui/worker-progress` events through the profile's real state handler. */
+  function folded(events: Array<Record<string, unknown>>): WorkerProgress {
+    let state: any = { items: [], workerProgress: {} }
+    const host = {
+      get state() { return state },
+      set(patch: any) { state = { ...state, ...patch } },
+      addNotice() { /* no batch notices here */ },
+      append() {},
+      nextItemId: () => 1,
+      request: async () => ({}),
+    }
+    for (const event of events) applyWorkerProgress(host as never, event)
+    return state.workerProgress.w1 as WorkerProgress
+  }
+
+  it('attaches a tool-done duration and exit status to the row its tool event opened', () => {
+    const progress = folded([
+      { sessionId: 's', callId: 'w1', kind: 'modify', phase: 'start', round: 0, overlayfs: true },
+      { sessionId: 's', callId: 'w1', kind: 'modify', phase: 'tool', round: 1, tool: 'shell', summary: 'npm test', toolId: 1 },
+      { sessionId: 's', callId: 'w1', kind: 'modify', phase: 'tool-done', round: 1, tool: 'shell', summary: 'npm test', toolId: 1, durationMs: 2300, exitCode: 0, isError: false },
+      { sessionId: 's', callId: 'w1', kind: 'modify', phase: 'tool', round: 2, tool: 'shell', summary: 'exit 3', toolId: 2 },
+      { sessionId: 's', callId: 'w1', kind: 'modify', phase: 'tool-done', round: 2, tool: 'shell', summary: 'exit 3', toolId: 2, durationMs: 155, exitCode: 3, isError: true },
+    ])
+    // One row per call: the completion events update their own row and push nothing.
+    expect(progress.roll).toHaveLength(2)
+    expect(progress.roll?.[0]).toMatchObject({ tool: 'shell', args: 'npm test', toolId: 1, durationMs: 2300, exitCode: 0 })
+    expect(progress.roll?.[0]?.isError).toBeUndefined()
+    expect(progress.roll?.[1]).toMatchObject({ tool: 'shell', args: 'exit 3', toolId: 2, durationMs: 155, exitCode: 3, isError: true })
+    // Every activity ever appended is counted, and the overlayfs marker stays for the run.
+    expect(progress.rollTotal).toBe(2)
+    expect(progress.overlayfs).toBe(true)
+  })
+
+  it('ignores a tool-done for an unknown call and keeps an unmatched row pending', () => {
+    const progress = folded([
+      { sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'read', summary: 'a.txt', toolId: 7 },
+      { sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool-done', round: 1, tool: 'read', toolId: 99, durationMs: 5 },
+      { sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool-done', round: 1, tool: 'read', toolId: 7, durationMs: 12, isError: false },
+    ])
+    expect(progress.roll).toHaveLength(1)
+    expect(progress.roll?.[0]).toMatchObject({ tool: 'read', args: 'a.txt', toolId: 7, durationMs: 12 })
+    expect(progress.rollTotal).toBe(1)
+    // A scout is read-only: no overlayfs marker is invented.
+    expect(progress.overlayfs).toBeUndefined()
+  })
+
+  it('pairs a tool-done with a row that carried no toolId by its tool name', () => {
+    const progress = folded([
+      { sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'grep', summary: 'parser' },
+      { sessionId: 's', callId: 'w1', kind: 'scout', phase: 'tool-done', round: 1, tool: 'grep', durationMs: 40, isError: false },
+    ])
+    expect(progress.roll).toHaveLength(1)
+    expect(progress.roll?.[0]).toMatchObject({ tool: 'grep', args: 'parser', durationMs: 40 })
+  })
+})
+
+// ---- worker lane grammar (v0.5.4) ---------------------------------------------------------------------------------- //
+
+describe('worker lane grammar (v0.5.4)', () => {
+  /** The one thin muted rail every row beneath a worker header hangs off. */
+  const RAIL = '  │ '
+  const profileState = (overrides: Partial<FlareWorkerRecord>): unknown => ({ workerRecords: { w1: record(overrides) } })
+
+  /** A running lane whose worker already reported per-call facts. */
+  function runningWith(roll: WorkerActivity[], overrides: Partial<WorkerProgress> = {}): ToolEntry {
+    return {
+      call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"find the parsers"}', startedAt: 0 },
+      progress: { kind: 'scout', phase: 'tool', round: 2, steps: [], roll, ...overrides },
+    }
+  }
+
+  it('renders the stock-Flare header, one rail and per-call facts (v0.5.4)', () => {
+    const done = runningWith([
+      { kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test', durationMs: 155, exitCode: 0 },
+      { kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test', durationMs: 1200, exitCode: 1, isError: true },
+      { kind: 'step', text: 'read src/a.ts:1-20', tool: 'read', args: 'src/a.ts:1-20', durationMs: 2300 },
+      { kind: 'step', text: 'grep TODO, src', tool: 'grep', args: 'TODO, src' },
+    ])
+    const lines = renderLane(done, 100, false)
+    const rows = rowTexts(lines)
+    // Running header: spinner, bold Title-Case role, accent mission — no elbows, no parens.
+    expect(rows[0]).toBe('⠋ Scout find the parsers')
+    const header = lines[0]!
+    expect(header.spans.find(span => span.text === '⠋ ')?.color).toBe('accent')
+    expect(header.spans.find(span => span.text === 'Scout')?.bold).toBe(true)
+    expect(header.spans.find(span => span.text === ' find the parsers')?.color).toBe('accent')
+    expect(rows[0]).not.toContain('├─')
+    expect(rows[0]).not.toContain('(')
+    // Per-call rows inside the single thin rail: glyph, bold Title-Case verb, accent
+    // argument text, a muted `(exit N)` for a Run and the muted duration.
+    expect(rows[1]).toBe('  │ ✓ Run pnpm test (exit 0) 155ms')
+    expect(rows[2]).toBe('  │ ✗ Run pnpm test (exit 1) 1.2s')
+    expect(rows[3]).toBe('  │ ✓ Read src/a.ts:1-20 2.3s')
+    // A call whose completion has not been reported yet shows the running spinner.
+    expect(rows[4]).toBe('  │ ⠋ Grep TODO, src')
+    // The thinking preview keeps its single reserved row under the rail.
+    expect(rows[5]).toBe('  │ ⠋ Thinking…')
+    // Status glyph colours: ok for a finished call, err for a failed one, accent for running.
+    expect(lines[1]!.spans.find(span => span.text === '✓ ')?.color).toBe('ok')
+    expect(lines[2]!.spans.find(span => span.text === '✗ ')?.color).toBe('err')
+    expect(lines[3]!.spans.find(span => span.text === '✓ ')?.color).toBe('ok')
+    expect(lines[4]!.spans.find(span => span.text === '⠋ ')?.color).toBe('accent')
+    // The verb is bold and the argument text accent on every call row.
+    expect(lines[1]!.spans.find(span => span.text === 'Run')?.bold).toBe(true)
+    expect(lines[1]!.spans.find(span => span.text === ' pnpm test')?.color).toBe('accent')
+    // The `(exit N)` note and the duration share the muted style, so they merge into one span.
+    expect(lines[1]!.spans.find(span => span.text === ' (exit 0) 155ms')?.dim).toBe(true)
+    // Every row beneath the header hangs off the one rail, which copy skips.
+    for (const line of lines.slice(1)) expect(line.decor).toBe(cellWidth(RAIL))
+    expectRowsFit(lines, 100)
+  })
+
+  it('keeps five running calls and four finished calls in the compact tail, with elision rows (v0.5.4)', () => {
+    const many: WorkerActivity[] = Array.from({ length: 9 }, (_value, index) => ({
+      kind: 'step' as const, text: `shell step ${index}`, tool: 'shell', args: `step ${index}`,
+    }))
+    // Running compact: the newest five calls plus `… 4 earlier rows`.
+    const running = rowTexts(renderLane(runningWith(many), 100, false))
+    expect(running[0]).toBe('⠋ Scout find the parsers')
+    expect(running[1]).toBe('  │ … 4 earlier rows')
+    expect(running.slice(2, 7)).toEqual(Array.from({ length: 5 }, (_value, index) => `  │ ⠋ Run step ${index + 4}`))
+    expect(running[7]).toBe('  │ ⠋ Thinking…')
+    // Running expanded (click or ctrl+o): every call, no elision row, thinking still last.
+    const runningOpen = rowTexts(renderLane(runningWith(many), 100, true))
+    expect(runningOpen.filter(text => text.includes('Run step'))).toHaveLength(9)
+    expect(runningOpen.some(text => text.includes('earlier rows'))).toBe(false)
+    expect(runningOpen[runningOpen.length - 1]).toBe('  │ ⠋ Thinking…')
+
+    // Finished: the compact tail keeps the newest four calls by default.
+    const steps = Array.from({ length: 7 }, (_value, index) => ({
+      round: 1, kind: 'tool' as const, tool: 'shell', summary: `step ${index}`, durationMs: 10, exitCode: 0,
+    }))
+    const finished = profileState({ steps })
+    const compact = rowTexts(renderLane(workerEntry(), 100, false, finished))
+    expect(compact[0]).toBe('✓ Scout find the retry helper (1 pin) r5 1.2s')
+    expect(compact[1]).toBe('  │ … 3 earlier tool calls')
+    expect(compact.slice(2)).toEqual(Array.from({ length: 4 }, (_value, index) => `  │ ✓ Run step ${index + 3} (exit 0) 10ms`))
+
+    // Clicking a finished lane (or ctrl+o) expands it: every call plus the result body.
+    const opened = rowTexts(renderLane(workerEntry(), 100, true, finished))
+    expect(opened.filter(text => text.includes('Run step'))).toHaveLength(7)
+    expect(opened.some(text => text.includes('earlier tool calls'))).toBe(false)
+    expect(opened.some(text => text.includes('Two files matched.'))).toBe(true)
+    const clicked = rowTexts(workerLaneLines(workerEntry(), logCtx(100, false, finished), { tools: new Map([['w1', true]]) }))
+    expect(clicked).toEqual(opened)
+    const ctrlO = rowTexts(workerLaneLines(workerEntry(), logCtx(100, true, finished), {}))
+    expect(ctrlO).toEqual(opened)
+    // A record whose 64-step tail dropped earlier steps folds them into the same wording.
+    const dropped = rowTexts(renderLane(workerEntry(), 100, false, profileState({ steps: steps.slice(0, 2), stepsDropped: 12 })))
+    expect(dropped[1]).toBe('  │ … 12 earlier tool calls')
+    // A finished lane with no recorded steps and a clean result is just its header.
+    expect(rowTexts(renderLane(workerEntry(), 100, false, profileState({})))).toEqual(['✓ Scout find the retry helper (1 pin) r5 1.2s'])
+  })
+
+  it('clamps every worker lane row across widths from 4 to 120 cells (v0.5.4)', () => {
+    const longTask = 'q'.repeat(160)
+    const longCall = `rg -n ${'--glob "src/**/*.ts" '.repeat(6)}retry src`
+    const running: ToolEntry = {
+      call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'modify', args: JSON.stringify({ task: longTask }), startedAt: 0 },
+      progress: {
+        kind: 'modify', phase: 'tool', round: 2, steps: [], rollTotal: 8,
+        thinking: true, reasoningTail: 'weighing the parser layout '.repeat(6),
+        roll: [
+          { kind: 'step', text: `shell ${longCall}`, tool: 'shell', args: longCall, durationMs: 155, exitCode: 0 },
+          { kind: 'step', text: 'read src/a.ts', tool: 'read', args: 'src/a.ts', durationMs: 22000 },
+        ],
+      },
+    }
+    const finished = profileState({
+      kind: 'modify', outcome: 'failed', rounds: 12, pins: 3, imagePins: 1,
+      steps: Array.from({ length: 6 }, (_value, index) => ({
+        round: 1, kind: 'tool' as const, tool: 'shell', summary: `step ${'x'.repeat(40)} ${index}`, durationMs: 155, exitCode: 0,
+      })),
+      stepsDropped: 4, reason: `worker ${'kept going '.repeat(20)}`,
+    })
+    const finishedEntry = workerEntry({ name: 'modify', args: JSON.stringify({ task: longTask }) }, {
+      name: 'modify', status: 'error', output: `success: false\nSummary: ${'a very long failure summary '.repeat(8)}`,
+    })
+    for (let width = 4; width <= 120; width += 1) {
+      for (const mode of ['titles', 'full'] as const) {
+        expectRowsFit(renderLane(running, width, false, undefined, mode), width, `running w=${width} ${mode}`)
+        expectRowsFit(renderLane(running, width, true, undefined, mode), width, `running open w=${width} ${mode}`)
+        expectRowsFit(renderLane(finishedEntry, width, false, finished, mode), width, `finished w=${width} ${mode}`)
+        expectRowsFit(renderLane(finishedEntry, width, true, finished, mode), width, `finished open w=${width} ${mode}`)
+      }
+    }
+  })
+})
+

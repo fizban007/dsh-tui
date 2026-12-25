@@ -111,6 +111,13 @@ export function createWorkerRecorder({ callId, kind, task, maxRounds, startedAt 
   let rounds = 0;
   const steps = [];
   let stepsDropped = 0;
+  /**
+   * Tool steps whose `tool-done` event has not arrived yet, by the worker's own call id:
+   * the completion event adds the call's duration, shell exit status and failure flag to
+   * the very step its `tool` event pushed (v0.5.4).
+   * @type {Map<number, any>}
+   */
+  const pendingTools = new Map();
 
   const pushStep = (step) => {
     steps.push(step);
@@ -131,7 +138,25 @@ export function createWorkerRecorder({ callId, kind, task, maxRounds, startedAt 
         const summary = clipText(event.summary, MAX_STEP_TEXT);
         const step = { round, kind: 'tool', tool: tool.length > 0 ? tool : 'unknown' };
         if (summary.length > 0) step.summary = summary;
+        const toolId = toCount(event.toolId);
+        if (toolId !== undefined) pendingTools.set(toolId, step);
         pushStep(step);
+        return;
+      }
+      if (event.phase === 'tool-done') {
+        // Attach the call's outcome to the step its `tool` event pushed. A step already
+        // shifted out of the 64-step tail is gone for good, which is fine: the record only
+        // keeps the tail anyway. Fields stay JSON-plain and optional: a duration only when
+        // measured, an exit status only when the call had one, `isError` only when true.
+        const toolId = toCount(event.toolId);
+        const step = toolId === undefined ? undefined : pendingTools.get(toolId);
+        if (toolId !== undefined) pendingTools.delete(toolId);
+        if (step === undefined) return;
+        const durationMs = toCount(event.durationMs);
+        if (durationMs !== undefined) step.durationMs = durationMs;
+        const exitCode = toCount(event.exitCode);
+        if (exitCode !== undefined) step.exitCode = exitCode;
+        if (event.isError === true) step.isError = true;
         return;
       }
       if (event.phase === 'nudge') {
@@ -156,6 +181,11 @@ export function createWorkerRecorder({ callId, kind, task, maxRounds, startedAt 
       const reason = outcome === 'succeeded' ? '' : clipText(meta?.reason, MAX_REASON_CHARS);
       const files = normalizeFilesChanged(meta?.filesChanged);
       const conflicts = normalizeConflicts(meta?.conflicts);
+      // How many pins the worker asked for (text and image pins): recorded as counts so a
+      // finished lane's header can name `(N pins)` without re-parsing the result envelope
+      // (v0.5.4). Zero means "no pins", so the keys are omitted then.
+      const pins = toCount(meta?.pins);
+      const imagePins = toCount(meta?.imagePins);
       return {
         version: FLARE_WORKER_RECORD_VERSION,
         callId: recordCallId,
@@ -172,6 +202,8 @@ export function createWorkerRecorder({ callId, kind, task, maxRounds, startedAt 
         ...(files === undefined ? {} : { filesChanged: files.filesChanged }),
         ...(files?.filesDropped === undefined ? {} : { filesDropped: files.filesDropped }),
         ...(conflicts === undefined ? {} : { conflicts }),
+        ...(pins === undefined || pins === 0 ? {} : { pins }),
+        ...(imagePins === undefined || imagePins === 0 ? {} : { imagePins }),
       };
     },
   };

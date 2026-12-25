@@ -1150,6 +1150,8 @@ export async function runWorker({
   /** Set once a batch owns the worktree: it is disposed when the batch settles, not here. */
   let workspaceHandedOff = false;
   let currentRound = 0;
+  /** Monotonic id per tool call the worker announces, so `tool` and `tool-done` pair up. */
+  let toolSeq = 0;
   /** True once a loop-guard verdict (repetition, redundant read, no-op shell) stopped the run. */
   let loopDetected = false;
   /**
@@ -1166,6 +1168,12 @@ export async function runWorker({
    * reports exactly one summary and the returned string is never touched.
    */
   let completion;
+  /**
+   * What the worker returned (`finish` payload: success, summary, pins, image_pins), or
+   * undefined until it reports. Declared before {@link reportSummary} so the early-exit
+   * report below can read the pin counts without a temporal-dead-zone reference.
+   */
+  let workerReturn;
   let summaryReported = false;
   const reportSummary = async () => {
     if (summaryReported) return;
@@ -1178,6 +1186,12 @@ export async function runWorker({
       ...(completion?.conflicts === undefined ? {} : { conflicts: completion.conflicts }),
       rounds: currentRound,
       maxRounds: roundLimit,
+      // How many pins the worker asked for (`pins`, `image_pins`): a finished lane's header
+      // names the count without having to parse the result envelope (v0.5.4).
+      ...(Array.isArray(workerReturn?.pins) && workerReturn.pins.length > 0 ? { pins: workerReturn.pins.length } : {}),
+      ...(Array.isArray(workerReturn?.image_pins) && workerReturn.image_pins.length > 0
+        ? { imagePins: workerReturn.image_pins.length }
+        : {}),
       endedAt: Number.isFinite(completion?.endedAt) ? completion.endedAt : Date.now(),
     };
     try {
@@ -1210,7 +1224,6 @@ export async function runWorker({
   let loopBreakBaseLen;
   let currentContIsAppend = false;
   const progressGuard = new WorkerProgressGuard();
-  let workerReturn;
   const deleted = new Set();
   const client = service.client;
   const rawEmitProgress = (event) => {
@@ -1309,6 +1322,53 @@ export async function runWorker({
     if (event?.phase !== 'thinking') emitThinkingClear();
     rawEmitProgress(event);
   };
+  /**
+   * Announce one tool call and return the id its completion event carries.
+   *
+   * The `tool` event starts the row (a running lane shows its spinner); the matching
+   * `tool-done` event reports how long the call took, the shell exit status when it has
+   * one, and whether it failed, so a lane can show `✓`/`✗` with a duration instead of a
+   * perpetual spinner (v0.5.4).
+   *
+   * @param {number} round round number (1-based) the call belongs to
+   * @param {string} tool tool name (`read`, `shell`, `finish`, …)
+   * @param {string} summary one-line argument summary
+   * @returns {number} the call's worker-local id
+   */
+  const beginToolProgress = (round, tool, summary) => {
+    toolSeq += 1;
+    emitProgress({ phase: 'tool', round, tool, summary, toolId: toolSeq });
+    return toolSeq;
+  };
+  /**
+   * Report one tool call's outcome: duration, exit status and failure flag.
+   *
+   * Every field is optional except `toolId` and `isError`: a `finish` call has no duration
+   * or exit status, a non-shell call has no exit status, and a call whose duration was not
+   * measured leaves `durationMs` out rather than claiming `0ms`.
+   *
+   * @param {number} round round number (1-based)
+   * @param {number} toolId id returned by {@link beginToolProgress}
+   * @param {string} tool tool name
+   * @param {string | undefined} summary the call's argument summary
+   * @param {{ durationMs?: number, exitCode?: number, isError?: boolean }} outcome
+   */
+  const finishToolProgress = (round, toolId, tool, summary, outcome) => {
+    emitProgress({
+      phase: 'tool-done',
+      round,
+      tool,
+      toolId,
+      ...(typeof summary === 'string' && summary.length > 0 ? { summary } : {}),
+      ...(typeof outcome?.durationMs === 'number' && Number.isFinite(outcome.durationMs) && outcome.durationMs >= 0
+        ? { durationMs: Math.trunc(outcome.durationMs) }
+        : {}),
+      ...(typeof outcome?.exitCode === 'number' && Number.isFinite(outcome.exitCode)
+        ? { exitCode: Math.trunc(outcome.exitCode) }
+        : {}),
+      isError: outcome?.isError === true,
+    });
+  };
   const emitReasoning = (text) => {
     if (typeof text !== 'string' || text.length === 0) return;
     reasoningTailSource = appendTailWindow(reasoningTailSource, text, WORKER_REASONING_TAIL_CHARS);
@@ -1333,7 +1393,9 @@ export async function runWorker({
   };
 
   try {
-    emitProgress({ phase: 'start', round: 0 });
+    // A `modify` worker runs inside an overlayfs edit workspace (its writes are applied
+    // when it finishes): the flag rides the first event so a lane can label the run.
+    emitProgress({ phase: 'start', round: 0, overlayfs: kind === 'modify' });
     // The loop runs at most `roundLimit` rounds; every exit below is a `break` (or a
     // `return` from the reporting tail) that sets `workerReturn`, so falling out of the
     // bottom means the worker never called `finish`.
@@ -1503,7 +1565,12 @@ export async function runWorker({
           deltaMessages = finishCalls.map(call => toolResultMessage(call.id, call.name, nudge, true));
           continue;
         }
-        emitProgress({ phase: 'tool', round: round + 1, tool: 'finish', summary: parsed.success ? 'success' : 'failed' });
+        {
+          const finishSummary = parsed.success ? 'success' : 'failed';
+          const finishToolId = beginToolProgress(round + 1, 'finish', finishSummary);
+          // `finish` is immediate: it reports its outcome with no duration of its own.
+          finishToolProgress(round + 1, finishToolId, 'finish', finishSummary, { isError: parsed.success !== true });
+        }
         workerReturn = parsed;
         break;
       }
@@ -1548,7 +1615,9 @@ export async function runWorker({
       for (const call of done.toolCalls) {
         if (signal?.aborted) break;
         if (call.name === 'finish') {
-          emitProgress({ phase: 'tool', round: round + 1, tool: 'finish', summary: '' });
+          // A finish that shares its round is answered with a retry error: report it as one.
+          const finishToolId = beginToolProgress(round + 1, 'finish', '');
+          finishToolProgress(round + 1, finishToolId, 'finish', '', { isError: true });
           nextDeltas.push(toolResultMessage(
             call.id,
             call.name,
@@ -1584,17 +1653,21 @@ export async function runWorker({
           continue;
         }
         const parsedArgs = parseArgs(call.arguments);
-        emitProgress({ phase: 'tool', round: round + 1, tool: call.name, summary: summarizeToolCall(call.name, parsedArgs) });
+        const toolSummary = summarizeToolCall(call.name, parsedArgs);
+        const toolId = beginToolProgress(round + 1, call.name, toolSummary);
         if (call.name === 'read') {
           const verdict = progressGuard.checkReadBeforeExec(parsedArgs, roundHadRedundantRead);
           if (verdict.verdict === 'terminate') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'redundant read') });
+            // The call never ran: its row ends as a failure instead of a spinner that never stops.
+            finishToolProgress(round + 1, toolId, call.name, toolSummary, { durationMs: 0, isError: true });
             loopDetected = true;
             terminated = verdict.reason;
             break;
           }
           if (verdict.verdict === 'nudge') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.message, verdict.reason, 'redundant read') });
+            finishToolProgress(round + 1, toolId, call.name, toolSummary, { durationMs: 0, isError: true });
             roundHadRedundantRead = true;
             nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
             continue;
@@ -1605,12 +1678,14 @@ export async function runWorker({
           const verdict = progressGuard.checkScoutShellBeforeExec(parsedArgs);
           if (verdict.verdict === 'terminate') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.reason, verdict.message, 'no-op shell command') });
+            finishToolProgress(round + 1, toolId, call.name, toolSummary, { durationMs: 0, isError: true });
             loopDetected = true;
             terminated = verdict.reason;
             break;
           }
           if (verdict.verdict === 'nudge') {
             emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText(verdict.message, verdict.reason, 'no-op shell command') });
+            finishToolProgress(round + 1, toolId, call.name, toolSummary, { durationMs: 0, isError: true });
             nextDeltas.push(toolResultMessage(call.id, call.name, verdict.message, true));
             continue;
           }
@@ -1635,11 +1710,20 @@ export async function runWorker({
           else if (liveOutputTimer === undefined) liveOutputTimer = setTimeout(flushLiveOutput, 80);
         };
         let outcome;
+        const toolStartedAt = Date.now();
         try {
           outcome = await executeWorkspaceTool(workspace, capabilities, call, signal, onShellOutput);
+        } catch (error) {
+          // The call threw: its row reports the failure instead of a spinner that never ends.
+          finishToolProgress(round + 1, toolId, call.name, toolSummary, {
+            durationMs: Date.now() - toolStartedAt,
+            isError: true,
+          });
+          throw error;
         } finally {
           flushLiveOutput();
         }
+        const toolDurationMs = Math.max(0, Date.now() - toolStartedAt);
         // The tool result is in: whatever thinking was on screen describes the step that
         // just ended, so the preview clears before the result is recorded.
         emitThinkingClear();
@@ -1670,6 +1754,14 @@ export async function runWorker({
             outcomeIsError = true;
           }
         }
+        // The call is over: report how long it took, the shell exit status it had (when it
+        // has one) and whether it failed, so a lane can mark the row and a persisted record
+        // can replay the same facts (v0.5.4).
+        finishToolProgress(round + 1, toolId, call.name, toolSummary, {
+          durationMs: toolDurationMs,
+          ...(typeof outcome.exitCode === 'number' ? { exitCode: outcome.exitCode } : {}),
+          isError: outcomeIsError,
+        });
         if (appendQueue !== undefined) {
           if (!outcomeIsError && readOnlyTrailer.length > 0) appendQueue.push(readOnlyTrailer, true);
           appendQueue.end();

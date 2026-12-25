@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { makeWorkspace } from './support/workspaces.mjs';
+import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js';
 
 /**
@@ -354,11 +354,12 @@ test('apply still replaces an ancestor whose type did not change since the write
   }
 });
 
-test('apply keeps a repository file saved above a shell-created directory (R11)', async () => {
+test('apply keeps a repository file saved above a shell-created directory (R11)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n' });
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     // A shell command creates the directory `f` over a path that is absent in the
     // repository; the file tools are not involved, so the ancestor kind has to come from
     // the upper layer the command left behind.
@@ -402,11 +403,12 @@ async function waitForPath(target, attempts = 400) {
   return false;
 }
 
-test('an editor save made while a shell command runs is a conflict, not the base (T09)', async () => {
+test('an editor save made while a shell command runs is a conflict, not the base (T09)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n', x: 'old\n' });
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     // The command creates `f/child` and rewrites `x`, then lingers so an editor can save to
     // the live repository while it runs. The pre-command snapshot is the only base the
     // worker may be compared against afterwards (Round-4 T09).
@@ -448,11 +450,12 @@ test('an editor save made while a shell command runs is a conflict, not the base
   }
 });
 
-test('a file added under a directory re-created by a shell command survives (T09)', async () => {
+test('a file added under a directory re-created by a shell command survives (T09)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, { 'd/old.txt': 'old\n', 'g.txt': 'an unrelated repository file\n' });
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     const shelling = workspace.shell(
       'rm -rf d && mkdir d && touch d/fresh && echo staged > ready && sleep 0.4',
       '.', 30,
@@ -477,11 +480,12 @@ test('a file added under a directory re-created by a shell command survives (T09
   }
 });
 
-test('recreating a file a shell command removed keeps the pre-removal base (T15)', async () => {
+test('recreating a file a shell command removed keeps the pre-removal base (T15)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, { f: 'old\n' });
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     // `rm f` records the pre-command snapshot of `f` (Round-4 T15).
     const ran = await workspace.shell('rm f', '.', 30);
     assert.equal(ran.isError, false, ran.content);
@@ -646,7 +650,7 @@ test('a failed nested recreation removes the parents it created and puts the whi
   }
 });
 
-test('apply keeps a directory the editor created where the overlay staged a file (R12)', async () => {
+test('apply keeps a directory the editor created where the overlay staged a file (R12)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n' });
@@ -678,6 +682,7 @@ test('apply keeps a directory the editor created where the overlay staged a file
     // A directory the workspace itself replaced (`rm -r d && touch d`) is recorded as a
     // directory in the base and still lands, unchanged by the new check.
     const replacing = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, replacing))) return;
     await writeFiles(repo, { 'd/old.txt': 'old\n' });
     const removed = await replacing.shell('rm -r d', '.', 30);
     assert.equal(removed.isError, false, removed.content);
@@ -808,7 +813,7 @@ test('the merged read view keeps an opaque ancestor opaque at every depth (M08)'
   }
 });
 
-test('apply keeps the files the editor saved under a re-created directory (R14)', async () => {
+test('apply keeps the files the editor saved under a re-created directory (R14)', async (t) => {
   const repo = await makeRepo();
   try {
     await writeFiles(repo, {
@@ -818,6 +823,7 @@ test('apply keeps the files the editor saved under a re-created directory (R14)'
       'g.txt': 'an unrelated repository file\n',
     });
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     // `rm -rf d && mkdir d && touch d/fresh`: the overlay drops the repository's `d` and
     // records the tree it deleted as the deletion's scope.
     const removed = await workspace.shell('rm -rf d && mkdir d && touch d/fresh', '.', 30);
@@ -888,8 +894,15 @@ async function makeIgnoredBinaryRepo(count, size) {
   return repo;
 }
 
-test('a read-only shell snapshots nothing and records no base (U23)', async () => {
+test('a read-only shell snapshots nothing and records no base (U23)', async (t) => {
   const repo = await makeIgnoredBinaryRepo(8, 2 * 1024 * 1024);
+  const workspace = makeWorkspace(repo, { readOnly: true });
+  // Probe userns availability before the read counter is installed: the guard's own shell
+  // call must not be counted as a repository read of the test's command.
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const originalReadFile = fs.readFile;
   /** Every repository file the process read while the shell ran. */
   const reads = [];
@@ -898,7 +911,6 @@ test('a read-only shell snapshots nothing and records no base (U23)', async () =
     return await originalReadFile.call(this, target, ...rest);
   };
   try {
-    const workspace = makeWorkspace(repo, { readOnly: true });
     const ran = await workspace.shell('mkdir f && echo A > f/child', '.', 30);
     assert.equal(ran.isError, false, ran.content);
     // A read-only worker (scout, audit, /btw) never applies back, so the pre-command base it
@@ -916,11 +928,18 @@ test('a read-only shell snapshots nothing and records no base (U23)', async () =
   }
 });
 
-test('a writable shell stops its base snapshot at an abort (U23)', async () => {
+test('a writable shell stops its base snapshot at an abort (U23)', async (t) => {
   const repo = await makeRepo();
   const tracked = {};
   for (let index = 0; index < 40; index += 1) tracked[`f${index}.txt`] = `${'x'.repeat(1024)}\n`;
   await writeFiles(repo, tracked);
+  const workspace = makeWorkspace(repo);
+  // Probe userns availability before the aborting read wrapper is installed: the guard's
+  // own shell call takes its base snapshot and must not count as the test's reads.
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const controller = new AbortController();
   const originalReadFile = fs.readFile;
   /** Repository files the snapshot read before the walk noticed the abort. */
@@ -935,7 +954,6 @@ test('a writable shell stops its base snapshot at an abort (U23)', async () => {
     return await originalReadFile.call(this, target, ...rest);
   };
   try {
-    const workspace = makeWorkspace(repo);
     const ran = await workspace.shell('true', '.', 30, controller.signal);
     assert.equal(ran.isError, true, ran.content);
     assert.match(ran.content, /cancelled/);
@@ -948,11 +966,18 @@ test('a writable shell stops its base snapshot at an abort (U23)', async () => {
   }
 });
 
-test('a huge file stops loading between chunks once the shell is aborted (U23)', async () => {
+test('a huge file stops loading between chunks once the shell is aborted (U23)', async (t) => {
   const repo = await makeRepo();
   await writeFiles(repo, { 'g.txt': 'unrelated\n' });
   const huge = path.join(repo, 'huge.bin');
   await fs.writeFile(huge, Buffer.alloc(3 * 1024 * 1024, 0x42));
+  const workspace = makeWorkspace(repo);
+  // Probe userns availability before the read wrappers are installed: the guard's own shell
+  // call reads the huge file and must not be counted by the test's instrumentation.
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const controller = new AbortController();
   const originalOpen = fs.open;
   const originalReadFile = fs.readFile;
@@ -975,7 +1000,6 @@ test('a huge file stops loading between chunks once the shell is aborted (U23)',
     return await originalReadFile.call(this, target, ...rest);
   };
   try {
-    const workspace = makeWorkspace(repo);
     const ran = await workspace.shell('true', '.', 30, controller.signal);
     assert.equal(ran.isError, true, ran.content);
     assert.match(ran.content, /cancelled/);

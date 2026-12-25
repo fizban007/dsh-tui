@@ -51,15 +51,21 @@ function outputLinesFrom(text: string): string[] {
  * Append one progress step to the worker's rolling activity view.
  * The roll holds steps only (tool calls and nudges); shell output lives in the
  * `output` ring, so a chatty shell call can never push tool calls out of the
- * lane's window.
+ * lane's window. A tool call carries the worker's `toolId` so its later
+ * `tool-done` event can attach the call's duration and exit status to the row.
+ *
+ * @returns the new roll and whether a row was appended (a repeated identical step
+ *   is not)
  */
 function appendWorkerActivity(
   previous: readonly WorkerActivity[] | undefined,
   step: string | undefined,
   tool?: string,
   args?: string,
-): WorkerActivity[] {
+  toolId?: number,
+): { roll: WorkerActivity[]; appended: boolean } {
   const roll = previous === undefined ? [] : [...previous]
+  let appended = false
   if (step !== undefined && step.length > 0) {
     const last = roll[roll.length - 1]
     if (last === undefined || last.kind !== 'step' || last.text !== step) {
@@ -68,10 +74,59 @@ function appendWorkerActivity(
         text: step,
         ...(tool === undefined ? {} : { tool }),
         ...(args === undefined ? {} : { args }),
+        ...(toolId === undefined ? {} : { toolId }),
       })
+      appended = true
     }
   }
   while (roll.length > WORKER_ROLL_LIMIT) roll.shift()
+  return { roll, appended }
+}
+
+/**
+ * Attach one finished tool call's outcome to the activity row its `tool` event created.
+ *
+ * The worker reports a call in two events: `phase: 'tool'` opens the row (carrying its
+ * `toolId`, tool name and argument summary) and `phase: 'tool-done'` closes it with the
+ * call's duration, shell exit status and failure flag (v0.5.4). The completion event never
+ * pushes a row of its own: it updates the row that carries the same `toolId` (or, for a
+ * worker that reports no ids, the newest row for the same tool with no outcome yet) in
+ * place, so the roll keeps one row per call and a lane can swap its spinner for `✓`/`✗`.
+ *
+ * @param previous the roll as it stands
+ * @param done the `tool-done` event's outcome fields
+ * @returns the updated roll, or `undefined` when no row matched (nothing to change)
+ */
+function finalizeWorkerActivity(
+  previous: readonly WorkerActivity[] | undefined,
+  done: { toolId?: number; tool?: string; durationMs?: number; exitCode?: number; isError?: boolean },
+): WorkerActivity[] | undefined {
+  if (previous === undefined || previous.length === 0) return undefined
+  let index = -1
+  if (done.toolId !== undefined) {
+    for (let at = previous.length - 1; at >= 0; at -= 1) {
+      if (previous[at]?.toolId === done.toolId) { index = at; break }
+    }
+  }
+  if (index === -1 && done.toolId === undefined && done.tool !== undefined) {
+    for (let at = previous.length - 1; at >= 0; at -= 1) {
+      const entry = previous[at]
+      if (entry?.tool === done.tool && entry.durationMs === undefined && entry.exitCode === undefined) {
+        index = at
+        break
+      }
+    }
+  }
+  if (index === -1) return undefined
+  const current = previous[index]!
+  const next: WorkerActivity = {
+    ...current,
+    ...(done.durationMs === undefined ? {} : { durationMs: done.durationMs }),
+    ...(done.exitCode === undefined ? {} : { exitCode: done.exitCode }),
+    ...(done.isError === true ? { isError: true } : {}),
+  }
+  const roll = [...previous]
+  roll[index] = next
   return roll
 }
 
@@ -101,12 +156,15 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   // can render it with the main-thread tool-call format (`headerSpans`).
   let stepTool: string | undefined
   let stepArgs: string | undefined
+  /** The worker's own id for a tool call, so its `tool-done` event can update its row. */
+  let stepToolId: number | undefined
   if (phase === 'tool') {
     const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
     const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
     step = summary.length > 0 ? `${tool} ${summary}` : tool
     stepTool = tool
     stepArgs = summary
+    stepToolId = nonNegativeInt(p.toolId)
   } else if (phase === 'nudge') {
     const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
     // A nudge is only a step when it carries real text: a missing message — or an
@@ -121,7 +179,11 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   // The worker's reasoning streams as throttled `reasoning` deltas; the activity line
   // shows its title/first line. Answer text is not relayed by the worker at all.
   const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
-  const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
+  // `tool-done` closes a call its `tool` event opened: it carries the call's duration,
+  // shell exit status and failure flag, and ends the thinking preview the same way a
+  // finished tool result does (v0.5.4).
+  const toolDone = phase === 'tool-done'
+  const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start' || toolDone
   // The thinking phase is explicit: the worker opens it with the first reasoning delta and
   // refreshes a trailing window while that reasoning streams (each snapshot replaces the
   // previous one). Any phase other than `thinking` — or a coalesced `reasoning` flush from
@@ -135,7 +197,7 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     : ''
   const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
   const outputLines = (previous: string[]): string[] => {
-    if (phase === 'tool' || phase === 'round') return []
+    if (phase === 'tool' || phase === 'round' || toolDone) return []
     if (phase !== 'output') return previous
     const next = [...previous, ...freshOutput]
     while (next.length > 12) next.shift()
@@ -166,7 +228,25 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     while (steps.length > 12) steps.shift()
   }
   const output = outputLines(previous?.output ?? [])
-  const roll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs)
+  const appendedRoll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs, stepToolId)
+  // A `tool-done` event closes the row its `tool` event opened: the same row gains the
+  // call's duration, shell exit status and failure flag, and no second row is pushed.
+  const doneToolId = toolDone ? nonNegativeInt(p.toolId) : undefined
+  const finalizedRoll = toolDone
+    ? finalizeWorkerActivity(appendedRoll.roll, {
+        ...(doneToolId === undefined ? {} : { toolId: doneToolId }),
+        ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
+        ...(measurementInt(p.durationMs) === undefined ? {} : { durationMs: measurementInt(p.durationMs) }),
+        ...(measurementInt(p.exitCode) === undefined ? {} : { exitCode: measurementInt(p.exitCode) }),
+        isError: p.isError === true,
+      })
+    : undefined
+  const roll = finalizedRoll ?? appendedRoll.roll
+  // Every activity ever appended to the roll, including the ones the bounded ring has
+  // trimmed, so a lane can name how many earlier rows it is eliding (`… N earlier row(s)`).
+  const rollTotal = (previous?.rollTotal ?? previous?.roll?.length ?? 0) + (appendedRoll.appended ? 1 : 0)
+  // The overlayfs marker rides the worker's `start` event and stays for the run.
+  const overlayfs = p.overlayfs === true || previous?.overlayfs === true
   const priorReasoning = previous?.reasoning
   let reasoning: string | undefined = clearsReasoning ? undefined : priorReasoning
   if (reasoningDelta.length > 0) {
@@ -195,6 +275,8 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),
     ...(output.length > 0 ? { output } : {}),
     ...(roll.length > 0 ? { roll } : {}),
+    ...(rollTotal > 0 ? { rollTotal } : {}),
+    ...(overlayfs ? { overlayfs: true } : {}),
     ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
     // `thinking` is the live flag (a `thinking` snapshot sets it, a `reasoning` flush keeps
     // it, everything else clears it); `reasoningTail` is the run's last known window and
@@ -311,9 +393,24 @@ export const FLARE_WORKER_RECORD_TYPE = 'plugin:flare/worker'
 /** How a worker run ended, as the record stores it. */
 export type FlareWorkerOutcome = 'succeeded' | 'failed' | 'round-limit' | 'loop-detected' | 'cancelled'
 
-/** One recorded worker step: a tool call, or a loop-guard nudge. */
+/**
+ * One recorded worker step: a tool call, or a loop-guard nudge.
+ *
+ * A tool call may carry how long it took (`durationMs`), the shell exit status it had
+ * (`exitCode`), and whether it failed (`isError`) — facts the worker reports in its
+ * `tool-done` progress event and the log writer copies onto the step (v0.5.4). Older
+ * records written before that simply omit them.
+ */
 export type FlareWorkerStep =
-  | { round: number; kind: 'tool'; tool: string; summary?: string }
+  | {
+      round: number
+      kind: 'tool'
+      tool: string
+      summary?: string
+      durationMs?: number
+      exitCode?: number
+      isError?: boolean
+    }
   | { round: number; kind: 'nudge'; message: string }
 
 /** A `modify` worker's changed files, grouped by what happened to each. */
@@ -340,6 +437,10 @@ export interface FlareWorkerRecord {
   filesChanged?: FlareWorkerFilesChanged
   filesDropped?: number
   conflicts?: string[]
+  /** How many text pins the worker returned (`finish(... pins)`), when it returned any. */
+  pins?: number
+  /** How many image pins the worker returned (`finish(... image_pins)`), when any. */
+  imagePins?: number
 }
 
 /** Everything the Flare profile keeps for one session. */
@@ -370,6 +471,15 @@ function oneLine(value: unknown, maxChars: number): string {
 
 function nonNegativeInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : undefined
+}
+
+/**
+ * A measurement that is kept only when it is a real non-negative number: a duration or an
+ * exit status (v0.5.4). Unlike {@link nonNegativeInt} a negative value is dropped rather
+ * than clamped to zero — `0ms` would be a claim the record never supported.
+ */
+function measurementInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined
 }
 
 function positiveInt(value: unknown): number | undefined {
@@ -407,7 +517,20 @@ function parseWorkerSteps(raw: unknown): FlareWorkerStep[] {
       const tool = oneLine(entry.tool, RECORD_TOOL_CHARS)
       if (tool.length === 0) continue
       const summary = oneLine(entry.summary, RECORD_STEP_CHARS)
-      steps.push({ round, kind: 'tool', tool, ...(summary.length === 0 ? {} : { summary }) })
+      // Per-call outcome facts (v0.5.4): kept only when the record carried valid values —
+      // a non-negative duration, an exit status, and `isError` when it is literally true.
+      const durationMs = measurementInt(entry.durationMs)
+      const exitCode = measurementInt(entry.exitCode)
+      const isError = entry.isError === true
+      steps.push({
+        round,
+        kind: 'tool',
+        tool,
+        ...(summary.length === 0 ? {} : { summary }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(exitCode === undefined ? {} : { exitCode }),
+        ...(isError ? { isError: true } : {}),
+      })
       continue
     }
     if (entry.kind === 'nudge') {
@@ -476,6 +599,9 @@ export function parseFlareWorkerRecord(raw: unknown): FlareWorkerRecord | undefi
   const files = parseFilesChanged(raw.filesChanged)
   const filesDropped = (nonNegativeInt(raw.filesDropped) ?? 0) + (files.filesDropped ?? 0)
   const conflicts = parseConflicts(raw.conflicts)
+  // Pin counts the worker reported (v0.5.4): a positive count is kept, zero/absent omitted.
+  const pins = positiveInt(raw.pins)
+  const imagePins = positiveInt(raw.imagePins)
   return {
     version: 1,
     callId,
@@ -492,6 +618,8 @@ export function parseFlareWorkerRecord(raw: unknown): FlareWorkerRecord | undefi
     ...(files.filesChanged === undefined ? {} : { filesChanged: files.filesChanged }),
     ...(filesDropped > 0 ? { filesDropped } : {}),
     ...(conflicts === undefined ? {} : { conflicts }),
+    ...(pins === undefined ? {} : { pins }),
+    ...(imagePins === undefined ? {} : { imagePins }),
   }
 }
 

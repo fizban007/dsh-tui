@@ -128,6 +128,18 @@ export interface WorkerActivity {
   tool?: string
   /** One-line argument summary the worker reported for that call. */
   args?: string
+  /**
+   * The worker's own monotonic id of the call this row started (`phase: 'tool'`), matched by
+   * the `phase: 'tool-done'` event that reports how the call ended. Absent on nudges and
+   * on rows of workers that do not report one.
+   */
+  toolId?: number
+  /** How long the call took, once the worker reported its end (`phase: 'tool-done'`). */
+  durationMs?: number
+  /** Exit status of a `shell` call, once it finished. */
+  exitCode?: number
+  /** Whether the finished call reported an error (`isError` on the tool result). */
+  isError?: boolean
 }
 
 /** Live progress reported by a running flare scout/audit/modify worker. */
@@ -163,6 +175,18 @@ export interface WorkerProgress {
    * executes a tool call, and it is absent until the worker has reasoned at all.
    */
   reasoningTail?: string
+  /**
+   * How many activities were ever appended to {@link roll}, including the ones the bounded
+   * ring has since trimmed, so a lane can count the rows it is eliding (`… N earlier row(s)`).
+   * Absent on workers whose stream never reported one.
+   */
+  rollTotal?: number
+  /**
+   * Whether the worker runs inside an overlayfs edit workspace (`modify`): its writes land
+   * in an overlay that is applied to the repository when the worker finishes. Set by the
+   * worker's first progress event and kept for the run.
+   */
+  overlayfs?: boolean
 }
 
 export interface TrunkDraft {

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { makeWorkspace } from './support/workspaces.mjs';
+import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { makeRemovable } from '../src/workspaces.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 import { canonicalizeExisting, writeEscapesRepo } from '../src/containment.js';
@@ -124,11 +124,12 @@ test('a symlink into .git/ is refused even though it stays inside the repository
   }
 });
 
-test('shell refuses a working directory that escapes the repository through a symlink', async () => {
+test('shell refuses a working directory that escapes the repository through a symlink', async (t) => {
   const { repo, outside, cleanup } = await makeFixture();
   try {
     await fs.symlink(outside, path.join(repo, 'ext'));
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     const seen = [];
     workspace.setAuthorizer(async (action) => {
       seen.push(action);
@@ -151,10 +152,11 @@ test('shell refuses a working directory that escapes the repository through a sy
   }
 });
 
-test('shell refuses a working directory inside .git/', async () => {
+test('shell refuses a working directory inside .git/', async (t) => {
   const { repo, cleanup } = await makeFixture();
   try {
     const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
     const result = await workspace.shell('echo hi', '.git/hooks');
     assert.equal(result.isError, true);
     assert.match(result.content, /working directory escapes repository: \.git\/hooks/);

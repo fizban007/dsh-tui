@@ -357,7 +357,9 @@ describe('inline mode (audit B8)', () => {
     }))
     const { app, stdout } = mountInline(controller)
     await tick()
-    expect(stdout.text()).not.toContain('running · r2')
+    // The running lane is live content: its `⠋ Scout where` header has not been committed
+    // as a settled row yet.
+    expect(stdout.text()).not.toContain('✓ Scout where')
 
     set(baseState([
       ...items,
@@ -369,9 +371,10 @@ describe('inline mode (audit B8)', () => {
     await tick()
 
     const output = stdout.text()
-    // The lane's rolling "running · r2" rows were live content; the settled header is committed.
-    expect(output).not.toContain('running · r2')
-    expect(output.split('scout(where)').length - 1).toBe(1)
+    // The settled header (`✓ Scout where`) is committed exactly once, and the running
+    // `⠋` header never was.
+    expect(output.split('✓ Scout where').length - 1).toBe(1)
+    expect(output).not.toContain('⠋ Scout where')
   })
 
   it('commits a /btw card only once it has settled', async () => {
@@ -6624,5 +6627,110 @@ describe('coalesced multi-select answers keep every ticked option (Round-5 U17)'
     app.unmount()
     await tick()
     expect(answered).toEqual([[{ id: 'q1', selected: ['alpha', 'beta'] }]])
+  }, 20_000)
+})
+
+describe('Ctrl-T thinking toggle (v0.5.4)', () => {
+  /** Strip SGR/OSC escapes so a frame can be matched as plain text. */
+  function plainFrame(frame: string): string {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+  }
+
+  function mountThinking(): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+    controller: SessionController
+    thinking: SessionState['thinking'][]
+  } {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'reasoning', title: 'Checking the logs', body: 'More details', text: 'Checking the logs\nMore details' },
+      { id: 3, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"where"}', startedAt: 0 },
+    ]
+    const { controller, thinking } = fakeController(baseState(items, {
+      status: 'running',
+      inFlight: true,
+      thinking: 'titles',
+      profileExtension: flareProfile,
+      workerProgress: {
+        w1: {
+          kind: 'scout', phase: 'thinking', round: 1, steps: [], thinking: true,
+          reasoningTail: [
+            'alpha thought about the parser',
+            'beta thought about the lexer',
+            'gamma thought about the writer',
+            'delta thought about the docs',
+          ].join('\n'),
+        },
+      },
+    }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout, controller, thinking }
+  }
+
+  it('toggles main-thread Thought blocks and the Flare worker preview between 1 and 5 rows', async () => {
+    const { app, stdin, stdout, thinking } = mountThinking()
+    await tick()
+    const folded = plainFrame(stdout.frames().at(-1) ?? '')
+    // Default `titles`: the main block folds to one muted header naming the count and the
+    // shortcut; the running worker reserves exactly one thinking row (the newest thought).
+    expect(folded).toContain('▸ Thought (2 lines) · Ctrl-T to expand')
+    expect(folded).not.toContain('▾ Thought')
+    expect(folded).toContain('Thinking… delta thought about the docs')
+    expect(folded).not.toContain('beta thought about the lexer')
+
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    expect(thinking).toEqual(['full'])
+    const expanded = plainFrame(stdout.frames().at(-1) ?? '')
+    // Expanded: the header names the count alone and every line sits on the rail; the
+    // worker's fixed 5-row thinking block (header + four rails) previews the deeper tail.
+    expect(expanded).toContain('▾ Thought (2 lines)')
+    expect(expanded).toContain('Checking the logs')
+    expect(expanded).toContain('More details')
+    expect(expanded).not.toContain('Ctrl-T to expand')
+    expect(expanded).toContain('beta thought about the lexer')
+
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    expect(thinking).toEqual(['full', 'titles'])
+    const foldedAgain = plainFrame(stdout.frames().at(-1) ?? '')
+    expect(foldedAgain).toContain('▸ Thought (2 lines) · Ctrl-T to expand')
+    expect(foldedAgain).toContain('Thinking… delta thought about the docs')
+    expect(foldedAgain).not.toContain('beta thought about the lexer')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('leaves Ctrl-T to the search bar while Ctrl+F owns the keys', async () => {
+    const { app, stdin, stdout, thinking } = mountThinking()
+    await tick()
+    stdin.write('\x06') // Ctrl+F opens the search bar.
+    await tick()
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    // The search view handles its own keys: Ctrl-T neither changed the mode nor closed it.
+    expect(thinking).toEqual([])
+    expect(plainFrame(stdout.frames().at(-1) ?? '')).toContain('type to search')
+    app.unmount()
+    await tick()
   }, 20_000)
 })
