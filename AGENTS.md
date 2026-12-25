@@ -4,7 +4,7 @@
 
 `dsh-tui` (CLI binaries `dsh-tui` and `dst`) is a fast, terminal-native Ink/React TUI, JSON-RPC bridge, and profile wrapper around the DeepSeek Harness (`dsh`). It exists to provide:
 
-1. A personalized, security-hardened terminal UI for any `dsh` profile (`dsh-tui` default profile: `@deepseek-ai/dsh-base` + bundled progress updates).
+1. A personalized, security-hardened terminal UI for any `dsh` profile (`dsh-tui` default profile: slight customization based on `@deepseek-ai/dsh-base`).
 2. A customizable, `flare-code`-compatible harness (`flare` profile in `plugins/flare/`) decoupled from the Flare monorepo, taking advantage of `dsh`'s Cordis plugin architecture as a modular substrate.
 
 The target experience is a responsive coding workflow—fullscreen and inline modes, git-backed `/rewind` checkpoints with crash recovery, `/diff`, `/export`, `/config`, `/theme`, `/servers`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing (`Enter` steers, `Tab` queues), Flare `scout`/`audit`/`modify` workers (with `grep` and live reasoning tails), and `dsh-tui update` self-upgrades—while keeping core `src/` strictly profile-agnostic.
