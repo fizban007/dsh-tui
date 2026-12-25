@@ -519,7 +519,13 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
         data = new ArraySessionData(log, sessionData)
       } else {
         const header = buildSessionHeader(childId, headerFields)
-        const log = checkSessionLog(childId, header)
+        // A seeded header (`isSeeded: true`, set above to keep `dsh-session-title` quiet)
+        // requires BOTH a constructor seed and an inherited event count in real
+        // `@deepseek-ai/dsh-session`: `checkSessionLog(id, header)` throws
+        // "seeded session requires an explicit constructor seed", and a seed without the
+        // count throws "seeded session requires an inherited event count". A pre-turn-1
+        // child inherits no events, so it passes an empty seed and a zero cut.
+        const log = checkSessionLog(childId, header, [], 0)
         data = new ArraySessionData(log, sessionData)
       }
 

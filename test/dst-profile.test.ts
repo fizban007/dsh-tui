@@ -1431,6 +1431,8 @@ function btwRunnerHarness(options: {
   hasSession?: (sessionId: string) => boolean
   /** The parent transcript the fork reads (default: one completed turn). */
   parentEvents?: Array<Record<string, unknown>>
+  /** Overrides for the dynamically loaded DSH session/message primitives (default: fakes). */
+  dsh?: Record<string, any>
 } = {}) {
   const handlers = new Map<string, Array<(...args: any[]) => any>>()
   const notifications: Array<{ method: string; payload: unknown }> = []
@@ -1507,6 +1509,7 @@ function btwRunnerHarness(options: {
       buildForkSeed: (events, at) => events.slice(0, at + 1),
       checkSessionLog: (_id, header, seed, inherited) => ({ header, seed, inherited }),
       setSandboxMode: (_session, mode) => { state.sandboxMode = mode },
+      ...(options.dsh ?? {}),
     },
   })
   return { runner, handlers, notifications, state, emit, ctx }
@@ -1768,5 +1771,56 @@ describe('dst /btw runner: startup cancellation, close-session cleanup and the s
     expect(seeded.state.headers[0]).toMatchObject({
       cwd: '/repo', isSeeded: true, parentSession: 'parent-1', origin: 'side',
     })
+  })
+
+  it('seeds a pre-turn-1 child explicitly so real dsh-session accepts the seeded header (M6 regression)', async () => {
+    // Real `@deepseek-ai/dsh-session` refuses a seeded header whose log was checked without
+    // a constructor seed: the pre-turn-1 path called `checkSessionLog(id, header)` once the
+    // M6 fix marked both headers `isSeeded: true`, and every pre-turn-1 `dst/btw` threw
+    // "seeded session requires an explicit constructor seed".
+    const { createRequire } = await import('node:module')
+    const { pathToFileURL } = await import('node:url')
+    const requireFromTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools'))
+    const sessionModule = await import(pathToFileURL(requireFromTools.resolve('@deepseek-ai/dsh-session')).href) as any
+    expect(typeof sessionModule.checkSessionLog).toBe('function')
+    expect(typeof sessionModule.buildSessionHeader).toBe('function')
+
+    const built: Array<Record<string, unknown>> = []
+    const checked: Array<{ id: string; seed: unknown; inherited: unknown }> = []
+    const harness = btwRunnerHarness({
+      // A parent whose only turn is still in flight: no `turn/end`, so the runner takes the
+      // pre-turn-1 (unseeded-log) branch.
+      parentEvents: [{ type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: 'hi' }] } }],
+      dsh: {
+        buildSessionHeader: (id: string, fields?: Record<string, unknown>) => {
+          const header: Record<string, unknown> = sessionModule.buildSessionHeader(id, fields)
+          built.push(header)
+          return header
+        },
+        checkSessionLog: (id: string, header: unknown, seed?: readonly unknown[], inherited?: number) => {
+          checked.push({ id, seed, inherited })
+          // The real validator runs unchanged, so a missing seed or cut throws here.
+          return sessionModule.checkSessionLog(id, header, seed, inherited)
+        },
+      },
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(harness.runner)).resolves.toEqual({ output: '' })
+    expect(checked).toHaveLength(1)
+    // A pre-turn-1 child inherits nothing: an explicit empty seed and a zero inherited cut.
+    expect(checked[0]?.seed).toEqual([])
+    expect(checked[0]?.inherited).toBe(0)
+    const header = built[0]
+    expect(header).toMatchObject({ isSeeded: true, origin: 'side', parentSession: 'parent-1', cwd: '/repo' })
+
+    // Control: the same real validator rejects the seeded header the way the old call did —
+    // no seed at all, and a seed with no inherited event count — while the runner's explicit
+    // empty seed and zero cut are accepted.
+    const id = String(header?.id ?? '')
+    expect(() => sessionModule.checkSessionLog(id, header)).toThrow(/seeded session requires an explicit constructor seed/)
+    expect(() => sessionModule.checkSessionLog(id, header, [])).toThrow(/seeded session requires an inherited event count/)
+    expect(() => sessionModule.checkSessionLog(id, header, [], 0)).not.toThrow()
   })
 })
