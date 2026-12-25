@@ -1225,6 +1225,157 @@ describe('SessionController', () => {
     expect(bare.calls.some(([method]) => method === 'permission/catalog')).toBe(false)
   })
 
+  it('seeds the default permission preset for /fork and /rewind children inside their own switch (audit M2)', async () => {
+    const catalog = {
+      options: [{ value: 'workspace-write', name: 'workspace-write' }],
+      defaultPreset: 'workspace-write',
+    }
+    const settle = async (): Promise<void> => { await new Promise(resolve => { setTimeout(resolve, 20) }) }
+    // `/fork`: the child's replayed log carries no permission/preset event, and the seed is
+    // fired from `enterSession` while the fork's own `withSwitch` is still saving the carried
+    // checkpoints. `permission/catalog` answers immediately, so the seed used to land while
+    // `state.switching` was still true and was dropped, leaving the committed child without
+    // dsh's default preset.
+    const forked = fakeConnection({
+      'permission/catalog': () => catalog,
+      'session/fork': () => ({ sessionId: 'child-perm-fork', at: 1 }),
+      'session/history': () => ({ sessionId: 'child-perm-fork', header: { cwd: '/work' }, total: 0, events: [], nextCursor: null }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(forked.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork', 'permission/catalog'] },
+    }
+    const forkController = new SessionController(forked.connection)
+    await vi.waitFor(() => { expect(forkController.getSnapshot().permissionPreset).toBe('workspace-write') })
+    const forkedInfo = await forkController.forkSession('perm')
+    expect(forkedInfo.sessionId).toBe('child-perm-fork')
+    await settle()
+    expect(forkController.getSnapshot().switching).toBe(false)
+    expect(forkController.getSnapshot().permissionPreset).toBe('workspace-write')
+
+    // A replayed preset in the forked child's own log still wins over the seed.
+    const replayed = fakeConnection({
+      'permission/catalog': () => catalog,
+      'session/fork': () => ({ sessionId: 'child-perm-replay', at: 2 }),
+      'session/history': () => ({
+        sessionId: 'child-perm-replay',
+        header: { cwd: '/work' },
+        total: 1,
+        events: [{ type: 'permission/preset', time: 1, data: { preset: 'read-only' } }],
+        nextCursor: null,
+      }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(replayed.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork', 'permission/catalog'] },
+    }
+    const replayController = new SessionController(replayed.connection)
+    await vi.waitFor(() => { expect(replayController.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await replayController.forkSession('replay')
+    await settle()
+    expect(replayController.getSnapshot().permissionPreset).toBe('read-only')
+
+    // `/rewind`: same shape — the child is entered through `enterSession` inside the rewind's
+    // own switch, its log holds no permission/preset event, and the default must be seeded.
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-perm-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-rewind-perm-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    try {
+      const childLog = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 4, time: 1500, data: { reason: { kind: 'completed' } } },
+      ]
+      const rewinding = fakeConnection({
+        'permission/catalog': () => catalog,
+        'session/fork': (params: any) => ({ sessionId: 'child-perm-rewind', at: params.at }),
+        'session/history': () => ({ sessionId: 'child-perm-rewind', header: { cwd: repo }, total: childLog.length, events: childLog, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(rewinding.connection.target as unknown as { cwd: string }).cwd = repo
+      ;(rewinding.connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork', 'permission/catalog'] },
+      }
+      const rewindController = new SessionController(rewinding.connection)
+      const parent = rewindController.getSnapshot().sessionId
+      await vi.waitFor(() => { expect(rewindController.getSnapshot().permissionPreset).toBe('workspace-write') })
+      // Two completed turns so `/rewind 1` cuts at turn 1 (target === turnCount − n).
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+      rewinding.notify('session.event', { sessionId: parent, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      const waitForCheckpoints = async (count: number): Promise<void> => {
+        const deadline = Date.now() + 10_000
+        while (Date.now() < deadline && loadCheckpoints(parent).length < count) {
+          await new Promise(resolve => { setTimeout(resolve, 25) })
+        }
+      }
+      await waitForCheckpoints(1)
+      writeFileSync(join(repo, 'a.txt'), 'three\n', 'utf8')
+      rewinding.notify('session.event', { sessionId: parent, event: { type: 'turn/end', seq: 9, data: { reason: { kind: 'completed' } } } })
+      await waitForCheckpoints(2)
+      expect(loadCheckpoints(parent).length).toBeGreaterThanOrEqual(2)
+
+      const info = await rewindController.rewindSession(1, { restoreTree: false })
+      expect(info).toMatchObject({ sessionId: 'child-perm-rewind', turnsBack: 1, conversationOnly: true })
+      await settle()
+      expect(rewindController.getSnapshot().switching).toBe(false)
+      expect(rewindController.getSnapshot().permissionPreset).toBe('workspace-write')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('drops a catalog answer for a superseded session instead of leaking it onto the next one (audit M2)', async () => {
+    let answerFirst: (value: unknown) => void = () => {}
+    const first = new Promise((resolve) => { answerFirst = resolve })
+    let calls = 0
+    const { connection, notify } = fakeConnection({
+      'permission/catalog': () => {
+        calls += 1
+        if (calls === 1) {
+          // The constructor's seed for the first session answers late, with a different preset.
+          return first.then(() => ({ options: [{ value: 'danger-full-access', name: 'danger-full-access' }], defaultPreset: 'danger-full-access' }))
+        }
+        return { options: [{ value: 'workspace-write', name: 'workspace-write' }], defaultPreset: 'workspace-write' }
+      },
+    })
+    const controller = new SessionController(connection)
+    const before = controller.getSnapshot().sessionId
+    // `/new` commits a fresh session while the first session's catalog request is still open.
+    await controller.newSession()
+    const after = controller.getSnapshot().sessionId
+    expect(after).not.toBe(before)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    // The superseded answer resolves now: it names the session that is gone, so it must not
+    // overwrite the new session's preset.
+    answerFirst(undefined)
+    await first
+    await new Promise(resolve => { setTimeout(resolve, 20) })
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+
+    // An explicit switch on the live session still wins over any later seed answer.
+    notify('session.event', { sessionId: after, event: { type: 'permission/preset', data: { preset: 'read-only' } } })
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    const seed = (controller as unknown as { seedDefaultPermission: (id?: string) => Promise<void> }).seedDefaultPermission.bind(controller)
+    await seed(after)
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+  })
+
   it('reports version, overlay, and redacted stderr diagnostics', () => {
     const { connection, stderrLines } = fakeConnection()
     const controller = new SessionController(connection)

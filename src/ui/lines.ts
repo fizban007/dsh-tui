@@ -427,6 +427,12 @@ interface RenderBoundary {
   lineCount: number | undefined
   printed: boolean
   consumed: Set<number>
+  /**
+   * Item id → line offset of the tool group that consumed it, captured at the boundary so a
+   * reused prefix still answers a live-tail split naming a consumed `tool-result` with the
+   * same offset the uncached render records (audit M1).
+   */
+  consumedLines: Map<number, number>
   /** The kind of the last block emitted before the boundary (composer resume state). */
   lastBlockKind: TurnBlockKind | undefined
 }
@@ -454,6 +460,14 @@ interface LogPrefixBlock {
   items: Item[]
   lines: RenderedLine[]
   consumed: Set<number>
+  /**
+   * Item id → line offset of the tool group that consumed it inside this prefix. A group
+   * draws its results out of transcript order, so a result after the prefix boundary was
+   * consumed by rows the prefix already holds: reusing the prefix has to remember where
+   * that group started, or a live-tail split naming the result would point past the prefix
+   * (audit M1). Copied verbatim with the prefix's rows.
+   */
+  consumedLines: Map<number, number>
   printed: boolean
   /** Line offset of each prefix item, so a live-tail split inside the prefix is answerable. */
   itemLines: number[]
@@ -960,9 +974,17 @@ function projectBlocks(
         st.printed = true
         break
       case 'assistant':
-        pushBlock({ kind: 'assistant', text: item.text, sourceIndex: i, live: false, inTurn: st.inTurn, continuation: st.inReply })
-        st.inReply = true
-        st.printed = true
+        // A whitespace-only assistant item draws no rows (`markdownLines` returns none), so it
+        // must not leave the turn "in reply": the next real assistant paragraph would open
+        // with the continuation bar (` │  `) instead of the branch arm (` ├─ `), the same way
+        // hidden reasoning leaves the state alone (audit L1).
+        if (item.text.trim().length > 0) {
+          pushBlock({ kind: 'assistant', text: item.text, sourceIndex: i, live: false, inTurn: st.inTurn, continuation: st.inReply })
+          st.inReply = true
+          st.printed = true
+        } else {
+          skipped.push(i)
+        }
         break
       case 'reasoning':
         if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
@@ -1424,12 +1446,14 @@ export function buildLogLinesSplit(
 
   const cut = lastTurnEndIndex(items)
   const boundary: RenderBoundary | undefined = cache !== undefined && cut >= 0
-    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>(), lastBlockKind: undefined }
+    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>(), consumedLines: new Map<number, number>(), lastBlockKind: undefined }
     : undefined
   const track: RenderTrack = {
     splitItem: liveItem,
     splitLine: undefined,
-    consumedLines: new Map<number, number>(),
+    // A reused prefix's consumed tool results keep the group offsets its rows already hold,
+    // so a later boundary captured on top of it stays complete too (audit M1).
+    consumedLines: new Map<number, number>(prefix?.consumedLines ?? []),
     ...(itemLines === undefined ? {} : { itemLines }),
   }
 
@@ -1446,15 +1470,25 @@ export function buildLogLinesSplit(
   let prevKind: TurnBlockKind | undefined = prefix?.lastBlockKind
   let printed = prefix?.printed ?? false
   const consumedAll = new Set<number>(prefix?.consumed ?? [])
+  /**
+   * Record an item's line offset. An item the reused prefix already consumed (a
+   * `tool-result` whose group was drawn from the prefix's own rows) keeps the offset that
+   * group started at, so the live-tail split names the same line whether or not the prefix
+   * was cached (audit M1).
+   */
   const recordItem = (index: number, line: number): void => {
-    if (itemLines !== undefined) itemLines[index] = line
-    if (track.splitLine === undefined && index === track.splitItem) track.splitLine = line
+    const item = items[index]
+    const consumedLine = item === undefined ? undefined : prefix?.consumedLines.get(item.id)
+    const resolved = consumedLine ?? line
+    if (itemLines !== undefined) itemLines[index] = resolved
+    if (track.splitLine === undefined && index === track.splitItem) track.splitLine = resolved
   }
   const markBoundary = (line: number): void => {
     if (boundary === undefined) return
     boundary.lineCount = line
     boundary.printed = printed
     boundary.consumed = new Set(consumedAll)
+    boundary.consumedLines = new Map(track.consumedLines ?? [])
     boundary.lastBlockKind = prevKind
   }
   const recordSkipped = (skipped: number[]): void => {
@@ -1546,6 +1580,7 @@ export function buildLogLinesSplit(
         items: items.slice(0, cut + 1),
         lines: out.slice(0, prefixLines),
         consumed: boundary.consumed,
+        consumedLines: boundary.consumedLines,
         printed: boundary.printed,
         itemLines: (itemLines ?? []).slice(0, cut + 1),
         turnOffsets: turnOffsets.filter(turn => turn.line < prefixLines),

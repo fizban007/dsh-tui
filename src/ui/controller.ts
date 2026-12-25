@@ -521,8 +521,16 @@ export class SessionController {
    *
    * The seed never overwrites a preset that is already set: an explicit `/permission
    * <preset>` (its `permission/preset` event) and a replayed preset both win, and an answer
-   * landing after the session moved on, the controller closed, the child exited or a switch
-   * began is dropped.
+   * landing after the controller closed or the child exited is dropped.
+   *
+   * The committed `sessionId` is the authority, not the switch lock: `/fork`, `/rewind` and
+   * `/new` call this from inside their own `withSwitch` after the child session is already
+   * on screen (`state.sessionId === sessionId`, `state.switching` still true until the outer
+   * switch finishes saving checkpoints and releases). Dropping on `state.switching` lost the
+   * default preset whenever `permission/catalog` answered before that lock unwound. An
+   * answer for a session that has since been left fails the id check, and a superseded
+   * switch replaces the whole state through `enterSession` (which seeds its own child), so a
+   * stale answer can never land on another session.
    */
   private async seedDefaultPermission(sessionId: string = this.state.sessionId): Promise<void> {
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) return
@@ -530,7 +538,7 @@ export class SessionController {
       const catalog = await this.permissionCatalog()
       const preset = catalog.defaultPreset
       if (typeof preset !== 'string' || preset.length === 0) return
-      if (this.closing || this.childTerminated || this.state.switching || this.switchDepth > 0) return
+      if (this.closing || this.childTerminated) return
       if (this.state.sessionId !== sessionId) return
       if (this.state.permissionPreset !== undefined) return
       this.set({ permissionPreset: preset })

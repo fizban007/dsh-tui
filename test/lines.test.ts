@@ -2097,6 +2097,23 @@ describe('unified transcript blocks and composer (blueprint §3)', () => {
     expect(liveThought[1]).toContain('  nested thought')
   })
 
+  it('does not let a whitespace-only assistant item continue the next reply paragraph (audit L1)', () => {
+    const rows = textOf(buildLogLines(stateWith([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: '   ' },
+      { id: 3, kind: 'assistant', text: 'real' },
+    ]), 80, false, p))
+    // The blank assistant draws no row and leaves no reply continuation behind: the real reply
+    // opens with the branch arm, exactly as if the blank item were not in the transcript.
+    const withoutBlank = textOf(buildLogLines(stateWith([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'real' },
+    ]), 80, false, p))
+    expect(rows).toEqual(withoutBlank)
+    expect(rows.some(row => row.startsWith(' ├─ real'))).toBe(true)
+    expect(rows.some(row => row.startsWith(' │  real'))).toBe(false)
+  })
+
   it('renders a whole turn with SPINELESS_RAIL and zero spine glyphs at every width', () => {
     const items: Item[] = [
       { id: 1, kind: 'user', text: 'explain the retry helper' },

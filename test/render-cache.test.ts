@@ -390,6 +390,40 @@ describe('log render cache', () => {
     expect(flareProfile.isActivityAnimating?.(subagent)).toBe(false)
     expect(dstProfile.isActivityAnimating?.(stateWith(open))).toBe(false)
   })
+
+  it('reports the same live-tail split for a consumed tool-result after turn-end, cached or not (audit M1)', () => {
+    // A cancelled turn whose shell result lands after its receipt. The result is consumed by
+    // the group whose rows sit inside the finalized prefix, so the live tail starts at the
+    // group's first row — whether or not that prefix is reused from the cache.
+    const lateItems: Item[] = [
+      { id: 1, kind: 'user', text: 'run slow' },
+      { id: 2, kind: 'tool-call', callId: 'late', name: 'bash', args: JSON.stringify({ command: 'sleep 10' }), startedAt: 0 },
+      { id: 3, kind: 'turn-end', outcome: 'aborted' },
+      { id: 4, kind: 'tool-result', callId: 'late', name: 'bash', status: 'error', output: 'killed' },
+    ]
+    const cache = createLogRenderCache()
+    // First render builds and caches the prefix up to the receipt.
+    buildLogLinesSplit(stateWith(lateItems), 80, false, p, {}, cache, flareProfile, 100, { includeStreaming: true })
+    expect(cache.prefix).toBeDefined()
+
+    const withDraft = stateWith(lateItems, { draft: { attemptId: 'd1', reasoning: '', text: 'after', startedAt: 200 } })
+    expect(mutableTailStart(withDraft)).toBe(3)
+    const uncached = buildLogLinesSplit(withDraft, 80, false, p, undefined, undefined, flareProfile, 200, { includeStreaming: true })
+    const cached = buildLogLinesSplit(withDraft, 80, false, p, {}, cache, flareProfile, 200, { includeStreaming: true })
+
+    // The consumed result's group starts at line 1; the cached prefix reuse must not point
+    // past the receipt instead.
+    expect(uncached.liveStart).toBe(1)
+    expect(cached.liveStart).toBe(1)
+    expect(cached.liveStart).toBe(uncached.liveStart)
+    expect(textOf(cached.lines)).toEqual(textOf(uncached.lines))
+    // The prefix rows are still the very same objects on the second render.
+    const prefixLines = cache.prefix?.lines.length ?? 0
+    expect(prefixLines).toBeGreaterThan(0)
+    for (let index = 0; index < prefixLines; index += 1) {
+      expect(cached.lines[index]).toBe(cache.prefix?.lines[index])
+    }
+  })
 })
 
 describe('live-tail split (audit B8)', () => {
