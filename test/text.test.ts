@@ -226,6 +226,25 @@ describe('terminal controls, tabs and carriage returns', () => {
     // The tab counts as its two cells, so the fit is computed on the expanded text.
     expect(fitText('abc\tdef', 6)).toBe('abc  …')
   })
+
+  it('sanitizeTerminalText strips Unicode bidi override and isolate controls', () => {
+    // `evil\u202Egnp.exe` paints as `evil exe.png`: an override reorders the visible row.
+    expect(sanitizeTerminalText('evil\u202Egnp.exe')).toBe('evilgnp.exe')
+    expect(sanitizeTerminalText('\u202Aleft\u202C|\u2066iso\u2069')).toBe('left|iso')
+    for (const ch of ['\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u2066', '\u2067', '\u2068', '\u2069']) {
+      expect(sanitizeTerminalText(`a${ch}b`), JSON.stringify(ch)).toBe('ab')
+    }
+    // The printable-ASCII fast path is untouched: an ordinary row still comes back as-is.
+    const clean = { spans: [{ text: 'plain ascii' }] }
+    expect(sanitizeRow(clean, 40)).toBe(clean)
+    // A row carrying a bidi control cannot take the ASCII fast path, so it is rebuilt
+    // without the override (its text, and every other character, survives).
+    const bidi = { spans: [{ text: 'evil\u202Egnp.exe' }] }
+    const gated = sanitizeRow(bidi, 40)
+    expect(plain(gated.spans)).toBe('evilgnp.exe')
+    // A real non-ASCII neighbour is not mistaken for a bidi control.
+    expect(sanitizeTerminalText('café\u202E!')).toBe('café!')
+  })
 })
 
 describe('sanitizeRow fast path and per-row cache', () => {
@@ -292,6 +311,21 @@ describe('hyperlinks: structural targets emitted only at paint time (Wave 1C)', 
     expect(safeHref('https://example.com/\u009bmatch')).toBeUndefined()
   })
 
+  it('safeHref returns the canonical ASCII url.href and caps the length', () => {
+    // The WHATWG serializer: default ports dropped, root slash added, host punycoded and
+    // every non-ASCII path byte percent-encoded — so a bidi override or zero-width space in
+    // the input can never reach the OSC 8 payload raw.
+    expect(safeHref('https://example.com:443')).toBe('https://example.com/')
+    expect(safeHref('https://exämple.test/p')).toBe('https://xn--exmple-cua.test/p')
+    expect(safeHref('https://example.com/a\u202eb')).toBe('https://example.com/a%E2%80%AEb')
+    expect(safeHref('https://example.com/a\u200bb')).toBe('https://example.com/a%E2%80%8Bb')
+    // A target past 2048 characters is refused outright; one inside the budget is kept.
+    const long = `https://example.com/${'a'.repeat(2048 - 'https://example.com/'.length)}`
+    expect(long.length).toBe(2048)
+    expect(safeHref(long)).toBe(long)
+    expect(safeHref(`${long}a`)).toBeUndefined()
+  })
+
   it('formatOsc8 wraps text in a BEL-terminated OSC 8 pair', () => {
     expect(formatOsc8('docs', 'https://example.com/docs')).toBe('\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07')
   })
@@ -328,14 +362,17 @@ describe('hyperlinks: structural targets emitted only at paint time (Wave 1C)', 
     const clean = { spans: [{ text: 'docs', href: 'https://example.com/docs', underline: true }] }
     expect(sanitizeRow(clean, 40)).toBe(clean)
     expect(sanitizeRow(clean, 40).spans[0]?.href).toBe('https://example.com/docs')
-    // A row that has to be rebuilt (a tab, say) carries the validated target along.
+    // A row that has to be rebuilt (a tab, say) carries the validated target along — in its
+    // canonical form (`safeHref` serializes through `URL`, which adds the root slash).
     const slow = sanitizeRow({ spans: [{ text: 'a\tb', href: 'https://example.com' }] }, 40)
     expect(plain(slow.spans)).toBe('a  b')
-    expect(slow.spans.every(span => span.href === 'https://example.com')).toBe(true)
-    // The paint layer still finds it through merge and wrap.
+    expect(slow.spans.every(span => span.href === 'https://example.com/')).toBe(true)
+    // Wrapping carries the target through untouched; the gate canonicalizes it when the
+    // row is rebuilt (`sanitizeRow` above).
     const wrapped = wrapParagraphs([{ text: 'one two three four', href: 'https://example.com' }], 8)
     expect(wrapped.length).toBeGreaterThan(1)
     expect(wrapped.every(row => row.spans.every(span => span.href === 'https://example.com'))).toBe(true)
+    expect(sanitizeRow(wrapped[0]!, 8).spans.every(span => span.href === 'https://example.com/')).toBe(true)
   })
 
   it('sanitizeRow drops an unsafe href even when the text alone would take the fast path', () => {

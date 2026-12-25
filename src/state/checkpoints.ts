@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 /**
  * Per-turn rewind checkpoints.
@@ -33,16 +33,18 @@ import { dirname, join, relative, resolve } from 'node:path'
  * ones its `.git/info/exclude` ignored at that turn, whose patterns travel with the
  * checkpoint because that file lives in no tree (audit S10).
  *
- * Neither half runs a repository-configured command: every git call sets
- * `core.fsmonitor=false` and nulls each configured `filter.<driver>` that
- * `git config --get-regexp '^filter\.'` reports (`clean`, `smudge`, `process`,
- * `required=false`) — through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/
- * `GIT_CONFIG_VALUE_<n>`, not `-c`, because `-c` splits at the first `=` and a
- * driver named `a=b` would escape it — and the git environment drops `GIT_CONFIG*`
- * and `GIT_ALTERNATE_OBJECT_DIRECTORIES` and sets `GIT_NO_LAZY_FETCH=1` (so a
- * partial clone cannot fetch, and run its promisor remote's `uploadpack`, during a
- * restore) — so a repository config or `.gitattributes` the agent wrote cannot run a
- * hook or filter on every snapshot with no approval.
+ * Neither half runs a repository-configured command: every git call runs through the
+ * shared neutraliser exported below, which sets `core.fsmonitor=false`,
+ * `diff.external=`, `core.pager=cat` and nulls every configured
+ * `filter.<driver>.(clean|smudge|process|required)` and
+ * `diff.<driver>.(textconv|command)` through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/
+ * `GIT_CONFIG_VALUE_<n>` (not `-c`, because `-c` splits at the first `=` and a driver
+ * named `a=b` would escape it), and whose environment drops `GIT_CONFIG*`,
+ * `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_EXTERNAL_DIFF` and sets
+ * `GIT_NO_LAZY_FETCH=1` / `GIT_TERMINAL_PROMPT=0` (so a partial clone cannot fetch, and
+ * run its promisor remote's `uploadpack`, during a restore) — so a repository config or
+ * `.gitattributes` the agent wrote cannot run a hook or filter on every snapshot with no
+ * approval.
  *
  * The store is a JSON file per session, written **atomically** as a versioned envelope
  * (`{ "version": 2, "entries": [...] }`; a bare array from an older build still reads and
@@ -123,17 +125,6 @@ export const GIT_LISTING_MAX_BYTES = 256 * 1024 * 1024
  * stores it beside the tree so a restore can honour it (audit S10).
  */
 export const INFO_EXCLUDE_MAX_BYTES = 64 * 1024
-/** Environment variables that would point `git` at a different repository or index. */
-const GIT_ENV_KEYS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_COMMON_DIR',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-]
-/** Environment variable prefixes that inject git configuration (`GIT_CONFIG_PARAMETERS`, …). */
-const GIT_ENV_PREFIXES = ['GIT_CONFIG']
 /**
  * What a capture reports when its caller's signal aborted it — a session that closed
  * or was replaced while the snapshot was still running (audit S13).
@@ -268,8 +259,20 @@ export interface CheckpointResult {
   skipped?: boolean
 }
 
+/**
+ * `$XDG_STATE_HOME` when it names a real directory (non-empty AND absolute), else the
+ * XDG default `$HOME/.local/state`: an exported-but-empty `XDG_STATE_HOME=` would
+ * otherwise put checkpoints in a relative `dsh-tui/` inside the working directory.
+ *
+ * Kept inline (like the rest of this module's helpers) rather than imported from
+ * `./paths.js`: `test/checkpoints.test.ts` spawns children that import this file directly
+ * through Node's type stripping, which cannot resolve `.js` → `.ts` relative imports.
+ */
 function stateBase(env: NodeJS.ProcessEnv): string {
-  return env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), '.local', 'state')
+  const xdg = env.XDG_STATE_HOME
+  if (typeof xdg === 'string' && xdg.length > 0 && isAbsolute(xdg)) return xdg
+  const home = typeof env.HOME === 'string' && env.HOME.length > 0 ? env.HOME : homedir()
+  return join(home, '.local', 'state')
 }
 
 /** Directory holding every session's checkpoint store. */
@@ -504,57 +507,183 @@ export function checkpointMissReason(sessionId: string, turn: number, env: NodeJ
   return { reason: 'not-recorded' }
 }
 
-/** A clean environment for `git`: no inherited repository, index or config injection. */
-function gitEnv(indexPath: string | undefined): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of GIT_ENV_KEYS) delete env[key]
-  for (const key of Object.keys(env)) {
-    if (GIT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) delete env[key]
-  }
-  // A partial clone would otherwise fetch a missing object from its promisor
-  // remote during a restore (`checkout-index`), running that remote's
-  // `uploadpack` — a repository-configured command, and a network call, from a
-  // background checkpoint operation (audit S11).
-  env.GIT_NO_LAZY_FETCH = '1'
-  if (indexPath !== undefined) env.GIT_INDEX_FILE = indexPath
-  return env
-}
+// ---- shared git safety neutralisers (`/diff` and checkpoints both run git in the background) ----
+//
+// A repository the agent can write controls its own `.git/config` and `.gitattributes`.
+// Both can name commands git runs for ordinary operations: `core.fsmonitor` runs a hook on
+// worktree operations, `filter.<driver>.clean|smudge|process` run on add/checkout
+// (`git add -A`, `git checkout-index`), `diff.external` and `diff.<driver>.textconv|command`
+// run during `git diff`, and `core.pager` runs on interactive output. None of them prompt
+// for approval, so every background git call scrubs the inherited git environment and
+// nulls the configured drivers before it runs.
+//
+// The neutralising entries travel through `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_<n>` +
+// `GIT_CONFIG_VALUE_<n>` rather than `-c`, because `-c` is parsed as `key=value` at the
+// **first** `=` — a driver named `a=b` written as `-c filter.a=b.clean=` would silently
+// not be overridden.
+//
+// These helpers are exported so `src/core/gitDiff.ts` (`/diff`) shares exactly the same
+// neutralisation as the checkpoint captures.
 
-/** One git configuration entry: a key and a value, kept apart (see {@link gitNeutralConfig}). */
-interface GitConfigEntry {
+/** Environment variables that would point `git` at a different repository, index or driver. */
+export const GIT_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_EXTERNAL_DIFF',
+] as const
+
+/** Environment variable prefixes that inject git configuration (`GIT_CONFIG_PARAMETERS`, …). */
+export const GIT_ENV_PREFIXES = ['GIT_CONFIG'] as const
+
+/** One git configuration entry: a key and a value, kept apart (see {@link neutralConfigEntries}). */
+export interface GitConfigEntry {
   key: string
   value: string
 }
 
+/** Config entries every neutralised git call carries, whatever the repository config says. */
+export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
+  { key: 'core.fsmonitor', value: 'false' },
+  { key: 'diff.external', value: '' },
+  { key: 'core.pager', value: 'cat' },
+]
+
+/** Cap on the config listing output: a pathologically large config is still read in part. */
+const GIT_CONFIG_LIST_MAX_BYTES = 4 * 1024 * 1024
+
+export interface CleanGitEnvOptions {
+  /** The environment to start from (default `process.env`). */
+  env?: NodeJS.ProcessEnv
+  /** Point git at a temporary index file (`GIT_INDEX_FILE`). */
+  indexPath?: string
+  /** Set `GIT_TERMINAL_PROMPT=0` so git can never wait on a prompt (default true). */
+  terminalPrompt?: boolean
+}
+
 /**
- * Config that stops repository configuration from running a command.
- *
- * `git add -A` and `git checkout-index` honour `.gitattributes` filters, and
- * `core.fsmonitor` runs a hook on worktree operations — so a repository whose
- * `.git/config` (or `.gitattributes`) the agent can write would run its own
- * command on every snapshot and restore, with no approval prompt. Every git call
- * here sets `core.fsmonitor=false` and nulls every configured `filter.<driver>`
- * (`clean`, `smudge`, `process`, `required=false`).
- *
- * The entries are returned as key/value pairs, not as `-c` arguments: git parses
- * `-c` as `key=value` at the **first** `=`, so a driver whose name contains one
- * (`[filter "a=b"]`) written as `-c filter.a=b.clean=` is read as the key
- * `filter.a` with the value `b.clean=` — the override would silently not apply
- * and the driver would run after all. `GIT_CONFIG_COUNT` +
- * `GIT_CONFIG_KEY_<n>` + `GIT_CONFIG_VALUE_<n>` take the key and the value
- * separately and reach the same command scope (audit S11).
+ * A clean environment for a background `git` call: no inherited repository pointers
+ * (`GIT_DIR`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, …), no injected command-scope config
+ * (`GIT_CONFIG*`), no inherited external diff driver (`GIT_EXTERNAL_DIFF`), no lazy
+ * promisor fetch (`GIT_NO_LAZY_FETCH=1`: a partial clone must not fetch a missing object
+ * from its remote during a restore, running that remote's `uploadpack`) and no terminal
+ * prompt (`GIT_TERMINAL_PROMPT=0`).
  */
-async function gitNeutralConfig(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<GitConfigEntry[]> {
-  const entries: GitConfigEntry[] = [{ key: 'core.fsmonitor', value: 'false' }]
-  // `--get-regexp` exits 1 when nothing matches, which is the common case.
-  const listed = await rawGitChecked(['config', '--get-regexp', '--name-only', '^filter\\.'], cwd, env, signal === undefined ? {} : { signal })
-  if (!listed.ok) return entries
-  const drivers = new Set<string>()
-  for (const line of listed.stdout.split('\n')) {
-    const match = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(line.trim())
-    if (match?.[1] !== undefined && match[1].length > 0) drivers.add(match[1])
+export function cleanGitEnv(options: CleanGitEnvOptions = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) }
+  for (const key of GIT_ENV_KEYS) delete env[key]
+  for (const key of Object.keys(env)) {
+    if (GIT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) delete env[key]
   }
-  for (const driver of [...drivers].sort()) {
+  env.GIT_NO_LAZY_FETCH = '1'
+  if (options.terminalPrompt !== false) env.GIT_TERMINAL_PROMPT = '0'
+  if (options.indexPath !== undefined) env.GIT_INDEX_FILE = options.indexPath
+  return env
+}
+
+export interface NeutralConfigOptions {
+  /** Abort the config listing (the base entries still apply). */
+  signal?: AbortSignal
+  /** Timeout for the config listing call. */
+  timeoutMs?: number
+  /** Output cap for the config listing call. */
+  maxBuffer?: number
+}
+
+/** What one config-listing invocation produced. */
+export interface GitConfigListResult {
+  ok: boolean
+  stdout: string
+}
+
+/** The environment for the config listing itself: inherited command-scope config scrubbed. */
+function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env }
+  for (const key of Object.keys(out)) {
+    if (key.startsWith('GIT_CONFIG')) delete out[key]
+  }
+  return out
+}
+
+/**
+ * List the configured `filter.<driver>.*` and `diff.<driver>.*` keys of the repository
+ * containing `cwd`. `git config --get-regexp` exits 1 when nothing matches, which is the
+ * common case; a failure, timeout or overflow yields `{ ok: false }` (on an overflow the
+ * partial stdout is still returned, so every driver named so far is neutralised).
+ */
+export function listNeutralisableConfig(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  options: NeutralConfigOptions = {},
+): Promise<GitConfigListResult> {
+  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+    ? options.timeoutMs
+    : GIT_TIMEOUT_MS
+  const maxBuffer = typeof options.maxBuffer === 'number' && options.maxBuffer > 0
+    ? options.maxBuffer
+    : GIT_CONFIG_LIST_MAX_BYTES
+  return new Promise((resolve) => {
+    try {
+      execFile('git', [
+        '-C', cwd,
+        '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
+        'config', '--get-regexp', '--name-only', '^(filter|diff)\\.',
+      ], {
+        cwd,
+        env: gitConfigListingEnv(env),
+        timeout: timeoutMs,
+        maxBuffer,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      }, (error, stdout) => {
+        const out = String(stdout ?? '')
+        if (error === null) {
+          resolve({ ok: true, stdout: out })
+          return
+        }
+        const code = (error as { code?: unknown }).code
+        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+          // The listing did not fit: neutralise every driver named in the part we got.
+          resolve({ ok: false, stdout: out })
+          return
+        }
+        resolve({ ok: false, stdout: '' })
+      })
+    } catch {
+      resolve({ ok: false, stdout: '' })
+    }
+  })
+}
+
+/**
+ * Config that stops repository configuration from running a command: the base entries
+ * (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`) plus every configured
+ * `filter.<driver>.(clean|smudge|process|required=false)` and
+ * `diff.<driver>.(textconv|command)` nulled out.
+ */
+export async function neutralConfigEntries(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  options: NeutralConfigOptions = {},
+): Promise<GitConfigEntry[]> {
+  const entries: GitConfigEntry[] = BASE_NEUTRAL_CONFIG.map(entry => ({ ...entry }))
+  const listed = await listNeutralisableConfig(cwd, env, options)
+  const filterDrivers = new Set<string>()
+  const diffDrivers = new Set<string>()
+  for (const line of listed.stdout.split('\n')) {
+    const key = line.trim()
+    if (key.length === 0) continue
+    const filter = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(key)
+    if (filter?.[1] !== undefined && filter[1].length > 0) {
+      filterDrivers.add(filter[1])
+      continue
+    }
+    const diff = /^diff\.(.+)\.(textconv|command)$/.exec(key)
+    if (diff?.[1] !== undefined && diff[1].length > 0) diffDrivers.add(diff[1])
+  }
+  for (const driver of [...filterDrivers].sort()) {
     entries.push(
       { key: `filter.${driver}.clean`, value: '' },
       { key: `filter.${driver}.smudge`, value: '' },
@@ -562,15 +691,21 @@ async function gitNeutralConfig(cwd: string, env: NodeJS.ProcessEnv, signal?: Ab
       { key: `filter.${driver}.required`, value: 'false' },
     )
   }
+  for (const driver of [...diffDrivers].sort()) {
+    entries.push(
+      { key: `diff.${driver}.textconv`, value: '' },
+      { key: `diff.${driver}.command`, value: '' },
+    )
+  }
   return entries
 }
 
 /**
  * The environment for a neutralised git call: any inherited command-scope config
- * (`GIT_CONFIG_PARAMETERS`, …) is scrubbed and the neutralising entries are set in
- * its place through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`.
+ * (`GIT_CONFIG_PARAMETERS`, …) is scrubbed and the neutralising entries are set in its
+ * place through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`.
  */
-function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitConfigEntry[]): NodeJS.ProcessEnv {
+export function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitConfigEntry[]): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env }
   for (const key of Object.keys(out)) {
     if (key.startsWith('GIT_CONFIG')) delete out[key]
@@ -583,9 +718,13 @@ function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitConfigEn
   return out
 }
 
-/** The environment a neutralised git call runs with (see {@link gitNeutralConfig}). */
-async function neutralEnv(cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<NodeJS.ProcessEnv> {
-  return withNeutralConfig(env, await gitNeutralConfig(cwd, env, signal))
+/** The environment a neutralised git call runs with (see {@link neutralConfigEntries}). */
+export async function neutralGitEnv(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  options: NeutralConfigOptions = {},
+): Promise<NodeJS.ProcessEnv> {
+  return withNeutralConfig(env, await neutralConfigEntries(cwd, env, options))
 }
 
 /** Options a git call can carry beyond its arguments. */
@@ -596,14 +735,19 @@ interface GitRunOptions {
   signal?: AbortSignal
 }
 
-/** Run a git command in the neutralised environment ({@link gitNeutralConfig}). */
+/** Run a git command in the neutralised environment ({@link neutralGitEnv}). */
 async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
-  return await rawGitChecked(args, cwd, await neutralEnv(cwd, env, options.signal), options)
+  const neutral = await neutralGitEnv(cwd, env, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
+  return await rawGitChecked(args, cwd, neutral, options)
 }
 
 /** Run a git command with stdin in the neutralised environment. */
 async function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string, signal?: AbortSignal): Promise<GitRunCode> {
-  return await runGitWithInput(args, cwd, await neutralEnv(cwd, env, signal), input, signal)
+  const neutral = await neutralGitEnv(cwd, env, { timeoutMs: GIT_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) })
+  return await runGitWithInput(args, cwd, neutral, input, signal)
 }
 
 /** Stdout of a neutralised git command (trimmed), or `undefined` when it failed. */
@@ -619,7 +763,7 @@ async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv, si
  */
 export async function isGitWorkTree(cwd: string, signal?: AbortSignal): Promise<boolean> {
   if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const inside = await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, gitEnv(undefined), signal)
+  const inside = await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, cleanGitEnv(), signal)
   return inside === 'true'
 }
 
@@ -666,7 +810,7 @@ const NOT_A_REPO_MESSAGES = [
  */
 export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Promise<GitRepoInspection> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { kind: 'not-repo' }
-  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, gitEnv(undefined), signal === undefined ? {} : { signal })
+  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, cleanGitEnv(), signal === undefined ? {} : { signal })
   if (result.aborted === true || isAborted(signal)) return { kind: 'aborted' }
   if (result.ok) {
     const root = result.stdout.trim()
@@ -807,7 +951,7 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
   // as deleted in the snapshot (audit B22). Read the set from the repository's real index
   // before the temporary one is seeded over.
   const skipped = await gitSkipWorktreePaths(root, signal)
-  const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, gitEnv(undefined), signal)
+  const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, cleanGitEnv(), signal)
   const repoIndex = gitPath === undefined ? undefined : resolve(root, gitPath.trim())
   if (repoIndex !== undefined && existsSync(repoIndex)) {
     try {
@@ -855,7 +999,7 @@ async function clearStatCache(root: string, env: NodeJS.ProcessEnv, signal?: Abo
  * (a cut line is dropped rather than stored half-written).
  */
 async function readInfoExclude(root: string, signal?: AbortSignal): Promise<string | undefined> {
-  const gitPath = await gitStdout(['rev-parse', '--git-path', 'info/exclude'], root, gitEnv(undefined), signal)
+  const gitPath = await gitStdout(['rev-parse', '--git-path', 'info/exclude'], root, cleanGitEnv(), signal)
   if (gitPath === undefined || gitPath.length === 0) return undefined
   const file = resolve(root, gitPath)
   let bytes: Buffer
@@ -914,7 +1058,7 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
   }
   try {
     const indexPath = join(dir, 'index')
-    const env = gitEnv(indexPath)
+    const env = cleanGitEnv({ indexPath })
     await seedTemporaryIndex(root, indexPath, env, signal)
     if (isAborted(signal)) return abortedSnapshot()
     const added = await gitChecked(['add', '-A'], root, env, signal === undefined ? {} : { signal })
@@ -1837,7 +1981,7 @@ export async function gitTreePathsResult(cwd: string, tree: string, options: Git
   if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
   const root = (await gitRepoRoot(cwd)) ?? cwd
   const maxBytes = options.maxBuffer ?? GIT_LISTING_MAX_BYTES
-  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, gitEnv(undefined), { maxBuffer: maxBytes })
+  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
   if (result.ok) return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
   if (result.overflow === true) {
     return {
@@ -1886,7 +2030,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
   const formatted = await gitChecked(
     ['ls-tree', '-r', '-z', '--full-tree', '--format=%(objectmode)%x09%(path)', tree],
     root,
-    gitEnv(undefined),
+    cleanGitEnv(),
     { maxBuffer: maxBytes },
   )
   if (formatted.ok) {
@@ -1905,7 +2049,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
     return { ok: true, paths, gitlinks }
   }
   if (formatted.overflow === true) return overflow()
-  const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, gitEnv(undefined), { maxBuffer: maxBytes })
+  const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
   if (!plain.ok) {
     if (plain.overflow === true) return overflow()
     return { ok: false, error: `git ls-tree could not list tree ${tree}: ${gitDetail(plain.stderr, 'failed')}` }
@@ -1936,7 +2080,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
  * (audit B22). Returns `[]` when git cannot answer.
  */
 async function gitSkipWorktreePaths(root: string, signal?: AbortSignal): Promise<string[]> {
-  const result = await gitChecked(['ls-files', '-v', '-z'], root, gitEnv(undefined), signal === undefined ? {} : { signal })
+  const result = await gitChecked(['ls-files', '-v', '-z'], root, cleanGitEnv(), signal === undefined ? {} : { signal })
   if (!result.ok) return []
   const out: string[] = []
   for (const entry of result.stdout.split('\0')) {
@@ -2054,7 +2198,7 @@ interface CheckIgnoredResult {
  */
 async function checkIgnoredRun(root: string, relPaths: readonly string[], excludesFile?: string): Promise<CheckIgnoredResult> {
   if (relPaths.length === 0) return { ok: true, ignored: new Set<string>() }
-  const env = gitEnv(undefined)
+  const env = cleanGitEnv()
   const args = excludesFile === undefined
     ? ['check-ignore', '--no-index', '-z', '--stdin']
     : ['-c', `core.excludesFile=${excludesFile}`, 'check-ignore', '--no-index', '-z', '--stdin']
@@ -2349,7 +2493,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     // Say which failure it was: a listing that outgrew its cap is not a missing
     // tree, and reporting it as one sends the user hunting for an object that is
     // right there. Only a `cat-file` miss justifies "not in this repository".
-    const known = await gitChecked(['cat-file', '-t', tree], root, gitEnv(undefined))
+    const known = await gitChecked(['cat-file', '-t', tree], root, cleanGitEnv())
     if (!known.ok) return fail(`git tree ${tree} is not in this repository`)
     return fail(listed.error)
   }
@@ -2386,7 +2530,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     return fail(error instanceof Error ? error.message : String(error))
   }
   try {
-    const env = gitEnv(join(dir, 'index'))
+    const env = cleanGitEnv({ indexPath: join(dir, 'index') })
     const read = await gitChecked(['read-tree', tree], root, env)
     if (!read.ok) return fail(`git read-tree ${tree}: ${gitDetail(read.stderr, 'failed')}`)
     // The fresh index has no skip-worktree bits: put them back for the target's

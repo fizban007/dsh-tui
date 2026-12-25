@@ -23,6 +23,14 @@ describe('input history', () => {
     expect(historyPath('flare', env)).toContain('history-flare.jsonl')
   })
 
+  it('falls back to ~/.local/state when XDG_STATE_HOME is empty or relative', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-history-'))
+    for (const xdg of ['', 'relative/state']) {
+      expect(historyPath('flare', { HOME: home, XDG_STATE_HOME: xdg } as NodeJS.ProcessEnv))
+        .toBe(join(home, '.local', 'state', 'dsh-tui', 'history-flare.jsonl'))
+    }
+  })
+
   it('creates a private directory and file under umask 022', () => {
     process.umask(0o022)
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-history-'))

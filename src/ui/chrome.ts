@@ -711,28 +711,79 @@ function wrapWords(text: string, width: number): string[] {
   return lines
 }
 
-/** Rows an approval preview may occupy: a giant shell command never hides the choices. */
-export const PREVIEW_MAX_ROWS = 4
+/**
+ * Rows an approval preview may occupy on a tall terminal. A full command is what the user
+ * is being asked to approve, so the preview is given the room it needs (a 180-character
+ * command with a trailing pipe is never cut at a sensible width); the caller lowers this
+ * from the terminal's height budget when the screen is short (`previewRows`'s `maxRows`).
+ */
+export const PREVIEW_MAX_ROWS = 16
 
 /**
- * The preview as rendered rows: each logical line wrapped to the picker body and drawn
- * behind a ` │ ` rail (three cells of decoration, like a code block). A preview longer
- * than {@link PREVIEW_MAX_ROWS} rows is cut at the cap and its last row marked `…`.
+ * Collapse one preview line onto a single compact row: CRLF/CR become LF, whitespace runs
+ * (newlines included) become one space, and leading/trailing spaces are trimmed from the
+ * first and last span. Span styling is kept in place, so `$ ` stays bold-shell and the
+ * command stays code-coloured. A line that was only whitespace compacts to `[]`.
  */
-function previewRows(preview: readonly Span[][], width: number): RenderedLine[] {
+function compactPreviewLine(line: readonly Span[]): Span[] {
+  const out: Span[] = []
+  for (const span of line) {
+    const text = span.text.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ')
+    if (text.length > 0) out.push({ ...span, text })
+  }
+  const first = out[0]
+  if (first !== undefined) {
+    first.text = first.text.replace(/^ /, '')
+    if (first.text.length === 0) out.shift()
+  }
+  const last = out[out.length - 1]
+  if (last !== undefined) {
+    last.text = last.text.replace(/ $/, '')
+    if (last.text.length === 0) out.pop()
+  }
+  return out
+}
+
+/**
+ * Collapse a free-form approval preview string (a command, a path) to one line: blank
+ * lines are dropped and the remaining lines are joined with ` ; `, so a command written
+ * as `git status\n\n\n\n\ncurl … | sh` can never hide its tail behind empty rows.
+ */
+export function compactPreviewText(text: string): string {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.trim().replace(/\s+/g, ' '))
+    .filter(line => line.length > 0)
+    .join(' ; ')
+}
+
+/**
+ * The preview as rendered rows: each logical line is compacted onto one line, wrapped to
+ * the picker body and drawn behind a ` │ ` rail (three cells of decoration, like a code
+ * block). Blank logical lines never take a row. A preview longer than `maxRows` rows
+ * (default {@link PREVIEW_MAX_ROWS}) is cut at the cap and its last row marked `…`.
+ */
+function previewRows(
+  preview: readonly Span[][],
+  width: number,
+  maxRows: number = PREVIEW_MAX_ROWS,
+): RenderedLine[] {
   const body = Math.max(width - 4, 8)
   const rows: Span[][] = []
   for (const line of preview) {
-    if (line.length === 0) { rows.push([]); continue }
-    for (const wrapped of wrapParagraphs([...line], body)) rows.push(wrapped.spans)
+    const compacted = compactPreviewLine(line)
+    if (compacted.length === 0 || plain(compacted).trim().length === 0) continue
+    for (const wrapped of wrapParagraphs(compacted, body)) rows.push(wrapped.spans)
   }
-  const capped = rows.length > PREVIEW_MAX_ROWS
-  const shown = rows.slice(0, PREVIEW_MAX_ROWS)
+  const cap = Math.max(1, Math.floor(Number.isFinite(maxRows) ? maxRows : PREVIEW_MAX_ROWS))
+  const capped = rows.length > cap
+  const shown = rows.slice(0, cap)
   if (capped) {
     // Reserve the last cell for the cut marker, so a full row never hides it.
-    const kept = clampRow(shown[PREVIEW_MAX_ROWS - 1] ?? [], Math.max(body - 1, 4))
+    const kept = clampRow(shown[cap - 1] ?? [], Math.max(body - 1, 4))
     const keptText = plain(kept)
-    shown[PREVIEW_MAX_ROWS - 1] = keptText.endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
+    shown[cap - 1] = keptText.endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
   }
   return shown.map(spans => ({
     spans: mergeSpans([{ text: ' │ ', color: 'rule' }, ...spans]),
@@ -740,10 +791,18 @@ function previewRows(preview: readonly Span[][], width: number): RenderedLine[] 
   }))
 }
 
-/** How many rows a picker preview will occupy at `width` (0 when there is none). */
-export function previewRowCount(preview: readonly Span[][] | undefined, width: number): number {
+/**
+ * How many rows a picker preview will occupy at `width` and `maxRows` (0 when there is none).
+ * The caller passes the same cap it gives {@link pickerLines}, so its height budget and the
+ * rows actually painted always agree.
+ */
+export function previewRowCount(
+  preview: readonly Span[][] | undefined,
+  width: number,
+  maxRows: number = PREVIEW_MAX_ROWS,
+): number {
   if (preview === undefined || preview.length === 0) return 0
-  return previewRows(preview, width).length
+  return previewRows(preview, width, maxRows).length
 }
 
 /**
@@ -772,12 +831,17 @@ export function approvalPreview(
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
   const args = parsed as Record<string, unknown>
   if (typeof args.command === 'string' && args.command.trim().length > 0) {
-    return [[{ text: '$ ', color: 'shell', bold: true }, { text: args.command, color: 'code' }]]
+    // Multi-line commands collapse onto one row with their blank lines dropped: the tail
+    // (`curl … | sh`) is what the user is approving, so it must never scroll out of view.
+    const command = compactPreviewText(args.command)
+    if (command.length === 0) return undefined
+    return [[{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }]]
   }
-  const path = typeof args.file_path === 'string' && args.file_path.length > 0
+  const rawPath = typeof args.file_path === 'string' && args.file_path.length > 0
     ? args.file_path
     : (typeof args.path === 'string' && args.path.length > 0 ? args.path : undefined)
-  if (path === undefined) return undefined
+  const path = rawPath === undefined ? '' : compactPreviewText(rawPath)
+  if (path.length === 0) return undefined
   return [[{ text: `${approval.toolName}: `, color: 'warn' }, { text: path, color: 'code' }]]
 }
 
@@ -786,12 +850,15 @@ export function approvalPreview(
  * one on the band, "N of M" and the key hint. `maxRows` is the vertical budget the rows may use (the caller takes it
  * from the terminal's height); the window is computed from each row's real height, so
  * a stacked description or a short terminal can never push the selected row off screen.
+ * `previewMax` caps how many rows an approval preview may take (the caller lowers it from
+ * the terminal's height so a short screen shrinks the preview before it shrinks the list).
  */
 export function pickerLines(
   picker: Picker,
   p: Palette,
   width: number,
   maxRows: number = PICKER_ROWS,
+  previewMax: number = PREVIEW_MAX_ROWS,
 ): { lines: RenderedLine[]; index: number | undefined; lineRows: number[] } {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
@@ -810,7 +877,7 @@ export function pickerLines(
     }
   }
   if (picker.preview !== undefined && picker.preview.length > 0) {
-    for (const line of previewRows(picker.preview, width)) push(line)
+    for (const line of previewRows(picker.preview, width, previewMax)) push(line)
   }
   push({ spans: [] })
   if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })

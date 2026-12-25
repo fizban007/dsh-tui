@@ -11,6 +11,7 @@ import {
   CHECKPOINT_STORE_VERSION,
   checkpointMetaPath,
   checkpointMissReason,
+  checkpointsDir,
   checkpointsPath,
   GIT_LISTING_MAX_BYTES,
   gitDetail,
@@ -1737,4 +1738,16 @@ describe('repository-local excludes (audit S10)', () => {
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
     expect(readFileSync(join(repo, 'local-only.txt'), 'utf8')).toBe('keep me\n')
   }, 30_000)
+})
+
+describe('checkpoint state directory (XDG_STATE_HOME validation)', () => {
+  it('ignores an empty or relative XDG_STATE_HOME and falls back to ~/.local/state', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoints-'))
+    expect(checkpointsDir({ HOME: home, XDG_STATE_HOME: '/var/state' } as NodeJS.ProcessEnv))
+      .toBe(join('/var/state', 'dsh-tui', 'checkpoints'))
+    for (const xdg of ['', '   ', 'relative/state']) {
+      expect(checkpointsDir({ HOME: home, XDG_STATE_HOME: xdg } as NodeJS.ProcessEnv))
+        .toBe(join(home, '.local', 'state', 'dsh-tui', 'checkpoints'))
+    }
+  })
 })

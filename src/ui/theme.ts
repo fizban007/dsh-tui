@@ -57,6 +57,47 @@ export interface RgbColor { r: number; g: number; b: number }
 
 /** OSC 11 query: "what is your background colour?". */
 const OSC11_QUERY = '\x1b]11;?\x07'
+/**
+ * DA1 ("what are you?") sentinel sent right after the OSC 11 query. A terminal that
+ * ignores OSC 11 still answers DA1 (`\x1b[?...c`), so the probe can stop the moment that
+ * reply shows up instead of waiting out the whole timeout — and nothing is left pending
+ * that could arrive late and leak into the composer.
+ */
+const DA1_QUERY = '\x1b[c'
+/** A complete OSC 11 colour reply (BEL- or ST-terminated). */
+const OSC11_REPLY_SOURCE = '\\x1b\\]11;rgb:[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}(?:\\x07|\\x1b\\\\)'
+/** A complete DA1 reply (`\x1b[?...c`). */
+const DA1_REPLY_SOURCE = '\\x1b\\[\\?[0-9;]*c'
+const DA1_REPLY = new RegExp(DA1_REPLY_SOURCE)
+/** Either reply, for stripping the terminal's own bytes out of the probe's buffer. */
+const TERMINAL_REPLY = new RegExp(`${OSC11_REPLY_SOURCE}|${DA1_REPLY_SOURCE}`, 'g')
+/**
+ * A trailing, still-incomplete reply: never unshift half an escape sequence back into
+ * stdin. A lone ESC is left alone — it may be a real Esc keystroke.
+ */
+const PARTIAL_REPLY_TAIL = /\x1b(?:\]11(?:;[^\x07\x1b]*)?|\[[?0-9;]+)$/
+
+/** Signals that can land while the probe owns the terminal in raw mode. */
+const PROBE_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
+
+/** Where the probe listens for and re-raises fatal signals (injectable for tests). */
+export interface ProbeSignalTarget {
+  on(signal: NodeJS.Signals, listener: () => void): void
+  off(signal: NodeJS.Signals, listener: () => void): void
+  /** After restoring the terminal: re-raise the signal so the process still dies by it. */
+  raise(signal: NodeJS.Signals): void
+}
+
+const PROCESS_SIGNAL_TARGET: ProbeSignalTarget = {
+  on: (signal, listener) => { process.on(signal, listener) },
+  off: (signal, listener) => { process.off(signal, listener) },
+  raise: (signal) => { process.kill(process.pid, signal) },
+}
+
+/** The buffered stdin bytes without the terminal's replies (or a half-received one). */
+function stripTerminalReplies(buffer: string): string {
+  return buffer.replace(TERMINAL_REPLY, '').replace(PARTIAL_REPLY_TAIL, '')
+}
 
 /**
  * Parse a terminal's OSC 11 reply (`\x1b]11;rgb:<r>/<g>/<b>` terminated by BEL or ST).
@@ -84,14 +125,20 @@ export interface ProbeThemeOptions {
   stdout?: NodeJS.WriteStream
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
+  /** Signal hooks to use instead of the process's own (tests inject a fake). */
+  signalTarget?: ProbeSignalTarget
 }
 
 /**
- * Ask the terminal for its background colour via OSC 11 and map the reply to a
- * theme. Bounded by `timeoutMs` (default 400 ms) and silent on every failure:
- * a non-TTY, a dumb terminal, a terminal that never answers, or a raw-mode error
- * all yield `undefined` so the caller falls back to `COLORFGBG`, then `dark`.
- * Raw mode is always restored, so this must run before Ink takes over stdin.
+ * Ask the terminal for its background colour via OSC 11 (with a DA1 sentinel behind it)
+ * and map the reply to a theme. Bounded by `timeoutMs` (default 400 ms) and silent on
+ * every failure: a non-TTY, a dumb terminal, a terminal that never answers, or a raw-mode
+ * error all yield `undefined` so the caller falls back to `COLORFGBG`, then `dark`.
+ *
+ * Raw mode is always restored — on a reply, on a DA1-only answer, on the timeout, and
+ * from temporary SIGINT/SIGTERM/SIGHUP handlers should a signal land mid-probe — so this
+ * must run before Ink takes over stdin. Keys typed while the probe was waiting are put
+ * back with `stdin.unshift`, never swallowed.
  */
 export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeName | undefined> {
   const stdin = opts.stdin ?? process.stdin
@@ -101,20 +148,64 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
   if (env.TERM === 'dumb') return Promise.resolve(undefined)
   if (stdin?.isTTY !== true || stdout?.isTTY !== true) return Promise.resolve(undefined)
   if (typeof stdin.setRawMode !== 'function') return Promise.resolve(undefined)
+  const signalTarget = opts.signalTarget ?? PROCESS_SIGNAL_TARGET
   return new Promise<ThemeName | undefined>((resolve) => {
     let settled = false
     let wasRaw = false
     let wasFlowing = false
     let buffer = ''
     let timer: ReturnType<typeof setTimeout> | undefined
+    const signalHandlers: Array<[NodeJS.Signals, () => void]> = []
+
+    const restoreTerminal = (): void => {
+      // Stop owning stdin before handing anything back: a paused stream keeps unshifted
+      // bytes for the next reader instead of emitting them to nobody.
+      try {
+        if (!wasFlowing) stdin.pause()
+      } catch { /* pause is best effort */ }
+      try {
+        if (!wasRaw) stdin.setRawMode(false)
+      } catch { /* restore is best effort; never throw from a probe */ }
+    }
+
+    const detachSignals = (): void => {
+      for (const [signal, handler] of signalHandlers.splice(0)) {
+        try {
+          signalTarget.off(signal, handler)
+        } catch { /* listener removal is best effort */ }
+      }
+    }
+
+    const onSignal = (signal: NodeJS.Signals): void => {
+      // A signal arrived while the probe held the terminal in raw mode: give the terminal
+      // back first, then re-raise so the process still exits by that signal.
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      try {
+        stdin.off('data', onData)
+      } catch { /* listener removal is best effort */ }
+      detachSignals()
+      restoreTerminal()
+      try {
+        signalTarget.raise(signal)
+      } catch { /* nothing more to do if the re-raise fails */ }
+    }
+
     const onData = (chunk: string | Buffer): void => {
       buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
       // A reply arrives in one or two chunks; cap the buffer so a chatty terminal
       // cannot grow it without bound while we wait for the terminator.
       if (buffer.length > 8192) buffer = buffer.slice(-8192)
       const rgb = parseOsc11Color(buffer)
-      if (rgb !== undefined) settle(isLightRgb(rgb) ? 'light' : 'dark')
+      if (rgb !== undefined) {
+        settle(isLightRgb(rgb) ? 'light' : 'dark')
+        return
+      }
+      // A terminal that ignored OSC 11 still answers the DA1 sentinel: nothing more is
+      // coming, so stop waiting the full timeout.
+      if (DA1_REPLY.test(buffer)) settle(undefined)
     }
+
     const settle = (theme: ThemeName | undefined): void => {
       if (settled) return
       settled = true
@@ -123,21 +214,33 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
       try {
         stdin.off('data', onData)
       } catch { /* listener removal is best effort */ }
-      try {
-        if (!wasRaw) stdin.setRawMode(false)
-      } catch { /* restore is best effort; never throw from a probe */ }
-      try {
-        if (!wasFlowing) stdin.pause()
-      } catch { /* pause is best effort */ }
+      detachSignals()
+      restoreTerminal()
+      // Whatever the user typed during the probe (a Ctrl+C included) belongs to the TUI,
+      // not to the bit bucket: put it back after stripping the terminal's own replies.
+      const leftover = stripTerminalReplies(buffer)
+      if (leftover.length > 0 && typeof stdin.unshift === 'function') {
+        try {
+          stdin.unshift(Buffer.from(leftover, 'utf8'))
+        } catch { /* unshift is best effort; never throw from a probe */ }
+      }
       resolve(theme)
     }
+
     try {
       wasRaw = (stdin as { isRaw?: boolean }).isRaw === true
       wasFlowing = stdin.readableFlowing === true
       if (!wasRaw) stdin.setRawMode(true)
       stdin.on('data', onData)
+      for (const signal of PROBE_SIGNALS) {
+        const handler = (): void => { onSignal(signal) }
+        try {
+          signalTarget.on(signal, handler)
+          signalHandlers.push([signal, handler])
+        } catch { /* a platform without this signal just skips it */ }
+      }
       timer = setTimeout(() => settle(undefined), Math.max(0, timeoutMs))
-      stdout.write(OSC11_QUERY)
+      stdout.write(OSC11_QUERY + DA1_QUERY)
     } catch {
       settle(undefined)
     }

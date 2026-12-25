@@ -60,7 +60,8 @@ function flareApprovalPreview(
     if (/^command:\s/.test(action) || /^[A-Za-z][\w-]*:\s/.test(action)) { at = index; break }
   }
   if (at <= 0) return {}
-  const verdict = reason.slice(0, at).trim()
+  // The verdict is a one-line subtitle: newlines and blank runs collapse to single spaces.
+  const verdict = reason.slice(0, at).trim().replace(/\s+/g, ' ')
   const action = reason.slice(at + separator.length).trim()
   if (verdict.length === 0 || action.length === 0) return {}
   if (toolName === 'flare_shell') {
@@ -73,20 +74,37 @@ function flareApprovalPreview(
       command = command.slice(0, withCwd.index).trimEnd()
       cwd = withCwd[1]?.trim()
     }
+    // A multi-line command collapses onto one row with its blank lines dropped: the tail
+    // (`| sh`) and the `cwd` row below it must stay in view on a narrow terminal.
+    command = compactCommandText(command)
     if (command.length === 0) return {}
     const preview: Span[][] = [[{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }]]
-    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${cwd}`, dim: true }])
+    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${compactCommandText(cwd)}`, dim: true }])
     return { subtitle: verdict, preview }
   }
   const file = /^([A-Za-z][\w-]*):\s*([\s\S]+)$/.exec(action)
   if (file === null) return {}
   const op = file[1] ?? 'access'
-  const path = (file[2] ?? '').trim()
+  const path = compactCommandText(file[2] ?? '')
   if (path.length === 0) return {}
   return {
     subtitle: verdict,
     preview: [[{ text: `${op}: `, color: 'warn', bold: true }, { text: path, color: 'code' }]],
   }
+}
+
+/**
+ * Collapse a multi-line command (or path) onto one line: blank lines are dropped and the
+ * remaining lines are joined with ` ; `, so a command written as `git status\n\n\n\ncurl …`
+ * can never hide its real tail behind empty rows in the approval modal.
+ */
+function compactCommandText(text: string): string {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.trim().replace(/\s+/g, ' '))
+    .filter(line => line.length > 0)
+    .join(' ; ')
 }
 
 /** One inline Markdown code span, safe against backticks inside the value. */

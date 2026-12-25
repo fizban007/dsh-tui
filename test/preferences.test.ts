@@ -28,6 +28,14 @@ describe('preferences file', () => {
     expect(preferencesPath({ HOME: home } as NodeJS.ProcessEnv)).toBe(join(home, '.local', 'state', 'dsh-tui', 'preferences.json'))
   })
 
+  it('ignores an empty or relative XDG_STATE_HOME and falls back to ~/.local/state', () => {
+    const { home } = fakeEnv()
+    for (const xdg of ['', '   ', 'relative/state']) {
+      expect(preferencesPath({ HOME: home, XDG_STATE_HOME: xdg } as NodeJS.ProcessEnv))
+        .toBe(join(home, '.local', 'state', 'dsh-tui', 'preferences.json'))
+    }
+  })
+
   it('reads a missing file as empty preferences and never as corrupt', () => {
     const { env } = fakeEnv()
     expect(loadPreferences(env)).toEqual({ prefs: {} })

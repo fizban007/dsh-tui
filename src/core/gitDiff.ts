@@ -3,17 +3,22 @@
  * branch, staged and unstaged unified diffs, and the untracked files — everything the
  * `/diff` overlay shows.
  *
- * The module is defensive in three directions. Every `git` call runs with flags and an
- * environment that stop repository configuration from executing anything in the
- * background (`--no-ext-diff`, `-c diff.external=`, no inherited `GIT_EXTERNAL_DIFF`, no
- * lazy fetches, no terminal prompts). Output is bounded: each diff stream is capped at
- * 512 KiB and the command time at 10 seconds, so a huge or wedged repository cannot
- * freeze the TUI. And nothing throws: a missing `git`, a directory that is not a
- * repository, or a failing command all come back as a `WorkingTreeDiff` result.
+ * The module is defensive in three directions. Every `git` call runs through the shared
+ * neutraliser (`src/state/checkpoints.ts`): the environment drops inherited repository
+ * pointers, `GIT_CONFIG*` and `GIT_EXTERNAL_DIFF` and sets `GIT_NO_LAZY_FETCH=1` /
+ * `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor`, `diff.external`, `core.pager`, every
+ * configured `filter.<driver>.*` and `diff.<driver>.(textconv|command)` are nulled — and
+ * the diff calls add `--no-ext-diff` and `--no-textconv` on top, so a repository the
+ * agent can write cannot run a command through `.git/config` or `.gitattributes`.
+ * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
+ * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
+ * missing `git`, a directory that is not a repository, or a failing command all come
+ * back as a `WorkingTreeDiff` result.
  *
  * Zero UI or profile imports — this is a plain node module.
  */
 import { execFile } from 'node:child_process'
+import { cleanGitEnv, neutralGitEnv } from '../state/checkpoints.js'
 
 /** Cap on one unified-diff stream (512 KiB), so a giant change cannot flood memory. */
 export const GIT_DIFF_MAX_BYTES = 512 * 1024
@@ -205,21 +210,12 @@ interface GitRun {
   overflow?: boolean
 }
 
-/** A clean environment: no inherited external diff driver, no lazy fetch, no prompts. */
-function gitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  delete env.GIT_EXTERNAL_DIFF
-  env.GIT_NO_LAZY_FETCH = '1'
-  env.GIT_TERMINAL_PROMPT = '0'
-  return env
-}
-
-function runGit(cwd: string, args: string[], maxBytes: number): Promise<GitRun> {
+function runGit(cwd: string, args: string[], maxBytes: number, env: NodeJS.ProcessEnv): Promise<GitRun> {
   return new Promise((resolve) => {
     try {
       execFile('git', ['-C', cwd, ...SAFE_GIT_FLAGS, ...args], {
         cwd,
-        env: gitEnv(),
+        env,
         timeout: GIT_TIMEOUT_MS,
         maxBuffer: maxBytes,
       }, (error, stdout, stderr) => {
@@ -249,13 +245,13 @@ function runGit(cwd: string, args: string[], maxBytes: number): Promise<GitRun> 
 }
 
 /** The current branch: its name, else the detached short SHA, else `(unborn)`. */
-async function readBranch(repoRoot: string): Promise<string> {
-  const name = await runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], GIT_SMALL_MAX_BYTES)
+async function readBranch(repoRoot: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const name = await runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], GIT_SMALL_MAX_BYTES, env)
   const trimmed = name.ok ? name.stdout.trim() : ''
   // A detached HEAD answers literally `HEAD`, and an unborn branch fails outright:
   // neither names a branch, so fall through to the commit-sha answer.
   if (trimmed.length > 0 && trimmed !== 'HEAD') return trimmed
-  const sha = await runGit(repoRoot, ['rev-parse', '--short', 'HEAD'], GIT_SMALL_MAX_BYTES)
+  const sha = await runGit(repoRoot, ['rev-parse', '--short', 'HEAD'], GIT_SMALL_MAX_BYTES, env)
   const short = sha.ok ? sha.stdout.trim() : ''
   return short.length > 0 ? short : '(unborn)'
 }
@@ -272,7 +268,12 @@ function firstLine(text: string): string {
  * `{ ok: false, notRepo: true }`.
  */
 export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff> {
-  const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES)
+  // One neutralised environment for the whole read: inherited repository pointers and
+  // command-scope config are scrubbed, and every `filter.<driver>.*` plus
+  // `diff.<driver>.(textconv|command)` this repository configures is nulled through
+  // `GIT_CONFIG_COUNT` (so `.gitattributes` drivers can never run during the diff).
+  const env = await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS })
+  const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES, env)
   if (!root.ok) {
     if (/not a git repository/i.test(root.stderr)) {
       return { ok: false, notRepo: true, error: 'Not a git repository' }
@@ -285,13 +286,16 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
     return { ok: false, notRepo: true, error: 'Not a git repository' }
   }
 
-  const branch = await readBranch(repoRoot)
+  const branch = await readBranch(repoRoot, env)
 
-  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES)
+  // `--no-textconv` is what actually stops a `.gitattributes` `diff=<driver>` textconv
+  // command from running for this diff; `diff.<driver>.textconv`/`.command` are nulled in
+  // the environment as well, so both the attribute and the config are covered.
+  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!staged.ok) return { ok: false, error: firstLine(staged.stderr) || 'git diff --cached failed' }
-  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES)
+  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!unstaged.ok) return { ok: false, error: firstLine(unstaged.stderr) || 'git diff failed' }
-  const others = await runGit(repoRoot, ['ls-files', '--others', '--exclude-standard'], GIT_LISTING_MAX_BYTES)
+  const others = await runGit(repoRoot, ['ls-files', '--others', '--exclude-standard'], GIT_LISTING_MAX_BYTES, env)
   if (!others.ok) return { ok: false, error: firstLine(others.stderr) || 'git ls-files failed' }
 
   const stagedDiff = staged.stdout

@@ -1,6 +1,6 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { stateDir } from './paths.js'
 
 /** Private directory mode for the history folder (owner only). */
 const DIR_MODE = 0o700
@@ -8,9 +8,8 @@ const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
 export function historyPath(targetName: string, env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), '.local', 'state')
   const safe = targetName.replace(/[^A-Za-z0-9._-]/g, '_')
-  return join(base, 'dsh-tui', `history-${safe}.jsonl`)
+  return join(stateDir(env), `history-${safe}.jsonl`)
 }
 
 /**

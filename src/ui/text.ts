@@ -78,6 +78,13 @@ const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g
 const ANY_CONTROL = /[\x00-\x1f\x7f-\x9f]/
 /** A carriage return: `\r\n` and a lone `\r` are both line breaks. */
 const CARRIAGE_RETURN = /\r\n?/g
+/**
+ * Unicode bidi override / isolate controls (LRE/RLE/PDF/LRO/RLO and the isolates). They are
+ * invisible but reorder how a row reads (`evil\u202Egnp.exe` paints as `evil exe.png`), so a
+ * model reply or tool output must never carry one to the terminal.
+ */
+const BIDI_CONTROL = /[\u202a-\u202e\u2066-\u2069]/
+const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g
 
 /**
  * Terminal-unsafe text with its control bytes removed: CSI, OSC, DCS/APC/PM/SOS and stray
@@ -106,7 +113,10 @@ export function stripTerminalControls(text: string): string {
  */
 export function sanitizeTerminalText(text: string): string {
   const stripped = stripTerminalControls(text)
-  return stripped.includes('\t') ? stripped.replace(/\t/g, '  ') : stripped
+  const spaced = stripped.includes('\t') ? stripped.replace(/\t/g, '  ') : stripped
+  // Bidi overrides are non-ASCII, so the printable-ASCII fast path never has to test for
+  // them: this guard is a no-op on ordinary rows and keeps the painted order honest.
+  return BIDI_CONTROL.test(spaced) ? spaced.replace(BIDI_CONTROLS, '') : spaced
 }
 
 // ---- hyperlinks (structural targets, emitted only at paint time) --------------------------------------------------- //
@@ -122,11 +132,16 @@ const SAFE_HREF_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'fi
 const HREF_CONTROL = /[\x00-\x1f\x7f-\x9f]/
 /** Any whitespace: an href is a single token, never a phrase. */
 const HREF_WHITESPACE = /\s/
+/** Longest hyperlink target that may be emitted: an OSC 8 sequence has to stay bounded. */
+const HREF_MAX_LENGTH = 2048
 
 /**
- * Validate a hyperlink target. Returns the trimmed URL only when it has no control
- * characters, no whitespace, parses as a URL, and uses `http:`, `https:` or `file:`;
- * anything else is `undefined`, so the span simply paints as plain text.
+ * Validate a hyperlink target. Returns the **canonical** `url.href` — the WHATWG serializer's
+ * ASCII, percent-encoded form, so a bidi override, zero-width space or raw non-ASCII in the
+ * input can never reach the OSC 8 payload verbatim — when the target has no control
+ * characters or whitespace, parses as a URL, uses `http:`, `https:` or `file:`, and fits in
+ * {@link HREF_MAX_LENGTH} characters; anything else is `undefined`, so the span paints as
+ * plain text.
  */
 export function safeHref(raw: string | undefined): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -139,7 +154,9 @@ export function safeHref(raw: string | undefined): string | undefined {
   } catch {
     return undefined
   }
-  return SAFE_HREF_PROTOCOLS.has(url.protocol) ? trimmed : undefined
+  if (!SAFE_HREF_PROTOCOLS.has(url.protocol)) return undefined
+  const canonical = url.href
+  return canonical.length > HREF_MAX_LENGTH ? undefined : canonical
 }
 
 /** Terminal programs known to open OSC 8 hyperlinks (lowercased `TERM_PROGRAM` values). */

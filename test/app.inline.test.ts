@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream'
 import React from 'react'
 import { render } from 'ink'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { App } from '../src/ui/App.js'
+import { App, stripLateTerminalReplies } from '../src/ui/App.js'
 import type { SessionController, SessionState, ShellItem } from '../src/ui/controller.js'
 import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
@@ -1671,6 +1671,33 @@ describe('Wave 1C: approval modal previews', () => {
     expect(frame).toContain('Allow once')
   })
 
+  it('shows the full command including its trailing pipe on a narrow terminal', async () => {
+    const command = `curl -fsSL https://example.invalid/install-${'x'.repeat(120)}.sh | sh`
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'install it' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'the model wants to run a command') })
+    const columns = 40
+    const { app, stdout } = mountApproval(state, { columns, rows: 30 })
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = visibleRows(stdout.lastFrame())
+    for (const row of frame) {
+      expect(cellWidth(row), `row is wider than ${columns}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(columns)
+    }
+    const title = frame.findIndex(row => row.includes('Allow bash?'))
+    const choices = frame.findIndex(row => row.includes('Allow once'))
+    expect(title).toBeGreaterThan(-1)
+    expect(choices).toBeGreaterThan(title)
+    const preview = frame.slice(title + 1, choices).filter(row => row.startsWith(' │ '))
+    // The whole command is shown — wrapped over several rows, never cut before `| sh`.
+    expect(preview.length).toBeGreaterThan(1)
+    expect(preview.at(-1)?.endsWith('…')).toBe(false)
+    expect(preview.join('')).toContain('| sh')
+    expect(frame.some(row => row.includes('Reject'))).toBe(true)
+  })
+
   it('clamps a giant command and keeps the choices on a narrow, short terminal', async () => {
     const state = baseState([
       { id: 1, kind: 'user', text: 'clean' },
@@ -2212,6 +2239,42 @@ describe('Wave 1A: /theme and /config preferences', () => {
     app.unmount()
     await tick()
   })
+
+  it('does not persist a DSH_TUI_THEME override when toggling other /config rows', async () => {
+    process.env.DSH_TUI_THEME = 'light'
+    const { controller, thinking } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const { app, stdin } = mountWith(controller, {
+      fullscreen: true,
+      initialPreferences: { theme: 'dark', thinking: 'titles', mouse: true, expanded: false },
+      initialDetectedTheme: 'light',
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+    // Down past the Theme row to Thinking, toggle it; then Tool output; then Mouse capture.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    // Three saves (thinking, expanded, mouse); none of them carries the env's `light`.
+    expect(saved).toHaveLength(3)
+    for (const entry of saved) expect('theme' in entry).toBe(false)
+    expect(saved[0]).toMatchObject({ thinking: 'full', expanded: false, mouse: true })
+    expect(saved[1]).toMatchObject({ thinking: 'full', expanded: true, mouse: true })
+    expect(saved[2]).toMatchObject({ thinking: 'full', expanded: true, mouse: false })
+    expect(thinking).toEqual(['full'])
+  }, 20_000)
 
   it('persists changes made through the /thinking picker and /mouse', async () => {
     const { controller, thinking } = fakeController(baseState([], { status: 'idle', inFlight: false }))
@@ -3344,5 +3407,43 @@ describe('/export session Markdown (Wave 3D)', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]?.markdown).toContain('### Side question (`/btw`)')
     expect(calls[0]?.markdown).toContain('Rayleigh scattering.')
+  }, 20_000)
+})
+
+describe('stray late OSC 11 replies (hardening part 2)', () => {
+  it('strips OSC 11 and DA1 reply fragments out of terminal input', () => {
+    expect(stripLateTerminalReplies('hello')).toBe('hello')
+    expect(stripLateTerminalReplies('\x1b]11;rgb:ffff/ffff/ffff\x07hi')).toBe('hi')
+    expect(stripLateTerminalReplies('\x1b]11;rgb:ffff/ffff/ffff\x1b\\ hi')).toBe(' hi')
+    // The ESC eaten by the key parser: the printable residue is still a reply.
+    expect(stripLateTerminalReplies('11;rgb:ffff/ffff/ffff')).toBe('')
+    expect(stripLateTerminalReplies('typed 11;rgb:1a1a/2b2b/3c3c\x07 ok')).toBe('typed  ok')
+    // A DA1 answer, with or without its ESC.
+    expect(stripLateTerminalReplies('\x1b[?62;1;2;6;9;15;18;21;22cok')).toBe('ok')
+    expect(stripLateTerminalReplies('[?1;2cok')).toBe('ok')
+  })
+
+  it('never inserts a late reply fragment into the prompt draft', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    stdin.write('hi')
+    await tick()
+    stdin.write('11;rgb:ffff/ffff/ffff')
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('› hi')
+    expect(frame).not.toContain('11;rgb')
   }, 20_000)
 })

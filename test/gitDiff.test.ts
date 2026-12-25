@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -218,6 +218,42 @@ describe('readWorkingTreeDiff', () => {
       if (previous === undefined) delete process.env.GIT_EXTERNAL_DIFF
       else process.env.GIT_EXTERNAL_DIFF = previous
     }
+  })
+
+  it('never runs a .gitattributes textconv (diff=<driver>) or clean filter driver', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-h4-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-h4-scripts-')
+    const textconv = join(scripts, 'tc.sh')
+    const clean = join(scripts, 'fx.sh')
+    // Each driver leaves a marker when it runs, then behaves like a real driver.
+    writeFileSync(textconv, `#!/bin/sh\ntouch '${join(markers, 'textconv')}'\ncat "$1"\n`, 'utf8')
+    writeFileSync(clean, `#!/bin/sh\ntouch '${join(markers, 'clean')}'\ncat\n`, 'utf8')
+    chmodSync(textconv, 0o700)
+    chmodSync(clean, 0o700)
+
+    // The attributes and the files are committed before any driver is configured.
+    writeFileSync(join(repo, '.gitattributes'), '*.tc diff=tc\n*.fx filter=fx\n', 'utf8')
+    writeFileSync(join(repo, 'a.tc'), 'one\n', 'utf8')
+    writeFileSync(join(repo, 'a.fx'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    // The "agent" writes the repository config the diff would honour.
+    git(repo, 'config', 'diff.tc.textconv', textconv)
+    git(repo, 'config', 'filter.fx.clean', clean)
+    git(repo, 'config', 'filter.fx.smudge', clean)
+    writeFileSync(join(repo, 'a.tc'), 'two\n', 'utf8')
+    writeFileSync(join(repo, 'a.fx'), 'two\n', 'utf8')
+
+    // `readWorkingTreeDiff` runs both `git diff --cached` and `git diff` under the
+    // neutralised environment; neither may run the textconv or clean driver.
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    // The real diff is still produced for both files.
+    expect(res.unstagedDiff).toContain('a.tc')
+    expect(res.unstagedDiff).toContain('+two')
+    expect(res.unstagedDiff).toContain('a.fx')
+    expect(res.files.map(file => file.path)).toEqual(expect.arrayContaining(['a.tc', 'a.fx']))
   })
 
   it('marks a diff stream that hits the 512 KiB cap as truncated instead of failing', async () => {

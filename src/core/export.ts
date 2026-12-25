@@ -15,6 +15,7 @@ import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'nod
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { ProfileExtension } from '../profiles/types.js'
+import { stateDir } from '../state/paths.js'
 import type { Item, SessionState, ShellItem, ToolCallItem, ToolResultItem } from './session.js'
 import { diffLines } from './tools.js'
 
@@ -312,10 +313,25 @@ export function exportSessionMarkdown(state: SessionState, opts: ExportOptions =
   return typeof opts.redact === 'function' ? opts.redact(markdown) : markdown
 }
 
-/** Resolve where an export goes: `~/` expansion, relative to `cwd`, or the fallback name. */
+/**
+ * Where a `/export` without an explicit path writes: `$XDG_STATE_HOME/dsh-tui/exports`
+ * (falling back to `~/.local/state/dsh-tui/exports`), NOT the session's working directory.
+ *
+ * A transcript is a record of the session, not source: exporting it into `cwd` would put
+ * it in front of the rewind checkpoints (a `/rewind` would then restore or delete a file
+ * the model never wrote) and, in a git checkout, in front of `git status` and `/diff`.
+ */
+export function defaultExportsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(stateDir(env), 'exports')
+}
+
+/**
+ * Resolve where an export goes: `~/` expansion, relative to `cwd`, or the default file
+ * under {@link defaultExportsDir} when no path was given at all.
+ */
 function resolveExportPath(rawPath: string | undefined, cwd: string, fallbackName: string, env: NodeJS.ProcessEnv): string {
   const trimmed = typeof rawPath === 'string' ? rawPath.trim() : ''
-  if (trimmed.length === 0) return join(cwd, fallbackName)
+  if (trimmed.length === 0) return join(defaultExportsDir(env), fallbackName)
   const home = typeof env.HOME === 'string' && env.HOME.length > 0 ? env.HOME : homedir()
   if (trimmed === '~') return home
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(home, trimmed.slice(2))
@@ -325,10 +341,12 @@ function resolveExportPath(rawPath: string | undefined, cwd: string, fallbackNam
 /**
  * Write exported Markdown to disk. Never throws.
  *
- * The path is resolved against `cwd` (`~/` expands to the home directory) and the parent
- * directory is created when missing. The write is atomic — a private temp file in the
- * destination directory, then a rename — and the finished file is tightened to `0600`
- * (best effort), since a transcript may quote environment content.
+ * An explicit path is resolved against `cwd` (`~/` expands to the home directory); with
+ * no path the file lands in {@link defaultExportsDir} so an export never mixes with the
+ * session's working tree. The parent directory is created when missing. The write is
+ * atomic — a private temp file in the destination directory, then a rename — and the
+ * finished file is tightened to `0600` (best effort), since a transcript may quote
+ * environment content.
  */
 export function writeSessionExport(
   markdown: string,

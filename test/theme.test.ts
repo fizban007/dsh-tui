@@ -8,6 +8,7 @@ import {
   parseOsc11Color,
   probeTerminalTheme,
   resolveTheme,
+  type ProbeSignalTarget,
 } from '../src/ui/theme.js'
 
 interface FakeStdin extends NodeJS.ReadStream { isRaw: boolean; rawCalls: boolean[] }
@@ -109,17 +110,93 @@ describe('probeTerminalTheme', () => {
     expect(stdin.rawCalls).toEqual([])
   })
 
-  it('queries OSC 11, maps a light reply, and restores raw mode', async () => {
+  it('queries OSC 11 with a DA1 sentinel, maps a light reply, and restores raw mode', async () => {
     const stdin = fakeStdin()
     const { stream: stdout, written } = fakeStdout()
     const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 200, env })
-    expect(written).toEqual(['\x1b]11;?\x07'])
+    expect(written).toEqual(['\x1b]11;?\x07\x1b[c'])
     expect(stdin.isRaw).toBe(true)
     stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/ffff/ffff\x07'))
     expect(await pending).toBe('light')
     expect(stdin.isRaw).toBe(false)
     expect(stdin.rawCalls).toEqual([true, false])
     expect(stdin.listenerCount('data')).toBe(0)
+  })
+
+  it('settles fast when a terminal answers DA1 but ignores OSC 11', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const started = Date.now()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 5_000, env })
+    stdin.emit('data', Buffer.from('\x1b[?62;1;2;6;9;15;18;21;22c'))
+    expect(await pending).toBeUndefined()
+    // DA1 answered: the probe did not wait out the 5 s timeout.
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.rawCalls).toEqual([true, false])
+    expect(stdin.listenerCount('data')).toBe(0)
+  })
+
+  it('unshifts keys typed during the probe and leaves terminal replies out', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 500, env })
+    stdin.emit('data', Buffer.from('ab\x1b]11;rgb:0000/0000/0000\x07cd'))
+    expect(await pending).toBe('dark')
+    const leftover = String(stdin.read() ?? '')
+    expect(leftover).toBe('abcd')
+    expect(leftover).not.toContain('\x1b')
+  })
+
+  it('keeps a typed key that arrived alongside a DA1 reply', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 500, env })
+    stdin.emit('data', Buffer.from('x\x1b[?1;2c'))
+    expect(await pending).toBeUndefined()
+    // A DA1-only answer settles undefined; the typed key is preserved, the reply is not.
+    expect(String(stdin.read() ?? '')).toBe('x')
+  })
+
+  it('restores raw mode and re-raises when a signal lands during the probe', () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const handlers = new Map<NodeJS.Signals, () => void>()
+    const raised: NodeJS.Signals[] = []
+    const signalTarget: ProbeSignalTarget = {
+      on: (signal, listener) => { handlers.set(signal, listener) },
+      off: (signal, listener) => {
+        if (handlers.get(signal) === listener) handlers.delete(signal)
+      },
+      raise: (signal) => { raised.push(signal) },
+    }
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 5_000, env, signalTarget })
+    expect(stdin.isRaw).toBe(true)
+    expect(handlers.size).toBe(3)
+    handlers.get('SIGINT')?.()
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.rawCalls).toEqual([true, false])
+    expect(handlers.size).toBe(0)
+    expect(raised).toEqual(['SIGINT'])
+    // The probe never resolves once the signal handler has taken over the exit path.
+    expect(stdin.listenerCount('data')).toBe(0)
+    void pending
+  })
+
+  it('detaches its temporary signal handlers once the probe settles', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const live = new Set<NodeJS.Signals>()
+    const signalTarget: ProbeSignalTarget = {
+      on: (signal) => { live.add(signal) },
+      off: (signal) => { live.delete(signal) },
+      raise: () => {},
+    }
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 200, env, signalTarget })
+    expect(live.size).toBe(3)
+    stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/ffff/ffff\x07'))
+    expect(await pending).toBe('light')
+    expect(live.size).toBe(0)
   })
 
   it('maps a dark reply to dark and handles a reply split across chunks', async () => {

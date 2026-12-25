@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   defaultExportFilename,
+  defaultExportsDir,
   exportSessionMarkdown,
   markdownFence,
   writeSessionExport,
@@ -245,17 +246,36 @@ describe('writeSessionExport', () => {
     expect(existsSync(result.path)).toBe(true)
   })
 
-  it('falls back to the default filename in the cwd when no path is given', () => {
+  it('falls back to the state exports directory, never the session cwd, when no path is given', () => {
     const cwd = tempDir()
-    const result = writeSessionExport('x\n', undefined, cwd, 'dsh-session-s-20240102-030405.md')
+    const state = tempDir()
+    const env = { HOME: tempDir(), XDG_STATE_HOME: state } as NodeJS.ProcessEnv
+    const result = writeSessionExport('x\n', undefined, cwd, 'dsh-session-s-20240102-030405.md', env)
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    expect(result.path).toBe(join(cwd, 'dsh-session-s-20240102-030405.md'))
+    expect(result.path).toBe(join(state, 'dsh-tui', 'exports', 'dsh-session-s-20240102-030405.md'))
     expect(existsSync(result.path)).toBe(true)
+    expect(statSync(result.path).mode & 0o777).toBe(0o600)
+    // The transcript is a record, not source: it never lands in the working tree, where a
+    // rewind checkpoint or `git status` would see it.
+    expect(existsSync(join(cwd, 'dsh-session-s-20240102-030405.md'))).toBe(false)
     // An empty string behaves like no path at all.
-    const blank = writeSessionExport('x\n', '   ', cwd, 'fallback.md')
+    const blank = writeSessionExport('x\n', '   ', cwd, 'fallback.md', env)
     expect(blank.ok).toBe(true)
-    if (blank.ok) expect(blank.path).toBe(join(cwd, 'fallback.md'))
+    if (blank.ok) expect(blank.path).toBe(join(state, 'dsh-tui', 'exports', 'fallback.md'))
+  })
+
+  it('resolves defaultExportsDir under XDG_STATE_HOME and ignores an empty or relative one', () => {
+    const home = tempDir()
+    const state = tempDir()
+    expect(defaultExportsDir({ HOME: home, XDG_STATE_HOME: state } as NodeJS.ProcessEnv))
+      .toBe(join(state, 'dsh-tui', 'exports'))
+    for (const xdg of ['', 'relative/state']) {
+      expect(defaultExportsDir({ HOME: home, XDG_STATE_HOME: xdg } as NodeJS.ProcessEnv))
+        .toBe(join(home, '.local', 'state', 'dsh-tui', 'exports'))
+    }
+    expect(defaultExportsDir({ HOME: home } as NodeJS.ProcessEnv))
+      .toBe(join(home, '.local', 'state', 'dsh-tui', 'exports'))
   })
 
   it('keeps an absolute path as given and overwrites an existing file', () => {

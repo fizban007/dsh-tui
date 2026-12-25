@@ -16,8 +16,8 @@
  * (GFM requires escaping pipes inside code spans, models rarely do, and a pipe inside
  * `` `x | y` `` must stay in its cell).
  */
-import { existsSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { realpathSync, statSync } from 'node:fs'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Lexer, Marked, type Token, type TokenizerExtension, type Tokens } from 'marked'
 import { highlightCodeBlock } from './highlight.js'
@@ -165,18 +165,30 @@ function decodeEntities(text: string): string {
 
 // ---- clickable file references ---------------------------------------------------------------- //
 
+/** Whether `candidate` sits strictly inside `root` (equal to it does not count). */
+function isInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate)
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
 /**
  * A workspace file reference a model (or a tool) wrote, as a `file://` hyperlink target:
- * `src/ui/App.tsx`, `src/ui/App.tsx:42`, `src/ui/App.tsx:42:10` or an absolute path. Strict on
- * purpose — it needs a path separator, a file extension and no whitespace, control or colon
- * characters — so prose words, URLs and `node:fs`-style specifiers never become links.
+ * `src/ui/App.tsx`, `src/ui/App.tsx:42`, `src/ui/App.tsx:42:10` or an absolute path inside the
+ * session's working directory. Strict on purpose — it needs a path separator, a file
+ * extension and no whitespace, control or colon characters — so prose words, URLs and
+ * `node:fs`-style specifiers never become links.
  *
- * The target is the plain `pathToFileURL(path).href`: the `:line` suffix is dropped, because
- * terminal openers (Ghostty, WezTerm, VS Code, Orca and Linux `xdg-open` alike) open a
- * `file://` URL with a `#L` fragment inconsistently, while the bare URL always lands on the file.
+ * The reference is confined to `cwd` (the session's working directory): an absolute path
+ * outside it is rejected on the lexical path alone, before the filesystem is touched at all
+ * (so `/etc/passwd`, `../outside/file.ts` — and the automount a `/net/...` probe could
+ * trigger — stay plain text), and what survives is then resolved through `realpathSync` on
+ * both sides, required to be a regular file, and refused when the real target escapes the
+ * real `cwd` (an outbound symlink). Directories and `.app`-style bundles are never linked.
  *
- * Relative references resolve against `cwd` (the session's working directory) and are only
- * linked when the file actually exists, so a stale path from an old turn stays plain text.
+ * The target is the plain canonical `pathToFileURL(realPath).href`: the `:line` suffix is
+ * dropped, because terminal openers (Ghostty, WezTerm, VS Code, Orca and Linux `xdg-open`
+ * alike) open a `file://` URL with a `#L` fragment inconsistently, while the bare URL always
+ * lands on the file.
  */
 export function resolveFileHref(token: string, cwd: string | undefined): string | undefined {
   const raw = String(token ?? '').trim()
@@ -194,12 +206,24 @@ export function resolveFileHref(token: string, cwd: string | undefined): string 
   // An extension is what separates a file (`App.tsx`, `notes.md`) from a directory or a word.
   if (!/\.[A-Za-z][A-Za-z0-9]*$/.test(base)) return undefined
   if (/^\.+$/.test(base)) return undefined
-  const absolute = isAbsolute(pathPart)
-  if (!absolute && (cwd === undefined || cwd.trim().length === 0)) return undefined
+  // Every reference is resolved against the workspace: without one there is nothing to be
+  // confined to, so nothing is linked.
+  if (cwd === undefined || cwd.trim().length === 0) return undefined
+  const root = resolve(cwd)
+  const candidate = isAbsolute(pathPart) ? resolve(pathPart) : resolve(root, pathPart)
+  // Lexical confinement FIRST: an absolute path outside the workspace (or one climbing out
+  // with `..`) is refused before any filesystem call, so a `/net/...` reference can never
+  // touch an automounter and `/etc/passwd` never even gets stat'ed.
+  if (!isInside(root, candidate)) return undefined
   try {
-    const resolved = absolute ? pathPart : resolve(cwd as string, pathPart)
-    if (!existsSync(resolved)) return undefined
-    return pathToFileURL(resolved).href
+    const realRoot = realpathSync(root)
+    const real = realpathSync(candidate)
+    // A symlink inside the workspace may still point out of it: the real target must stay
+    // inside the real workspace too.
+    if (!isInside(realRoot, real)) return undefined
+    // Regular files only: a directory called `foo.d` or a `.app` bundle is not a document.
+    if (!statSync(real).isFile()) return undefined
+    return pathToFileURL(real).href
   } catch {
     return undefined
   }
@@ -902,7 +926,10 @@ export function markdownLines(text: string, width: number, options: MarkdownOpti
   }
   const tokens = options.cache === false ? marked.lexer(source) : lexBlocks(source)
   const out: RenderedLine[] = []
-  renderBlocks(tokens, w, 0, out, options.cwd)
+  // Uncached frames are the growing streaming tail: they re-render on every delta, so they
+  // must not probe the filesystem (stat/realpath per code span). Only settled, cached blocks
+  // get clickable file links.
+  renderBlocks(tokens, w, 0, out, options.cache === false ? undefined : options.cwd)
   return trimBlankRows(out).map(row => (cellWidth(plain(row.spans)) <= w ? row : fitRow(row, w)))
 }
 

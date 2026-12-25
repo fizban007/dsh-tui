@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -89,7 +89,8 @@ describe('inline markdown (marked-powered)', () => {
   it('renders links with a dim target suffix unless the label already is the target', () => {
     const named = inlineSpans('[docs](https://x)')
     // The label carries the target structurally (Wave 1C); the suffix stays plain dim text.
-    expect(named[0]).toEqual({ text: 'docs', color: 'accent', underline: true, href: 'https://x' })
+    // `safeHref` canonicalizes through `URL`, so a bare origin gains its root slash.
+    expect(named[0]).toEqual({ text: 'docs', color: 'accent', underline: true, href: 'https://x/' })
     expect(named[1]).toEqual({ text: ' (https://x)', dim: true })
 
     // A bare URL and an angle-bracket autolink both already are their own target: no suffix.
@@ -644,15 +645,30 @@ describe('clickable links (Wave 1C)', () => {
   const appFile = join(workspace, 'src', 'ui', 'App.tsx')
   mkdirSync(join(workspace, 'src', 'ui'), { recursive: true })
   writeFileSync(appFile, 'export {}\n', 'utf8')
-  afterAll(() => { rmSync(workspace, { recursive: true, force: true }) })
+  // A directory that looks like a file (`bundle.d`): never a document link.
+  mkdirSync(join(workspace, 'src', 'ui', 'bundle.d'), { recursive: true })
+  // Something outside the workspace, reachable only through a symlink from inside it.
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-tui-md-outside-'))
+  const outsideFile = join(outside, 'secret.ts')
+  writeFileSync(outsideFile, 'export const secret = 1\n', 'utf8')
+  symlinkSync(outsideFile, join(workspace, 'src', 'ui', 'escape.ts'))
+  // A symlink inside the workspace pointing at another workspace file is fine.
+  symlinkSync(appFile, join(workspace, 'src', 'ui', 'alias.ts'))
+  afterAll(() => {
+    rmSync(workspace, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+  })
   const appHref = pathToFileURL(appFile).href
 
   it('resolves a workspace file reference and drops the editor position', () => {
     expect(resolveFileHref('src/ui/App.tsx', workspace)).toBe(appHref)
     expect(resolveFileHref('src/ui/App.tsx:42', workspace)).toBe(appHref)
     expect(resolveFileHref('src/ui/App.tsx:42:10', workspace)).toBe(appHref)
-    // An absolute reference needs no cwd.
-    expect(resolveFileHref(` ${appFile}:7 `, undefined)).toBe(appHref)
+    // An absolute reference resolves only when it names a file inside the workspace.
+    expect(resolveFileHref(` ${appFile}:7 `, workspace)).toBe(appHref)
+    expect(resolveFileHref(` ${appFile}:7 `, undefined)).toBeUndefined()
+    // A symlink that stays inside the workspace resolves to its real target.
+    expect(resolveFileHref('src/ui/alias.ts', workspace)).toBe(appHref)
     // No `#L` fragment: every terminal opener handles the bare `file://` URL.
     expect(resolveFileHref('src/ui/App.tsx:42', workspace)).not.toContain('#')
   })
@@ -671,6 +687,36 @@ describe('clickable links (Wave 1C)', () => {
     // A relative reference with no working directory to resolve against stays plain.
     expect(resolveFileHref('src/ui/App.tsx', undefined)).toBeUndefined()
     expect(resolveFileHref('', workspace)).toBeUndefined()
+  })
+
+  it('confines file links strictly inside the workspace', () => {
+    // Lexically outside the workspace: refused before the filesystem is ever touched.
+    expect(resolveFileHref('/etc/passwd', workspace)).toBeUndefined()
+    expect(resolveFileHref('/etc/passwd', undefined)).toBeUndefined()
+    expect(resolveFileHref('../outside/secret.ts', workspace)).toBeUndefined()
+    expect(resolveFileHref('src/ui/../../outside/secret.ts', workspace)).toBeUndefined()
+    // An existing file outside the workspace, named by absolute path, is outside too.
+    expect(resolveFileHref(outsideFile, workspace)).toBeUndefined()
+    expect(resolveFileHref(join(workspace, '..', 'outside', 'secret.ts'), workspace)).toBeUndefined()
+    // A directory whose name ends in an extension (a `.app`-style bundle) is not a file.
+    expect(resolveFileHref('src/ui/bundle.d', workspace)).toBeUndefined()
+    // A symlink inside the workspace that points out of it is refused as well: the real
+    // target escapes the real workspace.
+    expect(resolveFileHref('src/ui/escape.ts', workspace)).toBeUndefined()
+    expect(resolveFileHref(outsideFile, workspace)).toBeUndefined()
+  })
+
+  it('skips filesystem link probing on uncached streaming frames', () => {
+    const settled = markdownLines('See `src/ui/App.tsx:42`.', 80, { cwd: workspace })
+    expect(settled.flatMap(row => row.spans).some(span => span.href === appHref)).toBe(true)
+    // `cache: false` is the growing streaming tail: no stat/realpath per code span.
+    const uncached = markdownLines('See `src/ui/App.tsx:42`.', 80, { cwd: workspace, cache: false })
+    expect(uncached.flatMap(row => row.spans).every(span => span.href === undefined)).toBe(true)
+    // A streaming render still linkifies its settled prefix, but not the tail.
+    const streaming = streamingMarkdownLines('Done `src/ui/App.tsx`.\n\nNow `src/ui/App.tsx`.', 80, { cwd: workspace })
+    const linked = streaming.flatMap(row => row.spans).filter(span => span.href !== undefined)
+    expect(linked.map(span => plain([span]))).toEqual(['src/ui/App.tsx'])
+    expect(streaming.map(row => plain(row.spans)).join('\n')).toContain('Now src/ui/App.tsx.')
   })
 
   it('attaches a markdown link target to the label as a structural href', () => {

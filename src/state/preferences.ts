@@ -12,10 +12,10 @@
  * dependency on `src/ui/` or `src/core/`, and therefore no import cycle.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ThinkingMode } from '../core/session.js'
 import type { ThemeName } from '../ui/theme.js'
+import { stateDir } from './paths.js'
 
 /** Private directory mode for the preferences folder (owner only). */
 const DIR_MODE = 0o700
@@ -70,8 +70,7 @@ const KNOWN_KEYS = ['version', ...FIELD_KEYS] as const
 let saveSequence = 0
 
 export function preferencesPath(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), '.local', 'state')
-  return join(base, 'dsh-tui', 'preferences.json')
+  return join(stateDir(env), 'preferences.json')
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

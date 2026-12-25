@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
@@ -25,8 +25,8 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerLines, pickerShown, previewRowCount, profileShortcuts, queuedPromptLines, statusInfoLines,
-  type Picker, type PickerRow,
+  menuLines, pickerLines, pickerShown, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, queuedPromptLines,
+  statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
@@ -105,6 +105,32 @@ export function safeRows(lines: RenderedLine[], width: number): RenderedLine[] {
  */
 export function inlineView(fullscreen: boolean, lines: RenderedLine[], width: number): RenderedLine[] {
   return fullscreen ? [] : safeRows(lines, width)
+}
+
+/**
+ * A terminal's late answer to the startup OSC 11 / DA1 probe: a very slow terminal can
+ * reply after the 400 ms window closed, and those bytes then reach Ink's input as plain
+ * text. Strip them (complete reply, or the printable residue `11;rgb:…` when the ESC was
+ * eaten by the key parser) so they never end up in the prompt draft.
+ */
+const LATE_TERMINAL_REPLY = new RegExp(
+  [
+    '\\x1b\\]11;(?:rgb:)?[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2}(?:\\x07|\\x1b\\\\)?',
+    '\\x1b\\]11;[^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)',
+    '\\x1b\\[\\?[0-9;]*c',
+    // The same replies with their ESC swallowed by the key parser.
+    '11;rgb:[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2}(?:\\x07|\\x1b\\\\)?',
+    '\\[\\?[0-9;]+c',
+  ].join('|'),
+  'g',
+)
+
+/** Remove stray late OSC 11 / DA1 reply fragments from terminal input text. */
+export function stripLateTerminalReplies(text: string): string {
+  if (text.length === 0) return text
+  let out = text.replace(LATE_TERMINAL_REPLY, '')
+  if (out === text) return text
+  return out
 }
 
 function effortLabel(effort: string, offered: string[]): string {
@@ -405,7 +431,14 @@ export function App({
   // shows a bounded slice in the live region. The scroll offset is clamped at render, so a
   // refresh that shrinks the diff can never leave the view past its end.
   const overlayViewport = fullscreen ? Math.max(1, rows - 2) : Math.max(8, rows - 6)
-  const overlayLines = diffOverlay === undefined ? [] : buildDiffOverlayLines(diffOverlay.data, diffOverlay.tab, width)
+  // Memoised: a diff of up to 512 KiB per stream renders to tens of thousands of rows, and
+  // the 50 ms busy/animating tick re-renders this component while a turn or a `!` shell is
+  // running. Rebuilding the overlay on every tick would burn a frame for a view whose
+  // data, tab and width did not change.
+  const overlayLines = useMemo(
+    () => (diffOverlay === undefined ? [] : buildDiffOverlayLines(diffOverlay.data, diffOverlay.tab, width)),
+    [diffOverlay?.data, diffOverlay?.tab, width],
+  )
   const overlayMaxScroll = Math.max(0, overlayLines.length - overlayViewport)
   const overlayScroll = Math.min(diffOverlay?.scroll ?? 0, overlayMaxScroll)
   const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
@@ -575,10 +608,18 @@ export function App({
   // ---- preferences (`/theme`, `/config`, `/thinking`, `/mouse`) ----------------------------------------------- //
   /** Warned once per mount when the preferences file could not be written. */
   const prefsWarned = useRef(false)
+  /**
+   * Whether the theme choice came from `DSH_TUI_THEME` rather than the user: an env
+   * override is a per-invocation choice, not a preference, so toggling another field in
+   * `/config` must not copy it into the saved file behind the user's back.
+   */
+  const themeFromEnv = useRef(envThemeOverride() !== undefined).current
   /** Persist the live values plus one change; a write failure warns once and never interrupts. */
   const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
     const result = persistPreferences({
-      theme: themePref,
+      // An env-pinned theme is only written when the user changes the theme itself
+      // (`/theme`, the `/config` Theme row): `overrides` then carries the new value.
+      ...(themeFromEnv ? {} : { theme: themePref }),
       thinking: state.thinking,
       mouse: mousePref,
       expanded,
@@ -1097,6 +1138,8 @@ export function App({
         const redact = (text: string): string =>
           typeof controller.redactText === 'function' ? controller.redactText(text) : text
         const markdown = exportSessionMarkdown(state, { profile, redact })
+        // No path: the writer lands the file in the state directory's `exports/` folder, not
+        // in `cwd`; an explicit path still resolves against `cwd` (and `~/` against HOME).
         const requested = args.trim()
         try {
           const result = writeExport(
@@ -1388,9 +1431,14 @@ export function App({
   // a short terminal gets a shorter list rather than a list that pushes its own selection
   // off the screen. A prominent preview (an approval's command or path) takes its rows out
   // of that same budget, so the choices stay on screen beside it.
-  const previewHeight = activePicker?.preview === undefined ? 0 : previewRowCount(activePicker.preview, width)
+  // The preview may take as much room as its command needs — up to PREVIEW_MAX_ROWS — but a
+  // short terminal scales it down from its own height first (rows - title/subtitle/list/
+  // hint/rule budget), so a 180-char command keeps its tail visible without ever pushing
+  // the choices off the screen.
+  const previewCap = Math.min(PREVIEW_MAX_ROWS, Math.max(2, rows - 10))
+  const previewHeight = activePicker?.preview === undefined ? 0 : previewRowCount(activePicker.preview, width, previewCap)
   const pickerBudget = Math.max(2, Math.min(12, rows - 8 - previewHeight))
-  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget)
+  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget, previewCap)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
   // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
   // out one narrower so a rail cell can never push a row onto a second screen line.
@@ -2240,12 +2288,16 @@ export function App({
       // Text containing CR/LF without a leading Enter is a paste (e.g. a terminal without bracketed paste):
       // insert it whole rather than treating its first newline as submit — and fold it the
       // same way a bracketed paste is folded.
-      insertPastedText(normalizePaste(chunk))
+      insertPastedText(stripLateTerminalReplies(normalizePaste(chunk)))
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && !key.return && !key.backspace && !key.delete
       && !key.upArrow && !key.downArrow && !key.leftArrow && !key.rightArrow && chunk.length > 0) {
-      edit((value, position) => ({ value: value.slice(0, position) + chunk + value.slice(position), position: position + chunk.length }))
+      // A slow terminal answering the startup OSC 11/DA1 probe can deliver its reply after
+      // the probe window closed: that is not typing, so drop it instead of the draft.
+      const typed = stripLateTerminalReplies(chunk)
+      if (typed.length === 0) return
+      edit((value, position) => ({ value: value.slice(0, position) + typed + value.slice(position), position: position + typed.length }))
     }
   }, { isActive: true })
 

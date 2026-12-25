@@ -36,6 +36,18 @@ export async function runTui(options: TuiOptions): Promise<number> {
     console.error('the interactive UI needs a TTY (try `dsh-tui raw <prompt>`)')
     return 2
   }
+  // Preferences are a convenience like history: a missing, corrupt or unwritable
+  // file yields defaults here and is reported only when the user changes something.
+  const { prefs } = loadPreferences()
+  // Theme: `DSH_TUI_THEME` > saved preference > auto. An `auto` theme probes the
+  // terminal's background with OSC 11 (plus a DA1 sentinel), which takes raw mode and
+  // reads stdin. It runs BEFORE `connect()`: a signal arriving during the probe then finds
+  // no dsh child or overlay temp dir to leak (the probe restores raw mode itself and
+  // re-raises), and the terminal is still untouched when the first frame paints.
+  const themePreference = envThemeOverride() ?? prefs.theme ?? 'auto'
+  const detected = themePreference === 'auto'
+    ? await probeTerminalTheme({ timeoutMs: 400 })
+    : undefined
   let connection
   try {
     connection = await connect({
@@ -49,9 +61,6 @@ export async function runTui(options: TuiOptions): Promise<number> {
     return 1
   }
   const controller = new SessionController(connection)
-  // Preferences are a convenience like history: a missing, corrupt or unwritable
-  // file yields defaults here and is reported only when the user changes something.
-  const { prefs } = loadPreferences()
   // The saved reasoning-summary verbosity applies from the first frame, so a resumed
   // session and a fresh one start folded the way the user left them.
   if (prefs.thinking !== undefined) controller.setThinking(prefs.thinking)
@@ -94,14 +103,6 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const clearOnExit = (): void => { programStatus.clear() }
   process.once('exit', clearOnExit)
   const fullscreen = options.fullscreen === true
-  // Theme: `DSH_TUI_THEME` > saved preference > auto. An `auto` theme probes the
-  // terminal's background with OSC 11 — which takes raw mode and reads stdin — so it
-  // runs here, before the alternate screen is entered and before Ink claims the
-  // terminal: zero stdin collision, and the very first frame is already the right palette.
-  const themePreference = envThemeOverride() ?? prefs.theme ?? 'auto'
-  const detected = themePreference === 'auto'
-    ? await probeTerminalTheme({ timeoutMs: 400 })
-    : undefined
   // The palette the app is showing right now, so the exiting transcript matches it.
   let activeTheme: ThemeName = resolveTheme(themePreference, detected).resolved
   let inAltScreen = false
