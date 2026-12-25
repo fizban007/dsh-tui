@@ -229,6 +229,15 @@ export class SessionController {
   private nextId = 1
   private closing = false
   /**
+   * Whether the bridge child has exited (Round-5 U18).
+   *
+   * A prompt parked on a checkpoint capture when the child dies must not be sent against the
+   * dead pipe after the capture settles — its `session/query` would reject (or hang on the
+   * closing connection) and its fallback title would name a turn dsh never saw. Set by
+   * {@link onChildExit}; every admission check reads it.
+   */
+  private childTerminated = false
+  /**
    * How old a staged `/rewind` marker may be before recovery refuses to auto-restore it
    * ({@link PENDING_REWIND_MAX_AGE_MS}). A field rather than a constant so a caller — a
    * test, or a future profile knob — can tighten or widen the window without a fake clock.
@@ -504,6 +513,11 @@ export class SessionController {
   }
 
   private onChildExit(exit: ConnectionExit): void {
+    // Nothing can reach dsh again: a prompt parked on a capture must not be sent against the
+    // dead pipe, its unsent echo leaves the transcript and any title it assigned is rolled
+    // back — all synchronously, before the capture tracking is cleared (Round-5 U18).
+    this.childTerminated = true
+    this.abandonPendingEchoes()
     this.cancelApprovals()
     // No further turn can arrive: a capture still running is cancelled with it.
     this.resetCaptureAbort()
@@ -595,7 +609,7 @@ export class SessionController {
     const sessionId = this.state.sessionId
     const admission = this.admissionGen
     await this.settleCapture()
-    if (this.closing || this.state.sessionId !== sessionId || admission !== this.admissionGen) {
+    if (this.closing || this.childTerminated || this.state.sessionId !== sessionId || admission !== this.admissionGen) {
       return false
     }
     // A session switch — a fork, a `/rewind`, `/new` — started while this work waited
@@ -629,6 +643,7 @@ export class SessionController {
     // registration, or a rewind could enter the switch lock in that gap and still see the
     // shell unregistered while this call reports it admitted (Round-4 T05).
     if (this.closing
+      || this.childTerminated
       || this.state.sessionId !== sessionId
       || admission !== this.admissionGen
       || this.state.switching
@@ -856,6 +871,39 @@ export class SessionController {
     }
     if (dropped) this.publishPendingEchoes()
     return { prompt }
+  }
+
+  /**
+   * Abandon every echo still waiting on a checkpoint capture because the session ended
+   * beneath it — the bridge child exited, or the controller is closing (Round-5 U18).
+   *
+   * The child exiting or the controller closing is not an admission the waiting prompt can
+   * survive: the admission generation is bumped synchronously here (so a `submit`/`steer`
+   * parked on the capture fails its post-capture recheck and never sends `session/query`
+   * against the dead pipe), each unsent echo is removed from the transcript, and a fallback
+   * session title one of those prompts happened to assign is rolled back — a session with no
+   * title named after a prompt dsh never received is a lie about the conversation.
+   *
+   * Called BEFORE the capture tracking is cleared (`resetCaptureAbort`), which then finds no
+   * pending echo left to drop.
+   */
+  private abandonPendingEchoes(): void {
+    this.admissionGen += 1
+    if (this.pendingEchoes.size === 0) return
+    const dropped = [...this.pendingEchoes.entries()]
+    this.pendingEchoes.clear()
+    let items = this.state.items
+    let title = this.state.title
+    for (const [id, entry] of dropped) {
+      const item = items.find(candidate => candidate.id === id && candidate.kind === 'user')
+      if (item === undefined || item.kind !== 'user') continue
+      items = items.filter(candidate => candidate.id !== id)
+      // The fallback title is the collapsed prompt; a title that still names this echo's
+      // prompt (and so names a prompt dsh never saw) is cleared with the echo.
+      if (entry.prompt && title.length > 0 && title === item.text.replace(/\s+/g, ' ').slice(0, 60)) title = ''
+    }
+    this.set({ items, ...(title === this.state.title ? {} : { title }) })
+    this.publishPendingEchoes()
   }
 
   private clearWorkerProgress(callId: string): void {
@@ -1184,7 +1232,7 @@ export class SessionController {
     this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
     await this.settleCapture()
-    if (this.closing || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
+    if (this.closing || this.childTerminated || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
       // The session went away (or was replaced), or the prompt was cancelled while it
       // waited: this prompt belongs to a session that is gone — or to a turn the user
       // stopped. Settle the busy state the admission set, drop the label it recorded, and
@@ -1359,7 +1407,7 @@ export class SessionController {
     if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
     this.set({ hint: '' })
     await this.settleCapture()
-    if (this.closing || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
+    if (this.closing || this.childTerminated || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
       const invalidated = admission !== this.admissionGen
       // A steer the cancel invalidated never reached dsh: its transcript echo goes too
       // (Round-3 R21). `stopping` stays — the turn it was steering may still be running.
@@ -1543,10 +1591,19 @@ export class SessionController {
     return this.approvalQueue
   }
 
-  private nextApprovalId(callId?: string): string {
+  /**
+   * Allocate the opaque token that names one approval request (Round-5 U03).
+   *
+   * Monotonic for the controller's lifetime and never derived from the provider's `callId`:
+   * a provider can reuse a `callId` (`callId: 'a'` again after the first request was
+   * cancelled, rejected or its session replaced), and an identity built from the `callId`
+   * then let a delayed `flare/allow-session` grant for the first request answer the second
+   * one. The provider's `callId` still rides on the request as {@link PendingApproval.callId}
+   * for previews and diagnostics; only this token answers a request, and only once.
+   */
+  private nextApprovalId(): string {
     this.approvalSeq += 1
-    const base = callId ?? `approval-${this.approvalSeq}`
-    return this.approvalQueue.some(entry => entry.id === base) ? `${base}#${this.approvalSeq}` : base
+    return `approval-${this.approvalSeq}`
   }
 
   /**
@@ -2784,7 +2841,7 @@ export class SessionController {
           resolve({ outcome: 'cancelled' })
           return
         }
-        const id = this.nextApprovalId(callId)
+        const id = this.nextApprovalId()
         let settled = false
         // Structured action metadata (a profile-defined object the producer attached to the
         // request) rides through verbatim when the host forwards it; a request without one
@@ -3168,6 +3225,11 @@ export class SessionController {
     this.pendingTurnPrompt = undefined
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
+    // A prompt still waiting on a checkpoint capture belongs to a session that is closing:
+    // invalidate its admission, remove its unsent echo and roll back any title it assigned
+    // before the capture tracking is cleared, so no `session/query` leaves after the pipe
+    // closes (Round-5 U18).
+    this.abandonPendingEchoes()
     // No modal survives the controller: settle what is queued before the pipe closes.
     this.cancelApprovals()
     this.cancelQuestions()

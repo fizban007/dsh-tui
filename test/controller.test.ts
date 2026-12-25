@@ -612,13 +612,20 @@ describe('SessionController', () => {
     const sessionId = controller.getSnapshot().sessionId
     const first = request('approval/request', { sessionId, callId: 'a', toolName: 'flare_shell', reason: 'run one' })
     const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell', reason: 'run two' })
-    // The modal the user is reading keeps its identity; the second queues behind it.
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'a', callId: 'a', toolName: 'flare_shell' })
-    expect(controller.pendingApprovals().map(entry => entry.id)).toEqual(['a', 'b'])
+    // The modal the user is reading keeps its identity; the second queues behind it. Each
+    // request is named by the controller's own opaque token — never the provider callId,
+    // which a later request may reuse (Round-5 U03).
+    const [firstId, secondId] = controller.pendingApprovals().map(entry => entry.id)
+    expect(firstId).toBeDefined()
+    expect(secondId).toBeDefined()
+    expect(firstId).not.toBe(secondId)
+    expect(firstId).not.toBe('a')
+    expect(secondId).not.toBe('b')
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: firstId, callId: 'a', toolName: 'flare_shell' })
 
     controller.answerApproval('allowed-once')
     await expect(first).resolves.toEqual({ outcome: 'allowed-once' })
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b', callId: 'b' })
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: secondId, callId: 'b' })
 
     controller.answerApproval('rejected')
     await expect(second).resolves.toEqual({ outcome: 'rejected' })
@@ -641,12 +648,12 @@ describe('SessionController', () => {
     const granting = flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller)
     // A different request shows up while the session grant is in flight.
     const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell' })
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'a' })
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ callId: 'a' })
     releaseGrant()
     await granting
     await expect(first).resolves.toEqual({ outcome: 'allowed-once' })
     // The late request is untouched: it still needs its own answer.
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b' })
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ callId: 'b' })
     controller.answerApproval('rejected')
     await expect(second).resolves.toEqual({ outcome: 'rejected' })
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
@@ -658,16 +665,49 @@ describe('SessionController', () => {
     const sessionId = controller.getSnapshot().sessionId
     const first = request('approval/request', { sessionId, callId: 'a', toolName: 'flare_shell' })
     const second = request('approval/request', { sessionId, callId: 'b', toolName: 'flare_shell' })
-    // A's row was chosen before A was answered elsewhere: the profile hook is handed A's id
-    // and must not grant or answer the request now on screen (B).
-    controller.answerApproval('rejected', 'a')
+    const [firstId, secondId] = controller.pendingApprovals().map(entry => entry.id)
+    // A's row was chosen before A was answered elsewhere: the profile hook is handed A's
+    // token and must not grant or answer the request now on screen (B).
+    controller.answerApproval('rejected', firstId)
     await expect(first).resolves.toEqual({ outcome: 'rejected' })
-    expect(await flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller, 'a')).toBe(true)
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b' })
-    // A stale id straight to the controller is a no-op as well: B stays unanswered.
-    controller.answerApproval('allowed-once', 'a')
-    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: 'b' })
-    controller.answerApproval('rejected', 'b')
+    expect(await flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller, firstId)).toBe(true)
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: secondId, callId: 'b' })
+    // A stale token straight to the controller is a no-op as well: B stays unanswered.
+    controller.answerApproval('allowed-once', firstId)
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: secondId })
+    controller.answerApproval('rejected', secondId)
+    await expect(second).resolves.toEqual({ outcome: 'rejected' })
+    expect(controller.pendingApprovals()).toEqual([])
+  })
+
+  it('a delayed session grant cannot settle a later request that reuses the provider callId (Round-5 U03)', async () => {
+    let releaseGrant: () => void = () => {}
+    const grant = new Promise<void>(resolve => { releaseGrant = resolve })
+    const { connection, request } = fakeConnection({ 'flare/allow-session': () => grant })
+    ;(connection as { capabilities: unknown }).capabilities = { dshTui: { version: 1, methods: ['flare/allow-session'] } }
+    const controller = new SessionController(connection)
+    const firstSession = controller.getSnapshot().sessionId
+    const first = request('approval/request', { sessionId: firstSession, callId: 'a', toolName: 'flare_shell' })
+    const firstId = controller.getSnapshot().pendingApproval?.id
+    expect(firstId).toBeDefined()
+    // The user picks "Allow for session" on A: the hook is holding its grant when A is
+    // cancelled (the session is replaced), so A settles as cancelled.
+    const granting = flareProfile.approval?.handleApprovalChoice?.('allowed-session', controller, firstId)
+    await controller.newSession()
+    await expect(first).resolves.toEqual({ outcome: 'cancelled' })
+    // The new session asks for approval for a call that reuses the SAME provider callId.
+    const secondSession = controller.getSnapshot().sessionId
+    const second = request('approval/request', { sessionId: secondSession, callId: 'a', toolName: 'flare_shell' })
+    const secondId = controller.getSnapshot().pendingApproval?.id
+    expect(secondId).toBeDefined()
+    expect(secondId).not.toBe(firstId)
+    // A's grant finally lands: the opaque token no longer names any queued request, so the
+    // late grant answers nothing and B still waits for its own choice.
+    releaseGrant()
+    await granting
+    expect(controller.getSnapshot().pendingApproval).toMatchObject({ id: secondId, callId: 'a' })
+    expect(controller.pendingApprovals().map(entry => entry.id)).toEqual([secondId])
+    controller.answerApproval('rejected', secondId)
     await expect(second).resolves.toEqual({ outcome: 'rejected' })
     expect(controller.pendingApprovals()).toEqual([])
   })
@@ -4839,6 +4879,101 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       expect(readFileSync(join(fx.repo, 'f.txt'), 'utf8')).toBe('third\n')
     } finally {
       spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('abandons a prompt parked on a capture when the child exits or the controller closes (U18)', async () => {
+    const fx = fixture('dsh-tui-u18-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    /** Hold the next turn capture open until the returned release runs. */
+    const held = () => {
+      let release: () => void = () => {}
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const started: number[] = []
+      let finished = 0
+      const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+        started.push(input.turn)
+        await gate
+        const result = await realCapture(input)
+        finished += 1
+        return result
+      })
+      return { started, finished: () => finished, release: () => { release() }, restore: () => { spy.mockRestore() } }
+    }
+    const userEchoes = (controller: SessionController): string[] => controller.getSnapshot().items
+      .filter(item => item.kind === 'user')
+      .map(item => (item as { text: string }).text)
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+
+      /**
+       * Park a prompt on a held turn-4 capture and return everything the assertions read:
+       * the controller, its fake connection, the echo list at park time, and the hold.
+       */
+      const parked = async () => {
+        const hold = held()
+        const fake = fakeConnection({
+          'session/working-directory/get': () => ({ cwd: fx.repo }),
+          'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+        })
+        ;(fake.connection.target as unknown as { cwd: string }).cwd = fx.repo
+        const controller = new SessionController(fake.connection)
+        const sessionId = controller.getSnapshot().sessionId
+        ;(controller as unknown as { turnCount: number }).turnCount = 3
+        expect(controller.enqueuePrompt('CANCELED')).toBe(true)
+        fake.notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+        fake.notify('session.status', { sessionId, status: 'idle' })
+        await until(() => controller.getSnapshot().inFlight, 'the drained prompt to park on the capture')
+        expect(hold.started).toEqual([4])
+        // The parked prompt reads as the user's message while it waits for the capture.
+        expect(userEchoes(controller)).toEqual(['CANCELED'])
+        expect(controller.getSnapshot().pendingEchoIds ?? []).toHaveLength(1)
+        expect(controller.getSnapshot().title).toBe('')
+        return { controller, fake, hold }
+      }
+
+      // (a) The bridge child exits while the prompt waits: the admission is invalidated
+      // synchronously, the unsent echo leaves the transcript, no title names the prompt, and
+      // releasing the capture sends no `session/query` against the dead pipe.
+      const exitRun = await parked()
+      exitRun.fake.exit({ code: 1, signal: null })
+      expect(userEchoes(exitRun.controller)).toEqual([])
+      expect(exitRun.controller.getSnapshot().pendingEchoIds ?? []).toEqual([])
+      expect(exitRun.controller.getSnapshot().title).toBe('')
+      exitRun.hold.release()
+      await until(
+        () => exitRun.hold.finished() === 1 && !exitRun.controller.getSnapshot().inFlight,
+        'the abandoned prompt to settle busy state',
+      )
+      await flushAll()
+      expect(exitRun.fake.calls.filter(call => call[0] === 'session/query')).toEqual([])
+      expect(userEchoes(exitRun.controller)).toEqual([])
+      expect(exitRun.controller.getSnapshot().title).toBe('')
+      exitRun.hold.restore()
+
+      // (b) The controller closes while the prompt waits: same abandonment, no query leaves
+      // the closing connection, and the title is not taken from the prompt dsh never saw.
+      const closeRun = await parked()
+      await closeRun.controller.close()
+      expect(userEchoes(closeRun.controller)).toEqual([])
+      expect(closeRun.controller.getSnapshot().title).toBe('')
+      closeRun.hold.release()
+      await until(
+        () => closeRun.hold.finished() === 1 && !closeRun.controller.getSnapshot().inFlight,
+        'the abandoned prompt to settle busy state',
+      )
+      await flushAll()
+      await closeRun.controller.cancel()
+      expect(closeRun.fake.calls.filter(call => call[0] === 'session/query')).toEqual([])
+      expect(userEchoes(closeRun.controller)).toEqual([])
+      expect(closeRun.controller.getSnapshot().title).toBe('')
+      expect(closeRun.controller.getSnapshot().inFlight).toBe(false)
+      closeRun.hold.restore()
+    } finally {
       fx.restore()
     }
   }, 30_000)

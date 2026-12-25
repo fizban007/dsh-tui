@@ -7,7 +7,7 @@ import { render } from 'ink'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App, stripLateTerminalReplies } from '../src/ui/App.js'
 import { SessionController } from '../src/ui/controller.js'
-import type { SessionState, ShellItem } from '../src/ui/controller.js'
+import type { QuestionAnswer, QuestionItem, SessionState, ShellItem } from '../src/ui/controller.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection } from './support/fixtures.js'
 import { appendHistory } from '../src/state/history.js'
@@ -1478,6 +1478,47 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     app.unmount()
     await tick()
     expect(calls).toEqual([])
+  }, 20_000)
+
+  it('confirms the conversation-only row a click and Enter named in one stdin write (U04)', async () => {
+    const { controller, calls } = rewindController()
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    await tick()
+    await doubleEsc(stdin)
+    await tick()
+    // Open the confirmation step of the first target (turn 2, which has a checkpoint) so it
+    // offers "restore files" (row 0) and "conversation only" (row 1).
+    stdin.write('\r')
+    await tick()
+    const rows = (stdout.frames().at(-1) ?? '')
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+    const conversationRow = rows.findIndex(row => row.includes('Rewind conversation only'))
+    expect(conversationRow, `confirmation rows: ${JSON.stringify(rows)}`).toBeGreaterThan(-1)
+    // One stdin write: press and release on "conversation only", then the CR. The click
+    // precedes Enter in the stream, so the step is answered by the clicked row — deferring
+    // the mouse events into a microtask let Enter confirm the painted default
+    // ("restore files") instead.
+    stdin.write(`\x1b[<0;7;${conversationRow + 1}M\x1b[<0;7;${conversationRow + 1}m\r`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([[1, { restoreTree: false }]])
   }, 20_000)
 
   it('offers only the conversation-only rewind for a turn without a checkpoint', async () => {
@@ -6138,6 +6179,25 @@ describe('coalesced keys in the approval modal (Round-3 R01, Round-4 T01)', () =
     expect(answers).toEqual(['rejected'])
     expect(answerIds).toEqual(['a1'])
   }, 20_000)
+
+  it('rejects the request when the Reject click and Enter arrive in one stdin write (U04)', async () => {
+    const { app, stdin, stdout, answers } = mountApprovalModal(baseState([{ id: 1, kind: 'user', text: 'run it' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a1'),
+    }))
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    const rejectRow = frame.findIndex(row => row.includes('Reject'))
+    expect(rejectRow, `modal: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    // One stdin write: press and release on Reject, then the CR. The click precedes Enter
+    // in the stream, so the answer it commits is the Reject it landed on — deferring the
+    // mouse events into a microtask let Enter run first and approved the request.
+    stdin.write(`\x1b[<0;7;${rejectRow + 1}M\x1b[<0;7;${rejectRow + 1}m\r`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['rejected'])
+  }, 20_000)
 })
 
 describe('pending prompt echo in the live tail (Round-4 T17)', () => {
@@ -6215,5 +6275,354 @@ describe('pending prompt echo in the live tail (Round-4 T17)', () => {
       else process.env.XDG_STATE_HOME = previousState
       rmSync(stateHome, { recursive: true, force: true })
     }
+  }, 20_000)
+})
+
+describe('picker filtering resolves against the visible list (Round-5 U01)', () => {
+  /**
+   * `picker.index` indexes the unfiltered rows while the filter hides some of them, so a
+   * filter that leaves its match on row 1 must submit row 1 — and a filter that matches
+   * nothing must submit nothing at all, never row 0 of the hidden list (Round-5 U01).
+   */
+  function mountPicker(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 60
+    stdout.rows = 20
+    // A fullscreen debug mount paints the whole screen every frame, so the picker rows the
+    // filter leaves visible can be asserted directly (inline non-TTY stdout only carries the
+    // last frame at unmount, when the picker has already closed).
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** The text of the most recent painted frame. */
+  function screen(stdout: Capture): string {
+    return stdout.frames().at(-1) ?? ''
+  }
+
+  /** Point the history file at a temp dir: `/permission <preset>` remembers the command. */
+  function withStateHome<T>(run: () => Promise<T>): Promise<T> {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-u01-'))
+    const previous = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = home
+    const finish = (): void => {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previous
+      rmSync(home, { recursive: true, force: true })
+    }
+    return run().finally(finish)
+  }
+
+  /** A fake controller whose `/permission` catalog offers `full` first and `safe` second. */
+  function permissionController(): { controller: SessionController; sent: string[] } {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stub = controller as unknown as { permissionCatalog: () => Promise<unknown> }
+    stub.permissionCatalog = async () => ({
+      options: [
+        { name: 'full', value: 'full', description: 'full access' },
+        { name: 'safe', value: 'safe', description: 'sandboxed' },
+      ],
+    })
+    return { controller, sent }
+  }
+
+  /** A fake controller carrying one pending user question; `answered` records every reply. */
+  function questionController(question: QuestionItem): {
+    controller: SessionController
+    answered: QuestionAnswer[][]
+    set: (next: SessionState) => void
+  } {
+    const pending: NonNullable<SessionState['pendingQuestion']> = {
+      questions: [question],
+      resolve: () => {},
+    }
+    const { controller, set } = fakeController(baseState([], { status: 'idle', inFlight: false, pendingQuestion: pending }))
+    const answered: QuestionAnswer[][] = []
+    const stub = controller as unknown as {
+      answerQuestion: (answers: QuestionAnswer[]) => void
+      cancelQuestion: () => void
+    }
+    stub.answerQuestion = (answers) => { answered.push(answers) }
+    stub.cancelQuestion = () => {}
+    return { controller, answered, set }
+  }
+
+  it('submits the permission the filter leaves visible, not row 0 of the catalog (U01)', async () => {
+    await withStateHome(async () => {
+      const { controller, sent } = permissionController()
+      const { app, stdin, stdout } = mountPicker(controller)
+      await tick()
+      stdin.write('/permission')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      await tick()
+      expect(screen(stdout)).toContain('Permission preset')
+      expect(screen(stdout)).toContain('❯ full')
+      // `safe` is row 1 of the catalog; the filter hides `full`, so the selection has to
+      // move onto the only visible row instead of staying on the hidden first row.
+      stdin.write('safe')
+      await tick()
+      expect(screen(stdout)).toContain('❯ safe')
+      stdin.write('\r')
+      await tick()
+      await tick()
+      app.unmount()
+      await tick()
+      expect(sent).toEqual(['/permission safe'])
+    })
+  }, 20_000)
+
+  it('submits nothing when the permission filter matches nothing (U01)', async () => {
+    await withStateHome(async () => {
+      const { controller, sent } = permissionController()
+      const { app, stdin, stdout } = mountPicker(controller)
+      await tick()
+      stdin.write('/permission')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      await tick()
+      stdin.write('zzzz')
+      await tick()
+      // The filter hides every choice; Enter must name no row at all rather than row 0.
+      stdin.write('\r')
+      await tick()
+      await tick()
+      stdin.write('\r')
+      await tick()
+      // The picker is still open on the empty result — nothing was chosen, so it did not
+      // submit the hidden first permission and did not close either.
+      expect(screen(stdout)).toContain('nothing matches')
+      expect(screen(stdout)).toContain('Permission preset')
+      app.unmount()
+      await tick()
+      expect(sent).toEqual([])
+    })
+  }, 20_000)
+
+  it('answers a question with the option its filter leaves visible (U01)', async () => {
+    const { controller, answered } = questionController({
+      id: 'q1', question: 'which one?',
+      options: [{ label: 'alpha' }, { label: 'beta' }],
+    })
+    const { app, stdin, stdout } = mountPicker(controller)
+    await tick()
+    expect(screen(stdout)).toContain('which one?')
+    stdin.write('beta')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answered).toEqual([[{ id: 'q1', selected: ['beta'] }]])
+  }, 20_000)
+
+  it('answers a question with the typed custom answer the filter shows (U01)', async () => {
+    const { controller, answered } = questionController({
+      id: 'q1', question: 'which one?',
+      options: [{ label: 'alpha' }, { label: 'beta' }],
+    })
+    const { app, stdin, stdout } = mountPicker(controller)
+    await tick()
+    // No option matches: the only visible row is the custom answer the picker offers for
+    // the query, and Enter must submit that instead of the hidden first option.
+    stdin.write('gamma')
+    await tick()
+    expect(screen(stdout)).toContain('Use “gamma”')
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answered).toEqual([[{ id: 'q1', selected: [], custom: 'gamma' }]])
+  }, 20_000)
+})
+
+describe('held picker presses end on a filter edit or a resize (Round-5 U02)', () => {
+  /**
+   * A press armed on a picker row re-read its row index at release, so a filter that moved
+   * the rows or a resize that moved the whole block let the same cell confirm a different
+   * choice (Round-5 U02). Both changes end the press in the same tick it lands, and the
+   * release reads the visible line mapping at its own coordinates.
+   */
+
+  /** Every screen row of a fullscreen `debug` frame: blank rows kept, so index = screen row. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** A fullscreen `debug` mount (every frame is the whole screen) at the given height. */
+  function mountFullscreen(controller: SessionController, rows: number): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 60
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('does not submit a permission whose row a filter edit moved under a held press (U02)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-u02-'))
+    const previous = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = home
+    try {
+      const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const stub = controller as unknown as { permissionCatalog: () => Promise<unknown> }
+      stub.permissionCatalog = async () => ({
+        options: [
+          { name: 'full', value: 'full', description: 'full access' },
+          { name: 'safe', value: 'safe', description: 'sandboxed' },
+        ],
+      })
+      const { app, stdin, stdout } = mountFullscreen(controller, 20)
+      await tick()
+      stdin.write('/permission')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      await tick()
+      const rows = screenRows(stdout.frames().at(-1) ?? '')
+      const fullRow = rows.findIndex(row => row.includes('full'))
+      expect(fullRow, `picker: ${JSON.stringify(rows)}`).toBeGreaterThan(-1)
+      // Press and hold on the `full` row…
+      stdin.write(`\x1b[<0;7;${fullRow + 1}M`)
+      await tick()
+      // …filter the list while the button is held (`safe` is the only visible row now)…
+      stdin.write('safe')
+      await tick()
+      // …and release on the same cell: the row under it is no longer the one pressed.
+      stdin.write(`\x1b[<0;7;${fullRow + 1}m`)
+      await tick()
+      await tick()
+      app.unmount()
+      await tick()
+      expect(sent).toEqual([])
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previous
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it('does not confirm an approval choice that a resize moved off the release cell (U02)', async () => {
+    const approval: NonNullable<SessionState['pendingApproval']> = {
+      id: 'a1', callId: 'c1', toolName: 'bash',
+      reason: 'needs your approval',
+      resolve: () => {},
+    }
+    const { controller, answers, answerIds } = fakeController(baseState(
+      [{ id: 1, kind: 'user', text: 'run it' }],
+      { status: 'idle', inFlight: false, pendingApproval: approval },
+    ))
+    const { app, stdin, stdout } = mountFullscreen(controller, 20)
+    await tick()
+    const rows = screenRows(stdout.frames().at(-1) ?? '')
+    const allowRow = rows.findIndex(row => row.includes('Allow once'))
+    expect(allowRow, `modal: ${JSON.stringify(rows)}`).toBeGreaterThan(-1)
+    // Press and hold on Allow once at 60x20…
+    stdin.write(`\x1b[<0;7;${allowRow + 1}M`)
+    await tick()
+    // …the terminal grows to 60x25: every painted row moves down and the cell the press
+    // landed on is blank now…
+    stdout.rows = 25
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    // …so releasing at the same coordinates confirms nothing.
+    stdin.write(`\x1b[<0;7;${allowRow + 1}m`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual([])
+    expect(answerIds).toEqual([])
+  }, 20_000)
+})
+
+describe('coalesced multi-select answers keep every ticked option (Round-5 U17)', () => {
+  /**
+   * A multi-select question ticks boxes one key at a time and submits them on `Done`. Every
+   * toggle used to read the render closure's checked list, so a whole `Enter, ↓, Enter, ↓,
+   * Enter` chunk — which arrives before React re-renders — built each list from the same
+   * stale copy and `Done` submitted an empty (or a one-item) selection (Round-5 U17).
+   */
+
+  /** A fullscreen `debug` mount carrying one pending question; `answered` records replies. */
+  function mountQuestion(question: QuestionItem): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+    answered: QuestionAnswer[][]
+  } {
+    const pending: NonNullable<SessionState['pendingQuestion']> = {
+      questions: [question],
+      resolve: () => {},
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false, pendingQuestion: pending }))
+    const answered: QuestionAnswer[][] = []
+    const stub = controller as unknown as {
+      answerQuestion: (answers: QuestionAnswer[]) => void
+      cancelQuestion: () => void
+    }
+    stub.answerQuestion = (answers) => { answered.push(answers) }
+    stub.cancelQuestion = () => {}
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 60
+    stdout.rows = 20
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout, answered }
+  }
+
+  it('submits both ticked options when the toggles arrive in one stdin write (U17)', async () => {
+    const { app, stdin, stdout, answered } = mountQuestion({
+      id: 'q1', question: 'which ones?', multiSelect: true,
+      options: [{ label: 'alpha' }, { label: 'beta' }],
+    })
+    await tick()
+    expect(stdout.frames().at(-1) ?? '').toContain('which ones?')
+    // Enter ticks `alpha`, ↓ moves to `beta`, Enter ticks it, ↓ moves to `Done`, Enter
+    // submits — all in one chunk, before any repaint can refresh the closure.
+    stdin.write('\r\x1b[B\r\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answered).toEqual([[{ id: 'q1', selected: ['alpha', 'beta'] }]])
   }, 20_000)
 })

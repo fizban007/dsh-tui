@@ -418,18 +418,24 @@ export const flareProfile: ProfileExtension = {
       if (value !== 'allowed-session') return false
       const pending = controller.getSnapshot().pendingApproval
       if (pending === undefined) return true
-      // The choice belongs to the request the modal painted: a request that has since been
-      // replaced or answered is not the one to grant for (Round-4 T01).
-      if (approvalId !== undefined && pending.id !== approvalId) return true
+      // The token the choice belongs to: the request the modal painted, named by the
+      // controller's opaque id — never the provider's `callId`, which a later request may
+      // reuse (Round-5 U03). A request that has since been replaced is not the one to grant
+      // for (Round-4 T01).
+      const requestId = approvalId ?? pending.id
+      if (pending.id !== requestId) return true
       if (!controller.getSnapshot().bridgeMethods.includes('flare/allow-session')) {
-        controller.answerApproval('allowed-once', pending.id)
+        controller.answerApproval('allowed-once', requestId)
         return true
       }
-      // Grant first, then answer exactly the request the modal was showing: another
-      // request may have arrived, or this one may have been answered, while the grant
-      // was in flight.
+      // Grant first, then revalidate that EXACT token before answering: while the grant was
+      // in flight the request may have been answered, cancelled, or replaced — and a later
+      // request reusing the same provider `callId` carries a new token, so this grant for the
+      // old one can never settle it (Round-5 U03).
       await grantFlareSession(controller.profileHost)
-      controller.answerApproval('allowed-once', pending.id)
+      const live = controller.getSnapshot().pendingApproval
+      if (live === undefined || live.id !== requestId) return true
+      controller.answerApproval('allowed-once', requestId)
       return true
     },
   },

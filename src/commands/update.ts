@@ -2158,45 +2158,67 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
    * only undo this run's own fast-forward.
    *
    * The clean-tree check that let the update start predates the move and the install. A
-   * tracked file edited (or a commit made) while the install ran would be destroyed by the
-   * `git checkout` + `git reset --keep` of a rollback, so the expected branch, the expected
-   * HEAD, the index and the working tree are all verified first — and so is the untracked
-   * or ignored content the rollback's own paths would overwrite (re-audit H06).
+   * tracked file edited (or a commit made, or a branch switched) while the install ran would
+   * be destroyed by the `git checkout` + `git reset --keep` of a rollback, so the expected
+   * branch, the expected HEAD, the index and the working tree are all verified first — and so
+   * is the untracked or ignored content the rollback's own paths would overwrite (re-audit H06).
+   *
+   * Every obstruction is gathered, never just the first (Round-4 T07, Round-5 U05): a moved
+   * branch or HEAD is an *incomplete* scan (`complete: false`) — the checkout is no longer
+   * the one this run moved, so the caller may not print a hand-run `checkout`/`reset` recipe
+   * on the strength of it — yet the incoming-path probe still runs from where HEAD is now, so
+   * the colliding paths it can see are named alongside the branch/HEAD problem instead of
+   * being replaced by it.
    */
   const rollbackObstruction = async (state: { head: string; branch: string | null }): Promise<IncomingObstruction | undefined> => {
     const expectedBranch = moveDetached ? null : previousBranch
+    /** Every reason the rollback cannot move Git, in reporting order. */
+    const reasons: string[] = []
+    /** Every colliding path of every reason, de-duplicated, in the order they were found. */
+    const paths: string[] = []
+    /** Whether the scan examined the checkout this run itself left behind. */
+    let complete = true
     if (state.branch !== expectedBranch) {
-      return {
-        message: `the checkout moved to ${state.branch === null ? 'a detached HEAD' : `branch ${state.branch}`} instead of ${expectedBranch === null ? 'the detached checkout the update moved to' : `branch ${expectedBranch}`}`,
-        paths: [],
-        complete: true,
-      }
+      complete = false
+      reasons.push(`the checkout moved to ${state.branch === null ? 'a detached HEAD' : `branch ${state.branch}`} instead of ${expectedBranch === null ? 'the detached checkout the update moved to' : `branch ${expectedBranch}`}`)
     }
     if (movedTo.length > 0 && state.head !== movedTo && state.head !== previousHead) {
-      return {
-        message: `HEAD is now at ${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'} instead of ${movedTo.slice(0, 12)}`,
-        paths: [],
-        complete: true,
-      }
+      complete = false
+      reasons.push(`HEAD is now at ${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'} instead of ${movedTo.slice(0, 12)}`)
     }
     // `--untracked-files=no`: an untracked file that no rollback path lands on is not a
     // change the rollback could discard — the paths it does land on are checked below.
     const status = await plainRunner('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: packageRoot, env, timeoutMs: 30_000 })
     if (!status.ok) {
-      return { message: `git status failed: ${describeFailure(status)}`, paths: [], complete: false }
-    }
-    const changes = status.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0)
-    if (changes.length > 0) {
-      const shown = changes.slice(0, 5).join(', ')
-      const more = changes.length > 5 ? `, +${changes.length - 5} more` : ''
-      // The exact paths, so the recovery guidance can name them instead of a stash recipe.
-      const paths = changes.map(change => change.replace(/^[A-Za-z?!]{1,2}\s+/, '').trim())
-      return { message: `the checkout has changes made after the fast-forward (${shown}${more})`, paths, complete: true }
+      complete = false
+      reasons.push(`git status failed: ${describeFailure(status)}`)
+    } else {
+      const changes = status.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+      if (changes.length > 0) {
+        const shown = changes.slice(0, 5).join(', ')
+        const more = changes.length > 5 ? `, +${changes.length - 5} more` : ''
+        reasons.push(`the checkout has changes made after the fast-forward (${shown}${more})`)
+        // The exact paths, so the recovery guidance can name them instead of a stash recipe.
+        for (const change of changes) paths.push(change.replace(/^[A-Za-z?!]{1,2}\s+/, '').trim())
+      }
     }
     // Untracked or ignored content at a path the rollback itself writes: git does not report
     // it in the status above, and `git reset --keep` would overwrite an ignored file or an
-    // untracked directory there silently (re-audit H06).
-    return await incomingPathsObstruction(packageRoot, env, plainRunner, state.head, previousHead, 'the rollback')
+    // untracked directory there silently (re-audit H06). Probed from wherever HEAD is now, so
+    // a moved branch or HEAD (Round-5 U05) still enumerates the collisions the rollback would
+    // hit rather than leaving the guidance without them.
+    const incoming = await incomingPathsObstruction(
+      packageRoot, env, plainRunner, state.head.length > 0 ? state.head : previousHead, previousHead, 'the rollback',
+    )
+    if (incoming !== undefined) {
+      if (incoming.complete === false) complete = false
+      reasons.push(incoming.message)
+      for (const path of incoming.paths) {
+        if (!paths.includes(path)) paths.push(path)
+      }
+    }
+    if (reasons.length === 0) return undefined
+    return { message: reasons.join('; '), paths, complete }
   }
 
   // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
@@ -2221,6 +2243,29 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     if ((cmd === 'pnpm' || cmd === 'npm') && args[0] === 'install') depsTouched = true
     return runner(cmd, args, opts)
   }
+  /**
+   * Whether the pre-update `dist/` backup has to survive this run for a manual recovery
+   * (Round-5 U19). Set only when putting the backup back failed: the copy is then the one
+   * remaining place the working build exists, so the `finally` must not delete it.
+   */
+  let retainDistBackup = false
+  /**
+   * Whether the rollback must put the pre-update `dist/` back before it reports (Round-5 U19).
+   *
+   * Both `dst` and `dsh-tui` run from `dist/cli.js`, so a rollback that stops before it can
+   * rebuild — and whose failed forward build already ran `npm run clean` and removed `dist/`
+   * — would leave nothing executable to run the `dst update --rollback <sha>` it advises.
+   * The build is restored whenever the forward build started (its output is the incoming
+   * commit's, not a working install for the tree being rolled back) or `dist/` is gone.
+   * Returns a guidance suffix naming the outcome, or `''` when nothing had to be restored.
+   */
+  const restoreDistForGuidance = (): string => {
+    if (backupDir === undefined) return ''
+    if (!buildStarted && existsSync(join(packageRoot, 'dist'))) return ''
+    if (restoreDistBackup(packageRoot, backupDir)) return ' Restored the previous dist/ so dst stays runnable.'
+    retainDistBackup = true
+    return ` The previous dist/ could not be restored; the backup is at ${shellQuote(backupDir)}.`
+  }
 
   /**
    * Put the checkout back where it was before the move and leave a working `dist/` behind.
@@ -2243,9 +2288,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // and been interrupted, leaving no output at all: put the pre-update backup back before
     // the `finally` discards it.
     if (!movedHead && !branchChanged && signal !== undefined) {
-      if (backupDir !== undefined && (buildStarted || !existsSync(join(packageRoot, 'dist')))) {
-        restoreDistBackup(packageRoot, backupDir)
-      }
+      restoreDistForGuidance()
       reportRollback(label)
       return code
     }
@@ -2281,14 +2324,25 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
         : incomplete
           ? ' The collision scan could not check every incoming path, so nothing was moved.'
           : ''
-      const revisions = movedHead
-        ? ` HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; keep the moved tip with git branch before-rollback ${state.head.slice(0, 12)}.`
+      // Both revisions are always printed when the checkout is no longer where the rollback
+      // expects it, and a branch switch is named for what it is: the rollback was heading for
+      // `expectedBranch` / a detached checkout of the previous commit (Round-5 U05).
+      const expectedBranch = moveDetached ? null : previousBranch
+      const branchMoved = state.branch !== expectedBranch
+      const intended = expectedBranch === null ? `a detached checkout of ${restoreLabel}` : `branch ${expectedBranch}`
+      const tipNote = state.head.length > 0 ? ` keep the moved tip with git branch before-rollback ${state.head.slice(0, 12)}.` : ''
+      const revisions = movedHead || branchMoved
+        ? ` HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}${branchMoved ? ` (the rollback restores ${intended})` : ''};${tipNote}`
         : ''
       const guardedRetry = `dst update --rollback ${shellQuote(previousHead)}`
       const advice = collisions || incomplete
         ? ` Retry the rollback with: ${guardedRetry} (it repeats this collision check immediately before moving Git).`
         : ` Roll back by hand with: ${manualRollback}`
-      reportRollback(`${label}; rollback stopped before touching git: ${obstruction.message} — your changes were kept.${colliding}${revisions}${advice}`)
+      // Round-5 U19: the previous dist/ goes back BEFORE the guidance is printed — the
+      // advised `dst update --rollback` itself runs from `dist/cli.js`, which the failed
+      // forward build may already have removed.
+      const distNote = restoreDistForGuidance()
+      reportRollback(`${label}; rollback stopped before touching git: ${obstruction.message} — your changes were kept.${colliding}${revisions}${advice}${distNote}`)
       return code
     }
     // A signal that landed after the move but before the forward install or build ever
@@ -2363,8 +2417,10 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       // root, the branch name (`;`, `$`, quotes and backticks are legal in git refs) and the
       // commit (already hex, quoted for symmetry). Round-3 R08: both revisions are printed and
       // the recipe resets with `--keep`, never `--hard` / `stash pop`, so the working tree and
-      // the moved tip survive.
-      reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; recover with: ${manualRollback}`)
+      // the moved tip survive. Round-5 U19: the working `dist/` goes back before the advice so
+      // the recovery command has an executable to run.
+      const distNote = restoreDistForGuidance()
+      reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; recover with: ${manualRollback}${distNote}`)
       return code
     }
     const moved = movedHead || branchChanged
@@ -2375,13 +2431,22 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       reportRollback(`${label}; ${atLabel}; dependencies and build untouched`)
       return code
     }
+    /**
+     * Put the pre-update `dist/` back for a broken rollback install, keeping the backup when
+     * the copy itself failed so the one remaining working build is not deleted (Round-5 U19).
+     */
+    const restoreDistOrRetain = (): boolean => {
+      if (restoreDistBackup(packageRoot, backupDir)) return true
+      if (backupDir !== undefined && existsSync(join(backupDir, 'dist'))) retainDistBackup = true
+      return false
+    }
     if (manifestsChanged) {
       const reinstallError = await installDependencies(plainRunner, packageRoot, buildEnv, 'checkout')
       if (reinstallError !== undefined) {
         // The rollback reinstall failed, so node_modules may not match this commit while
         // `dist/` may already be gone: put the pre-update dist/ back when there is one, and
         // always name the missing dist and the exact recovery command.
-        if (restoreDistBackup(packageRoot, backupDir)) {
+        if (restoreDistOrRetain()) {
           reportRollback(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) — restored the previous dist/; recover with: ${recovery}`)
         } else {
           reportRollback(`${label}; ${atLabel} but reinstalling dependencies failed (${reinstallError}) and dist/ is missing or unusable — recover with: ${recovery}`)
@@ -2396,7 +2461,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     }
     // The rollback build did not leave a usable `dist/`: put the pre-update backup back.
     const rebuildNote = rebuilt.ok ? 'the rebuild left no dist/' : `the rebuild failed (${describeFailure(rebuilt)})`
-    if (restoreDistBackup(packageRoot, backupDir)) {
+    if (restoreDistOrRetain()) {
       reportRollback(`${label}; ${atLabel}; ${rebuildNote} — restored the previous dist/`)
       return code
     }
@@ -2501,7 +2566,9 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     else out(`Updated dst (checkout): ${current} -> ${next}`)
     return 0
   } finally {
-    removeDistBackup(backupDir)
+    // A backup whose restore failed is the only remaining copy of the working build: keep it
+    // for the manual recovery its guidance names (Round-5 U19).
+    if (!retainDistBackup) removeDistBackup(backupDir)
   }
 }
 

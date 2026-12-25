@@ -359,6 +359,46 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
 }
 
 /**
+ * The effective-row index a picker's selection really names under its filter.
+ *
+ * `picker.index` indexes `effectiveRows(picker)` — the unfiltered rows plus the custom
+ * typed-answer row where the picker allows one — while `pickerShown(picker)` is the subset
+ * the filter leaves visible. Reading the index off the unfiltered list let a filter whose
+ * first visible row is not row 0 submit a hidden permission or answer, and let a filter
+ * that matches nothing submit row 0 anyway (Round-5 U01). Every resolution therefore goes
+ * through this: a visible index stands, a hidden one falls back to the first visible row,
+ * and a filter that leaves nothing visible names no row at all.
+ *
+ * @param picker the picker as it stands now (its filter included)
+ * @param index the selection the picker carries (an `effectiveRows` index, or `undefined`)
+ * @returns the visible `effectiveRows` index to act on, or `undefined` when nothing is shown
+ */
+function visiblePickerIndex(picker: Picker, index: number | undefined): number | undefined {
+  const shown = pickerShown(picker)
+  if (shown.length === 0) return undefined
+  if (index !== undefined && shown.includes(index)) return index
+  return shown[0]
+}
+
+/**
+ * `picker` under a new filter, its selection moved to the first row the filter leaves
+ * visible (Round-5 U01). Row 0 of the unfiltered list is often hidden by the new query,
+ * and a filter that matches nothing leaves `index` at 0 with nothing shown — which
+ * {@link visiblePickerIndex} then resolves to no row at all, so Enter submits nothing.
+ *
+ * A picker instance's generation is carried through (the spread keeps it), so a key
+ * arriving in the same stdin chunk as the filter edit still resolves against this instance.
+ *
+ * @param picker the picker whose filter is being edited
+ * @param filter the complete new filter text
+ * @returns the picker with the new filter and its selection normalised
+ */
+function pickerWithFilter<T extends Picker>(picker: T, filter: string): T {
+  const next = { ...picker, filter }
+  return { ...next, index: pickerShown(next)[0] ?? 0 }
+}
+
+/**
  * One open picker instance, tagged with the generation that identifies the transition
  * that opened it (Round-4 T02).
  *
@@ -373,6 +413,18 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
  * generation is ignored, so a replaced step takes its own fresh action.
  */
 type PickerInstance = Picker & { gen: number }
+
+/**
+ * One open `user-question/ask` flow: the pending request, which of its questions is being
+ * answered, the answers already collected, and the options ticked so far for a multi-select
+ * question (Round-5 U17).
+ */
+interface QuestionFlow {
+  pending: PendingQuestion
+  index: number
+  answers: QuestionAnswer[]
+  checked: string[]
+}
 
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
@@ -567,11 +619,35 @@ export function App({
       // The picker owns the bottom rows from this instant, before the frame paints: a mouse
       // event in the same tick must not hit the menu the picker is replacing (Round-4 T04).
       livePanel.current = 'picker'
+    } else if (previous.filter !== resolved.filter) {
+      // Editing the filter changes which row sits on which line: a press armed on the list
+      // before the edit would name another row at its release cell, so it ends here in the
+      // same tick as the edit (Round-5 U02).
+      pickerPress.current = undefined
     }
     livePicker.current = { ...resolved, gen }
     setPickerState(livePicker.current)
   }
-  const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
+  // The painted mirror of the flow: `liveQuestion` is the authority (see below), this state
+  // only schedules the repaint that shows the current question and its ticked boxes.
+  const [, setQuestionFlow] = useState<QuestionFlow | undefined>(undefined)
+  /**
+   * The open user-question flow (its pending request, the question being answered, the
+   * answers already given and the boxes ticked so far), readable synchronously.
+   *
+   * The flow used to live only in React state, so a coalesced key chunk (`Enter`, `↓`,
+   * `Enter`, `↓`, `Enter` in one stdin write) had every toggle read the render closure's
+   * checked list: each call built its list from the same stale copy, so the last one won
+   * and `Done` submitted an empty — or a one-item — selection (Round-5 U17). The ref is
+   * the authority: every toggle, `Done` and question advance writes it in the same tick,
+   * and the key handler asks it which question is being answered; the state only mirrors
+   * it so the frame paints the current rows.
+   */
+  const liveQuestion = useRef<QuestionFlow | undefined>(undefined)
+  const setLiveQuestion = (next: QuestionFlow | undefined): void => {
+    liveQuestion.current = next
+    setQuestionFlow(next)
+  }
   /**
    * The approval modal's selected row, readable synchronously.
    *
@@ -638,8 +714,31 @@ export function App({
    * every picker transition clears the pending press synchronously ({@link setPicker}) and
    * the release re-reads the row's value off the live instance before committing
    * (Round-4 T02, T03).
+   *
+   * The press also records the layout and list view it was armed on — the terminal's
+   * dimensions, the picker's top row and the filter text. Filtering renumbers which row sits
+   * on which line and a resize moves every painted row, so a press armed before either
+   * otherwise found another row (or nothing) at the same cell, matched its value and
+   * dispatched it (Round-5 U02). Both a filter edit and a resize end the press in the same
+   * tick ({@link setPicker}, the resize effect), and the release re-reads the visible line
+   * mapping at its own coordinates and requires the same row index, row value, picker
+   * generation and layout before committing.
    */
-  const pickerPress = useRef<{ x: number; y: number; row: number; value: string; approvalId?: string; gen?: number } | undefined>(undefined)
+  const pickerPress = useRef<{
+    x: number
+    y: number
+    row: number
+    value: string
+    /** The terminal size the press was armed on: a resize between press and release ends it. */
+    cols: number
+    rows: number
+    /** The picker's top row when pressed: the same screen row maps to another line after a resize. */
+    top: number
+    /** The list filter the press was armed on: filtering renumbers the visible rows. */
+    filter: string
+    approvalId?: string
+    gen?: number
+  } | undefined>(undefined)
   const popupPress = useRef<PopupPress | undefined>(undefined)
   /**
    * Drop every pending mouse press, synchronously.
@@ -731,7 +830,20 @@ export function App({
   const staticPrefixCache = useRef<LogRenderCache | undefined>(undefined)
   staticPrefixCache.current ??= createLogRenderCache()
   const { exit, suspendTerminal } = useApp()
-  const { stdin } = useStdin()
+  /**
+   * Ink's stdin context. `internal_eventEmitter` is the emitter Ink dispatches every parsed
+   * key event on (`'input'`), in stream order — the single point where a queued mouse event
+   * can be interleaved with the keys that arrived in the same stdin chunk (Round-5 U04).
+   */
+  const stdinContext = useStdin() as unknown as {
+    stdin: NodeJS.ReadableStream
+    internal_eventEmitter?: {
+      prependListener?: (event: string, listener: (input: unknown) => void) => unknown
+      on: (event: string, listener: (input: unknown) => void) => unknown
+      removeListener: (event: string, listener: (input: unknown) => void) => unknown
+    }
+  }
+  const { stdin, internal_eventEmitter } = stdinContext
   const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
   const palette = PALETTES[resolvedTheme]
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
@@ -757,6 +869,11 @@ export function App({
     }
     const update = (): void => {
       const next = streamDims(stream)
+      // A resize moves every painted row — the picker's top row included — so a press armed
+      // on one row lands on another (or on nothing) after it: the pending press ends here, in
+      // the same tick as the layout change, instead of committing whatever the release cell
+      // now names (Round-5 U02).
+      invalidatePointerPresses()
       // The same size keeps the same state object: the effect's first run (already applied by
       // the lazy initial state) then costs only the tick.
       setDims(previous => (previous.cols === next.cols && previous.rows === next.rows ? previous : next))
@@ -833,13 +950,13 @@ export function App({
   useEffect(() => {
     const pending = state.pendingQuestion
     if (pending === undefined) {
-      setQuestionFlow(undefined)
+      setLiveQuestion(undefined)
       setPicker(current => current?.action === 'question' ? undefined : current)
       return
     }
     const first = pending.questions[0]
     if (first === undefined) { controller.cancelQuestion(); return }
-    setQuestionFlow({ pending, index: 0, answers: [], checked: [] })
+    setLiveQuestion({ pending, index: 0, answers: [], checked: [] })
     setPicker(questionPicker(first, 0, pending.questions.length, []))
   }, [state.pendingQuestion])
 
@@ -1299,11 +1416,13 @@ export function App({
     }
     const composer = liveDraft.current.value
     const seed = composer.trim().length > 0 && !composer.includes('\n') ? composer.trim() : ''
-    setPicker({
+    // A seeded filter starts its selection on the first entry it leaves visible, not on row
+    // 0 of the unfiltered history (Round-5 U01).
+    setPicker(pickerWithFilter({
       action: 'history', title: 'Prompt history',
       subtitle: 'newest first · type to filter · enter fills prompt',
-      rows, index: 0, filter: seed, filterable: true,
-    })
+      rows, index: 0, filter: '', filterable: true,
+    }, seed))
   }
 
   /** A turn's prompt as one clean picker label. */
@@ -1342,14 +1461,18 @@ export function App({
   }, [])
 
   const finishQuestionRow = (row: PickerRow): void => {
-    if (questionFlow === undefined) return
-    const pending = questionFlow.pending
-    const question = pending.questions[questionFlow.index]
+    // The synchronous flow, not the render closure: a coalesced key chunk arrives before
+    // React re-renders, so reading the state here would answer with a stale checked list
+    // and a stale question index (Round-5 U17).
+    const flow = liveQuestion.current
+    if (flow === undefined) return
+    const pending = flow.pending
+    const question = pending.questions[flow.index]
     if (question === undefined) return
     let answer: QuestionAnswer
     if (question.multiSelect === true) {
       if (row.value !== QUESTION_DONE) return
-      answer = { id: question.id, selected: [...questionFlow.checked] }
+      answer = { id: question.id, selected: [...flow.checked] }
     } else if (row.value.startsWith('typed:')) {
       const custom = row.value.slice(6).trim()
       if (custom.length === 0) return
@@ -1359,28 +1482,31 @@ export function App({
     } else {
       answer = { id: question.id, selected: [row.value] }
     }
-    const answers = [...questionFlow.answers, answer]
-    const next = questionFlow.index + 1
+    const answers = [...flow.answers, answer]
+    const next = flow.index + 1
     const nextQuestion = pending.questions[next]
     if (nextQuestion !== undefined) {
-      setQuestionFlow({ pending, index: next, answers, checked: [] })
+      setLiveQuestion({ pending, index: next, answers, checked: [] })
       setPicker(questionPicker(nextQuestion, next, pending.questions.length, []))
       return
     }
-    setQuestionFlow(undefined)
+    setLiveQuestion(undefined)
     setPicker(undefined)
     controller.answerQuestion(answers)
   }
 
   const toggleQuestionRow = (row: PickerRow): void => {
-    if (questionFlow === undefined) return
-    const question = questionFlow.pending.questions[questionFlow.index]
+    const flow = liveQuestion.current
+    if (flow === undefined) return
+    const question = flow.pending.questions[flow.index]
     if (question === undefined) return
     if (row.value === QUESTION_DONE) { finishQuestionRow(row); return }
-    const checked = questionFlow.checked.includes(row.value)
-      ? questionFlow.checked.filter(value => value !== row.value)
-      : [...questionFlow.checked, row.value]
-    setQuestionFlow({ ...questionFlow, checked })
+    // The tick is recorded in the ref first, so the next key of the same stdin chunk reads
+    // the list with this box already ticked (Round-5 U17).
+    const checked = flow.checked.includes(row.value)
+      ? flow.checked.filter(value => value !== row.value)
+      : [...flow.checked, row.value]
+    setLiveQuestion({ ...flow, checked })
     setPicker(current => current === undefined || current.action !== 'question'
       ? current
       : { ...current, rows: questionRows(question, checked) })
@@ -1434,7 +1560,10 @@ export function App({
       return
     }
     if (current.action === 'question') {
-      const question = questionFlow?.pending.questions[questionFlow.index]
+      // The live flow, not the render closure: a coalesced Enter+Down+Enter chunk reaches
+      // this before React re-renders (Round-5 U17).
+      const flow = liveQuestion.current
+      const question = flow?.pending.questions[flow.index]
       if (question?.multiSelect === true) toggleQuestionRow(row)
       else finishQuestionRow(row)
       return
@@ -2682,11 +2811,21 @@ export function App({
         const hit = pickerPress.current
         pickerPress.current = undefined
         if (panelHit && hit !== undefined && hit.x === event.x && hit.y === event.y) {
+          // The layout the press was armed on must still be the one painted: a resize between
+          // press and release moves the picker's top row, so the release cell names another
+          // line — or none at all (Round-5 U02).
+          if (hit.cols !== width || hit.rows !== rows || hit.top !== pickerTop) return
+          // The row is resolved through the frame's own visible line mapping at the RELEASE
+          // coordinates, never by re-reading the index recorded at press time: after a filter
+          // edit or a layout change that index names a different row (Round-5 U02).
+          const lineIndex = event.y - pickerTop
+          const rowAtRelease = lineIndex >= 0 && pickerView !== undefined ? pickerView.lineRows[lineIndex] : undefined
+          if (rowAtRelease === undefined || rowAtRelease !== hit.row) return
           // An approval release answers the request the press was armed against: a hold
           // that started on A's modal and ends on B's confirms neither (Round-4 T01).
           if (activePicker.action === 'approval') {
             if (hit.approvalId !== activePicker.approvalId || !paintedApprovalLive()) return
-            const row = effectiveRows(activePicker)[hit.row]
+            const row = effectiveRows(activePicker)[rowAtRelease]
             // The row under the press must still stand for the value it was armed on: a
             // repaint the press outlived (the full-command inspect view) confirms nothing
             // (Round-4 T03).
@@ -2695,13 +2834,15 @@ export function App({
             return
           }
           // A list-picker release answers the step the press was armed on: the picker open
-          // now must be that same instance (`gen`), and the row it lands on must still stand
-          // for the value the pressed row named — a hold that started on the rewind target
-          // list and ends on the restore-files confirmation's row confirmed that step
-          // instead (Round-4 T02, T03).
+          // now must be that same instance (`gen`) under the same filter, and the row it
+          // lands on must still stand for the value the pressed row named — a hold that
+          // started on the rewind target list and ends on the restore-files confirmation's
+          // row confirmed that step instead (Round-4 T02, T03), and a filter typed while the
+          // button was held renumbered the list (Round-5 U02).
           const live = livePicker.current
           if (live === undefined || live.gen !== hit.gen || live.gen !== activePicker.gen) return
-          const row = effectiveRows(live)[hit.row]
+          if (live.filter !== hit.filter) return
+          const row = effectiveRows(live)[rowAtRelease]
           if (row === undefined || row.value !== hit.value) return
           void choosePicker(live, row)
         }
@@ -2788,6 +2929,9 @@ export function App({
         else setPicker({ ...live, index: row })
         pickerPress.current = {
           x: event.x, y: event.y, row, value: rowEntry.value,
+          // The layout and list view the press was armed on: a resize or a filter edit
+          // between press and release renumbers what the release cell names (Round-5 U02).
+          cols: width, rows, top: pickerTop, filter: live.filter,
           ...(live.action === 'approval' && live.approvalId !== undefined
             ? { approvalId: live.approvalId }
             : { gen: live.gen }),
@@ -2867,44 +3011,93 @@ export function App({
     // Ink drops SGR mouse reports before useInput, so read them off stdin directly (partial frames buffered).
     let pending = ''
     /**
-     * Mouse events parsed off stdin and waiting for their turn.
-     *
-     * Ink reads keys through a `readable` listener, which runs on the next tick of the
-     * event loop (and repaints on its own throttle), while this `data` listener runs
-     * synchronously inside the write that delivered the chunk. A key and a mouse report
-     * that arrived together — `Ctrl+F` immediately followed by a click — were therefore
-     * handled in the opposite order from the one they were sent in: the click ran against a
-     * screen the key had already replaced (Round-4 T04). The events are queued and handled
-     * in a microtask, which runs after Ink's queued input has been dispatched, so every
-     * mouse event is processed against the state its own chunk left behind.
+     * One rung of the stdin stream: a parsed mouse event, or the key bytes that surrounded
+     * it. Both are pushed in the order they were written, so a chunk can be replayed in the
+     * order the terminal sent it (Round-5 U04).
      */
-    const queued: SgrMouseEvent[] = []
-    let flushing = false
-    const flush = (): void => {
-      flushing = false
-      while (queued.length > 0) {
-        const event = queued.shift()
-        if (event !== undefined) mouseRef.current(event)
+    type StdinRung = { kind: 'mouse'; event: SgrMouseEvent } | { kind: 'keys'; text: string }
+    /**
+     * The stdin stream, in its original order, waiting to be applied.
+     *
+     * Ink drops SGR mouse reports before `useInput` and reads keys through a `readable`
+     * listener that runs on the next tick, while this `data` listener runs synchronously
+     * inside the write that delivered the chunk. Handling the mouse events first reversed
+     * `Ctrl+F`-then-click; handling them in a microtask after Ink's keys (Round-4 T04)
+     * reversed click-then-Enter — a coalesced Reject click and `\r` approved the request
+     * instead of rejecting it (Round-5 U04). So the chunk is recorded in stream order and
+     * replayed in it: an `input` listener on Ink's own emitter consumes the keys as Ink
+     * dispatches them, first applying every mouse event that preceded them in the stream,
+     * and a microtask after Ink's readable pass drains whatever the chunk left behind.
+     */
+    const stream: StdinRung[] = []
+    let draining = false
+    const applyMouse = (event: SgrMouseEvent): void => { mouseRef.current(event) }
+    /** Apply one key event Ink has just dispatched, after the stream rungs that precede it. */
+    const onInkInput = (input: unknown): void => {
+      if (typeof input !== 'string' || input.length === 0) return
+      let remaining = input
+      // Bounded: a malformed or dropped sequence may cost one rung per round.
+      for (let guard = 0; guard < 64 && remaining.length > 0; guard += 1) {
+        const head = stream[0]
+        if (head === undefined) break
+        if (head.kind === 'mouse') {
+          stream.shift()
+          applyMouse(head.event)
+          continue
+        }
+        if (remaining.startsWith(head.text)) {
+          remaining = remaining.slice(head.text.length)
+          stream.shift()
+          continue
+        }
+        if (head.text.startsWith(remaining)) {
+          head.text = head.text.slice(remaining.length)
+          remaining = ''
+          break
+        }
+        // The emitted key text and the queued bytes disagree — Ink dropped a sequence it
+        // could not name, or flushed a buffered escape as input. Drop the rung so the cursor
+        // keeps moving through the stream.
+        const before = head.text
+        stream.shift()
+        const at = remaining.indexOf(before)
+        if (at >= 0) remaining = remaining.slice(at + before.length)
       }
+    }
+    /** After Ink's readable pass: apply any mouse event the stream still holds. */
+    const drainStream = (): void => {
+      draining = false
+      while (stream.length > 0) {
+        const rung = stream.shift()
+        if (rung?.kind === 'mouse') applyMouse(rung.event)
+      }
+    }
+    const scheduleDrain = (): void => {
+      if (draining) return
+      draining = true
+      queueMicrotask(drainStream)
     }
     const onData = (data: Buffer | string): void => {
       pending += typeof data === 'string' ? data : data.toString('utf8')
       const pattern = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
       let last = 0
       for (const match of pending.matchAll(pattern)) {
+        const index = match.index ?? 0
+        if (index > last) stream.push({ kind: 'keys', text: pending.slice(last, index) })
         const events = parseMouseChunk(match[0])
-        if (events !== undefined) {
-          for (const event of events) queued.push(event)
-          if (!flushing) {
-            flushing = true
-            queueMicrotask(flush)
-          }
-        }
-        last = (match.index ?? 0) + match[0].length
+        if (events !== undefined) for (const event of events) stream.push({ kind: 'mouse', event })
+        last = index + match[0].length
       }
       const rest = pending.slice(last)
-      pending = /^\x1b(?:\[(?:<(?:[0-9;]*)?)?)?$/.test(rest) ? rest : ''
-      if (pending.length > 32) pending = ''
+      if (rest.length > 0) stream.push({ kind: 'keys', text: rest })
+      const residual = /^\x1b(?:\[(?:<(?:[0-9;]*)?)?)?$/.test(rest) ? rest : ''
+      pending = residual.length > 32 ? '' : residual
+      if (stream.some(rung => rung.kind === 'mouse')) scheduleDrain()
+    }
+    const emitter = internal_eventEmitter
+    if (emitter !== undefined) {
+      const listen = emitter.prependListener ?? emitter.on
+      listen.call(emitter, 'input', onInkInput)
     }
     // A 'data' listener switches stdin into flowing mode, which is what keeps libuv reading
     // fd 0. Publish attach/detach through `mouseInputRef` so Ctrl+G's `suspend` can hand the
@@ -2924,9 +3117,11 @@ export function App({
     attach()
     return () => {
       detach()
+      if (emitter !== undefined) emitter.removeListener('input', onInkInput)
+      stream.length = 0
       mouseInputRef.current = undefined
     }
-  }, [stdin])
+  }, [stdin, internal_eventEmitter])
 
   useEffect(() => () => {
     // A `!<command>` still running when the screen goes must not outlive it: aborting kills
@@ -3079,9 +3274,16 @@ export function App({
       const livePickerIndex = (): number | undefined => (pickerNow.action === 'approval'
         ? approvalSelection()
         : pickerNow.index)
+      /**
+       * The row the keys act on, resolved through the filter: a selection the filter hid
+       * falls back to the first visible row and a filter that matches nothing resolves to
+       * no row at all (Round-5 U01).
+       */
+      const resolvedPickerIndex = (): number | undefined => visiblePickerIndex(pickerNow, livePickerIndex())
       const move = (step: number): void => {
         if (shown.length === 0) return
-        const pos = Math.max(0, shown.indexOf(livePickerIndex() ?? -1))
+        const current = resolvedPickerIndex()
+        const pos = current === undefined ? 0 : Math.max(0, shown.indexOf(current))
         const next = shown[(pos + step + shown.length) % shown.length] ?? 0
         if (pickerNow.action === 'approval') selectApprovalRow(next)
         else setPicker({ ...pickerNow, index: next })
@@ -3093,7 +3295,7 @@ export function App({
           if (pickerNow.approvalId !== undefined) controller.answerApproval('cancelled', pickerNow.approvalId)
         } else if (pickerNow.action === 'question') {
           setPicker(undefined)
-          setQuestionFlow(undefined)
+          setLiveQuestion(undefined)
           controller.cancelQuestion()
         } else setPicker(undefined)
         return
@@ -3101,12 +3303,17 @@ export function App({
       if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { move(1); return }
       // Only the row the picker actually shows can be chosen. `pickerRows` is the
-      // unfiltered list, so indexing it with a fallback (`?? 0`) selected a hidden
-      // row — a session, permission or model the filter had filtered out — whenever
-      // nothing matched. `pickerView.index` is undefined when nothing is visible.
-      const selectedIndex = livePickerIndex()
+      // unfiltered list, so indexing it straight off the carried selection chose a hidden
+      // row — a session, permission or answer the filter had filtered out — and chose row 0
+      // whenever nothing matched (Round-5 U01). Resolution goes through the filter and
+      // names no row at all when nothing is visible.
+      const selectedIndex = resolvedPickerIndex()
       const selectedRow = selectedIndex === undefined ? undefined : pickerRows[selectedIndex]
-      if (pickerNow.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
+      // The live flow decides whether this is a multi-select question: a coalesced chunk
+      // that just advanced to the next question must read the question it advanced to,
+      // not the one the frame painted (Round-5 U17).
+      const liveFlowNow = liveQuestion.current
+      if (pickerNow.action === 'question' && liveFlowNow?.pending.questions[liveFlowNow.index]?.multiSelect === true) {
         if (key.return || chunk === ' ') {
           if (selectedRow !== undefined) void choosePicker(pickerNow, selectedRow)
           return
@@ -3118,11 +3325,11 @@ export function App({
       }
       if (pickerNow.filterable) {
         if (key.backspace || key.delete) {
-          setPicker({ ...pickerNow, filter: [...pickerNow.filter].slice(0, -1).join(''), index: 0 })
+          setPicker(pickerWithFilter(pickerNow, [...pickerNow.filter].slice(0, -1).join('')))
           return
         }
         if (!key.ctrl && !key.meta && !key.escape && !key.return && !key.tab && chunk.length > 0) {
-          setPicker({ ...pickerNow, filter: pickerNow.filter + chunk, index: 0 })
+          setPicker(pickerWithFilter(pickerNow, pickerNow.filter + chunk))
           return
         }
       }
@@ -3506,7 +3713,7 @@ export function App({
       if (live === undefined || live.gen !== activePicker.gen) return
       if (live.filterable) {
         const filterText = pasted.replace(/\s+/g, ' ')
-        setPicker({ ...live, filter: live.filter + filterText, index: 0 })
+        setPicker(pickerWithFilter(live, live.filter + filterText))
       }
       return
     }

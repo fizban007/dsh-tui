@@ -94,7 +94,16 @@ export interface SessionUsage {
 }
 
 export interface PendingApproval {
-  /** Stable identity of this request: the host's `callId` when it sent one, else a counter id. */
+  /**
+   * Opaque controller-lifetime token for this request: monotonic and never reused, and never
+   * derived from the provider's `callId` (which rides in {@link callId}).
+   *
+   * A provider may reuse a `callId` for a later request (`callId: 'a'` again after a cancel
+   * or a new session), so an identity built from it let a delayed grant for the earlier
+   * request settle the later one (Round-5 U03). Every answer path — the modal, a profile's
+   * asynchronous `handleApprovalChoice`, a mouse click — names this token, and a token whose
+   * request has settled is a no-op.
+   */
   id: string
   /** The session the request is for (the host sends it); undefined on older servers. */
   sessionId?: string
