@@ -435,11 +435,17 @@ function nonBlankString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** The exact top-level keys {@link buildCompactionSchema} declares (`additionalProperties: false`). */
+const HANDOFF_KEYS = new Set(['goal', 'completed_edits', 'open_issues', 'touched_files']);
+
+/** The exact keys one `touched_files` item declares (`additionalProperties: false`). */
+const TOUCHED_FILE_KEYS = new Set(['path', 'note']);
+
 /**
  * One compaction answer parsed against the required handoff schema.
  *
  * Returns the parsed object only when `raw` (optionally inside a Markdown fence) is a JSON
- * value that actually carries a usable handoff (review F13, re-audit H12):
+ * value that actually carries a usable handoff (review F13, re-audit H12, Round-3 R20):
  * - every required field is present with its declared type — `goal` (string),
  *   `completed_edits` / `open_issues` / `touched_files` (arrays);
  * - `goal` is not blank, and every `completed_edits` / `open_issues` item is a non-blank
@@ -447,7 +453,11 @@ function nonBlankString(value) {
  *   `Compacted session context:\nGoal: \n` over thousands of tokens of live history;
  * - every `touched_files` item is an object with a non-empty `path` and a non-blank `note`,
  *   and — when `allowedPaths` is given — a `path` the session actually touched (the schema's
- *   `enum`): a hallucinated citation is a schema violation, not something to print.
+ *   `enum`): a hallucinated citation is a schema violation, not something to print;
+ * - no key outside the declared set appears at either object level, because the schema
+ *   closes both with `additionalProperties: false` and the handoff formatter prints only the
+ *   declared keys: an extra `remaining_steps: [...]` would otherwise be accepted and
+ *   silently dropped from the handoff that replaces the live history (Round-3 R20).
  *
  * `undefined` otherwise: an unparseable or schema-violating answer is not a summary.
  *
@@ -469,6 +479,12 @@ export function parseCompactionPayload(raw, allowedPaths = undefined) {
     return undefined;
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  // `additionalProperties: false` at the top level (Round-3 R20): an extra key is a schema
+  // violation, and the formatter prints only the declared keys, so accepting it would drop
+  // whatever it carried from the handoff that replaces the live history.
+  for (const key of Object.keys(parsed)) {
+    if (!HANDOFF_KEYS.has(key)) return undefined;
+  }
   if (!nonBlankString(parsed.goal)) return undefined;
   if (!Array.isArray(parsed.completed_edits)
     || !Array.isArray(parsed.open_issues)
@@ -483,6 +499,10 @@ export function parseCompactionPayload(raw, allowedPaths = undefined) {
     : (allowedPaths instanceof Set ? allowedPaths : new Set(allowedPaths));
   for (const item of parsed.touched_files) {
     if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined;
+    // The item schema is closed too: only `path` and `note` are printed from a citation.
+    for (const key of Object.keys(item)) {
+      if (!TOUCHED_FILE_KEYS.has(key)) return undefined;
+    }
     if (!nonBlankString(item.path) || !nonBlankString(item.note)) return undefined;
     if (permitted !== undefined && !permitted.has(item.path)) return undefined;
   }

@@ -70,15 +70,26 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    * its own changes: without this record of what the earlier settlement already put in the
    * repository, a late sibling writing `f/child` over a landed file `f` (or `f` over a
    * landed `f/child`) replaced it with no structural conflict at all (re-audit H08).
+   *
+   * The owner of each path comes from the settlement's own `modified_path_owners` map when
+   * it carries one — a merge attributes every landed path (and candidate) to the sibling
+   * that produced it (Round-3 R16). `fallbackOwner` (the awaiting last joiner, or the batch's
+   * single owner) covers a single-workspace apply with no per-path map: one workspace, one
+   * owner, so every path it landed is its own.
    * @param {Map<string, any>} landed
    * @param {any} applied
-   * @param {any} owner
+   * @param {any} fallbackOwner
    */
-  const recordLanded = (landed, applied, owner) => {
+  const recordLanded = (landed, applied, fallbackOwner) => {
     if (!(landed instanceof Map)) return;
     const paths = Array.isArray(applied?.modified_paths) ? applied.modified_paths : [];
+    const owners = applied?.modified_path_owners;
+    const perPath = owners !== null && typeof owners === 'object' && !Array.isArray(owners) ? owners : undefined;
     for (const rel of paths) {
-      if (typeof rel === 'string' && rel.length > 0) landed.set(rel, owner);
+      if (typeof rel !== 'string' || rel.length === 0) continue;
+      // Own keys only: `rel` is a repository path and must never resolve off the prototype.
+      const owner = perPath !== undefined && Object.hasOwn(perPath, rel) ? perPath[rel] : undefined;
+      landed.set(rel, owner === undefined || owner === null ? fallbackOwner : owner);
     }
   };
 

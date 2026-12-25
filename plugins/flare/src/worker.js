@@ -1128,6 +1128,10 @@ export async function runWorker({
    * trunk's turns carry — the real tool name from the history's call ids, and `image_url`
    * entries for image blocks (re-audit M10). Absent on a service without it, in which case
    * `btwWireMessages` falls back to its plain text mapping.
+   *
+   * The mapping reads `btwToolNames` through its binding, so a rebuild that mints a fresh
+   * root from a newer transcript snapshot swaps the seed for the retry's delta too
+   * (Round-3 R19).
    */
   const btwImageCache = new Map();
   const btwMapping = kind === 'btw' && typeof service.adapter?.mapMessages === 'function'
@@ -1421,6 +1425,11 @@ export async function runWorker({
             currentContinuationId = rebuilt.parentContinuationId;
             allTurnCalls = Array.isArray(rebuilt.allTurnCalls) ? rebuilt.allTurnCalls : [];
             btwTrailingMessages = Array.isArray(rebuilt.trailing) ? rebuilt.trailing : [];
+            // The rebuilt root came from a transcript snapshot that may already declare a
+            // call the original mapper never saw: replace the tool-name seed the delta's
+            // message mapping reads, or that result would be replayed with no name
+            // (Round-3 R19).
+            if (rebuilt.toolNames instanceof Map) btwToolNames = rebuilt.toolNames;
             deltaMessages = await btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt, btwMapping);
             // The failed attempt consumed no round: retry as the same first round.
             round -= 1;

@@ -8,14 +8,20 @@ import { makeWorkspace } from './support/workspaces.mjs';
 import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js';
 
 /**
- * F01, F07, F08, F09 of the v0.5.3 review, H07 of the re-audit and M07/M08 of the second one:
- * a nested write (`f/child`) must not convert an existing file `f` into a directory — nor
- * delete one that appeared after the write; a text edit must not rewrite non-UTF-8 bytes it
- * was never asked to touch; a permission change made in the overlay must survive later
- * writes; a missing or non-string argument must be refused at runtime instead of truncating a
- * file or inserting the literal `undefined`; a path the worker removed (`rm f`) must still be
- * writable, with a recreated directory hiding the deleted lower tree again; and the merged
- * read view must keep an opaque ancestor opaque at every depth beneath it.
+ * F01, F07, F08, F09 of the v0.5.3 review, H07 of the re-audit, M07/M08 of the second one and
+ * R11/R12/R14 of the third one: a nested write (`f/child`) — through the file tools or through
+ * a shell command — must not convert an existing file `f` into a directory, nor delete one
+ * that appeared after the write; a directory the editor created at the staged path, or an
+ * edit it made to a file the worker copied up, must survive the single apply (kept beside a
+ * conflict candidate or three-way merged, never overwritten); a text edit must not rewrite
+ * non-UTF-8 bytes it was never asked to touch; a permission change made in the overlay must
+ * survive later writes; a missing or non-string argument must be refused at runtime instead
+ * of truncating a file or inserting the literal `undefined`; a path the worker removed
+ * (`rm f`) must still be writable, with a recreated directory hiding the deleted lower tree
+ * again; a file the editor saved under a re-created directory after the removal must survive
+ * the apply; a recreation that fails after `mkdir -p` must leave no empty parent directory
+ * behind (R18); and the merged read view must keep an opaque ancestor opaque at every depth
+ * beneath it.
  */
 
 /** A canonical repository directory, removed by the caller. */
@@ -341,6 +347,45 @@ test('apply still replaces an ancestor whose type did not change since the write
   }
 });
 
+test('apply keeps a repository file saved above a shell-created directory (R11)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n' });
+    const workspace = makeWorkspace(repo);
+    // A shell command creates the directory `f` over a path that is absent in the
+    // repository; the file tools are not involved, so the ancestor kind has to come from
+    // the upper layer the command left behind.
+    const ran = await workspace.shell('mkdir f && echo A > f/child', '.', 30);
+    assert.equal(ran.isError, false, ran.content);
+    assert.deepEqual([...workspace.ancestorSnapshots], [['f', 'absent']]);
+
+    // The user saves a regular file `f` in the live repository before the overlay applies.
+    const userBytes = 'saved by the user\n';
+    await fs.writeFile(path.join(repo, 'f'), userBytes);
+
+    const applied = await workspace.applyToRepo();
+    // The repository's file survived untouched, and no directory replaced it.
+    const stat = await fs.lstat(path.join(repo, 'f'));
+    assert.equal(stat.isFile(), true, 'f must still be a regular file');
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), userBytes);
+    // The staged change is a structural conflict that preserves the shell's bytes.
+    assert.equal(applied.conflicts.length, 1, JSON.stringify(applied.conflicts));
+    const conflict = applied.conflicts[0];
+    assert.equal(conflict.rel, 'f/child');
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry f is a regular file now but was absent when this worker wrote f\/child; kept the repository's entry and preserved this change as f~child\.conflict/);
+    assert.deepEqual(conflict.candidates, ['f~child.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f~child.conflict'), 'utf8'), 'A\n');
+    assert.equal(await exists(path.join(repo, 'f', 'child')), false);
+    assert.ok(!applied.modified_paths.includes('f/child'), JSON.stringify(applied.modified_paths));
+    assert.deepEqual(applied.modified_paths, ['f~child.conflict']);
+    // The unrelated file is untouched.
+    assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'an unrelated repository file\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a file removed in the overlay can be written again (M07)', async () => {
   const repo = await makeRepo();
   try {
@@ -453,6 +498,159 @@ test('a failed recreation puts the deletion marker back (M07)', async () => {
   }
 });
 
+test('a failed nested recreation removes the parents it created and puts the whiteout back (R18)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'f/keep.txt': 'keep\n', 'f/sub/old.txt': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    // `rm -rf f` leaves a whiteout for the whole directory; the worker then tries to write
+    // beneath it with a name no filesystem accepts.
+    await fs.writeFile(path.join(workspace.upper, '.wh.f'), '');
+
+    const failed = await workspace.write(`f/sub/${'x'.repeat(300)}`, 'too long\n');
+    assert.equal(failed.isError, true);
+
+    // The parents `mkdir -p` created (`f` and `f/sub`) are both gone — the old restore only
+    // removed `f`, which `f/sub` kept non-empty, leaving an empty `f/sub` in the overlay.
+    assert.equal(await exists(path.join(workspace.upper, 'f')), false, 'no recreated parent survives');
+    assert.equal(await exists(path.join(workspace.upper, '.wh.f')), true, 'the whiteout is back where it was');
+
+    // The merged view still shows `f` deleted, the change set names the deletion alone, and
+    // applying never installs an empty `f/sub` directory.
+    assert.equal((await workspace.read('f/keep.txt')).isError, true, 'the path is still deleted');
+    assert.deepEqual(await workspace.changedFiles(), [{ rel: 'f', kind: 'deleted' }]);
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.modified_paths, ['f']);
+    assert.equal(await exists(path.join(repo, 'f')), false, 'no empty recreated directory is installed');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply keeps a directory the editor created where the overlay staged a file (R12)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n' });
+    const workspace = makeWorkspace(repo);
+    // The worker stages a new regular file `f`; `f` is absent in the repository.
+    const wrote = await workspace.write('f', 'the worker bytes\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f')?.kind, 'absent');
+
+    // The editor creates a directory `f` holding its own saved file before the apply.
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'saved.txt'), 'the editor saved this\n');
+
+    const applied = await workspace.applyToRepo();
+    // `f` is still the editor's directory with its file inside — nothing was `rm -rf`'d.
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'saved.txt'), 'utf8'), 'the editor saved this\n');
+    // The staged file is reported as a structural conflict and preserved beside the directory.
+    assert.equal(applied.conflicts.length, 1, JSON.stringify(applied.conflicts));
+    const conflict = applied.conflicts[0];
+    assert.equal(conflict.rel, 'f');
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository holds a directory at f that appeared after this worker staged the change; kept the directory and preserved this change as f\.conflict/);
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'the worker bytes\n');
+    assert.ok(!applied.modified_paths.includes('f'), JSON.stringify(applied.modified_paths));
+    assert.deepEqual(applied.modified_paths, ['f.conflict']);
+
+    // A directory the workspace itself replaced (`rm -r d && touch d`) is recorded as a
+    // directory in the base and still lands, unchanged by the new check.
+    const replacing = makeWorkspace(repo);
+    await writeFiles(repo, { 'd/old.txt': 'old\n' });
+    const removed = await replacing.shell('rm -r d', '.', 30);
+    assert.equal(removed.isError, false, removed.content);
+    const replaced = await replacing.write('d', 'now a file\n');
+    assert.equal(replaced.isError, false, replaced.content);
+    assert.equal(replacing.baseSnapshots.get('d')?.kind, 'dir');
+    const replacedApplied = await replacing.applyToRepo();
+    assert.deepEqual(replacedApplied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'd'))).isFile(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'd'), 'utf8'), 'now a file\n');
+    // The unrelated file is untouched.
+    assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'an unrelated repository file\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a staged symlink keeps an editor directory at its path too (R12)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'target.txt': 'target\n' });
+    const workspace = makeWorkspace(repo);
+    // A shell command creates the link `f -> target.txt` in the overlay.
+    await fs.symlink('target.txt', path.join(workspace.upper, 'f'));
+    // The base snapshot the shell record takes sees `f` absent in the repository.
+    await workspace.recordBaseSnapshot('f');
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'saved.txt'), 'saved\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'saved.txt'), 'utf8'), 'saved\n');
+    assert.equal(applied.conflicts.length, 1, JSON.stringify(applied.conflicts));
+    assert.equal(applied.conflicts[0].kind, 'structural');
+    assert.deepEqual(applied.conflicts[0].candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'target.txt');
+    assert.deepEqual(applied.modified_paths, ['f.conflict']);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply merges an edit the editor made after the worker copied a file up (R12)', async () => {
+  const repo = await makeRepo();
+  try {
+    await fs.writeFile(path.join(repo, 'notes.txt'), 'line one\nline two\nline three\n');
+    const workspace = makeWorkspace(repo);
+    // The worker edits the last line; the recorded base is the bytes it read.
+    const edited = await workspace.edit('notes.txt', 'line three', 'line three (worker)');
+    assert.equal(edited.isError, false, edited.content);
+    assert.equal(workspace.baseSnapshots.get('notes.txt')?.kind, 'file');
+    assert.match(workspace.baseSnapshots.get('notes.txt')?.bytes?.toString('utf8') ?? '', /line three\n$/);
+
+    // The editor changes a different line before the apply.
+    await fs.writeFile(path.join(repo, 'notes.txt'), 'line one (editor)\nline two\nline three\n');
+
+    const applied = await workspace.applyToRepo();
+    // Both edits survive the three-way merge instead of the editor's work being overwritten.
+    assert.equal(applied.conflicts.length, 0, JSON.stringify(applied.conflicts));
+    assert.equal(
+      await fs.readFile(path.join(repo, 'notes.txt'), 'utf8'),
+      'line one (editor)\nline two\nline three (worker)\n',
+    );
+    assert.ok(applied.modified_paths.includes('notes.txt'));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply marks up a conflicting edit the editor made on the same line (R12)', async () => {
+  const repo = await makeRepo();
+  try {
+    await fs.writeFile(path.join(repo, 'notes.txt'), 'one\ntwo\nthree\n');
+    const workspace = makeWorkspace(repo);
+    const edited = await workspace.edit('notes.txt', 'two', 'two worker');
+    assert.equal(edited.isError, false, edited.content);
+    // The editor changed the very same line.
+    await fs.writeFile(path.join(repo, 'notes.txt'), 'one\ntwo editor\nthree\n');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'notes.txt');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'text');
+    assert.match(conflict.reason, /external edit — 1 merge conflict\(s\) with the repository's copy; conflict markers written/);
+    const merged = await fs.readFile(path.join(repo, 'notes.txt'), 'utf8');
+    assert.match(merged, /<<<<<<< ours\ntwo editor\n=======\ntwo worker\n>>>>>>> theirs/);
+    assert.ok(applied.modified_paths.includes('notes.txt'));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('the merged read view keeps an opaque ancestor opaque at every depth (M08)', async () => {
   const repo = await makeRepo();
   try {
@@ -484,6 +682,67 @@ test('the merged read view keeps an opaque ancestor opaque at every depth (M08)'
     assert.equal(fromSub.isError, false, fromSub.content);
     assert.match(fromSub.content, /new needle/);
     assert.doesNotMatch(fromSub.content, /old\.txt/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('apply keeps the files the editor saved under a re-created directory (R14)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, {
+      'd/old.txt': 'repository old\n',
+      'd/sub/deep.txt': 'under a re-created subdirectory\n',
+      'd/gone/old.txt': 'the whole subtree was deleted\n',
+      'g.txt': 'an unrelated repository file\n',
+    });
+    const workspace = makeWorkspace(repo);
+    // `rm -rf d && mkdir d && touch d/fresh`: the overlay drops the repository's `d` and
+    // records the tree it deleted as the deletion's scope.
+    const removed = await workspace.shell('rm -rf d && mkdir d && touch d/fresh', '.', 30);
+    assert.equal(removed.isError, false, removed.content);
+    assert.equal(workspace.deletionScopes.has('d'), true, 'the removal recorded its deletion scope');
+
+    // The editor then saves a new file under the re-created directory, adds one inside a
+    // deleted subdirectory, and changes the content of a file the worker deleted.
+    await fs.writeFile(path.join(repo, 'd/new.txt'), 'editor added after the removal\n');
+    await fs.writeFile(path.join(repo, 'd/sub/added.txt'), 'editor added under the deleted subdirectory\n');
+    await fs.writeFile(path.join(repo, 'd/old.txt'), 'editor changed this after the removal\n');
+
+    // The change set names only what the overlay really deleted (and what it created).
+    const changes = (await workspace.changedFiles()).map(change => `${change.kind}:${change.rel}`).sort();
+    assert.deepEqual(changes, [
+      'created:d/fresh',
+      'deleted:d/gone',
+      'deleted:d/sub/deep.txt',
+    ]);
+    assert.deepEqual(
+      workspace.deletionPreserved.map(entry => `${entry.root}:${entry.rel}:${entry.reason}`).sort(),
+      ['d:d/new.txt:added', 'd:d/old.txt:modified', 'd:d/sub/added.txt:added'],
+    );
+
+    const applied = await workspace.applyToRepo();
+    // The editor's additions and its edit of the deleted file are all still there…
+    assert.equal(await fs.readFile(path.join(repo, 'd/new.txt'), 'utf8'), 'editor added after the removal\n');
+    assert.equal(await fs.readFile(path.join(repo, 'd/sub/added.txt'), 'utf8'), 'editor added under the deleted subdirectory\n');
+    assert.equal(await fs.readFile(path.join(repo, 'd/old.txt'), 'utf8'), 'editor changed this after the removal\n');
+    // …the entries the overlay deleted and nobody touched since are gone…
+    assert.equal(await exists(path.join(repo, 'd/sub/deep.txt')), false);
+    assert.equal(await exists(path.join(repo, 'd/gone')), false, 'the untouched deleted subtree went whole');
+    // …the re-created directory's own file landed, and the unrelated repository file is untouched.
+    assert.equal(await fs.readFile(path.join(repo, 'd/fresh'), 'utf8'), '');
+    assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'an unrelated repository file\n');
+
+    // Every preserved entry is reported as a structural conflict; the deleted ones are not.
+    const structural = applied.conflicts.filter(conflict => conflict.kind === 'structural');
+    assert.deepEqual(structural.map(conflict => conflict.rel).sort(), ['d/new.txt', 'd/old.txt', 'd/sub/added.txt']);
+    const added = structural.find(conflict => conflict.rel === 'd/new.txt');
+    assert.match(added.reason, /the repository entry d\/new\.txt was added after this worker removed d; kept it/);
+    assert.deepEqual(added.candidates, []);
+    const modified = structural.find(conflict => conflict.rel === 'd/old.txt');
+    assert.match(modified.reason, /the repository entry d\/old\.txt was changed after this worker removed d; kept it/);
+    // The preserved entries are not claimed as changes of this apply.
+    assert.deepEqual(applied.modified_paths, ['d/fresh', 'd/gone', 'd/sub/deep.txt']);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

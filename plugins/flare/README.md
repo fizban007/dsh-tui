@@ -134,7 +134,11 @@ thread registers only `scout`, `audit`, and `modify`:
   marker the overlay left in the upper layer — an overlayfs `0/0` whiteout or a
   `.wh.<name>` marker — is cleared before the write, and put back when the write
   fails, so a failed recreation keeps the deletion instead of resurrecting the
-  repository's file (re-audit M07). A directory recreated where a deleted one
+  repository's file (re-audit M07); the parent directories the write created
+  (`f`, `f/sub` for `write('f/sub/<name>')` after `rm -rf f`) are removed again,
+  deepest first and only while empty, before the marker goes back, so a failed
+  write under a removed path never leaves an empty recreated directory to be
+  applied (Round-3 R18). A directory recreated where a deleted one
   stood is marked opaque (the `user.overlay.opaque` attribute plus the
   `.wh..wh..opq` marker the merged-view readers understand), and the merged read
   view carries that opacity down every level beneath it: after
@@ -166,14 +170,44 @@ thread registers only `scout`, `audit`, and `modify`:
   of `modified_paths`, and its incoming bytes are preserved at a flattened
   root-level candidate (`<path with / as ~>.conflict`) that needs no directory
   under the kept entry (re-audit H07). Ancestor entry kinds are recorded on the
-  first write (`OverlayWorkspace.ancestorSnapshots`) and in the batch's pre-batch
-  snapshot (`captureBaseSnapshot`), and revalidated before every apply and merge.
+  first write and, after every overlay shell command, for the whole upper layer
+  the command left behind — the repository is mounted read-only beneath the
+  overlay, so its entry kinds are still the pre-mutation state then
+  (`OverlayWorkspace.ancestorSnapshots`) — plus in the batch's pre-batch snapshot
+  (`captureBaseSnapshot`), and revalidated before every apply and merge, so a
+  directory a shell command created (`mkdir f && echo A > f/child`) keeps a
+  regular file the user later saved at `f` (Round-3 R11).
   A sibling that reports after its batch flushed merges alone, so the paths the
   earlier settlement already landed take part in the same rule: a landed `f` and a
   late `f/child` (or the reverse) is a structural conflict with the directory form
   owning the path, the lost leaf preserved as a candidate, and both sides reported
   — the batch coordinator carries those landed paths and owners in its per-key
-  settled record (`meta.landed`, re-audit H08).
+  settled record (`meta.landed`, re-audit H08). The owner is per path, not per
+  settlement: a merge returns `modified_path_owners` (and the single-workspace
+  apply wrapper supplies the same map for its one owner), and the batcher copies
+  it into `landed` path by path, so after a two-worker flush (`A` wrote `f`, `B`
+  wrote `g`) a late `C(g/child)` names `B` as the owner of `g` instead of
+  attributing every landed path to the last joiner (Round-3 R16).
+  Two siblings proposing the **same path** as incompatible entry kinds — one a
+  regular file, one a symlink — are a structural conflict in either merge order
+  (Round-3 R13): the regular file owns the path, the symlink proposal never lands
+  there, both proposals (the file's bytes and the link's target text) are preserved
+  as candidates, and both owners are reported. A regular-file write replaces a
+  symlink standing at its destination instead of following it, so a sibling's link
+  target is never written through unreported.
+  The destination's own entry kind is part of the recorded base too (Round-3 R12):
+  each path's first copy-up records whether the repository held a file, a
+  symlink, a directory or nothing, so a directory the editor created at a staged
+  path (`f` saved as a directory holding `f/saved.txt` while the worker staged a
+  regular file or a symlink `f`) is kept intact — the single apply and the merge
+  both report it as a structural conflict and preserve the staged bytes (or link
+  target) as `f.conflict` instead of `rm -rf`'ing it — while a directory the
+  workspace itself replaced (`rm -r d && touch d`, a directory in the recorded
+  base) still lands. The single apply also three-way merges a file the editor
+  edited after the worker copied it up against the recorded base bytes
+  (`git merge-file`), writing conflict markers with a `text` conflict record when
+  both sides changed the same lines, and keeps the editor's file with a
+  `<path>.conflict` candidate when the merge tool is unavailable.
   A deleted subtree — the whole-directory deletion an opaque re-created directory
   (`rm -rf d && mkdir d`) or a whiteout puts in the change set — is compared
   against every sibling path that lives beneath it (in the merge, or landed by an
@@ -181,7 +215,12 @@ thread registers only `scout`, `audit`, and `modify`:
   so it would take a sibling's addition or edit with it; when a sibling still
   lives beneath it the deletion is not applied, the subtree stays in the
   repository, the sibling's version lands at its own path, and both participants
-  are reported as `kind: 'structural'` (re-audit H10).
+  are reported as `kind: 'structural'` (re-audit H10); and the deletion is bounded
+  by the *deletion scope* captured when the overlay removed or re-created the tree
+  (`OverlayWorkspace.deletionScopes`): what stood there then and is unchanged since
+  is deleted, while a file the editor added or changed under it afterwards is kept
+  and reported as a structural conflict of the sibling whose removal it survived,
+  in the single apply and the merge alike (Round-3 R14).
   A candidate name is reserved against the siblings' own proposals: every path a
   sibling proposes and every directory prefix a proposal needs is claimed before
   any candidate is allocated, so a third sibling writing `f.conflict/nested` (or
@@ -190,7 +229,16 @@ thread registers only `scout`, `audit`, and `modify`:
   (`f.conflict.1`), or the flattened root-level name when a sibling's leaf claims
   that whole family. Every candidate a conflict reports is verified to exist after
   apply; one a change still displaced is rewritten and renamed in its record
-  (re-audit H11).
+  (re-audit H11). A candidate only ever preserves a copy, so it destroys nothing:
+  its parent directories are created without replacing anything, and when a live
+  file or symlink stands where a directory would have to go (`f` saved while the
+  batch staged `f/g`) the copy falls back to the flat `f~g.conflict` name at the
+  repository root, leaving `f` untouched (Round-3 R10). A leaf longer than one
+  repository path component is bounded (the stem is truncated and a short hash
+  kept, `.conflict` preserved), and once `.conflict.1`…`.conflict.100` are all
+  taken a bounded unique name (`<name>.conflict.u<hex>`) is allocated; a conflict
+  whose content could not be preserved at all says so explicitly instead of
+  naming "a candidate" (Round-3 R17).
 - Conflicts are reported on the worker that owns them (`src/conflicts.js`). Only
   the last sibling to join awaits the merge, so its `modify` tool result carries a
   `Conflicts (N):` section for **its own** conflicts and reports `success: false`
@@ -286,7 +334,11 @@ thread registers only `scout`, `audit`, and `modify`:
   stand-ins and trailing text in that order (re-audit M09). Trailing messages are
   mapped by the trunk adapter's own message mapping when the service has one, so
   a trailing tool result and user message reach the fork with the real tool name
-  and `image_url` parts instead of an `[image]` placeholder (re-audit M10).
+  and `image_url` parts instead of an `[image]` placeholder (re-audit M10). The
+  call-id→tool-name map is taken from the same transcript snapshot that produced
+  the anchor or minted the root, and a rebuild replaces the mapping's seed with
+  its own snapshot, so a `modify`/`scout`/`audit` result the trunk wrote while the
+  fork was in flight is replayed under its real tool name (Round-3 R19).
 - Every worker call — `scout`, `audit`, `modify` and `/btw` — also leaves one
   compact `plugin:flare/worker` record in the parent DSH session log
   (`src/worker-log.js`): the task, outcome (`succeeded` / `failed` /

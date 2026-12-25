@@ -183,6 +183,88 @@ export function compactionRejectionReason(completed, raw, touchedFiles = undefin
   return undefined;
 }
 
+/**
+ * The text a summary result carries: every `text` block of its `summary`, joined.
+ *
+ * The basic compaction engine answers `{ summary: ContentBlock[], provider, model, … }`,
+ * and the text blocks are what the transaction persists as the replacement context.
+ */
+function summaryText(result) {
+  const blocks = Array.isArray(result?.summary) ? result.summary : [];
+  const parts = [];
+  for (const block of blocks) {
+    if (block !== null && typeof block === 'object' && block.type === 'text') parts.push(String(block.text ?? ''));
+  }
+  return parts.join('\n');
+}
+
+/**
+ * Whether `text` is (optionally fenced) JSON that parses to a plain object — i.e. the answer
+ * is an attempt at the structured handoff rather than prose.
+ */
+function parsesAsJsonObject(text) {
+  let candidate = text.trim();
+  if (candidate.startsWith('```json')) candidate = candidate.slice(7);
+  else if (candidate.startsWith('```')) candidate = candidate.slice(3);
+  if (candidate.endsWith('```')) candidate = candidate.slice(0, -3);
+  candidate = candidate.trim();
+  if (!candidate.startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(candidate);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/** The handoff labels a summary may print; a summary carrying only these says nothing. */
+const HANDOFF_LABEL_PREFIX = /^(?:Compacted session context:|Goal:|Completed edits:|Open issues:|Touched files:)/;
+
+/** The content lines of a summary once the handoff labels and bullet markers are stripped. */
+function summaryResidue(text) {
+  return text
+    .split('\n')
+    .map(line => line.trim())
+    .map(line => line.replace(HANDOFF_LABEL_PREFIX, '').trim())
+    .map(line => line.replace(/^-\s*/, '').trim())
+    .filter(line => line.length > 0);
+}
+
+/**
+ * Why a basic-compaction result is not a usable summary, or `undefined` when it is
+ * (Round-3 R09).
+ *
+ * The Flare answer was already gated by {@link compactionRejectionReason}; the basic
+ * fallback's own output was returned unchecked, so a basic model that echoed the rejected
+ * handoff JSON (`{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}`),
+ * answered with whitespace, or printed only the handoff boilerplate
+ * (`Compacted session context:\nGoal: \n`) still replaced thousands of tokens of live
+ * history. The same rule applies to whatever the fallback produced:
+ * - no text at all, or only whitespace: nothing was summarized;
+ * - text that parses as a JSON object: it is a structured handoff attempt, so it is usable
+ *   only when `parseCompactionPayload` accepts it;
+ * - text whose content is nothing but the handoff labels (`Compacted session context:`,
+ *   `Goal:`, the list headers and empty bullets): the formatter's empty shell, not a summary.
+ *
+ * Valid basic prose is kept as-is.
+ *
+ * @param {any} result the basic summarizer's result
+ * @param {Iterable<string>} [touchedFiles] the paths the session touched, for citation checks
+ * @returns {string | undefined}
+ */
+export function basicSummaryRejectionReason(result, touchedFiles = undefined) {
+  const trimmed = summaryText(result).trim();
+  if (trimmed.length === 0) return 'the summary was empty';
+  if (parsesAsJsonObject(trimmed)) {
+    if (parseCompactionPayload(trimmed, touchedFiles) === undefined) {
+      return 'the summary is not a valid handoff payload';
+    }
+    return undefined;
+  }
+  if (summaryResidue(trimmed).length === 0) return 'the summary carried only handoff boilerplate';
+  return undefined;
+}
+
 /** gRPC statuses that mean the continuation itself is gone (5 = NOT_FOUND, 9 = FAILED_PRECONDITION). */
 const UNAVAILABLE_GRPC_CODES = new Set([5, 9]);
 /** The protocol's lowercase string form and the uppercase enum name both normalise to these. */
@@ -275,19 +357,44 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     return result;
   }
 
+  /**
+   * The basic compaction path, with its own result validated (Round-3 R09).
+   *
+   * The Flare answer is gated by {@link compactionRejectionReason}, but the basic
+   * summarizer's output used to be returned unchecked: a basic model that echoed the
+   * rejected handoff JSON, answered with whitespace or printed only the handoff labels
+   * still replaced the live history. {@link basicSummaryRejectionReason} applies the same
+   * usefulness rule to whatever came back; when the basic path is unusable too the error
+   * propagates, the compaction transaction fails, and the active context stays in place.
+   *
+   * @param {any} input the selected span
+   * @param {any} agent
+   * @param {AbortSignal} [signal]
+   * @param {Iterable<string>} [touched] the paths the session touched, for citation checks
+   * @returns {Promise<any>} the basic summarizer's result
+   */
+  async basicSummary(input, agent, signal, touched = undefined) {
+    const result = await super.summarize(input, agent, signal);
+    const rejection = basicSummaryRejectionReason(result, touched);
+    if (rejection !== undefined) {
+      throw new Error(`compaction: basic summary rejected (${rejection}) — keeping the active history`);
+    }
+    return result;
+  }
+
   async summarize(input, agent, signal) {
     const flare = this.ctx.get('flare');
-    if (flare === undefined) return super.summarize(input, agent, signal);
+    const touched = getTouchedFiles(agent.session.id);
+    if (flare === undefined) return this.basicSummary(input, agent, signal, touched);
     const session = agent.session;
     const parentContinuationId = lastAssistantContinuation(session, flare.client?.baseURL);
-    if (parentContinuationId === undefined) return super.summarize(input, agent, signal);
+    if (parentContinuationId === undefined) return this.basicSummary(input, agent, signal, touched);
     let capabilities;
     try {
       capabilities = await flare.adapter.capabilities(signal);
     } catch {
-      return super.summarize(input, agent, signal);
+      return this.basicSummary(input, agent, signal, touched);
     }
-    const touched = getTouchedFiles(session.id);
     const schemaJson = buildCompactionSchema(touched);
     const prompt = buildCompactionPrompt(schemaJson);
     const model = agent.model?.current?.();
@@ -298,7 +405,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     // messages the server was never shown (review F12). A span that cannot be aligned with
     // the continuation at all is summarized through the basic path instead.
     const spanSuffix = spanSuffixAfterContinuation(input, parentContinuationId);
-    if (spanSuffix === undefined) return super.summarize(input, agent, signal);
+    if (spanSuffix === undefined) return this.basicSummary(input, agent, signal, touched);
     const start = {
       parent_continuation_id: parentContinuationId,
       delta_messages: [
@@ -349,7 +456,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       }
     } catch (error) {
       if (isContinuationUnavailableError(error)) {
-        return super.summarize(input, agent, signal);
+        return this.basicSummary(input, agent, signal, touched);
       }
       throw error;
     } finally {
@@ -359,19 +466,21 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       releaseContinuation();
     }
     if (completed === undefined && compactionContinuationId === undefined) {
-      return super.summarize(input, agent, signal);
+      return this.basicSummary(input, agent, signal, touched);
     }
     // A stream that "completed" is still no summary when the turn was cut short, produced no
     // text, or answered outside the handoff schema: replacing the active history with a bare
     // `Compacted session context:` line hides the selected span from every later request
-    // (review F13). Summarize through the basic path instead — and when that fails too, the
-    // error propagates so the caller keeps the history it has.
+    // (review F13). Summarize through the basic path instead — whose own result is validated
+    // by {@link basicSummary} (Round-3 R09), so a basic model that echoes this rejected JSON
+    // cannot persist it either; when that fails too the error propagates and the caller
+    // keeps the history it has.
     const rejection = compactionRejectionReason(completed, text, touched);
     if (rejection !== undefined) {
       try {
         this.ctx?.logger?.info?.(`compaction: Flare summary rejected (${rejection}) — falling back to basic compaction`);
       } catch { /* logging never decides a compaction */ }
-      return super.summarize(input, agent, signal);
+      return this.basicSummary(input, agent, signal, touched);
     }
     const handoff = formatCompactionHandoff(text, touched);
     return {

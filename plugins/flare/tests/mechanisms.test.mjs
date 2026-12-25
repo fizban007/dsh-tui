@@ -1426,6 +1426,72 @@ test('/btw replays trailing images through the adapter mapping instead of a plac
   }
 });
 
+test('/btw rebuild names a tool result the transcript gained while the fork was in flight (R19)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-changed-'));
+  const vision = visionAdapter();
+  try {
+    // The anchor turn declares two calls, only the first answered when the side question
+    // starts: the tool-name map the first delta uses knows `scout` and `audit` only.
+    const history = [
+      { role: 'user', content: [{ type: 'text', text: 'edit a.txt' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'call-a', name: 'scout', arguments: '{"question":"a"}' },
+          { type: 'tool-call', id: 'call-b', name: 'audit', arguments: '{"question":"b"}' },
+        ],
+        source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+      },
+      { role: 'tool', toolCallId: 'call-a', content: [{ type: 'text', text: 'scout answer' }] },
+    ];
+    const { service, starts, roots } = btwHarness({
+      adapter: { mapMessages: vision.mapMessages },
+      turns: (start, count) => {
+        if (count === 1) {
+          // While the fork's first attempt was on the wire the trunk kept working: a new
+          // assistant turn with a `modify` call, its result, and the user's next message
+          // landed in the transcript before the server said the parent continuation is gone.
+          history.push(
+            {
+              role: 'assistant',
+              content: [{ type: 'tool-call', id: 'call-c', name: 'modify', arguments: '{"task":"edit b.txt"}' }],
+              source: { replayState: { response: { continuationId: 'trunk-cont-2' } } },
+            },
+            { role: 'tool', toolCallId: 'call-c', content: [{ type: 'text', text: 'modify finished' }] },
+            { role: 'user', content: [{ type: 'text', text: 'now check c.txt too' }] },
+          );
+          return { error: { code: 'not_found', message: 'no such continuation: trunk-cont' } };
+        }
+        return { summary: 'rebuilt answer' };
+      },
+    });
+    service.adapter.capabilities = async () => ({
+      strict_tools: true, speculative_grammar_delivery: true, supports_vision: true, allow_logprobs: true, max_model_len: 100000,
+    });
+    const { agent } = btwAgent(service, repo, history);
+    const result = await service.runBtw({
+      agent, question: 'what is left to do?', callId: 'btw-changed', signal: new AbortController().signal,
+    });
+    assert.match(result.output, /rebuilt answer/);
+    assert.equal(roots.length, 1, 'the retry minted one root from the changed transcript');
+    // The rebuilt root ends at the assistant message that declares `modify` C, so the
+    // retry delta answers that call with its recorded result — named by the snapshot the
+    // root came from, not by the stale map of the pre-fork transcript.
+    const delta = starts[1].delta_messages;
+    assert.equal(starts[1].parent_continuation_id, 'root-1');
+    const toolResult = delta[0].parts[0].tool_result;
+    assert.equal(toolResult.id, 'call-c');
+    assert.equal(toolResult.name, 'modify');
+    assert.equal(toolResult.content, 'modify finished');
+    assert.equal(delta[1].role, 'ROLE_USER');
+    assert.equal(delta[1].parts[0].text, 'now check c.txt too');
+    assert.match(delta[2].parts[0].text, /what is left to do\?/);
+  } finally {
+    vision.close();
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('/btw rebuilds only once when the minted root is also missing (F15)', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-rebuild-fail-'));
   const { service, starts, roots } = btwHarness({

@@ -760,6 +760,86 @@ test('a sibling that lands before the flush meets a late sibling as a structural
   }
 });
 
+test('a late conflict names the sibling that landed the file it would replace (R16)', async () => {
+  // Two siblings settle together — B wrote `g`, A wrote `f` and is the batch's last joiner —
+  // and the batch records who landed each path. A late sibling writing `g/child` has to
+  // attribute `g` to B: recording one owner (the joiner) for every `modified_paths` entry
+  // named A for `g` as well, and reported the wrong sibling's file as the one it replaced.
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-landed-owner-'));
+  try {
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
+    const late = makeWorkspace(repo);
+    assert.equal((await first.write('f', 'first sibling f\n')).isError, false);
+    assert.equal((await second.write('g', 'second sibling g\n')).isError, false);
+    assert.equal((await late.write('g/child', 'late child\n')).isError, false);
+
+    /** Every merge this test drives, so the settled result's own attribution can be checked. */
+    const merges = [];
+    const batcher = createModifyBatcher({
+      apply: async (workspace, context, meta) => {
+        if (meta?.baseSnapshot !== undefined) await captureBaseSnapshot(context.repoRoot, [workspace], meta.baseSnapshot);
+        return workspace.applyToRepo();
+      },
+      merge: async (workspaces, context, meta) => {
+        const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, {
+          owners: meta?.owners,
+          ...(meta?.landed instanceof Map && meta.landed.size > 0 ? { landed: meta.landed } : {}),
+          ...(meta?.baseSnapshot === undefined
+            ? {}
+            : {
+              baseBytes: meta.baseSnapshot.bytes,
+              baseModes: meta.baseSnapshot.modes,
+              ...(meta.baseSnapshot.ancestors instanceof Map ? { baseAncestors: meta.baseSnapshot.ancestors } : {}),
+            }),
+        });
+        merges.push(merged);
+        return merged;
+      },
+    });
+    const context = { repoRoot: repo, sessionId: 's53' };
+    const ownerA = { callId: 'a', task: 'write f' };
+    const ownerB = { callId: 'b', task: 'write g' };
+    const ownerC = { callId: 'c', task: 'write g/child' };
+    // `A` is the last joiner (armed and joined second), so the pre-fix record attributed every
+    // landed path — `g` included — to `A`.
+    batcher.arm({ key: 's53:c', expected: 2, context, callId: 'b' });
+    batcher.arm({ key: 's53:c', expected: 2, context, callId: 'a' });
+    assert.equal(
+      await batcher.join({ key: 's53:c', expected: 2, workspace: second, context, callId: 'b', owner: ownerB }),
+      undefined,
+      'the first joiner returns before the merge runs',
+    );
+    const settled = await batcher.join({
+      key: 's53:c', expected: 2, workspace: first, context, callId: 'a', owner: ownerA,
+    });
+    assert.deepEqual(settled.modified_paths, ['f', 'g']);
+    assert.deepEqual(settled.modified_path_owners, { f: ownerA, g: ownerB });
+    assert.equal((await fs.readFile(path.join(repo, 'g'), 'utf8')), 'second sibling g\n');
+
+    batcher.arm({ key: 's53:c', expected: 2, context, callId: 'c' });
+    const straggler = await batcher.join({
+      key: 's53:c', expected: 2, workspace: late, context, callId: 'c', owner: ownerC,
+    });
+    const structural = straggler.conflicts.filter(conflict => conflict.kind === 'structural');
+    // The directory form wins `g`; the landed file `g` — B's — is preserved and reported to B.
+    const landedConflict = structural.find(conflict => conflict.rel === 'g' && conflict.owner?.callId === 'b');
+    const lateConflict = structural.find(conflict => conflict.rel === 'g/child' && conflict.owner?.callId === 'c');
+    assert.ok(landedConflict !== undefined, JSON.stringify(straggler.conflicts));
+    assert.ok(lateConflict !== undefined, JSON.stringify(straggler.conflicts));
+    assert.match(landedConflict.reason, /kept the directory and preserved this file as g\.conflict/);
+    assert.deepEqual(landedConflict.candidates, ['g.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'g.conflict'), 'utf8'), 'second sibling g\n');
+    assert.equal(await fs.readFile(path.join(repo, 'g', 'child'), 'utf8'), 'late child\n');
+    // A's file was never part of the late conflict, and it is still A's on disk.
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'first sibling f\n');
+    assert.equal(structural.some(conflict => conflict.rel === 'f'), false);
+    assert.deepEqual(merges[1].modified_path_owners, { 'g.conflict': ownerB, 'g/child': ownerC });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('whenSettled waits for a batch that nobody awaits, and never rejects', async () => {
   const merger = deferred();
   const batcher = createModifyBatcher({

@@ -321,7 +321,15 @@ function lastAssistantContinuation(session, currentBaseURL) {
     // user text of a turn the trunk has not continued yet. A fork that replays the
     // continuation needs those messages in its delta, or a mid-turn side question answers
     // without the latest user message (review F15).
-    return { continuationId: response.continuationId, calls, trailing: messages.slice(index + 1) };
+    return {
+      continuationId: response.continuationId,
+      calls,
+      trailing: messages.slice(index + 1),
+      // The call-id→name map of the same transcript snapshot these calls and trailing
+      // messages came from, so a replayed tool result names its tool even if the live
+      // session gains another call before the delta is built (Round-3 R19).
+      toolNames: historyToolNames(messages),
+    };
   }
   return undefined;
 }
@@ -560,7 +568,18 @@ export function apply(ctx, config) {
       if (meta?.baseSnapshot !== undefined) {
         await captureBaseSnapshot(context.repoRoot, [workspace], meta.baseSnapshot);
       }
-      return workspace.applyToRepo();
+      const applied = await workspace.applyToRepo();
+      // One workspace, one owner: give the single-workspace apply the same per-path owner map a
+      // merge returns (Round-3 R16), so the batcher's `landed` record is attributed the same
+      // way whichever settlement lands a path.
+      const owner = meta?.owners instanceof Map ? meta.owners.get(workspace) : undefined;
+      const paths = Array.isArray(applied?.modified_paths) ? applied.modified_paths : [];
+      if (owner === undefined || owner === null || paths.length === 0) return applied;
+      const owners = {};
+      for (const rel of paths) {
+        if (typeof rel === 'string' && rel.length > 0) owners[rel] = owner;
+      }
+      return { ...applied, modified_path_owners: owners };
     },
     merge: async (workspaces, context, meta) => {
       const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, {
@@ -1026,7 +1045,16 @@ export function apply(ctx, config) {
           flareService.adapter.retireContinuation?.(previousRoot);
         }
         repinContinuation(rootId);
-        return { parentContinuationId: rootId, allTurnCalls: split.calls, trailing: split.trailing };
+        // The tool-name map comes from the same snapshot that minted the root: a rebuilt
+        // fork's delta replays calls declared in that transcript, and a later snapshot may
+        // already have gained another assistant turn whose calls are not in this root
+        // (Round-3 R19).
+        return {
+          parentContinuationId: rootId,
+          allTurnCalls: split.calls,
+          trailing: split.trailing,
+          toolNames: historyToolNames(history),
+        };
       };
       // `/btw` leaves the same compact worker-log record as a worker tool call, so a
       // replayed session can show the side question too. Exactly one, however it ends.
@@ -1052,6 +1080,11 @@ export function apply(ctx, config) {
         // (review F15). A minted root ends at the last assistant message, so whatever the
         // transcript wrote after that message trails it in the same way (re-audit M09).
         let btwTrailing = anchor === undefined ? [] : anchor.trailing;
+        // The call-id→name map of the transcript snapshot the fork's delta replays: the
+        // anchor's own snapshot, or the one the fresh root was minted from — never a later
+        // read of the live session, which may already hold another assistant turn whose
+        // calls the delta does not replay (Round-3 R19).
+        let btwToolNames = anchor === undefined ? new Map() : anchor.toolNames;
         if (parentContinuationId === undefined) {
           // Fresh session, in-flight first turn, or cross-profile resume without a Flare
           // continuation: mint a temporary continuation from the trunk system prompt plus
@@ -1060,10 +1093,8 @@ export function apply(ctx, config) {
           parentContinuationId = minted.parentContinuationId;
           allTurnCalls = minted.allTurnCalls;
           btwTrailing = minted.trailing;
+          btwToolNames = minted.toolNames;
         }
-        const btwToolNames = historyToolNames(
-          typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [],
-        );
         const authorizer = createWorkerAuthorizer({
           ctx,
           agent,

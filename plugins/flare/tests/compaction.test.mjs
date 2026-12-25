@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
-import { FlareCompactionEngine, compactionRejectionReason, isContinuationUnavailableError } from '../compaction.js';
+import { FlareCompactionEngine, basicSummaryRejectionReason, compactionRejectionReason, isContinuationUnavailableError } from '../compaction.js';
 import { formatCompactionHandoff, parseCompactionPayload } from '../src/catalog.js';
 
 test('isContinuationUnavailableError recognises grpc status codes and string forms', () => {
@@ -395,6 +395,25 @@ test('a truncated, empty or schema-violating compaction answer falls back to bas
         ],
         reason: /required handoff schema/,
       },
+      {
+        // Round-3 R20: the schema closes both object levels with `additionalProperties:
+        // false`, so an extra top-level key is a schema violation and not a payload whose
+        // `remaining_steps` is silently dropped by the formatter.
+        name: 'stop with an extra top-level key outside the schema',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [], touched_files: [], remaining_steps: ['UNIQUE_INFO'] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with an extra key inside a touched_files item',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [], touched_files: [{ path: 'src/a.ts', note: 'n', UNIQUE_INFO: 'x' }] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
     ];
     for (const entry of cases) {
       const starts = [];
@@ -491,4 +510,127 @@ test('a compaction handoff must carry nested content, not just the schema keys (
   assert.match(handoff, /Open issues:\n- test it/);
   assert.match(handoff, /Touched files:\n- src\/a\.ts: parser fix/);
   assert.doesNotMatch(handoff, /object Object/);
+});
+
+test('basicSummaryRejectionReason rejects unusable basic output and keeps prose (R09)', () => {
+  const result = text => ({ summary: [{ type: 'text', text }], provider: 'basic', model: 'basic-model' });
+  // The handoff JSON the Flare path already rejected, echoed by the basic model.
+  assert.match(
+    basicSummaryRejectionReason(result('{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}')) ?? '',
+    /not a valid handoff payload/,
+  );
+  // An extra schema key is just as invalid on this side (Round-3 R20).
+  assert.match(
+    basicSummaryRejectionReason(result(JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [], touched_files: [], remaining_steps: ['x'] }))) ?? '',
+    /not a valid handoff payload/,
+  );
+  // Fenced JSON counts as an attempt at the handoff too.
+  assert.match(basicSummaryRejectionReason(result('```json\n{"goal":" "}\n```')) ?? '', /not a valid handoff payload/);
+  // Nothing at all, no text block, or the formatter's empty shell.
+  assert.match(basicSummaryRejectionReason(result('   \n\t  ')) ?? '', /the summary was empty/);
+  assert.match(basicSummaryRejectionReason({ summary: [] }) ?? '', /the summary was empty/);
+  assert.match(basicSummaryRejectionReason({ summary: [{ type: 'image', attachment: {} }] }) ?? '', /the summary was empty/);
+  assert.match(
+    basicSummaryRejectionReason(result('Compacted session context:\nGoal: \n')) ?? '',
+    /the summary carried only handoff boilerplate/,
+  );
+  assert.match(
+    basicSummaryRejectionReason(result('Compacted session context:\nGoal: \nCompleted edits:\n- ')) ?? '',
+    /the summary carried only handoff boilerplate/,
+  );
+  // Valid basic prose, and an actual valid handoff, are both usable.
+  assert.equal(basicSummaryRejectionReason(result('The parser was fixed and the tests pass.')), undefined);
+  assert.equal(basicSummaryRejectionReason(result(VALID_HANDOFF)), undefined);
+});
+
+test('a rejected Flare answer is not persisted through the basic fallback either (R09)', async () => {
+  const original = BasicCompactionEngine.prototype.summarize;
+  const blankHandoff = '{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}';
+  const basicResult = text => ({ summary: [{ type: 'text', text }], provider: 'basic', model: 'basic-model' });
+  /** What the basic summarizer answers: the test sets it before each run. */
+  let fallback = basicResult('basic fallback summary');
+  let basicCalls = 0;
+  BasicCompactionEngine.prototype.summarize = async function fallbackSummarize() {
+    basicCalls += 1;
+    return fallback;
+  };
+  try {
+    // The exact repro: the Flare answer is the blank handoff JSON and the basic model echoes
+    // the very same text. Without the check on the fallback's own result the transaction
+    // persisted `Compacted session context:\nGoal: \n` over 5,118 tokens of live history.
+    const rejectedFallback = [
+      ['the blank handoff JSON itself', basicResult(blankHandoff), /not a valid handoff payload/],
+      ['whitespace only', basicResult('   \n\t '), /the summary was empty/],
+      ['no text block at all', { summary: [{ type: 'image', attachment: {} }], provider: 'basic', model: 'm' }, /the summary was empty/],
+      ['the empty handoff shell', basicResult('Compacted session context:\nGoal: \n'), /only handoff boilerplate/],
+      ['a rejected handoff with an extra key', basicResult(JSON.stringify({ goal: ' ', remaining_steps: ['x'] })), /not a valid handoff payload/],
+    ];
+    for (const [label, result, reason] of rejectedFallback) {
+      fallback = result;
+      const starts = [];
+      const engine = engineWithEvents(starts, [
+        { text_delta: { text: blankHandoff } },
+        { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+      ]);
+      await assert.rejects(
+        () => engine.summarize({}, AGENT, undefined),
+        (error) => {
+          assert.match(String(error?.message), /basic summary rejected/, label);
+          assert.match(String(error?.message), reason, label);
+          return true;
+        },
+        `${label} fails the compaction transaction instead of persisting the basic answer`,
+      );
+      assert.equal(starts.length, 1, `${label} still asked the Flare continuation first`);
+    }
+    const beforePlain = basicCalls;
+
+    // A service without Flare goes straight to the basic path, which is validated the same way.
+    const noFlare = Object.create(FlareCompactionEngine.prototype);
+    noFlare.ctx = { get: () => undefined };
+    noFlare.config = { maxTokens: 512 };
+    fallback = basicResult(blankHandoff);
+    await assert.rejects(() => noFlare.summarize({}, AGENT, undefined), /basic summary rejected .*not a valid handoff payload/);
+    assert.equal(basicCalls, beforePlain + 1);
+
+    // Controls: valid basic prose and a valid handoff are returned as the persisted summary.
+    fallback = basicResult('The parser was fixed; the suite is green.');
+    const prose = await noFlare.summarize({}, AGENT, undefined);
+    assert.equal(prose.summary[0].text, 'The parser was fixed; the suite is green.');
+    fallback = basicResult(VALID_HANDOFF);
+    const handoff = await engineWithEvents([], [
+      { text_delta: { text: blankHandoff } },
+      { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+    ]).summarize({}, AGENT, undefined);
+    assert.equal(handoff.summary[0].text, VALID_HANDOFF, 'a valid basic handoff is kept verbatim');
+  } finally {
+    BasicCompactionEngine.prototype.summarize = original;
+  }
+});
+
+test('a handoff with keys outside the schema is rejected, not silently dropped (R20)', () => {
+  const valid = (overrides = {}) => JSON.stringify({
+    goal: 'ship feature',
+    completed_edits: ['edited a'],
+    open_issues: ['test it'],
+    touched_files: [],
+    ...overrides,
+  });
+  // Both object levels are closed in the schema (`additionalProperties: false`), and the
+  // formatter prints only the declared keys: accepting an extra key dropped what it carried.
+  const extraTop = valid({ remaining_steps: ['UNIQUE_INFO'] });
+  assert.equal(parseCompactionPayload(extraTop), undefined);
+  assert.match(formatCompactionHandoff(extraTop, new Set()), /^Compacted session context:\n\{/);
+  assert.match(formatCompactionHandoff(extraTop, new Set()), /UNIQUE_INFO/, 'the raw read keeps the information it carried');
+
+  const extraItem = valid({ touched_files: [{ path: 'src/a.ts', note: 'n', UNIQUE_INFO: 'x' }] });
+  assert.equal(parseCompactionPayload(extraItem), undefined);
+  assert.equal(parseCompactionPayload(extraItem, new Set(['src/a.ts'])), undefined);
+
+  // The declared key sets are accepted as before.
+  assert.notEqual(parseCompactionPayload(valid()), undefined);
+  assert.notEqual(parseCompactionPayload(valid({ touched_files: [{ path: 'src/a.ts', note: 'n' }] }), new Set(['src/a.ts'])), undefined);
+  const formatted = formatCompactionHandoff(valid({ touched_files: [{ path: 'src/a.ts', note: 'n' }] }), new Set(['src/a.ts']));
+  assert.match(formatted, /Goal: ship feature/);
+  assert.match(formatted, /Touched files:\n- src\/a\.ts: n/);
 });

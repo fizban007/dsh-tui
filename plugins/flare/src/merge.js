@@ -1,10 +1,20 @@
 /** Three-way merge of sibling modify worker workspaces into the repository. */
 import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { writeEscapesRepo } from './containment.js';
 import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
+
+/** Longest file name one repository path component may have (bytes, POSIX `NAME_MAX`). */
+const MAX_CANDIDATE_LEAF_BYTES = 255;
+/**
+ * How many bounded unique names a candidate tries once its suffixed family is exhausted
+ * (Round-3 R17): a directory with 100 pre-existing `<rel>.conflict.<n>` files must still
+ * preserve the content instead of giving up.
+ */
+const CANDIDATE_UNIQUE_ATTEMPTS = 8;
 
 async function lstatOrUndefined(target) {
   try {
@@ -308,14 +318,169 @@ async function ensureRepoDir(canonicalRoot, dir) {
 }
 
 /**
+ * A conflict-candidate file name whose leaf fits one path component (`NAME_MAX`, 255 bytes).
+ *
+ * A 250-character leaf plus `.conflict` is 259 bytes, and `writeFile` then threw
+ * `ENAMETOOLONG` — which is not `EEXIST`, so it aborted the whole merge instead of
+ * preserving the conflict copy (Round-3 R17). A name that is too long keeps its extension
+ * and a short content hash (taken over the full original name and the trailing suffix, so
+ * two long names sharing a prefix still differ), with the stem truncated to fit.
+ *
+ * @param {string} leaf the candidate's final path component
+ * @param {string} trailing an extra suffix appended after the leaf (`.3`, `.u<hex>`)
+ * @returns {string}
+ */
+function boundedCandidateLeaf(leaf, trailing) {
+  const budget = MAX_CANDIDATE_LEAF_BYTES - Buffer.byteLength(trailing);
+  if (Buffer.byteLength(leaf) <= budget) return `${leaf}${trailing}`;
+  const dot = leaf.lastIndexOf('.');
+  const ext = dot > 0 ? leaf.slice(dot) : '';
+  const keepExt = ext.length > 0 && Buffer.byteLength(ext) <= 24;
+  const stem = keepExt ? leaf.slice(0, dot) : leaf;
+  const hash = createHash('sha256').update(`${leaf}${trailing}`).digest('hex').slice(0, 8);
+  const marker = `.${hash}${keepExt ? ext : ''}`;
+  const stemBudget = Math.max(0, budget - Buffer.byteLength(marker));
+  let head = '';
+  let used = 0;
+  for (const char of stem) {
+    const size = Buffer.byteLength(char);
+    if (used + size > stemBudget) break;
+    head += char;
+    used += size;
+  }
+  return `${head}${marker}${trailing}`;
+}
+
+/**
+ * {@link boundedCandidateLeaf} for a repository-relative candidate name: the directory part
+ * is untouched, only the leaf is bounded.
+ * @param {string} candidateRel
+ * @param {string} [trailing]
+ */
+function boundedCandidateName(candidateRel, trailing = '') {
+  const slash = candidateRel.lastIndexOf('/');
+  const dir = slash === -1 ? '' : candidateRel.slice(0, slash + 1);
+  const leaf = slash === -1 ? candidateRel : candidateRel.slice(slash + 1);
+  return `${dir}${boundedCandidateLeaf(leaf, trailing)}`;
+}
+
+/**
+ * A candidate name with every `/` turned into `~`, for the repository root.
+ *
+ * The root only has to exist, so this form can always be attempted where a nested candidate
+ * cannot: its parent directories would take a directory that some change (or a live user
+ * file) stands in the way of.
+ * @param {string} rel
+ */
+function flattenedCandidateName(rel) {
+  return String(rel ?? '').split('/').join('~');
+}
+
+/**
+ * How a conflict reason says what became of a piece of content that could not land at its
+ * own path: `preserved <subject> as <candidates>`, or — when no candidate name could be
+ * allocated at all (Round-3 R17) — an explicit failure instead of a vague "a candidate".
+ *
+ * @param {readonly string[]} candidates candidate names actually written
+ * @param {string} subject what was preserved (`this file`, `this symlink`)
+ * @returns {string}
+ */
+function preservedLabel(candidates, subject) {
+  if (candidates.length === 0) return `could not preserve ${subject} (no conflict candidate could be written)`;
+  return `preserved ${subject} as ${candidates.join(', ')}`;
+}
+
+/**
+ * Whether any ancestor of `dirRel` in the live repository is a non-directory — a regular
+ * file, a symlink that is not a directory, a special file — that creating the candidate's
+ * directories would have to replace.
+ *
+ * A conflict candidate is only a preserved copy: it may never destroy a live entry (Round-3
+ * R10). When the parent is obstructed the caller falls back to a flattened root-level name
+ * instead, so a user file `f` saved before a merge that stages `f/g` survives untouched
+ * while the candidate lands at `f~g.conflict`.
+ * @param {string} canonicalRoot
+ * @param {string} dirRel repository-relative directory (`.` or `''` for the root)
+ * @returns {Promise<boolean>}
+ */
+async function candidateParentObstructed(canonicalRoot, dirRel) {
+  const rel = String(dirRel ?? '');
+  if (rel.length === 0 || rel === '.') return false;
+  let current = canonicalRoot;
+  for (const part of rel.split('/')) {
+    if (part.length === 0 || part === '.') continue;
+    current = path.join(current, part);
+    const stat = await lstatOrUndefined(current);
+    if (stat === undefined) return false;
+    if (stat.isDirectory()) continue;
+    if (stat.isSymbolicLink()) {
+      const target = await fs.stat(current).catch(() => undefined);
+      if (target?.isDirectory() === true) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Create the parent directories of a conflict candidate without replacing anything.
+ *
+ * `ensureRepoDir` swaps a non-directory component for a directory — right for an accepted
+ * change, wrong for a candidate: allocating `f/g.conflict` removed a live `f` (Round-3
+ * R10). Every component is validated first and only the missing ones are created, so a
+ * failure leaves the repository exactly as it was. Returns false when some component is a
+ * non-directory (or could not be created), and the caller tries another name.
+ * @param {string} canonicalRoot
+ * @param {string} dir absolute directory the candidate goes in
+ * @returns {Promise<boolean>}
+ */
+async function createCandidateDirs(canonicalRoot, dir) {
+  const rel = path.relative(canonicalRoot, dir);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    await fs.mkdir(dir, { recursive: true });
+    return true;
+  }
+  const missing = [];
+  let current = canonicalRoot;
+  for (const part of rel.split(path.sep)) {
+    if (part.length === 0 || part === '.') continue;
+    current = path.join(current, part);
+    const stat = await lstatOrUndefined(current);
+    if (stat === undefined) {
+      missing.push(current);
+      continue;
+    }
+    if (stat.isDirectory()) continue;
+    if (stat.isSymbolicLink()) {
+      const target = await fs.stat(current).catch(() => undefined);
+      if (target?.isDirectory() === true) continue;
+    }
+    return false;
+  }
+  for (const target of missing) {
+    await fs.mkdir(target).catch(() => {});
+    if ((await lstatOrUndefined(target))?.isDirectory() !== true) return false;
+  }
+  return true;
+}
+
+/**
  * Write a merged file into the repository. A directory standing where the file goes (`rm -r
  * d && touch d` by a sibling) is removed first — `writeFile` would hit EISDIR — and a file
  * standing where a parent directory goes is replaced by `ensureRepoDir`. The caller has
  * already proved the path stays inside the repository.
+ *
+ * A symlink standing at `dest` is removed first too (Round-3 R13): `writeFile` follows it,
+ * so a regular-file proposal would land in the link's target — which may be another
+ * repository file or, through a sibling's link, a path the change never named — while `dest`
+ * kept pointing at it. A regular file replaces the link; it is never written through it.
  */
 async function writeRepoFile(canonicalRoot, dest, content, mode) {
   await ensureRepoDir(canonicalRoot, path.dirname(dest));
-  if ((await lstatOrUndefined(dest))?.isDirectory() === true) {
+  const existing = await lstatOrUndefined(dest);
+  if (existing?.isSymbolicLink() === true) {
+    await fs.rm(dest, { force: true }).catch(() => {});
+  } else if (existing?.isDirectory() === true) {
     await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
   }
   await fs.writeFile(dest, content);
@@ -323,7 +488,8 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
 }
 
 /**
- * Structural (file-vs-directory) conflicts among the batch's proposed paths.
+ * Structural conflicts among the batch's proposed paths: incompatible entry kinds that
+ * cannot all land on disk.
  *
  * A sibling that writes the file `f` and another that writes `f/child` cannot both land at
  * their own paths: one of them needs `f` to be a regular file and the other needs it to be a
@@ -333,8 +499,8 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
  *
  * Every non-deleted change a workspace proposes is a path it wants on disk. One workspace's
  * proposed path is an *ancestor conflict* when another workspace proposes a path strictly
- * beneath it. Returns a map keyed by the ancestor path: the workspace index that proposed
- * it and the descendants (with the index of the workspace that proposed each).
+ * beneath it; that is returned keyed by the ancestor path: the workspace index that
+ * proposed it and the descendants (with the index of the workspace that proposed each).
  *
  * A proposed entry is a regular file **or a symlink**: both need `rel` to be an entry of
  * its own, so a sibling's descendant needs it to be a directory (re-audit H09). Symlinks
@@ -342,31 +508,39 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
  * sibling had just written there. The link's target — or the file's bytes — is preserved as
  * a candidate, and the directory form owns the path.
  *
+ * Two siblings proposing the **same path** as different entry kinds — one a regular file,
+ * the other a symlink — clash too (Round-3 R13): the prefix walk below only sees strict
+ * ancestors, so the identical-path pairs are returned separately as `typeClashes` (`rel →
+ * { files, symlinks }`, the workspace indexes proposing each kind). Neither branch can
+ * apply over the other: the symlink branch `rm -rf`s the sibling's file, and the file
+ * branch writes *through* the sibling's link into its target.
+ *
  * @param {Array<Array<{ rel: string, kind?: string, after?: string }>>} changedByWorkspace
- * @returns {Promise<Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>>}
+ * @returns {Promise<{ ancestors: Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>, typeClashes: Map<string, { files: number[], symlinks: number[] }> }>}
  */
 async function structuralConflicts(changedByWorkspace) {
-  /** Proposed leaf (regular file or symlink) path → the workspace indexes that propose it. */
+  /** Proposed leaf (regular file or symlink) path → workspace index → proposed kind. */
   const proposed = new Map();
   for (let index = 0; index < changedByWorkspace.length; index += 1) {
     for (const change of changedByWorkspace[index]) {
       if (change.kind === 'deleted') continue;
       const stat = await lstatOrUndefined(change.after);
       if (stat === undefined || (!stat.isFile() && !stat.isSymbolicLink())) continue;
-      const owners = proposed.get(change.rel);
-      if (owners === undefined) proposed.set(change.rel, new Set([index]));
-      else owners.add(index);
+      const kinds = proposed.get(change.rel);
+      const kind = stat.isSymbolicLink() ? 'symlink' : 'file';
+      if (kinds === undefined) proposed.set(change.rel, new Map([[index, kind]]));
+      else if (!kinds.has(index)) kinds.set(index, kind);
     }
   }
   const ancestors = new Map();
-  for (const [rel, owners] of proposed) {
+  for (const [rel, kinds] of proposed) {
     const parts = rel.split('/');
     for (let length = 1; length < parts.length; length += 1) {
       const prefix = parts.slice(0, length).join('/');
-      const prefixOwners = proposed.get(prefix);
-      if (prefixOwners === undefined) continue;
-      for (const ancestorIndex of prefixOwners) {
-        for (const index of owners) {
+      const prefixKinds = proposed.get(prefix);
+      if (prefixKinds === undefined) continue;
+      for (const ancestorIndex of prefixKinds.keys()) {
+        for (const index of kinds.keys()) {
           if (ancestorIndex === index) continue;
           const record = ancestors.get(prefix) ?? { index: ancestorIndex, descendants: [] };
           if (!record.descendants.some(entry => entry.rel === rel && entry.index === index)) {
@@ -377,16 +551,32 @@ async function structuralConflicts(changedByWorkspace) {
       }
     }
   }
-  return ancestors;
+  /** Same-path incompatible entry kinds: a regular file and a symlink proposed at one path. */
+  const typeClashes = new Map();
+  for (const [rel, kinds] of proposed) {
+    const files = [];
+    const symlinks = [];
+    for (const [index, kind] of kinds) {
+      if (kind === 'symlink') symlinks.push(index);
+      else files.push(index);
+    }
+    if (files.length === 0 || symlinks.length === 0) continue;
+    typeClashes.set(rel, { files, symlinks });
+  }
+  return { ancestors, typeClashes };
 }
 
 /**
  * Merge several successful modify workspaces in call order. The first sibling
  * applies cleanly; later siblings three-way merge against the pre-batch base.
  *
- * Returns `{ modified_paths, conflicts }`. `conflicts` entries are
+ * Returns `{ modified_paths, conflicts, modified_path_owners? }`. `conflicts` entries are
  * `{ rel, kind: 'text' | 'binary' | 'symlink', reason, candidates }` plus `owner` when the
- * caller supplied owners — see {@link mergeModifyWorkspaces}. A change whose path runs
+ * caller supplied owners — see {@link mergeModifyWorkspaces}. `modified_path_owners` (present
+ * when the caller supplied owners) is a plain `rel → owner` object naming, per landed path,
+ * the sibling its change (or preservation candidate) belongs to: a batch carries it into its
+ * `landed` record so a late sibling's conflict names the real owner of an already-merged
+ * file instead of one sibling for every path (Round-3 R16). A change whose path runs
  * through a symlink that leaves the repository is never written (or read): it becomes a
  * `symlink` conflict and stays out of `modified_paths`. Text conflicts keep
  * the merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
@@ -404,6 +594,24 @@ async function structuralConflicts(changedByWorkspace) {
  * flattened root-level name when a sibling's leaf claims the whole suffixed family. After
  * apply, every candidate a conflict reports is verified to exist; one a change still
  * displaced is rewritten and renamed in its record.
+ *
+ * Allocating a candidate never destroys anything (Round-3 R10): its parent directories are
+ * created non-destructively, and when a live non-directory stands where a directory would
+ * have to go (`f` saved while the batch staged `f/g`) the copy falls back to the flat
+ * `f~g.conflict` name at the repository root instead of replacing `f`. Candidate names are
+ * bounded to one path component — a leaf longer than 255 bytes keeps its extension and a
+ * short hash of the full name — and once `.conflict.1`…`.conflict.100` are all taken a
+ * bounded unique name (`<name>.conflict.u<hex>`) is allocated (Round-3 R17). A conflict
+ * whose content could not be preserved at all says so in its reason instead of naming
+ * "a candidate".
+ *
+ * Two siblings proposing the same path as incompatible entry kinds — one a regular file, one
+ * a symlink — are a `structural` conflict in either merge order (Round-3 R13): the regular
+ * file owns the path, the symlink proposal never lands at it (so the file is never written
+ * *through* a sibling's link into its target), both proposals are preserved as candidates
+ * (the file's bytes and the link's target text), and both owners are reported. The same rule
+ * applies to a late sibling meeting a landed leaf of the other kind (`options.landed`), and
+ * a regular-file write replaces a symlink standing at its destination instead of following it.
  *
  * `options.owners` attributes every conflict to the sibling whose change could not
  * be applied cleanly (the incoming side of the merge, i.e. `workspaces[index]`):
@@ -440,8 +648,16 @@ async function structuralConflicts(changedByWorkspace) {
  * kept out of the apply, the subtree stays in the repository and both sides are reported
  * (re-audit H10).
  *
+ * The destination's own entry kind is revalidated too (Round-3 R12): a workspace's recorded
+ * base says whether the repository held a file, a symlink, a directory or nothing at that
+ * path, and a directory the editor created there after the staging (`f` vs `f/saved`) is not
+ * the directory the workspace replaced (`rm -r d && touch d`). When the live destination is
+ * a directory the recorded base does not show as one, the directory is kept, the incoming
+ * change is reported as a `structural` conflict and its bytes (or link target) are preserved
+ * as `<rel>.conflict`; the recorded directory case still lands.
+ *
  * A workspace's own `baseSnapshots` (what it recorded when it first copied a path up,
- * `rel → { bytes, mode }`) takes precedence over that shared base: siblings of one batch
+ * `rel → { bytes, mode, kind }`) takes precedence over that shared base: siblings of one batch
  * recorded the same pre-batch bytes, but a worker started after an earlier sibling landed
  * recorded the post-batch file it actually edited — merging it against the older base
  * would report a conflict where its edit applies cleanly.
@@ -472,9 +688,19 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     if (Array.isArray(owners)) return owners[index];
     return undefined;
   };
-  for (const workspace of workspaces) {
+  /**
+   * Repository entries the editor added or changed under a tree a sibling removed, by
+   * workspace index (`{ rel, root, reason }`): the workspace's own deletion scope left them
+   * out of its change set, so the merge reports each one as a structural conflict instead
+   * of deleting it (Round-3 R14).
+   */
+  const preservedDeletions = [];
+  for (let index = 0; index < workspaces.length; index += 1) {
+    const workspace = workspaces[index];
     const changes = await workspace.changedFiles();
     changedByWorkspace.push(changes);
+    const preserved = Array.isArray(workspace?.deletionPreserved) ? workspace.deletionPreserved : [];
+    for (const entry of preserved) preservedDeletions.push({ ...entry, index });
     for (const change of changes) {
       // Recorded for every change, not only the ones still missing a base: an ancestor kind
       // recorded by an earlier sibling's flush is the pre-batch one and stays.
@@ -504,7 +730,43 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     }
   }
   const modifiedPaths = new Set();
+  /**
+   * The sibling each landed path belongs to (`rel → owner`, Round-3 R16).
+   *
+   * A batch records what a settlement landed under the owner of the *sibling* that wrote it,
+   * so a late sibling's structural conflict names the sibling whose file it would replace
+   * (`A(f)` + `B(g)` merged, then a late `C(g/child)` reports `g` owned by `B`). One owner
+   * for every `modified_paths` entry — the last joiner or the batch's single owner — used to
+   * leave a multi-worker settlement unable to attribute any path but the joiner's own.
+   */
+  const modifiedOwners = new Map();
+  /**
+   * Add a path to the settlement's result: recorded as modified and attributed to `owner`
+   * (when one is known; the last owner recorded for a path wins, so the sibling whose
+   * change produced the final content is the one named).
+   * @param {string} rel
+   * @param {any} [owner]
+   */
+  const addModified = (rel, owner = undefined) => {
+    modifiedPaths.add(rel);
+    if (owner === undefined || owner === null) return;
+    modifiedOwners.set(rel, owner);
+  };
   const conflicts = [];
+  // A path the editor added or changed under a tree a sibling removed or re-created is not
+  // part of that deletion: the workspace's deletion scope left it out of its change set, so
+  // the merge never removes it — and says so, attributed to the sibling whose removal it
+  // survived (Round-3 R14).
+  for (const entry of preservedDeletions) {
+    const owner = ownerAt(entry.index);
+    conflicts.push({
+      rel: entry.rel,
+      kind: 'structural',
+      reason: `structural conflict — the repository entry ${entry.rel} was ${entry.reason === 'added' ? 'added' : 'changed'} after this worker removed ${entry.root}; kept it`,
+      candidates: [],
+      ...(owner === undefined || owner === null ? {} : { owner }),
+    });
+  }
   // What an earlier settlement of this batch already landed (`options.landed`, re-audit
   // H08): the structural check below only sees the changes of the workspaces in THIS call,
   // so a sibling that reports after the batch flushed merges alone and could replace a
@@ -551,34 +813,55 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   /** The bytes each candidate this merge wrote carries, by candidate name — for the post-apply check. */
   const candidateBytes = new Map();
   /**
-   * Write a conflict candidate that no sibling's proposal claims (re-audit H11).
+   * Try to write `bytes` at one candidate name. `true` only when the file is on disk.
+   *
+   * A candidate is a copy, never a change: it may not destroy anything (Round-3 R10), so
+   * its parent directories are created non-destructively, and a name that is taken, a
+   * directory, or too long for one path component is simply not this attempt's name.
+   */
+  const tryCandidate = async (candidateRel, bytes) => {
+    if (candidateNameReserved(candidateRel)) return false;
+    // A candidate never lands outside the repository: an occupying symlink that points
+    // out is skipped rather than followed.
+    if (writeEscapesRepo(canonicalRoot, candidateRel, true)) return false;
+    const dest = path.join(canonicalRoot, candidateRel);
+    if (!(await createCandidateDirs(canonicalRoot, path.dirname(dest)))) return false;
+    try {
+      await fs.writeFile(dest, bytes, { flag: 'wx' });
+    } catch (error) {
+      const code = error?.code;
+      if (code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG') return false;
+      throw error;
+    }
+    candidateBytes.set(candidateRel, bytes);
+    return true;
+  };
+  /**
+   * Write a conflict candidate that no sibling's proposal claims (re-audit H11) and that
+   * destroys nothing already in the repository (Round-3 R10, R17).
    *
    * The first form is `firstRel`, then `<firstRel>.1`, `.2`, … (`wx`, so nothing already on
-   * disk is overwritten). A name a sibling proposes — or needs as a directory — is skipped,
-   * and when the whole suffixed family is claimed by one (a sibling's leaf stands above this
-   * path) the candidate falls back to the flattened root-level name, which needs no
-   * directory along the blocked path at all. Returns the name actually written.
+   * disk is overwritten). A name a sibling proposes — or needs as a directory — is skipped.
+   * When the whole suffixed family is claimed by one (a sibling's leaf stands above this
+   * path), or its parent directories are obstructed by a live non-directory, the candidate
+   * falls back to the flattened root-level name, which needs no directory along the blocked
+   * path at all. A leaf too long for one path component is bounded, and once `.1`..`.100`
+   * are all taken a bounded unique name is used, so exhaustion preserves the content
+   * instead of returning `undefined`. Returns the name actually written.
    */
   const allocateCandidate = async (firstRel, bytes) => {
     if (bytes === undefined) return undefined;
-    const fallback = firstRel.includes('/') ? flattenedConflictCandidate(firstRel) : undefined;
-    for (const baseRel of fallback === undefined ? [firstRel] : [firstRel, fallback]) {
+    const flat = flattenedCandidateName(firstRel);
+    const bases = flat === firstRel ? [firstRel] : [firstRel, flat];
+    for (const baseRel of bases) {
+      if (await candidateParentObstructed(canonicalRoot, path.dirname(baseRel))) continue;
       for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
-        const candidateRel = attempt === 0 ? baseRel : `${baseRel}.${attempt}`;
-        if (candidateNameReserved(candidateRel)) continue;
-        // A candidate never lands outside the repository: an occupying symlink that points
-        // out is skipped rather than followed.
-        if (writeEscapesRepo(canonicalRoot, candidateRel, true)) continue;
-        const dest = path.join(canonicalRoot, candidateRel);
-        await ensureRepoDir(canonicalRoot, path.dirname(dest));
-        try {
-          await fs.writeFile(dest, bytes, { flag: 'wx' });
-        } catch (error) {
-          if (error?.code !== 'EEXIST') throw error;
-          continue;
-        }
-        candidateBytes.set(candidateRel, bytes);
-        return candidateRel;
+        const candidateRel = boundedCandidateName(baseRel, attempt === 0 ? '' : `.${attempt}`);
+        if (await tryCandidate(candidateRel, bytes)) return candidateRel;
+      }
+      for (let attempt = 0; attempt < CANDIDATE_UNIQUE_ATTEMPTS; attempt += 1) {
+        const candidateRel = boundedCandidateName(baseRel, `.u${randomBytes(3).toString('hex')}`);
+        if (await tryCandidate(candidateRel, bytes)) return candidateRel;
       }
     }
     return undefined;
@@ -588,7 +871,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // and `f/child` one after the other silently converts (and destroys) the first result.
   // The ancestor entry's bytes (or link target) — and the pre-batch bytes — are kept as
   // candidates beside it, the directory form owns the path, and both sides are reported.
-  const structural = await structuralConflicts(changedByWorkspace);
+  const { ancestors: structural, typeClashes } = await structuralConflicts(changedByWorkspace);
   /** The ancestor paths whose entries were preserved as candidates, by candidate name. */
   const ancestorCandidates = new Map();
   /** Each structural ancestor path → what kind of entry it proposed: `file` or `symlink`. */
@@ -631,12 +914,67 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       conflicts.push({
         rel: change.rel,
         kind: 'structural',
-        reason: `structural conflict — ${descendants} need${record.descendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the directory and preserved ${proposalLabel} as ${candidates.join(', ') || 'a candidate'}`,
+        reason: `structural conflict — ${descendants} need${record.descendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the directory and ${preservedLabel(candidates, proposalLabel)}`,
         candidates,
         ...owned,
       });
-      for (const candidate of candidates) modifiedPaths.add(candidate);
+      // The candidates preserve this sibling's proposal, so they belong to it (Round-3 R16).
+      for (const candidate of candidates) addModified(candidate, owner);
     }
+  }
+  // Two siblings proposing the SAME path as different entry kinds — one a regular file, the
+  // other a symlink (Round-3 R13). Neither branch can apply over the other: the symlink
+  // branch `rm -rf`s the sibling's file, and the file branch wrote *through* the sibling's
+  // link into its target with no conflict reported. The rules are the same in both merge
+  // orders: the regular file owns the path, both proposals are preserved as candidates (the
+  // file's bytes and the link's target text), the symlink proposal never lands at the path,
+  // and every participant's owner is told what happened.
+  /** `${index}\u0000${rel}` of a symlink proposal whose path a sibling's file owns. */
+  const blockedTypeClashes = new Set();
+  for (const [rel, clash] of typeClashes) {
+    // A path that already lost to the directory form (file or link vs a descendant) is
+    // reported, and its proposal preserved, by the ancestor rule above; nothing lands there.
+    if (structural.has(rel)) continue;
+    const candidates = [];
+    const preserve = async (bytes) => {
+      const written = await allocateCandidate(`${rel}.conflict`, bytes);
+      if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+    };
+    const fileChanges = clash.files.map(index => ({ index, change: changedByWorkspace[index].find(entry => entry.rel === rel) }));
+    const symlinkChanges = clash.symlinks.map(index => ({ index, change: changedByWorkspace[index].find(entry => entry.rel === rel) }));
+    for (const entry of fileChanges) await preserve(await incomingCandidateBytes(entry.change));
+    const targetTexts = [];
+    for (const entry of symlinkChanges) {
+      const bytes = await incomingCandidateBytes(entry.change);
+      if (bytes !== undefined) targetTexts.push(bytes.toString('utf8'));
+      await preserve(bytes);
+    }
+    const targetLabel = targetTexts.map(text => `-> ${text}`).join(', ');
+    for (const entry of symlinkChanges) {
+      const owner = ownerAt(entry.index);
+      conflicts.push({
+        rel,
+        kind: 'structural',
+        reason: `structural conflict — sibling file ${rel} cannot share this path with this symlink (${targetLabel}); kept the file and ${preservedLabel(candidates, 'both proposals')}`,
+        candidates: [...candidates],
+        ...(owner === undefined || owner === null ? {} : { owner }),
+      });
+      blockedTypeClashes.add(`${entry.index}\u0000${rel}`);
+    }
+    for (const entry of fileChanges) {
+      const owner = ownerAt(entry.index);
+      conflicts.push({
+        rel,
+        kind: 'structural',
+        reason: `structural conflict — sibling symlink ${rel} (${targetLabel}) cannot share this path with sibling file ${rel}; kept the file at ${rel} and ${preservedLabel(candidates, 'both proposals')}`,
+        candidates: [...candidates],
+        ...(owner === undefined || owner === null ? {} : { owner }),
+      });
+    }
+    // The candidates preserve the losing proposal (the regular file owns the path), so they
+    // are attributed to the file's sibling, else to the link's (Round-3 R16).
+    const clashOwner = clash.files.length > 0 ? ownerAt(clash.files[0]) : ownerAt(clash.symlinks[0]);
+    for (const candidate of candidates) addModified(candidate, clashOwner);
   }
   /** A landed leaf already converted into a directory → the candidates that preserved it. */
   const preservedLanded = new Map();
@@ -645,13 +983,18 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   if (landedLeaves.size > 0) {
     const landedPaths = [...landedLeaves.keys()];
     /**
-     * Preserve one landed leaf as candidates and turn its path into a directory a late
-     * change beneath it needs, reporting the conflict for the sibling whose landed entry
-     * lost the path. Runs once per leaf, so a second late change reuses the candidates.
-     * Returns `undefined` when nothing could preserve the entry — the landed leaf then
-     * stays untouched and the late change is blocked instead.
+     * Preserve one landed leaf as candidates and free its path for the late change that
+     * needs it — a change beneath it needs a directory, or a sibling's regular file needs
+     * the path itself (Round-3 R13) — reporting the conflict for the sibling whose landed
+     * entry lost the path. Runs once per leaf, so a second late change reuses the
+     * candidates. Returns `undefined` when nothing could preserve the entry — the landed
+     * leaf then stays untouched and the late change is blocked instead.
+     *
+     * @param {string} ancestor landed path
+     * @param {string} why what the late change needs that path for (conflict wording)
+     * @param {string} [kept] what keeps the path, for the conflict wording
      */
-    const convertLandedLeaf = async (ancestor, lateRel) => {
+    const convertLandedLeaf = async (ancestor, why, kept = 'the directory') => {
       const leaf = landedLeaves.get(ancestor);
       const bytes = await landedLeafBytes(canonicalRoot, ancestor, leaf.kind);
       if (bytes === undefined) return undefined;
@@ -665,11 +1008,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       conflicts.push({
         rel: ancestor,
         kind: 'structural',
-        reason: `structural conflict — ${lateRel} needs ${ancestor} to be a directory; kept the directory and preserved this ${leaf.kind} as ${candidates.join(', ')}`,
+        reason: `structural conflict — ${why}; kept ${kept} and preserved this ${leaf.kind} as ${candidates.join(', ')}`,
         candidates,
         ...(leaf.owner === undefined || leaf.owner === null ? {} : { owner: leaf.owner }),
       });
-      for (const candidate of candidates) modifiedPaths.add(candidate);
+      // The candidate preserves the landed leaf, so it keeps that sibling's owner (Round-3 R16).
+      for (const candidate of candidates) addModified(candidate, leaf.owner);
       return candidates;
     };
     for (let index = 0; index < changedByWorkspace.length; index += 1) {
@@ -679,9 +1023,71 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         if (change.kind === 'deleted') continue;
         // An in-batch ancestor is already skipped and preserved by the loop above.
         if (structural.has(change.rel)) continue;
+        // A symlink proposal whose path a sibling's regular file owns (Round-3 R13) was
+        // preserved and reported by the type-clash rule above; it never lands.
+        if (blockedTypeClashes.has(`${index}\u0000${change.rel}`)) continue;
         const stat = await lstatOrUndefined(change.after);
         const leafLabel = stat?.isSymbolicLink() === true ? 'symlink' : 'file';
         const isLeaf = stat !== undefined && (stat.isFile() || stat.isSymbolicLink());
+        // The SAME path proposed here as one kind while an earlier settlement landed it as
+        // the other kind (Round-3 R13): the regular file owns the path in both directions.
+        const landedHere = landedLeaves.get(change.rel);
+        if (isLeaf && landedHere !== undefined && landedHere.kind !== leafLabel) {
+          if (leafLabel === 'file') {
+            // A landed symlink where this sibling proposes a regular file: preserve the
+            // link target, free the path, and write the file — never write *through* it.
+            const preserved = await convertLandedLeaf(
+              change.rel,
+              `sibling file ${change.rel} cannot share this path with the landed symlink`,
+              'the regular file',
+            );
+            if (preserved === undefined) {
+              conflicts.push({
+                rel: change.rel,
+                kind: 'structural',
+                reason: `structural conflict — sibling file ${change.rel} cannot share this path with the landed symlink, which could not be preserved; kept the landed symlink`,
+                candidates: [],
+                ...owned,
+              });
+              blockedByLanded.add(`${index}\u0000${change.rel}`);
+              continue;
+            }
+            preservedLanded.set(change.rel, preserved);
+            conflicts.push({
+              rel: change.rel,
+              kind: 'structural',
+              reason: `structural conflict — sibling symlink ${change.rel} already landed at this path; kept the regular file and ${preservedLabel(preserved, 'the landed symlink')}`,
+              candidates: [...preserved],
+              ...owned,
+            });
+            // The landed entry is gone: write this sibling's file at the freed path, with no
+            // base merge against an entry it never was.
+            await writeRepoFile(canonicalRoot, path.join(canonicalRoot, change.rel), await fs.readFile(change.after), permissionBits(stat.mode));
+            addModified(change.rel, owner);
+            continue;
+          }
+          // A landed regular file owns the path: keep it and preserve the link's target.
+          const candidates = [];
+          const written = await allocateCandidate(`${change.rel}.conflict`, await incomingCandidateBytes(change));
+          if (written !== undefined) candidates.push(written);
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — sibling file ${change.rel} already landed at this path; kept the file and ${preservedLabel(candidates, 'this symlink')}`,
+            candidates: [...candidates],
+            ...owned,
+          });
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — sibling symlink ${change.rel} cannot share this path; kept the landed file and ${preservedLabel(candidates, 'the symlink target')}`,
+            candidates: [...candidates],
+            ...(landedHere.owner === undefined || landedHere.owner === null ? {} : { owner: landedHere.owner }),
+          });
+          for (const candidate of candidates) addModified(candidate, owner);
+          blockedByLanded.add(`${index}\u0000${change.rel}`);
+          continue;
+        }
         const landedDescendants = landedPaths.filter(rel => rel.startsWith(`${change.rel}/`));
         if (isLeaf && landedDescendants.length > 0) {
           // This change wants to be a leaf where an earlier settlement already landed a
@@ -695,7 +1101,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — ${landedDescendants.join(', ')} already landed and need${landedDescendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the landed directory and preserved this ${leafLabel} as ${candidates.join(', ') || 'a candidate'}`,
+            reason: `structural conflict — ${landedDescendants.join(', ')} already landed and need${landedDescendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the landed directory and ${preservedLabel(candidates, `this ${leafLabel}`)}`,
             candidates,
             ...owned,
           });
@@ -706,12 +1112,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             conflicts.push({
               rel: descendant,
               kind: 'structural',
-              reason: `structural conflict — sibling ${leafLabel} ${change.rel} cannot share this path and was preserved as ${candidates.join(', ') || 'a candidate'}; kept the directory form`,
+              reason: `structural conflict — sibling ${leafLabel} ${change.rel} cannot share this path and ${candidates.length === 0 ? 'could not be preserved (no conflict candidate could be written)' : `was preserved as ${candidates.join(', ')}`}; kept the directory form`,
               candidates: [...candidates],
               ...(landedOwner === undefined || landedOwner === null ? {} : { owner: landedOwner }),
             });
           }
-          for (const candidate of candidates) modifiedPaths.add(candidate);
+          for (const candidate of candidates) addModified(candidate, owner);
           blockedByLanded.add(`${index}\u0000${change.rel}`);
           continue;
         }
@@ -725,7 +1131,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         for (const ancestor of landedAncestors) {
           let preserved = preservedLanded.get(ancestor);
           if (preserved === undefined) {
-            preserved = await convertLandedLeaf(ancestor, change.rel);
+            preserved = await convertLandedLeaf(ancestor, `${change.rel} needs ${ancestor} to be a directory`);
             if (preserved === undefined) {
               // Nothing preserved the landed entry, so it is not replaced: the change stops.
               conflicts.push({
@@ -748,7 +1154,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         conflicts.push({
           rel: change.rel,
           kind: 'structural',
-          reason: `structural conflict — sibling ${landedLabels.join(' and ')} already landed and cannot share this path; preserved it as ${candidates.join(', ') || 'a candidate'} and kept the directory form`,
+          reason: `structural conflict — sibling ${landedLabels.join(' and ')} already landed and cannot share this path; ${preservedLabel(candidates, 'it')} and kept the directory form`,
           candidates,
           ...owned,
         });
@@ -821,6 +1227,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       // (the landed directory owns the path, this change was preserved as candidates,
       // re-audit H08).
       if (change.kind !== 'deleted' && blockedByLanded.has(`${index}\u0000${change.rel}`)) continue;
+      // A symlink proposal whose path a sibling's regular file owns: preserved and reported
+      // above, it never lands at the path (Round-3 R13).
+      if (change.kind !== 'deleted' && blockedTypeClashes.has(`${index}\u0000${change.rel}`)) continue;
       // A deleted subtree a sibling still lives beneath: the recursive delete would take the
       // sibling's addition or edit with it, so nothing is removed and both versions stay
       // (reported above, re-audit H10).
@@ -833,7 +1242,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling ${labels.join(' and ')} ${ancestorPaths.join(', ')} cannot share this path and was preserved as ${candidates.join(', ') || 'a candidate'}; kept the directory form`,
+            reason: `structural conflict — sibling ${labels.join(' and ')} ${ancestorPaths.join(', ')} cannot share this path and ${candidates.length === 0 ? 'could not be preserved (no conflict candidate could be written)' : `was preserved as ${candidates.join(', ')}`}; kept the directory form`,
             candidates,
             ...owned,
           });
@@ -882,19 +1291,43 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         conflicts.push({
           rel: change.rel,
           kind: 'structural',
-          reason: `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry${candidates.length === 0 ? '' : ` and preserved this change as ${candidates.join(', ')}`}`,
+          reason: `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`,
           candidates,
           ...owned,
         });
-        for (const candidate of candidates) modifiedPaths.add(candidate);
+        for (const candidate of candidates) addModified(candidate, owner);
         continue;
+      }
+      // The destination itself changed type since this workspace wrote it (Round-3 R12): a
+      // directory the editor created at a path the worker staged a file at (`f` vs `f/saved`)
+      // is not the directory the worker replaced (`rm -r d && touch d`, recorded as `dir`), so
+      // the apply would `rm -rf` the editor's files. Keep the directory and preserve the
+      // incoming change as a candidate beside it instead.
+      const destinationRecord = workspace.baseSnapshots?.get?.(change.rel);
+      const recordedKind = destinationRecord?.kind;
+      if (recordedKind !== undefined && recordedKind !== 'dir' && change.kind !== 'deleted') {
+        const liveDestination = await lstatOrUndefined(dest);
+        if (liveDestination?.isDirectory() === true) {
+          const candidates = [];
+          const written = await allocateCandidate(`${change.rel}.conflict`, await incomingCandidateBytes(change));
+          if (written !== undefined) candidates.push(written);
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker staged the change; kept the directory and ${preservedLabel(candidates, 'this change')}`,
+            candidates,
+            ...owned,
+          });
+          for (const candidate of candidates) addModified(candidate, owner);
+          continue;
+        }
       }
       // A workspace that copied this path up recorded what the repository held at that
       // moment — the base its own edit was made against. That wins over the batch-wide
       // pre-batch base: siblings of one batch all recorded the same pre-batch bytes, while
       // a straggler started after an earlier sibling landed recorded the post-batch file it
       // actually edited, so merging against the older base would invent a conflict.
-      const recorded = workspace.baseSnapshots?.get?.(change.rel);
+      const recorded = destinationRecord;
       const baseBytes = recorded === undefined ? base.get(change.rel) : recorded.bytes;
       const baseMode = recorded === undefined ? baseModes.get(change.rel) : recorded.mode;
       const oursStat = await lstatOrUndefined(dest);
@@ -909,7 +1342,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
           await ensureRepoDir(canonicalRoot, path.dirname(dest));
           await fs.symlink(link, dest).catch(() => {});
-          modifiedPaths.add(change.rel);
+          addModified(change.rel, owner);
           continue;
         }
         theirs = theirsStat?.isFile() ? await fs.readFile(change.after) : undefined;
@@ -919,13 +1352,13 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
         await ensureRepoDir(canonicalRoot, path.dirname(dest));
         if (theirsStat?.isDirectory()) await fs.cp(change.after, dest, { recursive: true });
-        modifiedPaths.add(change.rel);
+        addModified(change.rel, owner);
         continue;
       }
       if (bytesEqual(ours, baseBytes)) {
         if (theirs === undefined) await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
         else await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode));
-        modifiedPaths.add(change.rel);
+        addModified(change.rel, owner);
         continue;
       }
       if (bytesEqual(theirs, baseBytes)) {
@@ -933,7 +1366,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // state — but a `chmod` this worker made is a real change of its own and must land.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
-          modifiedPaths.add(change.rel);
+          addModified(change.rel, owner);
         }
         continue;
       }
@@ -943,7 +1376,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // mode still has to follow the incoming sibling's `chmod`.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
-          modifiedPaths.add(change.rel);
+          addModified(change.rel, owner);
         }
         continue;
       }
@@ -964,12 +1397,14 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         conflicts.push({
           rel: change.rel,
           kind: 'binary',
-          reason: 'binary conflict — kept ours in place, no markers written',
+          reason: candidates.length === 0 && (baseBytes !== undefined || theirs !== undefined)
+            ? 'binary conflict — kept ours in place, no markers written; could not preserve the conflicting bytes (no conflict candidate could be written)'
+            : 'binary conflict — kept ours in place, no markers written',
           candidates,
           ...owned,
         });
-        for (const candidate of candidates) modifiedPaths.add(candidate);
-        modifiedPaths.add(change.rel);
+        for (const candidate of candidates) addModified(candidate, owner);
+        addModified(change.rel, owner);
         continue;
       }
       const result = await gitMergeFile(
@@ -1001,7 +1436,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           });
         }
       }
-      modifiedPaths.add(change.rel);
+      addModified(change.rel, owner);
     }
   }
   // Every candidate a conflict reports has to be on disk when the merge returns (re-audit
@@ -1022,14 +1457,18 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const replacement = await allocateCandidate(candidate, bytes);
       if (replacement === undefined || replacement === candidate) continue;
       displacedCandidates.set(candidate, replacement);
-      modifiedPaths.add(replacement);
+      // The replacement preserves the same content, so it keeps the candidate's owner.
+      addModified(replacement, modifiedOwners.get(candidate));
     }
   }
   if (displacedCandidates.size > 0) {
     for (const from of displacedCandidates.keys()) {
       // A name a sibling itself proposed is reported as that sibling's change, whatever
       // became of this merge's candidate there.
-      if (!proposedEntries.has(from)) modifiedPaths.delete(from);
+      if (!proposedEntries.has(from)) {
+        modifiedPaths.delete(from);
+        modifiedOwners.delete(from);
+      }
     }
     for (const conflict of conflicts) {
       if (!Array.isArray(conflict.candidates)) continue;
@@ -1041,8 +1480,21 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       }
     }
   }
+  const landedPaths = [...modifiedPaths].sort();
+  // Per-path owner attribution (Round-3 R16): a batch copies this into its `landed` record so
+  // a late sibling's structural conflict names the sibling that really owns the landed file.
+  // A plain object, because the result travels (and may be serialized) as tool output.
+  const ownerMap = {};
+  let hasOwner = false;
+  for (const rel of landedPaths) {
+    const owner = modifiedOwners.get(rel);
+    if (owner === undefined || owner === null) continue;
+    ownerMap[rel] = owner;
+    hasOwner = true;
+  }
   return {
-    modified_paths: [...modifiedPaths].sort(),
+    modified_paths: landedPaths,
     conflicts,
+    ...(hasOwner ? { modified_path_owners: ownerMap } : {}),
   };
 }
