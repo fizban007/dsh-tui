@@ -13,6 +13,10 @@ import {
   checkpointMissReason,
   checkpointsDir,
   checkpointsPath,
+  clearPendingRewind,
+  loadPendingRewind,
+  savePendingRewind,
+  type PendingRewindRecord,
   GIT_LISTING_MAX_BYTES,
   gitDetail,
   gitTreeEntriesResult,
@@ -1961,5 +1965,117 @@ describe('checkpoint state directory (XDG_STATE_HOME validation)', () => {
       expect(checkpointsDir({ HOME: home, XDG_STATE_HOME: xdg } as NodeJS.ProcessEnv))
         .toBe(join(home, '.local', 'state', 'dsh-tui', 'checkpoints'))
     }
+  })
+})
+
+describe('staged pending rewind marker', () => {
+  /** A well-formed staged-rewind record; overrides drive the malformed cases. */
+  function pending(overrides: Record<string, unknown> = {}): PendingRewindRecord {
+    return {
+      fromSessionId: 'parent-s',
+      childSessionId: 'child-s',
+      targetTurn: 1,
+      tree: 'a'.repeat(40),
+      currentTree: 'b'.repeat(40),
+      repoRoot: '/repo',
+      infoExclude: 'local.txt\n',
+      createdAt: 1_700_000_000_000,
+      ...overrides,
+    } as PendingRewindRecord
+  }
+
+  it('rides inside the v2 envelope at 0600 and survives every other writer', () => {
+    const { env } = stateEnv()
+    expect(saveCheckpoint({ sessionId: 'child-s', turn: 1, tree: 'c'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
+    expect(savePendingRewind('child-s', pending(), env).ok).toBe(true)
+
+    const file = checkpointsPath('child-s', env)
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+      version: number
+      entries: unknown[]
+      pendingRewind?: Record<string, unknown>
+    }
+    expect(CHECKPOINT_STORE_VERSION).toBe(2)
+    expect(raw.version).toBe(2)
+    expect(raw.entries).toHaveLength(1)
+    expect(raw.pendingRewind).toEqual(pending())
+    // The store (marker included) stays owner-private.
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(loadPendingRewind('child-s', env)).toEqual(pending())
+
+    // Every other writer carries the marker through rather than dropping it: a new
+    // checkpoint, a rewind state, and a prune that empties the entry list.
+    expect(saveCheckpoint({ sessionId: 'child-s', turn: 2, tree: 'd'.repeat(40), createdAt: 2 }, env).ok).toBe(true)
+    expect(loadPendingRewind('child-s', env)).toEqual(pending())
+    expect(saveRewindState('child-s', 2, 'e'.repeat(40), env).ok).toBe(true)
+    expect(loadPendingRewind('child-s', env)).toEqual(pending())
+    expect(pruneCheckpoints('child-s', 0, env).ok).toBe(true)
+    expect(existsSync(file)).toBe(true)
+    expect(loadPendingRewind('child-s', env)).toEqual(pending())
+    expect(loadCheckpoints('child-s', env)).toEqual([])
+  })
+
+  it('clears only the marker, keeps the entries, and removes a store left with nothing', () => {
+    const { env } = stateEnv()
+    expect(saveCheckpoint({ sessionId: 'clear-s', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }, env).ok).toBe(true)
+    expect(savePendingRewind('clear-s', pending(), env).ok).toBe(true)
+
+    expect(clearPendingRewind('clear-s', env).ok).toBe(true)
+    expect(loadPendingRewind('clear-s', env)).toBeUndefined()
+    // The checkpoint entries are exactly as they were.
+    expect(loadCheckpoints('clear-s', env).map(entry => entry.turn)).toEqual([1])
+    // Clearing an absent marker is a no-op, not a failure.
+    expect(clearPendingRewind('clear-s', env).ok).toBe(true)
+
+    // A store holding nothing but the marker is removed once the marker goes.
+    expect(savePendingRewind('lonely-s', pending(), env).ok).toBe(true)
+    expect(existsSync(checkpointsPath('lonely-s', env))).toBe(true)
+    expect(clearPendingRewind('lonely-s', env).ok).toBe(true)
+    expect(existsSync(checkpointsPath('lonely-s', env))).toBe(false)
+    expect(loadPendingRewind('lonely-s', env)).toBeUndefined()
+  })
+
+  it('rejects malformed markers and drops a corrupt one from disk without losing entries', () => {
+    const { env } = stateEnv()
+    const malformed: unknown[] = [
+      pending({ tree: 'zz'.repeat(20) }), pending({ tree: 'a'.repeat(39) }), pending({ tree: 'a'.repeat(65) }),
+      pending({ tree: 'HEAD' }), pending({ tree: '' }), pending({ tree: undefined }),
+      pending({ currentTree: 'b'.repeat(39) }), pending({ currentTree: undefined }),
+      pending({ repoRoot: '' }), pending({ repoRoot: undefined }),
+      pending({ targetTurn: 0 }), pending({ targetTurn: 'one' }), pending({ targetTurn: Number.NaN }),
+      pending({ childSessionId: '' }), pending({ fromSessionId: '' }),
+      pending({ createdAt: Number.NaN }), pending({ infoExclude: 42 }),
+      null, 'marker', [],
+    ]
+    for (const record of malformed) {
+      const result = savePendingRewind('bad-s', record as PendingRewindRecord, env)
+      expect(result.ok, JSON.stringify(record)).toBe(false)
+      expect(result.error, JSON.stringify(record)).toBeTruthy()
+    }
+    // Nothing was staged by any of the refused writes.
+    expect(loadPendingRewind('bad-s', env)).toBeUndefined()
+    expect(existsSync(checkpointsPath('bad-s', env))).toBe(false)
+
+    // Uppercase and 64-hex object ids are accepted (git takes either spelling).
+    const upper = pending({ tree: 'A'.repeat(40), currentTree: 'F'.repeat(64), infoExclude: undefined })
+    expect(savePendingRewind('bad-s', upper, env).ok).toBe(true)
+    expect(loadPendingRewind('bad-s', env)).toEqual({
+      fromSessionId: 'parent-s', childSessionId: 'child-s', targetTurn: 1,
+      tree: 'A'.repeat(40), currentTree: 'F'.repeat(64), repoRoot: '/repo',
+      createdAt: 1_700_000_000_000,
+    })
+
+    // A hand-edited corrupt marker on disk: the checkpoint entries still read, and the
+    // untrustworthy marker is dropped rather than repaired into some other restore.
+    const { env: corruptEnv } = stateEnv()
+    const file = checkpointsPath('corrupt-s', corruptEnv)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${JSON.stringify({
+      version: 2,
+      entries: [{ sessionId: 'corrupt-s', turn: 1, tree: 'a'.repeat(40), createdAt: 1 }],
+      pendingRewind: { ...pending(), tree: 'not-a-tree' },
+    }, null, 2)}\n`, 'utf8')
+    expect(loadPendingRewind('corrupt-s', corruptEnv)).toBeUndefined()
+    expect(loadCheckpoints('corrupt-s', corruptEnv).map(entry => entry.turn)).toEqual([1])
   })
 })

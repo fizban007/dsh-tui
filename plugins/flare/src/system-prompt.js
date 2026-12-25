@@ -1,4 +1,5 @@
 /** Flare Code trunk system prompt and repository AGENTS.md composition. */
+import { spawnSync } from 'node:child_process';
 import fsSync from 'node:fs';
 import path from 'node:path';
 
@@ -148,6 +149,165 @@ export function composeAgentsSection(docs) {
 export function composeSystemPrompt(base, repoRoot, loadAgentsMd = true) {
   if (!loadAgentsMd) return base;
   const section = composeAgentsSection(discoverAgentsDocs(repoRoot));
+  if (section === undefined) return base;
+  return `${base}\n\n${section}`;
+}
+
+/** A git tree (or OID) as git writes it: 40 hex for SHA-1, 64 for SHA-256. */
+const GIT_TREE_OID = /^[0-9a-f]{40,64}$/i;
+
+/**
+ * Environment variables that could point git at another repository, another index or
+ * another config file than the work tree being read. `GIT_CONFIG*` is matched by prefix:
+ * `GIT_CONFIG_PARAMETERS` and friends could re-enable the repository's `core.fsmonitor`
+ * (which runs code from the repository being inspected) behind the `-c` overrides below.
+ * The scrub is inline — this plugin ships standalone and never imports from `src/`.
+ */
+const GIT_SCRUB_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_EXTERNAL_DIFF',
+];
+
+/**
+ * The config overrides that make a read-only git command inert: no repository-configured
+ * command (`core.fsmonitor`, hooks) runs, and the user's global excludes file cannot
+ * change what is read.
+ */
+const NEUTRAL_GIT_FLAGS = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.excludesFile=/dev/null',
+];
+
+function neutralGitEnv() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (GIT_SCRUB_KEYS.includes(key) || key.startsWith('GIT_CONFIG')) delete env[key];
+  }
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+/** Run one neutralised read-only git command in `repoRoot`; undefined when git cannot run. */
+function neutralGit(repoRoot, args) {
+  const result = spawnSync('git', ['-C', repoRoot, ...NEUTRAL_GIT_FLAGS, ...args], {
+    env: neutralGitEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error !== undefined && result.error !== null) return undefined;
+  return result;
+}
+
+/**
+ * Where `repoRoot` sits inside its repository, as a `dir/` prefix (`''` at the root).
+ * Undefined when `repoRoot` is not a git work tree or git cannot answer.
+ */
+function gitRepoPrefix(repoRoot) {
+  const result = neutralGit(repoRoot, ['rev-parse', '--show-prefix']);
+  if (result === undefined || result.status !== 0) return undefined;
+  const raw = result.stdout.toString('utf8').replace(/\r?\n$/, '');
+  if (raw.length === 0) return '';
+  return raw.endsWith('/') ? raw : `${raw}/`;
+}
+
+/** The raw bytes of `AGENTS.md` in `targetGitTreeOid` at `prefix`, or undefined when absent. */
+function readAgentsFromGitTree(repoRoot, targetGitTreeOid, prefix) {
+  // `show <tree>:<path>` reads the historical blob: an absent file is a non-zero status,
+  // never a fall back to the working tree's copy.
+  const result = neutralGit(repoRoot, ['show', `${targetGitTreeOid}:${prefix}${AGENTS_MD_NAME}`]);
+  if (result === undefined || result.status !== 0) return undefined;
+  return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout ?? '');
+}
+
+/**
+ * Read AGENTS.md for a rewound work tree from `targetGitTreeOid` instead of the live disk.
+ *
+ * The repository's own `AGENTS.md` comes from the git tree — the state the working tree is
+ * being restored to — so a rewind's system prompt describes the target revision, even when
+ * the restore has not run yet or the file has since been edited or deleted. A tree without
+ * an `AGENTS.md` has none: the working tree's copy is never substituted for it. Ancestor
+ * `AGENTS.md` files above `repoRoot` live outside the repository and are read from disk, up
+ * to {@link MAX_ANCESTOR_DEPTH} of them, within the same {@link AGENTS_MD_TOTAL_BYTE_CAP}
+ * byte budget. The returned order and shape match {@link discoverAgentsDocs}: outermost
+ * ancestor first, the repository's own document last.
+ *
+ * @param {string} repoRoot work tree whose `AGENTS.md` is read from the tree.
+ * @param {string} targetGitTreeOid hex tree OID (40–64 hex characters).
+ * @param {{ maxAncestorDepth?: number, totalByteCap?: number }} [options]
+ */
+export function discoverAgentsDocsForGitTree(repoRoot, targetGitTreeOid, options = {}) {
+  if (typeof targetGitTreeOid !== 'string' || !GIT_TREE_OID.test(targetGitTreeOid)) {
+    throw new Error(`invalid git tree oid: ${String(targetGitTreeOid)}`);
+  }
+  const cap = Number.isFinite(options?.totalByteCap)
+    ? Math.max(0, Math.trunc(options.totalByteCap))
+    : AGENTS_MD_TOTAL_BYTE_CAP;
+  const maxDepth = Number.isFinite(options?.maxAncestorDepth)
+    ? Math.max(0, Math.trunc(options.maxAncestorDepth))
+    : MAX_ANCESTOR_DEPTH;
+  const docs = [];
+  let remaining = cap;
+  const root = typeof repoRoot === 'string' && repoRoot.length > 0 ? repoRoot : undefined;
+  if (root !== undefined) {
+    // The repository's own AGENTS.md: from the git tree, never from the working tree.
+    const prefix = gitRepoPrefix(root);
+    if (prefix !== undefined && remaining > 0) {
+      const bytes = readAgentsFromGitTree(root, targetGitTreeOid, prefix);
+      if (bytes !== undefined) {
+        const kept = truncateUtf8(bytes, remaining);
+        const truncated = kept.length < bytes.length;
+        remaining -= kept.length;
+        docs.push({
+          path: path.join(root, AGENTS_MD_NAME),
+          text: Buffer.from(kept).toString('utf8'),
+          truncated,
+        });
+      }
+    }
+    // Ancestors above the work tree: outside the repository, so read from disk.
+    let cursor = path.dirname(path.resolve(root));
+    for (let depth = 1; depth <= maxDepth && cursor !== null; depth += 1) {
+      if (remaining > 0) {
+        const candidate = path.join(cursor, AGENTS_MD_NAME);
+        try {
+          const stat = fsSync.statSync(candidate);
+          if (stat.isFile()) {
+            const bytes = fsSync.readFileSync(candidate);
+            const kept = truncateUtf8(bytes, remaining);
+            const truncated = kept.length < bytes.length;
+            remaining -= kept.length;
+            docs.push({
+              path: candidate,
+              text: Buffer.from(kept).toString('utf8'),
+              truncated,
+            });
+          }
+        } catch {
+          /* missing or unreadable guidance is skipped */
+        }
+      }
+      const parent = path.dirname(cursor);
+      cursor = parent === cursor ? null : parent;
+    }
+  }
+  docs.reverse();
+  return docs;
+}
+
+/**
+ * Append repository guidance read from `targetGitTreeOid` (plus disk ancestors) to `base`,
+ * exactly as {@link composeSystemPrompt} does for the live working tree.
+ */
+export function composeSystemPromptForGitTree(base, repoRoot, targetGitTreeOid, loadAgentsMd = true) {
+  if (!loadAgentsMd) return base;
+  const section = composeAgentsSection(discoverAgentsDocsForGitTree(repoRoot, targetGitTreeOid));
   if (section === undefined) return base;
   return `${base}\n\n${section}`;
 }

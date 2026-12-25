@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
@@ -3194,5 +3194,285 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     await flush()
     expect(queries().at(-1)).toEqual({ sessionId, contentBlocks: [{ type: 'text', text: 'only edited' }] })
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+})
+
+describe('staged pending rewind and unreplayable checkpoints', () => {
+  /** A git repository at `a.txt = one`, plus an isolated `XDG_STATE_HOME` for the store. */
+  function fixture(prefix: string): { repo: string; canonicalRepo: string; restore: () => void } {
+    const repo = mkdtempSync(join(tmpdir(), `${prefix}repo-`))
+    const state = mkdtempSync(join(tmpdir(), `${prefix}state-`))
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    const previous = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    return {
+      repo,
+      canonicalRepo: realpathSync(repo),
+      restore: () => {
+        if (previous === undefined) delete process.env.XDG_STATE_HOME
+        else process.env.XDG_STATE_HOME = previous
+        rmSync(repo, { recursive: true, force: true })
+        rmSync(state, { recursive: true, force: true })
+      },
+    }
+  }
+
+  /** Two completed turns with no `seq` on their events: positions are log indices. */
+  const twoTurnLog = [
+    { type: 'turn/start', time: 1000, data: { turn: 1 } },
+    { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+    { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    { type: 'turn/start', time: 3000, data: { turn: 2 } },
+    { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+    { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+  ]
+
+  const noticesOf = (controller: SessionController): string[] => controller.getSnapshot().items
+    .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+    .map(item => item.text)
+
+  /** A fake bridge whose history is `events` and whose `session/fork` yields `childId`. */
+  function bridge(repo: string, events: unknown[], childId: string): ReturnType<typeof fakeConnection> {
+    const fake = fakeConnection({
+      'session/resume': () => ({}),
+      'session/fork': (params: any) => ({ sessionId: childId, at: params.at }),
+      'session/history': (params: any) => ({
+        sessionId: params.sessionId, header: { cwd: repo }, total: events.length, events, nextCursor: null,
+      }),
+      'session/working-directory/get': () => ({ cwd: repo }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(fake.connection.target as unknown as { cwd: string }).cwd = repo
+    ;(fake.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+    }
+    return fake
+  }
+
+  it('stages the pending rewind before restoring the tree and clears it once the restore succeeds', async () => {
+    const fx = fixture('dsh-tui-pending-ok-')
+    const realRestore = checkpointState.restoreGitTree
+    const stagedDuringRestore: Array<ReturnType<typeof loadPendingRewind>> = []
+    const spy = vi.spyOn(checkpointState, 'restoreGitTree').mockImplementation(
+      async (cwd: string, tree: string, options?: any) => {
+        stagedDuringRestore.push(loadPendingRewind('child-ok'))
+        return await realRestore(cwd, tree, options)
+      },
+    )
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = await gitTreeSnapshot(fx.repo)
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      writeFileSync(join(fx.repo, 'c.txt'), 'made in turn 2\n', 'utf8')
+      const tree2 = await gitTreeSnapshot(fx.repo)
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-ok')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1 ?? '', createdAt: 1, repoRoot: fx.repo })
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 5, tree: tree2 ?? '', createdAt: 2, repoRoot: fx.repo })
+
+      const info = await controller.rewindSession(1)
+      expect(info).toMatchObject({ sessionId: 'child-ok', turn: 1, treeRestored: true })
+
+      // The marker was already on disk when the restore ran, naming both trees and the
+      // worktree, so a crash at that point leaves a recoverable record.
+      expect(stagedDuringRestore).toHaveLength(1)
+      expect(stagedDuringRestore[0]).toMatchObject({
+        fromSessionId: parent,
+        childSessionId: 'child-ok',
+        targetTurn: 1,
+        tree: tree1,
+        currentTree: tree2,
+        repoRoot: fx.canonicalRepo,
+      })
+      // …and it is gone once the restore succeeded, with the tree actually restored.
+      expect(loadPendingRewind('child-ok')).toBeUndefined()
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(existsSync(join(fx.repo, 'c.txt'))).toBe(false)
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  })
+
+  it('keeps the pending rewind on disk when the tree restore fails', async () => {
+    const fx = fixture('dsh-tui-pending-fail-')
+    try {
+      // A tree this repository does not hold: the restore is attempted and fails.
+      const missingTree = 'b'.repeat(40)
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-fail')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: missingTree, createdAt: 1, repoRoot: fx.repo })
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      // The pre-rewind snapshot the rewind takes is of exactly this working tree.
+      const tree2 = await gitTreeSnapshot(fx.repo)
+
+      const info = await controller.rewindSession(1)
+      expect(info).toMatchObject({ sessionId: 'child-fail', treeRestored: false })
+      // The marker stays: a later enterSession can finish the restore it records.
+      expect(loadPendingRewind('child-fail')).toMatchObject({
+        fromSessionId: parent,
+        childSessionId: 'child-fail',
+        targetTurn: 1,
+        tree: missingTree,
+        currentTree: tree2,
+        repoRoot: fx.canonicalRepo,
+      })
+      // The tree is untouched and the transcript does not claim it was restored.
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      const notices = noticesOf(controller)
+      expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
+      expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('completes a staged rewind on resume, restoring the tree, noting it and clearing the marker', async () => {
+    const fx = fixture('dsh-tui-pending-recover-')
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      writeFileSync(join(fx.repo, 'c.txt'), 'made in turn 2\n', 'utf8')
+      const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+
+      // What a crash between the fork and the checkout leaves behind: the parent's
+      // checkpoints, the child's marker, and the child's store with nothing else in it.
+      saveCheckpoint({ sessionId: 'parent-crash', turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      expect(savePendingRewind('child-crash', {
+        fromSessionId: 'parent-crash',
+        childSessionId: 'child-crash',
+        targetTurn: 1,
+        tree: tree1,
+        currentTree: tree2,
+        repoRoot: fx.canonicalRepo,
+        createdAt: 5,
+      }).ok).toBe(true)
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('child-crash')
+
+      // The interrupted restore finished: the working tree is back at turn 1.
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(existsSync(join(fx.repo, 'c.txt'))).toBe(false)
+      // The marker is cleared, the owed checkpoints and the pre-rewind state are
+      // recorded, and the transcript says what happened.
+      expect(loadPendingRewind('child-crash')).toBeUndefined()
+      const carried = loadCheckpoints('child-crash')
+      expect(carried.find(entry => entry.turn === 1)?.tree).toBe(tree1)
+      expect(carried.find(entry => entry.turn === 1)?.rewind?.tree).toBe(tree2)
+      expect(noticesOf(controller)).toContain('Completed interrupted rewind to turn 1')
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('refuses a staged rewind that names another worktree and keeps the marker intact', async () => {
+    const fx = fixture('dsh-tui-pending-wrong-')
+    const other = mkdtempSync(join(tmpdir(), 'dsh-tui-pending-other-'))
+    execFileSync('git', ['-C', other, 'init', '-q'])
+    execFileSync('git', ['-C', other, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', other, 'config', 'user.name', 'Test'])
+    writeFileSync(join(other, 'a.txt'), 'other\n', 'utf8')
+    execFileSync('git', ['-C', other, 'add', '-A'])
+    execFileSync('git', ['-C', other, 'commit', '-qm', 'init'])
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'three\n', 'utf8')
+      const currentTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      const otherCanonical = realpathSync(other)
+      // The marker belongs to `other`, but this session resumes inside `fx.repo`.
+      expect(savePendingRewind('child-wrong', {
+        fromSessionId: 'parent-wrong',
+        childSessionId: 'child-wrong',
+        targetTurn: 1,
+        tree: 'c'.repeat(40),
+        currentTree,
+        repoRoot: otherCanonical,
+        createdAt: 5,
+      }).ok).toBe(true)
+
+      const { connection } = bridge(fx.repo, twoTurnLog, 'child-unused')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('child-wrong')
+
+      // Nothing was restored and nothing was claimed: the marker survives for the
+      // worktree it actually belongs to.
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('three\n')
+      expect(loadPendingRewind('child-wrong')).toMatchObject({ repoRoot: otherCanonical, tree: 'c'.repeat(40) })
+      const notices = noticesOf(controller)
+      expect(notices.some(text => text.startsWith('rewind recovery failed:'))).toBe(true)
+      expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+    } finally {
+      rmSync(other, { recursive: true, force: true })
+      fx.restore()
+    }
+  })
+
+  it('refuses a checkpoint whose recorded seq is past the end of the session log (CHECKPOINT_UNREPLAYABLE)', async () => {
+    const fx = fixture('dsh-tui-unreplayable-seq-')
+    try {
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      const { connection, calls } = bridge(fx.repo, twoTurnLog, 'child-seq')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 2
+      // The log holds six events; the checkpoint claims it ended at seq 99.
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 99, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+      await expect(controller.rewindSession(1)).rejects.toThrow(/CHECKPOINT_UNREPLAYABLE/)
+      // Refused before anything moves: no fork, no restore, no staged marker, same session.
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(loadPendingRewind('child-seq')).toBeUndefined()
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      expect(controller.getSnapshot().sessionId).toBe(parent)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('refuses a checkpoint that predates a compaction boundary (CHECKPOINT_UNREPLAYABLE)', async () => {
+    for (const compactionType of ['compaction/end', 'compaction/summary'] as const) {
+      const fx = fixture(`dsh-tui-unreplayable-${compactionType.replace('/', '-')}-`)
+      try {
+        const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+        // Turn 1 ends at index 2; the history is summarized at index 3, before turn 2.
+        const compactedLog = [
+          { type: 'turn/start', time: 1000, data: { turn: 1 } },
+          { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+          { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+          { type: compactionType, time: 2500, data: { compactionId: 'c1' } },
+          { type: 'turn/start', time: 3000, data: { turn: 2 } },
+          { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+          { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+        ]
+        const { connection, calls } = bridge(fx.repo, compactedLog, 'child-compacted')
+        const controller = new SessionController(connection)
+        const parent = controller.getSnapshot().sessionId
+        ;(controller as unknown as { turnCount: number }).turnCount = 2
+        saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+        writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+
+        await expect(controller.rewindSession(1)).rejects.toThrow(/CHECKPOINT_UNREPLAYABLE.*predates a compaction boundary/)
+        expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+        expect(loadPendingRewind('child-compacted')).toBeUndefined()
+        expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+        expect(controller.getSnapshot().sessionId).toBe(parent)
+      } finally {
+        fx.restore()
+      }
+    }
   })
 })

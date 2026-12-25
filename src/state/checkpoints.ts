@@ -60,6 +60,13 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
  * kept rather than overwritten; a store written by a newer build is left untouched and
  * every writer refuses instead.
  *
+ * A `/rewind` that is still owed a working-tree restore rides in that same envelope as an
+ * optional `pendingRewind` marker: staged after the fork and before the restore, cleared
+ * only once the restore succeeds, and preserved by every other writer. A rewind cut short
+ * by a crash therefore leaves the marker on disk for the next session that opens the child
+ * to finish the restore — or to say that it was not finished, rather than pretending the
+ * tree came back.
+ *
  * Two reasons a turn has *no* checkpoint are not checkpoints, so they live in a
  * sidecar beside the store (`<session>.meta.json`, written under the same lock and
  * only while it has something to say): the highest turn the 50-turn cap dropped, and
@@ -212,6 +219,84 @@ export interface RewindState {
   repoRoot?: string
   /** The exclude patterns in force for this tree (see {@link TurnCheckpoint.infoExclude}). */
   infoExclude?: string
+}
+
+/**
+ * A `/rewind` that was staged but not yet committed: the child session whose working tree
+ * still has to be restored, and the trees needed to finish the job.
+ *
+ * A rewind has to move two things — the conversation (the fork the bridge performs) and
+ * the working tree (a git restore) — and the process can die between them. The marker is
+ * written into the child's store *before* the restore runs and cleared only once the
+ * restore reported success, so the next session that opens the child knows a restore is
+ * owed: it can either finish it or say plainly that the tree was not restored. It is a
+ * diagnostic record, never a licence to restore somewhere else — `repoRoot` is verified
+ * against the live work tree before anything is touched.
+ */
+export interface PendingRewindRecord {
+  /** The session the rewind started from. */
+  fromSessionId: string
+  /** The forked child the rewind is entering; its store carries this marker. */
+  childSessionId: string
+  /** The turn the conversation (and the tree) is being rewound to. */
+  targetTurn: number
+  /** Git tree id of the target turn's checkpoint — what the restore checks out. */
+  tree: string
+  /** Git tree id of the working tree as it stood just before the rewind (the recovery point). */
+  currentTree: string
+  /** The work tree both trees belong to; checked against the live one before a restore. */
+  repoRoot: string
+  /** The target turn's `.git/info/exclude` patterns, when the checkpoint recorded them. */
+  infoExclude?: string
+  /** Wall-clock staging time, ms since the epoch. */
+  createdAt: number
+}
+
+/**
+ * A git object id: 40 hex (SHA-1) to 64 hex (SHA-256), either case.
+ *
+ * Case-insensitive on purpose: a marker is data written by an earlier build and read back
+ * by a later one, and git itself accepts either spelling — a marker is never fed to git
+ * without a `rev-parse` first, so accepting the uppercase form loses nothing.
+ */
+const PENDING_REWIND_OID = /^[0-9a-f]{40,64}$/i
+
+/** Whether `value` is a well-formed git object id for a staged rewind marker. */
+function isPendingRewindOid(value: unknown): value is string {
+  return typeof value === 'string' && PENDING_REWIND_OID.test(value)
+}
+
+/**
+ * Read a staged rewind marker back out of a store, validating every field it acts on.
+ *
+ * `undefined` for anything malformed (or missing): the marker drives a git restore, so a
+ * corrupt one — a non-hex tree id, an empty repository root, a turn below 1 — must be
+ * dropped rather than repaired into a restore nobody asked for. The store's own entries
+ * are unaffected: a bad marker costs only the marker.
+ */
+function parsePendingRewind(parsed: unknown): PendingRewindRecord | undefined {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  const { fromSessionId, childSessionId, targetTurn, tree, currentTree, repoRoot, createdAt, infoExclude } = record
+  if (typeof fromSessionId !== 'string' || fromSessionId.length === 0) return undefined
+  if (typeof childSessionId !== 'string' || childSessionId.length === 0) return undefined
+  if (typeof targetTurn !== 'number' || !Number.isFinite(targetTurn)) return undefined
+  const turn = Math.trunc(targetTurn)
+  if (turn < 1) return undefined
+  if (!isPendingRewindOid(tree) || !isPendingRewindOid(currentTree)) return undefined
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) return undefined
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return undefined
+  if (infoExclude !== undefined && typeof infoExclude !== 'string') return undefined
+  return {
+    fromSessionId,
+    childSessionId,
+    targetTurn: turn,
+    tree,
+    currentTree,
+    repoRoot,
+    ...(typeof infoExclude === 'string' && infoExclude.length > 0 ? { infoExclude } : {}),
+    createdAt,
+  }
 }
 
 /**
@@ -1305,6 +1390,8 @@ interface ParsedStore {
   entries: TurnCheckpoint[]
   /** A store written by a newer build (`version` above {@link CHECKPOINT_STORE_VERSION}). */
   unsupportedVersion?: number
+  /** A staged `/rewind` still owed to this session, when the store carries a valid one. */
+  pendingRewind?: PendingRewindRecord
 }
 
 /**
@@ -1320,12 +1407,18 @@ interface ParsedStore {
 function parseStore(parsed: unknown, sessionId: string): ParsedStore | undefined {
   if (Array.isArray(parsed)) return { entries: parseEntries(parsed, sessionId) }
   if (parsed === null || typeof parsed !== 'object') return undefined
-  const envelope = parsed as { version?: unknown; entries?: unknown }
+  const envelope = parsed as { version?: unknown; entries?: unknown; pendingRewind?: unknown }
   if (typeof envelope.version !== 'number' || !Number.isFinite(envelope.version)) return undefined
   const version = Math.trunc(envelope.version)
   if (version > CHECKPOINT_STORE_VERSION) return { entries: [], unsupportedVersion: version }
   if (!Array.isArray(envelope.entries)) return undefined
-  return { entries: parseEntries(envelope.entries, sessionId) }
+  // A malformed marker costs only the marker: the entries stay readable and every writer
+  // re-emits the store without it.
+  const pendingRewind = envelope.pendingRewind === undefined ? undefined : parsePendingRewind(envelope.pendingRewind)
+  return {
+    entries: parseEntries(envelope.entries, sessionId),
+    ...(pendingRewind === undefined ? {} : { pendingRewind }),
+  }
 }
 
 interface StoreContents {
@@ -1334,6 +1427,8 @@ interface StoreContents {
   corrupt: boolean
   /** The store was written by a newer build: read nothing, write nothing. */
   unsupportedVersion?: number
+  /** The staged `/rewind` the store carries, when it holds a valid one. */
+  pendingRewind?: PendingRewindRecord
 }
 
 /**
@@ -1356,7 +1451,11 @@ function readStore(sessionId: string, env: NodeJS.ProcessEnv): StoreContents {
     const parsed = parseStore(JSON.parse(text), sessionId)
     if (parsed === undefined) return { entries: [], corrupt: true }
     return parsed.unsupportedVersion === undefined
-      ? { entries: parsed.entries, corrupt: false }
+      ? {
+          entries: parsed.entries,
+          corrupt: false,
+          ...(parsed.pendingRewind === undefined ? {} : { pendingRewind: parsed.pendingRewind }),
+        }
       : { entries: [], corrupt: false, unsupportedVersion: parsed.unsupportedVersion }
   } catch {
     return { entries: [], corrupt: true }
@@ -1733,10 +1832,19 @@ function writeAtomic(target: string, text: string): void {
 /**
  * Write one session's checkpoint list atomically as a versioned envelope (see
  * {@link writeAtomic} and {@link CHECKPOINT_STORE_VERSION}).
+ *
+ * A staged `/rewind` marker rides in the same envelope, so the two can never disagree:
+ * a marker written beside an older entry list is not a state any crash could leave behind.
+ * The field is omitted entirely when there is none, so a store that never stages a rewind
+ * keeps the exact shape it wrote before it existed.
  */
-function writeStore(file: string, kept: readonly TurnCheckpoint[]): SaveResult {
+function writeStore(file: string, kept: readonly TurnCheckpoint[], pendingRewind?: PendingRewindRecord): SaveResult {
   try {
-    writeAtomic(file, `${JSON.stringify({ version: CHECKPOINT_STORE_VERSION, entries: kept }, null, 2)}\n`)
+    writeAtomic(file, `${JSON.stringify({
+      version: CHECKPOINT_STORE_VERSION,
+      entries: kept,
+      ...(pendingRewind === undefined ? {} : { pendingRewind }),
+    }, null, 2)}\n`)
     return { ok: true }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -1790,7 +1898,7 @@ export async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJ
 
 /** The body of a checkpoint save, run while the store lock is held. */
 function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, file: string): SaveResult {
-  const { entries: all, corrupt, unsupportedVersion } = readStore(checkpoint.sessionId, env)
+  const { entries: all, corrupt, unsupportedVersion, pendingRewind } = readStore(checkpoint.sessionId, env)
   // A store a newer build wrote is neither read nor rewritten: refusing leaves it
   // exactly as it is instead of replacing (or backing up) something we do not understand.
   if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
@@ -1811,7 +1919,9 @@ function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, fil
   kept.push(merged)
   kept.sort((left, right) => left.turn - right.turn)
   const { kept: trimmed, droppedThrough } = applyCap(kept)
-  const result = writeStore(file, trimmed)
+  // A staged `/rewind` in this store survives an unrelated capture: the marker is the
+  // only record that a restore is owed, so a background `turn/end` save must carry it on.
+  const result = writeStore(file, trimmed, pendingRewind)
   if (!result.ok) return result
   // This capture succeeded: a failure recorded for the turn no longer applies, and
   // any turn the cap just dropped is remembered so `/rewind` can name the cap.
@@ -1857,7 +1967,7 @@ export function saveRewindState(
     const root = typeof repoRoot === 'string' && repoRoot.length > 0 ? canonicalRoot(repoRoot) : undefined
     const exclude = typeof infoExclude === 'string' && infoExclude.length > 0 ? infoExclude : undefined
     return withStoreLock(sessionId, env, (file) => {
-      const { entries: all, corrupt, unsupportedVersion } = readStore(sessionId, env)
+      const { entries: all, corrupt, unsupportedVersion, pendingRewind } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
       if (corrupt) preserveCorruptStore(file)
       const prior = all.find(entry => entry.turn === at)
@@ -1881,7 +1991,7 @@ export function saveRewindState(
         : { ...prior, rewind })
       kept.sort((left, right) => left.turn - right.turn)
       const { kept: trimmed, droppedThrough } = applyCap(kept)
-      const result = writeStore(file, trimmed)
+      const result = writeStore(file, trimmed, pendingRewind)
       if (!result.ok) return result
       if (droppedThrough !== undefined) {
         const meta = readMeta(sessionId, env)
@@ -1993,7 +2103,7 @@ export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>
 export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
     return withStoreLock(sessionId, env, (file) => {
-      const { entries: existing, corrupt, unsupportedVersion } = readStore(sessionId, env)
+      const { entries: existing, corrupt, unsupportedVersion, pendingRewind } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
       if (corrupt) preserveCorruptStore(file)
       const kept = existing.filter(entry => entry.turn <= maxTurn)
@@ -2007,14 +2117,97 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
         if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
         return { ok: true }
       }
-      if (kept.length === 0) {
+      // A pruned-away store is removed outright — unless it still carries a staged
+      // `/rewind` marker, which is the record of a restore this session owes, not a
+      // checkpoint. Deleting the file would lose it; an empty entry list beside the marker
+      // is a valid store.
+      if (kept.length === 0 && pendingRewind === undefined) {
         rmSync(file, { force: true })
       } else {
-        const result = writeStore(file, kept)
+        const result = writeStore(file, kept, pendingRewind)
         if (!result.ok) return result
       }
       if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
       return { ok: true }
+    })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Stage a `/rewind` on `sessionId`'s store: the record that this session's working tree
+ * still has to be restored to `record.tree`, with `record.currentTree` as the recovery
+ * point if the restore has to be undone.
+ *
+ * Written before the restore runs, so a process that dies mid-rewind leaves the marker
+ * behind for the next session that opens the child to finish (or report) the job. The
+ * marker rides in the same v2 envelope as the checkpoints, under the same store lock and
+ * atomic rename, so it is either fully there or not there at all. `sessionId` is the child
+ * session the marker belongs to; `record.childSessionId` is not required to match it, but
+ * both are non-empty.
+ *
+ * Refuses a malformed record — a non-hex tree id or an empty repository root — instead of
+ * staging something a recovery could act on wrongly. Never throws.
+ */
+export function savePendingRewind(
+  sessionId: string,
+  record: PendingRewindRecord,
+  env: NodeJS.ProcessEnv = process.env,
+): SaveResult {
+  try {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return { ok: false, error: 'a pending rewind needs a session id' }
+    }
+    const validated = parsePendingRewind(record)
+    if (validated === undefined) {
+      return { ok: false, error: 'a pending rewind needs valid tree ids and a repository root' }
+    }
+    return withStoreLock(sessionId, env, (file) => {
+      const { entries, corrupt, unsupportedVersion } = readStore(sessionId, env)
+      if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
+      if (corrupt) preserveCorruptStore(file)
+      return writeStore(file, entries, validated)
+    })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * The staged `/rewind` on `sessionId`'s store, when there is a valid one.
+ *
+ * `undefined` for a missing, corrupt or newer-build store, and for a marker whose tree
+ * ids or repository root do not validate: a recovery decides whether to restore from
+ * this record, and a record it cannot trust is no record at all.
+ */
+export function loadPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = process.env): PendingRewindRecord | undefined {
+  return readStore(sessionId, env).pendingRewind
+}
+
+/**
+ * Drop the staged `/rewind` marker from `sessionId`'s store — the restore it recorded has
+ * been completed (or the rewind was abandoned).
+ *
+ * Only the marker goes: every checkpoint entry stays exactly as it was, and a store left
+ * with no entries and no marker is removed, as any empty store is. A store written by a
+ * newer build is left untouched and the clear refuses. Never throws.
+ */
+export function clearPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = process.env): SaveResult {
+  try {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return { ok: false, error: 'a pending rewind needs a session id' }
+    }
+    return withStoreLock(sessionId, env, (file) => {
+      const { entries, corrupt, unsupportedVersion, pendingRewind } = readStore(sessionId, env)
+      if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
+      if (corrupt) preserveCorruptStore(file)
+      if (pendingRewind === undefined) return { ok: true }
+      if (entries.length === 0) {
+        rmSync(file, { force: true })
+        return { ok: true }
+      }
+      return writeStore(file, entries)
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }

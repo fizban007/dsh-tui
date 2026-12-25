@@ -20,11 +20,14 @@ import {
   captureFailureFor,
   captureTurnCheckpoint,
   checkpointMissReason,
+  clearPendingRewind,
   isGitWorkTree,
   loadCheckpoints,
+  loadPendingRewind,
   pruneCheckpoints,
   restoreGitTree,
   saveCheckpoint,
+  savePendingRewind,
   saveRewindState,
   snapshotWorkingTree,
   verifyCheckpointRepoRoot,
@@ -61,6 +64,74 @@ const REPLAY_PAGE_SIZE = 5_000
  * of the log must not hang startup. Reaching it is noted as truncated replay.
  */
 const REPLAY_MAX_PAGES = 200
+
+/**
+ * One session-log event with the absolute index it occupies in the merged log, so a
+ * rewind boundary can be answered as the event's own `seq` when it carries one and as
+ * that index otherwise (the two spellings `session/fork`'s `at` accepts).
+ */
+interface SessionLogEntry {
+  event: { type?: unknown; seq?: unknown } | undefined
+  index: number
+}
+
+/** The session log as `readSessionLog` walks it back from the newest page. */
+interface SessionLogView {
+  entries: SessionLogEntry[]
+  /** The bridge's reported log length, when `session/history` sent one. */
+  total?: number
+}
+
+/** The position an entry names in the log: its own `seq` when it has one, else its index. */
+function eventPosition(entry: SessionLogEntry): number {
+  const seq = entry.event?.seq
+  return typeof seq === 'number' && Number.isFinite(seq) ? Math.trunc(seq) : entry.index
+}
+
+/**
+ * How far the log reaches: its event count (never less than the total the bridge
+ * reported) and the highest position any event claims. A recorded `seq` is out of
+ * bounds only when it clears both — an event `seq` is a monotonic id, not a dense
+ * index, so `seq >= eventCount` alone is normal in a log that carries seqs.
+ */
+function sessionLogBounds(log: SessionLogView): { length: number; maxPosition: number } {
+  let maxPosition = -1
+  for (const entry of log.entries) {
+    const position = eventPosition(entry)
+    if (position > maxPosition) maxPosition = position
+  }
+  return { length: Math.max(log.entries.length, log.total ?? 0), maxPosition }
+}
+
+/** The Nth `turn/end` boundary: the event's own `seq` when it has one, else its index. */
+function turnBoundaryIn(log: SessionLogView | undefined, turn: number): number | undefined {
+  if (log === undefined) return undefined
+  let seen = 0
+  for (const entry of log.entries) {
+    if (entry.event?.type !== 'turn/end') continue
+    seen += 1
+    if (seen !== turn) continue
+    const seq = entry.event?.seq
+    if (typeof seq === 'number' && Number.isFinite(seq)) return Math.trunc(seq)
+    return entry.index
+  }
+  return undefined
+}
+
+/**
+ * The position of the first compaction boundary strictly after `position`, when the log
+ * has one: the model's history was summarized there, so what a fork would replay of the
+ * target's turns is no longer the surface the checkpoint was captured on.
+ */
+function compactionBoundaryAfter(log: SessionLogView, position: number): number | undefined {
+  for (const entry of log.entries) {
+    const type = entry.event?.type
+    if (type !== 'compaction/summary' && type !== 'compaction/end') continue
+    const at = eventPosition(entry)
+    if (at > position) return at
+  }
+  return undefined
+}
 
 /**
  * Opt-in diagnostic: append one raw `dsh-tui/worker-progress` notification verbatim
@@ -1015,7 +1086,7 @@ export class SessionController {
    * `/fork` and `/rewind` both finish here: they are already the switch in progress, so
    * they must not be refused by the lock they are holding.
    */
-  private async enterSession(sessionId: string): Promise<ResumeInfo> {
+  private async enterSession(sessionId: string, options: { skipPendingRewind?: boolean } = {}): Promise<ResumeInfo> {
     const previous = this.state.sessionId
     if (previous === sessionId) {
       return { sessionId, title: this.state.title, turns: 0, hiddenTurns: 0, replayed: false }
@@ -1171,6 +1242,13 @@ export class SessionController {
     for (const event of events as Array<Record<string, any>>) {
       this.profile.onSessionEvent?.(event, this.profileHost, { replaying: true })
     }
+    // A `/rewind` stages its working-tree restore on the child's store before running it
+    // (`rewindSessionLocked`): a marker still on disk here means a previous process died
+    // between the fork and the checkout, so the restore is finished before anything else
+    // — the baseline capture below included — looks at the working tree. The rewind that
+    // staged it passes `skipPendingRewind` because it runs its own restore (and reports
+    // its own failure) right after.
+    if (options.skipPendingRewind !== true) await this.recoverPendingRewind(sessionId, cwd)
     // A session opened or resumed here may already have turns whose `turn/end` this
     // TUI never saw, so it has no checkpoints for them. The working tree as it is
     // right now is the boundary *before the next turn*: recording it for the turn
@@ -1335,11 +1413,11 @@ export class SessionController {
     }
     // A conversation-only rewind (or a checkpoint whose `seq` never made it into the
     // store — the baseline recorded on resume) cuts the fork at the turn's `turn/end`
-    // event index, found by walking the session log.
-    const at = checkpoint !== undefined && typeof checkpoint.seq === 'number'
-      ? checkpoint.seq
-      : await this.turnEndLogIndex(target)
-    if (at === undefined) throw new Error(`rewind could not find the end of turn ${target} in the session log`)
+    // event index, found by walking the session log. That walk also refuses a checkpoint
+    // the log can no longer be replayed to (a `seq` past the end of the log, or a
+    // compaction boundary the target predates) — before the tree is snapshotted or
+    // `session/fork` is called, so an unreplayable rewind changes nothing.
+    const at = await this.resolveRewindBoundary(target, checkpoint)
     // Snapshot the working tree before anything moves. The restore needs it to know
     // which files a later turn created, and it is the recovery point — so the rewind
     // is refused outright (no fork, no checkout) unless it succeeded. A conversation-only
@@ -1386,6 +1464,32 @@ export class SessionController {
     }) as { sessionId?: unknown }
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
+    // Stage the restore on the child's store *before* running it. A crash between the
+    // fork and the checkout otherwise leaves a child whose conversation is rewound while
+    // the working tree still holds the later turns, with nothing recording what was
+    // owed: the marker (`pendingRewind`) is what a later `enterSession` reads to finish
+    // the restore. It is cleared only once `restoreGitTree` reports success, so a failed
+    // restore keeps that next attempt possible.
+    let pendingStaged = false
+    if (restoreTree && checkpoint !== undefined && snapshotTree !== undefined) {
+      const staged = savePendingRewind(childId, {
+        fromSessionId: from,
+        childSessionId: childId,
+        targetTurn: target,
+        tree: checkpoint.tree,
+        currentTree: snapshotTree,
+        repoRoot: snapshotRepoRoot ?? checkpoint.repoRoot ?? cwd,
+        ...(checkpoint.infoExclude === undefined ? {} : { infoExclude: checkpoint.infoExclude }),
+        createdAt: Date.now(),
+      })
+      pendingStaged = staged.ok
+      if (!staged.ok) {
+        this.addNotice(
+          `rewind: the restore could not be staged (${staged.error ?? 'unknown error'}) — an interrupted restore cannot be recovered`,
+          'warn',
+        )
+      }
+    }
     // The checkpoint names the work tree it was captured in: a checkpoint from another
     // worktree of the same repository would resolve (they share the object store) but
     // restore that worktree's files over this one's, so the restore refuses instead.
@@ -1398,9 +1502,20 @@ export class SessionController {
           ...(checkpoint.infoExclude === undefined ? {} : { targetInfoExclude: checkpoint.infoExclude }),
         })
       : undefined
+    if (restored !== undefined && restored.ok && pendingStaged) {
+      const cleared = clearPendingRewind(childId)
+      if (!cleared.ok) {
+        this.addNotice(
+          `rewind: the completed restore was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
+          'warn',
+        )
+      }
+    }
     // As with `/fork`, the child is entered through the resume path, which clears the
-    // profile's per-session state and replays the restored log into it.
-    const info = await this.enterSession(childId)
+    // profile's per-session state and replays the restored log into it. The pending
+    // rewind is skipped: this rewind owns the marker and has just run the restore (and
+    // reported its own failure), so a second attempt here would only duplicate it.
+    const info = await this.enterSession(childId, { skipPendingRewind: true })
     // Turns at or before the restored boundary carry into the fork, so the child can
     // rewind again; the checkpoint the child starts from is the one just restored.
     for (const entry of checkpoints) {
@@ -1565,6 +1680,19 @@ export class SessionController {
    * own `seq` when it has one, else its index in the log.
    */
   private async turnEndLogIndex(turn: number): Promise<number | undefined> {
+    return turnBoundaryIn(await this.readSessionLog(), turn)
+  }
+
+  /**
+   * The session's log, walked back page by page the way `turnEndLogIndex` does, with
+   * every event carrying the absolute index it occupies so a boundary can be answered
+   * as its `seq` or as that index.
+   *
+   * `undefined` when the bridge cannot page history, or a page failed to load: a partial
+   * log would make a boundary look missing, and a `seq` look out of bounds, which is
+   * exactly the wrong reason to refuse a rewind.
+   */
+  private async readSessionLog(): Promise<SessionLogView | undefined> {
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) return undefined
     const sessionId = this.state.sessionId
     let before: number | undefined
@@ -1591,19 +1719,115 @@ export class SessionController {
       if (typeof cursor !== 'number' || cursor <= 0) break
       before = cursor
     }
-    // Forward through the merged log: the Nth `turn/end` is the boundary of turn N.
-    let seen = 0
+    const entries: SessionLogEntry[] = []
     for (const page of pages) {
       for (let offset = 0; offset < page.events.length; offset += 1) {
         const event = page.events[offset] as { type?: unknown; seq?: unknown } | undefined
-        if (event?.type !== 'turn/end') continue
-        seen += 1
-        if (seen !== turn) continue
-        if (typeof event.seq === 'number' && Number.isFinite(event.seq)) return Math.trunc(event.seq)
-        return page.start + offset
+        entries.push({ event, index: page.start + offset })
       }
     }
-    return undefined
+    return { entries, ...(total === undefined ? {} : { total }) }
+  }
+
+  /**
+   * Where a rewind's `session/fork` must cut the log — the checkpoint's own `seq`, or the
+   * target turn's `turn/end` boundary — or a `CHECKPOINT_UNREPLAYABLE` refusal.
+   *
+   * Two conditions make a checkpoint unreplayable: its `seq` names a position past the
+   * end of the session log (the log was truncated or rewritten, so the recorded boundary
+   * names nothing), and a compaction boundary sits after the target (the model's history
+   * was summarized there, so the turns before it are no longer the surface a fork would
+   * replay). Both refuse before the tree is snapshotted or `session/fork` is called.
+   */
+  private async resolveRewindBoundary(target: number, checkpoint: TurnCheckpoint | undefined): Promise<number> {
+    const log = await this.readSessionLog()
+    let at: number | undefined
+    if (checkpoint !== undefined && typeof checkpoint.seq === 'number' && Number.isFinite(checkpoint.seq)) {
+      at = Math.trunc(checkpoint.seq)
+      // An empty log contradicts nothing: a bridge that answers with no events at all
+      // leaves the recorded boundary as the only evidence of where the turn ended, and
+      // the fork itself reports a boundary the log no longer has. The bounds check is
+      // for a log that exists and is shorter than the `seq` it is being asked to cut.
+      if (log !== undefined && log.entries.length > 0) {
+        const bounds = sessionLogBounds(log)
+        if (at >= bounds.length && at > bounds.maxPosition) {
+          throw new Error(
+            `CHECKPOINT_UNREPLAYABLE: the checkpoint for turn ${target} records session seq ${at}, past the end of the ${bounds.length}-event session log — the checkpoint cannot be replayed`,
+          )
+        }
+      }
+    } else {
+      at = turnBoundaryIn(log, target)
+    }
+    if (at === undefined) {
+      throw new Error(
+        `CHECKPOINT_UNREPLAYABLE: rewind could not find the end of turn ${target} in the session log — the checkpoint cannot be replayed`,
+      )
+    }
+    if (log !== undefined && compactionBoundaryAfter(log, at) !== undefined) {
+      throw new Error(
+        `CHECKPOINT_UNREPLAYABLE: the checkpoint for turn ${target} predates a compaction boundary in the session log, so it cannot be replayed`,
+      )
+    }
+    return at
+  }
+
+  /**
+   * Finish a `/rewind` that was staged on `sessionId`'s store but never completed — the
+   * process died between `session/fork` and the working-tree checkout, or a restore
+   * failed and left the marker for a later attempt.
+   *
+   * The marker names both trees, so the restore is exactly the one the rewind would have
+   * run. The marker is cleared only once that restore succeeded; a wrong work tree or a
+   * failed restore keeps it (and says so) rather than claiming the tree was put back.
+   */
+  private async recoverPendingRewind(sessionId: string, cwd: string): Promise<void> {
+    const pending = loadPendingRewind(sessionId)
+    if (pending === undefined) return
+    const verdict = await verifyCheckpointRepoRoot(cwd, pending.repoRoot)
+    if (!verdict.ok) {
+      this.addNotice(
+        `rewind recovery failed: ${verdict.error ?? 'the staged rewind names no work tree'} — turn ${pending.targetTurn} was not restored`,
+        'err',
+      )
+      return
+    }
+    const restored = await restoreGitTree(cwd, pending.tree, {
+      currentTree: pending.currentTree,
+      expectedRepoRoot: pending.repoRoot,
+      ...(pending.infoExclude === undefined ? {} : { targetInfoExclude: pending.infoExclude }),
+    })
+    if (!restored.ok) {
+      this.addNotice(
+        `rewind recovery failed: ${restored.error ?? 'the working tree was not restored'} — turn ${pending.targetTurn} was not restored`,
+        'err',
+      )
+      return
+    }
+    // The marker is what the crash left behind, so the checkpoints the rewind owed and
+    // the pre-rewind state may never have been written. Record whichever is missing: the
+    // parent's entry at the target turn is what `/rewind` then has to work from, and the
+    // pre-rewind tree is what `/rewind 0` in this session undoes.
+    const have = new Set(loadCheckpoints(sessionId).map(entry => entry.turn))
+    if (!have.has(pending.targetTurn)) {
+      for (const entry of loadCheckpoints(pending.fromSessionId)) {
+        if (entry.turn > pending.targetTurn || have.has(entry.turn)) continue
+        saveCheckpoint({ ...entry, sessionId })
+        have.add(entry.turn)
+      }
+    }
+    const target = loadCheckpoints(sessionId).find(entry => entry.turn === pending.targetTurn)
+    if (target?.rewind === undefined) {
+      saveRewindState(sessionId, pending.targetTurn, pending.currentTree, undefined, undefined, pending.repoRoot, pending.infoExclude)
+    }
+    const cleared = clearPendingRewind(sessionId)
+    if (!cleared.ok) {
+      this.addNotice(
+        `rewind: the completed restore was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
+        'warn',
+      )
+    }
+    this.addNotice(`Completed interrupted rewind to turn ${pending.targetTurn}`, 'dim')
   }
 
   async listPresets(): Promise<PresetList> {
