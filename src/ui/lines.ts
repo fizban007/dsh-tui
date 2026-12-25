@@ -70,6 +70,15 @@ const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
 const READ = new Set(['cat', 'head', 'tail', 'less', 'more', 'nl', 'wc', 'bat'])
 const LIST = new Set(['ls', 'tree', 'du', 'exa', 'eza'])
 const WRITES = /(?<![0-9&])>>?\s*(?!\/dev\/null\b|&)\S|\btee\b|\bsed\s+(?:-\w+\s+)*-i|\s-(?:delete|exec)\b/
+/**
+ * The column Thinking content hangs under: the cells the Thought header's ` ├─ ` branch and
+ * its `▸ `/`▾ ` triangle occupy, so a thought line starts directly under `Thought`.
+ *
+ * Plain spaces, no leading `│`: a wrapped thought used to start each of its lines with a
+ * rail glyph while its terminal-side continuations did not, which read as broken lines. The
+ * indent is decoration, so a copy over the block yields the thought text alone.
+ */
+const THOUGHT_INDENT = '      '
 
 export function commandKind(command: string): string {
   if (WRITES.test(command)) return 'run'
@@ -944,11 +953,11 @@ function renderLogItems(
         if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
           const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
-          // The block hangs off the turn's own spine so the `│` at column 1 never breaks:
-          // the header opens with the FreeHand branch connector (` ├─ `) exactly like a tool
-          // group's summary row, and the thought lines sit on the body gutter (` │    `)
-          // under the same spine. The leading triangle is upright (never italic) and is the
-          // same width folded or open, so the header's decoration is fixed.
+          // The header hangs off the turn's own spine so the `│` at column 1 never breaks; the
+          // expanded thought lines below it are plain indented text under the `Thought` label
+          // (no leading `│` on the content rows, which used to make a wrapped thought read as
+          // broken lines). The triangle is upright (never italic) and the same width folded or
+          // open, so the header's decoration is fixed.
           const lines = item.text.split('\n').filter(line => line.trim().length > 0)
           const count = lines.length
           const body: Span[] = [
@@ -967,13 +976,18 @@ function renderLogItems(
             decor: Math.min(cellWidth(BRANCH), w),
           })
           if (open) {
+            // Wrapped here, not left to the terminal: a long thought line breaks inside the
+            // viewport with the same plain indent on every row, so the fullscreen one-row
+            // invariant holds and no continuation hangs off a rail glyph.
+            const indentWidth = cellWidth(THOUGHT_INDENT)
+            const bodyWidth = Math.max(4, w - indentWidth)
             for (const line of lines) {
-              for (const rendered of gutter([{ text: INDENT, color: 'rule' }], [{ text: line, dim: true, italic: true }], w)) {
+              for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
                 out.push({
-                  ...rendered,
-                  spans: clampRow(rendered.spans, w),
-                  decor: Math.min(rendered.decor ?? cellWidth(INDENT), w),
+                  spans: clampRow(mergeSpans([{ text: THOUGHT_INDENT, color: 'rule' }, ...row.spans]), w),
+                  decor: Math.min(indentWidth, w),
                   click: target,
+                  ...(row.softWrap === true ? { softWrap: true } : {}),
                 })
               }
             }
@@ -1356,11 +1370,11 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
   if (activeTurnCollapsed(state, folds)) return []
   const out: RenderedLine[] = []
   // Streaming main-thread thinking: while the model reasons before writing, the live tail
-  // shows `⠋ Thinking…` on the turn's branch and the newest thought lines on the body
-  // gutter, so the wait is visible before any reply text arrives. Collapsed (`titles`, the
-  // default) previews the newest four wrapped lines; `full` shows every line; `off` hides
-  // the block. The spinner frame turns with the caller's clock (`now`), the same 100 ms
-  // cadence the footer uses.
+  // shows `⠋ Thinking…` on the turn's branch and the newest thought lines indented under the
+  // label (plain spaces, no leading `│`), so the wait is visible before any reply text
+  // arrives. Collapsed (`titles`, the default) previews the newest four wrapped lines;
+  // `full` shows every line; `off` hides the block. The spinner frame turns with the
+  // caller's clock (`now`), the same 100 ms cadence the footer uses.
   const reasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
   if (state.thinking !== 'off' && reasoning.trim().length > 0) {
     out.push({
@@ -1370,19 +1384,21 @@ export function streamingLines(state: SessionState, width: number, folds: FoldOv
       ], w),
       decor: Math.min(cellWidth(BRANCH), w),
     })
-    const wrapped: Span[][] = []
+    const indentWidth = cellWidth(THOUGHT_INDENT)
+    const wrapped: RenderedLine[] = []
     for (const line of reasoning.split('\n')) {
       const trimmed = line.trim()
       if (trimmed.length === 0) continue
-      for (const row of wrapParagraphs([{ text: trimmed, dim: true, italic: true }], Math.max(4, w - cellWidth(INDENT)))) {
-        wrapped.push(row.spans)
+      for (const row of wrapParagraphs([{ text: trimmed, dim: true, italic: true }], Math.max(4, w - indentWidth))) {
+        wrapped.push(row)
       }
     }
     const shown = state.thinking === 'full' ? wrapped : wrapped.slice(-STREAMING_THINKING_LINES)
-    for (const spans of shown) {
+    for (const row of shown) {
       out.push({
-        spans: clampRow(mergeSpans([{ text: INDENT, color: 'rule' }, ...spans]), w),
-        decor: Math.min(cellWidth(INDENT), w),
+        spans: clampRow(mergeSpans([{ text: THOUGHT_INDENT, color: 'rule' }, ...row.spans]), w),
+        decor: Math.min(indentWidth, w),
+        ...(row.softWrap === true ? { softWrap: true } : {}),
       })
     }
   }
