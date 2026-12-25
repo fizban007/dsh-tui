@@ -126,8 +126,15 @@ export async function discoverServers(host: FlareBridgeHost, params: any): Promi
   const timeoutMs = Number(params?.timeoutMs)
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) options.timeoutMs = timeoutMs
   const result = await flare.discoverServers(options)
+  // The configured (`llm-flare.baseURL`) endpoint is what tells the TUI which host it may
+  // keep sending credentials to without asking again; the provider reports it with the
+  // discovery result, with the service's own getter as a fallback for older providers.
+  const reportedConfigured = typeof result?.configuredBaseUrl === 'string' ? result.configuredBaseUrl : ''
+  const serviceConfigured = typeof flare.configuredBaseURL === 'string' ? flare.configuredBaseURL : ''
+  const configuredBaseUrl = reportedConfigured.length > 0 ? reportedConfigured : serviceConfigured
   return {
     currentUrl: typeof result?.currentUrl === 'string' ? result.currentUrl : '',
+    configuredBaseUrl,
     servers: Array.isArray(result?.servers) ? result.servers : [],
   }
 }

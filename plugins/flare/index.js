@@ -86,12 +86,12 @@ export function apply(ctx, config) {
     /**
      * Every Flare endpoint this machine can see (mDNS gateways, saved URLs and the
      * current one), each probed for capabilities and ranked. Returns
-     * `{ currentUrl, servers }`; never throws on an unreachable network.
+     * `{ currentUrl, configuredBaseUrl, servers }`; never throws on an unreachable network.
      */
     async discoverServers(options = {}) {
       // Discovery probes are credential-free on purpose (H1): the candidate list comes
       // from unauthenticated mDNS responders, so `apiKey`/`apiKeyEnv` are never passed.
-      return await discoverFlareServers({
+      const discovered = await discoverFlareServers({
         currentUrl: adapter.client.baseURL,
         ...(options?.saved === undefined ? {} : { saved: options.saved }),
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -102,6 +102,9 @@ export function apply(ctx, config) {
         ...(typeof options?.discoverMdns === 'function' ? { discoverMdns: options.discoverMdns } : {}),
         ...(typeof options?.probeCapabilities === 'function' ? { probeCapabilities: options.probeCapabilities } : {}),
       });
+      // The configured (`llm-flare.baseURL`) endpoint travels with the result: the TUI skips
+      // the credential-sending confirmation for the one server the profile already trusts.
+      return { ...discovered, configuredBaseUrl: adapter.configuredBaseURL };
     },
     /**
      * Switch the live Flare endpoint: `adapter.setBaseURL` probes the candidate first

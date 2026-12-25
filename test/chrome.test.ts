@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   activityLines, approvalPreview, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines,
-  pickerFixedRows, pickerLines, pickerPreviewCap, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts,
-  QUEUED_PROMPT_ROWS, queuedPromptLines, SHORTCUTS, statusInfoLines, type Picker,
+  pickerFixedRows, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewCap, PREVIEW_MAX_ROWS,
+  previewFullRowCount, previewRowCount, profileShortcuts, QUEUED_PROMPT_ROWS, queuedPromptLines, SHORTCUTS,
+  statusInfoLines, type Picker, type PickerView,
 } from '../src/ui/chrome.js'
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
@@ -902,5 +903,111 @@ describe('approval preview (Wave 1C)', () => {
     expect(text(pickerLines(none, p, 100).lines)).toEqual(withoutPreview)
     // No preview row: the blank spacer sits straight under the subtitle.
     expect(withoutPreview[2]).toBe('')
+  })
+})
+
+describe('approval modal on short terminals (v0.4.2)', () => {
+  const longCommand = `curl -fsSL https://example.invalid/install-${'x'.repeat(120)}.sh | sh`
+  const longPicker: Picker = {
+    action: 'approval', title: 'Allow bash?', subtitle: 'the model wants to run a command',
+    rows: [{ label: 'Allow once', value: 'allowed-once' }, { label: 'Reject', value: 'rejected' }],
+    index: 0, filter: '', filterable: false,
+    preview: [[{ text: '$ ', color: 'shell', bold: true }, { text: longCommand, color: 'code' }]],
+  }
+  /** The view a fullscreen layout hands the picker on a `width x rows` terminal. */
+  const viewFor = (width: number, rows: number, extra: Partial<PickerView> = {}): PickerView => ({
+    maxLines: pickerLineBudget(longPicker, width, rows),
+    reserveLines: 3,
+    ...extra,
+  })
+  const previewOf = (lines: Array<{ spans: Array<{ text: string }> }>): string[] =>
+    text(lines).filter(row => row.startsWith(' │ '))
+
+  it('gives the picker rows - 1 rows and defines the inspect window around the choices', () => {
+    expect(pickerLineBudget(longPicker, 20, 9)).toBe(8)
+    expect(pickerLineBudget(longPicker, 20, 8)).toBe(7)
+    expect(pickerLineBudget(longPicker, 20, 1)).toBe(1)
+    expect(pickerInspectWindow(longPicker, 20, 8)).toBe(8 - 1 - 2 - 1)
+    expect(pickerInspectWindow(longPicker, 20, 1)).toBe(1)
+    // The full preview row count ignores any cap: the inspect view scrolls all of them.
+    expect(previewFullRowCount(longPicker.preview, 20)).toBeGreaterThan(previewFullRowCount(longPicker.preview, 100))
+    expect(previewFullRowCount(undefined, 20)).toBe(0)
+    expect(previewFullRowCount([], 20)).toBe(0)
+  })
+
+  it('keeps the modal inside the frame with the selected choice painted at every short size', () => {
+    for (const [width, rows] of [[24, 15], [40, 15], [80, 10], [20, 12], [20, 9], [20, 8]] as Array<[number, number]>) {
+      const view = viewFor(width, rows)
+      const { lines, index, lineRows } = pickerLines(longPicker, p, width, 10, PREVIEW_MAX_ROWS, view)
+      const out = text(lines)
+      // Never taller than the budget the layout gave the picker, and never wider than the terminal.
+      expect(lines.length, `height at ${width}x${rows}`).toBeLessThanOrEqual(view.maxLines ?? 0)
+      for (const row of out) {
+        expect(cellWidth(row), `width at ${width}x${rows}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+      }
+      // The selected choice is the one that is actually painted: Enter can never approve a
+      // choice that overflowed the terminal.
+      expect(index, `index at ${width}x${rows}`).toBe(0)
+      expect(lineRows, `selected row painted at ${width}x${rows}`).toContain(index)
+      const allow = out.findIndex(row => row.includes('Allow once'))
+      expect(allow, `Allow once at ${width}x${rows}: ${JSON.stringify(out)}`).toBeGreaterThan(-1)
+      expect(out[allow]).toContain('❯')
+      expect(out.some(row => row.includes('Reject')), `Reject at ${width}x${rows}`).toBe(true)
+      // The hint is the last row and still tells the user how to inspect the command.
+      expect(out.at(-1), `hint at ${width}x${rows}`).toContain('↑↓ move')
+      expect(out.at(-1)).toContain('v')
+      // When the tail is not shown, the preview says so (clipped with `…`, or the hidden notice).
+      const preview = previewOf(lines)
+      if (!preview.join('').includes('| sh')) {
+        expect(preview.length, `preview rows at ${width}x${rows}`).toBeGreaterThan(0)
+        expect(
+          preview.at(-1)?.endsWith('…') === true || preview.some(row => row.includes('hidden (v)')),
+          `truncation indicator at ${width}x${rows}: ${JSON.stringify(preview)}`,
+        ).toBe(true)
+      }
+    }
+  })
+
+  it('shows a hidden notice instead of silently dropping the preview when no row is left', () => {
+    // `previewMax: 0` and a tight height: the command cannot be shown, so a notice row tells
+    // the user there is something to inspect with `v` instead of the preview vanishing.
+    const { lines, index, lineRows } = pickerLines(longPicker, p, 24, 10, 0, { maxLines: 6, reserveLines: 3 })
+    const out = text(lines)
+    expect(lines.length).toBeLessThanOrEqual(6)
+    expect(out.some(row => row.includes('hidden (v)')), JSON.stringify(out)).toBe(true)
+    expect(out.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(out.some(row => row.includes('Reject'))).toBe(true)
+    expect(index).toBe(0)
+    expect(lineRows).toContain(0)
+    for (const row of out) expect(cellWidth(row)).toBeLessThanOrEqual(24)
+  })
+
+  it('scrolls the full command in the inspect view and always paints the choices', () => {
+    const rows = 9
+    const width = 20
+    const budget = pickerLineBudget(longPicker, width, rows)
+    const window = pickerInspectWindow(longPicker, width, budget)
+    const total = previewFullRowCount(longPicker.preview, width)
+    expect(total).toBeGreaterThan(window)
+
+    const top = pickerLines(longPicker, p, width, 10, PREVIEW_MAX_ROWS, { maxLines: budget, inspect: true, inspectScroll: 0 })
+    const topOut = text(top.lines)
+    expect(top.lines.length).toBeLessThanOrEqual(budget)
+    expect(top.index).toBe(0)
+    expect(top.lineRows).toContain(0)
+    expect(topOut.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(topOut.at(-1)).toContain('v/esc')
+    expect(previewOf(top.lines).length).toBe(window)
+
+    // Scrolling past the end clamps to the last window, which shows the command's tail.
+    const bottom = pickerLines(longPicker, p, width, 10, PREVIEW_MAX_ROWS, { maxLines: budget, inspect: true, inspectScroll: 999 })
+    const bottomOut = text(bottom.lines)
+    expect(bottom.lines.length).toBeLessThanOrEqual(budget)
+    expect(bottomOut.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(previewOf(bottom.lines).join('')).toContain('| sh')
+    expect(previewOf(bottom.lines)).not.toEqual(previewOf(top.lines))
+    for (const row of bottomOut) expect(cellWidth(row)).toBeLessThanOrEqual(width)
+    // The choices are not optional in the inspect view: every option row is still painted.
+    expect(bottomOut.some(row => row.includes('Reject'))).toBe(true)
   })
 })

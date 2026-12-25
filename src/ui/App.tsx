@@ -8,7 +8,7 @@ import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
   countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
-  formatPastePill, pruneUnusedPills, segmentTextWithPills, shouldFoldPaste,
+  formatPastePill, pruneUnusedPills, reconcilePastePills, segmentTextWithPills, shouldFoldPaste,
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
@@ -25,8 +25,8 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerLines, pickerPreviewCap, pickerShown, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts,
-  queuedPromptLines, statusInfoLines, type Picker, type PickerRow,
+  menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerShown, PREVIEW_MAX_ROWS, previewFullRowCount,
+  profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
@@ -133,18 +133,35 @@ const LATE_TERMINAL_REPLY = new RegExp(
 const LATE_REPLY_WINDOW_MS = 2000
 
 /**
+ * One whole input chunk that is nothing but an ESC-stripped OSC 11 RGB reply.
+ *
+ * Ink's key parser eats the leading `ESC ]` of a terminal reply before handing the rest to
+ * the input handler, so a very slow terminal answering the startup probe long after the
+ * 2 s window delivers `11;rgb:1e1e/1e1e/1e1e` as if it were typed. Anchored on both ends so
+ * ordinary typing that merely mentions such text (`grep "[?1c" f; echo 11;rgb:ab/cd/ef`) is
+ * never rewritten.
+ */
+const BARE_OSC11_REPLY = /^11;rgb:[0-9a-fA-F]{1,4}(?:\/[0-9a-fA-F]{1,4}){2}(?:\x07|\x1b\\)?$/
+
+/**
  * Remove stray late OSC 11 / DA1 reply fragments from terminal input text.
  *
- * With `withinWindow` false (typing long after the probe) only a chunk that is unmistakably
- * a terminal reply — starting with the OSC introducer `ESC ]11;` — is stripped; anything
+ * With `withinWindow` false (typing long after the probe) only an unmistakable terminal
+ * reply is stripped: a chunk starting with the OSC introducer `ESC ]11;`, or one that is in
+ * its entirety the ESC-stripped `11;rgb:<r>/<g>/<b>` form Ink's parser produces. Anything
  * else is returned verbatim so ordinary input can never be rewritten.
  */
 export function stripLateTerminalReplies(text: string, withinWindow = true): string {
   if (text.length === 0) return text
-  if (!withinWindow && !text.startsWith('\x1b]11;')) return text
-  let out = text.replace(LATE_TERMINAL_REPLY, '')
-  if (out === text) return text
-  return out
+  if (!withinWindow) {
+    if (text.startsWith('\x1b]11;')) return text.replace(LATE_TERMINAL_REPLY, '')
+    // A late reply whose `ESC ]` Ink swallowed arrives as a whole chunk of bare reply
+    // syntax; a user typing that text key by key delivers it one character at a time, so
+    // only the complete, anchored reply ever matches here.
+    return BARE_OSC11_REPLY.test(text) ? '' : text
+  }
+  const out = text.replace(LATE_TERMINAL_REPLY, '')
+  return out === text ? text : out
 }
 
 function effortLabel(effort: string, offered: string[]): string {
@@ -328,6 +345,9 @@ export function App({
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
   const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
   const [approvalIndex, setApprovalIndex] = useState(0)
+  /** `v` in the approval modal: the full-command inspect view (scrollable preview). */
+  const [approvalInspect, setApprovalInspect] = useState(false)
+  const [approvalInspectScroll, setApprovalInspectScroll] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
@@ -379,9 +399,9 @@ export function App({
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
   renderCache.current ??= createLogRenderCache()
-  const { exit } = useApp()
+  const { exit, suspendTerminal } = useApp()
   const { stdout } = useStdout()
-  const { stdin, setRawMode, isRawModeSupported } = useStdin()
+  const { stdin } = useStdin()
   const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
   const palette = PALETTES[resolvedTheme]
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
@@ -429,13 +449,18 @@ export function App({
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
     setDiffOverlay(undefined)
     // A background `!<command>` from the session being left must not outlive it — and must
-    // not steal Esc/Ctrl+C from the new session: abort every shell still in flight.
-    abortRunningShells()
+    // not steal Esc/Ctrl+C from the new session: abort every shell still in flight, and say
+    // so — the card it was streaming into is no longer part of the session on screen.
+    if (abortRunningShells()) showFlash('Shell command cancelled (session switched)', 3)
     // A folded paste still sitting in the composer keeps its stored text across the switch:
     // prune only the entries no live pill token refers to instead of clearing the whole store.
     pruneUnusedPills(inputRef.current, pasteStore.current)
   }, [state.sessionId])
-  useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
+  useEffect(() => {
+    setApprovalIndex(0)
+    setApprovalInspect(false)
+    setApprovalInspectScroll(0)
+  }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])
   useEffect(() => {
     if (flash === undefined) return
@@ -509,22 +534,28 @@ export function App({
   /**
    * Ctrl+G: hand the prompt draft to `$VISUAL`/`$EDITOR` and read the result back.
    *
-   * The terminal is handed over in `suspend` and taken back in `resume`: mouse reporting,
-   * bracketed paste, the alternate screen and raw mode all belong to the TUI, and the
-   * editor must start from a normal cooked terminal or its keystrokes would be swallowed.
-   * `mouseTracking.current` is deliberately left alone — `resume` needs it to turn mouse
-   * reporting back on.
+   * Ink's `suspendTerminal` owns the input handover: it flushes and erases the current
+   * frame, gives stdin back to the terminal — raw mode off and bracketed paste off,
+   * synchronously — runs the (async) editor, then reclaims input and repaints from
+   * scratch. That is what actually puts the editor on a cooked terminal: the ref-counted
+   * `setRawMode(false)` defers its teardown to a microtask, which a blocking `spawnSync`
+   * never let run, so the editor used to inherit a raw terminal.
+   *
+   * What Ink does not own, `suspend`/`resume` hand over: mouse reporting, the alternate
+   * screen this UI entered itself, and bracketed paste for render modes Ink does not
+   * manage. `mouseTracking.current` is deliberately left alone — `resume` needs it to turn
+   * mouse reporting back on.
    */
   const openExternalEditor = (): void => {
     if (editorOpen.current) return
     editorOpen.current = true
     let suspended = false
     const suspend = (): void => {
+      if (suspended) return
       suspended = true
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_OFF)
       process.stdout.write(PASTE_MODE_OFF)
       if (fullscreen) process.stdout.write(EDITOR_LEAVE_SCREEN)
-      if (isRawModeSupported === true) setRawMode(false)
     }
     const resume = (): void => {
       if (!suspended) return
@@ -532,40 +563,50 @@ export function App({
       if (fullscreen) process.stdout.write(EDITOR_ENTER_SCREEN)
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_ON)
       process.stdout.write(PASTE_MODE_ON)
-      if (isRawModeSupported === true) setRawMode(true)
       // A crisp repaint: the editor painted over everything this screen owned.
       setTick(value => value + 1)
     }
-    try {
-      // A folded paste is handed over verbatim: the editor edits the pasted text itself,
-      // not the one-line pill that stands for it in the prompt.
-      const draft = expandPastePills(input, pasteStore.current)
-      const result = editExternal(draft, { cwd: state.cwd, suspend, resume })
-      if (!result.ok) {
-        // The draft stays exactly as it was: a failed editor must never eat what was typed.
-        controller.addNotice(`Editor failed (${result.editor ?? 'editor'}): ${result.error}`, 'err')
-        return
+    void (async () => {
+      try {
+        // A folded paste is handed over verbatim: the editor edits the pasted text itself,
+        // not the one-line pill that stands for it in the prompt.
+        const draft = expandPastePills(input, pasteStore.current)
+        // `suspendTerminal`'s callback is typed `void | Promise<void>`: the result is carried
+        // out through a local rather than the callback's return value.
+        let result: Awaited<ReturnType<typeof editExternal>> | undefined
+        await suspendTerminal(async () => {
+          result = await editExternal(draft, { cwd: state.cwd, suspend, resume })
+        })
+        if (result === undefined) return
+        if (!result.ok) {
+          // The draft stays exactly as it was: a failed editor must never eat what was typed.
+          controller.addNotice(`Editor failed (${result.editor ?? 'editor'}): ${result.error}`, 'err')
+          return
+        }
+        if (!result.changed) {
+          showFlash(`Unchanged (${result.editor})`, 2)
+          return
+        }
+        // What came back is plain text: any pill it replaced is now dead weight.
+        clearPasteStore()
+        setInput(result.text)
+        setCursor(result.text.length)
+        setMenuDismissed(false)
+        setMentionDismissed(false)
+        setHistoryIndex(null)
+        setAnchor(null)
+        lastEsc.current = undefined
+        clearHint()
+        showFlash(`Edited in ${result.editor}`, 2)
+      } catch (error) {
+        // A runner or suspension that threw past its own guarantees still yields a notice.
+        controller.addNotice(`Editor failed: ${typeError(error)}`, 'err')
+      } finally {
+        // The terminal always comes back, even when the editor (or the suspension) threw.
+        resume()
+        editorOpen.current = false
       }
-      if (!result.changed) {
-        showFlash(`Unchanged (${result.editor})`, 2)
-        return
-      }
-      // What came back is plain text: any pill it replaced is now dead weight.
-      clearPasteStore()
-      setInput(result.text)
-      setCursor(result.text.length)
-      setMenuDismissed(false)
-      setMentionDismissed(false)
-      setHistoryIndex(null)
-      setAnchor(null)
-      lastEsc.current = undefined
-      clearHint()
-      showFlash(`Edited in ${result.editor}`, 2)
-    } finally {
-      // A runner that threw past its own guarantees still hands the terminal back.
-      resume()
-      editorOpen.current = false
-    }
+    })()
   }
 
   const remember = (text: string): void => {
@@ -1403,11 +1444,21 @@ export function App({
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
     clearHint()
     const result = transform(input, cursor)
+    // Typing (or pasting) the exact text of an issued pill token is literal text, not a
+    // second pill: re-key the genuine pill so it keeps its stored paste and the copy stays
+    // ordinary characters (never expanded, never deleted atomically).
+    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => nextPasteId.current++)
+    let position = result.position
+    for (const rekey of reconciled.rekeys) {
+      const growth = (rekey.end - rekey.start) - (rekey.oldEnd - rekey.oldStart)
+      if (position >= rekey.oldEnd) position += growth
+      else if (position > rekey.oldStart) position = Math.min(rekey.start + (position - rekey.oldStart), rekey.end)
+    }
     // A pill the edit removed (or rewrote) leaves its verbatim text behind: drop what the
     // draft no longer names.
-    pruneUnusedPills(result.value, pasteStore.current)
-    setInput(result.value)
-    setCursor(Math.max(0, Math.min(result.value.length, result.position)))
+    pruneUnusedPills(reconciled.value, pasteStore.current)
+    setInput(reconciled.value)
+    setCursor(Math.max(0, Math.min(reconciled.value.length, position)))
     setMenuDismissed(false)
     setMentionDismissed(false)
     setHistoryIndex(null)
@@ -1422,9 +1473,12 @@ export function App({
    */
   const insertPastedText = (pasted: string): void => {
     if (shouldFoldPaste(pasted)) {
-      const id = nextPasteId.current++
-      pasteStore.current.set(id, pasted)
       const lines = countPasteLines(pasted)
+      // Never hand out an id whose token the draft already contains as typed text: the pill
+      // would be born indistinguishable from the literal copy sitting beside it.
+      let id = nextPasteId.current++
+      while (input.includes(formatPastePill(id, lines))) id = nextPasteId.current++
+      pasteStore.current.set(id, pasted)
       edit((value, position) => insertText(value, position, formatPastePill(id, lines)))
       showFlash(`Folded ${lines} pasted lines (Ctrl+G to edit)`, 3)
       return
@@ -1465,17 +1519,26 @@ export function App({
   // a short terminal gets a shorter list rather than a list that pushes its own selection
   // off the screen. A prominent preview (an approval's command or path) takes its rows out
   // of that same budget, so the choices stay on screen beside it.
-  // The preview may take as much room as its command needs — up to PREVIEW_MAX_ROWS — but
-  // the picker's own chrome (wrapped title + subtitle, EVERY option row, the key hint) and
-  // the fullscreen transcript floor are reserved from the terminal height first, so a
-  // 180-char command keeps its tail visible on a tall screen while a 24x15 screen shrinks
-  // the preview instead of ever pushing the selected "Allow once" row off the screen.
-  const previewCap = activePicker === undefined
-    ? PREVIEW_MAX_ROWS
-    : pickerPreviewCap(activePicker, width, rows)
-  const previewHeight = activePicker?.preview === undefined ? 0 : previewRowCount(activePicker.preview, width, previewCap)
-  const pickerBudget = Math.max(2, Math.min(12, rows - 8 - previewHeight))
-  const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget, previewCap)
+  //
+  // The picker is given a hard row budget (`rows - 1`, leaving the separator row above it)
+  // and reserves its own chrome — title, EVERY option row, the key hint, and a notice when
+  // the preview does not fit — before any preview rows. The 3-row transcript floor is only
+  // kept when the modal's essentials still fit above it, so a 20x9 or 20x8 terminal shrinks
+  // the preview (or shows "… hidden (v)") instead of overflowing the frame and overlapping
+  // the transcript. `v` in the approval modal opens the full-command inspect view.
+  const approvalPreviewRowsTotal = approvalPreviewRows === undefined ? 0 : previewFullRowCount(approvalPreviewRows, width)
+  const approvalInspectActive = approval !== undefined && approvalInspect && approvalPreviewRowsTotal > 0
+  const pickerMaxLines = activePicker === undefined ? undefined : pickerLineBudget(activePicker, width, rows)
+  const pickerViewOptions: PickerView = {
+    ...(pickerMaxLines === undefined ? {} : { maxLines: pickerMaxLines }),
+    reserveLines: 3,
+    inspect: approvalInspectActive,
+    inspectScroll: approvalInspectScroll,
+  }
+  const pickerBudget = Math.max(2, Math.min(12, rows - 8))
+  const pickerView = activePicker === undefined
+    ? undefined
+    : pickerLines(activePicker, palette, width, pickerBudget, PREVIEW_MAX_ROWS, pickerViewOptions)
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
   // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
   // out one narrower so a rail cell can never push a row onto a second screen line.
@@ -1590,10 +1653,14 @@ export function App({
         : mentionView.length > 0
           ? mentionView
           : helpOpen ? helpGrid.lines : footerView
-  const fixedLines = activePicker !== undefined && pickerView !== undefined
+  const pickerOpen = activePicker !== undefined && pickerView !== undefined
+  const fixedLines = pickerOpen
     ? 1 + pickerView.lines.length
     : activity.length + queueView.length + 1 + inputView.length + 1 + bottomLines.length
-  const viewportHeight = Math.max(3, rows - fixedLines)
+  // With a picker open the picker owns the hard budget (`rows - 1`), so the transcript gets
+  // whatever remains — down to 0 rows on a tiny terminal — and never a forced 3-row floor
+  // that would push the modal past the frame and overlap it.
+  const viewportHeight = pickerOpen ? Math.max(0, rows - fixedLines) : Math.max(3, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
 
   // The timeline rail: only worth its two columns on a terminal wide enough to spare
@@ -1975,6 +2042,34 @@ export function App({
       return
     }
     if (activePicker !== undefined && pickerView !== undefined) {
+      if (activePicker.action === 'approval') {
+        // `v` toggles the full-command inspect view; while it is open the arrows and paging
+        // keys scroll the command and Esc returns to the modal (it does not cancel the
+        // approval). Enter still answers the selected choice, which stays on screen.
+        if (approvalPreviewRowsTotal > 0 && !key.ctrl && !key.meta && chunk === 'v') {
+          setApprovalInspect(current => !current)
+          setApprovalInspectScroll(0)
+          return
+        }
+        if (approvalInspectActive) {
+          const windowRows = Math.max(1, pickerInspectWindow(activePicker, width, pickerMaxLines ?? Math.max(1, rows - 1)))
+          const maxScroll = Math.max(0, approvalPreviewRowsTotal - windowRows)
+          const scrollTo = (next: number): void => { setApprovalInspectScroll(Math.max(0, Math.min(maxScroll, next))) }
+          if (key.escape) { setApprovalInspect(false); setApprovalInspectScroll(0); return }
+          if (key.upArrow || chunk === 'k') { scrollTo(approvalInspectScroll - 1); return }
+          if (key.downArrow || chunk === 'j') { scrollTo(approvalInspectScroll + 1); return }
+          if (key.pageUp) { scrollTo(approvalInspectScroll - windowRows); return }
+          if (key.pageDown) { scrollTo(approvalInspectScroll + windowRows); return }
+          if (key.home) { scrollTo(0); return }
+          if (key.end) { scrollTo(maxScroll); return }
+          if (key.return) {
+            const selectedRow = pickerView.index === undefined ? undefined : effectiveRows(activePicker)[pickerView.index]
+            if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
+            return
+          }
+          return
+        }
+      }
       if (fullscreen) {
         const page = Math.max(1, viewportHeight - 2)
         if (key.pageUp) { setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) }); return }
@@ -2411,7 +2506,10 @@ export function App({
       {fullscreen
         ? (
           <Box flexDirection="column" height={viewportHeight}>
-            {displayedLines.map((line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            {/* A zero-height viewport (a 20x8 terminal with the approval modal open) paints no
+                transcript rows at all: Ink would still lay out the first child of a zero-height
+                box and collide it with the modal. */}
+            {(viewportHeight === 0 ? [] : displayedLines).map((line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />)}
           </Box>
         )
         : (

@@ -127,6 +127,101 @@ export function deleteForwardWithPills(
   return deleteForward(value, position)
 }
 
+/** One genuine pill re-keyed because an edit introduced a literal copy of its token. */
+export interface PastePillRekey {
+  /** The id the genuine pill had before the re-key (its store entry moved to `id`). */
+  oldId: number
+  /** The fresh id allocated for the genuine pill's stored text. */
+  id: number
+  /** The replaced token's span in the value the edit produced. */
+  oldStart: number
+  oldEnd: number
+  /** The new token's span in the reconciled value. */
+  start: number
+  end: number
+}
+
+/**
+ * Locate the single contiguous replacement between an old and a new draft: the common
+ * prefix, where the old value's untouched tail starts, and the length delta. Every edit the
+ * composer makes (insert, delete, paste) is one such replacement.
+ */
+function editMapping(oldValue: string, newValue: string): { prefix: number; oldEnd: number; delta: number } {
+  const min = Math.min(oldValue.length, newValue.length)
+  let prefix = 0
+  while (prefix < min && oldValue.charCodeAt(prefix) === newValue.charCodeAt(prefix)) prefix += 1
+  let suffix = 0
+  while (
+    suffix < min - prefix
+    && oldValue.charCodeAt(oldValue.length - 1 - suffix) === newValue.charCodeAt(newValue.length - 1 - suffix)
+  ) suffix += 1
+  return { prefix, oldEnd: oldValue.length - suffix, delta: newValue.length - oldValue.length }
+}
+
+/**
+ * Re-key a genuine pill when an edit inserts a literal copy of its exact token.
+ *
+ * The token only names its paste through the store, so once the user has typed the exact
+ * same text beside the real pill, the two occurrences are byte-identical: no value-only
+ * matcher can tell them apart. Re-keying resolves the ambiguity without touching what the
+ * user typed: the genuine pill is moved to a fresh id (same stored text, fresh token) and
+ * only its token is rewritten in the draft, so the typed copy keeps the old token — which
+ * now names nothing — and stays ordinary text (never expanded, never deleted atomically).
+ *
+ * The genuine occurrences are identified by mapping the pre-edit matches through the
+ * edit's single contiguous replacement; an occurrence whose token was edited (or which
+ * cannot be found at its mapped offset) is treated as destroyed and left to pruning.
+ * Re-keys are applied right to left and reported with their spans so the caller can move
+ * the cursor the way a length change demands.
+ */
+export function reconcilePastePills(
+  oldValue: string,
+  newValue: string,
+  store: Map<number, string>,
+  allocateId: () => number,
+): { value: string; rekeys: PastePillRekey[] } {
+  if (oldValue === newValue || store.size === 0) return { value: newValue, rekeys: [] }
+  const { prefix, oldEnd, delta } = editMapping(oldValue, newValue)
+  const genuine: Array<{ id: number; start: number; end: number; token: string }> = []
+  for (const match of findPastePills(oldValue, store)) {
+    let mapped: number | undefined
+    if (match.end <= prefix) mapped = match.start
+    else if (match.start >= oldEnd) mapped = match.start + delta
+    if (mapped === undefined || mapped < 0 || mapped > newValue.length) continue
+    // The token must still be whole at its mapped offset; anything else was edited away.
+    if (!newValue.startsWith(match.token, mapped)) continue
+    genuine.push({ id: match.id, start: mapped, end: mapped + match.token.length, token: match.token })
+  }
+  if (genuine.length === 0) return { value: newValue, rekeys: [] }
+  // Right to left: a re-keyed token on the right may change length without disturbing the
+  // offsets of the matches still to the left of it.
+  genuine.sort((a, b) => b.start - a.start)
+  let value = newValue
+  const rekeys: PastePillRekey[] = []
+  for (const entry of genuine) {
+    const occurrences = findPastePills(value, store).filter(match => match.id === entry.id)
+    // One occurrence is just the genuine pill: nothing was copied, nothing to re-key.
+    if (occurrences.length <= 1) continue
+    const text = store.get(entry.id)
+    if (text === undefined) continue
+    const nextId = allocateId()
+    const nextToken = formatPastePill(nextId, countPasteLines(text))
+    store.delete(entry.id)
+    store.set(nextId, text)
+    value = value.slice(0, entry.start) + nextToken + value.slice(entry.end)
+    rekeys.push({
+      oldId: entry.id,
+      id: nextId,
+      oldStart: entry.start,
+      oldEnd: entry.end,
+      start: entry.start,
+      end: entry.start + nextToken.length,
+    })
+  }
+  rekeys.sort((a, b) => a.oldStart - b.oldStart)
+  return { value, rekeys }
+}
+
 /** Drop stored pastes whose pill no longer appears in the draft (deleted or replaced). */
 export function pruneUnusedPills(value: string, store: Map<number, string>): void {
   if (store.size === 0) return

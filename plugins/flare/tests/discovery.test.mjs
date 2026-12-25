@@ -1225,6 +1225,57 @@ test('unsafe mDNS targets (link-local, multicast, unspecified, broadcast) are ne
   });
 });
 
+test('NAT64 and 6to4 IPv6 wrappers are unwrapped to the IPv4 address they carry (H3)', () => {
+  // `64:ff9b::/96` (NAT64 well-known prefix) and `2002::/16` (6to4) both embed a real IPv4
+  // address: judging only the IPv6 text would let the metadata range, multicast and the
+  // unspecified address through as "just another global IPv6".
+  const unsafe = [
+    '64:ff9b::a9fe:a9fe', // NAT64 for 169.254.169.254 (cloud metadata)
+    '64:ff9b::169.254.169.254', // dotted-quad form
+    '64:FF9B::A9FE:A9FE', // upper-case prefix
+    '64:ff9b::e000:1', // NAT64 for 224.0.0.1 (multicast)
+    '64:ff9b::0.0.0.0', // NAT64 for 0.0.0.0 (unspecified)
+    '64:ff9b::ffff:ffff', // NAT64 for 255.255.255.255 (broadcast)
+    '64:ff9b:1::a9fe:a9fe', // local-use NAT64 `64:ff9b:1::/48`: rejected outright
+    '2002:a9fe:a9fe::', // 6to4: bytes 2–5 are 169.254.169.254
+    '2002:a9fe:a9fe:1::9', // 6to4 with trailing host bits
+    '2002:169.254.169.254::1', // 6to4 dotted-quad form
+    '2002:e000:0001::', // 6to4 for 224.0.0.1 (multicast)
+  ];
+  assert.equal(preferredAddress(unsafe), undefined, 'no wrapped metadata/multicast address may be chosen');
+  assert.equal(preferredAddress([...unsafe, '10.0.0.7']), '10.0.0.7');
+
+  // Ordinary embedded IPv4 addresses stay allowed: only the IPv4 safety rules decide.
+  const safeWrapped = [
+    '::ffff:10.0.0.5',
+    '64:ff9b::10.0.0.5',
+    '64:ff9b::0a00:0005',
+    '2002:0a00:0005::1', // 6to4 for 10.0.0.5
+  ];
+  for (const address of safeWrapped) {
+    assert.equal(preferredAddress([address]), address, `${address} is an ordinary host`);
+  }
+
+  // An mDNS instance whose only addresses are wrapped metadata ones is never dialled and
+  // never probed.
+  const assembled = assembleDiscoveredServices([
+    { name: AI_GATEWAY_SERVICE_TYPE, type: TYPE_PTR, target: `nat64.${AI_GATEWAY_SERVICE_TYPE}` },
+    { name: `nat64.${AI_GATEWAY_SERVICE_TYPE}`, type: TYPE_SRV, port: 8001, target: 'nat64.local' },
+    { name: 'nat64.local', type: TYPE_AAAA, address: '64:ff9b::a9fe:a9fe' },
+    { name: 'nat64.local', type: TYPE_AAAA, address: '2002:a9fe:a9fe::' },
+  ]);
+  assert.equal(assembled.length, 1);
+  assert.equal(assembled[0].preferredIp, undefined);
+  assert.equal(assembled[0].toUrl, undefined, 'a wrapped-metadata-only instance has no URL to probe');
+  const neverProbe = async () => { throw new Error('an unsafe instance must never be probed'); };
+  return discoverServers({
+    discoverMdns: async () => assembled,
+    probeCapabilities: neverProbe,
+  }).then(({ servers }) => {
+    assert.deepEqual(servers, []);
+  });
+});
+
 test('assembleDiscoveredServices strips control and bidi characters from advertised names (H3)', () => {
   const hostile = '\u202Eevil\u0007name';
   const services = assembleDiscoveredServices([

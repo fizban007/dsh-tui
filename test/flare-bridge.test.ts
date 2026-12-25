@@ -200,6 +200,7 @@ describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discov
       timeoutMs: 250,
     })).resolves.toEqual({
       currentUrl: 'http://127.0.0.1:8001',
+      configuredBaseUrl: '',
       servers: [{ url: 'http://127.0.0.1:8001', reachable: true, current: true }],
     })
     expect(discoverServersSpy).toHaveBeenCalledWith({
@@ -210,6 +211,7 @@ describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discov
     discoverServersSpy.mockClear()
     await expect(discoverServers(h, { saved: 'nope', timeoutMs: -1 })).resolves.toEqual({
       currentUrl: 'http://127.0.0.1:8001',
+      configuredBaseUrl: '',
       servers: [{ url: 'http://127.0.0.1:8001', reachable: true, current: true }],
     })
     expect(discoverServersSpy).toHaveBeenCalledWith({})
@@ -217,7 +219,34 @@ describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discov
 
   it('reports an empty discovery result instead of throwing on a malformed provider reply', async () => {
     const h = host({ discoverServers: async () => undefined })
-    await expect(flareRequest(h, 'flare/discover-servers', {})).resolves.toEqual({ currentUrl: '', servers: [] })
+    await expect(flareRequest(h, 'flare/discover-servers', {}))
+      .resolves.toEqual({ currentUrl: '', configuredBaseUrl: '', servers: [] })
+  })
+
+  it('carries the configured endpoint so the TUI can skip credential confirmation for it', async () => {
+    // The provider reports the configured (`llm-flare.baseURL`) endpoint with the result.
+    const reported = host({
+      discoverServers: async () => ({
+        currentUrl: 'http://10.0.0.5:8001',
+        configuredBaseUrl: 'http://127.0.0.1:8001',
+        servers: [{ url: 'http://10.0.0.5:8001', source: 'mdns' }],
+      }),
+    })
+    await expect(flareRequest(reported, 'flare/discover-servers', {})).resolves.toEqual({
+      currentUrl: 'http://10.0.0.5:8001',
+      configuredBaseUrl: 'http://127.0.0.1:8001',
+      servers: [{ url: 'http://10.0.0.5:8001', source: 'mdns' }],
+    })
+    // An older provider that omits it falls back to the service's own getter.
+    const viaGetter = host({
+      configuredBaseURL: 'http://127.0.0.1:8001',
+      discoverServers: async () => ({ currentUrl: 'http://127.0.0.1:8001', servers: [] }),
+    })
+    await expect(flareRequest(viaGetter, 'flare/discover-servers', {})).resolves.toEqual({
+      currentUrl: 'http://127.0.0.1:8001',
+      configuredBaseUrl: 'http://127.0.0.1:8001',
+      servers: [],
+    })
   })
 
   it('fails loudly for discovery and switching when the profile has no Flare provider or hook', async () => {

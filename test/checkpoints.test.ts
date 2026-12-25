@@ -939,6 +939,43 @@ describe('repository-configured commands (audit S11)', () => {
     expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
   })
 
+  it('neutralises a filter driver whose dotted name looks like two subsections (filter "a.b")', async () => {
+    // `[filter "a.b"] clean = …` is listed as `filter.a.b.clean`: a `[^.]+` driver name in
+    // the neutraliser's listing pattern would skip this driver entirely and let it run.
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-checkpoint-dotted-markers-')
+    const clean = join(repo, 'clean.sh')
+    const smudge = join(repo, 'smudge.sh')
+    markerScript(clean, join(markers, 'clean'), true)
+    markerScript(smudge, join(markers, 'smudge'), true)
+
+    writeFileSync(join(repo, '.gitattributes'), 'ab.txt filter=a.b\n', 'utf8')
+    writeFileSync(join(repo, 'ab.txt'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    git(repo, 'config', 'filter.a.b.clean', clean)
+    git(repo, 'config', 'filter.a.b.smudge', smudge)
+    const seen = (): string[] => readdirSync(markers).sort()
+    for (const name of seen()) rmSync(join(markers, name), { force: true })
+
+    // Capture: `git add -A` would run the clean filter.
+    writeFileSync(join(repo, 'ab.txt'), 'turn 1\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(seen()).toEqual([])
+
+    // Restore: `checkout-index` would run the smudge filter.
+    writeFileSync(join(repo, 'turn2.txt'), 'created later\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    expect(seen()).toEqual([])
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(seen()).toEqual([])
+    expect(readFileSync(join(repo, 'ab.txt'), 'utf8')).toBe('turn 1\n')
+    expect(existsSync(join(repo, 'turn2.txt'))).toBe(false)
+  })
+
   it('sets GIT_NO_LAZY_FETCH so a partial clone cannot fetch during a restore', async () => {
     const repo = gitRepo()
     const blob = git(repo, 'rev-parse', 'HEAD:a.txt')

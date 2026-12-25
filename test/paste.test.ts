@@ -9,6 +9,7 @@ import {
   findPastePills,
   formatPastePill,
   pruneUnusedPills,
+  reconcilePastePills,
   segmentTextWithPills,
   shouldFoldPaste,
 } from '../src/core/paste.js'
@@ -186,6 +187,145 @@ describe('smart paste folding (Wave 2C)', () => {
     const empty = new Map<number, string>()
     pruneUnusedPills(formatPastePill(5, 10), empty)
     expect(empty.size).toBe(0)
+  })
+
+  it('re-keys the genuine pill when a literal copy of its exact token is typed beside it', () => {
+    const text = lines(10)
+    const store = new Map<number, string>([[1, text]])
+    const pill = formatPastePill(1, 10)
+    let next = 2
+    // The user pasted the block (pill #1), then typed the exact token text after it.
+    const before = pill
+    const after = `${pill} typed ${pill}`
+    const reconciled = reconcilePastePills(before, after, store, () => next++)
+    const rekeyed = formatPastePill(2, 10)
+    // Only the genuine (left-hand) pill changed: the typed copy is untouched literal text.
+    expect(reconciled.value).toBe(`${rekeyed} typed ${pill}`)
+    expect(reconciled.rekeys).toEqual([{
+      oldId: 1,
+      id: 2,
+      oldStart: 0,
+      oldEnd: pill.length,
+      start: 0,
+      end: rekeyed.length,
+    }])
+    // The stored paste moved to the fresh id, with the old id gone from the store.
+    expect([...store.keys()]).toEqual([2])
+    expect(store.get(2)).toBe(text)
+    expect(next).toBe(3)
+    // Only the genuine pill is active: expanding yields the block plus the typed literal.
+    expect(findPastePills(reconciled.value, store).map(match => match.id)).toEqual([2])
+    expect(expandPastePills(reconciled.value, store)).toBe(`${text} typed ${pill}`)
+    expect(segmentTextWithPills(reconciled.value, store)).toEqual([
+      { text: rekeyed, isPill: true },
+      { text: ` typed ${pill}`, isPill: false },
+    ])
+    // The typed copy is ordinary text: Backspace inside it deletes one character.
+    const copyStart = rekeyed.length + ' typed '.length
+    const atEnd = copyStart + pill.length
+    expect(deleteBackwardWithPills(reconciled.value, atEnd, store)).toEqual({
+      value: reconciled.value.slice(0, atEnd - 1),
+      position: atEnd - 1,
+    })
+    // The genuine pill keeps its atomic deletion.
+    expect(deleteBackwardWithPills(reconciled.value, rekeyed.length, store)).toEqual({
+      value: ` typed ${pill}`,
+      position: 0,
+    })
+  })
+
+  it('finds the genuine pill when the literal copy is typed before it, and shifts offsets', () => {
+    const text = lines(10)
+    const pill = formatPastePill(1, 10)
+    const store = new Map<number, string>([[1, text]])
+    let next = 2
+    const before = `end ${pill}`
+    // Typed at the start of the draft (cursor moved home first): the genuine pill shifted right.
+    const after = `${pill} end ${pill}`
+    const reconciled = reconcilePastePills(before, after, store, () => next++)
+    const rekeyed = formatPastePill(2, 10)
+    const genuineStart = pill.length + ' end '.length
+    expect(reconciled.value).toBe(`${pill} end ${rekeyed}`)
+    expect(reconciled.rekeys).toEqual([{
+      oldId: 1,
+      id: 2,
+      oldStart: genuineStart,
+      oldEnd: genuineStart + pill.length,
+      start: genuineStart,
+      end: genuineStart + rekeyed.length,
+    }])
+    expect(findPastePills(reconciled.value, store).map(match => match.start)).toEqual([genuineStart])
+    // The leading typed copy stays literal; the genuine pill still expands to the block.
+    expect(expandPastePills(reconciled.value, store)).toBe(`${pill} end ${text}`)
+  })
+
+  it('leaves the pill and store alone when an edit does not duplicate a token', () => {
+    const text = lines(10)
+    const pill = formatPastePill(1, 10)
+    const store = new Map<number, string>([[1, text]])
+    let next = 2
+    // Plain typing after the pill, a deletion before it, and a no-op edit.
+    const appended = reconcilePastePills(pill, `${pill}x`, store, () => next++)
+    expect(appended).toEqual({ value: `${pill}x`, rekeys: [] })
+    const deleted = reconcilePastePills(`ab${pill}`, `a${pill}`, store, () => next++)
+    expect(deleted).toEqual({ value: `a${pill}`, rekeys: [] })
+    expect(reconcilePastePills(pill, pill, store, () => next++)).toEqual({ value: pill, rekeys: [] })
+    // Nothing was re-keyed: the same id and text are still stored and allocated next.
+    expect([...store.keys()]).toEqual([1])
+    expect(next).toBe(2)
+  })
+
+  it('treats an edit that breaks the pill as destroyed and leaves re-keying to pruning', () => {
+    const text = lines(10)
+    const pill = formatPastePill(1, 10)
+    const store = new Map<number, string>([[1, text]])
+    let next = 2
+    const broken = pill.slice(0, 6) + 'X' + pill.slice(7)
+    const reconciled = reconcilePastePills(pill, broken, store, () => next++)
+    expect(reconciled).toEqual({ value: broken, rekeys: [] })
+    expect(next).toBe(2)
+    // Pruning is what drops the now-unreferenced paste.
+    pruneUnusedPills(reconciled.value, store)
+    expect(store.size).toBe(0)
+  })
+
+  it('reports growing token lengths and re-keys only the duplicated pill of two', () => {
+    // Id 9 -> 10 grows the token by one character: the reported spans carry the real delta.
+    const store9 = new Map<number, string>([[9, lines(10)]])
+    const pill9 = formatPastePill(9, 10)
+    const grown = reconcilePastePills(pill9, `${pill9} ${pill9}`, store9, () => 10)
+    const pill10 = formatPastePill(10, 10)
+    expect(pill10.length).toBe(pill9.length + 1)
+    expect(grown.value).toBe(`${pill10} ${pill9}`)
+    expect(grown.rekeys).toEqual([{
+      oldId: 9,
+      id: 10,
+      oldStart: 0,
+      oldEnd: pill9.length,
+      start: 0,
+      end: pill10.length,
+    }])
+    expect(expandPastePills(grown.value, store9)).toBe(`${lines(10)} ${pill9}`)
+
+    // Two real pills, only the second gets a literal copy: the first is never touched.
+    const store = new Map<number, string>([[1, lines(10)], [2, lines(8)]])
+    const pill1 = formatPastePill(1, 10)
+    const pill2 = formatPastePill(2, 8)
+    const before = `${pill1} ${pill2}`
+    const after = `${pill1} ${pill2} copy ${pill2}`
+    const both = reconcilePastePills(before, after, store, () => 3)
+    const rekeyed2 = formatPastePill(3, 8)
+    expect(both.value).toBe(`${pill1} ${rekeyed2} copy ${pill2}`)
+    expect(both.rekeys).toEqual([{
+      oldId: 2,
+      id: 3,
+      oldStart: pill1.length + 1,
+      oldEnd: pill1.length + 1 + pill2.length,
+      start: pill1.length + 1,
+      end: pill1.length + 1 + rekeyed2.length,
+    }])
+    expect([...store.keys()].sort()).toEqual([1, 3])
+    expect(expandPastePills(both.value, store)).toBe(`${lines(10)} ${lines(8)} copy ${pill2}`)
   })
 
   it('segments the draft into plain and pill runs for styling', () => {

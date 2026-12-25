@@ -67,6 +67,7 @@ function fakeController(initial: SessionState): {
   sent: string[]
   thinking: SessionState['thinking'][]
   notices: Array<[string, string | undefined]>
+  answers: string[]
 } {
   let snapshot = initial
   const listeners = new Set<() => void>()
@@ -75,6 +76,7 @@ function fakeController(initial: SessionState): {
   const sent: string[] = []
   const thinking: SessionState['thinking'][] = []
   const notices: Array<[string, string | undefined]> = []
+  const answers: string[] = []
   const notify = (): void => { for (const listener of [...listeners]) listener() }
   // Shell ids are allocated past any item id the test built, so a local `!` card can
   // never collide with a fixture item while still updating the snapshot the App reads.
@@ -87,6 +89,9 @@ function fakeController(initial: SessionState): {
     addInfo: noop, addCommand: noop,
     stderrTail: () => [],
     close: async () => {},
+    // The approval modal answers through this: record each outcome so a test can tell an
+    // approval apart from a cancel or a no-op.
+    answerApproval: (outcome: string) => { answers.push(outcome) },
     // `/export` scrubs env secrets through the controller: identity here, and a test that
     // cares overrides it to prove the redaction actually ran on the exported Markdown.
     redactText: (text: string) => text,
@@ -158,6 +163,7 @@ function fakeController(initial: SessionState): {
     sent,
     thinking,
     notices,
+    answers,
   }
 }
 
@@ -1571,22 +1577,42 @@ describe('Wave 1C: approval modal previews', () => {
 
   function mountApproval(
     state: SessionState,
-    options: { fullscreen?: boolean; columns?: number; rows?: number; profile?: ProfileExtension } = {},
-  ): { app: ReturnType<typeof render>; stdout: Capture } {
-    const { controller } = fakeController(state)
+    options: {
+      fullscreen?: boolean
+      columns?: number
+      rows?: number
+      profile?: ProfileExtension
+      /** A TTY-ish stdout with `debug` so every keypress paints a frame we can read. */
+      interactiveFrames?: boolean
+    } = {},
+  ): { app: ReturnType<typeof render>; stdout: Capture; stdin: PassThrough; controller: SessionController; answers: string[] } {
+    const { controller, answers } = fakeController(state)
     if (options.profile !== undefined) (controller as unknown as { profile?: unknown }).profile = options.profile
     const stdout = new Capture()
+    if (options.interactiveFrames === true) stdout.isTTY = true
     stdout.columns = options.columns ?? 100
     stdout.rows = options.rows ?? 30
+    const stdin = fakeStdin()
     const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: options.fullscreen === true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
-      stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
       exitOnCtrlC: false,
       interactive: false,
       patchConsole: false,
+      ...(options.interactiveFrames === true ? { debug: true } : {}),
     })
-    return { app, stdout }
+    return { app, stdout, stdin, controller, answers }
+  }
+
+  /** The long command the short-terminal tests approve: its `| sh` tail is what matters. */
+  const LONG_COMMAND = `curl -fsSL https://example.invalid/install-${'x'.repeat(120)}.sh | sh`
+
+  function longApprovalState(): SessionState {
+    return baseState([
+      { id: 1, kind: 'user', text: 'install it' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command: LONG_COMMAND }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'the model wants to run a command') })
   }
 
   it('shows the command of a core bash approval above the choices', async () => {
@@ -1727,7 +1753,9 @@ describe('Wave 1C: approval modal previews', () => {
     expect(choices).toBeGreaterThan(title)
     const preview = frame.slice(title + 1, choices).filter(row => row.startsWith(' │ '))
     expect(preview.length, `preview rows: ${JSON.stringify(preview)}`).toBeGreaterThan(0)
-    expect(preview.length).toBeLessThanOrEqual(4)
+    // The preview takes the room left beside the modal chrome (title, subtitle, BOTH
+    // choices, key hint) — several rows, but never so many that a choice overflows.
+    expect(preview.length).toBeLessThanOrEqual(6)
     expect(preview.at(-1)?.endsWith('…'), `last preview row: ${JSON.stringify(preview.at(-1))}`).toBe(true)
     expect(frame.some(row => row.includes('Reject'))).toBe(true)
   })
@@ -1767,6 +1795,142 @@ describe('Wave 1C: approval modal previews', () => {
     expect(title, `title missing: ${JSON.stringify(frame)}`).toBeGreaterThan(2)
     expect(frame.slice(title)).toContain(' a command')
     expect(frame.at(-1)).toContain('↑↓ move')
+  })
+
+  it('never overlaps rows or hides the selection on 20x9 and 20x8 terminals', async () => {
+    for (const [columns, rows] of [[20, 9], [20, 8]] as Array<[number, number]>) {
+      const { app, stdout } = mountApproval(longApprovalState(), { fullscreen: true, columns, rows })
+      await tick()
+      app.unmount()
+      await tick()
+      const frame = visibleRows(stdout.frames().at(-1) ?? '')
+      for (const row of frame) {
+        expect(cellWidth(row), `row is wider than ${columns} at ${columns}x${rows}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(columns)
+      }
+      // The frame never exceeds the terminal: the old 3-row transcript floor overflowed it
+      // and Ink overlapped two rows (`shell commandns a`), pushing Allow once off screen.
+      expect(frame.length, `frame at ${columns}x${rows}: ${JSON.stringify(frame)}`).toBeLessThanOrEqual(rows)
+      expect(frame.some(row => row.includes('commandns')), `overlapped rows at ${columns}x${rows}`).toBe(false)
+      // The selected choice and Reject are BOTH painted: Enter can never approve an unseen choice.
+      const allow = frame.findIndex(row => row.includes('❯ Allow once'))
+      expect(allow, `Allow once missing at ${columns}x${rows}: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+      expect(frame.some(row => row.includes('Reject'))).toBe(true)
+      expect(frame.at(-1), `hint at ${columns}x${rows}`).toContain('↑↓ move')
+      // The command tail is hidden on such a small terminal, and the modal says so.
+      const preview = frame.filter(row => row.startsWith(' │ '))
+      expect(preview.length, `preview at ${columns}x${rows}`).toBeGreaterThan(0)
+      expect(preview.join('')).not.toContain('| sh')
+      expect(preview.at(-1)?.endsWith('…'), `truncation indicator at ${columns}x${rows}: ${JSON.stringify(preview)}`).toBe(true)
+    }
+  })
+
+  it('never approves an off-screen choice: Enter at 20x9 answers the painted selection', async () => {
+    const { app, stdout, stdin, answers } = mountApproval(longApprovalState(), {
+      fullscreen: true, columns: 20, rows: 9, interactiveFrames: true,
+    })
+    await tick()
+    const frame = visibleRows(stdout.frames().at(-1) ?? '')
+    // The selected choice is visibly on screen before Enter is pressed.
+    expect(frame.some(row => row.includes('❯ Allow once'))).toBe(true)
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+    app.unmount()
+    await tick()
+  })
+
+  it('flags a clipped or hidden command preview on every short terminal', async () => {
+    for (const [columns, rows] of [[24, 15], [40, 15], [80, 10], [20, 12], [20, 9], [20, 8]] as Array<[number, number]>) {
+      const { app, stdout } = mountApproval(longApprovalState(), { fullscreen: true, columns, rows })
+      await tick()
+      app.unmount()
+      await tick()
+      const frame = visibleRows(stdout.frames().at(-1) ?? '')
+      for (const row of frame) {
+        expect(cellWidth(row), `row is wider than ${columns} at ${columns}x${rows}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(columns)
+      }
+      expect(frame.length, `frame at ${columns}x${rows}`).toBeLessThanOrEqual(rows)
+      expect(frame.some(row => row.includes('❯ Allow once')), `selection at ${columns}x${rows}`).toBe(true)
+      expect(frame.some(row => row.includes('Reject')), `Reject at ${columns}x${rows}`).toBe(true)
+      const preview = frame.filter(row => row.startsWith(' │ '))
+      if (preview.join('').includes('| sh')) {
+        // The whole command fit: nothing may claim it was cut.
+        expect(preview.at(-1)?.endsWith('…'), `spurious cut marker at ${columns}x${rows}`).toBe(false)
+      } else {
+        // Clipped or hidden: a clear indicator plus the `v` hint to inspect it.
+        expect(preview.length, `preview rows at ${columns}x${rows}`).toBeGreaterThan(0)
+        expect(
+          preview.at(-1)?.endsWith('…') === true || preview.some(row => row.includes('hidden (v)')),
+          `truncation indicator at ${columns}x${rows}: ${JSON.stringify(preview)}`,
+        ).toBe(true)
+        expect(frame.at(-1), `hint at ${columns}x${rows}`).toContain('v')
+      }
+    }
+  })
+
+  it('reveals a hidden | sh tail with the v inspect view and returns with Esc', async () => {
+    const { app, stdout, stdin, answers } = mountApproval(longApprovalState(), {
+      fullscreen: true, columns: 24, rows: 15, interactiveFrames: true,
+    })
+    await tick()
+    const before = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(before.join('\n')).not.toContain('| sh')
+    expect(before.at(-1)).toContain('v full')
+
+    stdin.write('v')
+    await tick()
+    const inspecting = visibleRows(stdout.frames().at(-1) ?? '')
+    // The full command is now visible — end to end, including `| sh` — with the choices kept on screen.
+    expect(inspecting.filter(row => row.startsWith(' │ ')).join(''), `inspect frame: ${JSON.stringify(inspecting)}`).toContain('| sh')
+    expect(inspecting.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(inspecting.some(row => row.includes('Reject'))).toBe(true)
+    expect(inspecting.at(-1)).toContain('v/esc')
+    expect(inspecting.length).toBeLessThanOrEqual(15)
+
+    // Esc leaves the inspect view without answering the approval.
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 80) })
+    const back = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(back.join('\n')).not.toContain('| sh')
+    expect(back.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(answers).toEqual([])
+
+    // `v` again, then Enter: the selected (visible) choice is approved from the inspect view.
+    stdin.write('v')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+    app.unmount()
+    await tick()
+  })
+
+  it('scrolls the inspect view inside a 20x9 terminal down to the command tail', async () => {
+    const { app, stdout, stdin } = mountApproval(longApprovalState(), {
+      fullscreen: true, columns: 20, rows: 9, interactiveFrames: true,
+    })
+    await tick()
+    stdin.write('v')
+    await tick()
+    const top = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(top.at(-1)).toContain('v/esc')
+    expect(top.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(top.length).toBeLessThanOrEqual(9)
+    expect(top.filter(row => row.startsWith(' │ ')).join('')).not.toContain('| sh')
+
+    for (let step = 0; step < 16; step += 1) {
+      stdin.write('j')
+      await tick()
+    }
+    const bottom = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(bottom.filter(row => row.startsWith(' │ ')).join(''), `scrolled frame: ${JSON.stringify(bottom)}`).toContain('| sh')
+    // Scrolling never pushes the choices off the tiny terminal.
+    expect(bottom.some(row => row.includes('❯ Allow once'))).toBe(true)
+    expect(bottom.some(row => row.includes('Reject'))).toBe(true)
+    expect(bottom.length).toBeLessThanOrEqual(9)
+    for (const row of bottom) expect(cellWidth(row)).toBeLessThanOrEqual(20)
+    app.unmount()
+    await tick()
   })
 })
 
@@ -2532,7 +2696,7 @@ describe('local shell passthrough ! (Wave 2A)', () => {
       if (opts.signal?.aborted === true) finish()
       else opts.signal?.addEventListener('abort', finish, { once: true })
     })
-    const { app, stdin } = mountShell(controller, runShell)
+    const { app, stdin, stdout } = mountShell(controller, runShell)
     await tick()
     await runShellCommand(stdin, '!sleep 30')
     expect(shellItems(controller)).toMatchObject([{ status: 'running' }])
@@ -2549,6 +2713,9 @@ describe('local shell passthrough ! (Wave 2A)', () => {
     expect(cancels).toBe(1)
     app.unmount()
     await tick()
+    // The switch itself says the shell was cancelled: the card it was streaming into is no
+    // longer part of the session on screen, so a silent abort would look like a hang.
+    expect(stdout.text()).toContain('Shell command cancelled (session switched)')
   }, 20_000)
 })
 
@@ -2590,7 +2757,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
   it('hands the draft to the editor, loads the edit back and leaves the cursor at the end', async () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const seen: Array<{ text: string; cwd: string | undefined }> = []
-    const editExternal: typeof editInExternalEditor = (initialText, opts) => {
+    const editExternal: typeof editInExternalEditor = async (initialText, opts) => {
       seen.push({ text: initialText, cwd: opts.cwd })
       return { ok: true, text: `${initialText} and more`, changed: true, editor: 'vim' }
     }
@@ -2614,7 +2781,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
 
   it('keeps the draft and flashes when the editor changed nothing', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
-    const editExternal: typeof editInExternalEditor = initialText => ({
+    const editExternal: typeof editInExternalEditor = async initialText => ({
       ok: true, text: initialText, changed: false, editor: 'nano',
     })
     const { app, stdin, stdout } = mountEditor(controller, editExternal)
@@ -2632,7 +2799,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
 
   it('preserves the draft and reports an editor failure without throwing', async () => {
     const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
-    const editExternal: typeof editInExternalEditor = () => ({ ok: false, error: 'exit 1', editor: 'vim' })
+    const editExternal: typeof editInExternalEditor = async () => ({ ok: false, error: 'exit 1', editor: 'vim' })
     const { app, stdin, stdout } = mountEditor(controller, editExternal)
     await tick()
     stdin.write('keep me')
@@ -2651,7 +2818,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
   it('ignores Ctrl+G while the help overlay is open', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     let calls = 0
-    const editExternal: typeof editInExternalEditor = () => {
+    const editExternal: typeof editInExternalEditor = async () => {
       calls += 1
       return { ok: true, text: 'x', changed: true, editor: 'vim' }
     }
@@ -2675,7 +2842,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     }) as never)
     let duringEditor = ''
     let afterEditor = ''
-    const editExternal: typeof editInExternalEditor = (_initialText, opts) => {
+    const editExternal: typeof editInExternalEditor = async (_initialText, opts) => {
       opts.suspend?.()
       duringEditor = written.join('')
       opts.resume?.()
@@ -2701,6 +2868,63 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(restored).toContain('\x1b[?1049h')
     expect(restored).toContain('\x1b[?2004h')
     expect(restored).toContain('\x1b[?1000h')
+  }, 20_000)
+
+  it('awaits an asynchronous editor, applies the edit only once it resolves and ignores Ctrl+G meanwhile', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let release: (() => void) | undefined
+    let calls = 0
+    const editExternal: typeof editInExternalEditor = async (initialText) => {
+      calls += 1
+      await new Promise<void>(resolve => { release = resolve })
+      return { ok: true, text: `${initialText}!`, changed: true, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('draft')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    // Still editing: a second Ctrl+G must not open a second editor.
+    stdin.write('\x07')
+    await tick()
+    expect(calls).toBe(1)
+    expect(stdout.text()).not.toContain('Edited in vim')
+    // Typing while the editor is open still belongs to the draft until the edit lands.
+    release?.()
+    await tick()
+    stdin.write('X')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toBe(1)
+    const out = stdout.text()
+    expect(out).toContain('draft!X')
+    expect(out).toContain('Edited in vim')
+  }, 20_000)
+
+  it('reports a rejected editor as a failure notice and releases the editor guard', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const editExternal: typeof editInExternalEditor = async () => {
+      calls += 1
+      if (calls === 1) throw new Error('boom')
+      return { ok: true, text: 'second', changed: true, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('keep')
+    await tick()
+    stdin.write('\x07')
+    await tick()
+    expect(notices).toContainEqual(['Editor failed: boom', 'err'])
+    // The guard was released: a later Ctrl+G opens the editor again.
+    stdin.write('\x07')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toBe(2)
+    expect(stdout.text()).toContain('second')
   }, 20_000)
 })
 
@@ -2788,6 +3012,36 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(sent[0]).not.toContain('[Pasted')
   }, 20_000)
 
+  it('keeps a typed literal copy of the exact pill token as plain text, re-keying only the real pill', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    // The user types the exact token text after the folded pill: the genuine pill moves to
+    // a fresh id so the two occurrences are no longer indistinguishable.
+    stdin.write(' [Pasted #1 · 10 lines]')
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('[Pasted #2 · 10 lines] [Pasted #1 · 10 lines]')
+  }, 20_000)
+
+  it('submits the verbatim block plus the typed literal copy, expanding only the real pill', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write(' [Pasted #1 · 10 lines]')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    // The genuine pill expanded to its stored text; the typed copy stayed exactly as typed.
+    expect(sent).toEqual([`${tenLines} [Pasted #1 · 10 lines]`])
+  }, 20_000)
+
   it('keeps the pill whole and styled when the cursor sits inside it', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const { app, stdin, stdout } = mountPaste(controller)
@@ -2820,7 +3074,7 @@ describe('smart paste folding (Wave 2C)', () => {
   it('hands the expanded paste to Ctrl+G and replaces the draft with the edited text', async () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const seen: string[] = []
-    const editExternal: typeof editInExternalEditor = (initialText) => {
+    const editExternal: typeof editInExternalEditor = async (initialText) => {
       seen.push(initialText)
       return { ok: true, text: 'rewritten draft', changed: true, editor: 'vim' }
     }
@@ -3515,6 +3769,17 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     expect(stripLateTerminalReplies(typed, false)).toBe(typed)
     // An unmistakable OSC 11 reply (its escape introducer intact) is still dropped later.
     expect(stripLateTerminalReplies('\x1b]11;rgb:ffff/ffff/ffff\x07hi', false)).toBe('hi')
+    // Ink eats the leading `ESC ]`, so a slow terminal's late answer arrives as a whole
+    // chunk of bare `11;rgb:<r>/<g>/<b>` reply syntax: that is dropped too, BEL or ST.
+    expect(stripLateTerminalReplies('11;rgb:ffff/ffff/ffff', false)).toBe('')
+    expect(stripLateTerminalReplies('11;rgb:1e1e/2d2d/3c3c\x07', false)).toBe('')
+    expect(stripLateTerminalReplies('11;rgb:1e1e/2d2d/3c3c\x1b\\', false)).toBe('')
+    // ...but only when the chunk is NOTHING BUT the reply: extra text, a partial prefix or
+    // a malformed value stays ordinary input.
+    expect(stripLateTerminalReplies('11;rgb:ffff/ffff/ffff hi', false)).toBe('11;rgb:ffff/ffff/ffff hi')
+    expect(stripLateTerminalReplies('11;rgb:ab/cd', false)).toBe('11;rgb:ab/cd')
+    expect(stripLateTerminalReplies('11;rgb:zzzz/ffff/ffff', false)).toBe('11;rgb:zzzz/ffff/ffff')
+    expect(stripLateTerminalReplies('x11;rgb:ffff/ffff/ffff', false)).toBe('x11;rgb:ffff/ffff/ffff')
   })
 
   it('never rewrites reply-shaped typing that arrives after the startup window', async () => {
@@ -3542,6 +3807,43 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
       app.unmount()
       await tick()
       expect(stdout.lastFrame()).toContain(typed)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it('drops an ESC-stripped OSC 11 reply that arrives after the startup window', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const realNow = Date.now.bind(Date)
+    let offset = 0
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    try {
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      await tick()
+      // Well past the 2 s grace window the terminal finally answers the startup probe.
+      offset = 6000
+      stdin.write('11;rgb:1e1e/2d2d/3c3c')
+      await tick()
+      // Typing after it still works: the reply was dropped, the prompt is untouched.
+      stdin.write('ok')
+      await tick()
+      app.unmount()
+      await tick()
+      // Ink's parser ate the `ESC ]`, so this arrives as a whole chunk of bare reply syntax:
+      // it is dropped instead of landing in the prompt draft.
+      const frame = stdout.lastFrame()
+      expect(frame).not.toContain('11;rgb')
+      expect(frame).not.toContain('1e1e/2d2d')
+      expect(frame).toContain('› ok')
     } finally {
       nowSpy.mockRestore()
     }

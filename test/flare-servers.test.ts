@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { openServersPicker, runServersCommand, switchFlareEndpoint } from '../src/profiles/flare/servers.js'
+import {
+  needsSwitchConfirmation, openServersPicker, requestSwitchFlareEndpoint, runServersCommand, switchFlareEndpoint,
+} from '../src/profiles/flare/servers.js'
 import type { ProfileController, ProfileNotificationHost, ProfilePickerSpec } from '../src/profiles/types.js'
 import { loadPreferences, updatePreferences } from '../src/state/preferences.js'
 import { makeProfileHost, makeSessionState, type FakeNotice } from './support/fixtures.js'
@@ -128,7 +130,7 @@ describe('Wave 1B-2: /servers', () => {
     expect(notices).toEqual([])
   })
 
-  it('switches to the chosen server, flash + notice it and persist servers and lastServer', async () => {
+  it('confirms, then switches to the chosen mDNS server, flash + notice it and persist servers and lastServer', async () => {
     updatePreferences({ theme: 'dark', thinking: 'full' })
     const { controller, flashes, notices, pickers, requests } = harness({
       'flare/discover-servers': () => DISCOVERED,
@@ -139,7 +141,19 @@ describe('Wave 1B-2: /servers', () => {
     })
     await runServersCommand(controller, '')
 
+    // An unsaved mDNS gateway is unvetted: picking it asks before sending the API key.
     await pickers[0]!.onSelect('http://10.0.0.5:8001')
+    expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+    expect(pickers).toHaveLength(2)
+    expect(pickers[1]!.title).toBe('Send API key to this server?')
+    expect(pickers[1]!.subtitle).toContain('Target: http://10.0.0.5:8001')
+    expect(pickers[1]!.subtitle).toContain('http:// (cleartext)')
+    expect(pickers[1]!.subtitle).toContain('Your Flare API key will be sent to this server.')
+    expect(pickers[1]!.rows.map(row => row.label)).toEqual([
+      'Confirm switch to http://10.0.0.5:8001', 'Cancel',
+    ])
+
+    await pickers[1]!.onSelect('__confirm_switch__')
 
     expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } })
     expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to studio · flare-max', seconds: 4 })
@@ -197,15 +211,23 @@ describe('Wave 1B-2: /servers', () => {
     ])
   })
 
-  it('/servers <url> switches directly without running discovery', async () => {
-    const { controller, flashes, notices, requests } = harness({
+  it('/servers <url> confirms without running discovery, then switches and persists the endpoint', async () => {
+    const { controller, flashes, notices, pickers, requests } = harness({
       'flare/set-endpoint': () => ({ url: 'http://10.0.0.5:8001', modelId: 'flare-max' }),
     })
 
     await runServersCommand(controller, '  http://10.0.0.5:8001  ')
 
+    // No discovery, and no set-endpoint yet: the URL is not known-saved or configured.
+    expect(requests).toEqual([])
+    expect(pickers).toHaveLength(1)
+    expect(pickers[0]!.title).toBe('Send API key to this server?')
+    expect(pickers[0]!.subtitle).toContain('Target: http://10.0.0.5:8001')
+
+    await pickers[0]!.onSelect('__confirm_switch__')
+
     expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } }])
-    expect(flashes).toEqual([{ text: 'Switched Flare server to http://10.0.0.5:8001 · flare-max', seconds: 4 }])
+    expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to http://10.0.0.5:8001 · flare-max', seconds: 4 })
     expect(notices).toEqual([{ text: 'Flare server: http://10.0.0.5:8001 · flare-max', style: 'dim' }])
     expect(loadPreferences().prefs).toEqual({
       servers: [{ url: 'http://10.0.0.5:8001' }],
@@ -526,10 +548,174 @@ describe('v0.4.1 hardening: /servers trust model', () => {
       expect(flashes).toEqual([])
       expect(loadPreferences().prefs).toEqual({})
 
-      // Picking a row in the picker hits the same guard.
+      // Picking a row in the picker hits the same guard (no confirmation prompt is opened
+      // for a switch that cannot happen yet).
       await runServersCommand(controller, '')
       await pickers[0]!.onSelect('http://10.0.0.5:8001')
       expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+      expect(pickers).toHaveLength(1)
     }
+  })
+})
+
+describe('v0.4.2: confirm before sending the Flare API key to an unvetted server', () => {
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-servers-confirm-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const CONFIGURED = 'http://127.0.0.1:8001'
+
+  /** A discovery reply with the configured endpoint plus one unsaved mDNS host. */
+  function discovery(host: { url: string; name: string; source?: string; current?: boolean }): unknown {
+    return {
+      currentUrl: CONFIGURED,
+      configuredBaseUrl: CONFIGURED,
+      servers: [
+        { url: CONFIGURED, name: 'local', modelId: 'flare-1', reachable: true, current: true, source: 'current' },
+        { url: host.url, name: host.name, modelId: 'flare-max', reachable: true, source: host.source ?? 'mdns' },
+      ],
+    }
+  }
+
+  const switchReply = (url: string) => ({ url, modelId: 'flare-max' })
+
+  it('only asks for hosts that are neither the configured endpoint nor already saved', () => {
+    // Unknown and unsaved: an mDNS responder or a hand-typed URL.
+    expect(needsSwitchConfirmation('http://10.0.0.5:8001', CONFIGURED)).toBe(true)
+    expect(needsSwitchConfirmation('https://gpu.lan:8443', CONFIGURED)).toBe(true)
+    expect(needsSwitchConfirmation('http://10.0.0.5:8001', undefined)).toBe(true)
+    // The configured endpoint (any spelling of it) never needs confirmation.
+    expect(needsSwitchConfirmation('http://127.0.0.1:8001', CONFIGURED)).toBe(false)
+    expect(needsSwitchConfirmation('http://127.0.0.1:8001/', CONFIGURED)).toBe(false)
+    // A saved endpoint never needs confirmation either.
+    updatePreferences({ servers: [{ url: 'http://gpu.lan:80', name: 'gpu' }] })
+    expect(needsSwitchConfirmation('http://gpu.lan', CONFIGURED)).toBe(false)
+    expect(needsSwitchConfirmation('http://gpu.lan:8001', CONFIGURED)).toBe(true)
+    // Blank input is not a switch at all.
+    expect(needsSwitchConfirmation('   ', CONFIGURED)).toBe(false)
+  })
+
+  it('requires confirmation for an unsaved https mDNS host, which previously showed no warning', async () => {
+    updatePreferences({ servers: [] })
+    const { controller, flashes, notices, pickers, requests } = harness({
+      'flare/discover-servers': () => discovery({ url: 'https://gpu.lan:8443', name: 'secure' }),
+      'flare/set-endpoint': () => switchReply('https://gpu.lan:8443'),
+    })
+    await runServersCommand(controller, '')
+
+    await pickers[0]!.onSelect('https://gpu.lan:8443')
+
+    expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+    expect(pickers).toHaveLength(2)
+    const confirm = pickers[1]!
+    expect(confirm.title).toBe('Send API key to this server?')
+    expect(confirm.subtitle).toContain('Target: https://gpu.lan:8443')
+    expect(confirm.subtitle).toContain('Scheme: https:// (encrypted)')
+    expect(confirm.subtitle).toContain('Your Flare API key will be sent to this server.')
+
+    await confirm.onSelect('__confirm_switch__')
+
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'https://gpu.lan:8443' } })
+    expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to secure · flare-max', seconds: 4 })
+    expect(notices).toEqual([{ text: 'Flare server: secure · flare-max', style: 'dim' }])
+    expect(loadPreferences().prefs.servers).toEqual([{ url: 'https://gpu.lan:8443', name: 'secure' }])
+  })
+
+  it('Cancel leaves the endpoint and saved preferences untouched', async () => {
+    updatePreferences({ servers: [{ url: 'http://192.168.1.9:8001', name: 'attic' }], theme: 'dark' })
+    const before = loadPreferences().prefs
+    const { controller, flashes, notices, pickers, requests } = harness({
+      'flare/discover-servers': () => discovery({ url: 'http://10.0.0.5:8001', name: 'studio' }),
+      'flare/set-endpoint': () => { throw new Error('must not be called') },
+    })
+    await runServersCommand(controller, '')
+
+    await pickers[0]!.onSelect('http://10.0.0.5:8001')
+    await pickers[1]!.onSelect('__cancel_switch__')
+
+    expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+    expect(flashes.at(-1)).toEqual({ text: 'Server switch cancelled', seconds: 3 })
+    expect(notices.at(-1)).toEqual({ text: 'Server switch cancelled', style: 'dim' })
+    expect(loadPreferences().prefs).toEqual(before)
+  })
+
+  it('switches directly to the configured endpoint and to saved endpoints without a prompt', async () => {
+    updatePreferences({ servers: [{ url: 'http://10.0.0.5:8001', name: 'studio' }] })
+    // Configured endpoint, even when the active endpoint is another server and it is unsaved:
+    // the discovery reply says which endpoint the profile was configured with.
+    const configured = harness({
+      'flare/discover-servers': () => ({
+        currentUrl: 'http://10.0.0.9:8001',
+        configuredBaseUrl: CONFIGURED,
+        servers: [
+          { url: 'http://10.0.0.9:8001', name: 'other', modelId: 'flare-1', reachable: true, current: true, source: 'current' },
+          { url: CONFIGURED, name: 'local', modelId: 'flare-1', reachable: true, source: 'mdns' },
+        ],
+      }),
+      'flare/set-endpoint': () => switchReply(CONFIGURED),
+    })
+    await runServersCommand(configured.controller, '')
+    await configured.pickers[0]!.onSelect(CONFIGURED)
+    expect(configured.pickers).toHaveLength(1)
+    expect(configured.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED } })
+
+    // A saved endpoint: no confirmation prompt either.
+    const saved = harness({
+      'flare/discover-servers': () => discovery({ url: 'http://10.0.0.5:8001', name: 'studio', source: 'saved' }),
+      'flare/set-endpoint': () => switchReply('http://10.0.0.5:8001'),
+    })
+    await runServersCommand(saved.controller, '')
+    await saved.pickers[0]!.onSelect('http://10.0.0.5:8001')
+    expect(saved.pickers).toHaveLength(1)
+    expect(saved.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } })
+    expect(saved.flashes.at(-1)).toEqual({ text: 'Switched Flare server to studio · flare-max', seconds: 4 })
+  })
+
+  it('/servers <url> switches directly for a saved endpoint but confirms an unknown host', async () => {
+    updatePreferences({ servers: [{ url: 'http://10.0.0.5:8001', name: 'studio' }] })
+    const { controller, pickers, requests } = harness({
+      'flare/set-endpoint': (params: { url?: string }) => switchReply(params?.url ?? ''),
+    })
+
+    await runServersCommand(controller, '10.0.0.5:8001')
+    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: '10.0.0.5:8001' } }])
+    expect(pickers).toEqual([])
+
+    await runServersCommand(controller, 'http://10.0.0.77:8001')
+    expect(pickers).toHaveLength(1)
+    expect(pickers[0]!.title).toBe('Send API key to this server?')
+    expect(pickers[0]!.subtitle).toContain('Target: http://10.0.0.77:8001')
+    expect(pickers[0]!.subtitle).toContain('Scheme: http:// (cleartext)')
+    // Still only the first switch went out: the second waits for confirmation.
+    expect(requests).toHaveLength(1)
+  })
+
+  it('warns instead of switching when there is no picker seam to confirm through', async () => {
+    updatePreferences({ servers: [] })
+    const { controller, notices, requests } = harness(
+      { 'flare/set-endpoint': () => { throw new Error('must not be called') } },
+      { openPicker: false },
+    )
+
+    const switched = await requestSwitchFlareEndpoint(controller, 'http://10.0.0.5:8001', undefined, {
+      configuredUrl: CONFIGURED,
+    })
+
+    expect(switched).toBe(false)
+    expect(requests).toEqual([])
+    expect(notices).toEqual([
+      { text: 'switching to an unverified Flare server needs confirmation, but this TUI has no picker', style: 'warn' },
+    ])
   })
 })

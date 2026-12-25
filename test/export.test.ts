@@ -278,7 +278,7 @@ describe('writeSessionExport', () => {
       .toBe(join(home, '.local', 'state', 'dsh-tui', 'exports'))
   })
 
-  it('creates the export directory 0700 and tightens an existing one best effort', () => {
+  it('creates dsh-tui-owned directories 0700, including the default exports dir', () => {
     const cwd = tempDir()
     const state = tempDir()
     const env = { HOME: tempDir(), XDG_STATE_HOME: state } as NodeJS.ProcessEnv
@@ -290,13 +290,43 @@ describe('writeSessionExport', () => {
     const nested = writeSessionExport('y\n', 'private/note.md', cwd, 'fallback.md')
     expect(nested.ok).toBe(true)
     expect(statSync(join(cwd, 'private')).mode & 0o777).toBe(0o700)
-    // One that already existed (say 0755 from an older build) is tightened to 0700.
-    const loose = join(cwd, 'loose')
+    // The default exports directory is dsh-tui's own: one left 0755 by an older build is
+    // tightened, but an already-existing 0755 state dir above it is left alone.
+    const home2 = tempDir()
+    const state2 = tempDir()
+    const env2 = { HOME: home2, XDG_STATE_HOME: state2 } as NodeJS.ProcessEnv
+    const sharedState = join(state2, 'dsh-tui')
+    mkdirSync(sharedState, { recursive: true })
+    chmodSync(sharedState, 0o755)
+    const exportsDir = join(sharedState, 'exports')
+    mkdirSync(exportsDir)
+    chmodSync(exportsDir, 0o755)
+    expect(writeSessionExport('z\n', undefined, cwd, 'note.md', env2).ok).toBe(true)
+    expect(statSync(exportsDir).mode & 0o777).toBe(0o700)
+    expect(statSync(sharedState).mode & 0o777).toBe(0o755)
+  })
+
+  it('leaves the permissions of an existing user-specified parent directory alone', () => {
+    const cwd = tempDir()
+    const state = tempDir()
+    const env = { HOME: tempDir(), XDG_STATE_HOME: state } as NodeJS.ProcessEnv
+    // `./` (the session cwd) and `~/public_html`-style siblings are the user's: exporting
+    // a transcript into a 0755 directory must never turn it into 0700.
+    const loose = join(cwd, 'public_html')
     mkdirSync(loose)
     chmodSync(loose, 0o755)
-    const inside = writeSessionExport('z\n', 'loose/note.md', cwd, 'fallback.md')
+    const inside = writeSessionExport('z\n', 'public_html/note.md', cwd, 'fallback.md', env)
     expect(inside.ok).toBe(true)
-    expect(statSync(loose).mode & 0o777).toBe(0o700)
+    expect(statSync(loose).mode & 0o777).toBe(0o755)
+    // Exporting straight into the working directory keeps it as it is too.
+    chmodSync(cwd, 0o755)
+    expect(writeSessionExport('w\n', 'notes.md', cwd, 'fallback.md', env).ok).toBe(true)
+    expect(statSync(cwd).mode & 0o777).toBe(0o755)
+    // Only a directory this call creates under the user's parent is tightened.
+    const fresh = writeSessionExport('v\n', 'public_html/sub/note.md', cwd, 'fallback.md', env)
+    expect(fresh.ok).toBe(true)
+    expect(statSync(join(loose, 'sub')).mode & 0o777).toBe(0o700)
+    expect(statSync(loose).mode & 0o777).toBe(0o755)
   })
 
   it('keeps an absolute path as given and overwrites an existing file', () => {

@@ -566,9 +566,14 @@ const GIT_CONFIG_LIST_MAX_BYTES = 4 * 1024 * 1024
  * `diff.colorMoved`, `filter.<driver>.required`, …) is inert and is never even listed,
  * so a repository padded with hundreds of thousands of harmless keys cannot overflow the
  * listing or slow every git call down.
+ *
+ * The driver name is `.+` (greedy, anchored on the FINAL executable key name), exactly
+ * like the parser in {@link neutralConfigEntries}: git subsection names may contain dots
+ * (`[filter "a.b"] clean = …` is listed as `filter.a.b.clean`), and a `[^.]+` driver name
+ * would silently skip those drivers and let them run.
  */
 export const NEUTRALISABLE_CONFIG_PATTERN =
-  '^(filter\\.[^.]+\\.(clean|smudge|process)|diff\\.[^.]+\\.(textconv|command))$'
+  '^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command))$'
 
 export interface CleanGitEnvOptions {
   /** The environment to start from (default `process.env`). */

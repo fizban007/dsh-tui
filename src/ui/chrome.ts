@@ -764,11 +764,7 @@ export function compactPreviewText(text: string): string {
  * block). Blank logical lines never take a row. A preview longer than `maxRows` rows
  * (default {@link PREVIEW_MAX_ROWS}) is cut at the cap and its last row marked `…`.
  */
-function previewRows(
-  preview: readonly Span[][],
-  width: number,
-  maxRows: number = PREVIEW_MAX_ROWS,
-): RenderedLine[] {
+function previewWrappedRows(preview: readonly Span[][], width: number): Span[][] {
   const body = Math.max(width - 4, 8)
   const rows: Span[][] = []
   for (const line of preview) {
@@ -776,22 +772,50 @@ function previewRows(
     if (compacted.length === 0 || plain(compacted).trim().length === 0) continue
     for (const wrapped of wrapParagraphs(compacted, body)) rows.push(wrapped.spans)
   }
+  return rows
+}
+
+/** How many rows the FULL (unclipped) preview occupies at `width`: the inspect view scrolls these. */
+export function previewFullRowCount(preview: readonly Span[][] | undefined, width: number): number {
+  if (preview === undefined || preview.length === 0) return 0
+  return previewWrappedRows(preview, width).length
+}
+
+/** One preview row behind the ` │ ` rail, its last cell reserved for `…` when clipped. */
+function railedPreview(spans: Span[], width: number, clipped: boolean): RenderedLine {
+  const body = Math.max(width - 4, 8)
+  let shown = spans
+  if (clipped) {
+    const kept = clampRow(spans, Math.max(body - 1, 4))
+    shown = plain(kept).endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
+  }
+  return { spans: mergeSpans([{ text: ' │ ', color: 'rule' }, ...shown]), decor: 3 }
+}
+
+/**
+ * The row shown in place of an approval preview that did not fit on the terminal: the
+ * command is never silently omitted, so the user knows there is more to inspect (`v`).
+ */
+function hiddenPreviewRow(width: number): RenderedLine {
+  const body = Math.max(width - 4, 8)
+  return {
+    spans: mergeSpans([{ text: ' │ ', color: 'rule' }, { text: fitText('… hidden (v)', body), dim: true }]),
+    decor: 3,
+  }
+}
+
+function previewRows(
+  preview: readonly Span[][],
+  width: number,
+  maxRows: number = PREVIEW_MAX_ROWS,
+): RenderedLine[] {
+  const rows = previewWrappedRows(preview, width)
   // A caller may pass 0 to drop the preview entirely: on a very short terminal the choices
   // come first and the preview gets no rows at all rather than pushing them off screen.
   const cap = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : PREVIEW_MAX_ROWS))
   if (cap === 0) return []
-  const capped = rows.length > cap
   const shown = rows.slice(0, cap)
-  if (capped) {
-    // Reserve the last cell for the cut marker, so a full row never hides it.
-    const kept = clampRow(shown[cap - 1] ?? [], Math.max(body - 1, 4))
-    const keptText = plain(kept)
-    shown[cap - 1] = keptText.endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
-  }
-  return shown.map(spans => ({
-    spans: mergeSpans([{ text: ' │ ', color: 'rule' }, ...spans]),
-    decor: 3,
-  }))
+  return shown.map((spans, index) => railedPreview(spans, width, rows.length > cap && index === shown.length - 1))
 }
 
 /**
@@ -838,6 +862,38 @@ export function pickerPreviewCap(picker: Picker, width: number, terminalRows: nu
   const budget = Math.max(0, Math.floor(Number.isFinite(terminalRows) ? terminalRows : 0) - 4)
   const room = budget - pickerFixedRows(picker, width)
   return Math.max(0, Math.min(PREVIEW_MAX_ROWS, room))
+}
+
+/**
+ * Extra knobs for {@link pickerLines} that let the fullscreen layout hand the picker a hard
+ * row budget instead of guessing:
+ *
+ * - `maxLines` — the most rows the whole picker body may paint (fullscreen: `rows - 1`,
+ *   leaving the separator row). Title, every option row and the key hint are reserved
+ *   first, so a short terminal (20x9, 20x8) shrinks the subtitle and the preview instead
+ *   of overflowing the frame and overlapping the transcript;
+ * - `reserveLines` — transcript rows to leave free when the picker's chrome still fits
+ *   above them (the 3-row transcript floor); dropped automatically when it would not fit;
+ * - `inspect` / `inspectScroll` — the approval modal's full-command view (`v`): the wrapped
+ *   preview gets the room between the title and the choices and scrolls.
+ */
+export interface PickerView {
+  maxLines?: number
+  reserveLines?: number
+  inspect?: boolean
+  inspectScroll?: number
+}
+
+/** Rows the picker body may paint on a terminal `terminalRows` tall: everything above its separator. */
+export function pickerLineBudget(picker: Picker, width: number, terminalRows: number): number {
+  const total = Math.max(1, Math.floor(Number.isFinite(terminalRows) ? terminalRows : 1))
+  return Math.max(1, total - 1)
+}
+
+/** Preview rows the inspect view can show at once, leaving the title, every choice and the hint painted. */
+export function pickerInspectWindow(picker: Picker, width: number, maxLines: number): number {
+  const optionRows = effectiveRows(picker).length
+  return Math.max(1, Math.floor(maxLines) - 1 - optionRows - 1)
 }
 
 /**
@@ -894,6 +950,7 @@ export function pickerLines(
   width: number,
   maxRows: number = PICKER_ROWS,
   previewMax: number = PREVIEW_MAX_ROWS,
+  view: PickerView = {},
 ): { lines: RenderedLine[]; index: number | undefined; lineRows: number[] } {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
@@ -901,21 +958,17 @@ export function pickerLines(
   // leaves visible. A filter that matches nothing has no selection at all: falling
   // back to row 0 would band — and let Enter choose — a row the user cannot see.
   const pos = Math.max(0, shown.indexOf(picker.index))
-  const index: number | undefined = shown.length === 0 ? undefined : (shown[pos] ?? 0)
   const out: RenderedLine[] = []
   const lineRows: number[] = []
   const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }
-  push({ spans: [{ text: ` ${fitText(picker.title, Math.max(width - 2, 8))}`, bold: true }], decor: 1 })
+  const labelWidth = Math.max(width - 2, 8)
+  const titleRow: RenderedLine = { spans: [{ text: ` ${fitText(picker.title, labelWidth)}`, bold: true }], decor: 1 }
+  const subtitleLines: string[] = []
   if (picker.subtitle !== undefined) {
     for (const line of picker.subtitle.split('\n')) {
-      for (const wrapped of wrapWords(line.trim(), Math.max(width - 2, 8))) push({ spans: [{ text: ` ${wrapped}`, dim: true }], decor: 1 })
+      for (const wrapped of wrapWords(line.trim(), labelWidth)) subtitleLines.push(wrapped)
     }
   }
-  if (picker.preview !== undefined && picker.preview.length > 0) {
-    for (const line of previewRows(picker.preview, width, previewMax)) push(line)
-  }
-  push({ spans: [] })
-  if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })
   const room = Math.max(width - 4, 12)
   const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
   const details = shown.map(i => cellWidth(rows[i]?.detail ?? ''))
@@ -932,7 +985,116 @@ export function pickerLines(
     return detail.length === 0 ? [] : wrapWords(detail, Math.max(2, room - 2))
   }
   const heights = shown.map(i => 1 + detailLines(i).length)
-  const { start, end } = listWindow(heights, pos, maxRows)
+  const optionRows = heights.reduce((sum, height) => sum + height, 0)
+
+  const hasPreview = picker.preview !== undefined && picker.preview.length > 0
+  const previewAll = hasPreview && picker.preview !== undefined ? previewWrappedRows(picker.preview, width) : []
+  const inspect = view.inspect === true && picker.action === 'approval' && previewAll.length > 0
+  let subtitleShown: string[] = subtitleLines
+  let previewOut: RenderedLine[] = []
+  let showHiddenPreview = false
+  let spacer = true
+  let blankBeforeHint = true
+  let listBudget = Math.max(1, Math.floor(maxRows))
+  let hint = '↑↓ move · enter select · esc cancel'
+
+  if (view.maxLines !== undefined || inspect) {
+    // Budgeted allocation: the fullscreen layout passes the rows the picker may paint
+    // (`rows - 1`), and everything the user must see — title, every option row, the key
+    // hint and a notice when the preview does not fit — is reserved before any preview
+    // rows, so the modal can never overflow the frame or overlap the transcript.
+    const allOptions = picker.action === 'approval' || shown.length <= 4
+    const optionsFloor = allOptions ? optionRows : Math.min(optionRows, 1)
+    const previewNotice = hasPreview ? 1 : 0
+    const nofmRow = allOptions ? 0 : 1
+    const essential = 2 + optionsFloor + (inspect ? 1 : previewNotice) + nofmRow
+    const fallbackMax = essential
+    const maxLines = Math.max(1, Math.floor(view.maxLines ?? fallbackMax))
+    const reserve = inspect ? 0 : Math.max(0, Math.floor(view.reserveLines ?? 0))
+    let budget = maxLines - reserve
+    // The transcript floor gives way before the modal itself does: title, every choice,
+    // the hint and the preview notice always fit, even at 20x8.
+    if (budget < essential) budget = maxLines
+    if (budget < essential) budget = essential
+    let left = budget - 2 // title + hint
+    spacer = false
+    blankBeforeHint = false
+    if (inspect) {
+      // Full-command view (`v`): the wrapped preview scrolls between the title and choices.
+      subtitleShown = []
+      const windowRows = Math.max(1, left - optionsFloor)
+      const requested = Number.isFinite(view.inspectScroll) ? Math.floor(view.inspectScroll as number) : 0
+      const scroll = Math.max(0, Math.min(requested, Math.max(0, previewAll.length - windowRows)))
+      previewOut = previewAll.slice(scroll, scroll + windowRows).map(spans => railedPreview(spans, width, false))
+      left -= previewOut.length
+      listBudget = Math.max(1, optionsFloor)
+      // The key to leave the inspect view sits near the front: at 20 columns a long hint is
+      // clamped, and "v/esc back" is what the user needs to read.
+      hint = '↑↓ scroll · v/esc back · enter select'
+      if (previewAll.length > windowRows) {
+        hint += ` · ${scroll + 1}-${Math.min(previewAll.length, scroll + windowRows)}/${previewAll.length}`
+      }
+    } else {
+      // Choices keep their rows: the selected option is never pushed off screen.
+      left -= optionsFloor
+      // Subtitle: all of it when it fits beside the preview notice, else truncated or dropped.
+      const subBudget = Math.max(0, left - previewNotice)
+      if (subBudget >= subtitleLines.length) {
+        subtitleShown = subtitleLines
+      } else if (subBudget > 0) {
+        subtitleShown = subtitleLines.slice(0, subBudget)
+        const lastLine = subtitleShown[subBudget - 1] ?? ''
+        subtitleShown[subBudget - 1] = lastLine.length > 1 ? `${lastLine.slice(0, -1)}…` : '…'
+      } else {
+        subtitleShown = []
+      }
+      left -= subtitleShown.length
+      // Preview: as many rows as fit (capped by previewMax); when none fit, a clear notice
+      // row instead of silently dropping the command.
+      if (hasPreview) {
+        const cap = Math.max(0, Math.min(Math.floor(previewMax), left))
+        if (cap === 0) {
+          showHiddenPreview = true
+          left = Math.max(0, left - 1)
+        } else {
+          const shownCount = Math.min(cap, previewAll.length)
+          const clipped = previewAll.length > shownCount
+          previewOut = previewAll
+            .slice(0, shownCount)
+            .map((spans, index) => railedPreview(spans, width, clipped && index === shownCount - 1))
+          left -= shownCount
+        }
+        // `v` is named early in the hint: a narrow terminal clamps the tail of the hint, and
+        // the inspect key must stay readable (the hidden/`…` notice points at it too).
+        hint = showHiddenPreview
+          ? '↑↓ move · v view command · enter · esc'
+          : '↑↓ move · v full command · enter · esc'
+      }
+      // Leftover rows become the breathing space around the list.
+      if (left >= 2) { spacer = true; blankBeforeHint = true; left -= 2 }
+      else if (left === 1) { blankBeforeHint = true; left -= 1 }
+      listBudget = allOptions
+        ? Math.max(1, optionRows)
+        : Math.max(1, Math.min(Math.floor(maxRows), left))
+    }
+  } else if (hasPreview && picker.preview !== undefined) {
+    previewOut = previewRows(picker.preview, width, previewMax)
+    hint = '↑↓ move · v full command · enter · esc'
+  }
+  if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
+
+  push(titleRow)
+  for (const line of subtitleShown) push({ spans: [{ text: ` ${line}`, dim: true }], decor: 1 })
+  for (const line of previewOut) push(line)
+  if (showHiddenPreview) push(hiddenPreviewRow(width))
+  if (spacer) push({ spans: [] })
+  if (shown.length === 0) push({ spans: [{ text: '   nothing matches', dim: true }], decor: 3 })
+  const { start, end } = listWindow(heights, pos, listBudget)
+  // Only a row the window actually paints may be selected: Enter can never approve (or
+  // pick) a choice that overflowed the terminal and is not on screen.
+  const index: number | undefined = shown.length === 0 || pos < start || pos >= end
+    ? undefined
+    : shown[pos]
   for (let offset = start; offset < end; offset += 1) {
     const i = shown[offset]
     if (i === undefined) continue
@@ -957,9 +1119,7 @@ export function pickerLines(
     }
   }
   if (end - start < shown.length) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
-  let hint = '↑↓ move · enter select · esc cancel'
-  if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
-  push({ spans: [] })
+  if (blankBeforeHint) push({ spans: [] })
   push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }], decor: 1 })
   return { lines: out, index, lineRows }
 }

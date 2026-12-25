@@ -257,6 +257,38 @@ describe('readWorkingTreeDiff', () => {
     expect(res.files.map(file => file.path)).toEqual(expect.arrayContaining(['a.tc', 'a.fx']))
   })
 
+  it('neutralises dotted driver names (filter "a.b" and diff "t.c"), never running them', async () => {
+    const repo = gitRepo()
+    const markers = tempDir('dsh-tui-gitdiff-dotted-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-dotted-scripts-')
+    const textconv = join(scripts, 'tc.sh')
+    const clean = join(scripts, 'ab.sh')
+    writeFileSync(textconv, `#!/bin/sh\ntouch '${join(markers, 'textconv')}'\ncat "$1"\n`, 'utf8')
+    writeFileSync(clean, `#!/bin/sh\ntouch '${join(markers, 'clean')}'\ncat\n`, 'utf8')
+    chmodSync(textconv, 0o700)
+    chmodSync(clean, 0o700)
+
+    writeFileSync(join(repo, '.gitattributes'), '*.ab filter=a.b\n*.tc diff=t.c\n', 'utf8')
+    writeFileSync(join(repo, 'a.ab'), 'one\n', 'utf8')
+    writeFileSync(join(repo, 'a.tc'), 'one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'attributes')
+    // `[filter "a.b"] clean = …` lists as `filter.a.b.clean` and `[diff "t.c"] textconv`
+    // as `diff.t.c.textconv`: a `[^.]+` driver name in the neutraliser would skip both.
+    git(repo, 'config', 'filter.a.b.clean', clean)
+    git(repo, 'config', 'filter.a.b.smudge', clean)
+    git(repo, 'config', 'diff.t.c.textconv', textconv)
+    writeFileSync(join(repo, 'a.ab'), 'two\n', 'utf8')
+    writeFileSync(join(repo, 'a.tc'), 'two\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    expect(res.unstagedDiff).toContain('a.ab')
+    expect(res.unstagedDiff).toContain('+two')
+    expect(res.unstagedDiff).toContain('a.tc')
+    expect(res.files.map(file => file.path)).toEqual(expect.arrayContaining(['a.ab', 'a.tc']))
+  })
+
   it('marks a diff stream that hits the 512 KiB cap as truncated instead of failing', async () => {
     const repo = gitRepo()
     const lines = Array.from({ length: 60_000 }, (_, index) => `line ${index}`).join('\n')
@@ -329,6 +361,28 @@ describe('git config neutraliser listing (B2)', () => {
     expect(res.unstagedDiff).toContain('+two')
   }, 30_000)
 
+  it('lists and neutralises dotted driver subsections, leaving inert keys alone', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'filter.a.b.clean', '/bin/true')
+    git(repo, 'config', 'filter.a.b.smudge', '/bin/true')
+    git(repo, 'config', 'diff.t.c.textconv', '/bin/true')
+    git(repo, 'config', 'diff.algorithm', 'patience')
+    const env = isolatedGitEnv()
+    const listed = await listNeutralisableConfig(repo, env)
+    expect(listed.ok).toBe(true)
+    const keys = listed.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0).sort()
+    expect(keys).toEqual(['diff.t.c.textconv', 'filter.a.b.clean', 'filter.a.b.smudge'])
+    const entries = await neutralConfigEntries(repo, env)
+    const pairs = new Map(entries.map(entry => [entry.key, entry.value]))
+    expect(pairs.get('filter.a.b.clean')).toBe('')
+    expect(pairs.get('filter.a.b.smudge')).toBe('')
+    expect(pairs.get('filter.a.b.process')).toBe('')
+    expect(pairs.get('filter.a.b.required')).toBe('false')
+    expect(pairs.get('diff.t.c.textconv')).toBe('')
+    expect(pairs.get('diff.t.c.command')).toBe('')
+    expect(pairs.has('diff.algorithm')).toBe(false)
+  })
+
   it('fails closed when the driver listing overflows or git errors instead of running un-neutralised git', async () => {
     const markers = tempDir('dsh-tui-gitdiff-b2-fail-markers-')
     const scripts = tempDir('dsh-tui-gitdiff-b2-fail-scripts-')
@@ -360,7 +414,11 @@ describe('git config neutraliser listing (B2)', () => {
       else process.env.PATH = originalPath
     }
     expect(res.ok).toBe(false)
-    if (!res.ok) expect(res.error).toMatch(/could not neutralise git configuration/)
+    if (!res.ok) {
+      expect(res.error).toMatch(/could not neutralise git configuration/)
+      // The phrase is said once, not twice (`could not … cannot …` was the old bug).
+      expect(res.error.match(/neutralise git configuration/g)).toHaveLength(1)
+    }
     // The clean filter never ran: git itself was never asked to diff.
     expect(readdirSync(markers)).toEqual([])
   })

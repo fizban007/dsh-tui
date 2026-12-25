@@ -7,6 +7,7 @@ import {
   resolveEditor,
   splitCommandLine,
   type EditInEditorOptions,
+  type EditorResult,
   type EditorRunOptions,
   type EditorRunResult,
 } from '../src/core/editor.js'
@@ -63,9 +64,9 @@ function fakeEditor(
 }
 
 /** Run the composer with `written` as the editor's saved draft. */
-function edited(initial: string, written: string, env: NodeJS.ProcessEnv = { EDITOR: 'vi' }): ReturnType<typeof editInExternalEditor> {
+async function edited(initial: string, written: string, env: NodeJS.ProcessEnv = { EDITOR: 'vi' }): Promise<EditorResult> {
   const fake = fakeEditor(file => { writeFileSync(file, written, 'utf8') })
-  return editInExternalEditor(initial, { env, run: fake.run })
+  return await editInExternalEditor(initial, { env, run: fake.run })
 }
 
 describe('splitCommandLine', () => {
@@ -135,11 +136,11 @@ describe('resolveEditor', () => {
 })
 
 describe('editInExternalEditor', () => {
-  it('writes a private 0600 draft, runs the parsed editor on it, and returns the edit', () => {
+  it('writes a private 0600 draft, runs the parsed editor on it, and returns the edit', async () => {
     const cwd = tempDir()
     const env: NodeJS.ProcessEnv = { EDITOR: 'code --wait' }
     const fake = fakeEditor(file => { writeFileSync(file, 'hello world\n', 'utf8') })
-    const result = editInExternalEditor('hello', { cwd, env, run: fake.run })
+    const result = await editInExternalEditor('hello', { cwd, env, run: fake.run })
 
     expect(result).toEqual({ ok: true, text: 'hello world', changed: true, editor: 'code' })
     const call = fake.calls[0]
@@ -156,7 +157,7 @@ describe('editInExternalEditor', () => {
     expect(existsSync(dirname(call?.file ?? ''))).toBe(false)
   })
 
-  it('suspends before running, cleans up, reads back, and resumes last', () => {
+  it('suspends before running, cleans up, reads back, and resumes last', async () => {
     const events: string[] = []
     let file = ''
     const fake = fakeEditor(
@@ -164,7 +165,7 @@ describe('editInExternalEditor', () => {
       { status: 0, signal: null },
       path => { file = path; events.push(`run:${existsSync(path)}`) },
     )
-    const result = editInExternalEditor('draft', {
+    const result = await editInExternalEditor('draft', {
       env: { EDITOR: 'vi' },
       suspend: () => { events.push('suspend') },
       resume: () => { events.push(`resume:${existsSync(file)}`) },
@@ -176,49 +177,49 @@ describe('editInExternalEditor', () => {
     expect(events).toEqual(['suspend', 'run:true', 'resume:false'])
   })
 
-  it('reports an unchanged draft when the editor saved the same text', () => {
-    expect(edited('hello', 'hello')).toEqual({ ok: true, text: 'hello', changed: false, editor: 'vi' })
+  it('reports an unchanged draft when the editor saved the same text', async () => {
+    expect(await edited('hello', 'hello')).toEqual({ ok: true, text: 'hello', changed: false, editor: 'vi' })
     // A CRLF rewrite is not an edit: line endings are normalized before comparing.
-    expect(edited('a\nb', 'a\r\nb\r\n')).toEqual({ ok: true, text: 'a\nb', changed: false, editor: 'vi' })
+    expect(await edited('a\nb', 'a\r\nb\r\n')).toEqual({ ok: true, text: 'a\nb', changed: false, editor: 'vi' })
   })
 
-  it('drops the single newline an editor appends on save, keeping intentional ones', () => {
+  it('drops the single newline an editor appends on save, keeping intentional ones', async () => {
     // Empty draft: vim saving `hello\n` leaves `hello`, not a stray empty line.
-    expect(edited('', 'hello\n')).toEqual({ ok: true, text: 'hello', changed: true, editor: 'vi' })
+    expect(await edited('', 'hello\n')).toEqual({ ok: true, text: 'hello', changed: true, editor: 'vi' })
     // Only one newline is dropped: a deliberately added blank line survives.
-    expect(edited('', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n', changed: true, editor: 'vi' })
-    expect(edited('hello', 'hello\n')).toEqual({ ok: true, text: 'hello', changed: false, editor: 'vi' })
-    expect(edited('hello', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n', changed: true, editor: 'vi' })
+    expect(await edited('', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n', changed: true, editor: 'vi' })
+    expect(await edited('hello', 'hello\n')).toEqual({ ok: true, text: 'hello', changed: false, editor: 'vi' })
+    expect(await edited('hello', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n', changed: true, editor: 'vi' })
     // A draft that already ended in a newline is left alone entirely.
-    expect(edited('hello\n', 'hello\n')).toEqual({ ok: true, text: 'hello\n', changed: false, editor: 'vi' })
-    expect(edited('hello\n', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n\n', changed: true, editor: 'vi' })
+    expect(await edited('hello\n', 'hello\n')).toEqual({ ok: true, text: 'hello\n', changed: false, editor: 'vi' })
+    expect(await edited('hello\n', 'hello\n\n')).toEqual({ ok: true, text: 'hello\n\n', changed: true, editor: 'vi' })
     // No trailing newline at all: nothing to drop.
-    expect(edited('hi', 'bye')).toEqual({ ok: true, text: 'bye', changed: true, editor: 'vi' })
-    expect(edited('', 'one\ntwo\n')).toEqual({ ok: true, text: 'one\ntwo', changed: true, editor: 'vi' })
+    expect(await edited('hi', 'bye')).toEqual({ ok: true, text: 'bye', changed: true, editor: 'vi' })
+    expect(await edited('', 'one\ntwo\n')).toEqual({ ok: true, text: 'one\ntwo', changed: true, editor: 'vi' })
   })
 
-  it('labels the editor by its basename and passes the parsed command line through', () => {
+  it('labels the editor by its basename and passes the parsed command line through', async () => {
     const fake = fakeEditor(
       file => { writeFileSync(file, 'x', 'utf8') },
       { status: 1, signal: null },
     )
-    const result = editInExternalEditor('draft', { env: { EDITOR: '/opt/tools/my-editor --flag' }, run: fake.run })
+    const result = await editInExternalEditor('draft', { env: { EDITOR: '/opt/tools/my-editor --flag' }, run: fake.run })
     expect(fake.calls[0]?.command).toBe('/opt/tools/my-editor')
     expect(fake.calls[0]?.args.slice(0, -1)).toEqual(['--flag'])
     expect(result).toEqual({ ok: false, error: 'editor exited with status 1', editor: 'my-editor' })
   })
 
-  it('reports a non-zero exit, a signal and a spawn error without throwing', () => {
+  it('reports a non-zero exit, a signal and a spawn error without throwing', async () => {
     const exitTwo = fakeEditor(() => {}, { status: 2, signal: null })
-    expect(editInExternalEditor('draft', { env: { EDITOR: 'code' }, run: exitTwo.run }))
+    expect(await editInExternalEditor('draft', { env: { EDITOR: 'code' }, run: exitTwo.run }))
       .toEqual({ ok: false, error: 'editor exited with status 2', editor: 'code' })
 
     const killed = fakeEditor(() => {}, { status: null, signal: 'SIGTERM' })
-    expect(editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: killed.run }))
+    expect(await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: killed.run }))
       .toEqual({ ok: false, error: 'editor terminated by SIGTERM', editor: 'vi' })
 
     const noStatus = fakeEditor(() => {}, { status: null, signal: null })
-    expect(editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: noStatus.run }))
+    expect(await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: noStatus.run }))
       .toEqual({ ok: false, error: 'editor did not exit cleanly', editor: 'vi' })
 
     const spawnFailed = fakeEditor(() => {}, {
@@ -226,11 +227,11 @@ describe('editInExternalEditor', () => {
       signal: null,
       error: new Error('spawnSync code ENOENT'),
     })
-    expect(editInExternalEditor('draft', { env: { EDITOR: 'code' }, run: spawnFailed.run }))
+    expect(await editInExternalEditor('draft', { env: { EDITOR: 'code' }, run: spawnFailed.run }))
       .toEqual({ ok: false, error: 'spawnSync code ENOENT', editor: 'code' })
   })
 
-  it('resumes and removes the temp dir after a failed editor run', () => {
+  it('resumes and removes the temp dir after a failed editor run', async () => {
     const events: string[] = []
     let file = ''
     const fake = fakeEditor(
@@ -238,7 +239,7 @@ describe('editInExternalEditor', () => {
       { status: 1, signal: null },
       path => { file = path },
     )
-    const result = editInExternalEditor('draft', {
+    const result = await editInExternalEditor('draft', {
       env: { EDITOR: 'vi' },
       suspend: () => { events.push('suspend') },
       resume: () => { events.push(`resume:${existsSync(file)}`) },
@@ -248,9 +249,9 @@ describe('editInExternalEditor', () => {
     expect(events).toEqual(['suspend', 'resume:false'])
   })
 
-  it('fails cleanly when the editor deletes the draft or resume throws', () => {
+  it('fails cleanly when the editor deletes the draft or resume throws', async () => {
     const gone = fakeEditor(file => { unlinkSync(file) })
-    const missing = editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: gone.run })
+    const missing = await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: gone.run })
     expect(missing.ok).toBe(false)
     if (!missing.ok) {
       expect(missing.editor).toBe('vi')
@@ -258,7 +259,7 @@ describe('editInExternalEditor', () => {
     }
     // Even with a broken resume hook the edited draft still comes back.
     const fake = fakeEditor(file => { writeFileSync(file, 'kept', 'utf8') })
-    const kept = editInExternalEditor('draft', {
+    const kept = await editInExternalEditor('draft', {
       env: { EDITOR: 'vi' },
       resume: () => { throw new Error('terminal restore failed') },
       run: fake.run,
@@ -266,10 +267,10 @@ describe('editInExternalEditor', () => {
     expect(kept).toEqual({ ok: true, text: 'kept', changed: true, editor: 'vi' })
   })
 
-  it('does not run or resume when suspend itself throws', () => {
+  it('does not run or resume when suspend itself throws', async () => {
     const fake = fakeEditor(() => {})
     let resumed = 0
-    const result = editInExternalEditor('draft', {
+    const result = await editInExternalEditor('draft', {
       env: { EDITOR: 'vi' },
       suspend: () => { throw new Error('no tty') },
       resume: () => { resumed += 1 },
@@ -280,7 +281,7 @@ describe('editInExternalEditor', () => {
     expect(resumed).toBe(0)
   })
 
-  it('swallows SIGINT/SIGQUIT while the editor runs, even when it fails, and detaches them afterwards', () => {
+  it('swallows SIGINT/SIGQUIT while the editor runs, even when it fails, and detaches them afterwards', async () => {
     const counts = (): { int: number; quit: number } => ({
       int: process.listenerCount('SIGINT'),
       quit: process.listenerCount('SIGQUIT'),
@@ -293,7 +294,7 @@ describe('editInExternalEditor', () => {
         outcome,
         () => { during = counts() },
       )
-      const result = editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: fake.run })
+      const result = await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: fake.run })
       expect(result.ok).toBe(outcome.status === 0)
       // Ctrl+C inside a non-raw editor reaches this process too: with a listener attached
       // Node keeps running instead of dying (and leaking the temp dir) mid-edit.
@@ -306,7 +307,7 @@ describe('editInExternalEditor', () => {
     const baseline = counts()
     let during = { int: 0, quit: 0 }
     let file = ''
-    const result = editInExternalEditor('draft', {
+    const result = await editInExternalEditor('draft', {
       env: { EDITOR: 'vi' },
       run: (_command, args) => {
         file = args[args.length - 1] ?? ''
@@ -322,9 +323,9 @@ describe('editInExternalEditor', () => {
     expect(existsSync(dirname(file))).toBe(false)
   })
 
-  it('resolves $VISUAL first when no run seam is injected', () => {
-    // A missing binary exercises the real spawn path: no throw, a clean failure report.
-    const result = editInExternalEditor('draft', {
+  it('resolves $VISUAL first when no run seam is injected', async () => {
+    // A missing binary exercises the real async spawn path: no rejection, a clean failure report.
+    const result = await editInExternalEditor('draft', {
       cwd: tempDir(),
       env: { VISUAL: 'dsh-tui-no-such-editor-xyz', EDITOR: 'vi' },
     })
@@ -333,5 +334,62 @@ describe('editInExternalEditor', () => {
       expect(result.editor).toBe('dsh-tui-no-such-editor-xyz')
       expect(result.error).toMatch(/ENOENT/)
     }
+  })
+
+  it('runs the real async spawn path, reads the edited draft back and resumes last', async () => {
+    // `sh` writes the file the editor was handed; the argument is the draft path itself.
+    const events: string[] = []
+    const result = await editInExternalEditor('before', {
+      cwd: tempDir(),
+      env: { EDITOR: `sh -c 'printf edited > "$0"'` },
+      suspend: () => { events.push('suspend') },
+      resume: () => { events.push('resume') },
+    })
+    expect(result).toEqual({ ok: true, text: 'edited', changed: true, editor: 'sh' })
+    expect(events).toEqual(['suspend', 'resume'])
+  })
+
+  it('awaits an asynchronous run seam and reads its draft back', async () => {
+    const events: string[] = []
+    const result = await editInExternalEditor('draft', {
+      env: { EDITOR: 'vi' },
+      suspend: () => { events.push('suspend') },
+      resume: () => { events.push('resume') },
+      run: async (_command, args) => {
+        const file = args[args.length - 1] ?? ''
+        await new Promise(resolve => { setTimeout(resolve, 5) })
+        writeFileSync(file, 'async edit', 'utf8')
+        events.push('run')
+        return { status: 0, signal: null }
+      },
+    })
+    expect(result).toEqual({ ok: true, text: 'async edit', changed: true, editor: 'vi' })
+    expect(events).toEqual(['suspend', 'run', 'resume'])
+  })
+
+  it('keeps the signal guard attached through the child exit tick before detaching it', async () => {
+    // `kill -INT 0` from inside an editor exits it at once: the signal can be delivered as
+    // the child closes, so the guard must outlive the run by one turn of the event loop.
+    const counts = (): { int: number; quit: number } => ({
+      int: process.listenerCount('SIGINT'),
+      quit: process.listenerCount('SIGQUIT'),
+    })
+    const baseline = counts()
+    let justAfterExit: { int: number; quit: number } | undefined
+    const result = await editInExternalEditor('draft', {
+      env: { EDITOR: 'vi' },
+      run: async (_command, args) => {
+        const file = args[args.length - 1] ?? ''
+        writeFileSync(file, 'edited', 'utf8')
+        // Registered BEFORE the settle tick's own setImmediate, so it fires first in the
+        // same check phase: at that point the guard must still be attached.
+        setImmediate(() => { justAfterExit = counts() })
+        return { status: 0, signal: null }
+      },
+    })
+    expect(result).toEqual({ ok: true, text: 'edited', changed: true, editor: 'vi' })
+    expect(justAfterExit).toEqual({ int: baseline.int + 1, quit: baseline.quit + 1 })
+    // And it is gone once the editor call has returned.
+    expect(counts()).toEqual(baseline)
   })
 })

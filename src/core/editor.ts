@@ -11,7 +11,7 @@
  * keystroke arriving the instant the editor exits cannot race the read or the input state
  * the caller restores; and the private temp directory is always removed, even on failure.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -26,7 +26,11 @@ const DOUBLE_QUOTE_ESCAPES = new Set(['"', '\\', '$', '`'])
  * The editor shares this process's foreground process group, so the terminal sends the
  * signal to both. Without a listener Node's default action (terminate) would kill the TUI
  * mid-edit and strand the private temp directory; with one it survives while the editor
- * handles the key. Detached again in `finally`, so the TUI's own Ctrl+C handling is intact.
+ * handles the key. The guard stays attached through the child's exit AND one more turn of
+ * the event loop, because `kill -INT 0` inside an editor that immediately exits delivers
+ * the signal just as the child closes — detaching any earlier would let it land on Node's
+ * default handler and kill the TUI after the editor had already returned. Detached in
+ * `finally`, so the TUI's own Ctrl+C handling is intact afterwards.
  */
 const EDITOR_SWALLOW_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGQUIT']
 
@@ -132,7 +136,7 @@ export interface EditorRunOptions {
   env?: NodeJS.ProcessEnv
 }
 
-/** What one editor invocation produced, mirroring `spawnSync`'s outcome fields. */
+/** What one editor invocation produced, mirroring a child process's exit outcome. */
 export interface EditorRunResult {
   status: number | null
   signal: string | null
@@ -148,26 +152,54 @@ export interface EditInEditorOptions {
   suspend?: () => void
   /** Called once the draft has been read back and the temp dir removed. */
   resume?: () => void
-  /** Startup seam: tests inject a fake editor instead of spawning one. */
-  run?: (command: string, args: string[], opts: EditorRunOptions) => EditorRunResult
+  /** Startup seam: tests inject a fake editor instead of spawning one (sync or async). */
+  run?: (command: string, args: string[], opts: EditorRunOptions) => EditorRunResult | Promise<EditorRunResult>
 }
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** The default runner: the editor owns the terminal (`stdio: 'inherit'`). */
-function defaultRun(command: string, args: string[], opts: EditorRunOptions): EditorRunResult {
-  const result = spawnSync(command, args, {
-    stdio: 'inherit',
-    ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
-    ...(opts.env === undefined ? {} : { env: opts.env }),
+/**
+ * The default runner: the editor owns the terminal (`stdio: 'inherit'`).
+ *
+ * Asynchronous on purpose. A blocking `spawnSync` freezes this process's event loop for
+ * the whole editing session, which means: (1) signals the editor relays (Ctrl+C in vim
+ * reaches this process too) are queued until it returns, long after any guard could have
+ * been lowered — Node then terminates on the stale signal; (2) the deferred raw-mode
+ * teardown Ink queues when the TUI suspends never runs, so the editor inherits a raw
+ * terminal and every key it reads is swallowed. Spawning and awaiting `close` lets both
+ * happen while the editor is still running.
+ */
+function defaultRun(command: string, args: string[], opts: EditorRunOptions): Promise<EditorRunResult> {
+  return new Promise<EditorRunResult>((resolve) => {
+    let settled = false
+    const finish = (result: EditorRunResult): void => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
+    try {
+      const child = spawn(command, args, {
+        stdio: 'inherit',
+        ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+        ...(opts.env === undefined ? {} : { env: opts.env }),
+      })
+      child.once('error', (error) => { finish({ status: null, signal: null, error }) })
+      child.once('close', (code, signal) => { finish({ status: code, signal: signal ?? null }) })
+    } catch (error) {
+      finish({ status: null, signal: null, error: error instanceof Error ? error : new Error(String(error)) })
+    }
   })
-  return {
-    status: result.status,
-    signal: result.signal ?? null,
-    ...(result.error === undefined ? {} : { error: result.error }),
-  }
+}
+
+/**
+ * Wait one turn of the event loop (the check phase) so a signal delivered at the same
+ * moment the child exited reaches the still-attached guard instead of Node's default
+ * terminate action. Never rejects and costs one tick.
+ */
+function settleTick(): Promise<void> {
+  return new Promise<void>((resolve) => { setImmediate(resolve) })
 }
 
 /**
@@ -188,12 +220,16 @@ function trimEditorNewline(text: string, initialText: string): string {
 /**
  * Open `initialText` in the user's editor and return the edited draft.
  *
- * Never throws: any failure (editor missing, non-zero exit, killed by a signal, a draft
+ * Never rejects: any failure (editor missing, non-zero exit, killed by a signal, a draft
  * that vanished) comes back as `{ ok: false, error, editor }`. `suspend` and `resume` are
  * always paired — `resume` runs in `finally`, after the draft has been read back and the
  * private temp directory removed — so the terminal is never left suspended.
+ *
+ * Asynchronous so the event loop keeps running while the editor owns the terminal: the
+ * SIGINT/SIGQUIT guard can actually receive signals then, and Ink's suspended-input state
+ * (cooked mode for the editor) takes effect.
  */
-export function editInExternalEditor(initialText: string, opts: EditInEditorOptions = {}): EditorResult {
+export async function editInExternalEditor(initialText: string, opts: EditInEditorOptions = {}): Promise<EditorResult> {
   const [command, ...args] = resolveEditor(opts.env)
   const editor = basename(command ?? '') || 'editor'
   let dir: string | undefined
@@ -223,7 +259,7 @@ export function editInExternalEditor(initialText: string, opts: EditInEditorOpti
         /* a platform without this signal just skips it */
       }
     }
-    const outcome = run(command ?? 'vi', [...args, file], {
+    const outcome = await run(command ?? 'vi', [...args, file], {
       ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
       ...(opts.env === undefined ? {} : { env: opts.env }),
     })
@@ -246,7 +282,13 @@ export function editInExternalEditor(initialText: string, opts: EditInEditorOpti
   } catch (error) {
     return { ok: false, error: messageOf(error), editor }
   } finally {
-    // Detach the signal guard first: the TUI's own Ctrl+C handling resumes with `resume`.
+    // Hold the signal guard through one more turn of the event loop before detaching: a
+    // `kill -INT 0` from inside an editor that exits at once (or a Ctrl+C racing its exit)
+    // is delivered in that window, and detaching first would let Node's default handler
+    // terminate the TUI after the editor had already returned. Skipped when nothing was
+    // attached (the guard never armed, e.g. `suspend` threw).
+    if (swallowed.length > 0) await settleTick()
+    // Detach the signal guard now: the TUI's own Ctrl+C handling resumes with `resume`.
     for (const signal of swallowed) {
       try {
         process.off(signal, swallowEditorSignal)

@@ -20,6 +20,10 @@ const SERVER_VERBS = ['flare/discover-servers', 'flare/set-endpoint'] as const
 /** Picker row value that re-runs discovery instead of selecting an endpoint. */
 const RESCAN_VALUE = '__rescan__'
 
+/** Row values of the confirm-before-sending-credentials prompt. */
+const CONFIRM_SWITCH_VALUE = '__confirm_switch__'
+const CANCEL_SWITCH_VALUE = '__cancel_switch__'
+
 /** One ranked server as the bridge returns it (fields unknown until validated). */
 interface DiscoveredServer {
   url?: unknown
@@ -247,6 +251,84 @@ export async function switchFlareEndpoint(controller: ProfileController, url: st
   }
 }
 
+/** `https` for an encrypted endpoint, `http` for everything else (cleartext). */
+function schemeOf(url: string): 'https' | 'http' {
+  try {
+    return new URL(url).protocol === 'https:' ? 'https' : 'http'
+  } catch {
+    return 'http'
+  }
+}
+
+/**
+ * Whether switching to `url` would hand the configured Flare API key to a host the user
+ * has not vetted: not the configured endpoint (`llm-flare.baseURL`) and not already saved
+ * in preferences — an mDNS-advertised responder above all.
+ */
+export function needsSwitchConfirmation(url: string, configuredUrl?: string): boolean {
+  const key = matchKey(url)
+  if (key.length === 0) return false
+  const configuredKey = configuredUrl === undefined ? '' : matchKey(configuredUrl)
+  if (configuredKey.length > 0 && key === configuredKey) return false
+  return !savedServers().some(server => matchKey(server.url) === key)
+}
+
+/**
+ * Switch to `url`, asking for explicit confirmation first when the target is neither the
+ * configured endpoint nor an already-saved server.
+ *
+ * `/servers` discovers and probes candidates WITHOUT credentials, but committing a switch
+ * makes every later request carry `Authorization: Bearer <FLARE_API_KEY>` to the chosen
+ * host. An mDNS responder (or a mistyped `/servers <url>`) is unvetted: the prompt names
+ * the target, whether it is https:// or cleartext http://, and that the Flare API key will
+ * be sent — Confirm proceeds, Cancel leaves the current endpoint untouched.
+ */
+export async function requestSwitchFlareEndpoint(
+  controller: ProfileController,
+  url: string,
+  name?: string,
+  options: { configuredUrl?: string } = {},
+): Promise<boolean> {
+  const host = controller.profileHost
+  if (host.state.inFlight || host.state.status === 'running') {
+    // The busy refusal comes before any confirmation prompt: no point vetting a switch that
+    // cannot happen until the turn settles.
+    return await switchFlareEndpoint(controller, url, name)
+  }
+  if (!needsSwitchConfirmation(url, options.configuredUrl)) {
+    return await switchFlareEndpoint(controller, url, name)
+  }
+  if (typeof controller.openPicker !== 'function') {
+    host.addNotice('switching to an unverified Flare server needs confirmation, but this TUI has no picker', 'warn')
+    return false
+  }
+  const target = canonicalUrl(url)
+  const scheme = schemeOf(target)
+  const schemeDetail = scheme === 'https' ? 'Scheme: https:// (encrypted)' : 'Scheme: http:// (cleartext)'
+  controller.openPicker({
+    title: 'Send API key to this server?',
+    subtitle: [
+      `Target: ${target}`,
+      schemeDetail,
+      'Your Flare API key will be sent to this server.',
+    ].join('\n'),
+    rows: [
+      { label: `Confirm switch to ${target}`, value: CONFIRM_SWITCH_VALUE },
+      { label: 'Cancel', value: CANCEL_SWITCH_VALUE },
+    ],
+    filterable: false,
+    onSelect: async (value: string) => {
+      if (value !== CONFIRM_SWITCH_VALUE) {
+        controller.flash?.('Server switch cancelled', 3)
+        host.addNotice('Server switch cancelled', 'dim')
+        return
+      }
+      await switchFlareEndpoint(controller, url, name)
+    },
+  })
+  return false
+}
+
 /** `/servers rm <url>`: drop one saved endpoint (matching ignores a trailing slash). */
 function removeSavedServer(controller: ProfileController, rawUrl: string): void {
   const host = controller.profileHost
@@ -287,15 +369,18 @@ export async function openServersPicker(controller: ProfileController): Promise<
 async function discoverAndOpen(controller: ProfileController): Promise<void> {
   const host = controller.profileHost
   controller.flash?.('Scanning for Flare servers…', 3)
-  let result: { currentUrl?: unknown; servers?: unknown }
+  let result: { currentUrl?: unknown; configuredBaseUrl?: unknown; servers?: unknown }
   try {
     result = await host.request('flare/discover-servers', { saved: savedServers() }) as {
-      currentUrl?: unknown; servers?: unknown
+      currentUrl?: unknown; configuredBaseUrl?: unknown; servers?: unknown
     }
   } catch (error) {
     host.addNotice(`server discovery failed: ${errorMessage(error)}`, 'err')
     return
   }
+  // The endpoint the profile was configured with (`llm-flare.baseURL`): switching back to
+  // it never needs the credential-sending confirmation.
+  const configuredUrl = canonicalUrl(typeof result?.configuredBaseUrl === 'string' ? result.configuredBaseUrl : '')
   const rawServers = Array.isArray(result?.servers) ? result.servers as DiscoveredServer[] : []
   const servers: ServerRow[] = []
   for (const raw of rawServers) {
@@ -321,7 +406,7 @@ async function discoverAndOpen(controller: ProfileController): Promise<void> {
         return
       }
       const name = server !== undefined && server.name.length > 0 ? server.name : undefined
-      await switchFlareEndpoint(controller, value, name)
+      await requestSwitchFlareEndpoint(controller, value, name, configuredUrl.length > 0 ? { configuredUrl } : {})
     },
   }
   controller.openPicker?.(spec)
@@ -353,5 +438,5 @@ export async function runServersCommand(controller: ProfileController, args: str
     removeSavedServer(controller, target)
     return
   }
-  await switchFlareEndpoint(controller, trimmed)
+  await requestSwitchFlareEndpoint(controller, trimmed)
 }

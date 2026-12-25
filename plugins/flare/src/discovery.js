@@ -368,6 +368,40 @@ function ipv4Unsafe(octets) {
   return false;
 }
 
+/** The four octets an IPv4 address has when it sits in two 16-bit groups. */
+function octetsFromGroups(high, low) {
+  return [(high >> 8) & 0xff, high & 0xff, (low >> 8) & 0xff, low & 0xff];
+}
+
+/**
+ * The IPv4 address an IPv6 wrapper stands for, or `undefined` when the address does not
+ * carry one (or carries it somewhere that must never be dialled regardless).
+ *
+ * Three wrappers put a real IPv4 target behind an IPv6 literal, so judging only the IPv6
+ * text would let the cloud metadata range, multicast or the unspecified address slip past:
+ *
+ * - IPv4-mapped `::ffff:0:0/96` (`::ffff:a9fe:a9fe`, `::ffff:169.254.169.254`): the IPv4
+ *   address is the low 32 bits;
+ * - NAT64 `64:ff9b::/96` (`64:ff9b::a9fe:a9fe`): the well-known prefix, again the low 32
+ *   bits — and the local-use `64:ff9b:1::/48` prefix, whose IPv4 bits have no fixed
+ *   position, is rejected outright (`null` means "always unsafe");
+ * - 6to4 `2002::/16` (`2002:a9fe:a9fe::`): bytes 2–5, i.e. the second and third groups.
+ * @param {number[]} groups eight 16-bit IPv6 groups.
+ * @returns {number[] | null | undefined} IPv4 octets, `null` to reject outright, else undefined.
+ */
+function embeddedIpv4(groups) {
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return octetsFromGroups(g6, g7);
+  }
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return octetsFromGroups(g6, g7);
+    return null; // `64:ff9b:1::/48` local-use NAT64: the IPv4 target is not well-defined
+  }
+  if (g0 === 0x2002) return octetsFromGroups(g1, g2); // 6to4: bytes 2–5 are the IPv4 address
+  return undefined;
+}
+
 /**
  * Whether an address an mDNS responder advertised must never be dialled or listed.
  *
@@ -375,9 +409,10 @@ function ipv4Unsafe(octets) {
  * instance. Link-local (`169.254.0.0/16`, `fe80::/10` — the cloud metadata range),
  * multicast (`224.0.0.0/4`, `ff00::/8`), the unspecified addresses (`0.0.0.0`, `::`),
  * broadcast (`255.255.255.255`) and the rest of the reserved IPv4 space are dropped so a
- * crafted reply can never turn a `/servers` browse into an SSRF probe. An IPv4-mapped
- * IPv6 address (`::ffff:a9fe:a9fe`, `::ffff:169.254.169.254`) is decoded to the IPv4
- * address it stands for and judged by the same IPv4 rules.
+ * crafted reply can never turn a `/servers` browse into an SSRF probe. An IPv6 wrapper
+ * that carries an IPv4 address — IPv4-mapped (`::ffff:…`), NAT64 (`64:ff9b::/96`) or 6to4
+ * (`2002::/16`) — is decoded to the IPv4 address it stands for and judged by the same
+ * IPv4 rules.
  * @param {string} address candidate IP literal.
  * @returns {boolean} true when the address must be ignored.
  */
@@ -392,13 +427,9 @@ function isUnsafeAddress(address) {
   if (lowered === '::' || lowered === '0:0:0:0:0:0:0:0') return true; // unspecified
   const groups = ipv6Groups(lowered);
   if (groups !== undefined) {
-    // IPv4-mapped IPv6 (`::ffff:0:0/96`): the last 32 bits are an IPv4 address, so judge
-    // that address by the IPv4 rules (metadata, multicast, unspecified, broadcast).
-    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
-      const high = groups[6] ?? 0;
-      const low = groups[7] ?? 0;
-      return ipv4Unsafe([high >> 8, high & 0xff, low >> 8, low & 0xff]);
-    }
+    const wrapped = embeddedIpv4(groups);
+    if (wrapped === null) return true;
+    if (wrapped !== undefined) return ipv4Unsafe(wrapped);
     const first = groups[0] ?? 0;
     if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
     if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast

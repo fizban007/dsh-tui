@@ -11,9 +11,9 @@
  * tool text is fenced with a backtick run strictly longer than any run it contains, so a
  * reply that itself contains a fenced code block cannot break the export.
  */
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { ProfileExtension } from '../profiles/types.js'
 import { stateDir } from '../state/paths.js'
 import type { Item, SessionState, ShellItem, ToolCallItem, ToolResultItem } from './session.js'
@@ -339,6 +339,23 @@ function resolveExportPath(rawPath: string | undefined, cwd: string, fallbackNam
 }
 
 /**
+ * The directories `mkdirSync(dir, { recursive: true })` would create, shallowest first.
+ * A directory that already exists is never in the list: it belongs to the user.
+ */
+function missingDirectories(dir: string): string[] {
+  const missing: string[] = []
+  let current = resolve(dir)
+  for (;;) {
+    if (existsSync(current)) break
+    missing.unshift(current)
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return missing
+}
+
+/**
  * Write exported Markdown to disk. Never throws.
  *
  * An explicit path is resolved against `cwd` (`~/` expands to the home directory); with
@@ -347,6 +364,11 @@ function resolveExportPath(rawPath: string | undefined, cwd: string, fallbackNam
  * atomic — a private temp file in the destination directory, then a rename — and the
  * finished file is tightened to `0600` (best effort), since a transcript may quote
  * environment content.
+ *
+ * Directory permissions are only ever tightened on directories dsh-tui owns: the default
+ * exports directory and directories this call creates. An existing user-specified parent
+ * (`./`, `~/public_html` at `0755`, …) keeps the mode it had — exporting a transcript is
+ * not a reason to change the permissions of someone's directory.
  */
 export function writeSessionExport(
   markdown: string,
@@ -358,14 +380,18 @@ export function writeSessionExport(
   try {
     const target = resolveExportPath(rawPath, cwd, fallbackName, env)
     const dir = dirname(target)
-    // Exported transcripts can quote tool output and env-backed config: the directory is
-    // private (0700) like the file is 0600. `mode` only applies to directories this call
-    // creates, so an existing one is tightened best effort below.
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    try {
-      chmodSync(dir, 0o700)
-    } catch {
-      /* best effort: tightening a directory we cannot chmod is not a failed export */
+    // Which directories this call is about to create, before creating them: only those
+    // (and the default exports directory itself) may be set to 0700 below.
+    const created = missingDirectories(dir)
+    if (created.length > 0) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const tighten = new Set(created)
+    if (resolve(dir) === resolve(defaultExportsDir(env))) tighten.add(resolve(dir))
+    for (const ownedDir of tighten) {
+      try {
+        chmodSync(ownedDir, 0o700)
+      } catch {
+        /* best effort: a directory we cannot chmod is not a failed export */
+      }
     }
     const temp = join(dir, `.dsh-export.${process.pid}.${Date.now()}.${++writeSequence}.tmp`)
     try {
