@@ -372,7 +372,10 @@ describe('log grammar', () => {
     const folded = buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p)
     expect(textOf(folded)).toEqual([' ◇ Thinking...'])
     expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 1, expanded: false })
-    expect(folded[0]?.spans.every(span => span.dim === true && span.italic === true)).toBe(true)
+    const labelSpans = folded[0]?.spans ?? []
+    expect(labelSpans.every(span => span.dim === true)).toBe(true)
+    expect(labelSpans.find(span => span.text.includes('◇'))?.italic).not.toBe(true)
+    expect(labelSpans.find(span => span.text.includes('Thinking...'))?.italic).toBe(true)
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ◇ Thinking...', ' │ Checking the logs', ' │ Detailed steps'])
   })

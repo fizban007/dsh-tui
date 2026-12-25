@@ -904,7 +904,11 @@ function renderLogItems(
           const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
           // pi's hidden thinking label: the block folds to one muted label and expands to the whole text.
-          out.push({ spans: [{ text: ' ◇ Thinking...', dim: true, italic: true }], click: target, decor: 3 })
+          out.push({
+            spans: [{ text: ' ◇ ', dim: true }, { text: 'Thinking...', dim: true, italic: true }],
+            click: target,
+            decor: 3,
+          })
           if (open) {
             for (const line of item.text.split('\n')) {
               if (line.trim().length === 0) continue
