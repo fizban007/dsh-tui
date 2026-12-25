@@ -28,6 +28,13 @@ export const name = 'flare-agent';
 export const inject = ['flare', 'tools', 'systemPrompt'];
 
 /**
+ * How long the pre-step capability probe may take. The trunk system prompt is assembled at
+ * the start of every step and cannot await, so the probe is bounded: an unreachable or slow
+ * endpoint leaves the cache empty, which reads as a text-only core.
+ */
+const CAPABILITY_HYDRATION_TIMEOUT_MS = 2000;
+
+/**
  * flare-code's guiding refusal for a worker-only tool called on the main thread: sold in
  * the immutable wire catalog (so Helios keeps sharing the KV prefix), but only callable
  * inside a workspace. Returns undefined for every other tool name.
@@ -141,7 +148,7 @@ function forkPromptLength(value) {
 export function forkPromptOverLimitMessage(
   subject,
   length,
-  recovery = 'trim to <=400 chars or split into smaller sequential calls',
+  recovery = 'trim to <=600 chars (target <=400) or split into smaller sequential calls',
 ) {
   const over = length - MAX_FORK_PROMPT_CHARS;
   return `${subject} is ${length} chars (${over} over the ${MAX_FORK_PROMPT_CHARS}-char fork prompt limit); ${recovery}.`;
@@ -300,14 +307,50 @@ export function apply(ctx, config) {
     // there and then instead of holding it to the deadline.
     if (event?.type === 'turn/end') modifyBatches.flushPrefix(`${sessionId}:`);
   });
+  /**
+   * Fill the endpoint's capability cache when nothing has probed it yet.
+   *
+   * The trunk system prompt is vision-conditional on the cached `supports_vision`, and its
+   * section callback is synchronous, so the cache has to be warm before a step assembles the
+   * prompt. `followParallelBudget` warms it at startup but only when `followMaxConcurrency`
+   * is enabled; a profile that turns that off left a vision core on the text-only prompt for
+   * its first turn. The probe runs only while the cache is empty, is bounded by
+   * {@link CAPABILITY_HYDRATION_TIMEOUT_MS}, and swallows every failure: a server that is
+   * offline, slow or has no capability endpoint keeps the text-only prompt.
+   */
+  const hydrateTrunkCapabilities = async () => {
+    try {
+      const flare = ctx.get('flare');
+      const cached = flare?.cachedCapabilities ?? flare?.adapter?.capabilitiesCache?.value;
+      if (cached !== undefined) return;
+      const adapter = flare?.adapter;
+      const probe = adapter?.capabilities;
+      if (typeof probe !== 'function') return;
+      const signal = typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(CAPABILITY_HYDRATION_TIMEOUT_MS)
+        : undefined;
+      await probe.call(adapter, signal);
+    } catch {
+      /* no capability answer: the trunk prompt stays text-only */
+    }
+  };
+  // `agent/pre-step` settles before the step's system prompt is assembled, so awaiting the
+  // probe here is what gives a vision core the vision-enabled prompt on its very first turn.
+  ctx.on('agent/pre-step', async (payload, next) => {
+    if (payload?.signal?.aborted === true) return next();
+    await hydrateTrunkCapabilities();
+    return next();
+  }, { global: true });
   // The next model request for a session waits for that session's batch to land, so
   // the model never reads the repository while a merge it was told about is running —
-  // even when the sibling that completed the batch was one DSH refused to dispatch.
+  // even when the sibling that completed the batch was one DSH refused to dispatch — and
+  // for the capability probe when the cache is still empty.
   ctx.on('agent/request', async ({ agent }, next) => {
     const sessionId = agent?.session?.id;
     if (typeof sessionId === 'string' && sessionId.length > 0) {
       await modifyBatches.whenSettled(`${sessionId}:`);
     }
+    await hydrateTrunkCapabilities();
     return next();
   }, { global: true });
   // The wire catalog has to sell the whole flare tool set at token 0 (Helios aborts a
@@ -526,7 +569,7 @@ export function apply(ctx, config) {
       if (clean.length === 0) throw new Error('btw question must not be empty');
       const cleanLength = forkPromptLength(clean);
       if (cleanLength > MAX_FORK_PROMPT_CHARS) {
-        throw new Error(forkPromptOverLimitMessage('btw question', cleanLength, 'trim to <=400 chars'));
+        throw new Error(forkPromptOverLimitMessage('btw question', cleanLength, 'trim to <=600 chars (target <=400)'));
       }
       const repoRoot = currentRepoRoot(ctx, session);
       const model = agent.model.current();

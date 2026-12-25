@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
@@ -17,9 +18,36 @@ const GREP_DEFAULT_MAX_MATCHES = 50;
 const GREP_MAX_MATCHES = 500;
 const GREP_MAX_LINE_CHARS = 500;
 const GREP_MAX_OUTPUT_BYTES = 32 * 1024;
+/**
+ * The largest file `grep` will read. A search reads each candidate whole, so a giant binary
+ * blob or a mis-generated artefact (hundreds of megabytes) would be pulled into memory and
+ * decoded for nothing; anything past this cap is skipped in a walk and refused when named
+ * explicitly, which is what keeps one huge file from failing the whole search.
+ */
+export const GREP_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const GREP_PATTERN_SUMMARY_CHARS = 40;
+/**
+ * How long one `grep` search may run before the regex worker is killed and the search fails.
+ * A catastrophic pattern (`(a+)+$` over a long run of `a`) never returns on its own, so the
+ * deadline is what turns an unbounded scan into a bounded error. Injectable through
+ * `grep(args, { timeoutMs })`.
+ */
+export const GREP_SEARCH_TIMEOUT_MS = 15_000;
 /** The refusal every out-of-repository or `.git/` path gets from `grep`. */
 const GREP_PATH_SCOPE_REASON = 'grep searches only repository files';
+
+/**
+ * Diagnostics for the `grep` regex worker: how many worker threads have been spawned and how
+ * many are still alive. A finished `grep` call leaves zero alive — the matcher terminates its
+ * worker in `finally` — which is what tests assert.
+ */
+let grepWorkersSpawned = 0;
+let grepWorkersAlive = 0;
+
+/** @returns {{ spawned: number, alive: number }} */
+export function grepWorkerStats() {
+  return { spawned: grepWorkersSpawned, alive: grepWorkersAlive };
+}
 /** Why a change that would land outside the repository is refused (same wording as `merge.js`). */
 const BLOCKED_WRITE_REASON = 'blocked write outside repository through symlink';
 
@@ -134,107 +162,253 @@ function clipSummary(text, max) {
   return chars.length <= max ? text : `${chars.slice(0, max).join('')}…`;
 }
 
-/** Escape a literal character for use outside a regex character class. */
-function escapeRegexChar(char) {
-  return /[.*+?^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
+/** A character that is not a path separator: what a single `*` or `?` may consume. */
+function isNonSlash(ch) {
+  return ch !== '/';
+}
+
+/** Any character at all: what `**` may consume. */
+function isAnyChar() {
+  return true;
 }
 
 /**
- * Translate one glob (`*`, `**`, `?`, `[abc]`, `{a,b}`) into an anchored regex source.
- * `**` crosses `/`, `*` does not, and a trailing/leading `**\/` is a whole directory run
- * (`**\/x` matches `x` and `a/b/x`). Every construct consumes at least one character of
- * the pattern, so the translation is linear and the regex cannot backtrack pathologically.
+ * Parse one glob pattern into a small syntax tree.
+ *
+ * Grammar: `\x` escapes a literal, `**\/` is a directory run, `**` crosses `/`, `*` does
+ * not, `?` is one non-`/` character, `[...]`/`[!...]` is a character class (with `]` first
+ * and `a-z` ranges), and `{a,b}` groups alternatives (nested). A malformed pattern throws,
+ * with the same messages the regex translation used to raise.
  *
  * @param {string} pattern
- * @returns {string}
+ * @returns {Array<Record<string, any>>}
  */
-function globToRegExpSource(pattern) {
-  let out = '^';
-  let braces = 0;
+function parseGlobAst(pattern) {
   let index = 0;
-  while (index < pattern.length) {
-    const char = pattern[index];
-    if (char === '\\') {
-      const next = pattern[index + 1];
-      if (next === undefined) throw new Error('trailing backslash');
-      out += escapeRegexChar(next);
-      index += 2;
-      continue;
+
+  /** One `[...]` class: its characters folded into literals and ranges. */
+  const parseClass = () => {
+    let cursor = index + 1;
+    let negated = false;
+    if (pattern[cursor] === '!' || pattern[cursor] === '^') {
+      negated = true;
+      cursor += 1;
     }
-    if (char === '*') {
-      if (pattern[index + 1] === '*') {
-        if (pattern[index + 2] === '/') {
-          out += '(?:[^/]*/)*';
-          index += 3;
-          continue;
+    const chars = [];
+    if (pattern[cursor] === ']') {
+      chars.push(']');
+      cursor += 1;
+    }
+    while (cursor < pattern.length && pattern[cursor] !== ']') {
+      const inner = pattern[cursor];
+      // A backslash inside a class is a literal backslash (the character after it is read
+      // as itself), matching what the regex translation emitted.
+      if (inner === '\\') chars.push('\\');
+      else if (inner === '^') chars.push('^');
+      else chars.push(String(inner));
+      cursor += 1;
+    }
+    if (cursor >= pattern.length) throw new Error('unterminated character class');
+    index = cursor + 1;
+    const singles = new Set();
+    const ranges = [];
+    for (let at = 0; at < chars.length; at += 1) {
+      const char = chars[at];
+      if (chars[at + 1] === '-' && at + 2 < chars.length) {
+        const lo = (char ?? '').charCodeAt(0);
+        const hi = (chars[at + 2] ?? '').charCodeAt(0);
+        if (lo > hi) throw new Error('character class range out of order');
+        ranges.push([lo, hi]);
+        at += 2;
+      } else {
+        singles.add(char);
+      }
+    }
+    const test = (ch) => {
+      const code = ch.charCodeAt(0);
+      let hit = singles.has(ch);
+      if (!hit) {
+        for (const [lo, hi] of ranges) {
+          if (code >= lo && code <= hi) { hit = true; break; }
         }
-        out += '.*';
+      }
+      return negated ? !hit : hit;
+    };
+    return { type: 'class', test };
+  };
+
+  /** One `{a,b}` group: its comma-separated alternatives, parsed recursively. */
+  const parseBrace = () => {
+    index += 1;
+    const options = [];
+    while (true) {
+      options.push(parseSequence(true));
+      if (index >= pattern.length) throw new Error('unterminated brace');
+      if (pattern[index] === ',') {
+        index += 1;
+        continue;
+      }
+      index += 1;
+      break;
+    }
+    return { type: 'alt', options };
+  };
+
+  /** A run of nodes; inside a brace group it stops at `,` or `}`. */
+  const parseSequence = (inBraces) => {
+    const items = [];
+    while (index < pattern.length) {
+      const char = pattern[index];
+      if (inBraces === true && (char === ',' || char === '}')) break;
+      if (char === '\\') {
+        const next = pattern[index + 1];
+        if (next === undefined) throw new Error('trailing backslash');
+        items.push({ type: 'lit', ch: next });
         index += 2;
         continue;
       }
-      out += '[^/]*';
-      index += 1;
-      continue;
-    }
-    if (char === '?') {
-      out += '[^/]';
-      index += 1;
-      continue;
-    }
-    if (char === '[') {
-      let cursor = index + 1;
-      let body = '';
-      if (pattern[cursor] === '!' || pattern[cursor] === '^') {
-        body += '^';
-        cursor += 1;
+      if (char === '*') {
+        if (pattern[index + 1] === '*') {
+          if (pattern[index + 2] === '/') {
+            items.push({ type: 'dstarDir' });
+            index += 3;
+            continue;
+          }
+          items.push({ type: 'dstar' });
+          index += 2;
+          continue;
+        }
+        items.push({ type: 'star' });
+        index += 1;
+        continue;
       }
-      if (pattern[cursor] === ']') {
-        body += '\\]';
-        cursor += 1;
+      if (char === '?') {
+        items.push({ type: 'q' });
+        index += 1;
+        continue;
       }
-      while (cursor < pattern.length && pattern[cursor] !== ']') {
-        const inner = pattern[cursor];
-        if (inner === '\\') body += '\\\\';
-        else if (inner === '^') body += '\\^';
-        else body += inner;
-        cursor += 1;
+      if (char === '[') {
+        items.push(parseClass());
+        continue;
       }
-      if (cursor >= pattern.length) throw new Error('unterminated character class');
-      out += `[${body}]`;
-      index = cursor + 1;
-      continue;
-    }
-    if (char === '{') {
-      out += '(?:';
-      braces += 1;
+      if (char === '{') {
+        items.push(parseBrace());
+        continue;
+      }
+      items.push({ type: 'lit', ch: char });
       index += 1;
-      continue;
     }
-    if (char === ',' && braces > 0) {
-      out += '|';
-      index += 1;
-      continue;
-    }
-    if (char === '}' && braces > 0) {
-      out += ')';
-      braces -= 1;
-      index += 1;
-      continue;
-    }
-    out += escapeRegexChar(char);
-    index += 1;
-  }
-  if (braces > 0) throw new Error('unterminated brace');
-  return `${out}$`;
+    return items;
+  };
+
+  return parseSequence(false);
 }
 
 /**
- * Compile the `glob` argument into include/exclude regexes. A pattern without a `/` matches
+ * Compile one glob (`*`, `**`, `?`, `[abc]`, `{a,b}`) into a linear matcher.
+ *
+ * `**` crosses `/`, `*` does not, and `**\/` is a whole directory run (`**\/x` matches `x`
+ * and `a/b/x`). The pattern becomes a small Thompson NFA — character, star and split
+ * instructions — simulated one subject character at a time, so matching is
+ * O(subject length x pattern length) in the worst case and never backtracks. A backtracking
+ * `RegExp` re-scanned the subject exponentially for `*a*a*…*b` against 40 `a` characters
+ * (~19 s); this matcher answers the same question in microseconds.
+ *
+ * @param {string} pattern
+ * @returns {{ test: (subject: string) => boolean }}
+ */
+function compileGlobMatcher(pattern) {
+  const ast = parseGlobAst(String(pattern ?? ''));
+  // A literal-only pattern (the common `src/index.ts` case) is an equality check.
+  if (ast.every(node => node.type === 'lit')) {
+    const literal = ast.map(node => node.ch).join('');
+    return { test: subject => String(subject) === literal };
+  }
+  /** @type {Array<{ op: string, test?: (ch: string) => boolean, to?: number, a?: number, b?: number }>} */
+  const code = [];
+  const emit = (instr) => {
+    code.push(instr);
+    return code.length - 1;
+  };
+  const compileNodes = (nodes, next) => {
+    let start = next;
+    for (let index = nodes.length - 1; index >= 0; index -= 1) {
+      start = compileNode(nodes[index], start);
+    }
+    return start;
+  };
+  const compileNode = (node, next) => {
+    if (node.type === 'lit') return emit({ op: 'char', test: ch => ch === node.ch, to: next });
+    if (node.type === 'class') return emit({ op: 'char', test: node.test, to: next });
+    if (node.type === 'q') return emit({ op: 'char', test: isNonSlash, to: next });
+    if (node.type === 'star') return emit({ op: 'star', test: isNonSlash, to: next });
+    if (node.type === 'dstar') return emit({ op: 'star', test: isAnyChar, to: next });
+    if (node.type === 'dstarDir') return emit({ op: 'dirStar', to: next });
+    // `{a,b}`: every alternative ends at `next`, chained behind split instructions.
+    const starts = node.options.map(option => compileNodes(option, next));
+    let entry = starts[starts.length - 1];
+    for (let index = starts.length - 2; index >= 0; index -= 1) {
+      entry = emit({ op: 'split', a: starts[index], b: entry });
+    }
+    return entry;
+  };
+  const matchPc = emit({ op: 'match' });
+  const startPc = compileNodes(ast, matchPc);
+  /**
+   * Every instruction reachable from `seeds` without consuming a character. A `dirStar`
+   * may only be left at a directory boundary (the start of the subject, or right after a
+   * `/`), which is exactly what zero or more `non-slash-run` + `/` segments mean.
+   */
+  const closure = (seeds, position, subject) => {
+    const out = new Set();
+    const stack = [...seeds];
+    while (stack.length > 0) {
+      const pc = stack.pop();
+      if (out.has(pc)) continue;
+      out.add(pc);
+      const instr = code[pc];
+      if (instr.op === 'split') {
+        stack.push(instr.a, instr.b);
+      } else if (instr.op === 'star') {
+        stack.push(instr.to);
+      } else if (instr.op === 'dirStar') {
+        if (position === 0 || subject[position - 1] === '/') stack.push(instr.to);
+      }
+    }
+    return out;
+  };
+  return {
+    test(subject) {
+      const text = String(subject);
+      let active = closure([startPc], 0, text);
+      for (let position = 0; position < text.length; position += 1) {
+        const ch = text[position] ?? '';
+        const next = new Set();
+        for (const pc of active) {
+          const instr = code[pc];
+          if (instr.op === 'char') {
+            if (instr.test?.(ch) === true) next.add(instr.to);
+          } else if (instr.op === 'dirStar') {
+            next.add(pc);
+          } else if (instr.op === 'star') {
+            if (instr.test?.(ch) === true) next.add(pc);
+          }
+        }
+        if (next.size === 0) return false;
+        active = closure(next, position + 1, text);
+      }
+      return active.has(matchPc);
+    },
+  };
+}
+
+/**
+ * Compile the `glob` argument into include/exclude matchers. A pattern without a `/` matches
  * at any depth (`*.js` covers `src/a.js`), a leading `!` excludes, excludes always win over
  * includes, and multiple positive globs OR together.
  *
  * @param {unknown} glob
- * @returns {{ includes: RegExp[], excludes: RegExp[], error?: string }}
+ * @returns {{ includes: Array<{ test: (subject: string) => boolean }>, excludes: Array<{ test: (subject: string) => boolean }>, error?: string }}
  */
 function compileGrepGlobs(glob) {
   const includes = [];
@@ -253,21 +427,21 @@ function compileGrepGlobs(glob) {
     if (text.length === 0) return { includes, excludes, error: `invalid glob ${entry}` };
     const normalized = text.startsWith('./') ? text.slice(2) : text;
     const pattern = normalized.includes('/') ? normalized : `**/${normalized}`;
-    let regex;
+    let matcher;
     try {
-      regex = new RegExp(globToRegExpSource(pattern));
+      matcher = compileGlobMatcher(pattern);
     } catch {
       return { includes, excludes, error: `invalid glob ${entry}` };
     }
-    (negated ? excludes : includes).push(regex);
+    (negated ? excludes : includes).push(matcher);
   }
   return { includes, excludes };
 }
 
 /** Whether a repository-relative path passes the `glob` include/exclude filters. */
 function globAllowsPath(globs, rel) {
-  if (globs.includes.length > 0 && !globs.includes.some(regex => regex.test(rel))) return false;
-  if (globs.excludes.some(regex => regex.test(rel))) return false;
+  if (globs.includes.length > 0 && !globs.includes.some(matcher => matcher.test(rel))) return false;
+  if (globs.excludes.some(matcher => matcher.test(rel))) return false;
   return true;
 }
 
@@ -300,6 +474,152 @@ function compileGrepPattern(pattern) {
 }
 
 /**
+ * Regex line matching inside a `worker_threads` worker (`grep-worker.js`).
+ *
+ * A pattern such as `(a+)+$` makes a single `RegExp.test` run for seconds or longer, and a
+ * synchronous test on the workspace thread freezes the host's event loop for that whole time
+ * — no render, no abort, no other tool call. Matching in a worker keeps the loop free, and
+ * both the caller's `AbortSignal` and the search deadline ({@link GREP_SEARCH_TIMEOUT_MS})
+ * terminate the thread immediately, which kills the regex in flight.
+ *
+ * One matcher (and one worker, spawned lazily on the first batch so a search with no
+ * candidates pays nothing) belongs to one `grep` call, and {@link dispose} always runs in the
+ * caller's `finally`: no worker thread and no event-loop reference outlives the search.
+ */
+class GrepLineMatcher {
+  /**
+   * @param {string} source `RegExp.source` of the compiled grep pattern.
+   * @param {string} flags `RegExp.flags` of the compiled grep pattern.
+   * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]
+   */
+  constructor(source, flags, options = {}) {
+    this.source = source;
+    this.flags = flags;
+    this.signal = options.signal;
+    this.timeoutMs = Number.isFinite(options.timeoutMs)
+      ? Math.max(1, Math.trunc(options.timeoutMs))
+      : GREP_SEARCH_TIMEOUT_MS;
+    this.nextId = 1;
+    /** @type {Map<number, (outcome: { matches?: number[], cancelled?: boolean, timedOut?: boolean, error?: string }) => void>} */
+    this.pending = new Map();
+    /** `'cancelled'`, `'timeout'` or `'error'` once the matcher stopped; undefined while healthy. */
+    this.stopReason = undefined;
+    this.stopDetail = undefined;
+    this.worker = undefined;
+    this.disposed = false;
+    this.onAbort = () => this.stop('cancelled');
+    this.timer = setTimeout(() => this.stop('timeout'), this.timeoutMs);
+    if (this.signal !== undefined && typeof this.signal.addEventListener === 'function') {
+      if (this.signal.aborted) this.stop('cancelled');
+      else this.signal.addEventListener('abort', this.onAbort, { once: true });
+    }
+  }
+
+  /** The outcome every caller sees once the matcher stopped. */
+  stoppedOutcome() {
+    if (this.stopReason === 'cancelled') return { cancelled: true };
+    if (this.stopReason === 'timeout') return { timedOut: true };
+    return { error: this.stopDetail ?? 'grep worker stopped' };
+  }
+
+  /** Spawn the worker on first use: a search with no candidate files never pays for a thread. */
+  ensureWorker() {
+    if (this.worker !== undefined) return this.worker;
+    const worker = new Worker(new URL('./grep-worker.js', import.meta.url));
+    worker.on('message', (message) => {
+      const settle = this.pending.get(message?.id);
+      if (settle === undefined) return;
+      this.pending.delete(message.id);
+      if (typeof message?.error === 'string') settle({ error: message.error });
+      else settle({ matches: Array.isArray(message?.matches) ? message.matches : [] });
+    });
+    worker.on('error', (error) => this.stop('error', error instanceof Error ? error.message : String(error)));
+    worker.on('exit', () => {
+      // An exit this matcher did not ask for (a crash inside the worker) settles whoever was
+      // waiting rather than hanging the search until the deadline.
+      if (this.worker === worker) {
+        this.worker = undefined;
+        grepWorkersAlive -= 1;
+      }
+      if (this.pending.size > 0) this.stop('error', 'grep worker exited before answering');
+    });
+    grepWorkersSpawned += 1;
+    grepWorkersAlive += 1;
+    this.worker = worker;
+    return worker;
+  }
+
+  /**
+   * Stop matching: terminate the worker thread at once and settle every pending batch with the
+   * reason. Idempotent, so `dispose` after a stop is a no-op.
+   */
+  stop(reason, detail = undefined) {
+    if (this.stopReason !== undefined) return;
+    this.stopReason = reason;
+    this.stopDetail = detail;
+    const worker = this.worker;
+    this.worker = undefined;
+    if (worker !== undefined) {
+      grepWorkersAlive -= 1;
+      try {
+        worker.removeAllListeners();
+        const done = worker.terminate();
+        if (done !== undefined && typeof done.catch === 'function') done.catch(() => {});
+      } catch {
+        /* an already-dead worker has nothing to terminate */
+      }
+    }
+    const outcome = this.stoppedOutcome();
+    for (const settle of [...this.pending.values()]) settle(outcome);
+    this.pending.clear();
+  }
+
+  /**
+   * Test `lines` against the pattern in the worker.
+   *
+   * @param {string[]} lines
+   * @returns {Promise<{ matches?: number[], cancelled?: boolean, timedOut?: boolean, error?: string }>}
+   */
+  async matchLines(lines) {
+    if (this.stopReason !== undefined) return this.stoppedOutcome();
+    const worker = this.ensureWorker();
+    const id = this.nextId;
+    this.nextId += 1;
+    const batch = new Promise((resolve) => {
+      this.pending.set(id, resolve);
+    });
+    try {
+      worker.postMessage({ id, source: this.source, flags: this.flags, lines });
+    } catch (error) {
+      this.pending.delete(id);
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+    return batch;
+  }
+
+  /** Kill the worker and release the deadline timer: always called in the caller's `finally`. */
+  async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    clearTimeout(this.timer);
+    if (this.signal !== undefined && typeof this.signal.removeEventListener === 'function') {
+      this.signal.removeEventListener('abort', this.onAbort);
+    }
+    this.pending.clear();
+    const worker = this.worker;
+    this.worker = undefined;
+    if (worker === undefined) return;
+    grepWorkersAlive -= 1;
+    try {
+      worker.removeAllListeners();
+      await worker.terminate();
+    } catch {
+      /* terminate races with an already-exited worker */
+    }
+  }
+}
+
+/**
  * Parse one `.ignore` file into ordered rules anchored at `base` (the repository-relative
  * directory holding it). Implements the gitignore syntax: `#` comments, `!` negation,
  * a trailing `/` for directories only, a leading (or interior) `/` anchoring the pattern,
@@ -307,7 +627,7 @@ function compileGrepPattern(pattern) {
  *
  * @param {string} text
  * @param {string} base
- * @returns {Array<{ base: string, negated: boolean, dirOnly: boolean, regex: RegExp }>}
+ * @returns {Array<{ base: string, negated: boolean, dirOnly: boolean, matcher: { test: (subject: string) => boolean } }>}
  */
 function parseIgnoreRules(text, base) {
   const rules = [];
@@ -335,13 +655,13 @@ function parseIgnoreRules(text, base) {
       anchored = true;
     }
     if (line.length === 0) continue;
-    let regex;
+    let matcher;
     try {
-      regex = new RegExp(globToRegExpSource(anchored ? line : `**/${line}`));
+      matcher = compileGlobMatcher(anchored ? line : `**/${line}`);
     } catch {
       continue;
     }
-    rules.push({ base, negated, dirOnly, regex });
+    rules.push({ base, negated, dirOnly, matcher });
   }
   return rules;
 }
@@ -356,7 +676,7 @@ function isIgnoredByRules(rules, rel, isDir) {
       if (!rel.startsWith(`${rule.base}/`)) continue;
       subject = rel.slice(rule.base.length + 1);
     }
-    if (rule.regex.test(subject)) ignored = !rule.negated;
+    if (rule.matcher.test(subject)) ignored = !rule.negated;
   }
   return ignored;
 }
@@ -378,7 +698,7 @@ function matchesNegatedRule(rules, rel) {
       if (!rel.startsWith(`${rule.base}/`)) continue;
       subject = rel.slice(rule.base.length + 1);
     }
-    if (rule.regex.test(subject)) return true;
+    if (rule.matcher.test(subject)) return true;
   }
   return false;
 }
@@ -1022,11 +1342,16 @@ export class OverlayWorkspace {
    * honours `.gitignore` / `.git/info/exclude` (through the neutralised `check-ignore`
    * above, so a repository's `core.fsmonitor` can never run) plus `.ignore` files.
    *
+   * Line matching runs in a `worker_threads` worker ({@link GrepLineMatcher}) so a catastrophic
+   * pattern (`(a+)+$`) cannot freeze the host event loop: `options.signal` and
+   * `options.timeoutMs` (default {@link GREP_SEARCH_TIMEOUT_MS}) both terminate the worker and
+   * end the search with an error instead of a hang.
+   *
    * @param {Record<string, unknown>} args
-   * @param {{ signal?: AbortSignal }} [options]
+   * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]
    * @returns {Promise<{ content: string, summary: string, isError: boolean }>}
    */
-  async grep(args, { signal } = {}) {
+  async grep(args, { signal, timeoutMs } = {}) {
     const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
     if (pattern.length === 0) {
       return { content: 'Error: grep: pattern must not be empty', summary: 'grep', isError: true };
@@ -1089,11 +1414,17 @@ export class OverlayWorkspace {
     const missingPath = () => fail(`path ${rawPath} does not exist inside the repository workspace`);
     let chosen = { kind: 'dir', absolute: this.repoRoot };
     if (relative.length > 0) {
+      const segments = relative.split('/');
       let walked = '';
-      for (const segment of relative.split('/')) {
+      for (let index = 0; index < segments.length; index += 1) {
+        const segment = segments[index] ?? '';
         const entries = await readEffectiveDirectory(this, walked);
         const entry = entries.get(segment);
         if (entry === undefined) return missingPath();
+        // Every segment but the last has to be a directory in the merged view: an upper
+        // file or symlink named `X` shadows the repository's `X/` directory, so nothing
+        // exists beneath it even though the lower layer still holds `X/old.txt`.
+        if (index < segments.length - 1 && entry.kind !== 'dir') return missingPath();
         chosen = entry;
         walked = walked.length === 0 ? segment : `${walked}/${segment}`;
       }
@@ -1114,6 +1445,7 @@ export class OverlayWorkspace {
         resolvedStat = undefined;
       }
     }
+    let canonicalRelative;
     if (relative.length > 0) {
       let canonical;
       try {
@@ -1121,7 +1453,6 @@ export class OverlayWorkspace {
       } catch {
         canonical = undefined;
       }
-      let canonicalRelative;
       if (canonical !== undefined && isInsideRoot(this.repoRoot, canonical, true)) {
         canonicalRelative = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
       } else if (canonical !== undefined && isInsideRoot(this.upper, canonical, true)) {
@@ -1136,10 +1467,17 @@ export class OverlayWorkspace {
         return fail(`path ${relative} resolves outside the repository workspace`);
       }
     }
+    // A target that is not a regular file or a directory — a FIFO, a socket, a device node —
+    // would block or misbehave on `readFile` (a FIFO with no writer never returns EOF), so it
+    // is refused here, before anything is opened.
+    if (resolvedStat === undefined) return missingPath();
+    if (resolvedStat.isDirectory() !== true && resolvedStat.isFile() !== true) {
+      return fail(`path ${rawPath} is not a regular file or directory`);
+    }
 
     const candidates = [];
     let explicitFile = false;
-    if (resolvedStat?.isDirectory() !== true) {
+    if (resolvedStat.isDirectory() !== true) {
       explicitFile = true;
       if (globAllowsPath(globs, relative)) candidates.push({ rel: relative, absolute: resolvedPath });
     } else {
@@ -1196,7 +1534,10 @@ export class OverlayWorkspace {
         }
         activeRules.length = depth;
       };
-      await walk(relative);
+      // An explicit `path` that is a symlink to a directory inside the repository
+      // (`srclink -> src`) is walked at its canonical repository-relative path: the link name
+      // is not a directory in either layer, so a walk rooted at it would find nothing.
+      await walk(canonicalRelative ?? relative);
       if (candidates.length > 0) {
         // A candidate an overlay-written `.gitignore` explicitly un-ignored is left out of
         // the query: git cannot see the overlay's file and would hide it again.
@@ -1231,48 +1572,100 @@ export class OverlayWorkspace {
     let emitted = 0;
     let skipped = 0;
     let truncated;
-    for (const candidate of candidates) {
-      if (signal?.aborted) return cancelled;
-      let bytes;
-      try {
-        bytes = await fsp.readFile(candidate.absolute);
-      } catch (error) {
-        // An unreadable file inside a walk is simply skipped; an explicitly named one is
-        // what the worker asked for, so its failure is reported.
-        if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
-        continue;
-      }
-      // A NUL byte makes the file binary: quit it at once, without failing the search.
-      if (bytes.includes(0)) continue;
-      const text = bytes.toString('utf8');
-      const fileLines = text.split('\n');
-      // A trailing newline terminates the last line rather than starting an empty one:
-      // dropping the phantom element keeps `^$` from matching past the end of the file.
-      if (text.endsWith('\n')) fileLines.pop();
-      for (let index = 0; index < fileLines.length; index += 1) {
+    // Line matching runs in a worker thread (`grep-worker.js`): a catastrophic pattern such as
+    // `(a+)+$` would otherwise block the host's event loop for seconds, with no render and no
+    // abort. The matcher owns the caller's `AbortSignal` and the search deadline, and is
+    // disposed in the `finally` below so no worker thread outlives the search.
+    const matcher = new GrepLineMatcher(regex.source, regex.flags, { signal, timeoutMs });
+    try {
+      for (const candidate of candidates) {
         if (signal?.aborted) return cancelled;
-        const value = (fileLines[index] ?? '').replace(/\s+$/u, '');
-        if (!regex.test(value)) continue;
-        if (skipped < offset) {
-          skipped += 1;
+        // The size is checked before the read: a 500 MB file is never pulled into memory,
+        // however many candidates a walk turned up. Oversized files inside a walk are skipped
+        // silently; an explicitly named one is what the worker asked for, so it is reported.
+        let stats;
+        try {
+          stats = await fsp.stat(candidate.absolute);
+        } catch (error) {
+          if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
           continue;
         }
-        if (emitted >= maxMatches) {
-          truncated = 'matches';
-          break;
+        if (stats.isFile() !== true) {
+          if (explicitFile) return fail(`path ${candidate.rel} is not a regular file or directory`);
+          continue;
         }
-        const formatted = `${candidate.rel}:${index + 1}:${clipCodePoints(value, GREP_MAX_LINE_CHARS)}`;
-        const cost = (lines.length > 0 ? 1 : 0) + Buffer.byteLength(formatted, 'utf8');
-        if (bodyBytes + cost + reserveBytes > GREP_MAX_OUTPUT_BYTES) {
-          truncated = 'bytes';
-          break;
+        if (stats.size > GREP_MAX_FILE_BYTES) {
+          if (explicitFile) {
+            return fail(`${candidate.rel} is too large to search (${stats.size} bytes; max ${GREP_MAX_FILE_BYTES})`);
+          }
+          continue;
         }
-        lines.push(formatted);
-        bodyBytes += cost;
-        emitted += 1;
-        matchedFiles.add(candidate.rel);
+        let bytes;
+        try {
+          bytes = await fsp.readFile(candidate.absolute);
+        } catch (error) {
+          // An unreadable file inside a walk is simply skipped; an explicitly named one is
+          // what the worker asked for, so its failure is reported.
+          if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
+          continue;
+        }
+        // A file that grew past the cap between the stat and the read is treated the same way.
+        if (bytes.length > GREP_MAX_FILE_BYTES) {
+          if (explicitFile) {
+            return fail(`${candidate.rel} is too large to search (${bytes.length} bytes; max ${GREP_MAX_FILE_BYTES})`);
+          }
+          continue;
+        }
+        // A NUL byte makes the file binary: quit it at once, without failing the search.
+        if (bytes.includes(0)) continue;
+        // Decoding is guarded too: one pathological file must never reject the whole search.
+        let text;
+        let fileLines;
+        try {
+          text = bytes.toString('utf8');
+          fileLines = text.split('\n');
+        } catch (error) {
+          if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
+          continue;
+        }
+        // A trailing newline terminates the last line rather than starting an empty one:
+        // dropping the phantom element keeps `^$` from matching past the end of the file.
+        if (text.endsWith('\n')) fileLines.pop();
+        // The trailing-whitespace trim happens before matching, so a pattern anchored on the
+        // line end (`$`, `x$`) sees the line exactly as the results print it. `trimEnd()` is
+        // a linear scan from the end: a `/\s+$/` regex retries at every offset of a long
+        // whitespace run and goes quadratic on a 100,000-space line.
+        const values = fileLines.map(line => (line ?? '').trimEnd());
+        const outcome = await matcher.matchLines(values);
+        if (outcome.cancelled === true) return cancelled;
+        if (outcome.timedOut === true) return fail(`search timed out after ${matcher.timeoutMs} ms`);
+        if (outcome.error !== undefined) return fail(outcome.error);
+        for (const index of outcome.matches ?? []) {
+          if (signal?.aborted) return cancelled;
+          const value = values[index] ?? '';
+          if (skipped < offset) {
+            skipped += 1;
+            continue;
+          }
+          if (emitted >= maxMatches) {
+            truncated = 'matches';
+            break;
+          }
+          const formatted = `${candidate.rel}:${index + 1}:${clipCodePoints(value, GREP_MAX_LINE_CHARS)}`;
+          const cost = (lines.length > 0 ? 1 : 0) + Buffer.byteLength(formatted, 'utf8');
+          if (bodyBytes + cost + reserveBytes > GREP_MAX_OUTPUT_BYTES) {
+            truncated = 'bytes';
+            break;
+          }
+          lines.push(formatted);
+          bodyBytes += cost;
+          emitted += 1;
+          matchedFiles.add(candidate.rel);
+        }
+        if (truncated !== undefined) break;
       }
-      if (truncated !== undefined) break;
+    } finally {
+      await matcher.dispose();
     }
 
     if (emitted === 0) {

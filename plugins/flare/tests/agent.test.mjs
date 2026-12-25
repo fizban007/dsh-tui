@@ -102,7 +102,7 @@ const WORKING_AGREEMENTS_BULLETS = [
   '- If a requested action fails, report the exact failure first, then diagnose within the stated scope. Ask before a workaround that replaces the inputs or outputs, changes what the result would mean, or exceeds that scope.',
   '- Never substitute a proxy run, reduced case, or nearby artifact for the evidence the request names; if a proxy would be useful, label it as a proxy and ask before treating it as the answer.',
   '- Ground causal claims in the source, runtime state, or logs you inspected rather than a plausible narrative, and check the surface that was named rather than a nearby clone, a stale document, or a similarly named script.',
-  '- When a conclusion is challenged, re-check the evidence and separate what is observed, inferred, uncertain, and still worth testing.',
+  '- When a conclusion is challenged, re-check the evidence by reasoning over existing reports and separate what is observed, inferred, uncertain, and still worth testing.',
   '- A failed or cancelled `modify` leaves the workspace unchanged, so recover by re-dispatching it with a narrower objective or by reporting the blocker; do not go looking for partial edits in the tree.',
   '- Ask the user only when a decision changes the result and neither the request nor the repository settles it; otherwise take the reversible reading, say which assumption you took, and proceed.',
   '- Report what changed, where, and what was verified, including skipped or failed checks, rather than a summary of the activity. When asked for status or progress, show concrete state—files, commands, outputs, counts, blockers—not reassurance.',
@@ -113,7 +113,7 @@ const USER_FACING_PROSE_BULLETS = [
   "- Write every sentence so it stands without the conversation: give an object's semantic role and durable identifier (path, schema, revision) on first reference, explain a concept before the identifier, and describe the system as it exists rather than how it got there.",
   '- Never use lifecycle labels (`new`, `old`, `current`, `phase 2`) or false definite references (`the capture`, `this approach`) as identities unless that exact object was introduced locally.',
   '- State evidence as conditions, measurement, result, and conclusion. Documentation is a present-state specification, not a changelog; chronology belongs only in documents that are explicitly historical.',
-  '- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts.',
+  '- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts (brief inter-dispatch progress updates are exempt).',
   "- These rules govern every sentence written for the user: chat answers, status and blocked reports, generated artifacts, documentation, comments, commit messages, and PR text. A specialist's brief or report back to the parent agent is not user-facing, inherits the parent's context, and follows the shared-context rule instead.",
 ];
 
@@ -1312,6 +1312,130 @@ test('a /servers endpoint switch updates the trunk prompt on the next step', () 
   assert.ok(viaService.text({ session: undefined }).includes(IMAGES_BULLET));
 });
 
+/**
+ * A stand-in for the Flare service's capability surface: `adapter.capabilities(signal)`
+ * fills `adapter.capabilitiesCache` the way `FlareAdapter.capabilities()` does, and the
+ * service exposes the same `cachedCapabilities` getter `plugins/flare/index.js` provides.
+ */
+function capabilityService(probe) {
+  const adapter = { capabilitiesCache: undefined };
+  adapter.capabilities = probe;
+  return {
+    adapter,
+    get cachedCapabilities() { return adapter.capabilitiesCache?.value; },
+  };
+}
+
+const preStepPayload = (signal = { aborted: false }) => ({ agent: {}, signal });
+const requestPayload = () => ({ agent: { session: { id: 's1' } } });
+
+test('a cold capability cache is hydrated before the first step is assembled (L14)', async () => {
+  const vision = withProgressUpdates(defaultMainSystemPrompt(true));
+  const nonVision = withProgressUpdates(defaultMainSystemPrompt(false));
+  const probes = [];
+  const service = capabilityService(async function capabilities(signal) {
+    probes.push(signal);
+    service.adapter.capabilitiesCache = { at: Date.now(), value: { supports_vision: true } };
+    return service.adapter.capabilitiesCache.value;
+  });
+  const { handlers, promptSections } = loadAgentPlugin({}, { flare: service });
+  const section = promptSections[0];
+  // Before any step runs the cache is empty, so the synchronous section reads text-only.
+  assert.equal(section.text({ session: undefined }), nonVision);
+
+  const preStep = handlers.get('agent/pre-step') ?? [];
+  assert.equal(preStep.length, 1, 'one pre-step listener hydrates the trunk capabilities');
+  const decision = { kind: 'continue' };
+  let nextCalls = 0;
+  const next = async () => { nextCalls += 1; return decision; };
+  // The probe is awaited before `next()`, so the step that follows assembles a warm prompt.
+  assert.equal(await preStep[0].handler(preStepPayload(), next), decision);
+  assert.equal(nextCalls, 1);
+  assert.equal(probes.length, 1, 'the cold cache triggers one probe');
+  assert.equal(section.text({ session: undefined }), vision);
+  assert.ok(section.text({ session: undefined }).includes(IMAGES_BULLET));
+
+  // A warm cache is never re-probed: the check is what keeps a step off the network.
+  assert.equal(await preStep[0].handler(preStepPayload(), next), decision);
+  assert.equal(probes.length, 1);
+  assert.equal(nextCalls, 2);
+
+  // The request middleware hydrates too, so a host that skips pre-step still warms the cache.
+  const requestProbes = [];
+  const requestService = capabilityService(async () => {
+    requestProbes.push(1);
+    requestService.adapter.capabilitiesCache = { at: Date.now(), value: { supports_vision: true } };
+  });
+  const requestLoaded = loadAgentPlugin({}, { flare: requestService });
+  const request = requestLoaded.handlers.get('agent/request') ?? [];
+  assert.equal(request.length, 1);
+  assert.equal(await request[0].handler(requestPayload(), next), decision);
+  assert.equal(requestProbes.length, 1);
+  assert.equal(requestLoaded.promptSections[0].text({ session: undefined }), vision);
+});
+
+test('capability hydration never blocks or breaks a step when the probe is aborted or fails (L14)', async () => {
+  const nonVision = withProgressUpdates(defaultMainSystemPrompt(false));
+  const decision = { kind: 'continue' };
+  const runPreStep = async (services, payload = preStepPayload()) => {
+    const { handlers, promptSections } = loadAgentPlugin({}, services);
+    const [{ handler }] = handlers.get('agent/pre-step') ?? [];
+    let nextCalls = 0;
+    const result = await handler(payload, async () => { nextCalls += 1; return decision; });
+    return { result, nextCalls, text: promptSections[0].text({ session: undefined }) };
+  };
+
+  // A probe that hangs up with an error leaves the text-only prompt and still calls next().
+  let failingProbes = 0;
+  const failing = capabilityService(async () => { failingProbes += 1; throw new Error('offline'); });
+  const failed = await runPreStep({ flare: failing });
+  assert.equal(failed.result, decision);
+  assert.equal(failed.nextCalls, 1);
+  assert.equal(failingProbes, 1);
+  assert.equal(failed.text, nonVision);
+
+  // An aborted step skips the probe entirely.
+  let abortedProbes = 0;
+  const aborted = capabilityService(async () => { abortedProbes += 1; });
+  const abortedRun = await runPreStep({ flare: aborted }, preStepPayload({ aborted: true }));
+  assert.equal(abortedRun.result, decision);
+  assert.equal(abortedRun.nextCalls, 1);
+  assert.equal(abortedProbes, 0);
+  assert.equal(abortedRun.text, nonVision);
+
+  // No flare service, a service without an adapter, and an adapter without a probe all pass
+  // straight through to `next()`.
+  for (const services of [{}, { flare: {} }, { flare: { adapter: {} } }]) {
+    const plain = await runPreStep(services);
+    assert.equal(plain.result, decision);
+    assert.equal(plain.nextCalls, 1);
+    assert.equal(plain.text, nonVision);
+  }
+  // A `ctx.get('flare')` that starts throwing after the plugin applied is swallowed the same way.
+  let connected = true;
+  const throwing = loadAgentPlugin({}, (name) => {
+    if (name === 'flare' && !connected) throw new Error('flare not connected');
+    return undefined;
+  });
+  connected = false;
+  const [{ handler: throwingHandler }] = throwing.handlers.get('agent/pre-step') ?? [];
+  assert.equal(await throwingHandler(preStepPayload(), async () => decision), decision);
+  assert.equal(throwing.promptSections[0].text({ session: undefined }), nonVision);
+});
+
+test('working agreement 4 and user-facing prose 4 carry their concise carve-outs (L15)', () => {
+  for (const supportsVision of [false, true]) {
+    const prompt = defaultMainSystemPrompt(supportsVision);
+    // Working agreement 4: a challenged conclusion is re-checked over existing reports.
+    assert.ok(prompt.includes('- When a conclusion is challenged, re-check the evidence by reasoning over existing reports and separate what is observed, inferred, uncertain, and still worth testing.'));
+    // User-facing prose 4: the sequence-of-attempts rule exempts inter-dispatch progress updates.
+    assert.ok(prompt.includes('— never the sequence of attempts (brief inter-dispatch progress updates are exempt).'));
+    // Both carve-outs REPLACE the old wording rather than repeating it.
+    assert.doesNotMatch(prompt, /re-check the evidence and separate what is observed/);
+    assert.doesNotMatch(prompt, /never the sequence of attempts\.$/m);
+  }
+});
+
 test('scout/audit/modify task descriptions target <=400 chars under a 600-char hard cap', () => {
   const catalog = buildFlareCatalog({ supports_vision: false });
   for (const [name, key] of [['scout', 'question'], ['audit', 'question'], ['modify', 'task']]) {
@@ -1339,7 +1463,7 @@ test('over-600 fork prompts report the exact length and overage delta', () => {
   assert.equal(parseAssignment('audit', { question: 'y'.repeat(600) }).length, 600);
 
   const expected = (subject, length, over) =>
-    `${subject} is ${length} chars (${over} over the 600-char fork prompt limit); trim to <=400 chars or split into smaller sequential calls.`;
+    `${subject} is ${length} chars (${over} over the 600-char fork prompt limit); trim to <=600 chars (target <=400) or split into smaller sequential calls.`;
   assert.throws(
     () => parseAssignment('modify', { task: 'a'.repeat(601) }),
     error => error.message === expected('modify task', 601, 1),
@@ -1357,8 +1481,8 @@ test('over-600 fork prompts report the exact length and overage delta', () => {
   assert.throws(() => parseAssignment('modify', { task: '   ' }), /modify task must not be empty/);
   // `/btw` reports the same length/overage facts with its own recovery advice.
   assert.equal(
-    forkPromptOverLimitMessage('btw question', 612, 'trim to <=400 chars'),
-    'btw question is 612 chars (12 over the 600-char fork prompt limit); trim to <=400 chars.',
+    forkPromptOverLimitMessage('btw question', 612, 'trim to <=600 chars (target <=400)'),
+    'btw question is 612 chars (12 over the 600-char fork prompt limit); trim to <=600 chars (target <=400).',
   );
 });
 
@@ -1375,6 +1499,6 @@ test('fork prompt length is counted in Unicode code points, matching JSON schema
   // Over the limit, the reported count and overage are code points as well.
   assert.throws(
     () => parseAssignment('scout', { question: '😀'.repeat(601) }),
-    error => error.message === 'scout question is 601 chars (1 over the 600-char fork prompt limit); trim to <=400 chars or split into smaller sequential calls.',
+    error => error.message === 'scout question is 601 chars (1 over the 600-char fork prompt limit); trim to <=600 chars (target <=400) or split into smaller sequential calls.',
   );
 });

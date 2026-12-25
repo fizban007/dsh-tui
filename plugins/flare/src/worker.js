@@ -47,14 +47,49 @@ export const WORKER_REASONING_FLUSH_INTERVAL_MS = 100;
  * The last `maxChars` Unicode code points of `text` — the trailing window the expanded
  * thinking preview renders. Counted in code points (not UTF-16 units), so an astral
  * character (a surrogate pair) is never split in half.
+ *
+ * Walks backwards from the end and stops once `maxChars` code points are counted, so the
+ * work is bounded by the window rather than by the input length and no full code-point
+ * array is allocated. Trimming a multi-megabyte string costs a scan of at most `maxChars`
+ * code points, which is what makes it cheap enough to run on every reasoning append.
  */
 export function tailChars(text, maxChars = WORKER_REASONING_TAIL_CHARS) {
   if (typeof text !== 'string' || text.length === 0) return '';
   const limit = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : 0;
   if (limit === 0) return '';
-  const points = Array.from(text);
-  if (points.length <= limit) return text;
-  return points.slice(points.length - limit).join('');
+  let start = text.length;
+  let counted = 0;
+  while (start > 0 && counted < limit) {
+    start -= 1;
+    const code = text.charCodeAt(start);
+    // The low half of a surrogate pair: step onto its high half so the pair stays whole.
+    if (code >= 0xdc00 && code <= 0xdfff && start > 0) {
+      const high = text.charCodeAt(start - 1);
+      if (high >= 0xd800 && high <= 0xdbff) start -= 1;
+    }
+    counted += 1;
+  }
+  if (start === 0) return text;
+  return text.slice(start);
+}
+
+/**
+ * Append `text` to a trailing reasoning window, keeping only the last `maxChars` code
+ * points.
+ *
+ * The window is trimmed on every append, so the buffer stays bounded (at most `maxChars`
+ * code points) however long the reasoning stream runs — the stream's history is never
+ * retained, and a snapshot emits the buffer without re-scanning everything reasoned so far.
+ */
+export function appendTailWindow(window, text, maxChars = WORKER_REASONING_TAIL_CHARS) {
+  const base = typeof window === 'string' ? window : '';
+  if (typeof text !== 'string' || text.length === 0) return base;
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : 0;
+  // A chunk of at least `2 * limit` UTF-16 units carries at least `limit` code points (the
+  // worst case is all surrogate pairs), so it fills the window on its own and the old
+  // buffer can never contribute to the result — no concatenation needed.
+  if (limit > 0 && text.length >= 2 * limit) return tailChars(text, limit);
+  return tailChars(base + text, limit);
 }
 
 class WorkerLoopDetected extends Error {
@@ -749,6 +784,10 @@ export async function runWorker({
   // reads `{ phase: 'thinking', round, thinking, reasoningTail }`; a snapshot replaces the
   // previous tail (it is never appended to), and the clear carries
   // `thinking: false, reasoningTail: ''`.
+  //
+  // `reasoningTailSource` holds the window itself, trimmed on every append: the stream's
+  // full history is never retained, and a snapshot emits the buffer as-is instead of
+  // re-scanning everything reasoned so far.
   let thinking = false;
   let reasoningTailSource = '';
   let thinkingLastEmitAt = 0;
@@ -768,7 +807,8 @@ export async function runWorker({
       phase: 'thinking',
       round: currentRound,
       thinking: true,
-      reasoningTail: tailChars(reasoningTailSource, WORKER_REASONING_TAIL_CHARS),
+      // Already the trailing window (bounded on append), so no scan is needed here.
+      reasoningTail: reasoningTailSource,
     });
   };
   const scheduleThinkingTail = () => {
@@ -806,7 +846,7 @@ export async function runWorker({
   };
   const emitReasoning = (text) => {
     if (typeof text !== 'string' || text.length === 0) return;
-    reasoningTailSource += text;
+    reasoningTailSource = appendTailWindow(reasoningTailSource, text, WORKER_REASONING_TAIL_CHARS);
     thinkingDirty = true;
     scheduleThinkingTail();
     reasoningBuffer += text;

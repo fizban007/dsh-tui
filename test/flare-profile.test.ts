@@ -11,8 +11,8 @@ import type { WorkerProgress } from '../src/core/session.js'
 import type { ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item } from '../src/ui/controller.js'
 import {
-  CONTROL_WARNING_TEXT, FOOTER_SPINNER, PREVIEW_MAX_ROWS, normalizeApprovalPreview, pickerLines,
-  previewFullRowCount, type Picker,
+  approvalWarningRow, CONTROL_WARNING_TEXT, FOOTER_SPINNER, PREVIEW_MAX_ROWS, normalizeApprovalPreview,
+  pickerLines, previewFullRowCount, type Picker,
 } from '../src/ui/chrome.js'
 import type { Span } from '../src/ui/text.js'
 import {
@@ -985,7 +985,7 @@ describe('/btw cards: indented frame and click-to-fold', () => {
 
 describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)', () => {
   const base = { id: 'a1', resolve: () => {} }
-  /** `plugins/flare/src/safety.js` sends `${verdict} · ${describeActionDetail(action)}`. */
+  /** A legacy reason: `${verdict} · command: … (cwd …)`, written before the structured fields. */
   const shellReason = (action = 'command: rm -rf dist (cwd /repo/app)'): string =>
     `SystemOne safety score 0.38 is below automatic threshold 0.85 · ${action}`
   /** The approval picker `App.tsx` builds from a Flare profile preview. */
@@ -1036,12 +1036,11 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     ])
   })
 
-  it('puts a capped payload\u2019s truncation notice on its own row for shell and file approvals', () => {
-    // `plugins/flare/src/safety.js` cuts a payload at the display cap and stamps
-    // `⚠ command truncated (exceeds display cap — reject if unsure)` on its own line AFTER the
-    // `(cwd …)` suffix. The profile keeps that line as its own row (never folded into the path
-    // or command), which is what lets `chrome.ts` hoist it to a top-level truncation warning
-    // row — gluing the suffix onto the notice line (`⚠ … (cwd /repo)`) matched neither.
+  it('emits a producer-marked truncation warning row for a capped legacy payload', () => {
+    // A legacy reason — written before `safety.js` sent structured fields — carries the notice
+    // text on its own line AFTER the `(cwd …)` suffix. The profile peels it off and emits the
+    // canonical producer-marked warning row, which is what lets `chrome.ts` hoist it above the
+    // payload (and never as body text), for both shell and file approvals.
     const notice = '⚠ command truncated (exceeds display cap — reject if unsure)'
     const shell = flareProfile.approval?.customizeApproval?.(
       { ...base, toolName: 'flare_shell', reason: `SystemOne safety score 0.38 is below automatic threshold 0.85 · command: echo ok (cwd /repo)\n${notice}` },
@@ -1050,7 +1049,7 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     expect(shell?.preview).toEqual([
       [{ text: 'cwd /repo', dim: true }],
       [{ text: '$ ', color: 'shell', bold: true }, { text: 'echo ok', color: 'code' }],
-      [{ text: '  ', dim: true }, { text: notice, color: 'code' }],
+      approvalWarningRow('truncated'),
     ])
     const file = flareProfile.approval?.customizeApproval?.(
       { ...base, toolName: 'flare_file_op', reason: `SystemOne safety score 0.12 is below automatic threshold 0.85 · write: src/ui/App.tsx\n${notice}` },
@@ -1058,19 +1057,18 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     )
     expect(file?.preview).toEqual([
       [{ text: 'write: ', color: 'warn', bold: true }, { text: 'src/ui/App.tsx', color: 'code' }],
-      [{ text: '  ', dim: true }, { text: notice, color: 'code' }],
+      approvalWarningRow('truncated'),
     ])
   })
 
   it('keeps a parenthesised cwd visible and hoists the truncation warning (M1)', async () => {
     // The real chain: `plugins/flare/src/safety.js` (`createWorkerAuthorizer` builds the
-    // reason) → this profile's `customizeApproval` → `chrome.ts`'s `normalizeApprovalPreview`.
-    // The old payload put the notice BEFORE the `(cwd …)` suffix and the old profile regex
-    // (`[^()]+`) could not parse a directory carrying `(` or `)`: the notice was glued to
-    // `(cwd a(b))`, stopped matching the canonical warning text, became an ordinary command
-    // row (never hoisted to the top), and the cwd row was appended after the command so the
-    // row cap dropped it. Both must survive a 5,001-line command.
+    // structured action and the reason) → this profile's `customizeApproval` →
+    // `chrome.ts`'s `normalizeApprovalPreview`. The directory travels as a structured field,
+    // so a `(` or `)` inside it round-trips, and `truncated: true` is an explicit flag rather
+    // than a notice line a command could imitate. Both must survive a 5,001-line command.
     const notice = '⚠ command truncated (exceeds display cap — reject if unsure)'
+    const marker = '⚑flare-action:v1 '
     const { createWorkerAuthorizer } = await import('../plugins/flare/src/safety.js') as {
       createWorkerAuthorizer: (options: Record<string, unknown>) => (action: Record<string, unknown>) => Promise<{ ok: boolean }>
     }
@@ -1083,9 +1081,14 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     for (const cwd of ['a(b)', 'x)']) {
       const sessionId = `session-cwd-${cwd.length}-${cwd.charCodeAt(0)}`
       let reason: string | undefined
+      let action: Record<string, unknown> | undefined
       const authorize = createWorkerAuthorizer({
         ctx: { get: (name: string) => (name === 'approval' ? {
-          request: async (req: { reason: string }) => { reason = req.reason; return 'allowed-once' },
+          request: async (req: { reason: string; action?: Record<string, unknown> }) => {
+            reason = req.reason
+            action = req.action
+            return 'allowed-once'
+          },
         } : undefined) },
         agent: { id: 'agent', session: { id: sessionId } },
         sessionId,
@@ -1095,8 +1098,16 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
       })
       expect(await authorize({ kind: 'shell_command', command, cwd, repo_root: '/repo' })).toEqual({ ok: true })
       clearSessionState(sessionId)
-      // The notice follows the `(cwd …)` suffix on its own line.
-      expect(reason?.endsWith(` (cwd ${cwd})\n${notice}`), JSON.stringify(reason?.slice(-120))).toBe(true)
+      // The action is attached as structured fields on the request…
+      expect(action).toMatchObject({ kind: 'shell_command', cwd, truncated: true })
+      expect(String(action?.command).split('\n')).toHaveLength(5000)
+      expect(String(action?.command)).not.toContain(tail)
+      // …and the reason's JSON line carries the same object for a host that forwards only it.
+      const line = (reason ?? '').split(`\n${marker}`)
+      expect(line).toHaveLength(2)
+      expect(JSON.parse(line[1] ?? '')).toEqual(action)
+      expect(line[0]).toBe(`low score · command: ${String(action?.command).replace(/\s+/g, ' ').trim().slice(0, 179)}… (cwd ${cwd})`)
+      // The profile is given the reason only (no forwarded `action`) and still parses it.
       const view = flareProfile.approval?.customizeApproval?.(
         { id: 'a1', resolve: () => {}, toolName: 'flare_shell', reason: reason as string },
         stateWith(),
@@ -1107,6 +1118,7 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
       const normalized = normalizeApprovalPreview(view?.preview)
       // The truncation warning is hoisted to the very top row and is not one of the command rows.
       expect(plain(normalized?.[0] ?? [])).toBe(notice)
+      expect(normalized?.[0]?.[0]?.warning).toBe('truncated')
       expect(plain(normalized?.[1] ?? [])).toBe(`cwd ${cwd}`)
       expect(plain(normalized?.[2] ?? [])).toBe('$ echo step 1')
       expect(normalized?.length).toBe(5001) // 5,000 budgeted rows + the one hoisted warning row
@@ -1120,6 +1132,97 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
       expect(warningRow, JSON.stringify(painted.slice(0, 8))).toBeGreaterThanOrEqual(0)
       expect(cwdRow).toBeGreaterThan(warningRow)
     }
+  })
+
+  it('keeps a cwd that reads like the suffix, and control characters in it, structured (L13)', () => {
+    // The old profile parsed ` (cwd …)` out of the prose with a greedy regex: a directory
+    // whose own name contains ` (cwd /etc) ` split on the INNER marker, turning the tail of
+    // the directory into the cwd and dragging the rest of it into the command rows.
+    const marker = '⚑flare-action:v1 '
+    const shellReason = (action: Record<string, unknown>): string =>
+      `low score · command: make install (cwd ${String(action.cwd)})\n${marker}${JSON.stringify(action)}`
+    const complex = 'a (cwd /etc) b'
+    const view = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: shellReason({ kind: 'shell_command', command: 'make install', cwd: complex, truncated: false }),
+      },
+      stateWith(),
+    )
+    expect(view?.subtitle).toBe('low score')
+    expect(view?.preview).toEqual([
+      [{ text: `cwd ${complex}`, dim: true }],
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'make install', color: 'code' }],
+    ])
+    const normalized = normalizeApprovalPreview(view?.preview)
+    expect((normalized ?? []).map(row => plain(row))).toEqual([
+      `cwd ${complex}`,
+      '$ make install',
+    ])
+
+    // A newline (and any other control character) in the cwd is a visible glyph on ONE row
+    // and raises the control-character warning, exactly like a control byte in the command.
+    for (const [cwd, shown] of [['a\nb', 'cwd a␊b'], ['a\rb', 'cwd a␍b'], ['a\tb', 'cwd a␉b']] as const) {
+      const ctl = flareProfile.approval?.customizeApproval?.(
+        {
+          ...base, toolName: 'flare_shell',
+          reason: shellReason({ kind: 'shell_command', command: 'make install', cwd, truncated: false }),
+        },
+        stateWith(),
+      )
+      const rows = (normalizeApprovalPreview(ctl?.preview) ?? []).map(row => plain(row))
+      expect(rows[0]).toBe(CONTROL_WARNING_TEXT)
+      expect(rows[1]).toBe(shown)
+      expect(rows[2]).toBe('$ make install')
+      expect((normalizeApprovalPreview(ctl?.preview) ?? [])[0]?.[0]?.warning).toBe('control')
+      // The painted modal keeps every row one screen row wide.
+      const picker = approvalPicker(normalizeApprovalPreview(ctl?.preview) ?? [], ctl?.subtitle)
+      for (const line of pickerLines(picker, PALETTE, 80, 20, PREVIEW_MAX_ROWS, { maxLines: 20 }).lines) {
+        expect(plain(line.spans)).not.toContain('\n')
+        expect(plain(line.spans)).not.toContain('\r')
+      }
+    }
+
+    // A command whose own last line reads exactly like the truncation notice is payload, not a
+    // warning: `truncated: false` is the flag that decides.
+    const notice = '⚠ command truncated (exceeds display cap — reject if unsure)'
+    const command = `echo ok\n${notice}`
+    const literal = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: shellReason({ kind: 'shell_command', command, cwd: '/repo', truncated: false }),
+      },
+      stateWith(),
+    )
+    const literalRows = normalizeApprovalPreview(literal?.preview)
+    expect((literalRows ?? []).map(row => plain(row))).toEqual([
+      'cwd /repo',
+      '$ echo ok',
+      `  ${notice}`,
+    ])
+    expect((literalRows ?? []).every(row => row.every(span => span.warning === undefined))).toBe(true)
+
+    // The request's own `action` field wins when the host forwards it (even with a reason that
+    // carries only the human line), and a structured action for the wrong tool is ignored
+    // rather than rendered as the other kind.
+    const forwarded = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: 'low score · command: make install (cwd /repo)',
+        action: { kind: 'shell_command', command: 'make install', cwd: complex, truncated: false },
+      },
+      stateWith(),
+    )
+    expect(forwarded?.preview).toEqual(view?.preview)
+    const mismatched = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: 'low score · write: src/a.ts',
+        action: { kind: 'external_file_op', fileOp: 'write', path: 'src/a.ts', truncated: false },
+      },
+      stateWith(),
+    )
+    expect(mismatched?.preview).toBeUndefined()
   })
 
   it('does not split on a separator that belongs to the verdict', () => {

@@ -27,6 +27,13 @@ export interface Span {
    * supports links — so `plain()` and copied text stay escape-free.
    */
   href?: string
+  /**
+   * Marks a span as one of the approval modal's warning rows (a producer's explicit mark,
+   * never inferred from the text): a preview row carrying it is hoisted above the payload
+   * by `chrome.ts`, so a command line that happens to read `⚠ command truncated …` stays
+   * ordinary payload instead of being mistaken for a warning.
+   */
+  warning?: 'truncated' | 'control'
 }
 
 export type ClickTarget =
@@ -332,6 +339,9 @@ function sameStyle(a: Span, b: Span): boolean {
     // Two spans with different targets are not one link: merging them would silently
     // re-point the first span's text at the second's URL.
     && a.href === b.href
+    // A warning mark is a producer's structural claim about the row, not styling: merging a
+    // marked span into an unmarked one (or two different marks) would lose it.
+    && a.warning === b.warning
 }
 
 export function mergeSpans(spans: Span[]): Span[] {

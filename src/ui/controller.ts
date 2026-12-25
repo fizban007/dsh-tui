@@ -2039,12 +2039,19 @@ export class SessionController {
         }
         const id = this.nextApprovalId(callId)
         let settled = false
+        // Structured action metadata (a profile-defined object the producer attached to the
+        // request) rides through verbatim when the host forwards it; a request without one
+        // leaves the field absent.
+        const action = p.action !== null && typeof p.action === 'object' && !Array.isArray(p.action)
+          ? p.action as Record<string, unknown>
+          : undefined
         const pending: PendingApproval = {
           id,
           ...(sessionId === undefined ? {} : { sessionId }),
           ...(callId === undefined ? {} : { callId }),
           toolName: String(p.toolName ?? 'tool'),
           ...(p.reason === undefined ? {} : { reason: String(p.reason) }),
+          ...(action === undefined ? {} : { action }),
           resolve: (result) => {
             if (settled) return
             settled = true

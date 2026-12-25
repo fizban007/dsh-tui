@@ -138,7 +138,7 @@ function actionCwd(action) {
  * One-line, clipped description of the screened action: the compact form for logs and denial
  * reasons. Whitespace runs collapse to a space and a long command is cut at 180 characters,
  * which is right for a log line but wrong for the approval modal — see
- * {@link describeActionDetail} for the payload the preview is built from.
+ * {@link describeApprovalAction} for the structured fields the preview is built from.
  */
 function describeAction(action) {
   if (action.kind === 'shell_command') {
@@ -147,7 +147,9 @@ function describeAction(action) {
     const cwd = actionCwd(action);
     return `command: ${clipped}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
   }
-  return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
+  const path = String(action.path ?? '').replace(/\s+/g, ' ').trim();
+  const clipped = path.length > 180 ? `${path.slice(0, 179)}…` : path;
+  return `${String(action.op ?? 'access')}: ${clipped}`;
 }
 
 /** The most UTF-8 bytes of approval payload stored or rendered (mirrors `chrome.ts`). */
@@ -155,13 +157,20 @@ const APPROVAL_PAYLOAD_MAX_BYTES = 256 * 1024;
 /** The most lines of approval payload stored or rendered (mirrors `chrome.ts`). */
 const APPROVAL_PAYLOAD_MAX_LINES = 5000;
 /**
- * Appended to a capped approval payload as its own line. It must match
- * `APPROVAL_TRUNCATED_WARNING_TEXT` in the TUI's `src/ui/chrome.ts` (a shipped plugin cannot
- * import from `src/`, so the wording is kept identical by hand): the modal hoists a row
- * carrying exactly this text to the top and styles it as the truncation warning, so the user
- * is told the command they are asked to approve is NOT shown in full.
+ * Line prefix that carries the screened action as JSON beside the human-readable reason.
+ *
+ * The approval request crosses two process boundaries (`dsh` → bridge → TUI) and only its
+ * `reason` text is guaranteed to arrive, so the structured fields ride there as one JSON line:
+ * `{ kind, command | (fileOp, path), cwd?, truncated }`. The TUI's Flare profile parses it
+ * with `JSON.parse` — never by scraping the prose — so a working directory that itself reads
+ * ` (cwd /etc) `, carries a newline, or a command whose last line looks like the truncation
+ * notice all round-trip exactly. The same object is also passed as the request's structured
+ * `action` field for hosts that forward extra request fields.
+ *
+ * Must match the marker in `src/profiles/flare/index.ts` (a shipped plugin cannot import
+ * from `src/`).
  */
-const APPROVAL_TRUNCATED_NOTICE = '⚠ command truncated (exceeds display cap — reject if unsure)';
+export const FLARE_APPROVAL_ACTION_MARKER = '⚑flare-action:v1 ';
 
 /**
  * Cap a raw command/path payload before it reaches `approval/asked.reason`: at most
@@ -201,34 +210,45 @@ function capApprovalPayload(text) {
 }
 
 /**
- * Exact description of the screened action for the approval modal's preview: the raw command
- * (or file target) verbatim — never clipped, never whitespace-collapsed, with `\r` and `\n`
- * intact — up to the display cap, past which the payload is cut and stamped with
- * {@link APPROVAL_TRUNCATED_NOTICE} on its own line.
+ * The screened action as structured fields for the approval modal: the exact command (or file
+ * target), verbatim — never clipped, never whitespace-collapsed, with `\r` and `\n` intact —
+ * up to the display cap, plus its working directory and whether the cap cut it.
  *
- * The TUI's Flare profile splits this payload into one preview row per line and the modal
- * renders control characters as visible glyphs plus a warning row. A clipped one-liner could
- * therefore never show the tail of a long command (`echo … ; curl … | sh` is decided by the
- * last 20 characters, not the first 179) nor let a raw `\r` overwrite its own visible prefix
- * be seen for what it is. Only the verdict prefix needs to stay short: it is the subtitle.
+ * The TUI's Flare profile builds the preview rows from these fields instead of parsing a
+ * ` (cwd …)` suffix back out of prose, so a directory that itself reads ` (cwd /etc) ` or
+ * carries a newline needs no escaping convention and the truncation warning is an explicit
+ * `truncated: true` rather than a text a command could imitate.
  */
-function describeActionDetail(action) {
+function describeApprovalAction(action) {
   if (action.kind === 'shell_command') {
     const capped = capApprovalPayload(action.command);
     const cwd = actionCwd(action);
-    // The `(cwd …)` suffix goes directly after the command and the truncation notice
-    // follows it on its own line: the TUI's Flare profile parses that suffix from the end
-    // of the payload, and the approval modal hoists a row reading exactly
-    // {@link APPROVAL_TRUNCATED_NOTICE} to the top. Gluing the suffix onto the notice line
-    // lost both — the notice stopped being recognised (it read `⚠ … (cwd …)`) and a
-    // directory carrying `(` / `)` broke the suffix parse.
-    const suffix = cwd === undefined ? '' : ` (cwd ${cwd})`;
-    const notice = capped.truncated ? `\n${APPROVAL_TRUNCATED_NOTICE}` : '';
-    return `command: ${capped.text}${suffix}${notice}`;
+    return {
+      kind: 'shell_command',
+      command: capped.text,
+      ...(cwd === undefined ? {} : { cwd }),
+      truncated: capped.truncated,
+    };
   }
   const capped = capApprovalPayload(action.path);
-  const path = capped.truncated ? `${capped.text}\n${APPROVAL_TRUNCATED_NOTICE}` : capped.text;
-  return `${String(action.op ?? 'access')}: ${path}`;
+  return {
+    kind: 'external_file_op',
+    fileOp: String(action.op ?? 'access'),
+    path: capped.text,
+    truncated: capped.truncated,
+  };
+}
+
+/**
+ * The approval request's `reason`: the safety verdict, a one-line human description of the
+ * action for logs (`approval/asked.reason`) and older readers, then the structured action as
+ * one JSON line behind {@link FLARE_APPROVAL_ACTION_MARKER}.
+ *
+ * The human line is clipped by {@link describeAction}; the exact bytes travel in the JSON,
+ * so the reason stays bounded while the modal still shows the whole command.
+ */
+function approvalReason(verdictReason, action, structured) {
+  return `${verdictReason} · ${describeAction(action)}\n${FLARE_APPROVAL_ACTION_MARKER}${JSON.stringify(structured)}`;
 }
 
 /**
@@ -358,6 +378,11 @@ export function createWorkerAuthorizer({
       if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
       let outcome;
       try {
+        // The screened action as structured fields: attached to the request itself (for a
+        // host that forwards it) and, because only `reason` is guaranteed to cross the
+        // `dsh`→bridge→TUI boundary, also as the JSON line inside the reason. The verdict
+        // prefix is the modal's subtitle; the human line after ` · ` is for logs.
+        const structured = describeApprovalAction(action);
         outcome = await approval.request({
           agent,
           toolName: action.kind === 'shell_command' ? 'flare_shell' : 'flare_file_op',
@@ -365,11 +390,8 @@ export function createWorkerAuthorizer({
           // Aborting withdraws a pending question; without this an Esc during the
           // modal (or a `/btw` cancel) leaves the worker blocked until it is answered.
           ...(signal === undefined ? {} : { signal }),
-          // The verdict is the modal's subtitle; the payload after ` · ` is the EXACT action,
-          // split into preview rows by the TUI's Flare profile — the complete command (never
-          // clipped at 180 characters, `\r`/`\n` intact) so the `v` inspect view shows what
-          // the worker is actually asking to run and a raw `\r` is rendered visibly.
-          reason: `${verdict.reason} · ${describeActionDetail(action)}`,
+          action: structured,
+          reason: approvalReason(verdict.reason, action, structured),
         });
       } catch (error) {
         return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval error: ${error?.message ?? String(error)}) — ${describeAction(action)}` };

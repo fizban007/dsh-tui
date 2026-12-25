@@ -8,7 +8,7 @@
  */
 import { markdownFence } from '../../core/export.js'
 import type { Item, SessionState } from '../../core/session.js'
-import { APPROVAL_TRUNCATED_WARNING_TEXT } from '../../ui/chrome.js'
+import { APPROVAL_TRUNCATED_WARNING_TEXT, approvalWarningRow, escapePreviewControls } from '../../ui/chrome.js'
 import { duration, type Span } from '../../ui/text.js'
 import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
 import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
@@ -40,106 +40,242 @@ function flareApprovalTitle(toolName: string): string | undefined {
 }
 
 /**
- * Split a Flare approval's reason into the safety verdict (the modal's subtitle) and a
- * prominent preview of the action itself.
- *
- * `plugins/flare/src/safety.js` sends `${verdict} · ${describeActionDetail(action)}`, where
- * the action reads `command: <raw cmd> (cwd <dir>)` for a shell command or `<op>: <raw path>`
- * for a file operation, with `\n⚠ command truncated …` appended after the `(cwd …)` suffix
- * once the payload hit its cap. The separator is searched for at a point where what follows looks
- * like one of those, so a ` · ` inside the command itself never splits in the wrong place.
- * Anything that does not match leaves the reason as the subtitle alone.
- *
- * The action payload is passed through byte for byte: no clipping (a 200-character command
- * still shows its `… | sh` tail in the `v` inspect view), no whitespace collapsing and no
- * newline folding. Only the *rows* are structured — a multi-line command becomes one preview
- * row per line, so a `#` comment on line 1 can never make line 2 look commented out, and the
- * modal's row cap (with its `…` truncation marker) plus `v` are what handle long commands.
- * Control characters are escaped centrally in `chrome.ts`'s `normalizeApprovalPreview`, so a
- * raw `\r` here renders as `␍` and raises the warning row.
+ * Marker line `plugins/flare/src/safety.js` appends to an approval's reason to carry the
+ * screened action as JSON. The plugin ships standalone and cannot import from `src/`, so the
+ * literal is kept identical by hand in both places.
  */
-function flareApprovalPreview(
-  toolName: string,
-  reason: string | undefined,
-): { subtitle?: string; preview?: Span[][] } {
-  if (typeof reason !== 'string' || reason.length === 0) return {}
-  const separator = ' · '
-  let at = -1
-  for (let index = reason.indexOf(separator); index >= 0; index = reason.indexOf(separator, index + 1)) {
-    const following = reason.slice(index + separator.length).replace(/^[ \t]+/, '')
-    if (/^command:/.test(following) || /^[A-Za-z][\w-]*:\s/.test(following)) { at = index; break }
+const FLARE_APPROVAL_ACTION_MARKER = '⚑flare-action:v1 '
+
+/** The screened action as the Flare plugin serialises it. */
+interface FlareApprovalAction {
+  kind?: 'shell_command' | 'external_file_op'
+  /** Shell command text, verbatim (capped by the plugin), `\r`/`\n` intact. */
+  command?: string
+  /** Working directory the command runs in. */
+  cwd?: string
+  /** File operation (`read` / `write` / …). */
+  fileOp?: string
+  /** File target, verbatim (capped by the plugin). */
+  path?: string
+  /** True when the plugin's display cap cut the payload. */
+  truncated?: boolean
+}
+
+/** Read the structured action fields out of an untrusted object; undefined when it is not one. */
+function sanitizeFlareAction(value: unknown): FlareApprovalAction | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const kind = record.kind === 'shell_command' || record.kind === 'external_file_op' ? record.kind : undefined
+  if (kind === undefined) return undefined
+  const action: FlareApprovalAction = { kind, truncated: record.truncated === true }
+  if (typeof record.command === 'string') action.command = record.command
+  if (typeof record.cwd === 'string') action.cwd = record.cwd
+  if (typeof record.fileOp === 'string') action.fileOp = record.fileOp
+  if (typeof record.path === 'string') action.path = record.path
+  return action
+}
+
+function parseApprovalJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return undefined
   }
-  if (at <= 0) return {}
-  // The verdict is a one-line subtitle: newlines and blank runs collapse to single spaces.
-  const verdict = reason.slice(0, at).trim().replace(/\s+/g, ' ')
-  // Strip the separator's own padding only: the action payload keeps every byte after it.
-  const action = reason.slice(at + separator.length).replace(/^[ \t]+/, '')
-  if (verdict.length === 0 || action.length === 0) return {}
-  if (toolName === 'flare_shell') {
-    const shell = /^command: ?([\s\S]*)$/.exec(action)
-    if (shell === null) return {}
-    let body = shell[1] ?? ''
-    // `safety.js` stamps a capped payload with its truncation notice on its own line AFTER
-    // the `(cwd …)` suffix. Peel that line off first so the suffix stays last and the notice
-    // becomes a row the modal recognises and hoists to the top as the truncation warning.
-    let truncated = false
-    if (body.endsWith(`\n${APPROVAL_TRUNCATED_WARNING_TEXT}`)) {
-      truncated = true
-      body = body.slice(0, body.length - APPROVAL_TRUNCATED_WARNING_TEXT.length - 1)
+}
+
+/**
+ * The structured action for an approval, plus the reason without its JSON line.
+ *
+ * The request's own `action` field wins when the host forwarded it; otherwise the JSON line
+ * the producer appended to the reason is parsed. Matching the marker (and `JSON.parse`, never
+ * the prose) is what keeps a `cwd` containing ` (cwd /etc) ` or a newline intact, and what
+ * makes `truncated` an explicit flag instead of a text a command could imitate. A reason with
+ * neither is a legacy payload, whose `command: … (cwd …)` text is parsed below.
+ */
+function readFlareAction(reason: string, forwarded: unknown): { action?: FlareApprovalAction; human: string } {
+  const marker = `\n${FLARE_APPROVAL_ACTION_MARKER}`
+  const at = reason.lastIndexOf(marker)
+  const embedded = at < 0 ? undefined : sanitizeFlareAction(parseApprovalJson(reason.slice(at + marker.length)))
+  const action = sanitizeFlareAction(forwarded) ?? embedded
+  const human = at < 0 ? reason : reason.slice(0, at)
+  return { ...(action === undefined ? {} : { action }), human }
+}
+
+/** One `cwd` label as a single preview row: control characters become visible glyphs. */
+function escapeCwdLabel(cwd: string): { text: string; hasControl: boolean } {
+  let control = false
+  // `escapePreviewControls` lets `\r`, `\n` and `\t` through (a command's own line structure),
+  // but a directory is one row: turning them into control pictures keeps the label on one
+  // line and still raises the control-character warning.
+  const singleLine = cwd.replace(/[\r\n\t]/g, (char) => {
+    control = true
+    return String.fromCodePoint(0x2400 + char.charCodeAt(0))
+  })
+  const escaped = escapePreviewControls(singleLine)
+  return { text: escaped.text, hasControl: control || escaped.hasControl }
+}
+
+/** The logical lines of a payload: pure space/tab lines carry nothing and hide the tail. */
+function payloadLines(text: string): string[] {
+  return text.split('\n').filter(line => !/^[ \t]*$/.test(line))
+}
+
+/**
+ * Preview rows for a structured action: the `cwd` row first (the modal's row cap keeps the
+ * first rows, so a 5,000-line command cannot push the directory out), then one row per
+ * payload line, then the producer-marked warning rows the modal hoists.
+ */
+function structuredApprovalRows(toolName: string, action: FlareApprovalAction): Span[][] | undefined {
+  const rows: Span[][] = []
+  let hasControl = false
+  if (action.kind === 'shell_command') {
+    if (toolName !== 'flare_shell') return undefined
+    if (action.cwd !== undefined && action.cwd.length > 0) {
+      const label = escapeCwdLabel(action.cwd)
+      hasControl = label.hasControl
+      rows.push([{ text: `cwd ${label.text}`, dim: true }])
     }
-    let cwd: string | undefined
-    // A literal space separates the command from `(cwd <dir>)`: matching `\s+` would eat a
-    // trailing `\r`/`\n` of the command itself, which is exactly what must stay visible.
-    // The prefix is greedy so the LAST ` (cwd ` splits (the suffix `safety.js` appends, not a
-    // `(cwd …)` inside the command), and the value is greedy so a directory carrying `(` or
-    // `)` (`a(b)`, `x)`) round-trips instead of failing the parse and leaking the suffix into
-    // the command rows.
-    const withCwd = /^(.*) +\(cwd[ \t]+(.+)\)$/s.exec(body)
-    if (withCwd !== null) {
-      body = withCwd[1] ?? ''
-      cwd = withCwd[2]?.trim()
-    }
-    // One row per line. Pure space/tab lines are dropped (the renderer would drop them and
-    // they hide the tail); a line carrying a control character is kept even if "blank".
-    const lines = body.split('\n').filter(line => !/^[ \t]*$/.test(line))
-    if (lines.length === 0) return {}
-    const preview: Span[][] = []
-    // The `cwd` row leads the payload: the modal's row cap keeps the FIRST rows, so a
-    // 5,000-line command would otherwise push the directory out of the preview entirely
-    // (safety.js appends it after the command, so it is the first row to be dropped).
-    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${cwd}`, dim: true }])
+    const lines = payloadLines(action.command ?? '')
+    if (lines.length === 0) return undefined
     lines.forEach((line, index) => {
-      preview.push(
+      rows.push(
         index === 0
           ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
           : [{ text: '  ', dim: true }, { text: line, color: 'code' }],
       )
     })
-    // The notice is a row of its own so `chrome.ts` hoists it to a top-level warning row
-    // instead of letting it read as one more line of the command.
-    if (truncated) {
-      preview.push([{ text: '  ', dim: true }, { text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'code' }])
+  } else {
+    if (toolName !== 'flare_file_op') return undefined
+    const lines = payloadLines(action.path ?? '')
+    if (lines.length === 0) return undefined
+    const op = action.fileOp ?? 'access'
+    lines.forEach((line, index) => {
+      rows.push(
+        index === 0
+          ? [{ text: `${op}: `, color: 'warn', bold: true }, { text: line, color: 'code' }]
+          : [{ text: '  ', dim: true }, { text: line, color: 'code' }],
+      )
+    })
+  }
+  // The warning rows are producer-marked (`approvalWarningRow`), so the modal hoists them
+  // above the payload by the mark alone: a command line that itself reads
+  // `⚠ command truncated …` stays an ordinary row.
+  if (action.truncated === true) rows.push(approvalWarningRow('truncated'))
+  if (hasControl) rows.push(approvalWarningRow('control'))
+  return rows
+}
+
+/**
+ * Preview rows for a legacy payload — a reason written before the structured fields existed,
+ * whose action reads `command: <raw cmd> (cwd <dir>)` or `<op>: <raw path>`, with
+ * `\n⚠ command truncated …` appended once the plugin's cap cut it.
+ */
+function legacyApprovalRows(toolName: string, detail: string): Span[][] | undefined {
+  const notice = APPROVAL_TRUNCATED_WARNING_TEXT
+  if (toolName === 'flare_shell') {
+    const shell = /^command: ?([\s\S]*)$/.exec(detail)
+    if (shell === null) return undefined
+    let body = shell[1] ?? ''
+    let truncated = false
+    if (body.endsWith(`\n${notice}`)) {
+      truncated = true
+      body = body.slice(0, body.length - notice.length - 1)
     }
-    return { subtitle: verdict, preview }
+    let cwd: string | undefined
+    // A literal space separates the command from `(cwd <dir>)`: matching `\s+` would eat a
+    // trailing `\r`/`\n` of the command itself. The value is greedy so a directory carrying
+    // `(` or `)` (`a(b)`, `x)`) round-trips; a directory that itself reads ` (cwd …) ` is
+    // exactly what the structured fields exist for.
+    const withCwd = /^(.*) +\(cwd[ \t]+(.+)\)$/s.exec(body)
+    if (withCwd !== null) {
+      body = withCwd[1] ?? ''
+      cwd = withCwd[2]?.trim()
+    }
+    const lines = payloadLines(body)
+    if (lines.length === 0) return undefined
+    const rows: Span[][] = []
+    let hasControl = false
+    if (cwd !== undefined && cwd.length > 0) {
+      const label = escapeCwdLabel(cwd)
+      hasControl = label.hasControl
+      rows.push([{ text: `cwd ${label.text}`, dim: true }])
+    }
+    lines.forEach((line, index) => {
+      rows.push(
+        index === 0
+          ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
+          : [{ text: '  ', dim: true }, { text: line, color: 'code' }],
+      )
+    })
+    if (truncated) rows.push(approvalWarningRow('truncated'))
+    if (hasControl) rows.push(approvalWarningRow('control'))
+    return rows
   }
-  const file = /^([A-Za-z][\w-]*):[ \t]*([\s\S]*)$/.exec(action)
-  if (file === null) return {}
+  const file = /^([A-Za-z][\w-]*):[ \t]*([\s\S]*)$/.exec(detail)
+  if (file === null) return undefined
   const op = file[1] ?? 'access'
-  const path = file[2] ?? ''
-  if (path.trim().length === 0) return {}
-  // One row per line, exactly like a shell command: a capped payload carries the
-  // `⚠ command truncated …` notice on its own line, and a dedicated row is what lets the
-  // modal hoist it to the top as the truncation warning instead of burying it in the path.
-  const pathLines = path.split('\n').filter(line => !/^[ \t]*$/.test(line))
-  if (pathLines.length === 0) return {}
-  return {
-    subtitle: verdict,
-    preview: pathLines.map((line, index) => (
-      index === 0
-        ? [{ text: `${op}: `, color: 'warn', bold: true }, { text: line, color: 'code' }]
-        : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
-    )),
+  let path = file[2] ?? ''
+  if (path.trim().length === 0) return undefined
+  let truncated = false
+  if (path.endsWith(`\n${notice}`)) {
+    truncated = true
+    path = path.slice(0, path.length - notice.length - 1)
   }
+  const lines = payloadLines(path)
+  if (lines.length === 0) return undefined
+  const rows: Span[][] = lines.map((line, index) => (
+    index === 0
+      ? [{ text: `${op}: `, color: 'warn', bold: true }, { text: line, color: 'code' }]
+      : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
+  ))
+  if (truncated) rows.push(approvalWarningRow('truncated'))
+  return rows
+}
+
+/**
+ * Split a Flare approval into the safety verdict (the modal's subtitle) and a prominent
+ * preview of the action itself.
+ *
+ * `plugins/flare/src/safety.js` sends `${verdict} · ${describeAction(action)}` followed by a
+ * JSON line behind {@link FLARE_APPROVAL_ACTION_MARKER} carrying the structured action
+ * (`command`/`cwd` or `fileOp`/`path`, plus `truncated`), and also attaches the same object as
+ * the request's `action` field. The preview is built from those fields — never by parsing a
+ * `(cwd …)` suffix out of the prose — with the legacy text form as the fallback for a reason
+ * written before they existed. The ` · ` separator is searched for at a point where what
+ * follows looks like an action, so a ` · ` inside the verdict never splits in the wrong place;
+ * anything that does not match leaves the reason as the subtitle alone.
+ *
+ * The payload is passed through byte for byte: no clipping (a 200-character command still
+ * shows its `… | sh` tail in the `v` inspect view), no whitespace collapsing and no newline
+ * folding. Only the *rows* are structured — a multi-line command becomes one preview row per
+ * line, so a `#` comment on line 1 can never make line 2 look commented out, and the modal's
+ * row cap (with its `…` truncation marker) plus `v` handle long commands. Control characters
+ * are escaped centrally in `chrome.ts`'s `normalizeApprovalPreview`; the `cwd` label is
+ * escaped here because it is a single row of its own.
+ */
+function flareApprovalPreview(
+  toolName: string,
+  reason: string | undefined,
+  forwardedAction?: unknown,
+): { subtitle?: string; preview?: Span[][] } {
+  if (typeof reason !== 'string' || reason.length === 0) return {}
+  const { action, human } = readFlareAction(reason, forwardedAction)
+  const separator = ' · '
+  let at = -1
+  for (let index = human.indexOf(separator); index >= 0; index = human.indexOf(separator, index + 1)) {
+    const following = human.slice(index + separator.length).replace(/^[ \t]+/, '')
+    if (/^command:/.test(following) || /^[A-Za-z][\w-]*:\s/.test(following)) { at = index; break }
+  }
+  if (at <= 0) return {}
+  // The verdict is a one-line subtitle: newlines and blank runs collapse to single spaces.
+  const verdict = human.slice(0, at).trim().replace(/\s+/g, ' ')
+  // Strip the separator's own padding only: the action payload keeps every byte after it.
+  const detail = human.slice(at + separator.length).replace(/^[ \t]+/, '')
+  if (verdict.length === 0 || detail.length === 0) return {}
+  const preview = action === undefined
+    ? legacyApprovalRows(toolName, detail)
+    : structuredApprovalRows(toolName, action)
+  return preview === undefined ? {} : { subtitle: verdict, preview }
 }
 
 /** One inline Markdown code span, safe against backticks inside the value. */
@@ -266,7 +402,7 @@ export const flareProfile: ProfileExtension = {
     customizeApproval(approval, state): ApprovalCustomization | undefined {
       const title = flareApprovalTitle(approval.toolName)
       if (title === undefined) return undefined
-      const split = flareApprovalPreview(approval.toolName, approval.reason)
+      const split = flareApprovalPreview(approval.toolName, approval.reason, approval.action)
       return {
         title,
         ...(split.subtitle === undefined ? {} : { subtitle: split.subtitle }),

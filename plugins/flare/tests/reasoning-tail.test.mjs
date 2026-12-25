@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   WORKER_REASONING_FLUSH_INTERVAL_MS,
   WORKER_REASONING_TAIL_CHARS,
+  appendTailWindow,
   runWorker,
   tailChars,
 } from '../src/worker.js';
@@ -471,4 +472,105 @@ test('a worker that never reasons emits no thinking events at all', async () => 
   const settled = progress.length;
   await sleep(WORKER_REASONING_FLUSH_INTERVAL_MS * 2);
   assert.equal(progress.length, settled);
+});
+
+test('the reasoning tail buffer is trimmed on append, so its work stays bounded (L10)', () => {
+  // Contract: an append returns the trailing window of the concatenation, for any chunk
+  // size and any chunk shape (ascii, astral pairs, mixed).
+  const cases = [
+    ['', 'hello'],
+    ['abc', 'def'],
+    ['a'.repeat(400), 'b'.repeat(400)],
+    ['😀'.repeat(200), 'x'.repeat(400)],
+    ['x'.repeat(300), '😀'.repeat(300)],
+    ['x'.repeat(100), '😀'.repeat(600)],
+    ['prefix', 'tail'.repeat(500)],
+    // An oversized single chunk (2 MiB) fills the window on its own.
+    ['x'.repeat(WORKER_REASONING_TAIL_CHARS), 'r'.repeat(2 * 1024 * 1024)],
+  ];
+  for (const [window, chunk] of cases) {
+    const appended = appendTailWindow(window, chunk);
+    assert.equal(appended, tailChars(window + chunk, WORKER_REASONING_TAIL_CHARS), JSON.stringify([window.length, chunk.length]));
+    assert.ok([...appended].length <= WORKER_REASONING_TAIL_CHARS);
+    assert.equal(hasLoneSurrogate(appended), false);
+  }
+  // A non-string chunk and a degenerate cap behave the way `tailChars` does.
+  assert.equal(appendTailWindow('keep', undefined), 'keep');
+  assert.equal(appendTailWindow('keep', ''), 'keep');
+  assert.equal(appendTailWindow('abcdef', 'ghijk', 3), 'ijk');
+  assert.equal(appendTailWindow(undefined, 'abcdef', 2), 'ef');
+
+  // Bounded work: the buffer never grows past the window no matter how long the stream
+  // runs, so a very long run of appends costs a bounded scan each time.
+  let window = '';
+  const started = performance.now();
+  for (let index = 0; index < 200_000; index += 1) window = appendTailWindow(window, `chunk ${index} `);
+  const elapsed = performance.now() - started;
+  assert.ok([...window].length <= WORKER_REASONING_TAIL_CHARS, 'the buffer stays bounded across appends');
+  assert.ok(window.length <= 2 * WORKER_REASONING_TAIL_CHARS, 'the buffer is bounded in UTF-16 units too, not just code points');
+  assert.ok(window.endsWith('chunk 199999 '), 'the window keeps the newest reasoning');
+  assert.equal(hasLoneSurrogate(window), false);
+  assert.ok(elapsed < 5_000, `200k appends took ${elapsed.toFixed(1)}ms`);
+
+  // Trimming a multi-megabyte string is a scan of the window, not of the string: the
+  // whole-string `Array.from` this replaced (and the per-snapshot re-scan it implied) were
+  // proportional to everything reasoned so far.
+  const huge = `${'a'.repeat(8 * 1024 * 1024)}tail!`;
+  const trimStarted = performance.now();
+  const trimmed = tailChars(huge, WORKER_REASONING_TAIL_CHARS);
+  const trimElapsed = performance.now() - trimStarted;
+  assert.equal([...trimmed].length, WORKER_REASONING_TAIL_CHARS);
+  assert.ok(trimmed.endsWith('tail!'));
+  assert.ok(trimElapsed < 500, `tailChars on 8 MiB took ${trimElapsed.toFixed(1)}ms`);
+});
+
+test('a long reasoning stream keeps every snapshot inside the window and settles promptly (L10)', async () => {
+  const repo = await makeRepo();
+  // Distinct tokens so the loop guard's repetition scan stays quiet, with astral pairs mixed
+  // in so the sliding window has to cut on whole code points. Pacing the chunks lets the
+  // throttled snapshots fire while the stream runs, so the window is observed sliding.
+  const chunks = Array.from({ length: 40 }, (_value, index) => (
+    `${Array.from({ length: 90 }, (_word, word) => `w${index}p${word} `).join('')}😀${index % 7}`
+  ));
+  const full = chunks.join('');
+  const snapshots = [];
+  const client = {
+    async *sessionTurn() {
+      for (const text of chunks) {
+        yield { reasoning_delta: { text } };
+        await sleep(6);
+      }
+      yield finishDelta('done');
+      yield completedEvent('worker-large');
+    },
+    async deleteContinuation() {},
+  };
+  const startedAt = Date.now();
+  try {
+    await runWorker({
+      service: serviceFor(client),
+      kind: 'scout',
+      assignment: 'inspect the repository',
+      allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-scout',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+      // Only the thinking channel is retained: the coalesced `reasoning` deltas are
+      // thousands of events and say nothing about the tail buffer.
+      onProgress: (event) => {
+        if (event.phase === 'thinking' && event.thinking === true) snapshots.push(event.reasoningTail);
+      },
+    });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+  const elapsed = Date.now() - startedAt;
+  assert.ok([...full].length > WORKER_REASONING_TAIL_CHARS * 20, 'the stream slides the window many times over');
+  assert.ok(snapshots.length >= 2, `expected several snapshots, got ${snapshots.length}`);
+  for (const tail of snapshots) {
+    assert.ok([...tail].length <= WORKER_REASONING_TAIL_CHARS, 'every snapshot is inside the 512-code-point window');
+    assert.equal(hasLoneSurrogate(tail), false, 'no snapshot splits a surrogate pair');
+  }
+  assert.equal(snapshots[snapshots.length - 1], tailChars(full, WORKER_REASONING_TAIL_CHARS), 'the last snapshot is the stream tail');
+  assert.ok(elapsed < 10_000, `a long reasoning stream took ${elapsed}ms`);
 });

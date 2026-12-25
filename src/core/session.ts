@@ -102,6 +102,12 @@ export interface PendingApproval {
   callId?: string
   toolName: string
   reason?: string
+  /**
+   * Structured action metadata the producer attached to the request, when the host forwarded
+   * it (profile-defined shape). `reason` stays the human-readable text; a profile that needs
+   * exact fields (a command, its working directory, whether it was capped) reads them here.
+   */
+  action?: Record<string, unknown>
   resolve: (result: { outcome: ApprovalOutcome }) => void
 }
 

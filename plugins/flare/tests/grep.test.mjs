@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { GREP_MAX_FILE_BYTES, GREP_SEARCH_TIMEOUT_MS, grepWorkerStats } from '../src/workspaces.js';
 import { makeWorkspace } from './support/workspaces.mjs';
 
 /**
@@ -586,6 +587,333 @@ test('an upper .gitignore negation un-ignores a file the repository ignores (RT-
     assert.equal(await fs.readFile(path.join(repo, '.gitignore'), 'utf8'), '*.log\n');
   } finally {
     await workspace.dispose();
+    await cleanup();
+  }
+});
+
+test('globs keep their `**`, `?`, class, brace and negation semantics (M2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, {
+      'src/a.ts': 'needle in a\n',
+      'src/nested/b.ts': 'needle in b\n',
+      'lib/c.ts': 'needle in c\n',
+      'src/d.md': 'needle in d\n',
+      'src/x1.ts': 'needle in x1\n',
+      'src/xy.ts': 'needle in xy\n',
+    });
+    const found = async (glob) => {
+      const result = await grepIn(repo, { pattern: 'needle', glob });
+      assert.equal(result.isError, false, JSON.stringify(glob));
+      if (result.content === 'no matches') return [];
+      return result.content.split('\n').map(line => line.split(':')[0]).sort();
+    };
+
+    // `**/` crosses directories, `*` inside a path segment does not.
+    assert.deepEqual(await found(['**/*.ts']), ['lib/c.ts', 'src/a.ts', 'src/nested/b.ts', 'src/x1.ts', 'src/xy.ts']);
+    assert.deepEqual(await found(['src/*.ts']), ['src/a.ts', 'src/x1.ts', 'src/xy.ts']);
+    assert.deepEqual(await found(['src/**/*.ts']), ['src/a.ts', 'src/nested/b.ts', 'src/x1.ts', 'src/xy.ts']);
+    // `?` is exactly one non-`/` character; `[...]` classes take ranges and `!` negation.
+    assert.deepEqual(await found(['src/?.ts']), ['src/a.ts']);
+    assert.deepEqual(await found(['src/x[0-9].ts']), ['src/x1.ts']);
+    assert.deepEqual(await found(['src/x[!0-9].ts']), ['src/xy.ts']);
+    // `{a,b}` alternation, ANDed with the include/exclude rules around it.
+    assert.deepEqual(await found(['{lib,src}/*.ts']), ['lib/c.ts', 'src/a.ts', 'src/x1.ts', 'src/xy.ts']);
+    assert.deepEqual(await found(['**/*', '!**/*.md']), ['lib/c.ts', 'src/a.ts', 'src/nested/b.ts', 'src/x1.ts', 'src/xy.ts']);
+    // A literal-only pattern is matched as written, not as a prefix.
+    assert.deepEqual(await found(['src/a.ts']), ['src/a.ts']);
+    assert.deepEqual(await found(['src/a.t']), []);
+    // Malformed patterns are still refused as invalid globs.
+    const bad = await grepIn(repo, { pattern: 'needle', glob: ['{src,lib'] });
+    assert.equal(bad.isError, true);
+    assert.match(bad.content, /^Error: grep: invalid glob \{src,lib/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a pathological glob and ignore rule answer in milliseconds, not by backtracking (M2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    // The classic backtracking trap: ten `*a` runs against forty `a` characters. A regex
+    // translator re-scanned that exponentially (~19 s); the NFA matcher answers at once.
+    const name = 'a'.repeat(40);
+    await writeFiles(repo, { [name]: 'needle here\n' });
+    const nonMatching = '*a*a*a*a*a*a*a*a*a*a*b';
+    const matching = '*a*a*a*a*a*a*a*a*a*a*a';
+    // Warm-up: workspace setup and the batched `git check-ignore` are part of every call.
+    assert.equal((await grepIn(repo, { pattern: 'needle' })).content, `${name}:1:needle here`);
+
+    /** The fastest of two runs, so one slow straggler in a loaded sandbox cannot fail it. */
+    const fastest = async (run) => {
+      let best = Number.POSITIVE_INFINITY;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const started = performance.now();
+        const result = await run();
+        best = Math.min(best, performance.now() - started);
+        assert.equal(result.isError, false);
+      }
+      return best;
+    };
+
+    // Each `grepIn` call now also spawns and terminates its own regex worker thread (M3, ~10–30
+    // ms of thread startup), so the budget is milliseconds-with-a-thread rather than the ~19 s
+    // a backtracking matcher needed — a margin of several hundred times either way.
+    const MILLISECOND_BUDGET_MS = 250;
+
+    // As a `glob` argument: no match (the pattern ends in `b`), in milliseconds.
+    const globResult = await grepIn(repo, { pattern: 'needle', glob: [nonMatching] });
+    assert.equal(globResult.content, 'no matches');
+    const globMs = await fastest(() => grepIn(repo, { pattern: 'needle', glob: [nonMatching] }));
+    assert.ok(globMs < MILLISECOND_BUDGET_MS, `pathological glob took ${globMs.toFixed(1)} ms`);
+
+    // As an `.ignore` rule the same backtracking shape is evaluated against the 40-`a` name
+    // on every walk, and still answers in milliseconds without hiding the file.
+    await writeFiles(repo, { '.ignore': `${nonMatching}\n` });
+    const ignoreResult = await grepIn(repo, { pattern: 'needle' });
+    assert.equal(ignoreResult.content, `${name}:1:needle here`, 'a non-matching rule leaves the file visible');
+    const ignoreMs = await fastest(() => grepIn(repo, { pattern: 'needle' }));
+    assert.ok(ignoreMs < MILLISECOND_BUDGET_MS, `pathological .ignore rule took ${ignoreMs.toFixed(1)} ms`);
+
+    // A `.gitignore` rule that does match the same 40-`a` name prunes it, just as fast.
+    await writeFiles(repo, { '.gitignore': `${matching}\n`, '.ignore': '' });
+    const prunedResult = await grepIn(repo, { pattern: 'needle' });
+    assert.equal(prunedResult.content, 'no matches');
+    const pruneMs = await fastest(() => grepIn(repo, { pattern: 'needle' }));
+    assert.ok(pruneMs < MILLISECOND_BUDGET_MS, `pathological .gitignore rule took ${pruneMs.toFixed(1)} ms`);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a catastrophic pattern is matched in a worker thread, so an abort kills it at once (M3)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    // `(a+)+$` against a run of `a`s followed by `!` backtracks exponentially in V8. The
+    // control measures the same shape in-thread on a short run: the cost roughly doubles per
+    // extra `a` (measured here: 24 chars ~0.1 s, 26 ~0.45 s, 30 ~7 s), so a synchronous test
+    // of the 30-character line below would block the event loop for seconds and could not be
+    // interrupted. Matching runs in a worker thread now, so aborting ends it in milliseconds.
+    const inlineStart = performance.now();
+    assert.equal(/(a+)+$/.test(`${'a'.repeat(24)}!`), false);
+    const inlineMs = performance.now() - inlineStart;
+    assert.ok(inlineMs > 30, `the control pattern must really be expensive in-thread (${inlineMs.toFixed(1)} ms)`);
+
+    await writeFiles(repo, { 'redos.txt': `${'a'.repeat(30)}!\n`, 'ok.txt': 'needle\n' });
+    const workspace = makeWorkspace(repo);
+    const controller = new AbortController();
+    let ticks = 0;
+    // A 10 ms ticker proves the host event loop stays free while the catastrophic regex runs:
+    // an in-thread match would starve it completely until the abort's timer could not even fire.
+    const ticker = setInterval(() => { ticks += 1; }, 10);
+    try {
+      const abortTimer = setTimeout(() => controller.abort(), 150);
+      const started = performance.now();
+      const result = await workspace.grep(
+        { pattern: '(a+)+$', path: 'redos.txt' },
+        { signal: controller.signal },
+      );
+      const elapsed = performance.now() - started;
+      clearTimeout(abortTimer);
+      assert.equal(result.isError, true);
+      assert.equal(result.content, 'Error: grep search cancelled');
+      assert.equal(result.summary, '(a+)+$ (cancelled)');
+      assert.ok(elapsed < 600, `an abort must kill the regex worker at once, took ${elapsed.toFixed(1)} ms`);
+      assert.ok(ticks >= 3, `the event loop must stay responsive during the search, saw ${ticks} ticks`);
+      // The worker thread was terminated: nothing outlives the search.
+      assert.equal(grepWorkerStats().alive, 0, 'no grep worker thread survives a cancelled search');
+    } finally {
+      clearInterval(ticker);
+      await workspace.dispose();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a search past its deadline fails cleanly and terminates the worker (M3)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    assert.equal(GREP_SEARCH_TIMEOUT_MS, 15_000, 'the default per-search deadline is 15 s');
+    await writeFiles(repo, { 'redos.txt': `${'a'.repeat(30)}!\n` });
+    const workspace = makeWorkspace(repo);
+    try {
+      const before = grepWorkerStats();
+      const started = performance.now();
+      const timedOut = await workspace.grep(
+        { pattern: '(a+)+$', path: 'redos.txt' },
+        { timeoutMs: 200 },
+      );
+      const elapsed = performance.now() - started;
+      assert.equal(timedOut.isError, true);
+      assert.equal(timedOut.content, 'Error: grep: search timed out after 200 ms');
+      assert.equal(timedOut.summary, '(a+)+$ (error)');
+      assert.ok(elapsed < 900, `the deadline must fire promptly, took ${elapsed.toFixed(1)} ms`);
+      const after = grepWorkerStats();
+      assert.equal(after.alive, 0, 'no grep worker thread survives a timed-out search');
+      assert.equal(after.spawned, before.spawned + 1, 'the search spawned one worker for its one file batch');
+
+      // A second search after the terminated worker still works: nothing is left broken.
+      await writeFiles(repo, { 'ok.txt': 'needle here\n' });
+      const next = await workspace.grep({ pattern: 'needle', path: 'ok.txt' }, { timeoutMs: 5_000 });
+      assert.equal(next.isError, false);
+      assert.equal(next.content, 'ok.txt:1:needle here');
+      assert.equal(grepWorkerStats().alive, 0, 'a normal search terminates its worker too');
+    } finally {
+      await workspace.dispose();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test('an explicit non-regular path (FIFO) is refused before anything is opened (M4)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, { 'ok.txt': 'needle here\n' });
+    let madeFifo = true;
+    try {
+      execFileSync('mkfifo', [path.join(repo, 'pipe')], { stdio: 'ignore' });
+    } catch {
+      madeFifo = false;
+    }
+    // A FIFO with no writer never reaches EOF, so a search that opened it would hang for the
+    // whole deadline; the check has to happen before the read, and the call has to return at once.
+    if (madeFifo) {
+      const started = performance.now();
+      const fifo = await grepIn(repo, { pattern: 'x', path: 'pipe' });
+      const elapsed = performance.now() - started;
+      assert.equal(fifo.isError, true);
+      assert.equal(fifo.content, 'Error: grep: path pipe is not a regular file or directory');
+      assert.ok(elapsed < 100, `a FIFO refusal must be immediate, took ${elapsed.toFixed(1)} ms`);
+    }
+
+    // A walk never opens it either: an entry that is not a file or directory is skipped.
+    const walk = await grepIn(repo, { pattern: 'needle', path: '.' });
+    assert.equal(walk.isError, false);
+    assert.equal(walk.content, 'ok.txt:1:needle here');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a file past the 16 MiB cap is skipped in a walk and refused when named explicitly (L1)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    assert.equal(GREP_MAX_FILE_BYTES, 16 * 1024 * 1024);
+    // 17 MiB of matching lines: over the cap, and small enough to write quickly.
+    const line = `${'needle '.repeat(8)}\n`;
+    const big = line.repeat(Math.ceil((17 * 1024 * 1024) / line.length));
+    assert.ok(big.length > GREP_MAX_FILE_BYTES);
+    await writeFiles(repo, { 'big.txt': big, 'small.txt': 'needle small\n' });
+
+    // The walk skips the oversized file instead of failing: the small match still comes back.
+    const walk = await grepIn(repo, { pattern: 'needle', path: '.' });
+    assert.equal(walk.isError, false);
+    assert.equal(walk.content, 'small.txt:1:needle small');
+
+    // Named explicitly, it is refused with a clear error rather than read into memory.
+    const explicit = await grepIn(repo, { pattern: 'needle', path: 'big.txt' });
+    assert.equal(explicit.isError, true);
+    assert.match(
+      explicit.content,
+      /^Error: grep: big\.txt is too large to search \(\d+ bytes; max 16777216\)$/,
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a huge whitespace run does not make the trailing trim quadratic (L2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    // `/\s+$/u` retried at every offset of this line (~3.9 s per line in Node); `trimEnd()`
+    // walks from the end once, so several such lines cost nothing measurable.
+    const wide = `${' '.repeat(100_000)}x\n`;
+    await writeFiles(repo, { 'wide.txt': wide.repeat(8) });
+
+    const timings = [];
+    for (let run = 0; run < 3; run += 1) {
+      const started = performance.now();
+      const result = await grepIn(repo, { pattern: 'x', path: 'wide.txt' });
+      timings.push(performance.now() - started);
+      assert.equal(result.isError, false);
+      assert.equal(result.content.split('\n').length, 8, 'all eight wide lines match');
+    }
+    const fastest = Math.min(...timings);
+    assert.ok(
+      fastest < 50,
+      `a grep over 800,000 leading spaces took ${fastest.toFixed(1)} ms (the regex trim took ~3.9 s per line)`,
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test('an upper file or symlink over a repository directory hides everything beneath it (L3)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  const workspace = makeWorkspace(repo);
+  try {
+    await writeFiles(repo, {
+      'X/old.txt': 'needle under a lower directory\n',
+      'other/keep.txt': 'needle in other\n',
+    });
+    // Control: the repository's own directory is searchable before the overlay shadows it.
+    const before = await workspace.grep({ pattern: 'needle', path: 'X/old.txt' });
+    assert.equal(before.isError, false);
+    assert.equal(before.content, 'X/old.txt:1:needle under a lower directory');
+
+    // 1. An upper regular file named `X` shadows the repository's `X/` directory: nothing
+    //    exists beneath it, even though the lower layer still holds `X/old.txt`.
+    await fs.writeFile(path.join(workspace.upper, 'X'), 'needle in the upper file\n');
+    const byFile = await workspace.grep({ pattern: 'needle', path: 'X/old.txt' });
+    assert.equal(byFile.isError, true);
+    assert.equal(byFile.content, 'Error: grep: path X/old.txt does not exist inside the repository workspace');
+    // The upper file itself is still searchable through its own explicit path.
+    const upperFile = await workspace.grep({ pattern: 'needle', path: 'X' });
+    assert.equal(upperFile.isError, false);
+    assert.equal(upperFile.content, 'X:1:needle in the upper file');
+
+    // 2. An upper symlink named `X` is not a directory either.
+    await fs.rm(path.join(workspace.upper, 'X'));
+    await fs.symlink(path.join(repo, 'other'), path.join(workspace.upper, 'X'));
+    const byLink = await workspace.grep({ pattern: 'needle', path: 'X/old.txt' });
+    assert.equal(byLink.isError, true);
+    assert.equal(byLink.content, 'Error: grep: path X/old.txt does not exist inside the repository workspace');
+  } finally {
+    await workspace.dispose();
+    await cleanup();
+  }
+});
+
+test('an explicit symlink to a directory inside the repository is searched via its target (L4)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, {
+      'src/app.txt': 'needle in src\n',
+      'src/nested/deep.txt': 'needle deep\n',
+      'docs/readme.md': 'needle in docs\n',
+    });
+    await fs.symlink('src', path.join(repo, 'srclink'));
+
+    // The link name is a directory in neither layer; the search walks the verified target.
+    const through = await grepIn(repo, { pattern: 'needle', path: 'srclink' });
+    assert.equal(through.isError, false);
+    assert.equal(through.content, [
+      'src/app.txt:1:needle in src',
+      'src/nested/deep.txt:1:needle deep',
+    ].join('\n'));
+    assert.equal(through.summary, 'needle (2 matches in 2 file(s))');
+
+    // A root walk still never follows the link, so the tree is reported once.
+    const walk = await grepIn(repo, { pattern: 'needle', path: '.' });
+    assert.equal(walk.isError, false);
+    assert.equal(walk.content, [
+      'docs/readme.md:1:needle in docs',
+      'src/app.txt:1:needle in src',
+      'src/nested/deep.txt:1:needle deep',
+    ].join('\n'));
+  } finally {
     await cleanup();
   }
 });

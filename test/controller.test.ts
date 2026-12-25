@@ -548,6 +548,28 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().pendingApproval).toBeUndefined()
   })
 
+  it('forwards a request\'s structured action metadata and drops a malformed one (L13)', async () => {
+    const { connection, request } = fakeConnection()
+    const controller = new SessionController(connection)
+    // A producer can attach the screened action as structured fields beside the text reason;
+    // the controller hands the object through verbatim so a profile reads fields, not prose.
+    const action = { kind: 'shell_command', command: 'make install', cwd: 'a (cwd /etc) b', truncated: false }
+    const pending = request('approval/request', { toolName: 'flare_shell', reason: 'low score · command: make install', action })
+    expect(controller.getSnapshot().pendingApproval?.action).toEqual(action)
+    controller.answerApproval('allowed-once')
+    await expect(pending).resolves.toEqual({ outcome: 'allowed-once' })
+
+    // Anything that is not a plain object is ignored rather than passed as an action.
+    for (const malformed of ['text', 42, ['a'], null]) {
+      const bad = request('approval/request', { toolName: 'flare_shell', reason: 'low score', action: malformed })
+      const current = controller.getSnapshot().pendingApproval
+      expect(current?.action).toBeUndefined()
+      expect(Object.keys(current ?? {})).not.toContain('action')
+      controller.answerApproval('rejected')
+      await expect(bad).resolves.toEqual({ outcome: 'rejected' })
+    }
+  })
+
   it('queues concurrent approval requests and settles each with its own outcome', async () => {
     const { connection, request } = fakeConnection()
     const controller = new SessionController(connection)

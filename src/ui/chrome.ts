@@ -831,18 +831,42 @@ function sliceToUtf8Bytes(text: string, budget: number): string {
   return text.slice(0, end)
 }
 
-/** Whether a row is one of the canonical warning rows the modal paints above a preview. */
-function isPreviewWarningRow(row: readonly Span[]): boolean {
-  // Both warning rows start with `⚠`: a row with no `⚠` anywhere can never be one, and the
-  // common payload row is rejected without allocating the joined text at all.
-  let joined: string | undefined
+/**
+ * Which warning a row is, from the producer's `warning` mark — never from its text.
+ *
+ * A row is a warning only because the code that BUILT it said so (this module's own builders,
+ * the core tool-call preview, or a profile's `customizeApproval`). Matching the literal
+ * `⚠ command truncated …` text instead meant an untruncated command whose own last line read
+ * exactly that was hoisted out of the payload and painted as a warning it was not.
+ */
+function previewWarningKind(row: readonly Span[]): Span['warning'] | undefined {
   for (const span of row) {
-    if (!span.text.includes('⚠')) continue
-    joined ??= row.map(part => part.text).join('')
-    const trimmed = joined.trim()
-    return trimmed === CONTROL_WARNING_TEXT || trimmed === APPROVAL_TRUNCATED_WARNING_TEXT
+    if (span.warning !== undefined) return span.warning
   }
-  return false
+  return undefined
+}
+
+/**
+ * The canonical warning row for `kind`, producer-marked so the modal hoists it above the
+ * payload. A profile that builds its own approval preview returns this row from
+ * `customizeApproval` for a payload it truncated or one that carries control characters;
+ * nothing is recognised by text, so a command line that merely reads like the notice stays
+ * ordinary payload.
+ */
+export function approvalWarningRow(kind: 'truncated' | 'control'): Span[] {
+  return kind === 'truncated'
+    ? [{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true, warning: 'truncated' }]
+    : [{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true, warning: 'control' }]
+}
+
+/** The canonical truncation warning row, producer-marked so the modal hoists it. */
+function truncatedWarningRow(): Span[] {
+  return approvalWarningRow('truncated')
+}
+
+/** The canonical control-character warning row, producer-marked so the modal hoists it. */
+function controlWarningRow(): Span[] {
+  return approvalWarningRow('control')
 }
 
 /**
@@ -861,12 +885,17 @@ function capApprovalPreview(preview: readonly Span[][]): { rows: Span[][]; trunc
   let bytes = 0
   let truncated = false
   for (const row of preview) {
-    // One pass over the row's spans: the joined text is what the warning test and the byte
-    // budget both need. Rows are kept BY REFERENCE (never cloned): `normalizeCappedPreview`
-    // builds fresh spans, and nothing outside it observes the capped rows.
+    // One pass over the row's spans: the joined text is what the byte budget needs. Rows are
+    // kept BY REFERENCE (never cloned): `normalizeCappedPreview` builds fresh spans, and
+    // nothing outside it observes the capped rows.
     let text = ''
-    for (const span of row) text += span.text
-    if (text.includes('⚠') && isPreviewWarningRow(row)) {
+    let marked = false
+    for (const span of row) {
+      text += span.text
+      if (span.warning !== undefined) marked = true
+    }
+    // A producer-marked warning row is kept verbatim and costs no budget.
+    if (marked) {
       rows.push(row)
       continue
     }
@@ -1036,11 +1065,12 @@ function normalizeCappedPreview(capped: readonly Span[][], truncated: boolean): 
   let warnedControl = false
   let noticedTruncated = false
   for (const row of capped) {
-    if (isPreviewWarningRow(row)) {
-      // A warning row already present keeps ONE canonical copy at the top rather than being
-      // escaped as payload text (which would hide it among the command's own lines).
-      const trimmed = row.map(span => span.text).join('').trim()
-      if (trimmed === APPROVAL_TRUNCATED_WARNING_TEXT) noticedTruncated = true
+    const warning = previewWarningKind(row)
+    if (warning !== undefined) {
+      // A producer-marked warning row keeps ONE canonical copy at the top rather than being
+      // escaped as payload text (which would hide it among the command's own lines). Its kind
+      // comes from the mark, so a payload row that merely reads like the notice stays payload.
+      if (warning === 'truncated') noticedTruncated = true
       else warnedControl = true
       continue
     }
@@ -1057,13 +1087,11 @@ function normalizeCappedPreview(capped: readonly Span[][], truncated: boolean): 
     escapedRows.push(spans)
   }
   const leading: Span[][] = []
-  if (truncated || noticedTruncated) {
-    leading.push([{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true }])
-  }
-  // The canonical warning row is re-emitted whenever anything was escaped OR a copy was
-  // already present: the old copy is dropped from the body (so it always leads the preview)
-  // and never duplicated, which keeps re-normalising a warned payload a fixed point.
-  if (hasControl || warnedControl) leading.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
+  if (truncated || noticedTruncated) leading.push(truncatedWarningRow())
+  // The canonical warning row is re-emitted whenever anything was escaped OR a marked copy
+  // was already present: the old copy is dropped from the body (so it always leads the
+  // preview) and never duplicated, which keeps re-normalising a warned payload a fixed point.
+  if (hasControl || warnedControl) leading.push(controlWarningRow())
   if (leading.length === 0) return escapedRows
   return [...leading, ...escapedRows]
 }
@@ -1380,8 +1408,8 @@ function computeApprovalPreview(
   // row is what tells the user the command continues past what is displayed.
   const preview = (rows: Span[][], hasControl: boolean, truncated: boolean): Span[][] => {
     const leading: Span[][] = []
-    if (truncated) leading.push([{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true }])
-    if (hasControl) leading.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
+    if (truncated) leading.push(truncatedWarningRow())
+    if (hasControl) leading.push(controlWarningRow())
     return leading.length === 0 ? rows : [...leading, ...rows]
   }
   if (typeof args.command === 'string' && args.command.trim().length > 0) {
@@ -1487,6 +1515,8 @@ function approvalPreviewPayloadKey(rows: readonly Span[][]): string {
     for (const span of row) {
       text += span.text
       let code = 0
+      if (span.warning === 'truncated') code += 128
+      if (span.warning === 'control') code += 256
       if (span.bold === true) code += 1
       if (span.dim === true) code += 2
       if (span.italic === true) code += 4
@@ -1531,9 +1561,14 @@ function rememberApprovalPreviewIdentity(preview: Span[][], metaKey: string, fra
   }
 }
 
-/** Whether `source` already carries the canonical control-character warning row. */
+/** Whether `source` already carries a producer-marked control-character warning row. */
 function hasControlWarningRow(source: readonly Span[][]): boolean {
-  return source.some(row => isPreviewWarningRow(row) && row.map(span => span.text).join('').trim() === CONTROL_WARNING_TEXT)
+  return source.some(row => previewWarningKind(row) === 'control')
+}
+
+/** Whether any row of `source` is payload (a preview of warning rows alone has nothing to inspect). */
+function hasPayloadRow(source: readonly Span[][]): boolean {
+  return source.some(row => previewWarningKind(row) === undefined)
 }
 
 /**
@@ -1558,7 +1593,7 @@ function resolveApprovalPreview(picker: Picker, width: number): ApprovalPreviewF
     return {
       source: [...source],
       wrapped: previewWrappedRows(source, width),
-      hasBody: source.some(row => !isPreviewWarningRow(row)),
+      hasBody: hasPayloadRow(source),
     }
   }
   // (approvalId, width, title, subtitle): everything besides the payload that changes the
@@ -1591,12 +1626,12 @@ function resolveApprovalPreview(picker: Picker, width: number): ApprovalPreviewF
   const headerControl = escapePreviewControls(picker.title).hasControl
     || (picker.subtitle !== undefined && escapePreviewControls(picker.subtitle).hasControl)
   if (headerControl && !hasControlWarningRow(source)) {
-    source = [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...source]
+    source = [controlWarningRow(), ...source]
   }
   const frame: ApprovalPreviewFrame = {
     source,
     wrapped: previewWrappedRows(source, width),
-    hasBody: source.some(row => !isPreviewWarningRow(row)),
+    hasBody: hasPayloadRow(source),
   }
   cacheApprovalPreviewFrame(contentKey, frame)
   if (preview !== undefined) rememberApprovalPreviewIdentity(preview, metaKey, frame)
