@@ -8,15 +8,21 @@ import {
   captureBaselineCheckpoint,
   captureFailureFor,
   captureTurnCheckpoint,
+  CHECKPOINT_PIN_REF_NAMESPACE,
   CHECKPOINT_STORE_VERSION,
   checkpointMetaPath,
   checkpointMissReason,
+  checkpointPinRef,
   checkpointsDir,
   checkpointsPath,
   cleanGitEnv,
   clearPendingRewind,
+  ensureCheckpointTreeAvailable,
   loadPendingRewind,
   pendingRewindPath,
+  pinCheckpointTree,
+  unpinCheckpointTree,
+  unpinSessionCheckpointTrees,
   savePendingRewind,
   type PendingRewindRecord,
   GIT_LISTING_MAX_BYTES,
@@ -2404,5 +2410,245 @@ describe('staged pending rewind marker', () => {
     // A sidecar from a newer build reads as no marker rather than as a record to act on.
     writeFileSync(sidecarFile, `${JSON.stringify({ version: 99, pendingRewind: pending() })}\n`, 'utf8')
     expect(loadPendingRewind('bad-sidecar', sidecarEnv)).toBeUndefined()
+  })
+})
+
+describe('checkpoint tree pins survive git gc (v0.5.3 B11)', () => {
+  /** Every `refs/dsh-tui/checkpoints/...` ref in the repository: `refname objectname` lines. */
+  function pinRefs(repo: string): string[] {
+    const listed = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', CHECKPOINT_PIN_REF_NAMESPACE)
+    return listed.length === 0 ? [] : listed.split('\n')
+  }
+
+  /** Whether git still holds `tree`'s objects, asked without any neutralisation. */
+  function treeInStore(repo: string, tree: string): boolean {
+    return spawnSync('git', ['-C', repo, 'cat-file', '-e', `${tree}^{tree}`], { encoding: 'utf8' }).status === 0
+  }
+
+  /** Prune every unreachable object in `repo`, the way `git gc` eventually would. */
+  function pruneEverything(repo: string): void {
+    execFileSync('git', ['-C', repo, 'gc', '--prune=now', '--quiet'], { encoding: 'utf8' })
+  }
+
+  it('pins a stored checkpoint tree so git gc --prune=now cannot remove it', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-gc'
+    // Turn 1: uncommitted work the user would lose without the checkpoint.
+    writeFileSync(join(repo, 'a.txt'), 'uncommitted at turn 1\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    const tree1 = turn1.tree as string
+    // A second snapshot nobody saves: the control showing what gc does to an unpinned tree.
+    writeFileSync(join(repo, 'b.txt'), 'never pinned\n', 'utf8')
+    const unpinned = await snapshotWorkingTree(repo)
+    const unpinnedTree = unpinned.tree as string
+    rmSync(join(repo, 'b.txt'))
+
+    expect(saveCheckpoint({ sessionId: session, turn: 1, tree: tree1, createdAt: 1, repoRoot: turn1.repoRoot }, env).ok).toBe(true)
+    // The pin is a private ref naming the tree, outside refs/heads|tags|remotes (so a plain
+    // `git push` never moves it).
+    expect(checkpointPinRef(session, 'turn-1')).toBe(`refs/dsh-tui/checkpoints/${session}/turn-1`)
+    expect(pinRefs(repo)).toContain(`${checkpointPinRef(session, 'turn-1')} ${tree1}`)
+
+    // The user commits and prunes every unreachable object.
+    writeFileSync(join(repo, 'a.txt'), 'committed later\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'later')
+    pruneEverything(repo)
+
+    // The unpinned snapshot really was pruned by that gc …
+    expect(treeInStore(repo, unpinnedTree)).toBe(false)
+    // … while the pinned checkpoint tree survived and the rewind restores it.
+    expect(await ensureCheckpointTreeAvailable(repo, tree1)).toEqual({ ok: true, available: true })
+    const current = await snapshotWorkingTree(repo)
+    const restored = await restoreGitTree(repo, tree1, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('uncommitted at turn 1\n')
+  }, 30_000)
+
+  it('reports a pruned, unpinned tree before anything is written (control)', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-no-pin'
+    writeFileSync(join(repo, 'a.txt'), 'unpinned work\n', 'utf8')
+    const snap = await snapshotWorkingTree(repo)
+    const tree = snap.tree as string
+    // Saved without a `repoRoot` (the legacy shape): there is no work tree to pin it in.
+    expect(saveCheckpoint({ sessionId: session, turn: 1, tree, createdAt: 1 }, env).ok).toBe(true)
+    expect(pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))).toEqual([])
+
+    writeFileSync(join(repo, 'a.txt'), 'committed later\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'later')
+    pruneEverything(repo)
+
+    // The store still names the tree, but the object is gone: the availability check says
+    // so before a rewind forks the session, and the restore fails closed with the reason.
+    expect(loadCheckpoints(session, env)[0]?.tree).toBe(tree)
+    const availability = await ensureCheckpointTreeAvailable(repo, tree)
+    expect(availability.ok).toBe(false)
+    expect(availability.available).toBe(false)
+    expect(availability.error).toContain('not in this repository')
+    const restored = await restoreGitTree(repo, tree)
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toContain('not in this repository')
+  }, 30_000)
+
+  it('pins a pre-rewind undo tree and releases every pin when the store is pruned away', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-undo'
+    const other = 'sess-other'
+    // Two turns' trees: the checkpoint, and the state a rewind left behind (the undo tree).
+    writeFileSync(join(repo, 'a.txt'), 'turn one\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    writeFileSync(join(repo, 'a.txt'), 'before the rewind\n', 'utf8')
+    const undo = await snapshotWorkingTree(repo)
+    expect(saveCheckpoint({ sessionId: session, turn: 1, tree: turn1.tree, createdAt: 1, repoRoot: turn1.repoRoot }, env).ok).toBe(true)
+    expect(saveRewindState(session, 1, undo.tree as string, env, () => 1_700_000_000_000, undo.repoRoot).ok).toBe(true)
+    // Another session's pin in the same repository must survive this one's cleanup.
+    expect(saveCheckpoint({ sessionId: other, turn: 1, tree: turn1.tree, createdAt: 1, repoRoot: turn1.repoRoot }, env).ok).toBe(true)
+
+    const mine = pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))
+    expect(mine).toContain(`${checkpointPinRef(session, 'turn-1')} ${turn1.tree}`)
+    expect(mine).toContain(`${checkpointPinRef(session, 'turn-1-rewind')} ${undo.tree}`)
+
+    writeFileSync(join(repo, 'a.txt'), 'committed later\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'later')
+    pruneEverything(repo)
+    // Both the checkpoint tree and the undo tree are still there after the gc.
+    expect((await ensureCheckpointTreeAvailable(repo, turn1.tree as string)).available).toBe(true)
+    expect((await ensureCheckpointTreeAvailable(repo, undo.tree as string)).available).toBe(true)
+
+    // Pruning the session's store away releases every pin it held — and only its own.
+    expect(pruneCheckpoints(session, 0, env).ok).toBe(true)
+    expect(existsSync(checkpointsPath(session, env))).toBe(false)
+    expect(pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))).toEqual([])
+    expect(pinRefs(repo)).toContain(`${checkpointPinRef(other, 'turn-1')} ${turn1.tree}`)
+    // With no pin left, the next gc really drops the objects.
+    pruneEverything(repo)
+    expect(treeInStore(repo, undo.tree as string)).toBe(false)
+  }, 30_000)
+
+  it('pins the two trees of a staged /rewind marker and releases them when it is cleared', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-pending'
+    writeFileSync(join(repo, 'a.txt'), 'rewind target\n', 'utf8')
+    const target = await snapshotWorkingTree(repo)
+    writeFileSync(join(repo, 'a.txt'), 'recovery point\n', 'utf8')
+    const recovery = await snapshotWorkingTree(repo)
+    const record: PendingRewindRecord = {
+      fromSessionId: 'parent-sess',
+      childSessionId: session,
+      targetTurn: 1,
+      tree: target.tree as string,
+      currentTree: recovery.tree as string,
+      repoRoot: recovery.repoRoot as string,
+      createdAt: 1_700_000_000_000,
+    }
+    expect(savePendingRewind(session, record, env).ok).toBe(true)
+    const mine = pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))
+    expect(mine).toContain(`${checkpointPinRef(session, 'pending-tree')} ${target.tree}`)
+    expect(mine).toContain(`${checkpointPinRef(session, 'pending-current')} ${recovery.tree}`)
+
+    writeFileSync(join(repo, 'a.txt'), 'committed later\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'later')
+    pruneEverything(repo)
+    // A crash-recovery restore still has both trees after the gc.
+    expect((await ensureCheckpointTreeAvailable(repo, target.tree as string)).available).toBe(true)
+    expect((await ensureCheckpointTreeAvailable(repo, recovery.tree as string)).available).toBe(true)
+
+    // Clearing the marker (the rewind finished, or was abandoned) releases both pins.
+    expect(clearPendingRewind(session, env).ok).toBe(true)
+    expect(pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))).toEqual([])
+    pruneEverything(repo)
+    expect(treeInStore(repo, target.tree as string)).toBe(false)
+    expect(treeInStore(repo, recovery.tree as string)).toBe(false)
+  }, 30_000)
+
+  it('releases the pin of a turn the 50-turn cap drops', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-cap-pins'
+    writeFileSync(join(repo, 'a.txt'), 'capped tree\n', 'utf8')
+    const snap = await snapshotWorkingTree(repo)
+    const tree = snap.tree as string
+    for (let turn = 1; turn <= MAX_CHECKPOINTS_PER_SESSION; turn += 1) {
+      expect(saveCheckpoint({ sessionId: session, turn, tree, createdAt: turn, repoRoot: snap.repoRoot }, env).ok).toBe(true)
+    }
+    expect(pinRefs(repo)).toContain(`${checkpointPinRef(session, 'turn-1')} ${tree}`)
+
+    // One more captured turn pushes turn 1 out of the 50-turn window: its pin goes too.
+    expect(saveCheckpoint({
+      sessionId: session, turn: MAX_CHECKPOINTS_PER_SESSION + 1, tree, createdAt: 51, repoRoot: snap.repoRoot,
+    }, env).ok).toBe(true)
+    const mine = pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`)).map(line => line.split(' ')[0])
+    expect(mine).not.toContain(checkpointPinRef(session, 'turn-1'))
+    expect(mine).toContain(checkpointPinRef(session, `turn-${MAX_CHECKPOINTS_PER_SESSION + 1}`))
+    expect(mine).toHaveLength(MAX_CHECKPOINTS_PER_SESSION)
+  }, 60_000)
+
+  it('never runs a repository hook through git update-ref while pinning (fail closed)', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    writeFileSync(join(repo, 'a.txt'), 'hooked\n', 'utf8')
+    const snap = await snapshotWorkingTree(repo)
+    const tree = snap.tree as string
+    const markers = tempDir('dsh-tui-pin-hooks-')
+    const ran = join(markers, 'ran')
+    const hook = join(repo, '.git', 'hooks', 'reference-transaction')
+    writeFileSync(hook, `#!/bin/sh\ntouch '${ran}'\ncat >/dev/null\n`, 'utf8')
+    chmodSync(hook, 0o755)
+
+    // Control: a plain `git update-ref` in this repository does run the hook.
+    execFileSync('git', ['-C', repo, 'update-ref', 'refs/heads/pin-control', git(repo, 'rev-parse', 'HEAD')])
+    expect(existsSync(ran)).toBe(true)
+    rmSync(ran, { force: true })
+
+    // The pin is neutralised (core.hooksPath=/dev/null through GIT_CONFIG_COUNT): the hook
+    // never runs, and the ref still lands on the tree.
+    expect(pinCheckpointTree(repo, 'sess-hook', 'turn-1', tree, env)).toEqual({ ok: true })
+    expect(existsSync(ran)).toBe(false)
+    expect(git(repo, 'for-each-ref', '--format=%(objectname)', checkpointPinRef('sess-hook', 'turn-1'))).toBe(tree)
+
+    // Unpinning is neutralised the same way.
+    expect(unpinCheckpointTree(repo, 'sess-hook', 'turn-1', env)).toEqual({ ok: true })
+    expect(existsSync(ran)).toBe(false)
+    expect(pinRefs(repo).filter(line => line.includes('/checkpoints/sess-hook/'))).toEqual([])
+  }, 30_000)
+
+  it('validates the pin arguments and unpins a whole session on request', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    writeFileSync(join(repo, 'a.txt'), 'validated\n', 'utf8')
+    const snap = await snapshotWorkingTree(repo)
+    const tree = snap.tree as string
+
+    // A malformed tree id, a placeholder id whose object is absent, and an empty root or
+    // session are all refused rather than written as a ref (git refuses to point a ref at
+    // an object it does not hold).
+    expect(pinCheckpointTree(repo, 'sess-v', 'turn-1', 'not-a-tree', env).ok).toBe(false)
+    expect(pinCheckpointTree(repo, 'sess-v', 'turn-1', 'a'.repeat(40), env).ok).toBe(false)
+    expect(pinCheckpointTree('', 'sess-v', 'turn-1', tree, env).ok).toBe(false)
+    expect(pinCheckpointTree(repo, '', 'turn-1', tree, env).ok).toBe(false)
+    expect(pinRefs(repo)).toEqual([])
+
+    // Pin two keys of one session, then drop them all at once.
+    expect(pinCheckpointTree(repo, 'sess-v', 'turn-1', tree, env)).toEqual({ ok: true })
+    expect(pinCheckpointTree(repo, 'sess-v', 'turn-2', tree, env)).toEqual({ ok: true })
+    expect(pinRefs(repo).filter(line => line.includes('/checkpoints/sess-v/'))).toHaveLength(2)
+    expect(unpinSessionCheckpointTrees(repo, 'sess-v', env)).toEqual({ ok: true })
+    expect(pinRefs(repo).filter(line => line.includes('/checkpoints/sess-v/'))).toEqual([])
+
+    // Availability: a real tree is available, a malformed id is not.
+    expect(await ensureCheckpointTreeAvailable(repo, tree)).toEqual({ ok: true, available: true })
+    const bad = await ensureCheckpointTreeAvailable(repo, 'nope')
+    expect(bad.ok).toBe(false)
+    expect(bad.available).toBe(false)
+    expect(bad.error).toContain('not a git tree id')
   })
 })

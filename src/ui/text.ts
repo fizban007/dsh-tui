@@ -60,6 +60,14 @@ export interface RenderedLine {
    * joins them back into one line instead of inserting a newline mid-sentence.
    */
   softWrap?: boolean
+  /**
+   * The absolute choice this row stands for in a popup list (the `/` menu, the `@` file
+   * popup): its index into the match array the rows were drawn from. Absent on rows that
+   * are not selectable — a pagination footer (`3 of 24 · ↑↓ for more`) or a spacer — so a
+   * mouse hit-test can read which rows are choices instead of recomputing row arithmetic,
+   * which drifts whenever a block above the list changes height (the queue strip, a hint).
+   */
+  selectable?: number
 }
 
 export interface FoldOverrides {

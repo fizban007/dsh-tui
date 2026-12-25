@@ -22,6 +22,7 @@ import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
+import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
 /**
  * Logs read whole from a persistence backend without an event count (the jsonl
@@ -301,10 +302,14 @@ class BridgeServer extends BaseServer {
       throw new Error('this agent does not support model selection')
     }
     const current = typeof modelControl.current === 'function' ? modelControl.current() : undefined
-    // Neither key names a route: this is a read-back of the agent's current
-    // selection (a resumed session's agent was built elsewhere, so the caller has no
-    // way to know what it is using). Nothing is selected; the choice comes back as-is.
-    if (typeof params?.provider !== 'string' && typeof params?.model !== 'string') {
+    // A request naming neither a route nor a `reasoningEffort` is a read-back of the
+    // agent's current selection (a resumed session's agent was built elsewhere, so the
+    // caller has no way to know what it is using). Naming an effort — including an
+    // explicit `null` reset — is a mutation: `model.select` installs a complete
+    // selection, so an omitted effort clears the previous one instead of inheriting it,
+    // and the route keys carry over from the current selection (`./session-config.ts`).
+    const change = resolveSessionConfigChange(params, current)
+    if (change.kind === 'read-back') {
       const currentProvider = current?.provider
       const currentModel = current?.model
       if (typeof currentProvider !== 'string' || currentProvider.length === 0
@@ -313,29 +318,23 @@ class BridgeServer extends BaseServer {
       }
       return { selection: current }
     }
-    const provider = typeof params?.provider === 'string' ? params.provider : current?.provider
-    const model = typeof params?.model === 'string' ? params.model : current?.model
-    if (provider === undefined || model === undefined) throw new Error('session/set-config needs provider and model')
-    let reasoningEffort: string | undefined
-    if (Object.prototype.hasOwnProperty.call(params ?? {}, 'reasoningEffort')) {
-      const requested = params.reasoningEffort
-      reasoningEffort = requested === null || requested === undefined ? undefined : String(requested)
-    } else {
-      reasoningEffort = current?.reasoningEffort
-    }
+    if (change.kind === 'missing-route') throw new Error('session/set-config needs provider and model')
+    const selection = change.selection
     const llm = this.service('llm')
     if (llm !== undefined && typeof llm.resolveModelInfo === 'function') {
-      const info = await llm.resolveModelInfo(provider, model)
-      if (reasoningEffort !== undefined) {
+      const info = await llm.resolveModelInfo(selection.provider, selection.model)
+      if (selection.reasoningEffort !== undefined) {
         const efforts = info?.reasoning?.efforts
-        if (Array.isArray(efforts) && efforts.length > 0 && !efforts.some((effort: any) => effort?.id === reasoningEffort)) {
-          throw new Error(`unknown reasoning effort "${reasoningEffort}" for ${provider}/${model}`)
+        if (Array.isArray(efforts) && efforts.length > 0 && !efforts.some((effort: any) => effort?.id === selection.reasoningEffort)) {
+          throw new Error(`unknown reasoning effort "${selection.reasoningEffort}" for ${selection.provider}/${selection.model}`)
         }
       }
     }
-    modelControl.select({ provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
-    const selection = typeof modelControl.current === 'function' ? modelControl.current() : { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
-    return { selection }
+    // The complete selection: an effort the request cleared is absent here, which is
+    // what the host's model control reads as "adapter default" for the next step.
+    modelControl.select(selection)
+    const updated = typeof modelControl.current === 'function' ? modelControl.current() : selection
+    return { selection: updated }
   }
 
   private async modelCatalog(params: any): Promise<any> {

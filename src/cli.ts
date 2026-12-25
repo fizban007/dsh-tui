@@ -34,6 +34,7 @@ Options:
   --stock               use the stock sdk-jsonrpc-server instead of the dsh-tui bridge
   --json                machine-readable output
   --yes                 answer approval requests with allowed-once in raw mode
+  --allow-truncated     raw: exit 0 when the answer was truncated (length/max-tokens)
   --overlay             print the generated overlay
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
@@ -123,6 +124,7 @@ const VALUE_FLAGS = new Set([
 const BOOLEAN_FLAGS = new Set([
   '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
   '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force', '--check',
+  '--allow-truncated',
 ])
 
 /** The option table `parseArgs` parses. */
@@ -136,6 +138,7 @@ const CLI_OPTIONS = {
   stock: { type: 'boolean', default: false },
   json: { type: 'boolean', default: false },
   yes: { type: 'boolean', default: false },
+  'allow-truncated': { type: 'boolean', default: false },
   overlay: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
   version: { type: 'boolean', short: 'V', default: false },
@@ -415,6 +418,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...overrides,
       json: values.json === true,
       yes: values.yes === true,
+      allowTruncated: values['allow-truncated'] === true,
     })
   }
   if (values['continue'] === true && (resume.resumeId !== undefined || resume.resumePicker)) {

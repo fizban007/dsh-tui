@@ -4974,3 +4974,121 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     }
   }, 20_000)
 })
+
+describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
+  /** Every screen row of a fullscreen `debug` frame: blank rows kept, so index = screen row. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  function mountFullscreen(
+    controller: SessionController,
+    options: { columns?: number; rows?: number } = {},
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = options.columns ?? 100
+    stdout.rows = options.rows ?? 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      // `debug` paints every frame from the top, blank rows included, so a frame's line
+      // index IS its screen row — the coordinate an SGR mouse report carries.
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** One left click at zero-based screen cell (`column`, `row`): press, then release. */
+  async function click(stdin: PassThrough, column: number, row: number): Promise<void> {
+    stdin.write(`\x1b[<0;${column + 1};${row + 1}M`)
+    await tick()
+    stdin.write(`\x1b[<0;${column + 1};${row + 1}m`)
+    await tick()
+  }
+
+  it('clicks the command under the pointer with a parked queue, and the pagination footer dispatches nothing (S09)', async () => {
+    const { controller, notices } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, queuedPrompts: ['queued one'],
+    }))
+    const calls: string[] = []
+    const stub = controller as unknown as Record<string, unknown>
+    stub.forkSession = async () => {
+      calls.push('fork')
+      return { sessionId: 'child-fork', title: 'forked', from: 's', at: 4 }
+    }
+    stub.rewindSession = async (turnsBack: number) => {
+      calls.push(`rewind:${turnsBack}`)
+      return { sessionId: 'child-rewind', title: 'rewound', from: 's', turn: 1, turnsBack, at: 4, treeRestored: false }
+    }
+    stub.close = async () => { calls.push('quit') }
+
+    const { app, stdin, stdout } = mountFullscreen(controller)
+    await tick()
+    stdin.write('/')
+    await tick()
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    // The queue strip sits above the composer, so the menu is one row lower than it would
+    // be without it: a click on the `/fork` row used to be read as one row further down.
+    const forkRow = open.findIndex(row => row.includes(' /fork '))
+    const rewindRow = open.findIndex(row => row.includes(' /rewind '))
+    const footerRow = open.findIndex(row => row.includes(' of ') && row.includes('↑↓ for more'))
+    expect(forkRow, `menu rows: ${JSON.stringify(open)}`).toBeGreaterThan(-1)
+    expect(rewindRow).toBe(forkRow + 1)
+    expect(footerRow, 'the pagination footer must be on screen for this test').toBeGreaterThan(rewindRow)
+
+    // Clicking the row that shows `/fork` runs fork — never the neighbouring `/rewind 1`.
+    await click(stdin, 6, forkRow)
+    expect(calls).toEqual(['fork'])
+
+    // Reopen and click the pagination footer: it is chrome, not a command, so nothing runs
+    // (an arithmetic hit-test dispatched whichever hidden command followed the page).
+    stdin.write('/')
+    await tick()
+    const reopened = screenRows(stdout.frames().at(-1) ?? '')
+    const footer = reopened.findIndex(row => row.includes(' of ') && row.includes('↑↓ for more'))
+    expect(footer).toBeGreaterThan(-1)
+    await click(stdin, 6, footer)
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['fork'])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('submits the pasted text when a bracketed paste and Enter arrive in one stdin write (B04)', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountFullscreen(controller)
+    await tick()
+    stdin.write('start')
+    await tick()
+    // One write: Ink delivers the bracketed paste to `usePaste` and the CR to `useInput`
+    // in the same tick, before React re-renders — a submit that read the render's draft
+    // sent `start` and lost the paste.
+    stdin.write('\x1b[200~hello\x1b[201~\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['starthello'])
+  }, 20_000)
+
+  it('keeps both pastes when two bracketed pastes arrive in one stdin write (B04)', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountFullscreen(controller)
+    await tick()
+    stdin.write('\x1b[200~one\x1b[201~\x1b[200~two\x1b[201~')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['onetwo'])
+  }, 20_000)
+})

@@ -21,6 +21,7 @@ import {
   captureTurnCheckpoint,
   checkpointMissReason,
   clearPendingRewind,
+  ensureCheckpointTreeAvailable,
   isGitWorkTree,
   loadCheckpoints,
   loadPendingRewind,
@@ -254,8 +255,43 @@ export class SessionController {
    * `session.status`). Clearing `inFlight` on that late notification would make the TUI
    * believe the new turn is finished and let a `steer` fire a duplicate `session/query`,
    * so only the completion of the LAST outstanding query settles the turn.
+   *
+   * Where `session/query` receipts carry a `kind` (the installed SDK always does), the
+   * receipt decides what a completion is worth: see {@link pendingQueryReceipts},
+   * {@link pendingCommandCompletions} and {@link earlyCommandCompletions}.
    */
   private pendingQueryCompletions = 0
+  /**
+   * `session/query` requests whose receipt (`SessionQueryResult`) has not resolved yet.
+   *
+   * The receipt names what was sent: `{ kind: 'prompt' }` (an ordinary prompt — it has NO
+   * `session.query.completed`; the turn settles via `session.status`/`turn/end`),
+   * `{ kind: 'command', execution: { commandId } }` (a native command — its lifecycle ends
+   * with one `session.query.completed` carrying that `commandId`), or anything else (an
+   * older server, which still answers with one anonymous completion). Counting an ordinary
+   * prompt as a pending completion is what left the TUI busy forever, since nothing ever
+   * decrements it (review B01).
+   */
+  private pendingQueryReceipts = 0
+  /**
+   * Command ids of native-command queries sent here whose `session.query.completed` has not
+   * arrived yet. A completion settles the turn only when one of these (or an anonymous
+   * legacy count) was actually outstanding.
+   */
+  private pendingCommandCompletions = new Set<string>()
+  /**
+   * `session.query.completed` ids that arrived BEFORE their receipt resolved: the SDK
+   * delivers a command's lifecycle notifications ahead of the `session/query` response on
+   * the same stream, so the receipt consumes its completion from here instead of waiting
+   * for one that already came.
+   */
+  private earlyCommandCompletions: Set<string> = new Set()
+  /**
+   * Anonymous `session.query.completed` notifications that arrived while a receipt was
+   * still in flight (an older server without correlated ids): the receipt takes one of
+   * these instead of counting a completion that already came.
+   */
+  private earlyQueryCompletions = 0
   /**
    * True while the queue was parked by an interrupted or failed turn. A parked queue is
    * only released when the user re-queues, pops it back or clears it — never by a later
@@ -309,6 +345,21 @@ export class SessionController {
   private turnCountAuthoritative = true
   /** Why {@link turnCountAuthoritative} is false; undefined while the count is known. */
   private turnCountUnknownReason: string | undefined
+  /**
+   * The prompt that started each completed turn, indexed by `turn - 1` — what the rewind
+   * picker lists and refills the composer with.
+   *
+   * Recorded per TURN, not per user message: a steered follow-up inside a turn belongs to
+   * that turn and must not become the next turn's label (review B05). A turn with no user
+   * message (a native command's turn) holds `''`. Seeded from the replayed log on resume
+   * (`ReplayResult.turnPrompts`) and extended at every live `turn/end`.
+   */
+  private turnPrompts: string[] = []
+  /**
+   * The prompt that started the turn now running, recorded when it was submitted or
+   * steered and moved into {@link turnPrompts} at its `turn/end`.
+   */
+  private pendingTurnPrompt: string | undefined
   /**
    * Aborts the checkpoint captures this session started. A capture runs in the
    * background against the working tree, so closing the session or switching to
@@ -415,7 +466,7 @@ export class SessionController {
     this.switchDepth = 0
     this.switchingAway = false
     this.lastTurnOutcome = undefined
-    this.pendingQueryCompletions = 0
+    this.resetQueryCompletionTracking()
     this.queueParked = false
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
@@ -861,18 +912,28 @@ export class SessionController {
     if (this.queueParked) return
     const queued = this.state.queuedPrompts ?? []
     if (queued.length === 0) return
-    const [next, ...rest] = queued
+    const next = queued[0]
     if (next === undefined) return
-    this.lastTurnOutcome = undefined
     const targetSessionId = this.state.sessionId
-    this.set({ queuedPrompts: rest })
+    // Nothing is removed from the queue yet: a turn that starts in between (a completed
+    // turn, an idle status and a new running status can arrive in one notification chunk)
+    // makes the microtask below bail, and a head removed up front would then be lost for
+    // good (review B03). The drain removes the head only once it really submits it.
     queueMicrotask(() => {
       if (this.queueParked) return
       if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
       if (this.state.sessionId !== targetSessionId) return
+      const current = this.state.queuedPrompts ?? []
+      // The queue may have been edited (popped, cleared, re-queued) while the microtask
+      // waited: only the exact head this drain was scheduled for may be submitted now.
+      if (current[0] !== next) return
+      // A stale `completed` must never drain a second prompt onto the turn starting here.
+      this.lastTurnOutcome = undefined
+      this.set({ queuedPrompts: current.slice(1) })
       void this.submit(next)
     })
   }
+
 
   async submit(text: string, echo = true): Promise<void> {
     const clean = text.trim()
@@ -889,6 +950,10 @@ export class SessionController {
     }
     if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
     if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
+    // The prompt that starts this turn is that turn's label in the rewind picker (review
+    // B05). A native command submitted with `echo: false` appends no user message, so its
+    // turn starts with no label until a steer gives it one.
+    this.pendingTurnPrompt = echo ? clean : undefined
     // A prompt left over from an earlier turn can no longer be answered: settle it
     // so its worker fails closed instead of waiting on a modal nobody is looking at.
     this.cancelApprovals()
@@ -908,20 +973,126 @@ export class SessionController {
       this.set({ inFlight: false })
       return
     }
-    // Counted before the request goes out so a `session.query.completed` that arrives
-    // before the promise resolves still sees the right number of outstanding queries.
-    this.pendingQueryCompletions += 1
+    // The receipt is counted before the request goes out, so a `session.query.completed`
+    // that arrives before the promise resolves is still attributed to this query (review
+    // B01). What it is worth is decided by the receipt itself, in `recordQueryReceipt`.
+    const querySessionId = this.state.sessionId
+    this.pendingQueryReceipts += 1
     try {
-      await this.connection.client.request('session/query', {
-        sessionId: this.state.sessionId,
+      const receipt = await this.connection.client.request('session/query', {
+        sessionId: querySessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
+      this.recordQueryReceipt(querySessionId, receipt)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      // The query never landed: its completion will never arrive, so stop waiting for it.
-      this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
+      // The query never landed: no receipt and no completion will arrive for it.
+      if (querySessionId === this.state.sessionId) this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
       this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
       this.addNotice(`send failed: ${message}`, 'err')
+    }
+  }
+
+  /**
+   * Account for one `session/query` receipt (review B01).
+   *
+   * The installed SDK answers with `{ kind: 'prompt', messageId }` for an ordinary prompt —
+   * which has NO `session.query.completed`: its turn settles through `session.status` and
+   * `turn/end` — or `{ kind: 'command', execution: { commandId } }` for a native command,
+   * whose lifecycle ends with one `session.query.completed` naming that id. Only the
+   * command's completion is outstanding, so an ordinary prompt followed by a native command
+   * can no longer leave a dangling count that keeps `inFlight` true and blocks `/rewind`.
+   * A server that answers without a `kind` (an older bridge, or a command with no id) keeps
+   * the anonymous one-completion-per-query accounting.
+   */
+  private recordQueryReceipt(sessionId: string, receipt: unknown): void {
+    this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+    if (sessionId !== this.state.sessionId) return
+    const result = receipt !== null && typeof receipt === 'object' ? receipt as Record<string, any> : undefined
+    const kind = typeof result?.kind === 'string' ? result.kind : ''
+    if (kind === 'prompt') return
+    if (kind === 'command') {
+      const commandId = typeof result?.execution?.commandId === 'string' ? result.execution.commandId : ''
+      if (commandId.length > 0) {
+        if (this.earlyCommandCompletions.delete(commandId)) {
+          // Its completion arrived before the receipt did (the SDK sends a command's
+          // lifecycle notifications first): the command is already done.
+          this.settleQueryTurn()
+          return
+        }
+        this.pendingCommandCompletions.add(commandId)
+        return
+      }
+    }
+    // No kind (an older server), or a command without an id: one anonymous completion.
+    if (this.earlyQueryCompletions > 0) {
+      this.earlyQueryCompletions -= 1
+      this.settleQueryTurn()
+      return
+    }
+    this.pendingQueryCompletions += 1
+  }
+
+  /** Forget every outstanding `session/query` receipt and completion (session change/close). */
+  private resetQueryCompletionTracking(): void {
+    this.pendingQueryCompletions = 0
+    this.pendingQueryReceipts = 0
+    this.pendingCommandCompletions.clear()
+    this.earlyCommandCompletions.clear()
+    this.earlyQueryCompletions = 0
+  }
+
+  /** Whether any `session/query` completion is still awaited in this session. */
+  private hasOutstandingQueryCompletion(): boolean {
+    return this.pendingQueryCompletions > 0
+      || this.pendingCommandCompletions.size > 0
+      || this.pendingQueryReceipts > 0
+  }
+
+  /**
+   * A query's completion landed and nothing else is outstanding: the turn is over, so
+   * `inFlight` clears and a queued follow-up may drain.
+   */
+  private settleQueryTurn(): void {
+    if (this.hasOutstandingQueryCompletion()) return
+    this.set({ inFlight: false })
+    this.maybeDrainQueue()
+  }
+
+  /**
+   * Account for one `session.query.completed` notification.
+   *
+   * A completion correlated with a `commandId` settles only a command this controller is
+   * waiting for; one that arrives before its receipt resolved is remembered for the
+   * receipt (`earlyCommandCompletions`); one for some other command is ignored rather than
+   * counted against this turn. A completion with no `commandId` (an older server) consumes
+   * an anonymous count, or is remembered as an early one while a receipt is in flight.
+   */
+  private noteQueryCompletion(commandId: string | undefined): void {
+    if (commandId !== undefined) {
+      if (this.pendingCommandCompletions.delete(commandId)) {
+        this.settleQueryTurn()
+        return
+      }
+      if (this.pendingQueryReceipts > 0) {
+        // The receipt has not resolved yet: hand the completion to it.
+        this.earlyCommandCompletions.add(commandId)
+        if (this.earlyCommandCompletions.size > 64) {
+          const oldest = this.earlyCommandCompletions.values().next().value
+          if (typeof oldest === 'string') this.earlyCommandCompletions.delete(oldest)
+        }
+        return
+      }
+      return
+    }
+    if (this.pendingQueryCompletions > 0) {
+      this.pendingQueryCompletions -= 1
+      this.settleQueryTurn()
+      return
+    }
+    if (this.pendingQueryReceipts > 0) {
+      this.earlyQueryCompletions += 1
+      return
     }
   }
 
@@ -938,6 +1109,9 @@ export class SessionController {
       return
     }
     this.append({ id: this.nextId++, kind: 'user', text: clean })
+    // A steer belongs to the turn it steers: it only names that turn when nothing else
+    // has (a turn started by a native command), so a follow-up never renames it (review B05).
+    if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
     this.set({ hint: '' })
     // A steer can race the capture a just-ended turn left running: wait for it so the
     // steered prompt cannot mutate the tree the capture is snapshotting (review S06). The
@@ -947,18 +1121,21 @@ export class SessionController {
     if (this.closing || this.state.sessionId !== steerSessionId) return
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
-    // own `session.query.completed` will arrive. It must be counted like `submit`'s query —
-    // an uncounted completion would decrement someone else's outstanding query to zero and
-    // clear `inFlight` on a turn the queue drain just submitted.
+    // own completion (by kind, see `recordQueryReceipt`) still belongs to this turn. It has
+    // to be accounted for like `submit`'s query — an uncounted completion would settle the
+    // turn the queue drain just submitted.
     const asQuery = method === 'session/query'
-    if (asQuery) this.pendingQueryCompletions += 1
+    if (asQuery) this.pendingQueryReceipts += 1
     try {
-      await this.connection.client.request(method, {
+      const receipt = await this.connection.client.request(method, {
         sessionId: this.state.sessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
+      if (asQuery) this.recordQueryReceipt(steerSessionId, receipt)
     } catch (error) {
-      if (asQuery) this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
+      if (asQuery && steerSessionId === this.state.sessionId) {
+        this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+      }
       const message = error instanceof Error ? error.message : String(error)
       this.addNotice(`steer failed: ${message}`, 'err')
     }
@@ -1011,8 +1188,11 @@ export class SessionController {
         queuedPrompts: [],
       })
       this.lastTurnOutcome = undefined
-      this.pendingQueryCompletions = 0
+      this.resetQueryCompletionTracking()
       this.queueParked = false
+      // A brand-new session has no completed turns: no labels survive the old one.
+      this.turnPrompts = []
+      this.pendingTurnPrompt = undefined
       // The profile's own per-session state belonged to the session that just closed.
       this.profile.onSessionReset?.(this.profileHost)
       await this.reapplyRoute(sessionId, selection)
@@ -1323,8 +1503,13 @@ export class SessionController {
       queuedPrompts: [],
     })
     this.lastTurnOutcome = undefined
-    this.pendingQueryCompletions = 0
+    this.resetQueryCompletionTracking()
     this.queueParked = false
+    // The replayed log carries each completed turn's own prompt, indexed by the turn's
+    // `turn/end` ordinal: the rewind picker and its draft refill use those labels instead
+    // of counting user items, which a steered follow-up would shift (review B05).
+    this.turnPrompts = [...replayed.turnPrompts]
+    this.pendingTurnPrompt = undefined
     // The new session is the one on screen from here on: a prompt addressed to it is a
     // genuine prompt and must be shown (the baseline capture below can take a while), while
     // one naming the session we just left is still cancelled by its session id.
@@ -1579,6 +1764,10 @@ export class SessionController {
             ? `checkpoint for turn ${target} has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)`
             : `refusing to rewind: ${verdict.error}`)
         }
+        // The tree has to be in the object store before the pre-rewind state is recorded
+        // and before `session/fork` is called: a tree maintenance pruned refuses the rewind
+        // here, while the conversation and the working tree are both untouched (review B11).
+        await this.requireCheckpointTree(cwd, checkpoint.tree, `for turn ${target}`)
       }
       // Keep the pre-rewind state beside the current turn's checkpoint: its own `tree`
       // and `seq` stay intact, and `/rewind 0` restores the snapshot from the session
@@ -1725,12 +1914,14 @@ export class SessionController {
         .filter(entry => entry.repoRoot !== undefined)
         .map(entry => entry.turn),
     )
-    const prompts = this.state.items.filter((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user')
     for (let turn = this.turnCount; turn >= 2; turn -= 1) {
       targets.push({
         turnsBack: this.turnCount - turn + 1,
         turn,
-        text: prompts[turn - 1]?.text ?? '',
+        // The prompt recorded for this turn's boundary, not the Nth user item: a steered
+        // follow-up inside an earlier turn must not shift every later turn's label (review
+        // B05), and a turn with no user message (a native command's) reads as empty.
+        text: this.turnPrompts[turn - 1] ?? '',
         hasCheckpoint: withCheckpoint.has(turn - 1),
       })
     }
@@ -1749,6 +1940,23 @@ export class SessionController {
    * to it. A failed snapshot — or a snapshot that cannot be recorded — refuses the
    * restore rather than overwriting anything with no way back.
    */
+  /**
+   * Whether a checkpoint's tree is still in the repository's object store (review B11).
+   *
+   * A checkpoint names a git tree by id. Only a pin ref keeps that tree's objects alive, so
+   * an aggressive `git gc --prune=now` (or any maintenance after the pins were lost) drops
+   * them while the store still names the tree. Asked before the recovery point is recorded
+   * and before `session/fork` is called, so a pruned checkpoint refuses the rewind while the
+   * conversation and the working tree are both exactly as they were.
+   */
+  private async requireCheckpointTree(cwd: string, tree: string, label: string): Promise<void> {
+    const availability = await ensureCheckpointTreeAvailable(cwd, tree)
+    if (availability.ok && availability.available) return
+    throw new Error(
+      `refusing to rewind: the checkpoint ${label} cannot be restored — ${availability.error ?? 'its tree is not in this repository any more'}`,
+    )
+  }
+
   private async restoreLatestCheckpoint(from: string, cwd: string, checkpoints: readonly TurnCheckpoint[]): Promise<RewindInfo> {
     const latest = [...checkpoints].reverse().find(entry => entry.turn <= this.turnCount) ?? checkpoints[checkpoints.length - 1]
     if (latest === undefined) {
@@ -1781,6 +1989,14 @@ export class SessionController {
         ? `checkpoint for turn ${latest.turn} has no worktree root (older store format) — use conversation-only rewind (double-Esc picker)`
         : `refusing to rewind: ${verdict.error}`)
     }
+    // `/rewind 0` restores a tree from the same object store; one that maintenance pruned
+    // refuses here — before the pre-restore state is recorded and before a single file is
+    // written — so the saved undo swap destination stays intact (review B11).
+    await this.requireCheckpointTree(
+      cwd,
+      tree,
+      latest.rewind === undefined ? `for turn ${latest.turn}` : `for the state before the rewind at turn ${latest.turn}`,
+    )
     // `/rewind 0` deletes files and reverts edits just like `/rewind n`, so its own
     // snapshot has to be *recorded* before the restore, not merely used to decide
     // which files to remove: it becomes the `rewind` state of the entry the tree came
@@ -2026,6 +2242,17 @@ export class SessionController {
       this.addNotice(
         `rewind recovery skipped: the working tree changed since the interrupted rewind to turn ${turn} was staged — the working tree was not restored; run /rewind explicitly if you still want turn ${turn}`,
         'warn',
+      )
+      return
+    }
+    // The staged tree has to still be in the object store: maintenance may have pruned it
+    // since the crash, and a restore that cannot find its tree must not report a recovery
+    // (review B11). The marker stays so a later resume can report it again.
+    const availability = await ensureCheckpointTreeAvailable(cwd, pending.tree)
+    if (!availability.ok || !availability.available) {
+      this.addNotice(
+        `rewind recovery failed: ${availability.error ?? 'the staged rewind tree is not in this repository any more'} — turn ${turn} was not restored`,
+        'err',
       )
       return
     }
@@ -2297,14 +2524,12 @@ export class SessionController {
     }
     if (method === 'session.query.completed') {
       if (p.sessionId === this.state.sessionId) {
-        this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
-        // A late completion for an earlier turn must not clear `inFlight` on the turn the
-        // queue already submitted, nor trigger another drain: only the last outstanding
-        // query settles the turn.
-        if (this.pendingQueryCompletions === 0) {
-          this.set({ inFlight: false })
-          this.maybeDrainQueue()
-        }
+        // Only a completion this controller is actually waiting for settles the turn: a
+        // native command's correlated `commandId`, an anonymous completion for an older
+        // server, or one that arrived before its receipt (review B01). A late completion
+        // for an earlier turn must not clear `inFlight` on the turn the queue submitted.
+        const commandId = typeof p.commandId === 'string' && p.commandId.length > 0 ? p.commandId : undefined
+        this.noteQueryCompletion(commandId)
       }
     }
   }
@@ -2476,6 +2701,11 @@ export class SessionController {
         // background (never blocking the UI, never failing the turn) so `/rewind`
         // has a tree to restore for this turn.
         this.turnCount += 1
+        // This turn's label — the prompt that started it, empty for a turn that ran a
+        // native command with no user message — is fixed at its `turn/end` boundary, so a
+        // steer inside the turn never shifts another turn's label (review B05).
+        this.turnPrompts[this.turnCount - 1] = this.pendingTurnPrompt ?? ''
+        this.pendingTurnPrompt = undefined
         // Background, cancellable with the session, and a failure shows up once as a
         // warn notice (`captureCheckpoint`) rather than a turn with no rewind point.
         // Tracked so a `/rewind` issued before it finishes waits for it (audit S16).
@@ -2524,8 +2754,9 @@ export class SessionController {
     this.switchingAway = false
     // Pending follow-ups have no turn left to follow: drop them with the session.
     this.lastTurnOutcome = undefined
-    this.pendingQueryCompletions = 0
+    this.resetQueryCompletionTracking()
     this.queueParked = false
+    this.pendingTurnPrompt = undefined
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
     // No modal survives the controller: settle what is queued before the pipe closes.

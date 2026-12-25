@@ -38,13 +38,23 @@ export class JsonRpcClient {
   private protocolErrorHandler: ProtocolErrorHandler | undefined
   private started = false
   private failure: Error | undefined
+  private outputWatched = false
   private readonly decoder = new TextDecoder()
 
-  constructor(private readonly input: Readable, private readonly output: Writable) {}
+  constructor(private readonly input: Readable, private readonly output: Writable) {
+    // A child can close its stdin at any time. Writing to that pipe then fails as an
+    // asynchronous `error` event on the writable (`EPIPE`, `ERR_STREAM_DESTROYED`) rather
+    // than as a throw from `write()`, and an `error` event with no listener terminates the
+    // whole process. Subscribing here — before the first write — funnels it through
+    // {@link fail}, so every pending request rejects and the closed pipe surfaces as an
+    // error the caller can handle instead of an uncaught exception.
+    this.watchOutput()
+  }
 
   start(): void {
     if (this.started) return
     this.started = true
+    this.watchOutput()
     this.input.on('data', (chunk: Buffer | string) => { this.onData(chunk) })
     this.input.on('end', () => { this.fail(new Error('connection closed')) })
     this.input.on('error', (error: Error) => { this.fail(error) })
@@ -143,7 +153,24 @@ export class JsonRpcClient {
     this.write({ jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }) })
   }
 
+  /** Subscribe to writable errors once, before anything is written to the pipe. */
+  private watchOutput(): void {
+    if (this.outputWatched) return
+    this.outputWatched = true
+    this.output.on('error', (error: Error) => {
+      this.fail(error instanceof Error ? error : new Error(String(error)))
+    })
+  }
+
   private write(message: object): void {
+    // The listener is attached before the first write however the client was built.
+    this.watchOutput()
+    if (this.failure !== undefined) return
+    if (this.output.destroyed === true || this.output.writableEnded === true) {
+      // The pipe is already gone: writing would only queue another error event.
+      this.fail(new Error('connection closed'))
+      return
+    }
     try {
       this.output.write(JSON.stringify(message) + '\n')
     } catch (error) {

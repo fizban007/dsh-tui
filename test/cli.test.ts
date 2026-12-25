@@ -195,6 +195,18 @@ describe('raw prompt and trailing flags', () => {
     expect(promptOf(parsed.positionals)).toBe('fix it')
   })
 
+  it('parses --allow-truncated before or after the raw prompt', () => {
+    const after = parseCliArgs(['raw', 'fix it', '--allow-truncated'])
+    expect(after.values['allow-truncated']).toBe(true)
+    expect(after.positionals).toEqual(['raw', 'fix it'])
+    expect(promptOf(after.positionals)).toBe('fix it')
+    const before = parseCliArgs(['raw', '--allow-truncated', 'fix it'])
+    expect(before.values['allow-truncated']).toBe(true)
+    expect(promptOf(before.positionals)).toBe('fix it')
+    // Off by default: a truncated answer is a failure for shell automation.
+    expect(parseCliArgs(['raw', 'fix it']).values['allow-truncated']).toBe(false)
+  })
+
   it('parses a value flag after the raw prompt and takes its value', () => {
     const parsed = parseCliArgs(['raw', 'hi', '--cwd', '/work'])
     expect(parsed.values.cwd).toBe('/work')

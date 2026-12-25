@@ -496,9 +496,13 @@ export function menuLines(
       spans.push({ text: fitText(command.about, width - labelW - 4), ...(selected ? { color: 'accent' } : { dim: true }) })
     }
     // ` ❯ ` / `   ` is the selection marker, not part of the command text.
-    out.push({ spans, decor: 3 })
+    // `selectable` is the match this row names, so a click reads the rendered row: the
+    // pagination footer below carries none and is not a command.
+    out.push({ spans, decor: 3, selectable: at })
   })
-  if (matches.length > MENU_ROWS) out.push({ spans: [{ text: `   ${index + 1} of ${matches.length} · ↑↓ for more`, dim: true }], decor: 3 })
+  if (matches.length > MENU_ROWS) {
+    out.push({ spans: [{ text: fitText(`   ${index + 1} of ${matches.length} · ↑↓ for more`, width), dim: true }], decor: Math.min(3, width) })
+  }
   return out
 }
 
@@ -538,7 +542,7 @@ export function fileMenuLines(
     spans.push({ text: ` ${kind}`, ...(selected ? { color: 'accent' } : { dim: true }) })
     const merged = cellWidth(plain(spans)) <= width ? spans : clampRow(spans, width)
     // ` ❯ ` and the kind mark are chrome: a drag copies the path and its label.
-    out.push({ spans: merged, decor: Math.min(5, width) })
+    out.push({ spans: merged, decor: Math.min(5, width), selectable: at })
   }
   if (matches.length > MENU_ROWS) {
     out.push({

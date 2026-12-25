@@ -323,6 +323,24 @@ export function App({
   const [input, setInput] = useState('')
   const [cursor, setCursor] = useState(0)
   /**
+   * The draft and caret as of the last edit, readable before React re-renders.
+   *
+   * Ink can hand one stdin chunk to two callbacks in the same tick — a bracketed paste
+   * (`usePaste`) followed by the Enter that ends it (`useInput`) — and React batches the
+   * state updates from both, so the second callback's closure still carries the text from
+   * BEFORE the paste: "start", paste "hello", Enter submitted `start` (review B04). Every
+   * composer write therefore goes through {@link setDraft}, which records the new text and
+   * caret here first, and every callback that continues an edit reads from here.
+   */
+  const liveDraft = useRef({ value: '', position: 0 })
+  /** Write the composer: synchronous mirror first, then the React state that paints it. */
+  const setDraft = (value: string, position: number = value.length): void => {
+    const clamped = Math.max(0, Math.min(value.length, position))
+    liveDraft.current = { value, position: clamped }
+    setInput(value)
+    setCursor(clamped)
+  }
+  /**
    * The latest draft, readable from callbacks and effects that must not re-subscribe on
    * every keystroke: the session-switch effect keeps the folded pastes whose pill token
    * is still sitting in the composer.
@@ -505,8 +523,7 @@ export function App({
       pasteStore.current = restoredPills
       composer = draft.current
       setHistoryIndex(null)
-      setInput(composer)
-      setCursor(composer.length)
+      setDraft(composer)
     }
     draft.current = ''
     draftPills.current = undefined
@@ -709,7 +726,7 @@ export function App({
         // text still carries any pill it kept, so it is expanded here too: skipping the
         // expansion would open the editor on the literal `[Pasted #N · M lines]` token and
         // the paste would be lost the moment the editor saved.
-        const draft = expandPastePills(draftOverride ?? input, pasteStore.current)
+        const draft = expandPastePills(draftOverride ?? liveDraft.current.value, pasteStore.current)
         // `suspendTerminal`'s callback is typed `void | Promise<void>`: the result is carried
         // out through a local rather than the callback's return value.
         let result: Awaited<ReturnType<typeof editExternal>> | undefined
@@ -738,8 +755,7 @@ export function App({
         }
         // What came back is plain text: any pill it replaced is now dead weight.
         clearPasteStore()
-        setInput(result.text)
-        setCursor(result.text.length)
+        setDraft(result.text)
         setMenuDismissed(false)
         setMentionDismissed(false)
         setHistoryIndex(null)
@@ -996,7 +1012,8 @@ export function App({
       controller.addInfo([[{ text: 'No prompt history yet.', dim: true }]])
       return
     }
-    const seed = input.trim().length > 0 && !input.includes('\n') ? input.trim() : ''
+    const composer = liveDraft.current.value
+    const seed = composer.trim().length > 0 && !composer.includes('\n') ? composer.trim() : ''
     setPicker({
       action: 'history', title: 'Prompt history',
       subtitle: 'newest first · type to filter · enter fills prompt',
@@ -1169,8 +1186,7 @@ export function App({
       setPicker(undefined)
       clearPasteStore()
       bumpPasteIdPast(row.value)
-      setInput(row.value)
-      setCursor(row.value.length)
+      setDraft(row.value)
       setHistoryIndex(null)
       setMenuDismissed(true)
       setMentionDismissed(true)
@@ -1213,8 +1229,7 @@ export function App({
           // A recovered prompt is plain text: no live folded paste may splice into it.
           clearPasteStore()
           bumpPasteIdPast(choice.text)
-          setInput(choice.text)
-          setCursor(choice.text.length)
+          setDraft(choice.text)
           setHistoryIndex(null)
           setMenuDismissed(true)
           setMentionDismissed(true)
@@ -1566,8 +1581,7 @@ export function App({
     // The submission goes through: the pills it just expanded are done with.
     clearPasteStore()
     clearHint()
-    setInput('')
-    setCursor(0)
+    setDraft('', 0)
     setMenuDismissed(false)
     setMentionDismissed(false)
     setHistoryIndex(null)
@@ -1633,7 +1647,11 @@ export function App({
    */
   const edit = (transform: (value: string, position: number) => { value: string; position: number }): string => {
     clearHint()
-    const result = transform(input, cursor)
+    // The live draft, not the render's: two callbacks can land in one stdin chunk (paste
+    // then Enter, two pastes), and the second must transform the first one's result.
+    const base = liveDraft.current.value
+    const caretAt = liveDraft.current.position
+    const result = transform(base, caretAt)
     // Typing (or pasting) the exact text of an issued pill token is literal text, not a
     // second pill: re-key the genuine pill so it keeps its stored paste and the copy stays
     // ordinary characters (never expanded, never deleted atomically). The pre-edit cursor
@@ -1641,11 +1659,11 @@ export function App({
     // directly at offset 0 with no separator) still re-keys the real pill, not the copy.
     // The allocator never leaves the valid id range, so a re-keyed pill always gets a safe,
     // incrementing id even after an absurd `#N` in a history-derived draft.
-    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => {
+    const reconciled = reconcilePastePills(base, result.value, pasteStore.current, () => {
       const id = isPasteId(nextPasteId.current) ? nextPasteId.current : 1
       nextPasteId.current = nextPasteIdAfter(id)
       return id
-    }, cursor)
+    }, caretAt)
     let position = result.position
     for (const rekey of reconciled.rekeys) {
       const growth = (rekey.end - rekey.start) - (rekey.oldEnd - rekey.oldStart)
@@ -1657,8 +1675,7 @@ export function App({
     pruneUnusedPills(reconciled.value, pasteStore.current)
     // Editing abandons any history browsing: a stashed draft's pastes are gone for good.
     draftPills.current = undefined
-    setInput(reconciled.value)
-    setCursor(Math.max(0, Math.min(reconciled.value.length, position)))
+    setDraft(reconciled.value, position)
     setMenuDismissed(false)
     setMentionDismissed(false)
     setHistoryIndex(null)
@@ -1681,7 +1698,7 @@ export function App({
       // every candidate is a safe, bounded id — an absurd id in a history-derived draft can
       // therefore never spin the allocator.
       const picked = allocatePasteId(nextPasteId.current, id =>
-        pasteStore.current.has(id) || input.includes(formatPastePill(id, lines)))
+        pasteStore.current.has(id) || liveDraft.current.value.includes(formatPastePill(id, lines)))
       if (picked === undefined) {
         // Every id in the allocation window is taken by a literal token in the draft: keep
         // the paste inline rather than minting an indistinguishable pill or clobbering one.
@@ -1810,8 +1827,10 @@ export function App({
   const acceptMention = (candidate: FileCandidate): void => {
     if (mentionToken === undefined) return
     const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
-    setInput(`${input.slice(0, mentionToken.start)}${fragment}${input.slice(mentionToken.end)}`)
-    setCursor(mentionToken.start + fragment.length)
+    // The live draft, not the render's: a click that lands in the same chunk as a paste
+    // must complete that paste's text, not the text from before it.
+    const composer = liveDraft.current.value
+    setDraft(`${composer.slice(0, mentionToken.start)}${fragment}${composer.slice(mentionToken.end)}`, mentionToken.start + fragment.length)
     setHistoryIndex(null)
     draftPills.current = undefined
     setMenuDismissed(false)
@@ -1963,11 +1982,30 @@ export function App({
   const visibleLines = slice.lines.map((line, index) => index === slice.lines.length - 1 && slice.below > 0 ? indicator(slice.below) : line)
 
   const pickerTop = viewportHeight + 1
-  const menuTop = viewportHeight + activity.length + 1 + inputView.length + 1
+  // The rows above the popup, in paint order: the transcript viewport, the activity block,
+  // the queue strip (parked or waiting follow-ups), the rule, the composer, the rule. The
+  // queue strip is one row per queued prompt, so leaving it out shifted every popup
+  // hit-test up by that many rows and made a click run a different command than the one
+  // under the pointer (review S09).
+  const menuTop = viewportHeight + activity.length + queueView.length + 1 + inputView.length + 1
   const menuStart = Math.max(0, Math.min(menuSelection - Math.floor(MENU_ROWS / 2), menu.length - MENU_ROWS))
   // The `@` popup shares the slash menu's slot, so a click picks a file the same way.
   const mentionTop = menuTop
   const mentionStart = Math.max(0, Math.min(mentionSelection - Math.floor(MENU_ROWS / 2), mentionMatches.length - MENU_ROWS))
+  /**
+   * The choice a screen row names in one of the popups, read off the rows actually drawn:
+   * `selectable` is set by the renderer on the rows that stand for a match, and absent on
+   * the pagination footer (`3 of 24 · ↑↓ for more`) and any other chrome row, which is what
+   * keeps a click on the footer from dispatching a hidden command.
+   */
+  const popupChoiceAt = (rows: readonly RenderedLine[], top: number, y: number): number | undefined => {
+    const offset = y - top
+    if (offset < 0 || offset >= rows.length) return undefined
+    return rows[offset]?.selectable
+  }
+  /** Whether a row lies inside the popup block (a selectable row or its footer). */
+  const inPopupBlock = (rows: readonly RenderedLine[], top: number, y: number): boolean =>
+    rows.length > 0 && y >= top && y < top + rows.length
 
   const debugLayout = process.env.DSH_TUI_DEBUG_LAYOUT
   useEffect(() => {
@@ -2090,6 +2128,9 @@ export function App({
         const hit = menuPress.current
         menuPress.current = undefined
         if (hit.x === event.x && hit.y === event.y) {
+          // The choice recorded off the row the press landed on: pressing selects that row,
+          // which can scroll the window around it, so re-reading the row under the pointer
+          // would commit the neighbour that scrolled into place.
           const match = menu[hit.index]
           if (match !== undefined) submitText(match.name)
         }
@@ -2152,18 +2193,26 @@ export function App({
       return
     }
     if (helpOpen) { selectionGesture.current = undefined; return }
-    if (menu.length > 0 && event.y >= menuTop && event.y < menuTop + menuView.length) {
+    if (menu.length > 0 && inPopupBlock(menuView, menuTop, event.y)) {
       selectionGesture.current = undefined
       setSelection(undefined)
-      const index = menuStart + (event.y - menuTop)
-      if (menu[index] !== undefined) { setMenuIndex(index); menuPress.current = { x: event.x, y: event.y, index } }
+      // The row under the pointer names its own choice (no row arithmetic): the pagination
+      // footer carries none, so pressing it selects nothing and dispatches nothing.
+      const index = popupChoiceAt(menuView, menuTop, event.y)
+      if (index !== undefined && menu[index] !== undefined) {
+        setMenuIndex(index)
+        menuPress.current = { x: event.x, y: event.y, index }
+      }
       return
     }
-    if (mentionView.length > 0 && event.y >= mentionTop && event.y < mentionTop + mentionView.length) {
+    if (mentionView.length > 0 && inPopupBlock(mentionView, mentionTop, event.y)) {
       selectionGesture.current = undefined
       setSelection(undefined)
-      const index = mentionStart + (event.y - mentionTop)
-      if (mentionMatches[index] !== undefined) { setMentionIndex(index); mentionPress.current = { x: event.x, y: event.y, index } }
+      const index = popupChoiceAt(mentionView, mentionTop, event.y)
+      if (index !== undefined && mentionMatches[index] !== undefined) {
+        setMentionIndex(index)
+        mentionPress.current = { x: event.x, y: event.y, index }
+      }
       return
     }
     if (rail !== undefined && event.y >= 0 && event.y < rail.cells.length && event.x >= width - RAIL_WIDTH) {
@@ -2264,6 +2313,11 @@ export function App({
 
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
+    // The draft as of the last callback, not the last render: a paste earlier in this same
+    // stdin chunk has already written `liveDraft`, and React has not re-rendered yet
+    // (review B04). Every read of the draft in a key handler comes from here.
+    const draftText = liveDraft.current.value
+    const caret = liveDraft.current.position
     if (diffOverlay !== undefined) {
       // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
       // all sit behind it, so nothing typed here can leak into the prompt or steer a turn.
@@ -2423,18 +2477,18 @@ export function App({
           return
         }
         if (busy) { lastEsc.current = undefined; void controller.cancel(); return }
-        if (input.length > 0) {
+        if (liveDraft.current.value.length > 0) {
           lastEsc.current = undefined
           // History keeps what the draft really said: a folded paste expands before it is
           // saved, and the cleared draft takes its folded pastes with it.
-          remember(expandPastePills(input, pasteStore.current))
+          remember(expandPastePills(liveDraft.current.value, pasteStore.current))
           clearPasteStore()
-          setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
+          setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
           return
         }
         // Idle with a parked queue (a turn that failed or was interrupted never drains it):
         // the first Esc drops the queue instead of arming the double-Esc rewind.
-        if (!busy && input.length === 0 && (state.queuedPrompts?.length ?? 0) > 0) {
+        if (!busy && liveDraft.current.value.length === 0 && (state.queuedPrompts?.length ?? 0) > 0) {
           lastEsc.current = undefined
           controller.clearQueuedPrompts()
           showFlash('Cleared queued prompts', 2)
@@ -2466,10 +2520,10 @@ export function App({
           return
         }
         if (busy) { void controller.cancel(); return }
-        if (input.length > 0) {
-          remember(expandPastePills(input, pasteStore.current))
+        if (liveDraft.current.value.length > 0) {
+          remember(expandPastePills(liveDraft.current.value, pasteStore.current))
           clearPasteStore()
-          setInput(''); setCursor(0); showFlash('Cleared · ↑ brings it back', 2)
+          setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
           return
         }
         quit()
@@ -2477,7 +2531,7 @@ export function App({
       return
     }
     if (key.ctrl && chunk === 'd') {
-      if (input.length > 0) {
+      if (draftText.length > 0) {
         // `deleteForward` removes one whole code point and snaps off a surrogate boundary,
         // so Ctrl+D on `😀b` deletes the emoji instead of leaving a lone surrogate behind.
         // A folded paste is one unit here too.
@@ -2503,7 +2557,7 @@ export function App({
     if (key.ctrl && chunk === 'r') { openHistoryPicker(); return }
     if (fullscreen && key.ctrl && chunk === 'f') { setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
-    if (chunk === '?' && input.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
+    if (chunk === '?' && draftText.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
 
     if (mentionToken !== undefined && mentionMatches.length > 0) {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setMentionIndex((mentionSelection - 1 + mentionMatches.length) % mentionMatches.length); return }
@@ -2520,7 +2574,7 @@ export function App({
       if (key.downArrow || (key.ctrl && chunk === 'n')) { setMenuIndex((menuSelection + 1) % menu.length); return }
       if (key.tab) {
         const match = menu[menuSelection]
-        if (match !== undefined) { setInput(match.name); setCursor(match.name.length); setMenuDismissed(true) }
+        if (match !== undefined) { setDraft(match.name); setMenuDismissed(true) }
         return
       }
       if (key.escape) { setMenuDismissed(true); return }
@@ -2534,9 +2588,9 @@ export function App({
     // Tab while a turn runs queues the draft as the NEXT prompt (Enter still steers the
     // running one): the queue strip above the input shows it, and its head is submitted
     // automatically once the turn completes.
-    if (key.tab && !key.ctrl && !key.meta && busy && input.trim().length > 0) {
+    if (key.tab && !key.ctrl && !key.meta && busy && draftText.trim().length > 0) {
       // A folded paste queues its verbatim text: the pill is only what the prompt shows.
-      const expanded = expandPastePills(input, pasteStore.current).trim()
+      const expanded = expandPastePills(draftText, pasteStore.current).trim()
       if (expanded.startsWith('/') || expanded.startsWith('!')) {
         // A slash command or a local shell command runs right now with Enter: queueing it
         // would hold a command back until the turn ends, or run a shell command later than
@@ -2547,8 +2601,7 @@ export function App({
       if (controller.enqueuePrompt(expanded)) {
         remember(expanded)
         clearPasteStore()
-        setInput('')
-        setCursor(0)
+        setDraft('', 0)
         setMenuDismissed(false)
         setMentionDismissed(false)
         setHistoryIndex(null)
@@ -2578,9 +2631,9 @@ export function App({
     if ((key.upArrow || key.downArrow) && menu.length === 0) {
       // A multi-line draft moves between its own lines first: prompt history is reached
       // only from the first line (↑) or the last (↓), the way an editor's history works.
-      const moved = key.upArrow ? moveCursorUp(input, cursor) : moveCursorDown(input, cursor)
+      const moved = key.upArrow ? moveCursorUp(draftText, caret) : moveCursorDown(draftText, caret)
       if (moved !== undefined) {
-        setCursor(moved)
+        setDraft(draftText, moved)
         setMenuDismissed(false)
         setMentionDismissed(false)
         return
@@ -2588,15 +2641,14 @@ export function App({
       // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
       // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
       // prompt history as before.
-      if (key.upArrow && input.length === 0 && historyIndex === null && mentionToken === undefined
+      if (key.upArrow && draftText.length === 0 && historyIndex === null && mentionToken === undefined
         && (state.queuedPrompts?.length ?? 0) > 0) {
         const queued = controller.popQueuedPrompt()
         if (queued !== undefined) {
           const remaining = Math.max(0, (state.queuedPrompts?.length ?? 0) - 1)
           draft.current = ''
           clearPasteStore()
-          setInput(queued)
-          setCursor(queued.length)
+          setDraft(queued)
           setHistoryIndex(null)
           setMenuDismissed(false)
           setMentionDismissed(false)
@@ -2613,21 +2665,19 @@ export function App({
           // plain history text. A history entry can mention a literal `[Pasted #1 · 7 lines]`
           // that merely looks like a live pill — with the store empty, submit and Ctrl+G
           // expand nothing, so the entry is restored/submitted verbatim.
-          draft.current = input
+          draft.current = draftText
           draftPills.current = new Map(pasteStore.current)
           pasteStore.current = new Map()
           const entry = history[history.length - 1] ?? ''
           bumpPasteIdPast(entry)
           setHistoryIndex(history.length - 1)
-          setInput(entry)
-          setCursor(entry.length)
+          setDraft(entry)
         } else {
           const next = Math.max(0, historyIndex - 1)
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
           setHistoryIndex(next)
-          setInput(entry)
-          setCursor(entry.length)
+          setDraft(entry)
         }
       } else if (historyIndex !== null) {
         const next = historyIndex + 1
@@ -2635,29 +2685,27 @@ export function App({
           // Back down to the draft: its folded pastes return with its text, so the pills
           // still in the composer expand to the pasted blocks they stood for.
           setHistoryIndex(null)
-          setInput(draft.current)
-          setCursor(draft.current.length)
+          setDraft(draft.current)
           pasteStore.current = draftPills.current ?? new Map()
           draftPills.current = undefined
         } else {
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
           setHistoryIndex(next)
-          setInput(entry)
-          setCursor(entry.length)
+          setDraft(entry)
         }
       }
       return
     }
 
-    if (key.ctrl && chunk === 'a') { setCursor(lineStart(input, cursor)); return }
-    if (key.ctrl && chunk === 'e') { setCursor(lineEnd(input, cursor)); return }
-    if (key.home) { setCursor(lineStart(input, cursor)); return }
-    if (key.end) { setCursor(lineEnd(input, cursor)); return }
+    if (key.ctrl && chunk === 'a') { setDraft(draftText, lineStart(draftText, caret)); return }
+    if (key.ctrl && chunk === 'e') { setDraft(draftText, lineEnd(draftText, caret)); return }
+    if (key.home) { setDraft(draftText, lineStart(draftText, caret)); return }
+    if (key.end) { setDraft(draftText, lineEnd(draftText, caret)); return }
     // Arrow keys step a whole code point: an emoji is two UTF-16 units, and landing between
     // them would leave a lone surrogate in the draft as soon as anything is deleted.
-    if (key.leftArrow) { setCursor(position => prevCodePoint(input, position)); return }
-    if (key.rightArrow) { setCursor(position => nextCodePoint(input, position)); return }
+    if (key.leftArrow) { setDraft(draftText, prevCodePoint(draftText, caret)); return }
+    if (key.rightArrow) { setDraft(draftText, nextCodePoint(draftText, caret)); return }
     if (key.ctrl && chunk === 'k') {
       edit((value, position) => killToEndOfLine(value, position))
       return
@@ -2686,20 +2734,20 @@ export function App({
         edit((value, position) => ({ value: `${value.slice(0, position)}\n${value.slice(position)}`, position: position + 1 }))
         return
       }
-      if (input.slice(0, cursor).endsWith('\\')) {
+      if (draftText.slice(0, caret).endsWith('\\')) {
         edit((value, position) => ({ value: `${value.slice(0, position - 1)}\n${value.slice(position)}`, position }))
         return
       }
-      submitText(input)
+      submitText(draftText)
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && /[\r\n]/.test(chunk)) {
       // A leading CR is an Enter (possibly followed by buffered text); keep submitting it.
       if (chunk.startsWith('\r')) {
         const [head, ...rest] = chunk.split('\r')
-        submitText(`${input.slice(0, cursor)}${head ?? ''}${input.slice(cursor)}`)
+        submitText(`${draftText.slice(0, caret)}${head ?? ''}${draftText.slice(caret)}`)
         const remainder = rest.join('\r').replace(/^\n/, '')
-        if (remainder.length > 0) { setInput(remainder); setCursor(remainder.length) }
+        if (remainder.length > 0) setDraft(remainder)
         return
       }
       // Text containing CR/LF without a leading Enter is a paste (e.g. a terminal without bracketed paste):
@@ -2722,7 +2770,7 @@ export function App({
       if (cleaned.includes('\x07')) {
         const typeText = cleaned.replace(/\x07/g, '')
         const draft = typeText.length === 0
-          ? input
+          ? draftText
           : edit((value, position) => ({
               value: value.slice(0, position) + typeText + value.slice(position),
               position: position + typeText.length,

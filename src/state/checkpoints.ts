@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -23,7 +23,10 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
  * user's own index — what they have staged — is never touched: the snapshot is
  * `git add -A` into a throwaway index followed by `git write-tree`. The objects it
  * writes live in the repository's object store like any other loose object, so the
- * tree id stays resolvable for a later restore.
+ * tree id stays resolvable for a later restore — as long as a ref holds it: every stored
+ * tree (and undo tree, and staged `/rewind` marker tree) is pinned under
+ * `refs/dsh-tui/checkpoints/<safeSessionId>/<key>` (see {@link pinCheckpointTree}) so
+ * `git gc` cannot prune it, and the pin is released when the entry leaves the store.
  *
  * Both halves run at the **repository root** (`git rev-parse --show-toplevel`), so a
  * session whose working directory is a subdirectory still snapshots and restores the
@@ -941,29 +944,80 @@ export function listNeutralisableConfig(
  * error): a caller must never run git with a configuration it failed to neutralise, so
  * there is no best-effort fallback — the whole operation fails closed.
  */
-export async function neutralConfigEntries(
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  options: NeutralConfigOptions = {},
-): Promise<GitConfigEntry[]> {
-  const entries: GitConfigEntry[] = BASE_NEUTRAL_CONFIG.map(entry => ({ ...entry }))
-  const listed = await listNeutralisableConfig(cwd, env, options)
-  if (!listed.ok) {
-    const failure = new Error(
-      `cannot neutralise git configuration: ${listed.error ?? 'git config listing failed'}`,
-    ) as Error & { enoent?: boolean }
-    // A host without git is not a hostile configuration: carry the flag so callers can
-    // keep treating it as "no work tree here" instead of warning on every turn.
-    if (listed.enoent === true) failure.enoent = true
-    throw failure
+/**
+ * The blocking sibling of {@link listNeutralisableConfig}: the same command, environment,
+ * caps and fail-closed answers, run with `spawnSync`.
+ *
+ * The checkpoint store is written synchronously (under {@link withStoreLock}), so the pins
+ * that keep a stored tree reachable (see {@link pinCheckpointTree}) have to run inside the
+ * same critical section. Neutralising with the same listing — rather than a weaker set of
+ * `-c` flags — is what keeps a hostile repository config from running a hook through
+ * `git update-ref`.
+ */
+function listNeutralisableConfigSync(cwd: string, env: NodeJS.ProcessEnv): GitConfigListResult {
+  let result: ReturnType<typeof spawnSync>
+  try {
+    result = spawnSync('git', [
+      '-C', cwd,
+      '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
+      '-c', 'core.hooksPath=/dev/null',
+      'config', '--get-regexp', '--name-only', '--null', NEUTRALISABLE_CONFIG_PATTERN,
+    ], {
+      cwd,
+      env: gitConfigListingEnv(env),
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_CONFIG_LIST_MAX_BYTES,
+      encoding: 'buffer',
+    })
+  } catch (error) {
+    return { ok: false, stdout: '', error: error instanceof Error ? error.message : String(error) }
   }
+  const stderrText = result.stderr === undefined || result.stderr === null
+    ? ''
+    : Buffer.isBuffer(result.stderr) ? result.stderr.toString('utf8') : String(result.stderr)
+  if (result.error !== undefined && result.error !== null) {
+    const error = result.error as Error & { code?: unknown; killed?: boolean }
+    const code = error.code
+    if (isMaxBufferError(error)) {
+      return { ok: false, stdout: '', error: `git config listing exceeded ${GIT_CONFIG_LIST_MAX_BYTES} bytes` }
+    }
+    if (code === 'ENOENT') return { ok: false, stdout: '', error: 'git is not installed on PATH', enoent: true }
+    if (code === 'ETIMEDOUT' || error.killed === true) {
+      return { ok: false, stdout: '', error: 'git config listing timed out' }
+    }
+    const detail = firstNonEmptyLine(stderrText) || firstNonEmptyLine(error.message) || 'git config listing failed'
+    return { ok: false, stdout: '', error: detail }
+  }
+  // `--get-regexp` exits 1 when no key matches: that is an empty listing, not a failure.
+  if (result.status === 1) return { ok: true, stdout: '' }
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      stdout: '',
+      error: firstNonEmptyLine(stderrText) || `git config listing exited ${String(result.status ?? 'without a status')}`,
+    }
+  }
+  const raw = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout ?? ''), 'utf8')
+  const keys = decodeConfigListingKeys(raw)
+  if (keys === undefined) {
+    return { ok: false, stdout: '', error: 'git config listing contains a driver key that is not valid UTF-8' }
+  }
+  return { ok: true, stdout: keys }
+}
+
+/**
+ * The neutralising entries for one driver listing (the `git config --get-regexp` stdout):
+ * the base entries plus every listed filter and diff driver nulled out.
+ */
+function neutralEntriesFromListing(listing: string): GitConfigEntry[] {
+  const entries: GitConfigEntry[] = BASE_NEUTRAL_CONFIG.map(entry => ({ ...entry }))
   const filterDrivers = new Set<string>()
   const diffDrivers = new Set<string>()
   // NUL-separated (`--null`), so a subsection containing a newline is still one key, and
   // NO trimming: a subsection ending in `\r` is part of the driver's name. The `/s`
   // (dotAll) flag lets `.` match `\r`, `\u2028` and `\u2029` inside the subsection — the
   // default `.` stops at line terminators and would drop `[filter "a\rb"] clean`.
-  for (const key of listed.stdout.split('\0')) {
+  for (const key of listing.split('\0')) {
     if (key.length === 0) continue
     const filter = /^filter\.(.*)\.(clean|smudge|process|required)$/s.exec(key)
     if (filter !== null) {
@@ -989,6 +1043,24 @@ export async function neutralConfigEntries(
     )
   }
   return entries
+}
+
+export async function neutralConfigEntries(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  options: NeutralConfigOptions = {},
+): Promise<GitConfigEntry[]> {
+  const listed = await listNeutralisableConfig(cwd, env, options)
+  if (!listed.ok) {
+    const failure = new Error(
+      `cannot neutralise git configuration: ${listed.error ?? 'git config listing failed'}`,
+    ) as Error & { enoent?: boolean }
+    // A host without git is not a hostile configuration: carry the flag so callers can
+    // keep treating it as "no work tree here" instead of warning on every turn.
+    if (listed.enoent === true) failure.enoent = true
+    throw failure
+  }
+  return neutralEntriesFromListing(listed.stdout)
 }
 
 /**
@@ -1080,6 +1152,96 @@ async function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv,
 async function gitStdout(args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string | undefined> {
   const result = await gitChecked(args, cwd, env, signal === undefined ? {} : { signal })
   return result.ok ? result.stdout.trim() : undefined
+}
+
+/**
+ * The blocking sibling of {@link neutralGitEnv}: the config listing and the entry build
+ * run synchronously, and a listing that cannot be trusted still throws (fail closed — the
+ * caller must not run git with a configuration it could not neutralise).
+ */
+function neutralGitEnvSync(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const listed = listNeutralisableConfigSync(cwd, env)
+  if (!listed.ok) {
+    const failure = new Error(
+      `cannot neutralise git configuration: ${listed.error ?? 'git config listing failed'}`,
+    ) as Error & { enoent?: boolean }
+    if (listed.enoent === true) failure.enoent = true
+    throw failure
+  }
+  return withNeutralConfig(env, neutralEntriesFromListing(listed.stdout))
+}
+
+/**
+ * Run one git command with an environment already neutralised by {@link neutralGitEnvSync}
+ * (`spawnSync`). Keeps the exit code and the first line of stderr, like `rawGitChecked`.
+ */
+function gitWithNeutralSync(args: string[], cwd: string, neutral: NodeJS.ProcessEnv): GitRunCode {
+  let result: ReturnType<typeof spawnSync>
+  try {
+    result = spawnSync('git', ['-C', cwd, ...args], {
+      cwd,
+      env: neutral,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_DEFAULT_MAX_BYTES,
+      encoding: 'utf8',
+    })
+  } catch (error) {
+    const code = (error as { code?: unknown } | undefined)?.code
+    return {
+      ok: false,
+      code: null,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      ...(code === 'ENOENT' ? { enoent: true } : {}),
+    }
+  }
+  const stdout = String(result.stdout ?? '')
+  const stderr = String(result.stderr ?? '')
+  if (result.error !== undefined && result.error !== null) {
+    const error = result.error as Error & { code?: unknown; killed?: boolean }
+    const rawCode = error.code
+    if (rawCode === 'ENOENT') {
+      return { ok: false, code: null, stdout, stderr: stderr.length > 0 ? stderr : error.message, enoent: true }
+    }
+    if (rawCode === 'ETIMEDOUT' || error.killed === true) {
+      return { ok: false, code: null, stdout, stderr: stderr.length > 0 ? stderr : 'git timed out' }
+    }
+    return {
+      ok: false,
+      code: typeof rawCode === 'number' ? rawCode : null,
+      stdout,
+      stderr: firstNonEmptyLine(stderr) || firstNonEmptyLine(error.message) || 'git failed',
+    }
+  }
+  if (result.status === 0) return { ok: true, code: 0, stdout, stderr }
+  return {
+    ok: false,
+    code: typeof result.status === 'number' ? result.status : null,
+    stdout,
+    stderr: firstNonEmptyLine(stderr) || `git exited ${String(result.status ?? 'without a status')}`,
+  }
+}
+
+/**
+ * The blocking sibling of {@link gitChecked}: same fail-closed contract, run with
+ * `spawnSync` so a synchronous store writer can pin a tree inside its lock.
+ */
+function gitCheckedSync(args: string[], cwd: string, env: NodeJS.ProcessEnv): GitRunCode {
+  let neutral: NodeJS.ProcessEnv
+  try {
+    neutral = neutralGitEnvSync(cwd, env)
+  } catch (error) {
+    const enoent = (error as { enoent?: boolean } | undefined)?.enoent === true
+    return {
+      ok: false,
+      code: null,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      neutraliseError: true,
+      ...(enoent ? { enoent: true } : {}),
+    }
+  }
+  return gitWithNeutralSync(args, cwd, neutral)
 }
 
 /**
@@ -1908,6 +2070,250 @@ function writeAtomic(target: string, text: string): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Checkpoint tree pins (v0.5.3 B11)
+// ---------------------------------------------------------------------------
+
+/**
+ * The private ref namespace whose refs keep stored checkpoint trees reachable.
+ *
+ * A snapshot tree is written to the repository's object store as loose objects
+ * (`git write-tree`) that nothing in the repository points at: the store only keeps the
+ * tree id string. `git gc` — default maintenance eventually, `--prune=now` immediately —
+ * therefore prunes them, and a `/rewind` to that turn then fails because the tree is no
+ * longer in the object store (review B11). Each live tree is pinned by a ref under this
+ * namespace: `refs/dsh-tui/checkpoints/<safeSessionId>/<key>`. Refs outside
+ * `refs/heads`, `refs/tags` and `refs/remotes` are never moved by `git push`, so the pins
+ * stay local to the checkout that made the checkpoints.
+ */
+export const CHECKPOINT_PIN_REF_NAMESPACE = 'refs/dsh-tui/checkpoints'
+
+/** Ref key of the tree captured for one turn. */
+function checkpointTurnPinKey(turn: number): string {
+  return `turn-${turn}`
+}
+
+/** Ref key of the pre-rewind (undo) tree recorded beside a turn. */
+function checkpointRewindPinKey(turn: number): string {
+  return `turn-${turn}-rewind`
+}
+
+/** Ref key of the tree a staged `/rewind` marker still owes a restore to. */
+const PENDING_TREE_PIN_KEY = 'pending-tree'
+/** Ref key of the recovery point a staged `/rewind` marker records. */
+const PENDING_CURRENT_PIN_KEY = 'pending-current'
+
+/**
+ * The pin ref for one tree of `sessionId`'s checkpoint store:
+ * `refs/dsh-tui/checkpoints/<safeSessionId>/<key>`.
+ *
+ * The session segment is sanitised the same way the store filename is, so a session id
+ * with `/`, spaces or other ref-hostile characters still names one ref per session.
+ */
+export function checkpointPinRef(sessionId: string, key: string): string {
+  const safe = String(sessionId ?? '').replace(/[^A-Za-z0-9._-]/g, '_')
+  return `${CHECKPOINT_PIN_REF_NAMESPACE}/${safe.length > 0 ? safe : '_'}/${key}`
+}
+
+/** The tree-availability answer for one checkpoint tree. */
+export interface CheckpointTreeAvailability {
+  /** The check itself ran (the tree is present when `available` is true). */
+  ok: boolean
+  /** Whether `git cat-file -e <tree>^{tree}` found the tree object in the repository. */
+  available: boolean
+  error?: string
+}
+
+/**
+ * The environment for a pin/unpin call, neutralised through the config listing; `undefined`
+ * when the listing could not be trusted (fail closed — git is not run at all).
+ */
+function neutralEnvForPins(repoRoot: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+  try {
+    return neutralGitEnvSync(repoRoot, env)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Point `refs/dsh-tui/checkpoints/<session>/<key>` at `tree`, so `git gc` cannot prune the
+ * tree object the checkpoint store names. Runs through the fail-closed neutraliser (so a
+ * repository hook, `core.fsmonitor` or filter the agent wrote cannot run through
+ * `git update-ref` — `update-ref` fires the `reference-transaction` hook). Never throws.
+ */
+export function pinCheckpointTree(
+  repoRoot: string,
+  sessionId: string,
+  key: string,
+  tree: string,
+  env: NodeJS.ProcessEnv = process.env,
+): SaveResult {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return { ok: false, error: 'a pin needs a repository root' }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'a pin needs a session id' }
+    if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
+    const result = gitCheckedSync(['update-ref', checkpointPinRef(sessionId, key), tree], repoRoot, env)
+    if (!result.ok) return { ok: false, error: gitDetail(result.stderr, 'git update-ref failed') }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Drop one pin ref. A ref that is already gone is a no-op. Never throws. */
+export function unpinCheckpointTree(
+  repoRoot: string,
+  sessionId: string,
+  key: string,
+  env: NodeJS.ProcessEnv = process.env,
+): SaveResult {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return { ok: false, error: 'a pin needs a repository root' }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'a pin needs a session id' }
+    const result = gitCheckedSync(['update-ref', '-d', checkpointPinRef(sessionId, key)], repoRoot, env)
+    if (!result.ok) return { ok: false, error: gitDetail(result.stderr, 'git update-ref -d failed') }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Drop every pin ref of `sessionId` in `repoRoot` — the session's store is gone entirely,
+ * so no tree it named is owed a pin any more. Never throws.
+ */
+export function unpinSessionCheckpointTrees(
+  repoRoot: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): SaveResult {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return { ok: false, error: 'a pin needs a repository root' }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'a pin needs a session id' }
+    const neutral = neutralEnvForPins(repoRoot, env)
+    if (neutral === undefined) return { ok: false, error: 'cannot neutralise git configuration' }
+    const prefix = `${checkpointPinRef(sessionId, '')}`
+    const listed = gitWithNeutralSync(['for-each-ref', '--format=%(refname)', prefix], repoRoot, neutral)
+    if (!listed.ok) return { ok: false, error: gitDetail(listed.stderr, 'git for-each-ref failed') }
+    for (const line of listed.stdout.split('\n')) {
+      const ref = line.trim()
+      if (ref.length === 0 || !ref.startsWith(prefix)) continue
+      gitWithNeutralSync(['update-ref', '-d', ref], repoRoot, neutral)
+    }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Whether `tree` is still in the repository's object store: `git cat-file -e
+ * <tree>^{tree}` through the fail-closed neutraliser. `/rewind` asks this before forking
+ * the session, so a tree `git gc` pruned refuses the rewind before anything moves instead
+ * of failing after the fork (review B11).
+ */
+export async function ensureCheckpointTreeAvailable(
+  repoRoot: string,
+  tree: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<CheckpointTreeAvailability> {
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) {
+    return { ok: false, available: false, error: 'cwd must not be empty' }
+  }
+  if (!isTreeId(tree)) return { ok: false, available: false, error: `not a git tree id: ${String(tree)}` }
+  const result = await gitChecked(['cat-file', '-e', `${tree}^{tree}`], repoRoot, cleanGitEnv({ env }))
+  if (result.ok) return { ok: true, available: true }
+  if (result.neutraliseError === true || result.enoent === true) {
+    return { ok: false, available: false, error: gitDetail(result.stderr, 'git could not be neutralised') }
+  }
+  return {
+    ok: false,
+    available: false,
+    error: `git tree ${tree} is not in this repository any more (its objects were pruned) — the checkpoint cannot be restored`,
+  }
+}
+
+/** What one checkpoint entry pins: its own tree, plus its undo tree when it has one. */
+function entryPinPairs(entry: TurnCheckpoint): Array<{ key: string; tree: string }> {
+  const pairs: Array<{ key: string; tree: string }> = []
+  if (isTreeId(entry.tree)) pairs.push({ key: checkpointTurnPinKey(entry.turn), tree: entry.tree })
+  if (entry.rewind !== undefined && isTreeId(entry.rewind.tree)) {
+    pairs.push({ key: checkpointRewindPinKey(entry.turn), tree: entry.rewind.tree })
+  }
+  return pairs
+}
+
+/**
+ * Pin every tree the given entries name, grouped by the work tree that holds the objects
+ * so its configuration is neutralised once for the whole batch. Best effort: a pin that
+ * cannot be written (no git, placeholder tree id, untrusted config) never fails the save
+ * that asked for it — the pre-fork availability check is what reports a pruned tree.
+ */
+function pinEntryTrees(sessionId: string, entries: readonly TurnCheckpoint[], env: NodeJS.ProcessEnv): void {
+  const byRoot = new Map<string, Array<{ key: string; tree: string }>>()
+  for (const entry of entries) {
+    const root = entry.repoRoot
+    const pairs = entryPinPairs(entry)
+    if (typeof root !== 'string' || root.length === 0 || pairs.length === 0) continue
+    const list = byRoot.get(root)
+    if (list === undefined) byRoot.set(root, pairs)
+    else list.push(...pairs)
+  }
+  for (const [root, pairs] of byRoot) {
+    const neutral = neutralEnvForPins(root, env)
+    if (neutral === undefined) continue
+    for (const pair of pairs) {
+      gitWithNeutralSync(['update-ref', checkpointPinRef(sessionId, pair.key), pair.tree], root, neutral)
+    }
+  }
+}
+
+/**
+ * Release the pins of entries that left the store (the 50-turn cap, a prune past the target
+ * turn): every key the entry could hold is deleted, whether or not the entry names a
+ * work tree — the fallback root is the one the surviving entries live in.
+ */
+function unpinEntryTrees(
+  sessionId: string,
+  entries: readonly TurnCheckpoint[],
+  fallbackRepoRoot: string | undefined,
+  env: NodeJS.ProcessEnv,
+): void {
+  const byRoot = new Map<string, string[]>()
+  for (const entry of entries) {
+    const root = typeof entry.repoRoot === 'string' && entry.repoRoot.length > 0 ? entry.repoRoot : fallbackRepoRoot
+    if (typeof root !== 'string' || root.length === 0) continue
+    const keys = [checkpointTurnPinKey(entry.turn), checkpointRewindPinKey(entry.turn)]
+    const list = byRoot.get(root)
+    if (list === undefined) byRoot.set(root, keys)
+    else list.push(...keys)
+  }
+  for (const [root, keys] of byRoot) {
+    const neutral = neutralEnvForPins(root, env)
+    if (neutral === undefined) continue
+    for (const key of keys) {
+      gitWithNeutralSync(['update-ref', '-d', checkpointPinRef(sessionId, key)], root, neutral)
+    }
+  }
+}
+
+/** Pin the two trees a staged `/rewind` marker names. */
+function pinPendingRewindTrees(sessionId: string, pending: PendingRewindRecord, env: NodeJS.ProcessEnv): void {
+  const neutral = neutralEnvForPins(pending.repoRoot, env)
+  if (neutral === undefined) return
+  gitWithNeutralSync(['update-ref', checkpointPinRef(sessionId, PENDING_TREE_PIN_KEY), pending.tree], pending.repoRoot, neutral)
+  gitWithNeutralSync(['update-ref', checkpointPinRef(sessionId, PENDING_CURRENT_PIN_KEY), pending.currentTree], pending.repoRoot, neutral)
+}
+
+/** Release the two pins of a staged `/rewind` marker that has been cleared. */
+function unpinPendingRewindTrees(sessionId: string, pending: PendingRewindRecord, env: NodeJS.ProcessEnv): void {
+  const neutral = neutralEnvForPins(pending.repoRoot, env)
+  if (neutral === undefined) return
+  gitWithNeutralSync(['update-ref', '-d', checkpointPinRef(sessionId, PENDING_TREE_PIN_KEY)], pending.repoRoot, neutral)
+  gitWithNeutralSync(['update-ref', '-d', checkpointPinRef(sessionId, PENDING_CURRENT_PIN_KEY)], pending.repoRoot, neutral)
+}
+
 /**
  * Write one session's checkpoint list atomically as a versioned envelope (see
  * {@link writeAtomic} and {@link CHECKPOINT_STORE_VERSION}).
@@ -2003,6 +2409,13 @@ function writeCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv, fil
   // only record that a restore is owed, so a background `turn/end` save must carry it on.
   const result = writeStore(file, trimmed, pendingRewind)
   if (!result.ok) return result
+  // Pin the saved trees so `git gc` cannot prune the objects the store names, and release
+  // the pins of any turn the cap just dropped (v0.5.3 B11). Best effort: a pin that
+  // cannot be written never fails the capture.
+  pinEntryTrees(checkpoint.sessionId, [merged], env)
+  const keptTurns = new Set(trimmed.map(entry => entry.turn))
+  const evicted = all.filter(entry => !keptTurns.has(entry.turn))
+  if (evicted.length > 0) unpinEntryTrees(checkpoint.sessionId, evicted, merged.repoRoot, env)
   // This capture succeeded: a failure recorded for the turn no longer applies, and
   // any turn the cap just dropped is remembered so `/rewind` can name the cap.
   forgetFailure(checkpoint.sessionId, checkpoint.turn)
@@ -2075,6 +2488,14 @@ export function saveRewindState(
       const { kept: trimmed, droppedThrough } = applyCap(kept)
       const result = writeStore(file, trimmed, pendingRewind)
       if (!result.ok) return result
+      // The undo tree is what `/rewind 0` restores, so it is pinned like a checkpoint tree
+      // (and the entry's own tree re-pinned in case it was never pinned): a `git gc` run
+      // after the rewind must not prune the state the rewind left behind (v0.5.3 B11).
+      const updated = trimmed.find(entry => entry.turn === at)
+      if (updated !== undefined) pinEntryTrees(sessionId, [updated], env)
+      const keptTurns = new Set(trimmed.map(entry => entry.turn))
+      const evicted = all.filter(entry => !keptTurns.has(entry.turn))
+      if (evicted.length > 0) unpinEntryTrees(sessionId, evicted, root ?? prior?.repoRoot, env)
       if (droppedThrough !== undefined) {
         const meta = readMeta(sessionId, env)
         const next: StoreMeta = { ...meta, droppedThrough: Math.max(meta.droppedThrough ?? 0, droppedThrough) }
@@ -2201,6 +2622,9 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
         if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
         return { ok: true }
       }
+      const removedEntries = existing.filter(entry => entry.turn > maxTurn)
+      const fallbackRoot = kept.find(entry => entry.repoRoot !== undefined)?.repoRoot
+        ?? removedEntries.find(entry => entry.repoRoot !== undefined)?.repoRoot
       // A pruned-away store is removed outright — unless it carries a marker an earlier
       // build wrote inside the envelope, which is the record of a restore this session
       // owes, not a checkpoint. Deleting the file would lose it; an empty entry list beside
@@ -2208,10 +2632,16 @@ export function pruneCheckpoints(sessionId: string, maxTurn: number, env: NodeJS
       // survives the store being pruned away.)
       if (kept.length === 0 && pendingRewind === undefined) {
         rmSync(file, { force: true })
+        // No checkpoint of this session is owed a pin any more: drop every pin ref it
+        // holds, whatever keys the entries had (v0.5.3 B11).
+        if (fallbackRoot !== undefined) unpinSessionCheckpointTrees(fallbackRoot, sessionId, env)
       } else {
         const result = writeStore(file, kept, pendingRewind)
         if (!result.ok) return result
+        if (pendingRewind !== undefined) pinPendingRewindTrees(sessionId, pendingRewind, env)
       }
+      // The pruned turns are gone from the child: their trees need no pin any more.
+      if (removedEntries.length > 0) unpinEntryTrees(sessionId, removedEntries, fallbackRoot, env)
       if (metaChanged) writeMeta(sessionId, env, { ...meta, failures })
       return { ok: true }
     })
@@ -2253,7 +2683,13 @@ export function savePendingRewind(
     return withStoreLock(sessionId, env, () => {
       const { unsupportedVersion } = readStore(sessionId, env)
       if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
-      return writePendingRewindSidecar(sessionId, env, validated)
+      const written = writePendingRewindSidecar(sessionId, env, validated)
+      if (!written.ok) return written
+      // A staged marker names two trees a crash recovery will restore (the target and the
+      // recovery point): pin both, so a `git gc` before the next launch cannot prune the
+      // state the rewind still owes (v0.5.3 B11).
+      pinPendingRewindTrees(sessionId, validated, env)
+      return written
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -2296,16 +2732,28 @@ export function clearPendingRewind(sessionId: string, env: NodeJS.ProcessEnv = p
       const sidecar = pendingRewindPath(sessionId, env)
       const hadSidecar = existsSync(sidecar)
       if (!hadSidecar && pendingRewind === undefined) return { ok: true }
+      // The marker's own two trees were pinned when it was staged: read the record now,
+      // while it still exists, so its pins can be released with it.
+      const staged = (hadSidecar ? readPendingRewindSidecar(sessionId, env) : undefined) ?? pendingRewind
       if (hadSidecar) rmSync(sidecar, { force: true })
-      if (pendingRewind === undefined) return { ok: true }
+      if (pendingRewind === undefined) {
+        if (staged !== undefined) unpinPendingRewindTrees(sessionId, staged, env)
+        return { ok: true }
+      }
       // A marker written inside the store by an earlier build: drop it from the envelope
       // the same way an ordinary clear did, keeping every entry.
       if (corrupt) preserveCorruptStore(file)
       if (entries.length === 0) {
         rmSync(file, { force: true })
+        // The store is gone entirely: release the marker's pins and any pin the removed
+        // entries held (v0.5.3 B11).
+        if (staged !== undefined) unpinPendingRewindTrees(sessionId, staged, env)
+        if (staged !== undefined) unpinSessionCheckpointTrees(staged.repoRoot, sessionId, env)
         return { ok: true }
       }
-      return writeStore(file, entries)
+      const result = writeStore(file, entries)
+      if (staged !== undefined) unpinPendingRewindTrees(sessionId, staged, env)
+      return result
     })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }

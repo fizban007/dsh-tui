@@ -12,6 +12,17 @@ export interface ReplayResult {
   hiddenTurns: number
   /** Cumulative usage of the replayed log's settled requests, when any carried usage. */
   sessionUsage?: SessionUsage
+  /**
+   * The prompt that started each completed turn, indexed by `turn - 1`: the first
+   * user-authored `user/message` between the previous `turn/end` and this one, `''` when the
+   * turn carried none (a native command's turn, or an empty turn).
+   *
+   * Indexed by the absolute `turn/end` ordinal — the same numbering checkpoints and
+   * `/rewind` use — rather than by the replayed (meaningful) turns, and by turns rather
+   * than by the flat list of user items, so a steered second message inside a turn never
+   * shifts another turn's label (review B05).
+   */
+  turnPrompts: string[]
 }
 
 /**
@@ -59,6 +70,12 @@ export function replayEvents(
   let firstPrompt: string | undefined
   let compacted = false
   let sessionUsage: SessionUsage | undefined
+  /** The prompt that started the turn now being replayed (its first user message). */
+  let pendingTurnPrompt: string | undefined
+  /** Completed turns seen so far: the absolute turn number of the next `turn/end`. */
+  let turnEnds = 0
+  /** Per completed turn (index = `turn - 1`): the prompt that started it, `''` when none. */
+  const turnPrompts: string[] = []
   const countUsage = (raw: unknown): void => {
     const usage = record(raw)
     if (usage === undefined) return
@@ -103,6 +120,11 @@ export function replayEvents(
       }
       case 'turn/end': {
         const turn = ensureTurn(time)
+        // Number the turn by its `turn/end` ordinal — the same count `countTurnEnds` and
+        // the checkpoints use — so the per-turn prompt map survives turns with no content.
+        turnEnds += 1
+        turnPrompts[turnEnds - 1] = pendingTurnPrompt ?? ''
+        pendingTurnPrompt = undefined
         const rawReason = data.reason
         const kind = typeof rawReason === 'string' ? rawReason : String(rawReason?.kind ?? 'ended')
         const why = typeof rawReason === 'object' && rawReason !== null && rawReason.reason !== undefined
@@ -129,6 +151,9 @@ export function replayEvents(
         const text = textFromBlocks(data.content).trim()
         if (text.length > 0) {
           if (firstPrompt === undefined) firstPrompt = text.replace(/\s+/g, ' ').slice(0, 80)
+          // The turn's label is its FIRST user message: a steered follow-up inside the same
+          // turn stays a message of that turn instead of renaming it (review B05).
+          if (pendingTurnPrompt === undefined) pendingTurnPrompt = text
           const turn = ensureTurn(time)
           turn.items.push({ id: nextId(), kind: 'user', text })
           if (compacted) {
@@ -211,6 +236,7 @@ export function replayEvents(
     ...(title === undefined ? {} : { title }),
     turns: kept.length,
     hiddenTurns,
+    turnPrompts,
     ...(sessionUsage === undefined ? {} : { sessionUsage }),
   }
 }

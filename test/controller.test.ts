@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { checkpointMetaPath, checkpointMissReason, checkpointsPath, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointMissReason, checkpointsPath, ensureCheckpointTreeAvailable, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState, unpinSessionCheckpointTrees } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
@@ -2300,22 +2300,31 @@ describe('SessionController', () => {
       }
       const controller = new SessionController(connection)
       const parent = controller.getSnapshot().sessionId
-      // A checkpoint whose tree this repository does not hold: the snapshot succeeds
-      // (so the rewind may proceed) but the restore cannot.
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree: 'b'.repeat(40), createdAt: 1, repoRoot: repo })
+      // A real checkpoint tree (the pre-fork availability check passes, review B11) whose
+      // checkout step then fails: the snapshot succeeds so the rewind may proceed, the fork
+      // happens, and only the restore cannot finish.
+      const tree = (await gitTreeSnapshot(repo)) ?? ''
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 4, tree, createdAt: 1, repoRoot: repo })
       ;(controller as unknown as { turnCount: number }).turnCount = 2
 
-      const info = await controller.rewindSession(1)
-      expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, at: 4, origin: 'rewind' }])
-      expect(info).toMatchObject({ sessionId: 'child-nogit', treeRestored: false })
-      // The conversation still rewound: the child is active and an error notice explains the tree.
-      expect(controller.getSnapshot().sessionId).toBe('child-nogit')
-      const notices = controller.getSnapshot().items
-        .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
-        .map(item => item.text)
-      expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
-      // The move itself is still noted, before the tree error.
-      expect(notices).toContain(`Rewound 1 turn to child-no from ${parent.slice(0, 8)} · turn 1`)
+      const spy = vi.spyOn(checkpointState, 'restoreGitTree').mockResolvedValue({
+        ok: false, restored: 0, removed: 0, error: 'simulated checkout failure',
+      })
+      try {
+        const info = await controller.rewindSession(1)
+        expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: parent, at: 4, origin: 'rewind' }])
+        expect(info).toMatchObject({ sessionId: 'child-nogit', treeRestored: false })
+        // The conversation still rewound: the child is active and an error notice explains the tree.
+        expect(controller.getSnapshot().sessionId).toBe('child-nogit')
+        const notices = controller.getSnapshot().items
+          .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+          .map(item => item.text)
+        expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
+        // The move itself is still noted, before the tree error.
+        expect(notices).toContain(`Rewound 1 turn to child-no from ${parent.slice(0, 8)} · turn 1`)
+      } finally {
+        spy.mockRestore()
+      }
     } finally {
       if (previousState === undefined) delete process.env.XDG_STATE_HOME
       else process.env.XDG_STATE_HOME = previousState
@@ -3229,6 +3238,290 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     expect(queries().at(-1)).toEqual({ sessionId, contentBlocks: [{ type: 'text', text: 'only edited' }] })
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
   })
+
+  it('keeps the queued head when the next turn starts in the same notification chunk (review B03)', async () => {
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('A')).toBe(true)
+    expect(controller.enqueuePrompt('B')).toBe(true)
+
+    // A completed turn, its idle status and the next turn's running status arrive in one
+    // chunk: the drain's microtask then runs against a turn that is already running.
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.status', { sessionId, status: 'running' })
+    await flush()
+
+    // The head was never removed, so A is not lost: nothing went out for it.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['A', 'B'])
+    expect(queries()).toEqual([{ sessionId, contentBlocks: [{ type: 'text', text: 'first' }] }])
+
+    // The running turn completes: the queue drains A, then B.
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await until(() => queries().length >= 2)
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'A' }] },
+    ])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['B'])
+
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await until(() => queries().length >= 3)
+    expect(queries().at(-1)).toEqual({ sessionId, contentBlocks: [{ type: 'text', text: 'B' }] })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+})
+
+describe('session/query receipts and native command completions (review B01)', () => {
+  it('settles ordinary prompts and a native command without a dangling completion count (B01)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-b01-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(dir, 'state')
+    try {
+      let promptCount = 0
+      let commandCount = 0
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first prompt' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 1, time: 2000, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 3000, data: { turn: 2 } },
+        { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second prompt' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 4, time: 4000, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection, notify, calls } = fakeConnection({
+        // The installed SDK's receipt: an ordinary prompt settles through status/turn-end,
+        // a native command through one correlated `session.query.completed`.
+        'session/query': (params: any) => {
+          const text = String(params?.contentBlocks?.[0]?.text ?? '')
+          if (text.startsWith('/')) {
+            commandCount += 1
+            return { kind: 'command', execution: { commandId: `cmd-${commandCount}` } }
+          }
+          promptCount += 1
+          return { kind: 'prompt', messageId: `msg-${promptCount}` }
+        },
+        'session/fork': (params: any) => ({ sessionId: 'child-b01', at: params.at }),
+        'session/history': () => ({ sessionId: 'child-b01', header: { cwd: dir }, total: log.length, events: log, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: dir }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': (params: any) => ({
+          selection: {
+            provider: params.provider ?? 'flare',
+            model: params.model ?? 'local-model',
+            ...(typeof params.reasoningEffort === 'string' ? { reasoningEffort: params.reasoningEffort } : {}),
+          },
+        }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+
+      // Two ordinary prompts: no completion ever arrives for them; status + turn/end settle.
+      for (const text of ['first prompt', 'second prompt']) {
+        await controller.submit(text)
+        notify('session.status', { sessionId, status: 'running' })
+        notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        notify('session.status', { sessionId, status: 'idle' })
+        expect(controller.getSnapshot().inFlight, text).toBe(false)
+      }
+
+      // A native command: the correlated completion is what ends it (a native command's
+      // turn need not emit its own turn/end).
+      await controller.submit('/permission read-only', false)
+      expect(controller.getSnapshot().inFlight).toBe(true)
+      notify('session.query.completed', { sessionId, commandId: 'cmd-1', finishReason: 'stop' })
+      expect(controller.getSnapshot().inFlight).toBe(false)
+
+      // A second command whose completion reports a failure still ends the command.
+      await controller.submit('/compact', false)
+      expect(controller.getSnapshot().inFlight).toBe(true)
+      notify('session.query.completed', { sessionId, commandId: 'cmd-2', finishReason: 'error' })
+      expect(controller.getSnapshot().inFlight).toBe(false)
+
+      // Nothing dangles: `/rewind` is not refused as still running.
+      const info = await controller.rewindSession(1, { restoreTree: false })
+      expect(info).toMatchObject({ sessionId: 'child-b01', turn: 1, turnsBack: 1, at: 1, conversationOnly: true })
+      expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId, at: 1, origin: 'rewind' }])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('matches a command completion that arrives before its receipt (B01)', async () => {
+    let release: (value: unknown) => void = () => {}
+    const receipt = new Promise(resolve => { release = resolve })
+    const { connection, notify } = fakeConnection({ 'session/query': () => receipt })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const pending = controller.submit('/compact', false)
+    // Let the query go out: its receipt is now in flight.
+    await new Promise(resolve => { setImmediate(resolve) })
+    // The SDK sends a command's lifecycle notifications before the query response.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-early', finishReason: 'stop' })
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    release({ kind: 'command', execution: { commandId: 'cmd-early' } })
+    await pending
+    // The receipt consumed its early completion: nothing is left outstanding.
+    expect(controller.getSnapshot().inFlight).toBe(false)
+  })
+
+  it('ignores a late command completion for a finished command while a later prompt runs (B01)', async () => {
+    const { connection, notify } = fakeConnection({
+      'session/query': (params: any) => {
+        const text = String(params?.contentBlocks?.[0]?.text ?? '')
+        return text.startsWith('/')
+          ? { kind: 'command', execution: { commandId: 'cmd-1' } }
+          : { kind: 'prompt', messageId: 'msg-1' }
+      },
+    })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+
+    await controller.submit('/permission workspace-write', false)
+    notify('session.query.completed', { sessionId, commandId: 'cmd-1', finishReason: 'stop' })
+    expect(controller.getSnapshot().inFlight).toBe(false)
+
+    await controller.submit('do the thing')
+    notify('session.status', { sessionId, status: 'running' })
+    // A duplicate completion for the finished command must not settle the running prompt.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-1', finishReason: 'stop' })
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    // The prompt itself has no completion: status idle settles it.
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    expect(controller.getSnapshot().inFlight).toBe(false)
+  })
+})
+
+describe('rewind labels follow turn boundaries, not user messages (review B05)', () => {
+  it('labels each turn by the prompt that started it when a steer joined an earlier turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-b05-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(dir, 'state')
+    try {
+      const { connection, notify } = fakeConnection({ 'session/steer': () => ({ steered: true }) })
+      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+
+      const endTurn = (): void => {
+        notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        notify('session.status', { sessionId, status: 'idle' })
+      }
+      // Turn 1: prompt A with a steered follow-up S inside it.
+      await controller.submit('A')
+      notify('session.status', { sessionId, status: 'running' })
+      await controller.steer('S')
+      endTurn()
+      await controller.submit('B')
+      notify('session.status', { sessionId, status: 'running' })
+      endTurn()
+      await controller.submit('C')
+      notify('session.status', { sessionId, status: 'running' })
+      endTurn()
+
+      // Turn 2's label is B — the prompt that started it — not S, the steered follow-up
+      // inside turn 1, and turn 3's is C (not B).
+      expect(controller.rewindTargets()).toEqual([
+        { turnsBack: 1, turn: 3, text: 'C', hasCheckpoint: false },
+        { turnsBack: 2, turn: 2, text: 'B', hasCheckpoint: false },
+      ])
+      // The transcript really holds both messages of turn 1 before B.
+      const userTexts = controller.getSnapshot().items
+        .filter(item => item.kind === 'user')
+        .map(item => (item as { text: string }).text)
+      expect(userTexts).toEqual(['A', 'S', 'B', 'C'])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a turn with no user message empty instead of borrowing another prompt (B05)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-b05-empty-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(dir, 'state')
+    try {
+      const { connection, notify } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      const completeTurn = (): void => {
+        notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        notify('session.status', { sessionId, status: 'idle' })
+      }
+
+      await controller.submit('first')
+      notify('session.status', { sessionId, status: 'running' })
+      completeTurn()
+      // A native command's turn: submitted without an echo, so it has no user message.
+      await controller.submit('/compact', false)
+      completeTurn()
+      await controller.submit('third')
+      notify('session.status', { sessionId, status: 'running' })
+      completeTurn()
+
+      expect(controller.rewindTargets()).toEqual([
+        { turnsBack: 1, turn: 3, text: 'third', hasCheckpoint: false },
+        { turnsBack: 2, turn: 2, text: '', hasCheckpoint: false },
+      ])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('restores the same per-turn labels from a replayed history (B05)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-b05-replay-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(dir, 'state')
+    try {
+      const events = [
+        { type: 'turn/start', time: 1000, data: { turn: 1 } },
+        { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'A' }], source: { kind: 'user' } } },
+        { type: 'user/message', time: 1002, data: { content: [{ type: 'text', text: 'S' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 3000, data: { turn: 2 } },
+        { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'B' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+        { type: 'turn/start', time: 5000, data: { turn: 3 } },
+        { type: 'user/message', time: 5001, data: { content: [{ type: 'text', text: 'C' }], source: { kind: 'user' } } },
+        { type: 'turn/end', time: 6000, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection } = fakeConnection({
+        'session/history': () => ({ sessionId: 'old-session', header: { cwd: dir }, total: events.length, events, nextCursor: null }),
+        'session/working-directory/get': () => ({ cwd: dir }),
+      })
+      const controller = new SessionController(connection)
+      await controller.resumeSession('old-session')
+      // Replay associates prompts with the same turn boundaries the live path does: turn
+      // 2's label is B (the steered S belongs to turn 1), turn 3's is C.
+      expect(controller.rewindTargets()).toEqual([
+        { turnsBack: 1, turn: 3, text: 'C', hasCheckpoint: false },
+        { turnsBack: 2, turn: 2, text: 'B', hasCheckpoint: false },
+      ])
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('staged pending rewind and unreplayable checkpoints', () => {
@@ -3340,25 +3633,34 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
   it('clears the pending rewind when the live tree restore fails (H1)', async () => {
     const fx = fixture('dsh-tui-pending-fail-')
     try {
-      // A tree this repository does not hold: the restore is attempted and fails.
-      const missingTree = 'b'.repeat(40)
+      // A real tree (so the pre-fork availability check passes, review B11): the live
+      // restore is attempted and fails at the checkout step.
+      writeFileSync(join(fx.repo, 'a.txt'), 'one\n', 'utf8')
+      const tree = (await gitTreeSnapshot(fx.repo)) ?? ''
       const { connection } = bridge(fx.repo, twoTurnLog, 'child-fail')
       const controller = new SessionController(connection)
       const parent = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 2
-      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: missingTree, createdAt: 1, repoRoot: fx.repo })
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree, createdAt: 1, repoRoot: fx.repo })
       writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
 
-      const info = await controller.rewindSession(1)
-      expect(info).toMatchObject({ sessionId: 'child-fail', treeRestored: false })
-      // The live attempt settled: its failure is already on screen, so the marker must not
-      // outlive it. `pendingRewind` on disk means the process died mid-restore, nothing else.
-      expect(loadPendingRewind('child-fail')).toBeUndefined()
-      // The tree is untouched and the transcript does not claim it was restored.
-      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
-      const notices = noticesOf(controller)
-      expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
-      expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+      const spy = vi.spyOn(checkpointState, 'restoreGitTree').mockResolvedValue({
+        ok: false, restored: 0, removed: 0, error: 'simulated checkout failure',
+      })
+      try {
+        const info = await controller.rewindSession(1)
+        expect(info).toMatchObject({ sessionId: 'child-fail', treeRestored: false })
+        // The live attempt settled: its failure is already on screen, so the marker must not
+        // outlive it. `pendingRewind` on disk means the process died mid-restore, nothing else.
+        expect(loadPendingRewind('child-fail')).toBeUndefined()
+        // The tree is untouched and the transcript does not claim it was restored.
+        expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+        const notices = noticesOf(controller)
+        expect(notices.some(text => text.startsWith('rewind: the working tree was not restored'))).toBe(true)
+        expect(notices.some(text => text.startsWith('Completed interrupted rewind'))).toBe(false)
+      } finally {
+        spy.mockRestore()
+      }
     } finally {
       fx.restore()
     }
@@ -4005,6 +4307,118 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       expect(stored.find(entry => entry.turn === 1)).toMatchObject({ tree: tree1, seq: 2 })
       expect(stored.find(entry => entry.turn === 2)).toMatchObject({ tree: tree2, seq: 5 })
       expect(noticesOf(controller).some(text => text.includes('history page failed'))).toBe(true)
+    } finally {
+      fx.restore()
+    }
+  })
+})
+
+describe('rewind refuses a pruned checkpoint tree before forking (review B11)', () => {
+  /** A git repository at `a.txt = one` plus an isolated checkpoint state dir. */
+  function fixture(prefix: string): { repo: string; restore: () => void } {
+    const repo = mkdtempSync(join(tmpdir(), `${prefix}repo-`))
+    const state = mkdtempSync(join(tmpdir(), `${prefix}state-`))
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(state, 'state')
+    return {
+      repo,
+      restore: () => {
+        if (previousState === undefined) delete process.env.XDG_STATE_HOME
+        else process.env.XDG_STATE_HOME = previousState
+        rmSync(repo, { recursive: true, force: true })
+        rmSync(state, { recursive: true, force: true })
+      },
+    }
+  }
+
+  /** Two completed turns with no `seq`: positions are log indices. */
+  const twoTurnLog = [
+    { type: 'turn/start', time: 1000, data: { turn: 1 } },
+    { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+    { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    { type: 'turn/start', time: 3000, data: { turn: 2 } },
+    { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+    { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+  ]
+
+  /** A fake bridge whose history is `twoTurnLog` and whose `session/fork` yields `childId`. */
+  function bridge(repo: string, childId: string): ReturnType<typeof fakeConnection> {
+    const fake = fakeConnection({
+      'session/resume': () => ({}),
+      'session/fork': (params: any) => ({ sessionId: childId, at: params.at }),
+      'session/history': (params: any) => ({
+        sessionId: params.sessionId, header: { cwd: repo }, total: twoTurnLog.length, events: twoTurnLog, nextCursor: null,
+      }),
+      'session/working-directory/get': () => ({ cwd: repo }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(fake.connection.target as unknown as { cwd: string }).cwd = repo
+    ;(fake.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+    }
+    return fake
+  }
+
+  /** Two uncommitted snapshots plus their stored checkpoints, and a controller at turn 2. */
+  async function staged(fx: { repo: string }, childId: string) {
+    // Uncommitted content: the snapshot trees' objects are reachable from nothing but the
+    // pin refs a checkpoint writes, so losing those lets `git gc --prune=now` drop them.
+    writeFileSync(join(fx.repo, 'a.txt'), 'uncommitted one\n', 'utf8')
+    const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+    writeFileSync(join(fx.repo, 'a.txt'), 'uncommitted two\n', 'utf8')
+    const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+    const { connection, calls } = bridge(fx.repo, childId)
+    const controller = new SessionController(connection)
+    const parent = controller.getSnapshot().sessionId
+    ;(controller as unknown as { turnCount: number }).turnCount = 2
+    saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+    saveCheckpoint({ sessionId: parent, turn: 2, seq: 5, tree: tree2, createdAt: 2, repoRoot: fx.repo })
+    return { controller, parent, tree1, tree2, calls }
+  }
+
+  it('refuses a rewind whose checkpoint tree git gc pruned, before the fork (B11)', async () => {
+    const fx = fixture('dsh-tui-b11-pruned-')
+    try {
+      const { controller, parent, tree1, calls } = await staged(fx, 'child-pruned')
+      // Simulate maintenance after the pins were lost: the tree objects become unreachable
+      // and `git gc --prune=now` drops them while the store still names the tree.
+      expect(unpinSessionCheckpointTrees(fx.repo, parent).ok).toBe(true)
+      execFileSync('git', ['-C', fx.repo, 'gc', '--prune=now'], { stdio: 'ignore' })
+      expect(await ensureCheckpointTreeAvailable(fx.repo, tree1)).toMatchObject({ ok: false, available: false })
+
+      await expect(controller.rewindSession(1)).rejects
+        .toThrow(/refusing to rewind: the checkpoint for turn 1 cannot be restored .*not in this repository/)
+
+      // Nothing moved: the conversation was never forked and the working tree is untouched.
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('uncommitted two\n')
+      // A refused rewind records no pre-rewind recovery point either.
+      const stored = loadCheckpoints(parent).find(entry => entry.turn === 2)
+      expect(stored?.rewind).toBeUndefined()
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('restores a pinned checkpoint tree that survives git gc --prune=now (B11 control)', async () => {
+    const fx = fixture('dsh-tui-b11-pinned-')
+    try {
+      const { controller, tree1, calls } = await staged(fx, 'child-pinned')
+      // The pin refs the checkpoint wrote keep the objects alive across the same prune.
+      execFileSync('git', ['-C', fx.repo, 'gc', '--prune=now'], { stdio: 'ignore' })
+      expect(await ensureCheckpointTreeAvailable(fx.repo, tree1)).toMatchObject({ ok: true, available: true })
+
+      const info = await controller.rewindSession(1)
+      expect(info).toMatchObject({ sessionId: 'child-pinned', turn: 1, treeRestored: true })
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(true)
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('uncommitted one\n')
     } finally {
       fx.restore()
     }

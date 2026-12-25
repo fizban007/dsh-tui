@@ -12,6 +12,76 @@ export interface RawOptions {
   prompt: string
   json: boolean
   yes: boolean
+  /**
+   * Treat a token-limited answer (`length` / `max-tokens`) as success. Off by default:
+   * a truncated answer is an incomplete outcome for shell automation unless the caller
+   * opts in explicitly.
+   */
+  allowTruncated?: boolean
+}
+
+/**
+ * Finish reasons that mean the turn produced its complete answer. The bridge reports
+ * dsh's own `turn/end` reason kinds (`completed`, `max-tokens`, `aborted`, …); a stock
+ * or third-party server reports the provider's spelling (`stop`, `length`, …), so both
+ * vocabularies are understood.
+ */
+const COMPLETE_FINISH_REASONS = new Set(['completed', 'stop', 'end_turn', 'end-turn', 'stop_sequence'])
+
+/** Finish reasons that mean the answer was cut short by its output-token budget. */
+const TRUNCATED_FINISH_REASONS = new Set([
+  'length', 'max_tokens', 'max-tokens', 'maxtokens', 'max_output_tokens', 'max-output-tokens',
+  'content_filter', 'content-filter',
+])
+
+function normalizedFinish(finishReason: string | undefined): string {
+  return typeof finishReason === 'string' ? finishReason.trim().toLowerCase() : ''
+}
+
+/** Whether `finishReason` names a complete answer. */
+export function rawFinishIsComplete(finishReason: string | undefined): boolean {
+  return COMPLETE_FINISH_REASONS.has(normalizedFinish(finishReason))
+}
+
+/** Whether `finishReason` names an answer cut short by the output-token budget. */
+export function rawFinishIsTruncated(finishReason: string | undefined): boolean {
+  return TRUNCATED_FINISH_REASONS.has(normalizedFinish(finishReason))
+}
+
+export interface RawOutcome {
+  finishReason?: string
+  /** How the child died, when it exited before the turn completed. */
+  exited?: string
+  interrupted?: boolean
+  allowTruncated?: boolean
+}
+
+/**
+ * The exit code for one settled `dst raw` query.
+ *
+ * 0 is reserved for a complete answer: an interrupted run, a child that exited before the
+ * turn completed, and any incomplete finish reason (`length` / `max-tokens`, `aborted`,
+ * `interrupted`, `blocked`, `error`, an unknown or missing reason) are nonzero so shell
+ * automation never mistakes truncated output for success. `allowTruncated` (the
+ * `--allow-truncated` flag) opts a token-limited answer back into 0; a child exit and an
+ * interrupt still fail.
+ */
+export function rawExitCode(outcome: RawOutcome): number {
+  if (outcome.interrupted === true || outcome.exited !== undefined) return 1
+  if (rawFinishIsComplete(outcome.finishReason)) return 0
+  if (outcome.allowTruncated === true && rawFinishIsTruncated(outcome.finishReason)) return 0
+  return 1
+}
+
+/** One line describing why a settled run is exiting nonzero, for the stderr notice. */
+function incompleteReason(finishReason: string | undefined, allowTruncated: boolean): string {
+  if (rawFinishIsTruncated(finishReason)) {
+    return `raw: the answer was truncated (finish=${String(finishReason)})${allowTruncated ? '' : ' — pass --allow-truncated to treat it as success'}`
+  }
+  if (finishReason === undefined || finishReason.length === 0) {
+    return 'raw: the turn ended without a finish reason — the answer may be incomplete'
+  }
+  return `raw: the turn ended incomplete (finish=${finishReason})`
 }
 
 function preview(value: string, limit = 140): string {
@@ -157,7 +227,20 @@ export async function runRaw(options: RawOptions): Promise<number> {
         console.log(completed.finalResponse)
       }
     }
-    return interrupted || completed.finishReason === 'error' || completed.exited !== undefined ? 1 : 0
+    // Exit 0 only for a complete answer (see `rawExitCode`): a truncated or otherwise
+    // incomplete turn is a failure for shell automation unless `--allow-truncated` opts a
+    // token-limited answer back in.
+    const allowTruncated = options.allowTruncated === true
+    const exitCode = rawExitCode({
+      ...(completed.finishReason === undefined ? {} : { finishReason: completed.finishReason }),
+      ...(completed.exited === undefined ? {} : { exited: completed.exited }),
+      interrupted,
+      allowTruncated,
+    })
+    if (exitCode !== 0 && completed.exited === undefined && !options.json) {
+      console.error(incompleteReason(completed.finishReason, allowTruncated))
+    }
+    return exitCode
   } catch (error) {
     if (error instanceof Error && error.message === 'aborted') return 130
     console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)
