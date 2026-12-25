@@ -1,12 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_UPDATE_REPO,
   UpdateInputError,
   compareSemver,
   detectInstallMode,
+  detectInstallModeDetail,
   isGitCheckout,
   parseBaseSemver,
   parseSemver,
@@ -46,6 +48,12 @@ type Rule = [prefix: string, patch: Partial<UpdateRunnerResult>]
  * A scripted runner: `key` is `<cmd> <args...>`; the first rule whose key is a prefix of the
  * call matches, and every unmatched command succeeds silently. `onCall` runs after recording
  * (so a test can materialise the clone dir it was just asked to create).
+ *
+ * An unmatched `npm prefix -g` answers with the prefix that makes the call's `cwd` the
+ * globally installed package (`<prefix>/lib/node_modules/dsh-tui` on POSIX): a temp
+ * `globalRoot()` is then detected as the npm-global install, as it is in production. Tests
+ * that want an `unsupported` verdict give `npm prefix -g` an explicit rule pointing at some
+ * other prefix (or a failing one).
  */
 function scripted(
   rules: Rule[] = [],
@@ -65,14 +73,54 @@ function scripted(
     for (const [prefix, patch] of rules) {
       if (key.startsWith(prefix)) return { ...OK, ...patch }
     }
+    if (key === 'npm prefix -g' && opts.cwd !== undefined) {
+      return { ...OK, stdout: `${globalPrefixFor(opts.cwd)}\n` }
+    }
     return { ...OK }
   }
   return { runner, calls }
 }
 
-/** A package root that is NOT a linked git checkout (global npm install mode). */
+/**
+ * A runner that behaves like the scripted one EXCEPT that `npm prefix -g` points somewhere
+ * else entirely, so the package root is an `unsupported` install.
+ */
+function scriptedUnsupported(
+  rules: Rule[] = [],
+  onCall?: (call: Call) => void,
+): { runner: UpdateRunner; calls: Call[] } {
+  const other = temp('dsh-tui-other-prefix-')
+  return scripted([['npm prefix -g', { stdout: `${other}\n` }], ...rules], onCall)
+}
+
+/**
+ * The npm global prefix whose installed package is `root`
+ * (`<prefix>/lib/node_modules/dsh-tui` on POSIX, `<prefix>/node_modules/dsh-tui` on
+ * Windows), derived from a real `globalRoot()` path.
+ */
+function globalPrefixFor(root: string): string {
+  const real = ((): string => {
+    try {
+      return realpathSync(root)
+    } catch {
+      return root
+    }
+  })()
+  return process.platform === 'win32' ? dirname(dirname(real)) : dirname(dirname(dirname(real)))
+}
+
+/**
+ * A package root that is NOT a linked git checkout: it sits exactly where an npm global
+ * install puts the package (`<prefix>/lib/node_modules/dsh-tui` on POSIX), so the install
+ * probe detects `global` mode when the scripted `npm prefix -g` answers with that prefix.
+ */
 function globalRoot(): string {
-  return temp('dsh-tui-update-pkg-')
+  const prefix = temp('dsh-tui-update-prefix-')
+  const root = process.platform === 'win32'
+    ? join(prefix, 'node_modules', 'dsh-tui')
+    : join(prefix, 'lib', 'node_modules', 'dsh-tui')
+  mkdirSync(root, { recursive: true })
+  return root
 }
 
 /** A package root that IS a linked git checkout (`.git` present), with a package.json. */
@@ -81,6 +129,69 @@ function checkoutRoot(version = '0.5.0'): string {
   mkdirSync(join(root, '.git'))
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'dsh-tui', version }))
   return root
+}
+
+/** The commit a checkout test starts on, and the commit it moves to. */
+const HEAD_COMMIT = 'abc123def4567890abc123def4567890abc123de'
+const MOVED_COMMIT = '9999888877776666555544443333222211110000'
+
+/** Make `<root>/dist` look like a working build, so a rollback can be judged usable. */
+function touchDist(root: string): void {
+  mkdirSync(join(root, 'dist'), { recursive: true })
+  writeFileSync(join(root, 'dist', 'cli.js'), '// built\n')
+}
+
+/**
+ * A scripted checkout runner whose git state behaves like a real repository:
+ * - `symbolic-ref --quiet --short HEAD` reports `branch` (or fails → detached start);
+ * - `rev-parse HEAD` reports the starting commit until a merge or detached checkout has
+ *   happened, then the moved commit (a no-op merge leaves it at the starting commit);
+ * - everything else comes from the `rules` (first matching prefix wins) or succeeds.
+ */
+function scriptedCheckout(
+  rules: Rule[] = [],
+  options: {
+    branch?: string | null
+    head?: string
+    moved?: string
+    noopMerge?: boolean
+    onCall?: (call: Call) => void
+    /** Per-call response for commands no rule matches (e.g. a build that fails once). */
+    respond?: (key: string, call: Call) => UpdateRunnerResult | undefined
+  } = {},
+): { runner: UpdateRunner; calls: Call[] } {
+  const head = options.head ?? HEAD_COMMIT
+  const moved = options.moved ?? MOVED_COMMIT
+  const branch = options.branch === undefined ? 'main' : options.branch
+  let movedYet = false
+  const calls: Call[] = []
+  const runner: UpdateRunner = (cmd, args, opts) => {
+    const call: Call = {
+      cmd,
+      args: [...args],
+      ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+      ...(opts.env === undefined ? {} : { env: opts.env }),
+    }
+    calls.push(call)
+    options.onCall?.(call)
+    const key = `${cmd} ${args.join(' ')}`
+    if (key === 'git merge --ff-only FETCH_HEAD' || key === 'git checkout --detach FETCH_HEAD') {
+      if (!options.noopMerge) movedYet = true
+    }
+    for (const [prefix, patch] of rules) {
+      if (key.startsWith(prefix)) return { ...OK, ...patch }
+    }
+    if (key === 'git symbolic-ref --quiet --short HEAD') {
+      return branch === null
+        ? { ok: false, status: 1, stdout: '', stderr: '' }
+        : { ...OK, stdout: `${branch}\n` }
+    }
+    if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${movedYet ? moved : head}\n` }
+    const answered = options.respond?.(key, call)
+    if (answered !== undefined) return answered
+    return { ...OK }
+  }
+  return { runner, calls }
 }
 
 function lsRemoteOutput(...tags: string[]): string {
@@ -237,8 +348,11 @@ describe('runUpdate: --check', () => {
     })).toBe(0)
     expect(plain.errors).toEqual([])
     expect(plain.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
-    // Only the tag listing ran: nothing was cloned, installed or built.
-    expect(calls.map(callKey)).toEqual([`git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`])
+    // Only the install-mode probe and the tag listing ran: nothing was cloned, installed or built.
+    expect(calls.map(callKey)).toEqual([
+      'npm prefix -g',
+      `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
+    ])
 
     const json = collect()
     expect(await runUpdate({
@@ -452,10 +566,13 @@ describe('runUpdate: global npm install mode', () => {
       version: '0.4.0',
       ref: 'v0.4.0',
       repoUrl: 'git@example.com:fork/dsh-tui.git',
+      warning: 'using a non-default repository: git@example.com:fork/dsh-tui.git',
     })
+    // The warning lives in the JSON report, never on stderr.
+    expect(io.errors).toEqual([])
   })
 
-  it('uses pnpm when the clone has a lockfile, falling back to a plain pnpm install', async () => {
+  it('fails instead of falling back to an unfrozen pnpm install when the frozen install fails', async () => {
     const root = globalRoot()
     let cloneDir = ''
     const { runner, calls } = scripted(
@@ -477,18 +594,17 @@ describe('runUpdate: global npm install mode', () => {
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.3.2', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
-    })).toBe(0)
+    })).toBe(1)
     expect(calls.map(callKey)).toEqual([
       'npm prefix -g',
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
       `git clone --depth 1 --branch v0.4.0 -- ${DEFAULT_UPDATE_REPO} ${cloneDir}`,
       'pnpm --version',
       'pnpm install --frozen-lockfile',
-      'pnpm install',
-      'npm run build',
-      'npm pack --ignore-scripts',
-      `npm install -g --ignore-scripts ${join(cloneDir, 'dsh-tui-0.4.0.tgz')}`,
     ])
+    expect(io.errors).toEqual(['update failed: pnpm install --frozen-lockfile failed: lockfile out of date'])
+    // No unfrozen `pnpm install`, no build, no global install: the run stops at the failure.
+    expect(calls.some(call => callKey(call) === 'pnpm install')).toBe(false)
     expect(calls.some(call => call.cmd === 'npm' && call.args[0] === 'install' && !call.args.includes('-g'))).toBe(false)
   })
 
@@ -557,6 +673,12 @@ describe('runUpdate: global npm install mode', () => {
 })
 
 describe('runUpdate: linked git checkout mode', () => {
+  const CHECKOUT_PREFIX = [
+    'git status --porcelain',
+    'git symbolic-ref --quiet --short HEAD',
+    'git rev-parse HEAD',
+  ]
+
   it('refuses a dirty working tree without fetching or building', async () => {
     const root = checkoutRoot()
     const { runner, calls } = scripted([
@@ -577,11 +699,8 @@ describe('runUpdate: linked git checkout mode', () => {
   it('fetches the exact release tag from the resolved repo and fast-forwards main to it, then installs and builds in place', async () => {
     const root = checkoutRoot('0.5.0')
     const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', NPM_CONFIG_PREFIX: '/usr/local/npm-global' }
-    const { runner, calls } = scripted([
+    const { runner, calls } = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: 'abc123def4567890abc123def4567890abc123de\n' }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'main\n' }],
     ])
     const io = collect()
     expect(await runUpdate({
@@ -591,19 +710,19 @@ describe('runUpdate: linked git checkout mode', () => {
     expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.5.0'])
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
-      'git status --porcelain',
-      'git rev-parse HEAD',
+      ...CHECKOUT_PREFIX,
       // Fetched from the resolved repo (never a hardcoded `origin`) for the exact tag that
       // `"ref"` reports, then `main` is fast-forwarded to FETCH_HEAD.
       `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
-      'git rev-parse --abbrev-ref HEAD',
       'git merge --ff-only FETCH_HEAD',
+      // Where HEAD ended up: `main` moved to the release commit.
+      'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
     ])
     for (const call of calls.slice(1)) expect(call.cwd).toBe(root)
     // The local install and build never see a global npm prefix.
-    for (const call of calls.slice(6)) {
+    for (const call of calls.slice(7)) {
       expect(call.env?.NPM_CONFIG_PREFIX).toBeUndefined()
       expect(call.env?.PATH).toBe('/usr/bin')
     }
@@ -611,11 +730,8 @@ describe('runUpdate: linked git checkout mode', () => {
 
   it('reports JSON for a checkout update and refuses a non-main branch', async () => {
     const root = checkoutRoot('0.5.0')
-    const { runner } = scripted([
+    const { runner } = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: 'abc123def4567890abc123def4567890abc123de\n' }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'main\n' }],
     ])
     const io = collect()
     expect(await runUpdate({
@@ -631,25 +747,26 @@ describe('runUpdate: linked git checkout mode', () => {
     })
 
     const branchRoot = checkoutRoot('0.5.0')
-    const onBranch = scripted([
+    const onBranch = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: 'abc123def4567890abc123def4567890abc123de\n' }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'feature/x\n' }],
-    ])
+    ], { branch: 'feature/x' })
     const branchIo = collect()
     expect(await runUpdate({
       packageRoot: branchRoot, currentVersion: '0.4.0', env: {}, runner: onBranch.runner, stdout: branchIo.stdout, stderr: branchIo.stderr,
     })).toBe(1)
     expect(branchIo.errors[0]).toContain('checkout is on branch "feature/x"')
     expect(onBranch.calls.some(call => call.args[0] === 'merge')).toBe(false)
+    // The refusal came right after the branch check — nothing was fetched or built.
+    expect(onBranch.calls.map(callKey)).toEqual([
+      `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+    ])
   })
 
-  it('checks out a tag for an explicit --ref without merging', async () => {
+  it('checks out a tag for an explicit --ref detached at the fetched commit without merging', async () => {
     const root = checkoutRoot('0.6.0')
-    const { runner, calls } = scripted([
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: 'abc123def4567890abc123def4567890abc123de\n' }],
+    const { runner, calls } = scriptedCheckout([
       ['git rev-parse --verify --quiet refs/tags/v0.6.0', { stdout: 'abcdef1234567890\n' }],
     ])
     const io = collect()
@@ -658,11 +775,35 @@ describe('runUpdate: linked git checkout mode', () => {
     })).toBe(0)
     expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.6.0'])
     expect(calls.map(callKey)).toEqual([
-      'git status --porcelain',
-      'git rev-parse HEAD',
+      ...CHECKOUT_PREFIX,
       `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.6.0`,
       'git rev-parse --verify --quiet refs/tags/v0.6.0',
-      'git checkout v0.6.0',
+      // A tag is checked out detached at the fetched commit: no local branch is touched.
+      'git checkout --detach FETCH_HEAD',
+      'git rev-parse HEAD',
+      `npm install --include=dev --prefix ${root} --no-package-lock`,
+      'npm run build',
+    ])
+  })
+
+  it('fast-forwards the current branch when --ref names the branch the user is on', async () => {
+    const root = checkoutRoot('0.6.0')
+    const { runner, calls } = scriptedCheckout([
+      ['git rev-parse --verify --quiet refs/tags/release', { ok: false, status: 1, stdout: '', stderr: '' }],
+    ], { branch: 'release' })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', ref: 'release', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.6.0'])
+    expect(calls.map(callKey)).toEqual([
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+      'git rev-parse HEAD',
+      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} release`,
+      'git rev-parse --verify --quiet refs/tags/release',
+      'git merge --ff-only FETCH_HEAD',
+      'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
     ])
@@ -670,26 +811,29 @@ describe('runUpdate: linked git checkout mode', () => {
 })
 
 describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () => {
-  const HEAD = 'abc123def4567890abc123def4567890abc123de'
-  const FETCHED_TAG = '111122223333444455556666777788889999aaaa'
+  const HEAD = HEAD_COMMIT
+  const MOVED = MOVED_COMMIT
+  const MANIFEST_DIFF = `git diff --name-only ${HEAD} ${MOVED} -- package.json pnpm-lock.yaml package-lock.json`
 
   it('rolls back to the previous HEAD and rebuilds when the build fails after the merge', async () => {
     const root = checkoutRoot('0.5.0')
-    const calls: Call[] = []
-    let buildCalls = 0
-    const runner: UpdateRunner = (cmd, args, opts) => {
-      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
-      const key = `${cmd} ${args.join(' ')}`
-      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
-      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${HEAD}\n` }
-      if (key === 'git rev-parse --abbrev-ref HEAD') return { ...OK, stdout: 'main\n' }
-      if (key === 'npm run build') {
-        buildCalls += 1
-        // First build (on the new ref) fails; the rollback rebuild succeeds.
-        return buildCalls === 1 ? { ok: false, status: 1, stdout: '', stderr: 'tsc failed' } : { ...OK }
-      }
-      return { ...OK }
-    }
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: '' }],
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          // First build (on the new ref) fails; the rollback rebuild succeeds.
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
@@ -698,15 +842,20 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
       'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
       `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
-      'git rev-parse --abbrev-ref HEAD',
       'git merge --ff-only FETCH_HEAD',
+      'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
-      // B3: the failed build rolled the checkout back to the commit it was on…
+      // B3: the failed build put the checkout back on the branch it fast-forwarded (first
+      // comparing dependency manifests between the two commits), reset that branch to the
+      // commit it was on…
+      MANIFEST_DIFF,
+      'git checkout --quiet main',
       `git reset --hard ${HEAD}`,
-      // …and rebuilt `dist/` from it (best effort).
+      // …and rebuilt `dist/` from it.
       'npm run build',
     ])
     expect(io.errors).toEqual([`update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
@@ -714,46 +863,48 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
 
   it('reports the recovery command when the rollback reset itself fails', async () => {
     const root = checkoutRoot('0.5.0')
-    const calls: Call[] = []
-    const runner: UpdateRunner = (cmd, args, opts) => {
-      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
-      const key = `${cmd} ${args.join(' ')}`
-      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
-      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${HEAD}\n` }
-      if (key === 'git rev-parse --abbrev-ref HEAD') return { ...OK, stdout: 'main\n' }
-      if (key === 'npm run build') return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
-      if (key.startsWith('git reset --hard')) return { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }
-      return { ...OK }
-    }
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: '' }],
+        ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
+        ['git reset --hard', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+      ],
+    )
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (fatal: could not reset) — recover with: git reset --hard ${HEAD} && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (git reset --hard ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
     ])
     // No rebuild was attempted once the reset failed.
     expect(calls.filter(call => callKey(call) === 'npm run build')).toHaveLength(1)
+    expect(calls.map(callKey).slice(-2)).toEqual(['git checkout --quiet main', `git reset --hard ${HEAD}`])
   })
 
   it('rolls back when installing dependencies fails after the merge', async () => {
     const root = checkoutRoot('0.5.0')
-    const calls: Call[] = []
-    const runner: UpdateRunner = (cmd, args, opts) => {
-      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
-      const key = `${cmd} ${args.join(' ')}`
-      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
-      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${HEAD}\n` }
-      if (key === 'git rev-parse --abbrev-ref HEAD') return { ...OK, stdout: 'main\n' }
-      if (key.startsWith('npm install --include=dev')) return { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' }
-      return { ...OK }
-    }
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: '' }],
+        ['npm install --include=dev', { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' }],
+      ],
+      {
+        onCall: call => {
+          if (callKey(call) === 'npm run build') touchDist(root)
+        },
+      },
+    )
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
-    expect(calls.map(callKey).slice(-3)).toEqual([
+    expect(calls.map(callKey).slice(-5)).toEqual([
       `npm install --include=dev --prefix ${root} --no-package-lock`,
+      MANIFEST_DIFF,
+      'git checkout --quiet main',
       `git reset --hard ${HEAD}`,
       'npm run build',
     ])
@@ -763,11 +914,8 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
   it('fetches from the overridden --repo and lands on the exact reported tag, not origin/main', async () => {
     const root = checkoutRoot('0.5.0')
     const repo = 'git@example.com:fork/dsh-tui.git'
-    const { runner, calls } = scripted([
+    const { runner, calls } = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: `${HEAD}\n` }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'main\n' }],
     ])
     const io = collect()
     expect(await runUpdate({
@@ -776,10 +924,11 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${repo}`,
       'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
       `git fetch --tags -- ${repo} v0.5.0`,
-      'git rev-parse --abbrev-ref HEAD',
       'git merge --ff-only FETCH_HEAD',
+      'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
     ])
@@ -791,63 +940,39 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       version: '0.5.0',
       ref: 'v0.5.0',
       repoUrl: repo,
+      warning: `using a non-default repository: ${repo}`,
     })
   })
 
-  it('creates a missing branch from FETCH_HEAD and fast-forwards an existing one for an explicit --ref', async () => {
-    // Branch that already exists locally: check it out, then fast-forward to FETCH_HEAD.
-    const existing = checkoutRoot('0.5.0')
-    const existingRun = scripted([
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: `${HEAD}\n` }],
+  it('checks out an explicit branch ref detached at FETCH_HEAD instead of moving a local branch', async () => {
+    const root = checkoutRoot('0.5.0')
+    const { runner, calls } = scriptedCheckout([
       ['git rev-parse --verify --quiet refs/tags/release', { ok: false, status: 1, stdout: '', stderr: '' }],
-      ['git rev-parse --verify --quiet refs/heads/release', { stdout: `${FETCHED_TAG}\n` }],
     ])
-    const existingIo = collect()
+    const io = collect()
     expect(await runUpdate({
-      packageRoot: existing, currentVersion: '0.4.0', ref: 'release', env: {}, runner: existingRun.runner, stdout: existingIo.stdout, stderr: existingIo.stderr,
+      packageRoot: root, currentVersion: '0.4.0', ref: 'release', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(existingRun.calls.map(callKey)).toEqual([
+    expect(calls.map(callKey)).toEqual([
       'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
       `git fetch --tags -- ${DEFAULT_UPDATE_REPO} release`,
       'git rev-parse --verify --quiet refs/tags/release',
-      'git rev-parse --verify --quiet refs/heads/release',
-      'git checkout release',
-      'git merge --ff-only FETCH_HEAD',
-      `npm install --include=dev --prefix ${existing} --no-package-lock`,
-      'npm run build',
-    ])
-
-    // Branch that does not exist locally: create it at the fetched commit.
-    const missing = checkoutRoot('0.5.0')
-    const missingRun = scripted([
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: `${HEAD}\n` }],
-      ['git rev-parse --verify --quiet refs/tags/release', { ok: false, status: 1, stdout: '', stderr: '' }],
-      ['git rev-parse --verify --quiet refs/heads/release', { ok: false, status: 1, stdout: '', stderr: '' }],
-    ])
-    const missingIo = collect()
-    expect(await runUpdate({
-      packageRoot: missing, currentVersion: '0.4.0', ref: 'release', env: {}, runner: missingRun.runner, stdout: missingIo.stdout, stderr: missingIo.stderr,
-    })).toBe(0)
-    expect(missingRun.calls.map(callKey)).toEqual([
-      'git status --porcelain',
+      'git checkout --detach FETCH_HEAD',
       'git rev-parse HEAD',
-      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} release`,
-      'git rev-parse --verify --quiet refs/tags/release',
-      'git rev-parse --verify --quiet refs/heads/release',
-      'git checkout -b release FETCH_HEAD',
-      `npm install --include=dev --prefix ${missing} --no-package-lock`,
+      `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
     ])
+    // No local branch named `release` was checked out or merged: only FETCH_HEAD was used.
+    expect(calls.some(call => call.args[0] === 'checkout' && call.args[1] === 'release')).toBe(false)
+    expect(calls.some(call => call.args[0] === 'merge')).toBe(false)
   })
 
   it('refuses to move HEAD when previousHead cannot be read', async () => {
     const root = checkoutRoot('0.5.0')
-    const { runner, calls } = scripted([
+    const { runner, calls } = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
       ['git rev-parse HEAD', { ok: false, status: 128, stdout: '', stderr: 'fatal: ambiguous argument HEAD' }],
     ])
     const io = collect()
@@ -858,8 +983,300 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
       'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
     ])
+  })
+})
+
+describe('runUpdate: branch-safe checkout rollback (N2)', () => {
+  const HEAD = HEAD_COMMIT
+  const MOVED = MOVED_COMMIT
+  const MANIFEST_DIFF = `git diff --name-only ${HEAD} ${MOVED} -- package.json pnpm-lock.yaml package-lock.json`
+  const INSTALL_ARGS = ['git diff --name-only', { stdout: '' }] as Rule
+
+  it('updating to --ref dev leaves dev unpushed work alone and restores HEAD to main on rollback', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git rev-parse --verify --quiet refs/tags/dev', { ok: false, status: 1, stdout: '', stderr: '' }],
+        INSTALL_ARGS,
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', ref: 'dev', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    expect(keys).toEqual([
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+      'git rev-parse HEAD',
+      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} dev`,
+      'git rev-parse --verify --quiet refs/tags/dev',
+      // Not the branch the user is on: the fetched commit is checked out detached, so the
+      // local `dev` branch (with its unpushed commits) is never touched.
+      'git checkout --detach FETCH_HEAD',
+      'git rev-parse HEAD',
+      `npm install --include=dev --prefix ${root} --no-package-lock`,
+      'npm run build',
+      // Rollback: compare manifests, then back onto `main`. `main` never moved, so nothing
+      // is reset.
+      MANIFEST_DIFF,
+      'git checkout --quiet main',
+      'npm run build',
+    ])
+    expect(keys).not.toContain('git checkout dev')
+    expect(keys.some(key => key.startsWith('git merge'))).toBe(false)
+    expect(keys.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(io.errors).toEqual([`update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+  })
+
+  it('returns HEAD to branch main (not detached) when a --ref tag update fails', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git rev-parse --verify --quiet refs/tags/v0.5.0', { stdout: 'abcdef1234567890\n' }],
+        INSTALL_ARGS,
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', ref: 'v0.5.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    expect(keys).toEqual([
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+      'git rev-parse HEAD',
+      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      'git rev-parse --verify --quiet refs/tags/v0.5.0',
+      'git checkout --detach FETCH_HEAD',
+      'git rev-parse HEAD',
+      `npm install --include=dev --prefix ${root} --no-package-lock`,
+      'npm run build',
+      // The starting branch is restored rather than leaving the user on a detached HEAD;
+      // it never moved, so there is no hard reset.
+      MANIFEST_DIFF,
+      'git checkout --quiet main',
+      'npm run build',
+    ])
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+  })
+
+  it('reinstalls dependencies during rollback when package.json or a lockfile changed', async () => {
+    const root = checkoutRoot('0.5.0')
+    writeFileSync(join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    touchDist(root)
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: 'pnpm-lock.yaml\n' }],
+        ['pnpm --version', { stdout: '10.0.0\n' }],
+        ['pnpm install --frozen-lockfile', { ...OK }],
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    expect(keys).toEqual([
+      `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+      'git rev-parse HEAD',
+      `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
+      'git merge --ff-only FETCH_HEAD',
+      'git rev-parse HEAD',
+      // Forward install (frozen lockfile, as before).
+      'pnpm --version',
+      'pnpm install --frozen-lockfile',
+      'npm run build',
+      // Rollback: manifests compared, git restored, then node_modules reinstalled for the
+      // previous commit (still frozen — never an unfrozen pnpm install), then the rebuild.
+      MANIFEST_DIFF,
+      'git checkout --quiet main',
+      `git reset --hard ${HEAD}`,
+      'pnpm --version',
+      'pnpm install --frozen-lockfile',
+      'npm run build',
+    ])
+    expect(keys).not.toContain('pnpm install')
+    expect(io.errors).toEqual([`update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+  })
+
+  it('restores the backed-up dist/ when the rollback rebuild fails', async () => {
+    const backupsBefore = readdirSync(tmpdir()).filter(name => name.startsWith('dsh-tui-dist-backup-')).length
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        INSTALL_ARGS,
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          // Pretend the broken target's build wiped the old output on its way to failing.
+          rmSync(join(root, 'dist'), { recursive: true, force: true })
+          return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    // The pre-update dist/ came back from the backup after the rebuild failed too.
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+    expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)}; the rebuild failed (tsc failed) — restored the previous dist/`,
+    ])
+    // The backup directory never outlives the run.
+    expect(readdirSync(tmpdir()).filter(name => name.startsWith('dsh-tui-dist-backup-')).length).toBe(backupsBefore)
+  })
+
+  it('warns that the install is broken with the recovery command when neither rebuild nor backup restores dist/', async () => {
+    const root = checkoutRoot('0.5.0')
+    const { runner } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        INSTALL_ARGS,
+      ],
+      {
+        respond: key => (key === 'npm run build' ? { ok: false, status: 1, stdout: '', stderr: 'tsc failed' } : undefined),
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(existsSync(join(root, 'dist'))).toBe(false)
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} but the install is broken (dist/ is missing or unusable) — recover with: cd ${root} && npm install --include=dev --no-package-lock && npm run build`,
+    ])
+  })
+
+  it('never hard-resets when the fast-forward was a no-op (branch already at the target)', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner, calls } = scriptedCheckout(
+      [['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]],
+      {
+        noopMerge: true,
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          rmSync(join(root, 'dist'), { recursive: true, force: true })
+          return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    // HEAD never moved: no hard reset and no manifest comparison were needed.
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys.some(key => key.startsWith('git diff --name-only'))).toBe(false)
+    // `main` is checked out again (a no-op), and the backed-up dist/ comes back.
+    expect(keys).toContain('git checkout --quiet main')
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+  })
+
+  it('restores a detached HEAD with checkout --detach when the user started detached', async () => {
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git rev-parse --verify --quiet refs/tags/v0.5.0', { stdout: 'abcdef1234567890\n' }],
+        INSTALL_ARGS,
+      ],
+      {
+        branch: null,
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', ref: 'v0.5.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const keys = calls.map(callKey)
+    expect(keys).toContain(`git checkout --detach --quiet ${HEAD}`)
+    expect(keys.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+  })
+
+  it('refuses a default update from a detached HEAD', async () => {
+    const root = checkoutRoot('0.5.0')
+    const { runner, calls } = scriptedCheckout(
+      [['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]],
+      { branch: null },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(io.errors).toEqual(['update failed: checkout is detached — switch to main or pass --ref <tag|branch>'])
+    expect(calls.map(callKey)).toEqual([
+      `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
+      'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
+    ])
+  })
+
+  it('cleans up the dist backup directory after a successful update', async () => {
+    const backupsBefore = readdirSync(tmpdir()).filter(name => name.startsWith('dsh-tui-dist-backup-')).length
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]])
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+    expect(readdirSync(tmpdir()).filter(name => name.startsWith('dsh-tui-dist-backup-')).length).toBe(backupsBefore)
   })
 })
 
@@ -906,24 +1323,32 @@ describe('runUpdate: package name check and install mode detection', () => {
     expect(io.errors).toEqual(['refusing to install package "unknown": expected "dsh-tui"'])
   })
 
-  it('detects checkout, npm-global and unsupported installs', () => {
+  it('detects checkout, npm-global and unsupported installs', async () => {
     const prefix = temp('dsh-tui-npm-prefix-')
     const globalPackage = join(prefix, 'lib', 'node_modules', 'dsh-tui')
     mkdirSync(globalPackage, { recursive: true })
     const globalRunner = scripted([['npm prefix -g', { stdout: `${prefix}\n` }]]).runner
     const checkout = checkoutRoot()
-    expect(detectInstallMode(checkout, globalRunner, {})).toBe('checkout')
+    expect(await detectInstallMode(checkout, globalRunner, {})).toBe('checkout')
 
     const pgRoot = temp('dsh-tui-pg-')
     const pgPackage = join(pgRoot, 'node_modules', 'dsh-tui')
     mkdirSync(pgPackage, { recursive: true })
     if (process.platform !== 'win32') {
-      expect(detectInstallMode(globalPackage, globalRunner, {})).toBe('global')
-      expect(detectInstallMode(pgPackage, globalRunner, {})).toBe('unsupported')
+      expect(await detectInstallMode(globalPackage, globalRunner, {})).toBe('global')
+      expect(await detectInstallMode(pgPackage, globalRunner, {})).toBe('unsupported')
     }
-    // When `npm prefix -g` cannot answer, the copy is treated as a global install.
-    expect(detectInstallMode(pgPackage, scripted([['npm prefix -g', { ok: false, status: 1, stderr: 'npm: not found' }]]).runner, {})).toBe('global')
-    expect(detectInstallMode(pgPackage, scripted().runner, {})).toBe('global')
+    // When `npm prefix -g` cannot answer (fails or reports nothing) the copy cannot be
+    // proven to be the npm-global one: it is `unsupported`, never a silent `global`.
+    expect(await detectInstallMode(pgPackage, scripted([['npm prefix -g', { ok: false, status: 1, stderr: 'npm: not found' }]]).runner, {})).toBe('unsupported')
+    expect(await detectInstallMode(pgPackage, scripted([['npm prefix -g', { stdout: '\n' }]]).runner, {})).toBe('unsupported')
+    // The reason travels with the verdict for the refusal message.
+    const detail = await detectInstallModeDetail(pgPackage, scripted([['npm prefix -g', { ok: false, status: 1, stderr: 'npm: not found' }]]).runner, {})
+    expect(detail).toEqual({ mode: 'unsupported', reason: 'npm prefix -g could not report the global prefix' })
+    expect(await detectInstallModeDetail(pgPackage, scripted([['npm prefix -g', { stdout: '\n' }]]).runner, {}))
+      .toEqual({ mode: 'unsupported', reason: 'npm prefix -g reported no global prefix' })
+    // The default scripted runner makes a `globalRoot()` the npm-global install.
+    expect(await detectInstallMode(globalRoot(), scripted().runner, {})).toBe('global')
   })
 
   it('refuses to self-update a copy that is neither a checkout nor under the npm global prefix', async () => {
@@ -941,12 +1366,49 @@ describe('runUpdate: package name check and install mode detection', () => {
       packageRoot, currentVersion: '0.3.2', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     if (process.platform !== 'win32') {
+      // The refusal names the reason the copy cannot be updated in place, and never echoes a
+      // credential (the URL was already validated credential-free).
       expect(io.errors).toEqual([
-        `cannot self-update this installation at ${packageRoot}; update it with the package manager that installed it`,
+        `cannot self-update this installation at ${packageRoot} (not under the npm global prefix ${prefix}); update it with the package manager that installed it`,
       ])
       // No network call was made: only the prefix probe ran.
       expect(calls.map(callKey)).toEqual(['npm prefix -g'])
     }
+  })
+
+  it('refuses an update when npm prefix -g fails, and reports it as unsupported on --check', async () => {
+    const pgRoot = temp('dsh-tui-pg-')
+    const packageRoot = join(pgRoot, 'node_modules', 'dsh-tui')
+    mkdirSync(packageRoot, { recursive: true })
+    const { runner, calls } = scripted([
+      ['npm prefix -g', { ok: false, status: 1, stderr: 'npm: not found' }],
+      ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+    ])
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot, currentVersion: '0.3.2', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(io.errors).toEqual([
+      `cannot self-update this installation at ${packageRoot} (npm prefix -g could not report the global prefix); update it with the package manager that installed it`,
+    ])
+    // Refused before any network call or install step: only the prefix probe ran.
+    expect(calls.map(callKey)).toEqual(['npm prefix -g'])
+
+    // `--check` is read-only: it reports the accurate mode (and reason) and still lists tags.
+    const check = collect()
+    expect(await runUpdate({
+      packageRoot, currentVersion: '0.3.2', check: true, json: true, env: {}, runner, stdout: check.stdout, stderr: check.stderr,
+    })).toBe(0)
+    expect(check.errors).toEqual([])
+    expect(JSON.parse(check.lines.join('\n'))).toEqual({
+      mode: 'unsupported',
+      reason: 'npm prefix -g could not report the global prefix',
+      currentVersion: '0.3.2',
+      targetRef: 'v0.4.0',
+      targetVersion: '0.4.0',
+      upToDate: false,
+      repoUrl: DEFAULT_UPDATE_REPO,
+    })
   })
 
   it('keeps --check working for an install it would refuse to self-update', async () => {
@@ -958,9 +1420,29 @@ describe('runUpdate: package name check and install mode detection', () => {
     expect(await runUpdate({
       packageRoot, currentVersion: '0.3.2', check: true, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    // `--check` is read-only: no `npm prefix -g` probe, just the tag listing.
-    expect(calls.map(callKey)).toEqual([`git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`])
+    // `--check` still probes the install mode (so its report is accurate) but never refuses.
+    expect(calls.map(callKey)).toEqual([
+      'npm prefix -g',
+      `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
+    ])
     expect(io.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
+
+    // The JSON check report says `unsupported` (with the reason) instead of misleadingly
+    // calling this install `global`, and still carries the version/tag fields.
+    const jsonIo = collect()
+    expect(await runUpdate({
+      packageRoot, currentVersion: '0.3.2', check: true, json: true, env: {}, runner: scriptedUnsupported([['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }]]).runner, stdout: jsonIo.stdout, stderr: jsonIo.stderr,
+    })).toBe(0)
+    const report = JSON.parse(jsonIo.lines.join('\n')) as Record<string, unknown>
+    expect(report).toMatchObject({
+      mode: 'unsupported',
+      currentVersion: '0.3.2',
+      targetRef: 'v0.4.0',
+      targetVersion: '0.4.0',
+      upToDate: false,
+      repoUrl: DEFAULT_UPDATE_REPO,
+    })
+    expect(String(report.reason)).toMatch(/not under the npm global prefix/)
   })
 })
 
@@ -970,14 +1452,23 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
   it('fails a checkout instead of falling back to an unfrozen pnpm install', async () => {
     const root = checkoutRoot('0.5.0')
     writeFileSync(join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
-    const { runner, calls } = scripted([
-      ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: `${HEAD}\n` }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'main\n' }],
-      ['pnpm --version', { stdout: '10.0.0\n' }],
-      ['pnpm install --frozen-lockfile', { ok: false, status: 1, stderr: 'lockfile out of date' }],
-    ])
+    let builds = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: '' }],
+        ['pnpm --version', { stdout: '10.0.0\n' }],
+        ['pnpm install --frozen-lockfile', { ok: false, status: 1, stderr: 'lockfile out of date' }],
+      ],
+      {
+        respond: key => {
+          if (key !== 'npm run build') return undefined
+          builds += 1
+          if (builds >= 1) touchDist(root)
+          return { ...OK }
+        },
+      },
+    )
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
@@ -985,14 +1476,17 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
       'git status --porcelain',
+      'git symbolic-ref --quiet --short HEAD',
       'git rev-parse HEAD',
       `git fetch --tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
-      'git rev-parse --abbrev-ref HEAD',
       'git merge --ff-only FETCH_HEAD',
+      'git rev-parse HEAD',
       'pnpm --version',
       'pnpm install --frozen-lockfile',
       // The frozen failure fails the update (and rolls it back); an unfrozen `pnpm install`
       // would rewrite `pnpm-lock.yaml` inside the linked checkout, so it is never tried.
+      `git diff --name-only ${HEAD} ${MOVED_COMMIT} -- package.json pnpm-lock.yaml package-lock.json`,
+      'git checkout --quiet main',
       `git reset --hard ${HEAD}`,
       'npm run build',
     ])
@@ -1004,11 +1498,8 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
 
   it('passes --no-package-lock to the checkout npm install so package-lock.json is never created', async () => {
     const root = checkoutRoot('0.5.0')
-    const { runner, calls } = scripted([
+    const { runner, calls } = scriptedCheckout([
       ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-      ['git status', { stdout: '' }],
-      ['git rev-parse HEAD', { stdout: `${HEAD}\n` }],
-      ['git rev-parse --abbrev-ref HEAD', { stdout: 'main\n' }],
     ])
     const io = collect()
     expect(await runUpdate({
@@ -1019,8 +1510,8 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
   })
 })
 
-describe('runUpdate: Ctrl-C cleanup during the global install', () => {
-  it('installs SIGINT/SIGTERM handlers around the temp clone, detaches them, and removes the temp dir on a signal', async () => {
+describe('runUpdate: SIGINT/SIGTERM handling', () => {
+  it('installs SIGINT/SIGTERM handlers for the run, detaches them, and aborts the global flow on a signal', async () => {
     const baselineInt = new Set(process.listeners('SIGINT'))
     const baselineTerm = new Set(process.listeners('SIGTERM'))
     const baselineIntCount = process.listenerCount('SIGINT')
@@ -1048,10 +1539,9 @@ describe('runUpdate: Ctrl-C cleanup during the global install', () => {
         duringTerm = process.listenerCount('SIGTERM')
       },
     )
-    const failing: UpdateRunner = (cmd, args, opts) => first.runner(cmd, args, opts)
     const io = collect()
     expect(await runUpdate({
-      packageRoot: root, currentVersion: '0.3.2', env: {}, runner: failing, stdout: io.stdout, stderr: io.stderr,
+      packageRoot: root, currentVersion: '0.3.2', env: {}, runner: first.runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(duringInt).toBe(baselineIntCount + 1)
     expect(duringTerm).toBe(baselineTermCount + 1)
@@ -1060,49 +1550,125 @@ describe('runUpdate: Ctrl-C cleanup during the global install', () => {
     expect(tempDir.length).toBeGreaterThan(0)
     expect(existsSync(tempDir)).toBe(false)
 
-    // Second run: invoking the installed SIGINT handler as Ctrl-C would removes the temp dir
-    // and exits with the shell's SIGINT status (130).
-    const exits: Array<number | string | null | undefined> = []
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number | string | null) => {
-      exits.push(code)
-      return undefined as never
-    }) as never)
-    try {
-      const root2 = globalRoot()
-      let cloneDir2 = ''
-      let tempDir2 = ''
-      const second = scripted(
-        [
-          ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
-          ['npm pack', { stdout: 'dsh-tui-0.4.0.tgz\n' }],
-        ],
-        call => {
-          if (call.cmd === 'git' && call.args[0] === 'clone') {
-            cloneDir2 = call.args.at(-1) ?? ''
-            tempDir2 = join(cloneDir2, '..')
-            mkdirSync(cloneDir2, { recursive: true })
-            writeFileSync(join(cloneDir2, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.4.1' }))
-          }
-          if (call.cmd === 'npm' && call.args[0] === 'pack') {
-            const handler = process.listeners('SIGINT').find(listener => !baselineInt.has(listener))
-            expect(handler).toBeDefined()
-            ;(handler as () => void)()
-          }
-        },
-      )
-      const io2 = collect()
-      expect(await runUpdate({
-        packageRoot: root2, currentVersion: '0.3.2', env: {}, runner: second.runner, stdout: io2.stdout, stderr: io2.stderr,
-      })).toBe(0)
-      expect(exits).toEqual([130])
-      expect(tempDir2.length).toBeGreaterThan(0)
-      expect(existsSync(tempDir2)).toBe(false)
-      // The handler was detached even though the second run ran to completion.
-      expect(process.listeners('SIGINT').every(listener => baselineInt.has(listener))).toBe(true)
-      expect(process.listeners('SIGTERM').every(listener => baselineTerm.has(listener))).toBe(true)
-    } finally {
-      exitSpy.mockRestore()
+    // Second run: invoking the installed SIGINT handler as Ctrl-C would aborts the run —
+    // nothing more is installed, the temp dir goes, "Updated" is never printed, and the
+    // exit code is the shell's SIGINT status (130) rather than a silent success.
+    const root2 = globalRoot()
+    let cloneDir2 = ''
+    let tempDir2 = ''
+    const second = scripted(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+        ['npm pack', { stdout: 'dsh-tui-0.4.0.tgz\n' }],
+      ],
+      call => {
+        if (call.cmd === 'git' && call.args[0] === 'clone') {
+          cloneDir2 = call.args.at(-1) ?? ''
+          tempDir2 = join(cloneDir2, '..')
+          mkdirSync(cloneDir2, { recursive: true })
+          writeFileSync(join(cloneDir2, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.4.1' }))
+        }
+        if (call.cmd === 'npm' && call.args[0] === 'pack') {
+          const handler = process.listeners('SIGINT').find(listener => !baselineInt.has(listener))
+          expect(handler).toBeDefined()
+          ;(handler as () => void)()
+        }
+      },
+    )
+    const io2 = collect()
+    expect(await runUpdate({
+      packageRoot: root2, currentVersion: '0.3.2', env: {}, runner: second.runner, stdout: io2.stdout, stderr: io2.stderr,
+    })).toBe(130)
+    expect(io2.lines).toEqual([])
+    expect(io2.errors).toEqual(['update interrupted (SIGINT)'])
+    // Nothing was installed globally after the signal, and the temp clone is gone.
+    expect(second.calls.some(call => call.cmd === 'npm' && call.args[0] === 'install' && call.args.includes('-g'))).toBe(false)
+    expect(tempDir2.length).toBeGreaterThan(0)
+    expect(existsSync(tempDir2)).toBe(false)
+    // The handlers were detached even though the run was interrupted.
+    expect(process.listeners('SIGINT').every(listener => baselineInt.has(listener))).toBe(true)
+    expect(process.listeners('SIGTERM').every(listener => baselineTerm.has(listener))).toBe(true)
+  })
+
+  it('aborts a checkout build on SIGINT delivered to this process and rolls the checkout back', async () => {
+    const HEAD = HEAD_COMMIT
+    const root = checkoutRoot('0.5.0')
+    const calls: Call[] = []
+    let buildCalls = 0
+    let movedYet = false
+    const runner: UpdateRunner = (cmd, args, opts) => {
+      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
+      const key = `${cmd} ${args.join(' ')}`
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${movedYet ? MOVED_COMMIT : HEAD}\n` }
+      if (key === 'git merge --ff-only FETCH_HEAD') {
+        movedYet = true
+        return { ...OK }
+      }
+      if (key === 'npm run build') {
+        buildCalls += 1
+        if (buildCalls === 1) {
+          // The async child is still running when SIGINT reaches this process alone; the
+          // abort signal is what stops it and lets the call settle.
+          return new Promise<UpdateRunnerResult>((resolve) => {
+            process.kill(process.pid, 'SIGINT')
+            opts.signal?.addEventListener('abort', () => {
+              resolve({ ok: false, status: null, stdout: '', stderr: '', error: 'interrupted' })
+            }, { once: true })
+          })
+        }
+        touchDist(root)
+      }
+      return { ...OK }
     }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    // No success was reported; the rollback ran with the plain runner and rebuilt dist.
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    expect(calls.map(callKey).slice(-3)).toEqual(['git checkout --quiet main', `git reset --hard ${HEAD}`, 'npm run build'])
+  })
+
+  it('aborts a global install on SIGTERM delivered to this process, cleans up and never reports Updated', async () => {
+    const root = globalRoot()
+    const calls: Call[] = []
+    let cloneDir = ''
+    let tempDir = ''
+    const runner: UpdateRunner = (cmd, args, opts) => {
+      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
+      const key = `${cmd} ${args.join(' ')}`
+      if (key === 'npm prefix -g') return { ...OK, stdout: `${globalPrefixFor(root)}\n` }
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.4.0') }
+      if (key.startsWith('git clone')) {
+        cloneDir = args.at(-1) ?? ''
+        tempDir = join(cloneDir, '..')
+        mkdirSync(cloneDir, { recursive: true })
+        writeFileSync(join(cloneDir, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.4.1' }))
+        return { ...OK }
+      }
+      if (key.startsWith('npm pack')) return { ...OK, stdout: 'dsh-tui-0.4.0.tgz\n' }
+      if (key.startsWith('npm install -g')) {
+        return new Promise<UpdateRunnerResult>((resolve) => {
+          process.kill(process.pid, 'SIGTERM')
+          opts.signal?.addEventListener('abort', () => {
+            resolve({ ok: false, status: null, stdout: '', stderr: '', error: 'interrupted' })
+          }, { once: true })
+        })
+      }
+      return { ...OK }
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(143)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual(['update interrupted (SIGTERM)'])
+    expect(tempDir.length).toBeGreaterThan(0)
+    expect(existsSync(cloneDir)).toBe(false)
+    expect(existsSync(tempDir)).toBe(false)
   })
 })
 
@@ -1151,12 +1717,17 @@ describe('runUpdate: prerelease current versions', () => {
 })
 
 describe('runUpdate: credential checks across URL schemes and --json failures', () => {
-  it('rejects credentials in any scheme:// segment, including git remote helpers', () => {
+  it('rejects credentials in any scheme:// segment, including git remote helpers and git+ shorthands', () => {
     const empty = globalRoot()
     for (const repo of [
       'https::https://ghp_SECRET@host/repo.git',
       'ssh://user:pw-marker-999@host/repo.git',
       'https://token-marker-999@host/repo.git',
+      // npm's `git+` shorthands wrap the same schemes: `git+https://TOKEN@host` carries a
+      // token exactly like the bare https URL, and `git+ssh://user:pass@host` a password.
+      'git+https://ghp_SECRET@github.com/org/repo.git',
+      'git+ssh://user:SECRET@host/repo.git',
+      'GIT+HTTPS://token-marker-999@github.com/org/repo.git',
     ]) {
       let caught: unknown
       try {
@@ -1180,6 +1751,75 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       .toBe('ssh://git@github.com/fizban007/dsh-tui.git')
     expect(resolveRepoUrl({ repo: 'https://example.com/~user@host/repo.git', packageRoot: empty, env: {} }))
       .toBe('https://example.com/~user@host/repo.git')
+    // A `git+` URL without credentials is an ordinary repository URL.
+    expect(resolveRepoUrl({ repo: 'git+ssh://git@github.com/fizban007/dsh-tui.git', packageRoot: empty, env: {} }))
+      .toBe('git+ssh://git@github.com/fizban007/dsh-tui.git')
+    expect(resolveRepoUrl({ repo: 'git+https://github.com/fizban007/dsh-tui.git', packageRoot: empty, env: {} }))
+      .toBe('git+https://github.com/fizban007/dsh-tui.git')
+  })
+
+  it('exits 2 for a git+ credential URL, plain and JSON, without echoing the token anywhere', async () => {
+    const root = globalRoot()
+    for (const [repo, secret] of [
+      ['git+https://SECRET_TOKEN@github.com/org/repo.git', 'SECRET_TOKEN'],
+      ['git+ssh://user:SECRET@host/repo.git', 'SECRET'],
+    ] as const) {
+      const { runner, calls } = scripted()
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: root, repo, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      const printed = io.errors.join('\n')
+      expect(printed).toContain('must not embed credentials')
+      expect(printed).not.toContain(secret)
+      expect(io.lines.join('\n')).not.toContain(secret)
+      expect(calls).toHaveLength(0)
+
+      const jsonIo = collect()
+      expect(await runUpdate({
+        packageRoot: root, repo, json: true, runner, stdout: jsonIo.stdout, stderr: jsonIo.stderr,
+      })).toBe(2)
+      expect(jsonIo.errors).toEqual([])
+      const parsed = JSON.parse(jsonIo.lines.join('\n')) as { ok: boolean; error: string }
+      expect(parsed.ok).toBe(false)
+      expect(JSON.stringify(parsed)).not.toContain(secret)
+    }
+  })
+
+  it('warns about an explicit non-default --repo on stderr in text mode, and never for the default', async () => {
+    const root = globalRoot()
+    const repo = 'git@example.com:fork/dsh-tui.git'
+    const { runner } = scripted([['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }]])
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, repo, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    expect(io.errors).toEqual([`warning: using a non-default repository: ${repo}`])
+    expect(io.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
+
+    // The default repository (or no `--repo` at all) is not a warning.
+    const quiet = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, repo: DEFAULT_UPDATE_REPO, runner, stdout: quiet.stdout, stderr: quiet.stderr,
+    })).toBe(0)
+    expect(quiet.errors).toEqual([])
+    const quietAbsent = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, runner, stdout: quietAbsent.stdout, stderr: quietAbsent.stderr,
+    })).toBe(0)
+    expect(quietAbsent.errors).toEqual([])
+
+    // In JSON mode there is no stderr line: the check report carries the warning field.
+    const json = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.3.2', check: true, json: true, repo, runner, stdout: json.stdout, stderr: json.stderr,
+    })).toBe(0)
+    expect(json.errors).toEqual([])
+    expect(JSON.parse(json.lines.join('\n'))).toMatchObject({
+      mode: 'global',
+      warning: `using a non-default repository: ${repo}`,
+      repoUrl: repo,
+    })
   })
 
   it('exits 2 for a remote-helper credential URL without echoing the secret, plain and JSON', async () => {
@@ -1238,4 +1878,52 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
     })).toBe(0)
     expect(io.lines).toEqual(['no release tags found; will track main'])
   })
+})
+
+describe('runUpdate: default async runner (real subprocesses)', () => {
+  it('lists release tags from a local repository through the spawned runner', async () => {
+    const repo = temp('dsh-tui-update-local-repo-')
+    execFileSync('git', ['init', '-q', repo])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'test'])
+    writeFileSync(join(repo, 'a.txt'), 'x\n')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'one'])
+    execFileSync('git', ['-C', repo, 'tag', 'v0.9.0'])
+    const root = globalRoot()
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', check: true, env: process.env, repo, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(0)
+    expect(io.lines).toEqual(['dsh-tui 0.4.0 -> 0.9.0 available (run `dsh-tui update`)'])
+  })
+
+  it.skipIf(process.platform === 'win32')('kills a slow child on SIGINT delivered to this process alone and returns 130', async () => {
+    const bin = temp('dsh-tui-update-bin-')
+    const shim = join(bin, 'git')
+    writeFileSync(shim, '#!/bin/sh\nsleep 10\n')
+    chmodSync(shim, 0o755)
+    const root = globalRoot()
+    const repo = temp('dsh-tui-update-repo-')
+    const errors: string[] = []
+    const started = Date.now()
+    const promise = runUpdate({
+      packageRoot: root,
+      currentVersion: '0.4.0',
+      check: true,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      repo,
+      stdout: () => {},
+      stderr: line => { errors.push(line) },
+    })
+    setTimeout(() => { process.kill(process.pid, 'SIGINT') }, 150)
+    expect(await promise).toBe(130)
+    // The explicit non-default `--repo` warns first; the signal then ends the run.
+    expect(errors).toEqual([
+      `warning: using a non-default repository: ${repo}`,
+      'update interrupted (SIGINT)',
+    ])
+    // The sleeping child was killed on abort rather than waited out.
+    expect(Date.now() - started).toBeLessThan(5_000)
+  }, 20_000)
 })

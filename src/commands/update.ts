@@ -15,8 +15,8 @@
  * the exact git/npm argument lists and the temp-dir cleanup — is unit-testable without
  * touching the network or the real global prefix.
  */
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { VERSION } from '../version.js'
@@ -138,10 +138,13 @@ function readPackageName(root: string): string | undefined {
  *
  * Only the segment after the LAST `://` of each token is inspected, so git remote helpers
  * (`https::https://token@host/repo.git`) are caught as well as plain URLs
- * (`https://user:pass@host`, `ssh://user:pass@host`). For `http`/`https` any userinfo is a
- * credential (a token or `user:pass@`); for every other scheme a `user:pass@` password is
- * rejected while the normal `ssh://git@host` user name stays allowed. A scp-like
- * `git@host:path` has no `://` and is the ordinary ssh form, never a credential.
+ * (`https://user:pass@host`, `ssh://user:pass@host`). A leading `git+` (npm's git-host
+ * shorthand: `git+https://TOKEN@host/repo.git`, `git+ssh://user:pass@host`) is stripped
+ * before the scheme is judged, so those forms are held to the same rules as the bare
+ * scheme. For `http`/`https` any userinfo is a credential (a token or `user:pass@`); for
+ * every other scheme a `user:pass@` password is rejected while the normal `ssh://git@host`
+ * user name stays allowed. A scp-like `git@host:path` has no `://` and is the ordinary ssh
+ * form, never a credential.
  */
 function hasEmbeddedUrlCredentials(url: string): boolean {
   for (const token of url.split(/\s+/)) {
@@ -150,6 +153,8 @@ function hasEmbeddedUrlCredentials(url: string): boolean {
     let start = schemeEnd
     while (start > 0 && /[a-z0-9+.-]/i.test(token[start - 1] ?? '')) start -= 1
     const scheme = token.slice(start, schemeEnd).toLowerCase()
+    // `git+https` / `git+ssh` are npm/flitter git shorthands for the same scheme underneath.
+    const baseScheme = scheme.startsWith('git+') ? scheme.slice('git+'.length) : scheme
     const rest = token.slice(schemeEnd + 3)
     const userinfoEnd = rest.indexOf('@')
     if (userinfoEnd <= 0) continue
@@ -157,7 +162,7 @@ function hasEmbeddedUrlCredentials(url: string): boolean {
     const authorityEnd = rest.search(/[/?#]/)
     if (authorityEnd >= 0 && userinfoEnd > authorityEnd) continue
     const userinfo = rest.slice(0, userinfoEnd)
-    if (scheme === 'http' || scheme === 'https') return true
+    if (baseScheme === 'http' || baseScheme === 'https') return true
     if (userinfo.includes(':')) return true
   }
   return false
@@ -196,6 +201,13 @@ export function isGitCheckout(packageRoot: string): boolean {
   return existsSync(join(packageRoot, '.git'))
 }
 
+/** How an install was detected, and why when it cannot be updated in place. */
+export interface InstallModeDetail {
+  mode: UpdateMode
+  /** Human-readable explanation when `mode === 'unsupported'`. */
+  reason?: string
+}
+
 /**
  * How this copy of dsh-tui was installed, which decides how it may be updated:
  *
@@ -203,21 +215,30 @@ export function isGitCheckout(packageRoot: string): boolean {
  * - `global` — the package npm installed globally under its configured prefix
  *   (`npm prefix -g`), updated by installing a freshly packed tarball;
  * - `unsupported` — anything else (a pnpm/yarn global, a project's `node_modules`, an
- *   exported tree): self-updating would install into some other prefix (or nowhere the
- *   user runs it from) while claiming success, so the caller refuses instead.
+ *   exported tree, or a copy whose global prefix could not be probed): self-updating
+ *   would install into some other prefix (or nowhere the user runs it from) while
+ *   claiming success, so the caller refuses instead.
  *
- * When `npm prefix -g` cannot answer (no npm on PATH, empty output) the copy is treated as
- * `global`: the probe cannot prove it is foreign, and the global flow itself needs npm.
+ * When `npm prefix -g` fails or reports nothing there is no way to prove the copy is the
+ * global npm one, and the global flow itself needs npm: that is `unsupported` (never a
+ * silent fallback to `global`, which would install the tarball into some other prefix).
  */
-export function detectInstallMode(
+export async function detectInstallModeDetail(
   packageRoot: string,
   runner: UpdateRunner,
   env: NodeJS.ProcessEnv = process.env,
-): UpdateMode {
-  if (isGitCheckout(packageRoot)) return 'checkout'
-  const prefix = runner('npm', ['prefix', '-g'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+): Promise<InstallModeDetail> {
+  if (isGitCheckout(packageRoot)) return { mode: 'checkout' }
+  const prefix = await runner('npm', ['prefix', '-g'], { cwd: packageRoot, env, timeoutMs: 30_000 })
   const prefixDir = prefix.ok ? prefix.stdout.trim() : ''
-  if (prefixDir.length === 0) return 'global'
+  if (prefixDir.length === 0) {
+    return {
+      mode: 'unsupported',
+      reason: prefix.ok
+        ? 'npm prefix -g reported no global prefix'
+        : 'npm prefix -g could not report the global prefix',
+    }
+  }
   const globalPackage = process.platform === 'win32'
     ? join(prefixDir, 'node_modules', 'dsh-tui')
     : join(prefixDir, 'lib', 'node_modules', 'dsh-tui')
@@ -230,7 +251,18 @@ export function detectInstallMode(
   }
   const root = real(packageRoot)
   const installed = real(globalPackage)
-  return root === installed || root.startsWith(installed + sep) ? 'global' : 'unsupported'
+  return root === installed || root.startsWith(installed + sep)
+    ? { mode: 'global' }
+    : { mode: 'unsupported', reason: `not under the npm global prefix ${prefixDir}` }
+}
+
+/** The detected install mode alone (see {@link detectInstallModeDetail} for the reason). */
+export async function detectInstallMode(
+  packageRoot: string,
+  runner: UpdateRunner,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<UpdateMode> {
+  return (await detectInstallModeDetail(packageRoot, runner, env)).mode
 }
 
 /** Options for one injected command invocation. */
@@ -238,6 +270,8 @@ export interface UpdateRunnerOptions {
   cwd?: string
   env?: NodeJS.ProcessEnv
   timeoutMs?: number
+  /** Aborted when the user interrupts the update (SIGINT/SIGTERM): the runner kills the child. */
+  signal?: AbortSignal
 }
 
 /** What one command invocation produced. */
@@ -249,29 +283,173 @@ export interface UpdateRunnerResult {
   error?: string
 }
 
-/** Injectable command runner: the seam every test uses instead of spawning git/npm. */
-export type UpdateRunner = (cmd: string, args: string[], opts: UpdateRunnerOptions) => UpdateRunnerResult
+/**
+ * Injectable command runner: the seam every test uses instead of spawning git/npm.
+ * May be synchronous or async; every call site awaits the result.
+ */
+export type UpdateRunner = (
+  cmd: string,
+  args: string[],
+  opts: UpdateRunnerOptions,
+) => UpdateRunnerResult | Promise<UpdateRunnerResult>
 
-/** Default runner: synchronous spawn with a deadline and non-interactive git env. */
+/** Cap on captured output per command (the same 16 MiB the old synchronous runner kept). */
+const RUNNER_MAX_OUTPUT_CHARS = 16 * 1024 * 1024
+/** How long a killed child gets between SIGTERM and the SIGKILL escalation. */
+const RUNNER_KILL_GRACE_MS = 1_500
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Default runner: an async `spawn` with a deadline and a non-interactive git environment.
+ *
+ * The child is tracked through the call's `AbortSignal`: aborting it kills the child with
+ * SIGTERM (escalating to SIGKILL after a grace period) and the promise settles when the
+ * child exits. That is what lets a SIGINT/SIGTERM delivered to this process alone interrupt
+ * a running git/pnpm/npm child instead of waiting for it to finish.
+ */
 const defaultRunner: UpdateRunner = (cmd, args, opts) => {
   const isGit = cmd === 'git' || cmd.endsWith('/git') || cmd.endsWith('\\git.exe') || cmd === 'git.exe'
   const finalArgs = isGit ? ['-c', 'core.fsmonitor=false', ...args] : args
   const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }
-  const result = spawnSync(cmd, finalArgs, {
-    encoding: 'utf8',
-    ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
-    env,
-    timeout: opts.timeoutMs ?? 120_000,
-    maxBuffer: 16 * 1024 * 1024,
+  const timeoutMs = opts.timeoutMs ?? 120_000
+  const signal = opts.signal
+  return new Promise<UpdateRunnerResult>((resolve) => {
+    let settled = false
+    let child: ReturnType<typeof spawn> | undefined
+    let killTimer: NodeJS.Timeout | undefined
+    let timeoutTimer: NodeJS.Timeout | undefined
+    let stdout = ''
+    let stderr = ''
+    let overflowed = false
+    let timedOut = false
+    /** True once a kill (abort, timeout or overflow) was asked for. */
+    let killing = false
+    const finish = (result: UpdateRunnerResult): void => {
+      if (settled) return
+      settled = true
+      if (killTimer !== undefined) clearTimeout(killTimer)
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(result)
+    }
+    const resultFor = (code: number | null, exitSignal: NodeJS.Signals | null): UpdateRunnerResult => {
+      const reason = timedOut
+        ? `command timed out after ${timeoutMs}ms`
+        : overflowed
+          ? 'command output exceeded the buffer limit'
+          : signal?.aborted === true || exitSignal === 'SIGTERM' || exitSignal === 'SIGKILL'
+            ? 'interrupted'
+            : exitSignal !== null ? `terminated by ${exitSignal}` : undefined
+      return {
+        ok: reason === undefined && code === 0,
+        status: typeof code === 'number' ? code : null,
+        stdout,
+        stderr,
+        ...(reason === undefined ? {} : { error: reason }),
+      }
+    }
+    /** Signal the child's whole process group (falling back to the child alone). */
+    const signalChild = (sig: NodeJS.Signals): void => {
+      if (child === undefined) return
+      try {
+        if (process.platform !== 'win32' && child.pid !== undefined) process.kill(-child.pid, sig)
+        else child.kill(sig)
+        return
+      } catch {
+        /* fall through to the child handle */
+      }
+      try {
+        child.kill(sig)
+      } catch {
+        /* the child is already gone */
+      }
+    }
+    /**
+     * Let go of the child's pipes. A grandchild that inherited them (a `sleep` inside a
+     * wrapper script, an npm postinstall) can hold `close` back long after the direct child
+     * died; once we are killing anyway, settle without waiting for that.
+     */
+    const releaseStreams = (): void => {
+      try {
+        child?.stdout?.destroy()
+      } catch {
+        /* destroying a closed pipe is harmless */
+      }
+      try {
+        child?.stderr?.destroy()
+      } catch {
+        /* destroying a closed pipe is harmless */
+      }
+      try {
+        child?.unref?.()
+      } catch {
+        /* unreffing a dead child is harmless */
+      }
+    }
+    const killChild = (): void => {
+      if (settled || child === undefined) return
+      killing = true
+      signalChild('SIGTERM')
+      if (killTimer !== undefined) return
+      killTimer = setTimeout(() => {
+        killTimer = undefined
+        if (settled) return
+        signalChild('SIGKILL')
+        releaseStreams()
+        finish(resultFor(null, 'SIGKILL'))
+      }, RUNNER_KILL_GRACE_MS)
+      killTimer.unref?.()
+    }
+    const onAbort = (): void => { killChild() }
+    const collect = (chunk: string | Buffer, into: 'stdout' | 'stderr'): void => {
+      if (overflowed) return
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (stdout.length + stderr.length + text.length > RUNNER_MAX_OUTPUT_CHARS) {
+        overflowed = true
+        killChild()
+        return
+      }
+      if (into === 'stdout') stdout += text
+      else stderr += text
+    }
+    try {
+      child = spawn(cmd, finalArgs, {
+        ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // A new process group, so a kill reaches the whole tree (sh → git/npm → children).
+        detached: process.platform !== 'win32',
+      })
+    } catch (error) {
+      finish({ ok: false, status: null, stdout: '', stderr: '', error: messageOf(error) })
+      return
+    }
+    child.stdout?.on('data', (chunk: string | Buffer) => { collect(chunk, 'stdout') })
+    child.stderr?.on('data', (chunk: string | Buffer) => { collect(chunk, 'stderr') })
+    child.once('error', (error) => {
+      finish({ ok: false, status: null, stdout, stderr, error: messageOf(error) })
+    })
+    // The child is gone; if it was being killed an escaped grandchild may still hold the
+    // pipes, so let go of them and settle instead of waiting for `close`.
+    child.once('exit', (code, exitSignal) => {
+      if (settled || !killing) return
+      releaseStreams()
+      finish(resultFor(code, exitSignal))
+    })
+    child.once('close', (code, exitSignal) => {
+      finish(resultFor(code, exitSignal))
+    })
+    if (signal?.aborted === true) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+    timeoutTimer = setTimeout(() => {
+      timedOut = true
+      killChild()
+    }, timeoutMs)
+    timeoutTimer.unref?.()
   })
-  const error = result.error === undefined ? undefined : (result.error instanceof Error ? result.error.message : String(result.error))
-  return {
-    ok: error === undefined && result.status === 0,
-    status: typeof result.status === 'number' ? result.status : null,
-    stdout: typeof result.stdout === 'string' ? result.stdout : '',
-    stderr: typeof result.stderr === 'string' ? result.stderr : '',
-    ...(error === undefined ? {} : { error }),
-  }
 }
 
 /** Copy `env` without any npm `prefix` variable: `~/.npmrc`'s `prefix=` must not redirect devDependencies. */
@@ -318,11 +496,15 @@ export type UpdateMode = 'checkout' | 'global' | 'unsupported'
 
 interface CheckReport {
   mode: UpdateMode
+  /** Why the install is `unsupported` (only present for that mode). */
+  reason?: string
   currentVersion: string
   targetRef: string
   targetVersion?: string
   upToDate: boolean
   repoUrl: string
+  /** Present when an explicit `--repo` pointed somewhere other than the default. */
+  warning?: string
 }
 
 interface UpdateReport {
@@ -332,15 +514,24 @@ interface UpdateReport {
   version: string
   ref: string
   repoUrl: string
+  /** Present when an explicit `--repo` pointed somewhere other than the default. */
+  warning?: string
+}
+
+/** The warning text for an explicit `--repo` that is not the default repository. */
+function nonDefaultRepoWarning(repo: string | undefined, resolved: string): string | undefined {
+  if (repo === undefined || resolved === DEFAULT_UPDATE_REPO) return undefined
+  return `using a non-default repository: ${resolved}`
 }
 
 /**
  * Run `dsh-tui update`. Returns the process exit code: 0 on success (including "already up
- * to date" and `--check`), 1 on a failed step, 2 on bad input.
+ * to date" and `--check`), 1 on a failed step, 2 on bad input, 130 when interrupted by
+ * SIGINT and 143 when interrupted by SIGTERM.
  */
 export async function runUpdate(options: UpdateOptions): Promise<number> {
   const env = options.env ?? process.env
-  const runner = options.runner ?? defaultRunner
+  const baseRunner = options.runner ?? defaultRunner
   const out = options.stdout ?? ((line: string) => { console.log(line) })
   const writeError = options.stderr ?? ((line: string) => { console.error(line) })
   const current = options.currentVersion ?? VERSION
@@ -352,13 +543,66 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
    */
   let failure = ''
   const err = (line: string): void => { failure = line }
+  /** Set when an explicit `--repo` is not the default repository (see `nonDefaultRepoWarning`). */
+  let repoWarning: string | undefined
   const finish = (code: number): number => {
     if (code === 0) return 0
     const line = failure.length > 0 ? failure : 'update failed'
-    if (json) out(JSON.stringify({ ok: false, error: line.replace(/^update failed: /, '') }, null, 2))
-    else writeError(line)
+    if (json) {
+      out(JSON.stringify({
+        ok: false,
+        error: line.replace(/^update failed: /, ''),
+        ...(repoWarning === undefined ? {} : { warning: repoWarning }),
+      }, null, 2))
+    } else {
+      writeError(line)
+    }
     return code
   }
+
+  // ---- Interrupt plumbing ------------------------------------------------------------- //
+  //
+  // Subprocesses are asynchronous (see `defaultRunner`), so a SIGINT/SIGTERM delivered to
+  // this process — even to its PID alone, not the whole process group — is handled while
+  // git/pnpm/npm is still running: the abort signal kills the active child, every later
+  // runner call resolves to an interrupted result instead of starting anything new, and the
+  // flow unwinds through its own cleanup (rollback in checkout mode, temp-dir removal in
+  // global mode) before returning 130 (SIGINT) or 143 (SIGTERM).
+  const controller = new AbortController()
+  let interrupted: NodeJS.Signals | undefined
+  const abortedResult = (signal: NodeJS.Signals): UpdateRunnerResult => ({
+    ok: false, status: null, stdout: '', stderr: '', error: `interrupted by ${signal}`,
+  })
+  /**
+   * The abortable runner every flow step uses. Once a signal has arrived it never starts
+   * another command, and a command that happened to finish at the same instant still counts
+   * as interrupted so the flow cannot take a "successful step" after the signal.
+   */
+  const runner: UpdateRunner = async (cmd, args, opts) => {
+    if (interrupted !== undefined) return abortedResult(interrupted)
+    const result = await baseRunner(cmd, args, { ...opts, signal: controller.signal })
+    if (interrupted !== undefined) return abortedResult(interrupted)
+    return result
+  }
+  /** The raw runner: rollback and cleanup steps must finish even after an interrupt. */
+  const plainRunner: UpdateRunner = (cmd, args, opts) => baseRunner(cmd, args, opts)
+  const interrupt = (signal: NodeJS.Signals): void => {
+    if (interrupted !== undefined) return
+    interrupted = signal
+    controller.abort()
+  }
+  const onSigint = (): void => { interrupt('SIGINT') }
+  const onSigterm = (): void => { interrupt('SIGTERM') }
+  /** Map a flow result onto the interrupt exit code when a signal arrived during the run. */
+  const finalize = (code: number): number => {
+    if (interrupted === undefined) return finish(code)
+    const exit = signalExitCode(interrupted)
+    if (code === exit) return finish(code)
+    err(`update interrupted (${interrupted})`)
+    return finish(exit)
+  }
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
 
   try {
     const repoUrl = resolveRepoUrl({
@@ -366,6 +610,11 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       env,
       ...(options.repo === undefined ? {} : { repo: options.repo }),
     })
+    // An explicit `--repo` that is not the default repository is honoured, but said out
+    // loud: the tarball/checkout then comes from somewhere the user named rather than from
+    // the project's own releases. Text mode warns on stderr; `--json` carries a `warning`
+    // field in every report (success, check and failure alike).
+    repoWarning = nonDefaultRepoWarning(options.repo, repoUrl)
     const requestedRef = options.ref === undefined ? undefined : options.ref.trim()
     if (options.ref !== undefined) {
       if (requestedRef === undefined || requestedRef.length === 0) {
@@ -376,18 +625,21 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
         throw new UpdateInputError('--ref must not start with "-"')
       }
     }
+    if (repoWarning !== undefined && !json) writeError(`warning: ${repoWarning}`)
     const refExplicit = requestedRef !== undefined
 
-    // `--check` is read-only, so it never has to prove which installer owns the tree: it
-    // keeps the cheap `.git` test (no `npm prefix -g` call) and always reports a mode.
-    // A real update asks npm where the global prefix is and refuses a copy it cannot
-    // update safely instead of installing the tarball somewhere the user never runs from.
-    const mode: UpdateMode = options.check === true
-      ? (isGitCheckout(options.packageRoot) ? 'checkout' : 'global')
-      : detectInstallMode(options.packageRoot, runner, env)
-    if (mode === 'unsupported') {
-      err(`cannot self-update this installation at ${options.packageRoot}; update it with the package manager that installed it`)
-      return finish(1)
+    // Which installer owns this copy decides how — or whether — it can be updated. The probe
+    // also runs for `--check`, so a JSON check reports `unsupported` accurately instead of
+    // calling every non-checkout tree `global`. A real update refuses an install it cannot
+    // update safely (including one whose `npm prefix -g` probe failed) rather than installing
+    // the tarball into some other prefix while claiming success.
+    const installMode = await detectInstallModeDetail(options.packageRoot, runner, env)
+    const mode: UpdateMode = installMode.mode
+    const unsupportedReason = installMode.reason
+    if (options.check !== true && mode === 'unsupported') {
+      const why = unsupportedReason === undefined ? '' : ` (${unsupportedReason})`
+      err(`cannot self-update this installation at ${options.packageRoot}${why}; update it with the package manager that installed it`)
+      return finalize(1)
     }
 
     // ---- Step 1: which ref to move to ------------------------------------------------ //
@@ -398,10 +650,10 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       const parsed = parseSemver(requestedRef)
       latestVersion = parsed === undefined ? undefined : formatSemver(parsed)
     } else {
-      const listed = runner('git', ['ls-remote', '--tags', '--refs', repoUrl], { cwd: options.packageRoot, env, timeoutMs: 30_000 })
+      const listed = await runner('git', ['ls-remote', '--tags', '--refs', repoUrl], { cwd: options.packageRoot, env, timeoutMs: 30_000 })
       if (!listed.ok) {
         err(`update failed: git ls-remote ${repoUrl} failed: ${describeFailure(listed)}`)
-        return finish(1)
+        return finalize(1)
       }
       const latest = pickLatestSemverTag(listed.stdout)
       if (latest === undefined) {
@@ -429,11 +681,13 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
     if (options.check === true) {
       const report: CheckReport = {
         mode,
+        ...(unsupportedReason === undefined ? {} : { reason: unsupportedReason }),
         currentVersion: current,
         targetRef,
         ...(latestVersion === undefined ? {} : { targetVersion: latestVersion }),
         upToDate,
         repoUrl,
+        ...(repoWarning === undefined ? {} : { warning: repoWarning }),
       }
       if (json) {
         out(JSON.stringify(report, null, 2))
@@ -446,65 +700,71 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       } else {
         out(`dsh-tui ${current} -> ${latestVersion ?? targetRef} available (run \`dsh-tui update\`)`)
       }
-      return 0
+      return finalize(0)
     }
 
     // ---- Step 3: already up to date --------------------------------------------------- //
     if (options.force !== true && !refExplicit && upToDate) {
       const report: CheckReport = {
         mode,
+        ...(unsupportedReason === undefined ? {} : { reason: unsupportedReason }),
         currentVersion: current,
         targetRef,
         ...(latestVersion === undefined ? {} : { targetVersion: latestVersion }),
         upToDate: true,
         repoUrl,
+        ...(repoWarning === undefined ? {} : { warning: repoWarning }),
       }
       if (json) out(JSON.stringify(report, null, 2))
       else out(`dsh-tui ${current} is up to date`)
-      return 0
+      return finalize(0)
     }
 
-    // ---- Step 4A: linked git checkout --------------------------------------------------- //
-    if (mode === 'checkout') {
-      return finish(updateCheckout({
-        ...options,
-        env,
-        runner,
-        out,
-        err,
-        json,
-        current,
-        repoUrl,
-        targetRef,
-        refExplicit,
-        latestVersion,
-      }))
-    }
-
-    // ---- Step 4B: global npm install ---------------------------------------------------- //
-    return finish(updateGlobal({
+    const modeContext: ModeContext = {
       ...options,
       env,
       runner,
+      plainRunner,
+      interrupted: () => interrupted,
       out,
       err,
       json,
       current,
       repoUrl,
       targetRef,
+      refExplicit,
       latestVersion,
-    }))
+      ...(repoWarning === undefined ? {} : { warning: repoWarning }),
+    }
+
+    // ---- Step 4A: linked git checkout --------------------------------------------------- //
+    if (mode === 'checkout') return finalize(await updateCheckout(modeContext))
+
+    // ---- Step 4B: global npm install ---------------------------------------------------- //
+    return finalize(await updateGlobal(modeContext))
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    err(error instanceof UpdateInputError ? message : `update failed: ${message}`)
-    return finish(error instanceof UpdateInputError ? 2 : 1)
+    if (error instanceof UpdateInputError) {
+      err(message)
+      return finish(2)
+    }
+    err(`update failed: ${message}`)
+    return finalize(1)
+  } finally {
+    process.off('SIGINT', onSigint)
+    process.off('SIGTERM', onSigterm)
   }
 }
 
 interface ModeContext {
   packageRoot: string
   env: NodeJS.ProcessEnv
+  /** Abortable runner: a call made after a signal resolves to an interrupted result. */
   runner: UpdateRunner
+  /** Raw runner (no interrupt signal): rollback and cleanup steps must finish even after a signal. */
+  plainRunner: UpdateRunner
+  /** The signal that interrupted this run, or undefined while it is still running. */
+  interrupted: () => NodeJS.Signals | undefined
   out: (line: string) => void
   err: (line: string) => void
   json: boolean
@@ -514,163 +774,295 @@ interface ModeContext {
   latestVersion?: string
   force?: boolean
   refExplicit?: boolean
+  /** Warning for a non-default `--repo` (repeated in the JSON success report). */
+  warning?: string
+}
+
+/** The exit status for an interrupted run: the shell's 128+signal convention. */
+function signalExitCode(signal: NodeJS.Signals): number {
+  return signal === 'SIGINT' ? 130 : 143
 }
 
 /**
  * Install dependencies in `cwd`: pnpm when the lockfile and binary are there, else npm.
  * Returns `undefined` on success, or a one-line failure reason the caller reports.
  *
- * In `checkout` mode the linked working tree must stay clean: an unfrozen `pnpm install`
- * would rewrite `pnpm-lock.yaml`, and npm would create a `package-lock.json` — either one
- * dirties the tree the update just checked out. So a failed frozen install fails outright
- * there and the npm fallback is told `--no-package-lock`. A temp clone (`global` mode) is
- * discarded afterwards, so it keeps the forgiving fallback.
+ * The install NEVER resolves or rewrites a lockfile, in either mode: a failed
+ * `pnpm install --frozen-lockfile` fails outright instead of falling back to an unfrozen
+ * `pnpm install` (which would silently re-resolve dependencies and dirty `pnpm-lock.yaml`),
+ * and the npm fallback is always told not to create a `package-lock.json` in `checkout`
+ * mode (the linked working tree must stay clean). The same frozen rule applies to a temp
+ * clone in `global` mode, so both modes install exactly what the lockfile pins.
  */
-function installDependencies(
+async function installDependencies(
   runner: UpdateRunner,
   cwd: string,
   env: NodeJS.ProcessEnv,
   mode: 'checkout' | 'global',
-): string | undefined {
+): Promise<string | undefined> {
   const hasPnpmLock = existsSync(join(cwd, 'pnpm-lock.yaml'))
-  const pnpmVersion = hasPnpmLock ? runner('pnpm', ['--version'], { cwd, env, timeoutMs: 30_000 }) : undefined
+  const pnpmVersion = hasPnpmLock ? await runner('pnpm', ['--version'], { cwd, env, timeoutMs: 30_000 }) : undefined
   if (pnpmVersion !== undefined && pnpmVersion.ok) {
-    const frozen = runner('pnpm', ['install', '--frozen-lockfile'], { cwd, env })
+    const frozen = await runner('pnpm', ['install', '--frozen-lockfile'], { cwd, env })
     if (frozen.ok) return undefined
-    if (mode === 'checkout') return `pnpm install --frozen-lockfile failed: ${describeFailure(frozen)}`
-    const plain = runner('pnpm', ['install'], { cwd, env })
-    if (plain.ok) return undefined
-    return `pnpm install failed: ${describeFailure(plain)}`
+    return `pnpm install --frozen-lockfile failed: ${describeFailure(frozen)}`
   }
   const args = ['install', '--include=dev', '--prefix', cwd]
   if (mode === 'checkout') args.push('--no-package-lock')
-  const installed = runner('npm', args, { cwd, env })
+  const installed = await runner('npm', args, { cwd, env })
   if (installed.ok) return undefined
   return `npm install failed: ${describeFailure(installed)}`
 }
 
-/** Step 4A: fast-forward the linked checkout in place, then install and build. */
-function updateCheckout(ctx: ModeContext): number {
-  const { packageRoot, env, runner, out, err, json, current, repoUrl, targetRef } = ctx
+/** Dependency manifests whose change invalidates the node_modules of a previous commit. */
+const DEPENDENCY_MANIFESTS = ['package.json', 'pnpm-lock.yaml', 'package-lock.json']
 
-  const status = runner('git', ['status', '--porcelain'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-  if (!status.ok) {
-    err(`update failed: git status failed: ${describeFailure(status)}`)
+/**
+ * Copy `<packageRoot>/dist` aside before an update touches anything: a rollback whose
+ * rebuild fails can put a working `dist/` back instead of leaving a dead install. Returns
+ * the temporary backup directory, or `undefined` when there is no `dist/` to keep (or the
+ * copy failed — a backup is a safety net, never a reason to refuse the update).
+ */
+function backupDist(packageRoot: string): string | undefined {
+  const distDir = join(packageRoot, 'dist')
+  if (!existsSync(distDir)) return undefined
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-dist-backup-'))
+    cpSync(distDir, join(dir, 'dist'), { recursive: true })
+    return dir
+  } catch {
+    return undefined
+  }
+}
+
+/** Put a backed-up `dist/` back in place (best effort). True when it is there afterwards. */
+function restoreDistBackup(packageRoot: string, backupDir: string | undefined): boolean {
+  if (backupDir === undefined) return false
+  const saved = join(backupDir, 'dist')
+  if (!existsSync(saved)) return false
+  const distDir = join(packageRoot, 'dist')
+  try {
+    rmSync(distDir, { recursive: true, force: true })
+    cpSync(saved, distDir, { recursive: true })
+    return existsSync(distDir)
+  } catch {
+    return false
+  }
+}
+
+/** Remove a `dist/` backup directory (best effort; never fails a run). */
+function removeDistBackup(backupDir: string | undefined): void {
+  if (backupDir === undefined) return
+  try {
+    rmSync(backupDir, { recursive: true, force: true })
+  } catch {
+    /* best effort cleanup */
+  }
+}
+
+/** The exact command sequence that rebuilds a broken checkout install by hand. */
+function installRecoveryCommand(packageRoot: string): string {
+  const install = existsSync(join(packageRoot, 'pnpm-lock.yaml'))
+    ? 'pnpm install --frozen-lockfile'
+    : 'npm install --include=dev --no-package-lock'
+  return `cd ${packageRoot} && ${install} && npm run build`
+}
+
+/**
+ * Step 4A: move the linked checkout to the target ref, then install and build in place.
+ *
+ * Branch safety: the branch the user started on (`previousBranch`) is recorded first, and a
+ * tag or any ref that is not that branch is checked out detached at `FETCH_HEAD` — no other
+ * local branch is ever checked out, moved or reset, so unpushed commits on `dev` (or an
+ * untouched `main`) survive a failed update. A rollback puts `previousBranch` back and only
+ * runs `git reset --hard` on a branch THIS run actually fast-forwarded. `dist/` is backed up
+ * before anything changes so a rollback can restore a working install even when the rollback
+ * rebuild itself fails.
+ */
+async function updateCheckout(ctx: ModeContext): Promise<number> {
+  const { packageRoot, env, runner, plainRunner, out, err, json, current, repoUrl, targetRef } = ctx
+  const signalNow = (): NodeJS.Signals | undefined => ctx.interrupted()
+  /** A failed step: interrupted runs report the signal, others the step failure. */
+  const failed = (reason: string): number => {
+    const signal = signalNow()
+    if (signal !== undefined) {
+      err(`update interrupted (${signal})`)
+      return signalExitCode(signal)
+    }
+    err(`update failed: ${reason}`)
     return 1
   }
+
+  const status = await runner('git', ['status', '--porcelain'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  if (!status.ok) return failed(`git status failed: ${describeFailure(status)}`)
   if (status.stdout.trim().length > 0) {
     err('working tree has uncommitted changes; commit or stash them before updating')
     return 1
   }
 
-  // Remember where HEAD is before anything moves it: a failed install or build after the
-  // merge/checkout rolls back to this commit instead of leaving a broken install behind.
-  const headBefore = runner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  // Which branch the user is on (null when detached): the rollback restores this branch, and
+  // only a branch this run actually fast-forwarded may ever be hard-reset.
+  const symbolic = await runner('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  const previousBranch = symbolic.ok && symbolic.stdout.trim().length > 0 ? symbolic.stdout.trim() : null
+  if (ctx.refExplicit !== true && previousBranch !== 'main') {
+    err(previousBranch === null
+      ? 'update failed: checkout is detached — switch to main or pass --ref <tag|branch>'
+      : `update failed: checkout is on branch "${previousBranch}" — switch to main or pass --ref <tag|branch>`)
+    return 1
+  }
+
+  // Remember exactly where the checkout was before anything moves it: a failed install or
+  // build after the move rolls git and `dist/` back to this state instead of leaving a
+  // broken install behind.
+  const headBefore = await runner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
   const previousHead = headBefore.ok ? headBefore.stdout.trim() : ''
-  if (previousHead.length === 0) {
-    err(`update failed: cannot read the current HEAD: ${describeFailure(headBefore)}`)
-    return 1
-  }
+  if (previousHead.length === 0) return failed(`cannot read the current HEAD: ${describeFailure(headBefore)}`)
 
-  // Fetch from the repository this run resolved (never a hardcoded `origin`: `--repo` and
-  // DSH_TUI_UPDATE_REPO must be honoured) and ask for the exact ref being installed, so
-  // the checkout lands on the commit `"ref"` names — not on whatever `origin/main` holds.
-  const fetched = runner('git', ['fetch', '--tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
-  if (!fetched.ok) {
-    err(`update failed: git fetch ${targetRef} from ${repoUrl} failed: ${describeFailure(fetched)}`)
-    return 1
-  }
+  // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
+  // it back; whichever way the run ends, the backup directory is removed.
+  const backupDir = backupDist(packageRoot)
+  try {
+    // Fetch from the repository this run resolved (never a hardcoded `origin`: `--repo` and
+    // DSH_TUI_UPDATE_REPO must be honoured) for the exact ref being installed.
+    const fetched = await runner('git', ['fetch', '--tags', '--', repoUrl, targetRef], { cwd: packageRoot, env })
+    if (!fetched.ok) return failed(`git fetch ${targetRef} from ${repoUrl} failed: ${describeFailure(fetched)}`)
 
-  if (ctx.refExplicit === true) {
-    // A tag is checked out detached; a branch is checked out and fast-forwarded to
-    // FETCH_HEAD (or created at it when it does not exist locally) — never merged with a
-    // clobbering reset.
-    const tagProbe = runner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
-    if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
-      const checkedOut = runner('git', ['checkout', targetRef], { cwd: packageRoot, env })
-      if (!checkedOut.ok) {
-        err(`update failed: git checkout ${targetRef} failed: ${describeFailure(checkedOut)}`)
-        return 1
+    // Only a fast-forward of the branch the user is already on moves a branch; every other
+    // target (a tag, another branch, a commit) is checked out detached at the fetched
+    // commit, so no local branch is ever moved or later reset by this update.
+    let mergedIntoBranch = false
+    if (ctx.refExplicit === true) {
+      const tagProbe = await runner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
+      if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
+        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!checkedOut.ok) return failed(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
+      } else if (previousBranch !== null && targetRef === previousBranch) {
+        const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!merged.ok) return failed(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
+        mergedIntoBranch = true
+      } else {
+        const checkedOut = await runner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        if (!checkedOut.ok) return failed(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
       }
     } else {
-      const branchProbe = runner('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
-      if (branchProbe.ok && branchProbe.stdout.trim().length > 0) {
-        const checkedOut = runner('git', ['checkout', targetRef], { cwd: packageRoot, env })
-        if (!checkedOut.ok) {
-          err(`update failed: git checkout ${targetRef} failed: ${describeFailure(checkedOut)}`)
-          return 1
-        }
-        const merged = runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
-        if (!merged.ok) {
-          err(`update failed: cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
-          return 1
+      const merged = await runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+      if (!merged.ok) return failed(`cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
+      mergedIntoBranch = true
+    }
+
+    // Where HEAD is now: a no-op fast-forward (already up to date, or the branch was ahead)
+    // leaves `didMovePreviousBranch` false so rollback never resets unpushed commits.
+    const afterMove = await runner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    const newHead = afterMove.ok ? afterMove.stdout.trim() : ''
+    const didMovePreviousBranch = mergedIntoBranch && newHead.length > 0 && newHead !== previousHead
+    const restoreLabel = previousHead.slice(0, 12)
+
+    // From here HEAD (or the working tree) has changed: an install or build failure must roll
+    // the checkout back. The rollback uses the plain runner: it has to finish even when a
+    // signal interrupted the run.
+    const buildEnv = localBuildEnv(env)
+    const rollback = async (reason: string): Promise<number> => {
+      const signal = signalNow()
+      const label = signal === undefined ? `update failed: ${reason}` : `update interrupted (${signal})`
+      const code = signal === undefined ? 1 : signalExitCode(signal)
+      // Dependency manifests changed with the move? Then node_modules built for the failed
+      // target does not match previousHead and must be reinstalled before the rollback build.
+      let manifestsChanged = false
+      if (newHead.length > 0 && newHead !== previousHead) {
+        const changed = await plainRunner(
+          'git',
+          ['diff', '--name-only', previousHead, newHead, '--', ...DEPENDENCY_MANIFESTS],
+          { cwd: packageRoot, env, timeoutMs: 30_000 },
+        )
+        manifestsChanged = changed.ok && changed.stdout.trim().length > 0
+      }
+      // Restore git state: the branch is checked out again, and a hard reset happens ONLY on
+      // the branch this run fast-forwarded — never on a branch it did not move.
+      let restored = true
+      let gitFailure = ''
+      if (previousBranch !== null) {
+        const back = await plainRunner('git', ['checkout', '--quiet', previousBranch], { cwd: packageRoot, env })
+        if (!back.ok) {
+          restored = false
+          gitFailure = `git checkout ${previousBranch} failed: ${describeFailure(back)}`
+        } else if (didMovePreviousBranch) {
+          const reset = await plainRunner('git', ['reset', '--hard', previousHead], { cwd: packageRoot, env })
+          if (!reset.ok) {
+            restored = false
+            gitFailure = `git reset --hard ${restoreLabel} failed: ${describeFailure(reset)}`
+          }
         }
       } else {
-        const created = runner('git', ['checkout', '-b', targetRef, 'FETCH_HEAD'], { cwd: packageRoot, env })
-        if (!created.ok) {
-          err(`update failed: git checkout -b ${targetRef} failed: ${describeFailure(created)}`)
-          return 1
+        const detached = await plainRunner('git', ['checkout', '--detach', '--quiet', previousHead], { cwd: packageRoot, env })
+        if (!detached.ok) {
+          restored = false
+          gitFailure = `git checkout --detach ${restoreLabel} failed: ${describeFailure(detached)}`
         }
       }
+      const recovery = installRecoveryCommand(packageRoot)
+      if (!restored) {
+        err(`${label}; rollback failed (${gitFailure}) — recover with: cd ${packageRoot} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
+        return code
+      }
+      if (manifestsChanged) {
+        const reinstallError = await installDependencies(plainRunner, packageRoot, buildEnv, 'checkout')
+        if (reinstallError !== undefined) {
+          err(`${label}; rolled back to ${restoreLabel} but reinstalling dependencies failed (${reinstallError}) — recover with: ${recovery}`)
+          return code
+        }
+      }
+      const rebuilt = await plainRunner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
+      if (rebuilt.ok && existsSync(join(packageRoot, 'dist'))) {
+        err(`${label}; rolled back to ${restoreLabel} and rebuilt`)
+        return code
+      }
+      // The rollback build did not leave a usable `dist/`: put the pre-update backup back.
+      const rebuildNote = rebuilt.ok ? 'the rebuild left no dist/' : `the rebuild failed (${describeFailure(rebuilt)})`
+      if (restoreDistBackup(packageRoot, backupDir)) {
+        err(`${label}; rolled back to ${restoreLabel}; ${rebuildNote} — restored the previous dist/`)
+        return code
+      }
+      err(`${label}; rolled back to ${restoreLabel} but the install is broken (dist/ is missing or unusable) — recover with: ${recovery}`)
+      return code
     }
-  } else {
-    const head = runner('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-    if (!head.ok) {
-      err(`update failed: git rev-parse failed: ${describeFailure(head)}`)
-      return 1
-    }
-    const branch = head.stdout.trim()
-    if (branch !== 'main') {
-      err(`update failed: checkout is on branch "${branch}" — switch to main or pass --ref <tag|branch>`)
-      return 1
-    }
-    const merged = runner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
-    if (!merged.ok) {
-      err(`update failed: cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
-      return 1
-    }
-  }
 
-  // From here HEAD has moved: an install or build failure must roll the checkout back so
-  // the user is never left with a broken install (missing or foreign `dist/cli.js`).
-  const buildEnv = localBuildEnv(env)
-  const rollback = (reason: string): number => {
-    const reset = runner('git', ['reset', '--hard', previousHead], { cwd: packageRoot, env })
-    if (!reset.ok) {
-      err(`update failed: ${reason}; rollback failed (${describeFailure(reset)}) — recover with: git reset --hard ${previousHead} && npm run build`)
-      return 1
-    }
-    const rebuilt = runner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
-    if (rebuilt.ok) {
-      err(`update failed: ${reason}; rolled back to ${previousHead.slice(0, 12)} and rebuilt`)
-    } else {
-      err(`update failed: ${reason}; rolled back to ${previousHead.slice(0, 12)} but the rebuild failed: ${describeFailure(rebuilt)}`)
-    }
-    return 1
-  }
+    const installError = await installDependencies(runner, packageRoot, buildEnv, 'checkout')
+    if (installError !== undefined) return await rollback(installError)
+    const built = await runner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
+    if (!built.ok) return await rollback(`npm run build failed: ${describeFailure(built)}`)
+    // A signal that lands after the build succeeded still interrupts: roll back rather than
+    // claim the update was applied.
+    if (signalNow() !== undefined) return await rollback('interrupted')
 
-  const installError = installDependencies(runner, packageRoot, buildEnv, 'checkout')
-  if (installError !== undefined) return rollback(installError)
-  const built = runner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
-  if (!built.ok) return rollback(`npm run build failed: ${describeFailure(built)}`)
-
-  const next = readPackageVersion(packageRoot) ?? ctx.latestVersion ?? current
-  const report: UpdateReport = {
-    ok: true, mode: 'checkout', previousVersion: current, version: next, ref: targetRef, repoUrl,
+    const next = readPackageVersion(packageRoot) ?? ctx.latestVersion ?? current
+    const report: UpdateReport = {
+      ok: true, mode: 'checkout', previousVersion: current, version: next, ref: targetRef, repoUrl,
+      ...(ctx.warning === undefined ? {} : { warning: ctx.warning }),
+    }
+    if (json) out(JSON.stringify(report, null, 2))
+    else out(`Updated dsh-tui (checkout): ${current} -> ${next}`)
+    return 0
+  } finally {
+    removeDistBackup(backupDir)
   }
-  if (json) out(JSON.stringify(report, null, 2))
-  else out(`Updated dsh-tui (checkout): ${current} -> ${next}`)
-  return 0
 }
 
 /** Step 4B: clone into a temp dir, install/build/pack there, install the tarball globally. */
-function updateGlobal(ctx: ModeContext): number {
+async function updateGlobal(ctx: ModeContext): Promise<number> {
   const { env, runner, out, err, json, current, repoUrl, targetRef } = ctx
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-tui-update-'))
   const cloneDir = join(tmpDir, 'repo')
-  // A Ctrl-C (or an external SIGTERM) while git/npm run must not leave the temp clone and
-  // its node_modules behind: the temporary handler removes it and exits by the shell's
-  // signal convention (130 for SIGINT, 143 for SIGTERM). Detached again in `finally`.
+  const signalNow = (): NodeJS.Signals | undefined => ctx.interrupted()
+  /** A failed step: interrupted runs report the signal, others the step failure. */
+  const failed = (reason: string): number => {
+    const signal = signalNow()
+    if (signal !== undefined) {
+      err(`update interrupted (${signal})`)
+      return signalExitCode(signal)
+    }
+    err(`update failed: ${reason}`)
+    return 1
+  }
   const removeTempDir = (): void => {
     try {
       rmSync(tmpDir, { recursive: true, force: true })
@@ -678,26 +1070,13 @@ function updateGlobal(ctx: ModeContext): number {
       /* best effort cleanup */
     }
   }
-  const onSigint = (): void => {
-    removeTempDir()
-    process.exit(130)
-  }
-  const onSigterm = (): void => {
-    removeTempDir()
-    process.exit(143)
-  }
-  process.on('SIGINT', onSigint)
-  process.on('SIGTERM', onSigterm)
   try {
     // `--` keeps a repository path or URL from ever being read as an option.
-    const cloned = runner('git', ['clone', '--depth', '1', '--branch', targetRef, '--', repoUrl, cloneDir], {
+    const cloned = await runner('git', ['clone', '--depth', '1', '--branch', targetRef, '--', repoUrl, cloneDir], {
       cwd: tmpDir,
       env,
     })
-    if (!cloned.ok) {
-      err(`update failed: git clone ${targetRef} failed: ${describeFailure(cloned)}`)
-      return 1
-    }
+    if (!cloned.ok) return failed(`git clone ${targetRef} failed: ${describeFailure(cloned)}`)
 
     // The clone must really be dsh-tui: packing and globally installing whatever a
     // hijacked repository (or a mistyped --repo) served would silently replace another
@@ -711,42 +1090,38 @@ function updateGlobal(ctx: ModeContext): number {
     // Inside the clone everything runs with the npm prefix variables stripped, so a
     // `prefix=` in `~/.npmrc` cannot redirect dev dependencies to the global tree.
     const buildEnv = localBuildEnv(env)
-    const installError = installDependencies(runner, cloneDir, buildEnv, 'global')
-    if (installError !== undefined) {
-      err(`update failed: ${installError}`)
-      return 1
-    }
+    const installError = await installDependencies(runner, cloneDir, buildEnv, 'global')
+    if (installError !== undefined) return failed(installError)
 
-    const built = runner('npm', ['run', 'build'], { cwd: cloneDir, env: buildEnv })
-    if (!built.ok) {
-      err(`update failed: npm run build failed: ${describeFailure(built)}`)
-      return 1
-    }
+    const built = await runner('npm', ['run', 'build'], { cwd: cloneDir, env: buildEnv })
+    if (!built.ok) return failed(`npm run build failed: ${describeFailure(built)}`)
 
-    const packed = runner('npm', ['pack', '--ignore-scripts'], { cwd: cloneDir, env: buildEnv })
-    if (!packed.ok) {
-      err(`update failed: npm pack failed: ${describeFailure(packed)}`)
-      return 1
-    }
+    const packed = await runner('npm', ['pack', '--ignore-scripts'], { cwd: cloneDir, env: buildEnv })
+    if (!packed.ok) return failed(`npm pack failed: ${describeFailure(packed)}`)
     const tarballName = packed.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0).at(-1)
     if (tarballName === undefined || !tarballName.endsWith('.tgz')) {
-      err(`update failed: npm pack produced no tarball (${describeFailure(packed)})`)
-      return 1
+      return failed(`npm pack produced no tarball (${describeFailure(packed)})`)
     }
 
     // The global install uses the user's own environment: it lands in their configured prefix.
-    const installed = runner('npm', ['install', '-g', '--ignore-scripts', join(cloneDir, tarballName)], {
+    const installed = await runner('npm', ['install', '-g', '--ignore-scripts', join(cloneDir, tarballName)], {
       cwd: cloneDir,
       env,
     })
-    if (!installed.ok) {
-      err(`update failed: npm install -g failed: ${describeFailure(installed)}`)
-      return 1
+    if (!installed.ok) return failed(`npm install -g failed: ${describeFailure(installed)}`)
+
+    // A signal that lands after the last step still means the user cancelled: never print
+    // "Updated" for an interrupted run.
+    const signal = signalNow()
+    if (signal !== undefined) {
+      err(`update interrupted (${signal})`)
+      return signalExitCode(signal)
     }
 
     const next = readPackageVersion(cloneDir) ?? ctx.latestVersion ?? current
     const report: UpdateReport = {
       ok: true, mode: 'global', previousVersion: current, version: next, ref: targetRef, repoUrl,
+      ...(ctx.warning === undefined ? {} : { warning: ctx.warning }),
     }
     if (json) {
       out(JSON.stringify(report, null, 2))
@@ -756,10 +1131,8 @@ function updateGlobal(ctx: ModeContext): number {
     }
     return 0
   } finally {
-    // The signal handlers belong to this run only, and the temp clone (and its
-    // node_modules) never outlives the update, even on failure.
-    process.off('SIGINT', onSigint)
-    process.off('SIGTERM', onSigterm)
+    // The temp clone (and its node_modules) never outlives the update, even on failure or
+    // an interrupt. (SIGINT/SIGTERM handlers belong to `runUpdate`, which detaches them.)
     removeTempDir()
   }
 }
