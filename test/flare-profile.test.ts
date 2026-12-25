@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { btwLines, workerLaneLines } from '../src/profiles/flare/render.js'
+import { btwLines, workerActivityRows, workerLaneLines } from '../src/profiles/flare/render.js'
 import {
   FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, emptyFlareState, flareState, flareWorkerRecordFor,
   parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
@@ -403,6 +403,53 @@ describe('worker lanes from persisted records', () => {
     const reasonRow = withReason.find(line => plain(line.spans).includes('reason: user cancelled the worker'))
     expect(reasonRow).toBeDefined()
     expect(reasonRow?.spans.find(span => span.text.startsWith('reason:'))?.dim).toBe(true)
+  })
+
+  it('renders a recorded grep step with the pattern and narrowed path, not raw JSON', () => {
+    const withGrep = profileState({
+      outcome: 'succeeded',
+      rounds: 3,
+      steps: [
+        { round: 1, kind: 'tool', tool: 'grep', summary: 'TODO, src' },
+        { round: 2, kind: 'tool', tool: 'grep', summary: 'json:parseArgs' },
+        { round: 3, kind: 'tool', tool: 'read', summary: 'src/a.ts:1-40' },
+      ],
+    })
+    const rows = rowTexts(renderLane(workerEntry(), 100, true, withGrep))
+    const narrowed = rows.find(row => row.includes('grep(TODO, src)'))
+    expect(narrowed).toBeDefined()
+    expect(narrowed).toContain('r1 ')
+    expect(rows.some(row => row.includes('grep(json:parseArgs)'))).toBe(true)
+    // The trace reads as tool calls, not as the worker's raw JSON arguments.
+    expect(rows.some(row => row.includes('pattern'))).toBe(false)
+  })
+
+  it('treats a live rolled grep step as a tool call and renders it in the lane', () => {
+    // A roll row that only carries text (`grep <pattern>, <path>`, the adapter's summary
+    // shape) still resolves to a tool call — never a nudge row — and a row the controller
+    // attached JSON arguments to is summarized by `flareToolArgSummary`.
+    const progress = {
+      kind: 'scout', phase: 'tool', round: 2,
+      steps: ['round 2', 'grep a(b), src/a.ts', 'grep plain'],
+      roll: [
+        { kind: 'step' as const, text: 'round 2' },
+        { kind: 'step' as const, text: 'grep a(b), src/a.ts' },
+        { kind: 'step' as const, text: 'grep plain', tool: 'grep', args: '{"pattern":"plain","path":"."}' },
+      ],
+    }
+    const activity = workerActivityRows(progress)
+    expect(activity.map(row => row.tool)).toEqual(['grep', 'grep'])
+    expect(activity[0]?.args).toBe('a(b), src/a.ts')
+
+    const entry: ToolEntry = {
+      call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"find the parsers"}', startedAt: 0 },
+      progress,
+    }
+    const lines = renderLane(entry, 100, true)
+    const text = rowTexts(lines).join('\n')
+    expect(text).toContain('grep(a(b), src/a.ts)')
+    expect(text).toContain('grep(plain)')
+    expectRowsFit(lines, 100)
   })
 
   it('keeps every row a single screen row at narrow and wide widths', () => {

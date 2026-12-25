@@ -13,6 +13,13 @@ const MAX_SHELL_TIMEOUT_SECS = 600;
 const SHELL_LIVE_HEAD_BUDGET = 24 * 1024;
 const SHELL_SPILL_TAIL_BYTES = 8 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
+const GREP_DEFAULT_MAX_MATCHES = 50;
+const GREP_MAX_MATCHES = 500;
+const GREP_MAX_LINE_CHARS = 500;
+const GREP_MAX_OUTPUT_BYTES = 32 * 1024;
+const GREP_PATTERN_SUMMARY_CHARS = 40;
+/** The refusal every out-of-repository or `.git/` path gets from `grep`. */
+const GREP_PATH_SCOPE_REASON = 'grep searches only repository files';
 /** Why a change that would land outside the repository is refused (same wording as `merge.js`). */
 const BLOCKED_WRITE_REASON = 'blocked write outside repository through symlink';
 
@@ -110,6 +117,322 @@ function hasAlwaysIgnoredAncestor(rel) {
   return parts.some(part => ALWAYS_IGNORED_DIRS.has(part));
 }
 
+// ---------------------------------------------------------------------------
+// grep helpers: pattern/glob translation, ignore rules, overlay directory view
+// ---------------------------------------------------------------------------
+
+/** Clip `text` to at most `max` Unicode code points (grep's line clip, no ellipsis). */
+function clipCodePoints(text, max) {
+  if (text.length <= max) return text;
+  const chars = [...text];
+  return chars.length <= max ? text : chars.slice(0, max).join('');
+}
+
+/** Clip `text` to `max` code points for a display summary, marking the cut with `…`. */
+function clipSummary(text, max) {
+  const chars = [...text];
+  return chars.length <= max ? text : `${chars.slice(0, max).join('')}…`;
+}
+
+/** Escape a literal character for use outside a regex character class. */
+function escapeRegexChar(char) {
+  return /[.*+?^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
+}
+
+/**
+ * Translate one glob (`*`, `**`, `?`, `[abc]`, `{a,b}`) into an anchored regex source.
+ * `**` crosses `/`, `*` does not, and a trailing/leading `**\/` is a whole directory run
+ * (`**\/x` matches `x` and `a/b/x`). Every construct consumes at least one character of
+ * the pattern, so the translation is linear and the regex cannot backtrack pathologically.
+ *
+ * @param {string} pattern
+ * @returns {string}
+ */
+function globToRegExpSource(pattern) {
+  let out = '^';
+  let braces = 0;
+  let index = 0;
+  while (index < pattern.length) {
+    const char = pattern[index];
+    if (char === '\\') {
+      const next = pattern[index + 1];
+      if (next === undefined) throw new Error('trailing backslash');
+      out += escapeRegexChar(next);
+      index += 2;
+      continue;
+    }
+    if (char === '*') {
+      if (pattern[index + 1] === '*') {
+        if (pattern[index + 2] === '/') {
+          out += '(?:[^/]*/)*';
+          index += 3;
+          continue;
+        }
+        out += '.*';
+        index += 2;
+        continue;
+      }
+      out += '[^/]*';
+      index += 1;
+      continue;
+    }
+    if (char === '?') {
+      out += '[^/]';
+      index += 1;
+      continue;
+    }
+    if (char === '[') {
+      let cursor = index + 1;
+      let body = '';
+      if (pattern[cursor] === '!' || pattern[cursor] === '^') {
+        body += '^';
+        cursor += 1;
+      }
+      if (pattern[cursor] === ']') {
+        body += '\\]';
+        cursor += 1;
+      }
+      while (cursor < pattern.length && pattern[cursor] !== ']') {
+        const inner = pattern[cursor];
+        if (inner === '\\') body += '\\\\';
+        else if (inner === '^') body += '\\^';
+        else body += inner;
+        cursor += 1;
+      }
+      if (cursor >= pattern.length) throw new Error('unterminated character class');
+      out += `[${body}]`;
+      index = cursor + 1;
+      continue;
+    }
+    if (char === '{') {
+      out += '(?:';
+      braces += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ',' && braces > 0) {
+      out += '|';
+      index += 1;
+      continue;
+    }
+    if (char === '}' && braces > 0) {
+      out += ')';
+      braces -= 1;
+      index += 1;
+      continue;
+    }
+    out += escapeRegexChar(char);
+    index += 1;
+  }
+  if (braces > 0) throw new Error('unterminated brace');
+  return `${out}$`;
+}
+
+/**
+ * Compile the `glob` argument into include/exclude regexes. A pattern without a `/` matches
+ * at any depth (`*.js` covers `src/a.js`), a leading `!` excludes, excludes always win over
+ * includes, and multiple positive globs OR together.
+ *
+ * @param {unknown} glob
+ * @returns {{ includes: RegExp[], excludes: RegExp[], error?: string }}
+ */
+function compileGrepGlobs(glob) {
+  const includes = [];
+  const excludes = [];
+  if (glob === undefined || glob === null) return { includes, excludes };
+  const list = Array.isArray(glob) ? glob : [glob];
+  for (const entry of list) {
+    if (typeof entry !== 'string') return { includes, excludes, error: `invalid glob ${String(entry)}` };
+    let text = entry.trim();
+    if (text.length === 0) continue;
+    let negated = false;
+    if (text.startsWith('!')) {
+      negated = true;
+      text = text.slice(1);
+    }
+    if (text.length === 0) return { includes, excludes, error: `invalid glob ${entry}` };
+    const normalized = text.startsWith('./') ? text.slice(2) : text;
+    const pattern = normalized.includes('/') ? normalized : `**/${normalized}`;
+    let regex;
+    try {
+      regex = new RegExp(globToRegExpSource(pattern));
+    } catch {
+      return { includes, excludes, error: `invalid glob ${entry}` };
+    }
+    (negated ? excludes : includes).push(regex);
+  }
+  return { includes, excludes };
+}
+
+/** Whether a repository-relative path passes the `glob` include/exclude filters. */
+function globAllowsPath(globs, rel) {
+  if (globs.includes.length > 0 && !globs.includes.some(regex => regex.test(rel))) return false;
+  if (globs.excludes.some(regex => regex.test(rel))) return false;
+  return true;
+}
+
+/** The inline Rust-regex flags at the head of a pattern that JS `RegExp` also understands. */
+const GREP_INLINE_FLAGS = /^\(\?([ims]+)\)/;
+
+/**
+ * Compile `pattern` for per-line matching, lifting a leading `(?i)` / `(?m)` / `(?s)` /
+ * `(?ims)` group into the JS `RegExp` flags (JS has no inline flag syntax).
+ *
+ * @param {string} pattern
+ * @returns {{ regex?: RegExp, error?: string }}
+ */
+function compileGrepPattern(pattern) {
+  let flags = '';
+  let source = pattern;
+  const inline = GREP_INLINE_FLAGS.exec(pattern);
+  if (inline !== null) {
+    for (const flag of inline[1] ?? '') if (!flags.includes(flag)) flags += flag;
+    source = pattern.slice(inline[0].length);
+  }
+  try {
+    return { regex: new RegExp(source, flags) };
+  } catch (error) {
+    return { error: `invalid regular expression: ${pattern}: ${error.message}` };
+  }
+}
+
+/**
+ * Parse one `.ignore` file into ordered rules anchored at `base` (the repository-relative
+ * directory holding it). Implements the gitignore syntax: `#` comments, `!` negation,
+ * a trailing `/` for directories only, a leading (or interior) `/` anchoring the pattern,
+ * and the `*` / `**` / `?` / `[...]` glob atoms.
+ *
+ * @param {string} text
+ * @param {string} base
+ * @returns {Array<{ base: string, negated: boolean, dirOnly: boolean, regex: RegExp }>}
+ */
+function parseIgnoreRules(text, base) {
+  const rules = [];
+  for (const rawLine of String(text ?? '').split('\n')) {
+    let line = rawLine.replace(/\r$/, '');
+    if (line.length === 0 || line.startsWith('#')) continue;
+    line = line.replace(/(?<!\\)[ \t]+$/, '');
+    if (line.length === 0) continue;
+    let negated = false;
+    if (line.startsWith('!')) {
+      negated = true;
+      line = line.slice(1);
+    }
+    let dirOnly = false;
+    if (line.endsWith('/')) {
+      dirOnly = true;
+      line = line.slice(0, -1);
+    }
+    if (line.length === 0) continue;
+    let anchored = false;
+    if (line.startsWith('/')) {
+      anchored = true;
+      line = line.slice(1);
+    } else if (line.includes('/')) {
+      anchored = true;
+    }
+    if (line.length === 0) continue;
+    let regex;
+    try {
+      regex = new RegExp(globToRegExpSource(anchored ? line : `**/${line}`));
+    } catch {
+      continue;
+    }
+    rules.push({ base, negated, dirOnly, regex });
+  }
+  return rules;
+}
+
+/** Whether the active ignore rules (deepest file last) exclude `rel`. */
+function isIgnoredByRules(rules, rel, isDir) {
+  let ignored = false;
+  for (const rule of rules) {
+    if (rule.dirOnly && !isDir) continue;
+    let subject = rel;
+    if (rule.base.length > 0) {
+      if (!rel.startsWith(`${rule.base}/`)) continue;
+      subject = rel.slice(rule.base.length + 1);
+    }
+    if (rule.regex.test(subject)) ignored = !rule.negated;
+  }
+  return ignored;
+}
+
+/** Read `name` from an overlay directory view: the upper copy shadows the repository's. */
+async function readOverlayTextFile(upperDir, lowerDir, name) {
+  const upperPath = path.join(upperDir, name);
+  const upperStat = await lstatOrUndefined(upperPath);
+  if (upperStat !== undefined) {
+    if (!upperStat.isFile()) return undefined;
+    return fsp.readFile(upperPath, 'utf8').catch(() => undefined);
+  }
+  const lowerPath = path.join(lowerDir, name);
+  const lowerStat = await lstatOrUndefined(lowerPath);
+  if (lowerStat?.isFile() !== true) return undefined;
+  return fsp.readFile(lowerPath, 'utf8').catch(() => undefined);
+}
+
+/** What a directory entry is, from its `lstat`: a symlink is never a file or a directory. */
+function entryKindOf(stat) {
+  if (stat.isSymbolicLink()) return 'symlink';
+  if (stat.isDirectory()) return 'dir';
+  if (stat.isFile()) return 'file';
+  return 'other';
+}
+
+/**
+ * The directory entries the overlay's live view shows for `relative`: the repository's
+ * entries with the upper layer's creations/modifications shadowing them, minus whiteouts
+ * (char devices and `.wh.<name>` markers), minus the whole lower layer under an opaque
+ * upper directory. Symlinks are reported as `symlink` so a walk never follows one.
+ *
+ * @param {OverlayWorkspace} workspace
+ * @param {string} relative repository-relative directory ('' for the repository root)
+ * @returns {Promise<Map<string, { kind: string, absolute: string }>>}
+ */
+async function readEffectiveDirectory(workspace, relative) {
+  const entries = new Map();
+  const lowerDir = relative.length === 0 ? workspace.repoRoot : path.join(workspace.repoRoot, relative);
+  const upperDir = relative.length === 0 ? workspace.upper : path.join(workspace.upper, relative);
+  const deleted = new Set();
+  let opaque = false;
+  const upperStat = await lstatOrUndefined(upperDir);
+  if (upperStat?.isDirectory() === true) {
+    const names = await fsp.readdir(upperDir).catch(() => []);
+    for (const name of names) {
+      const upperPath = path.join(upperDir, name);
+      const stat = await lstatOrUndefined(upperPath);
+      if (stat === undefined) continue;
+      if (stat.isCharacterDevice()) {
+        deleted.add(name);
+        continue;
+      }
+      if (name === '.wh..wh..opq') {
+        opaque = true;
+        continue;
+      }
+      if (name.startsWith('.wh.')) {
+        deleted.add(name.slice(4));
+        continue;
+      }
+      entries.set(name, { kind: entryKindOf(stat), absolute: upperPath });
+    }
+    if (!opaque) opaque = await isOverlayOpaqueDirectory(upperDir);
+  }
+  const lowerStat = await lstatOrUndefined(lowerDir);
+  if (lowerStat?.isDirectory() === true && !opaque) {
+    const names = await fsp.readdir(lowerDir).catch(() => []);
+    for (const name of names) {
+      if (entries.has(name) || deleted.has(name)) continue;
+      const lowerPath = path.join(lowerDir, name);
+      const stat = await lstatOrUndefined(lowerPath);
+      if (stat === undefined) continue;
+      entries.set(name, { kind: entryKindOf(stat), absolute: lowerPath });
+    }
+  }
+  return entries;
+}
+
 /**
  * Which of `relPaths` git ignores, from one batched `git check-ignore`.
  *
@@ -122,8 +445,13 @@ function hasAlwaysIgnoredAncestor(rel) {
  *
  * Resolves `undefined` when git cannot answer (not a git repository, git missing,
  * timed out) so the caller can fall back to the always-ignored directory names.
+ *
+ * `noIndex` asks `check-ignore` about the patterns only (`--no-index`), so a
+ * tracked-but-ignored file is still reported ignored — what `grep` wants, since a content
+ * search follows the ignore rules rather than the index. The change set keeps the default
+ * index-aware answer, where a tracked file stays in the diff.
  */
-function gitIgnoredRelPaths(repoRoot, relPaths) {
+function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
   if (relPaths.length === 0) return Promise.resolve(new Set());
   return new Promise((resolve) => {
     let child;
@@ -152,7 +480,7 @@ function gitIgnoredRelPaths(repoRoot, relPaths) {
         // repository-configured commands (`core.fsmonitor` need not come from a hook).
         '-c', 'core.fsmonitor=false',
         '-c', 'core.hooksPath=/dev/null',
-        'check-ignore', '-z', '--stdin',
+        'check-ignore', ...(noIndex ? ['--no-index'] : []), '-z', '--stdin',
       ], {
         cwd: repoRoot,
         env,
@@ -650,6 +978,253 @@ export class OverlayWorkspace {
     return {
       content,
       summary: `${relative}:${start}-${actualEnd} (${lineCount} lines)`,
+      isError: false,
+    };
+  }
+
+  /**
+   * Search repository file contents for lines matching a regular expression, returning
+   * `path:line:text` matches in repository-path order. Read-only, so it is callable in
+   * every workspace kind (scout/audit and modify) with no safety screening.
+   *
+   * The search sees the overlay's live view: an edit or new file in `upper` shadows the
+   * repository's copy, and a whiteout hides it. It never follows a symlink (directories are
+   * walked with `lstat`, and an explicit `path` that is a link is canonicalized and refused
+   * when it leaves the repository or enters `.git/`), skips hidden and binary files, and
+   * honours `.gitignore` / `.git/info/exclude` (through the neutralised `check-ignore`
+   * above, so a repository's `core.fsmonitor` can never run) plus `.ignore` files.
+   *
+   * @param {Record<string, unknown>} args
+   * @param {{ signal?: AbortSignal }} [options]
+   * @returns {Promise<{ content: string, summary: string, isError: boolean }>}
+   */
+  async grep(args, { signal } = {}) {
+    const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
+    if (pattern.length === 0) {
+      return { content: 'Error: grep: pattern must not be empty', summary: 'grep', isError: true };
+    }
+    const clippedPattern = clipSummary(pattern, GREP_PATTERN_SUMMARY_CHARS);
+    const fail = (message) => ({
+      content: `Error: grep: ${message}`,
+      summary: `${clippedPattern} (error)`,
+      isError: true,
+    });
+    const cancelled = {
+      content: 'Error: grep search cancelled',
+      summary: `${clippedPattern} (cancelled)`,
+      isError: true,
+    };
+    if (signal?.aborted) return cancelled;
+
+    const compiled = compileGrepPattern(pattern);
+    if (compiled.error !== undefined) return fail(compiled.error);
+    const regex = compiled.regex;
+
+    const globs = compileGrepGlobs(args?.glob);
+    if (globs.error !== undefined) return fail(globs.error);
+
+    let maxMatches = GREP_DEFAULT_MAX_MATCHES;
+    if (args?.max_matches !== undefined && args?.max_matches !== null) {
+      const requested = Number(args.max_matches);
+      if (!Number.isSafeInteger(requested) || requested < 1) {
+        return fail(`max_matches must be >= 1, got ${String(args.max_matches)}`);
+      }
+      maxMatches = Math.min(requested, GREP_MAX_MATCHES);
+    }
+    let offset = 0;
+    if (args?.offset !== undefined && args?.offset !== null) {
+      const requested = Number(args.offset);
+      if (!Number.isSafeInteger(requested) || requested < 0) {
+        return fail(`offset must be >= 0, got ${String(args.offset)}`);
+      }
+      offset = requested;
+    }
+
+    const rawPath = String(args?.path ?? '').trim() || '.';
+    let lexical = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(this.repoRoot, rawPath);
+    if (!isInsideRoot(this.repoRoot, lexical, true) && path.isAbsolute(rawPath)) {
+      // A path that reaches the repository through a symlinked parent is lexically outside
+      // but canonically inside: retry with the canonical path, as `resolveTarget` does.
+      const canonicalRaw = canonicalizeExisting(lexical);
+      if (canonicalRaw !== undefined && isInsideRoot(this.repoRoot, canonicalRaw, true)) lexical = canonicalRaw;
+    }
+    const scopeReason = `path ${rawPath} is outside the repository workspace or inside .git/; ${GREP_PATH_SCOPE_REASON}`;
+    if (!isInsideRoot(this.repoRoot, lexical, true)) return fail(scopeReason);
+    const relative = path.relative(this.repoRoot, lexical).replace(/\\/g, '/');
+    if (relative.length > 0 && hasGitComponent(relative)) return fail(scopeReason);
+
+    // What the overlay's view of the target is: an upper entry (minus a whiteout char
+    // device) shadows the repository's own.
+    const upperPath = relative.length === 0 ? this.upper : path.join(this.upper, relative);
+    const lowerPath = relative.length === 0 ? this.repoRoot : path.join(this.repoRoot, relative);
+    const upperStat = await lstatOrUndefined(upperPath);
+    const upperVisible = upperStat !== undefined && !upperStat.isCharacterDevice();
+    const lowerStat = await lstatOrUndefined(lowerPath);
+    const chosenStat = upperVisible ? upperStat : lowerStat;
+    const chosenPath = upperVisible ? upperPath : lowerPath;
+    if (chosenStat === undefined) {
+      return fail(`path ${rawPath} does not exist inside the repository workspace`);
+    }
+    // An explicit `path` that is itself a symlink is resolved once, so a link pointing
+    // outside the repository (or into `.git/`) is refused instead of searched.
+    let resolvedPath = chosenPath;
+    let resolvedStat = chosenStat;
+    if (entryKindOf(chosenStat) === 'symlink') {
+      try {
+        resolvedPath = fs.realpathSync(chosenPath);
+        resolvedStat = fs.statSync(resolvedPath);
+      } catch {
+        resolvedPath = chosenPath;
+        resolvedStat = undefined;
+      }
+    }
+    if (relative.length > 0) {
+      let canonical;
+      try {
+        canonical = fs.realpathSync(resolvedPath);
+      } catch {
+        canonical = undefined;
+      }
+      let canonicalRelative;
+      if (canonical !== undefined && isInsideRoot(this.repoRoot, canonical, true)) {
+        canonicalRelative = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
+      } else if (canonical !== undefined && isInsideRoot(this.upper, canonical, true)) {
+        canonicalRelative = path.relative(this.upper, canonical).replace(/\\/g, '/');
+      }
+      const insideGit = canonicalRelative !== undefined && canonicalRelative.length > 0
+        && hasGitComponent(canonicalRelative);
+      if (canonicalRelative === undefined || insideGit) {
+        if (resolvedStat?.isDirectory() === true) {
+          return fail(`path ${rawPath} cannot be searched: resolved symlink escapes repository workspace or enters .git/`);
+        }
+        return fail(`path ${relative} resolves outside the repository workspace`);
+      }
+    }
+
+    const candidates = [];
+    let explicitFile = false;
+    if (resolvedStat?.isDirectory() !== true) {
+      explicitFile = true;
+      if (globAllowsPath(globs, relative)) candidates.push({ rel: relative, absolute: resolvedPath });
+    } else {
+      // Directory walk: the active ignore rules grow per directory (a deeper `.ignore` or
+      // an overlay-only `.gitignore` overrides an ancestor's) and are unwound on the way out.
+      const activeRules = [];
+      const walk = async (relativeDir) => {
+        const depth = activeRules.length;
+        const upperDir = relativeDir.length === 0 ? this.upper : path.join(this.upper, relativeDir);
+        const lowerDir = relativeDir.length === 0 ? this.repoRoot : path.join(this.repoRoot, relativeDir);
+        const ignoreText = await readOverlayTextFile(upperDir, lowerDir, '.ignore');
+        if (ignoreText !== undefined) activeRules.push(...parseIgnoreRules(ignoreText, relativeDir));
+        // A `.gitignore` the workspace wrote exists only in the overlay, where git cannot
+        // see it: read that one here and apply its rules with the rest.
+        if ((await lstatOrUndefined(path.join(upperDir, '.gitignore')))?.isFile() === true) {
+          const gitignoreText = await fsp.readFile(path.join(upperDir, '.gitignore'), 'utf8').catch(() => undefined);
+          if (gitignoreText !== undefined) activeRules.push(...parseIgnoreRules(gitignoreText, relativeDir));
+        }
+        const entries = await readEffectiveDirectory(this, relativeDir);
+        for (const name of [...entries.keys()].sort()) {
+          // Hidden files and directories (`.git` among them) are never searched, so a
+          // positive glob can never pull a git object or a dotfile into the results.
+          if (name.startsWith('.')) continue;
+          const entry = entries.get(name);
+          if (entry === undefined) continue;
+          if (entry.kind !== 'file' && entry.kind !== 'dir') continue;
+          const rel = relativeDir.length === 0 ? name : `${relativeDir}/${name}`;
+          if (entry.kind === 'dir') {
+            if (!hasGitComponent(rel) && !isIgnoredByRules(activeRules, rel, true)) await walk(rel);
+            continue;
+          }
+          if (!globAllowsPath(globs, rel)) continue;
+          if (isIgnoredByRules(activeRules, rel, false)) continue;
+          candidates.push({ rel, absolute: entry.absolute });
+        }
+        activeRules.length = depth;
+      };
+      await walk(relative);
+      if (candidates.length > 0) {
+        const ignored = await gitIgnoredRelPaths(
+          this.repoRoot,
+          candidates.map(candidate => candidate.rel),
+          { noIndex: true },
+        );
+        if (ignored !== undefined) {
+          for (let index = candidates.length - 1; index >= 0; index -= 1) {
+            if (ignored.has(candidates[index].rel)) candidates.splice(index, 1);
+          }
+        }
+      }
+      candidates.sort((left, right) => (left.rel < right.rel ? -1 : left.rel > right.rel ? 1 : 0));
+    }
+
+    const matchesFooter = `\n… stopped at ${maxMatches} matches; narrow path/glob, raise max_matches, or set offset`;
+    const bytesFooter = `\n… stopped at ${GREP_MAX_OUTPUT_BYTES} bytes of output; narrow path/glob or set offset`;
+    // Reserve the larger footer up front, so appending it can never push the result past
+    // the byte cap.
+    const reserveBytes = Math.max(
+      Buffer.byteLength(matchesFooter, 'utf8'),
+      Buffer.byteLength(bytesFooter, 'utf8'),
+    );
+    const lines = [];
+    const matchedFiles = new Set();
+    let bodyBytes = 0;
+    let emitted = 0;
+    let skipped = 0;
+    let truncated;
+    for (const candidate of candidates) {
+      if (signal?.aborted) return cancelled;
+      let bytes;
+      try {
+        bytes = await fsp.readFile(candidate.absolute);
+      } catch (error) {
+        // An unreadable file inside a walk is simply skipped; an explicitly named one is
+        // what the worker asked for, so its failure is reported.
+        if (explicitFile) return fail(`failed to read ${candidate.rel}: ${error.message}`);
+        continue;
+      }
+      // A NUL byte makes the file binary: quit it at once, without failing the search.
+      if (bytes.includes(0)) continue;
+      const fileLines = bytes.toString('utf8').split('\n');
+      for (let index = 0; index < fileLines.length; index += 1) {
+        if (signal?.aborted) return cancelled;
+        const value = (fileLines[index] ?? '').replace(/\s+$/u, '');
+        if (!regex.test(value)) continue;
+        if (skipped < offset) {
+          skipped += 1;
+          continue;
+        }
+        if (emitted >= maxMatches) {
+          truncated = 'matches';
+          break;
+        }
+        const formatted = `${candidate.rel}:${index + 1}:${clipCodePoints(value, GREP_MAX_LINE_CHARS)}`;
+        const cost = (lines.length > 0 ? 1 : 0) + Buffer.byteLength(formatted, 'utf8');
+        if (bodyBytes + cost + reserveBytes > GREP_MAX_OUTPUT_BYTES) {
+          truncated = 'bytes';
+          break;
+        }
+        lines.push(formatted);
+        bodyBytes += cost;
+        emitted += 1;
+        matchedFiles.add(candidate.rel);
+      }
+      if (truncated !== undefined) break;
+    }
+
+    if (emitted === 0) {
+      if (offset > 0 && skipped > 0) {
+        return {
+          content: `no matches at offset ${offset}: the search found ${skipped} match(es) before it`,
+          summary: `${clippedPattern} (no matches at offset ${offset})`,
+          isError: false,
+        };
+      }
+      return { content: 'no matches', summary: `${clippedPattern} (no matches)`, isError: false };
+    }
+    const footer = truncated === 'matches' ? matchesFooter : truncated === 'bytes' ? bytesFooter : '';
+    return {
+      content: `${lines.join('\n')}${footer}`,
+      summary: `${clippedPattern} (${emitted}${truncated === undefined ? '' : '+'} matches in ${matchedFiles.size} file(s))`,
       isError: false,
     };
   }

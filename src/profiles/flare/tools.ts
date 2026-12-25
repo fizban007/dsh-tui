@@ -156,9 +156,17 @@ export function flareWorkerResult(name: string, raw: string): FlareWorkerResult 
 
 /**
  * The argument summary the Flare worker tools prefer: the mission (`question` for
- * scout/audit, `task` for modify) rather than the raw JSON arguments.
+ * scout/audit, `task` for modify) or, for a worker `grep`, the pattern and the
+ * narrowed path — rather than the raw JSON arguments.
  */
 export function flareToolArgSummary(name: string, args: Record<string, unknown>): string | undefined {
+  if (name === 'grep') {
+    const pattern = typeof args.pattern === 'string' ? args.pattern.replace(/\s+/g, ' ').trim() : ''
+    if (pattern.length === 0) return undefined
+    const where = typeof args.path === 'string' ? args.path.replace(/\s+/g, ' ').trim() : ''
+    // `.` is the whole-repository default, so `grep(pattern)` reads cleaner than `grep(pattern, .)`.
+    return where.length === 0 || where === '.' ? pattern : `${pattern}, ${where}`
+  }
   const key = name === 'modify' ? 'task' : (name === 'scout' || name === 'audit') ? 'question' : undefined
   if (key === undefined) return undefined
   const value = args[key]

@@ -143,6 +143,12 @@ function summarizeToolCall(name, args) {
     }
     return file;
   }
+  if (name === 'grep') {
+    const pattern = progressText(args?.pattern, 70);
+    if (pattern.length === 0) return '';
+    const where = progressText(args?.path, 60);
+    return where.length > 0 ? `${pattern}, ${where}` : pattern;
+  }
   if (name === 'edit' || name === 'write' || name === 'view_image') return progressText(args?.path, 100);
   if (name === 'finish') return '';
   return '';
@@ -437,18 +443,18 @@ function buildForkActivationDeltas(allTurnCalls, activeCallId, activeAssignment,
 
 function workerUserPrompt(kind, question, capabilities) {
   const vision = Boolean(capabilities?.supports_vision);
-  const callable = vision ? '`read`, `view_image`, `shell`, `finish`' : '`read`, `shell`, `finish`';
+  const callable = vision ? '`read`, `grep`, `view_image`, `shell`, `finish`' : '`read`, `grep`, `shell`, `finish`';
   const finishCall = vision ? '`finish(success: true, summary, pins, image_pins)`' : '`finish(success: true, summary, pins)`';
   const imageClause = vision ? ' and optional `image_pins` (only for images the coordinator must see directly)' : '';
   if (kind === 'modify') {
     return vision
-      ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
-      : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
+      ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
+      : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
   }
   if (kind === 'btw') {
     return vision
-      ? `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`view_image\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`view_image\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins, image_pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`
-      : `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\` or \`shell\` if needed, then call \`finish(success: true, summary, pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`;
+      ? `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`view_image\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, \`view_image\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins, image_pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`
+      : `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`;
   }
   if (kind === 'audit') {
     return `[AUDIT — READ-ONLY REVIEW SUB-MISSION] You have ENTERED an isolated read-only audit workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—do NOT edit files, prototype fixes, or write scratch scripts here. You are executing ONE targeted read-only AUDIT SUB-MISSION for the coordinator: inspect the named files, symbols, or stages against the stated invariants or expected behavior and report concrete violations, root causes, and edge cases with exact \`file:line\` evidence plus targeted \`pins\`${imageClause}—never dump whole files verbatim. Run diagnostics or tests only when this audit sub-mission explicitly asks or strictly requires them to confirm a violation. As soon as your audit findings are complete, call ${finishCall} immediately so the coordinator can act directly.\n\n[YOUR AUDIT SUB-MISSION]\n${question}`;
@@ -528,6 +534,8 @@ async function executeWorkspaceTool(workspace, capabilities, call, signal, onOut
   switch (call.name) {
     case 'read':
       return workspace.read(args.path, args.start_line, args.end_line);
+    case 'grep':
+      return workspace.grep(args, { signal });
     case 'edit':
       if (workspace.readOnly) return { content: 'Error: edit is not callable in a read-only workspace', summary: 'Edit', isError: true };
       return workspace.edit(args.path, args.target, args.replacement);
@@ -861,10 +869,10 @@ export async function runWorker({
           prematureFinishRetries += 1;
           emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('premature finish — retrying') });
           const nudge = kind === 'modify'
-            ? `You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (\`read\`, \`shell\`, \`edit\`, \`write\`) yet for: ${clampSummary(assignment, 200)}. Use workspace tools to perform the requested work now, then call \`finish(success, summary, pins)\` with your actual results.`
+            ? `You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (\`read\`, \`grep\`, \`shell\`, \`edit\`, \`write\`) yet for: ${clampSummary(assignment, 200)}. Use workspace tools to perform the requested work now, then call \`finish(success, summary, pins)\` with your actual results.`
             : kind === 'audit'
-              ? `You are NOW INSIDE the freshly opened read-only audit workspace (not on the main thread). You have not called \`read\` or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\` or \`shell\` now to inspect the target code against the stated invariants, then call \`finish(success: true, summary, pins)\` with your structured file:line findings.`
-              : `You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called \`read\` or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\` or \`shell\` now to gather actionable intelligence quickly, then call \`finish(success: true, summary, pins)\` with your synthesis.`;
+              ? `You are NOW INSIDE the freshly opened read-only audit workspace (not on the main thread). You have not called \`read\`, \`grep\`, or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\`, \`grep\`, or \`shell\` now to inspect the target code against the stated invariants, then call \`finish(success: true, summary, pins)\` with your structured file:line findings.`
+              : `You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called \`read\`, \`grep\`, or \`shell\` yet for: ${clampSummary(assignment, 200)}. Call \`read\`, \`grep\`, or \`shell\` now to gather actionable intelligence quickly, then call \`finish(success: true, summary, pins)\` with your synthesis.`;
           deltaMessages = finishCalls.map(call => toolResultMessage(call.id, call.name, nudge, true));
           continue;
         }
@@ -941,7 +949,7 @@ export async function runWorker({
               msg = `Tool \`${call.name}\` is NOT available inside an active workspace (only callable on the main thread). Continue with your workspace tools (${allowedTools.join(', ')}) or call \`finish(success, summary, pins)\` alone once your mission is complete.`;
             }
           } else if (['edit', 'write'].includes(call.name) && kind !== 'modify') {
-            msg = `Tool \`${call.name}\` is not callable inside a read-only \`${kind}\` transaction (callable tools here: \`read\`, \`shell\`, \`finish\`). Call \`finish(success, summary, pins)\` alone to return to the main thread, where \`modify\` is callable.`;
+            msg = `Tool \`${call.name}\` is not callable inside a read-only \`${kind}\` transaction (callable tools here: \`read\`, \`grep\`, \`shell\`, \`finish\`). Call \`finish(success, summary, pins)\` alone to return to the main thread, where \`modify\` is callable.`;
           } else {
             msg = `Tool \`${call.name}\` is not callable in this transaction (callable tools: ${allowedTools.join(', ')}).`;
           }

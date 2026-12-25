@@ -114,17 +114,18 @@ found or changed and what the next dispatch will do. Set
 `progressUpdates: false` on `flare-agent` to omit the block and match
 flare-code's prompt exactly.
 
-With `catalog: flare`, the adapter declares flare-code's immutable 8-tool
-(9-tool on vision cores) catalog once on continuation creation and mirrors
+With `catalog: flare`, the adapter declares flare-code's immutable 9-tool
+(10-tool on vision cores) catalog once on continuation creation and mirrors
 flare-code's grammar-only `TOOL_CHOICE_ALLOWED` subsetting when both
 `strict_tools` and `speculative_grammar_delivery` are advertised. The main
 thread registers only `scout`, `audit`, and `modify`:
 
 - `scout(question)` and `audit(question)` fork the live trunk continuation
-  read-only. Workers can call `read`, `view_image`, `shell`, and `finish`.
+  read-only. Workers can call `read`, `grep`, `view_image`, `shell`, and
+  `finish`.
 - `modify(task)` forks the live trunk continuation in an isolated
-  overlayfs copy-on-write workspace. Workers can call `read`, `view_image`,
-  `edit`, `write`, `shell`, and `finish`. A successful worker applies its
+  overlayfs copy-on-write workspace. Workers can call `read`, `grep`,
+  `view_image`, `edit`, `write`, `shell`, and `finish`. A successful worker applies its
   upper layer to the repository; parallel modify workers in one assistant turn
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the

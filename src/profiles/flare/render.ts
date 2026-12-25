@@ -185,7 +185,7 @@ const LANE_ROLL_ROWS_EXPANDED = 10
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
 const ROUND_STEP = /^round \d+$/
 /** The flare worker catalog's tool names: a step starting with one is a tool call. */
-const WORKER_STEP_TOOLS = new Set(['shell', 'read', 'edit', 'write', 'view_image', 'finish'])
+const WORKER_STEP_TOOLS = new Set(['shell', 'read', 'grep', 'edit', 'write', 'view_image', 'finish'])
 
 /**
  * A rolled step as a tool call, so the lane can render it with the main-thread

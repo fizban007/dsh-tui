@@ -93,7 +93,7 @@ test('flare catalog declares the fixed flare-code worker catalog', () => {
   };
   const catalog = buildFlareCatalog(caps);
   assert.deepEqual(catalog.map(tool => tool.name), [
-    'scout', 'audit', 'modify', 'read', 'edit', 'write', 'shell', 'finish', 'view_image',
+    'scout', 'audit', 'modify', 'read', 'grep', 'edit', 'write', 'shell', 'finish', 'view_image',
   ]);
   assert.ok(catalog.every(tool => tool.strict === false));
   const scout = catalog.find(tool => tool.name === 'scout');
@@ -102,7 +102,7 @@ test('flare catalog declares the fixed flare-code worker catalog', () => {
   const finish = catalog.find(tool => tool.name === 'finish');
   assert.ok(finish.parameters.properties.image_pins);
   const wire = buildFlareWireTools(caps);
-  assert.equal(wire.length, 9);
+  assert.equal(wire.length, 10);
   assert.equal(typeof wire[0].parameters_json, 'string');
   assert.equal(wire[0].parameters_json, JSON.stringify(catalog[0].parameters));
 });
@@ -237,7 +237,7 @@ test('scout worker forks the trunk continuation, executes tools, and hydrates pi
   assert.equal(events.start.require_exact_prefix, true);
   assert.deepEqual(events.start.tool_choice, {
     mode: 'TOOL_CHOICE_ALLOWED',
-    allowed_tools: ['read', 'shell', 'finish'],
+    allowed_tools: ['read', 'grep', 'shell', 'finish'],
     require_tool_call: true,
   });
   assert.equal(starts[1].parent_continuation_id, 'worker-cont-1');
@@ -1046,14 +1046,14 @@ test('vision catalog adds view_image and image_pins and keeps the light sequenti
   const catalog = buildFlareCatalog({ supports_vision: true });
   assert.ok(catalog.some(tool => tool.name === 'view_image'));
   const modify = catalog.find(tool => tool.name === 'modify');
-  assert.match(modify.description, /`read`, `view_image`, `edit`, `write`, `shell`, `finish`/);
+  assert.match(modify.description, /`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`/);
   assert.match(modify.description, /inspects artifacts visually/);
   assert.ok(modify.description.endsWith('Optional `image_pins` expand final artifacts visually.'));
   assert.match(modify.description, /light, self-contained unit—one cohesive feature, fix, or small cluster of files/);
   assert.match(modify.description, /run `modify` calls sequentially when their units share files/);
   assert.match(modify.description, /never have parallel `modify` workers `git commit`/);
   const scout = catalog.find(tool => tool.name === 'scout');
-  assert.match(scout.description, /`read`, `view_image`, `shell`, `finish`/);
+  assert.match(scout.description, /`read`, `grep`, `view_image`, `shell`, `finish`/);
   const finish = catalog.find(tool => tool.name === 'finish');
   assert.ok(finish.parameters.properties.image_pins);
   assert.match(finish.description, /\{success, summary, pins, image_pins\}/);
@@ -1066,7 +1066,7 @@ test('WORKER_ONLY_TOOLS is the catalog minus the main-thread tools', () => {
   const catalog = buildFlareCatalog({ supports_vision: true });
   const workerOnly = catalog.map(tool => tool.name).filter(name => !MAIN_ALLOWED_TOOLS.includes(name));
   assert.deepEqual([...WORKER_ONLY_TOOLS].sort(), [...workerOnly].sort());
-  assert.deepEqual([...WORKER_ONLY_TOOLS].sort(), ['edit', 'finish', 'read', 'shell', 'view_image', 'write']);
+  assert.deepEqual([...WORKER_ONLY_TOOLS].sort(), ['edit', 'finish', 'grep', 'read', 'shell', 'view_image', 'write']);
   const { tools } = loadAgentPlugin();
   for (const name of WORKER_ONLY_TOOLS) assert.ok(!tools.has(name), `${name} must not be registered on the main thread`);
 });

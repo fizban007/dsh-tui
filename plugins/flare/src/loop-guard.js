@@ -482,7 +482,7 @@ export class WorkerProgressGuard {
     if (effectiveStrikes >= 2) {
       return {
         verdict: 'nudge',
-        message: 'No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread.',
+        message: 'No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `grep`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread.',
       };
     }
     return { verdict: 'allow' };

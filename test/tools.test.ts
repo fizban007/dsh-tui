@@ -15,6 +15,16 @@ describe('tool argument summaries', () => {
     expect(toolArgSummary('scout', '{"question":"where is x?"}', 90, flareToolArgSummary)).toBe('where is x?')
     expect(toolArgSummary('audit', '{"question":"check y"}', 90, flareToolArgSummary)).toBe('check y')
     expect(toolArgSummary('modify', '{"task":"fix z"}', 90, flareToolArgSummary)).toBe('fix z')
+    // A Flare worker `grep` lane row reads as pattern + narrowed path (the `.` whole-repo
+    // default dropped); the core's own `pattern in path` summary keeps the main thread.
+    expect(flareToolArgSummary('grep', { pattern: 'parseArgs', path: 'src/core' })).toBe('parseArgs, src/core')
+    expect(flareToolArgSummary('grep', { pattern: 'parseArgs', path: '.' })).toBe('parseArgs')
+    expect(flareToolArgSummary('grep', { pattern: '  multi\nline  ' })).toBe('multi line')
+    expect(flareToolArgSummary('grep', { pattern: 'parseArgs' })).toBe('parseArgs')
+    expect(toolArgSummary('grep', '{"pattern":"parseArgs","path":"src/core"}', 90, flareToolArgSummary)).toBe('parseArgs in src/core')
+    // No pattern is no summary at all: the header falls back to the raw arguments.
+    expect(flareToolArgSummary('grep', { pattern: '' })).toBeUndefined()
+    expect(flareToolArgSummary('grep', { path: 'src' })).toBeUndefined()
     // A name the hook does not own still falls back to the first string argument.
     expect(toolArgSummary('unknown_tool', '{"thing":"value"}', 90, flareToolArgSummary)).toBe('thing: value')
   })

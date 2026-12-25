@@ -8,11 +8,11 @@ export const MAIN_ALLOWED_TOOLS = ['scout', 'audit', 'modify'];
  * wire catalog (Helios shares the KV prefix, so the tool array is immutable) but only
  * exist inside a workspace.
  */
-export const WORKER_ONLY_TOOLS = ['read', 'edit', 'write', 'shell', 'finish', 'view_image'];
-export const SCOUT_ALLOWED_TOOLS = ['read', 'shell', 'finish'];
-export const SCOUT_VISION_ALLOWED_TOOLS = ['read', 'view_image', 'shell', 'finish'];
-export const MODIFY_ALLOWED_TOOLS = ['read', 'edit', 'write', 'shell', 'finish'];
-export const MODIFY_VISION_ALLOWED_TOOLS = ['read', 'view_image', 'edit', 'write', 'shell', 'finish'];
+export const WORKER_ONLY_TOOLS = ['read', 'grep', 'edit', 'write', 'shell', 'finish', 'view_image'];
+export const SCOUT_ALLOWED_TOOLS = ['read', 'grep', 'shell', 'finish'];
+export const SCOUT_VISION_ALLOWED_TOOLS = ['read', 'grep', 'view_image', 'shell', 'finish'];
+export const MODIFY_ALLOWED_TOOLS = ['read', 'grep', 'edit', 'write', 'shell', 'finish'];
+export const MODIFY_VISION_ALLOWED_TOOLS = ['read', 'grep', 'view_image', 'edit', 'write', 'shell', 'finish'];
 
 export function scoutAllowedTools(capabilities) {
   return capabilities?.supports_vision ? SCOUT_VISION_ALLOWED_TOOLS : SCOUT_ALLOWED_TOOLS;
@@ -104,6 +104,37 @@ function staticReadSchema() {
       type: ['integer', 'null'],
       minimum: 1,
       description: 'Optional 1-indexed inclusive last line to read.',
+    }],
+  ]);
+}
+
+function staticGrepSchema() {
+  return objectSchema([
+    ['pattern', {
+      type: 'string',
+      minLength: 1,
+      description: 'Rust regular expression matched against each line, unanchored; use `(?i)` for case-insensitivity.',
+    }],
+    ['path', {
+      type: 'string',
+      minLength: 1,
+      description: 'File or directory to search, relative to the repository root (pass "." for the repository root).',
+    }],
+    ['glob', {
+      type: ['array', 'null'],
+      items: { type: 'string', minLength: 1 },
+      description: 'Optional glob filters; a leading `!` excludes matching paths.',
+    }],
+    ['max_matches', {
+      type: ['integer', 'null'],
+      minimum: 1,
+      maximum: 500,
+      description: 'Optional maximum number of matches to return (default 50, maximum 500).',
+    }],
+    ['offset', {
+      type: ['integer', 'null'],
+      minimum: 0,
+      description: 'Optional number of matches to skip before returning results (default 0).',
     }],
   ]);
 }
@@ -202,8 +233,8 @@ function staticFinishSchema(supportsVision) {
  */
 function modifyDescription(vision) {
   const tools = vision
-    ? '`read`, `view_image`, `edit`, `write`, `shell`, `finish`'
-    : '`read`, `edit`, `write`, `shell`, `finish`';
+    ? '`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`'
+    : '`read`, `grep`, `edit`, `write`, `shell`, `finish`';
   const inspect = vision ? 'inspects artifacts visually, ' : '';
   const imagePins = vision ? ' Optional `image_pins` expand final artifacts visually.' : '';
   return `Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (${tools}) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, ${inspect}and verifies its changes. Keep each \`modify\` call a light, self-contained unit—one cohesive feature, fix, or small cluster of files—not a monolithic pass; run \`modify\` calls sequentially when their units share files, depend on each other's types, APIs, or outputs, or need \`git commit\` or build outputs preserved, and in parallel only when their edits are strictly file-disjoint and interface-independent. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up \`scout\` calls to re-read or re-verify its edits. On \`success: true\`, a single \`modify\` applies its accepted worktree as-is (including build caches, gitignored outputs, \`.git/\`, symlinks, and permissions); parallel \`modify\` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, \`.git/\`, and build caches; overlapping edits emit conflict markers; never have parallel \`modify\` workers \`git commit\`). Failed or cancelled workers roll back atomically with 0 bytes written.${imagePins}`;
@@ -217,16 +248,16 @@ export function buildFlareCatalog(capabilities) {
     {
       name: 'scout',
       description: vision
-        ? 'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts or inspect images and return actionable intelligence plus targeted pins and optional visual image pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).'
-        : 'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).',
+        ? 'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `grep`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts or inspect images and return actionable intelligence plus targeted pins and optional visual image pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).'
+        : 'Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `grep`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).',
       parameters: staticScoutSchema(),
       strict,
     },
     {
       name: 'audit',
       description: vision
-        ? 'Dispatch a targeted read-only code review or invariant audit (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins (and optional visual image pins) without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.'
-        : 'Dispatch a targeted read-only code review or invariant audit (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.',
+        ? 'Dispatch a targeted read-only code review or invariant audit (`read`, `grep`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins (and optional visual image pins) without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.'
+        : 'Dispatch a targeted read-only code review or invariant audit (`read`, `grep`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.',
       parameters: staticAuditSchema(),
       strict,
     },
@@ -240,6 +271,12 @@ export function buildFlareCatalog(capabilities) {
       name: 'read',
       description: 'Read numbered lines from a UTF-8 text file inside the active transaction (capped at 2000 lines / 64 KiB per call).',
       parameters: staticReadSchema(),
+      strict,
+    },
+    {
+      name: 'grep',
+      description: 'Search file contents under `path` for lines matching a Rust regular expression, returning `path:line:text` matches in path order. Respects ignore files and skips hidden and binary files. Use `path` and `glob` to narrow, `offset` to page past `max_matches`, and `read` to see a matched line in context.',
+      parameters: staticGrepSchema(),
       strict,
     },
     {
