@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   MAIN_ALLOWED_TOOLS,
+  MAX_FORK_PROMPT_CHARS,
+  SOFT_FORK_PROMPT_CHARS,
   WORKER_ONLY_TOOLS,
   buildFlareCatalog,
   buildFlareWireTools,
@@ -16,6 +18,7 @@ import {
   Config as AgentConfig,
   apply as applyAgent,
   forkPromptOverLimitMessage,
+  forkPromptSoftNote,
   mainThreadDisallowedToolReason,
   parseAssignment,
 } from '../agent.js';
@@ -220,7 +223,7 @@ test('flare catalog declares the fixed flare-code worker catalog', () => {
   ]);
   assert.ok(catalog.every(tool => tool.strict === false));
   const scout = catalog.find(tool => tool.name === 'scout');
-  assert.equal(scout.parameters.properties.question.maxLength, 600);
+  assert.equal(scout.parameters.properties.question.maxLength, 1200);
   assert.equal(scout.parameters.additionalProperties, false);
   const finish = catalog.find(tool => tool.name === 'finish');
   assert.ok(finish.parameters.properties.image_pins);
@@ -1436,16 +1439,17 @@ test('working agreement 4 and user-facing prose 4 carry their concise carve-outs
   }
 });
 
-test('scout/audit/modify task descriptions target <=400 chars under a 600-char hard cap', () => {
+test('scout/audit/modify task descriptions target <=400 chars under a 1200-char hard cap', () => {
   const catalog = buildFlareCatalog({ supports_vision: false });
   for (const [name, key] of [['scout', 'question'], ['audit', 'question'], ['modify', 'task']]) {
     const tool = catalog.find(entry => entry.name === name);
     assert.ok(tool, `${name} must be in the catalog`);
     const schema = tool.parameters.properties[key];
-    assert.equal(schema.maxLength, 600, `${name}.${key} keeps maxLength 600`);
+    assert.equal(schema.maxLength, 1200, `${name}.${key} keeps the 1200-char hard cap in schema maxLength`);
+    assert.equal(schema.maxLength, MAX_FORK_PROMPT_CHARS, `${name}.${key} stays consistent with the runtime hard cap`);
     assert.equal(schema.minLength, 1, `${name}.${key} keeps minLength 1`);
     assert.match(schema.description, /target ≤400 chars/, `${name} names the 400-char working target`);
-    assert.match(schema.description, /hard cap 600 — calls over 600 fail/, `${name} names the 600-char hard cap`);
+    assert.match(schema.description, /soft limit 600, hard cap 1200 — calls over 1200 fail/, `${name} names the 600 soft and 1200 hard limits`);
     assert.match(schema.description, /never paste code blocks, diffs, or full specs/, `${name} forbids pasted payloads`);
   }
   const modify = catalog.find(entry => entry.name === 'modify').parameters.properties.task;
@@ -1457,48 +1461,92 @@ test('scout/audit/modify task descriptions target <=400 chars under a 600-char h
   assert.equal(mainToolSpec('modify').parameterDescription, modify.description);
 });
 
-test('over-600 fork prompts report the exact length and overage delta', () => {
+test('fork prompt limits are a soft 600 and a hard 1200 code points with exact overage reporting', () => {
+  assert.equal(SOFT_FORK_PROMPT_CHARS, 600);
+  assert.equal(MAX_FORK_PROMPT_CHARS, 1200);
   assert.equal(parseAssignment('modify', { task: '  in range  ' }), 'in range');
-  assert.equal(parseAssignment('scout', { question: 'x'.repeat(600) }).length, 600);
-  assert.equal(parseAssignment('audit', { question: 'y'.repeat(600) }).length, 600);
 
+  // The soft limit never rejects: 600 and every length up to the 1200 hard cap pass validation.
+  for (const length of [400, 600, 601, 900, 1200]) {
+    assert.equal(parseAssignment('scout', { question: 'x'.repeat(length) }).length, length, `scout @${length}`);
+    assert.equal(parseAssignment('audit', { question: 'y'.repeat(length) }).length, length, `audit @${length}`);
+    assert.equal(parseAssignment('modify', { task: 'z'.repeat(length) }).length, length, `modify @${length}`);
+  }
+
+  // Over the hard cap: the exact code-point count, the exact overage past 1200, the working
+  // target, and what to do about it.
   const expected = (subject, length, over) =>
-    `${subject} is ${length} chars (${over} over the 600-char fork prompt limit); trim to <=600 chars (target <=400) or split into smaller sequential calls.`;
+    `${subject} is ${length} chars (${over} over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.`;
   assert.throws(
-    () => parseAssignment('modify', { task: 'a'.repeat(601) }),
-    error => error.message === expected('modify task', 601, 1),
+    () => parseAssignment('modify', { task: 'a'.repeat(1201) }),
+    error => error.message === expected('modify task', 1201, 1),
   );
   assert.throws(
-    () => parseAssignment('scout', { question: 'q'.repeat(617) }),
-    error => error.message === expected('scout question', 617, 17),
+    () => parseAssignment('scout', { question: 'q'.repeat(1217) }),
+    error => error.message === expected('scout question', 1217, 17),
   );
   assert.throws(
-    () => parseAssignment('audit', { question: 'z'.repeat(900) }),
-    error => error.message === expected('audit question', 900, 300),
+    () => parseAssignment('audit', { question: 'z'.repeat(1300) }),
+    error => error.message === expected('audit question', 1300, 100),
   );
-  // Trimmed length decides: 600 characters plus surrounding spaces is accepted.
-  assert.equal(parseAssignment('modify', { task: `  ${'t'.repeat(600)}  ` }).length, 600);
+  // Trimmed length decides: 1200 characters plus surrounding spaces is accepted.
+  assert.equal(parseAssignment('modify', { task: `  ${'t'.repeat(1200)}  ` }).length, 1200);
   assert.throws(() => parseAssignment('modify', { task: '   ' }), /modify task must not be empty/);
-  // `/btw` reports the same length/overage facts with its own recovery advice.
-  assert.equal(
-    forkPromptOverLimitMessage('btw question', 612, 'trim to <=600 chars (target <=400)'),
-    'btw question is 612 chars (12 over the 600-char fork prompt limit); trim to <=600 chars (target <=400).',
+  // The rejection reports numbers only: the prompt text is never echoed.
+  assert.throws(
+    () => parseAssignment('scout', { question: `SECRET_PROMPT ${'s'.repeat(1200)}` }),
+    error => !error.message.includes('SECRET_PROMPT'),
   );
+  // `/btw` shares the same hard cap and the same default recovery advice.
+  assert.equal(
+    forkPromptOverLimitMessage('btw question', 1212),
+    'btw question is 1212 chars (12 over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.',
+  );
+});
+
+test('a 601-1200 code point fork prompt runs and carries the one-line soft reminder', () => {
+  // Inside the soft limit there is no note at all.
+  assert.equal(forkPromptSoftNote('scout', 400), '');
+  assert.equal(forkPromptSoftNote('audit', 600), '');
+  assert.equal(forkPromptSoftNote('modify', 600), '');
+
+  // 601..1200: the reminder names the kind, the parameter and the exact code-point count.
+  for (const [kind, param] of [['scout', 'question'], ['audit', 'question'], ['modify', 'task']]) {
+    for (const length of [601, 900, 1200]) {
+      assert.equal(
+        forkPromptSoftNote(kind, length),
+        `\n\n[Note: ${kind} ${param} was ${length} chars (over the 600-char soft limit); aim for <=400 chars next time since specialists inherit your full conversation.]`,
+        `${kind} @${length}`,
+      );
+    }
+  }
 });
 
 test('fork prompt length is counted in Unicode code points, matching JSON schema maxLength', () => {
   // `'😀'.repeat(301)` is 602 UTF-16 code units but 301 code points — the unit JSON schema
-  // `maxLength` counts — so it must be accepted, not rejected as an over-limit prompt.
+  // `maxLength` and both fork limits count — so it is well inside every limit.
   const emoji = '😀'.repeat(301);
   assert.equal(emoji.length, 602);
   assert.equal(parseAssignment('modify', { task: emoji }), emoji);
   assert.equal(parseAssignment('scout', { question: emoji }), emoji);
   assert.equal(parseAssignment('audit', { question: emoji }), emoji);
-  // The exact boundary is 600 code points, however many UTF-16 units that takes.
+  // 600 emoji are 1200 UTF-16 units and exactly 600 code points: at the soft limit, no note,
+  // and accepted by the hard cap.
   assert.equal(parseAssignment('modify', { task: '😀'.repeat(600) }).length, 1200);
-  // Over the limit, the reported count and overage are code points as well.
+  assert.equal(forkPromptSoftNote('modify', 600), '');
+  // 601 emoji are 1202 UTF-16 units but 601 code points: over the soft limit (a note) and
+  // inside the hard cap (it runs).
+  assert.equal('😀'.repeat(601).length, 1202);
+  assert.equal(parseAssignment('scout', { question: '😀'.repeat(601) }).length, 1202);
+  assert.equal(
+    forkPromptSoftNote('scout', 601),
+    '\n\n[Note: scout question was 601 chars (over the 600-char soft limit); aim for <=400 chars next time since specialists inherit your full conversation.]',
+  );
+  // 1201 emoji are 2402 UTF-16 units: 1201 code points, one over the hard cap.
+  const tooLong = '😀'.repeat(1201);
+  assert.equal(tooLong.length, 2402);
   assert.throws(
-    () => parseAssignment('scout', { question: '😀'.repeat(601) }),
-    error => error.message === 'scout question is 601 chars (1 over the 600-char fork prompt limit); trim to <=600 chars (target <=400) or split into smaller sequential calls.',
+    () => parseAssignment('scout', { question: tooLong }),
+    error => error.message === 'scout question is 1201 chars (1 over the 1200-char hard limit; target <=400 chars); trim or split into smaller sequential calls.',
   );
 });

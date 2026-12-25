@@ -1,6 +1,14 @@
 /** Flare Code's immutable tool catalog and worker result helpers. */
 
-export const MAX_FORK_PROMPT_CHARS = 600;
+/**
+ * The fork prompt soft limit: a `scout`/`audit`/`modify` prompt longer than this still runs,
+ * and carries a one-line reminder on its result. The working target in every tool
+ * description is lower still (`<=400` chars) — specialists inherit the coordinator's whole
+ * conversation, so a short brief is what keeps a two-level loop cheap.
+ */
+export const SOFT_FORK_PROMPT_CHARS = 600;
+/** The hard fork prompt cap: a prompt over this many code points is rejected, never run. */
+export const MAX_FORK_PROMPT_CHARS = 1200;
 
 export const MAIN_ALLOWED_TOOLS = ['scout', 'audit', 'modify'];
 /**
@@ -48,9 +56,9 @@ function objectSchema(properties) {
  * The main-thread tool parameter descriptions. `agent.js` registers these same strings as
  * the DSH tools, so the wire catalog and the registry cannot drift apart.
  */
-export const SCOUT_PARAMETER_DESCRIPTION = 'Concise request for specific structured facts (target ≤400 chars; hard cap 600 — calls over 600 fail). Name target files, symbols, signatures, line ranges, invariants, or call sites in 1-2 short sentences; never paste code blocks, diffs, or full specs since the scout reads files directly. Good: "List modules under src/ and locate where request validation and retry state are implemented (signatures and line ranges)." Bad: "Show the full contents of every module." The scout inherits your entire live conversation; skip scout and call modify directly when the task already implies reading most files.';
-export const AUDIT_PARAMETER_DESCRIPTION = 'Concise, targeted read-only review request (target ≤400 chars; hard cap 600 — calls over 600 fail). Name specific files, symbols, or stages and the invariants or behavior to audit in 1-2 short sentences; never paste code blocks, diffs, or full specs since the auditor reads files directly. Returns structured file:line violations, root causes, and targeted pins—never dumps whole files, edits, or prototypes. Good: "Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence." Bad: "Read and dump every file in the repo." Skip audit and call modify directly for small self-contained edit tasks.';
-export const MODIFY_PARAMETER_DESCRIPTION = 'Concise worker brief (target ≤400 chars; hard cap 600 — calls over 600 fail). Name target files, symbols, and intent in 1-2 short sentences; never paste code blocks, diffs, or full specs since the worker reads files directly. The builder inherits your entire live conversation (the user\'s full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify. If a change needs more detail than 1-2 short sentences, split it into smaller sequential `modify` calls.';
+export const SCOUT_PARAMETER_DESCRIPTION = 'Concise request for specific structured facts (target ≤400 chars; soft limit 600, hard cap 1200 — calls over 1200 fail). Name target files, symbols, signatures, line ranges, invariants, or call sites in 1-2 short sentences; never paste code blocks, diffs, or full specs since the scout reads files directly. Good: "List modules under src/ and locate where request validation and retry state are implemented (signatures and line ranges)." Bad: "Show the full contents of every module." The scout inherits your entire live conversation; skip scout and call modify directly when the task already implies reading most files.';
+export const AUDIT_PARAMETER_DESCRIPTION = 'Concise, targeted read-only review request (target ≤400 chars; soft limit 600, hard cap 1200 — calls over 1200 fail). Name specific files, symbols, or stages and the invariants or behavior to audit in 1-2 short sentences; never paste code blocks, diffs, or full specs since the auditor reads files directly. Returns structured file:line violations, root causes, and targeted pins—never dumps whole files, edits, or prototypes. Good: "Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence." Bad: "Read and dump every file in the repo." Skip audit and call modify directly for small self-contained edit tasks.';
+export const MODIFY_PARAMETER_DESCRIPTION = 'Concise worker brief (target ≤400 chars; soft limit 600, hard cap 1200 — calls over 1200 fail). Name target files, symbols, and intent in 1-2 short sentences; never paste code blocks, diffs, or full specs since the worker reads files directly. The builder inherits your entire live conversation (the user\'s full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify. If a change needs more detail than 1-2 short sentences, split it into smaller sequential `modify` calls.';
 
 function staticScoutSchema() {
   return objectSchema([[

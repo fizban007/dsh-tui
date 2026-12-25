@@ -10,10 +10,10 @@ const [{ default: z }, { defineTool }] = await Promise.all([
   importHostDsh('@deepseek-ai/schemastery'),
   importHostDsh('@deepseek-ai/dsh-tools'),
 ]);
-import { MAX_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
+import { MAX_FORK_PROMPT_CHARS, SOFT_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
 import { runWorker } from './src/worker.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
-import { createModifyBatcher, createModifyJoin } from './src/batch.js';
+import { createModifyBatcher, createModifyJoin, createModifyPreflight } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
 import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
 import {
@@ -140,30 +140,73 @@ function forkPromptLength(value) {
 }
 
 /**
- * The over-limit rejection for a fork prompt (`scout`/`audit`/`modify` task or `/btw`
+ * The hard-cap rejection for a fork prompt (`scout`/`audit`/`modify` task or `/btw`
  * question): the exact code-point count, the exact overage past the hard
- * {@link MAX_FORK_PROMPT_CHARS} limit, and what to do about it. The model gets the numbers
- * it needs to trim the right amount in one rewrite instead of guessing at "too long".
+ * {@link MAX_FORK_PROMPT_CHARS} limit, the working target, and what to do about it. The
+ * model gets the numbers it needs to trim the right amount in one rewrite instead of
+ * guessing at "too long". The prompt text itself is never echoed.
  */
 export function forkPromptOverLimitMessage(
   subject,
   length,
-  recovery = 'trim to <=600 chars (target <=400) or split into smaller sequential calls',
+  recovery = 'trim or split into smaller sequential calls',
 ) {
   const over = length - MAX_FORK_PROMPT_CHARS;
-  return `${subject} is ${length} chars (${over} over the ${MAX_FORK_PROMPT_CHARS}-char fork prompt limit); ${recovery}.`;
+  return `${subject} is ${length} chars (${over} over the ${MAX_FORK_PROMPT_CHARS}-char hard limit; target <=400 chars); ${recovery}.`;
+}
+
+/**
+ * The one-line reminder appended to a fork prompt's result when it ran but is over the
+ * soft {@link SOFT_FORK_PROMPT_CHARS} limit (and within the hard cap). A prompt in this
+ * band still executes: the reminder only asks for a shorter brief next time, because a
+ * specialist inherits the coordinator's whole conversation and a long brief costs on
+ * every round. Empty string for a prompt within the soft limit; never echoes prompt text.
+ */
+export function forkPromptSoftNote(kind, length) {
+  if (!(length > SOFT_FORK_PROMPT_CHARS)) return '';
+  const paramName = kind === 'modify' ? 'task' : 'question';
+  return `\n\n[Note: ${kind} ${paramName} was ${length} chars (over the ${SOFT_FORK_PROMPT_CHARS}-char soft limit); aim for <=400 chars next time since specialists inherit your full conversation.]`;
 }
 
 /** Validate and trim a worker assignment (`scout`/`audit` question, `modify` task). */
 export function parseAssignment(kind, args) {
   const key = kind === 'modify' ? 'task' : 'question';
-  const value = typeof args?.[key] === 'string' ? args[key].trim() : '';
+  const raw = args?.[key];
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    throw new Error(`${kind} ${key} must be a string`);
+  }
+  const value = typeof raw === 'string' ? raw.trim() : '';
   if (value.length === 0) throw new Error(`${kind} ${key} must not be empty`);
   const length = forkPromptLength(value);
   if (length > MAX_FORK_PROMPT_CHARS) {
     throw new Error(forkPromptOverLimitMessage(`${kind} ${key}`, length));
   }
   return value;
+}
+
+/**
+ * The synchronous pre-flight validation for one fork prompt (`scout`/`audit` question,
+ * `modify` task): the exact error the call would fail with, or `null` when it may run.
+ *
+ * Runs before any capability probe, overlay, git/fs operation or model stream, so a
+ * `modify` sibling batch can be bounced at 0 ms. The message carries the rejected field
+ * name, its code-point count and the overage — never the prompt text.
+ */
+export function forkPromptPreflightError(kind, args) {
+  try {
+    parseAssignment(kind, args);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/**
+ * The tool result a valid `modify` call returns when a sibling in the same assistant turn
+ * failed pre-flight validation: it never started, so nothing was created or changed.
+ */
+function modifySiblingBounceMessage(firstError) {
+  return `Cancelled before starting because a sibling modify call failed pre-flight validation (${firstError}); fix the invalid call and re-dispatch.`;
 }
 
 /** One signal that aborts when either the caller's signal or our own cancel controller fires. */
@@ -204,6 +247,12 @@ export function apply(ctx, config) {
     threshold: config.safetyThreshold,
   });
 
+  // The 0 ms pre-flight barrier: every `modify` call validates its arguments synchronously
+  // and waits one microtask for its siblings in the same turn. A sibling that failed
+  // validation bounces the whole modify fan-out before any overlay, git command or model
+  // stream exists, so the model re-dispatches at once instead of waiting out workers whose
+  // work would be discarded.
+  const modifyPreflight = createModifyPreflight();
   // Parallel `modify` workers in one turn settle as a batch: one accepted worktree
   // is applied, several are merged, and only the last joiner waits for it, so a
   // batch never holds a scheduler slot for a sibling that cannot start yet.
@@ -420,6 +469,25 @@ export function apply(ctx, config) {
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => true,
       execute: async (args, exec) => {
+        // The 0 ms pre-flight barrier for `modify`. Validation is synchronous, and the
+        // registration happens before the first await, so every sibling of one assistant
+        // turn's tool-call fan-out is in the same microtask batch. Nothing below this block
+        // has run yet: no overlay exists, no git or fs command has started, no model stream
+        // is open — which is what makes a bounced batch cost 0 ms.
+        if (kind === 'modify') {
+          const sessionId = exec.agent?.session?.id;
+          const aborted = exec.signal?.aborted === true;
+          // A pre-aborted call reports no validation failure, so a cancelled sibling never
+          // bounces the calls that are still able to run.
+          const preflightError = aborted ? null : forkPromptPreflightError(kind, args);
+          const verdict = await modifyPreflight.enroll(typeof sessionId === 'string' ? sessionId : '', preflightError);
+          if (aborted) throw new Error('flare modify was cancelled before starting');
+          if ('firstError' in verdict) {
+            // The failing call gets its own exact error; a valid sibling gets the bounce,
+            // which names the first failure without echoing any prompt text.
+            throw new Error(preflightError ?? modifySiblingBounceMessage(verdict.firstError));
+          }
+        }
         const agent = exec.agent;
         if (agent === undefined) throw new Error(`flare ${kind} requires a live agent session`);
         const session = agent.session;
@@ -475,6 +543,9 @@ export function apply(ctx, config) {
         };
         try {
           const assignment = parseAssignment(kind, args);
+          // Code points, the unit the soft and hard fork prompt limits are measured in:
+          // a 601-1200 code point brief still runs and carries the one-line reminder.
+          const assignmentLength = forkPromptLength(assignment);
           const repoRoot = currentRepoRoot(ctx, session);
           const model = agent.model.current();
           const flare = ctx.get('flare');
@@ -520,7 +591,9 @@ export function apply(ctx, config) {
           // `runWorker` reports before it returns; this is only a safety net so a future
           // exit that forgets to cannot lose the record silently.
           await record({ outcome: 'failed', reason: 'worker ended without reporting an outcome', endedAt: Date.now() }).catch(() => {});
-          return result;
+          // Over the soft limit (and inside the hard cap) the worker still ran: the result
+          // carries a one-line reminder so the next brief is shorter.
+          return `${result}${forkPromptSoftNote(kind, assignmentLength)}`;
         } catch (error) {
           await record({
             outcome: exec.signal?.aborted === true ? 'cancelled' : 'failed',
@@ -569,7 +642,7 @@ export function apply(ctx, config) {
       if (clean.length === 0) throw new Error('btw question must not be empty');
       const cleanLength = forkPromptLength(clean);
       if (cleanLength > MAX_FORK_PROMPT_CHARS) {
-        throw new Error(forkPromptOverLimitMessage('btw question', cleanLength, 'trim to <=600 chars (target <=400)'));
+        throw new Error(forkPromptOverLimitMessage('btw question', cleanLength));
       }
       const repoRoot = currentRepoRoot(ctx, session);
       const model = agent.model.current();
@@ -700,6 +773,8 @@ export function apply(ctx, config) {
     // A batch that never saw all its siblings would otherwise wait for the
     // deadline; flush what was accepted for this session now.
     modifyBatches.dispose(`${sessionId}:`);
+    // Release any pre-flight caller still waiting on a microtask seal.
+    modifyPreflight.dispose();
     // Retire the session's residual trunk leaf when asked to (`llm-flare.retireTrunkOnSessionClose`,
     // off by default like flare-code: keeping the leaf lets a resumed session reuse the
     // continuation instead of paying one full re-prefill via the `not_found` rebuild path).
