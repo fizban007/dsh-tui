@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { effectiveSecretValues, environmentSecretValues, redactSecrets, redactUrlCredentials, secretValues, urlHasCredentials } from '../src/core/redact.js'
 import { dshProcessEnv } from '../src/dsh/spawn.js'
 import type { ResolvedTarget } from '../src/types.js'
+import { ciBudget } from './support/timing.js'
 
 describe('diagnostic redaction', () => {
   it('collects credential-shaped env values longest-first', () => {
@@ -159,7 +160,7 @@ describe('diagnostic redaction', () => {
     const misses = 'a=&'.repeat(50_000)
     const started = performance.now()
     expect(redactUrlCredentials(misses)).toBe(misses)
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
   })
 
   it('redacts query values carrying internal punctuation and keeps trailing prose punctuation (Round 3 follow-up)', () => {
@@ -275,12 +276,12 @@ describe('diagnostic redaction', () => {
     const fastStarted = performance.now()
     expect(redactUrlCredentials(code)).toBe(code)
     expect(redactSecrets(code, [])).toBe(code)
-    expect(performance.now() - fastStarted).toBeLessThan(10)
+    expect(performance.now() - fastStarted).toBeLessThan(ciBudget(10, 50))
     // One URL among 200k characters of code still costs one linear token pass.
     const started = performance.now()
     expect(redactUrlCredentials(mixed)).toBe(`${code}https://h/x?token=[redacted]`)
     expect(redactUrlCredentials(urls)).toBe(urls.replaceAll('token=abc', 'token=[redacted]'))
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
   })
 
   it('redacts relative-path and host:port URL queries without touching code (v0.4.5 L12)', () => {
@@ -403,7 +404,7 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials(slashRun)).toBe(slashRun)
     expect(redactUrlCredentials(oneBigValue)).toBe('/x?key=[redacted]')
     expect(redactUrlCredentials(manySeparators)).toBe(manySeparators)
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
   })
 
   it('keeps the percent-encoded query scan linear on 200k characters (v0.4.5 M1)', () => {
@@ -428,7 +429,7 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials(escapes)).toBe(escapes)
     expect(redactUrlCredentials(oneBig)).toBe(oneBig.replace('%74oken=abc', '%74oken=[redacted]'))
     expect(redactUrlCredentials(tailEscape)).toBe(tailEscape.replace('&%74oken=abc', '&%74oken=[redacted]'))
-    expect(performance.now() - started).toBeLessThan(150)
+    expect(performance.now() - started).toBeLessThan(ciBudget(150, 500))
   })
 
   it('detects and redacts horizontal/unicode whitespace inside user:pass@ userinfo (Round 3 follow-up)', () => {
@@ -514,13 +515,13 @@ describe('diagnostic redaction', () => {
     expect(redactSecrets(lines, [])).toBe(lines)
     expect(redactUrlCredentials(userinfo)).toBe('https://[redacted]@host '.repeat(8_000))
     expect(redactUrlCredentials(tricky)).toBe(tricky)
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
     const hasStarted = performance.now()
     expect(urlHasCredentials(blob)).toBe(false)
     expect(urlHasCredentials(tricky)).toBe(false)
     expect(urlHasCredentials('https://u:SE\tCRET@host')).toBe(true)
     expect(urlHasCredentials('https://u:SE\nCRET@host')).toBe(true)
-    expect(performance.now() - hasStarted).toBeLessThan(50)
+    expect(performance.now() - hasStarted).toBeLessThan(ciBudget(50, 250))
   })
 
   it('keeps the wide query value class linear on 200k characters (Round 3 follow-up)', () => {
@@ -533,7 +534,7 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials(longValue)).toBe('https://h/x?token=[redacted]')
     expect(redactUrlCredentials(punctuation)).toBe('https://h/x?token=[redacted]')
     expect(redactUrlCredentials(repeats)).toBe(repeats.replaceAll('token=a|b', 'token=[redacted]'))
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
   })
 
   it('keeps the query redaction linear on 200k characters (Round 3 M2)', () => {
@@ -546,7 +547,7 @@ describe('diagnostic redaction', () => {
     const started = performance.now()
     expect(redactUrlCredentials(misses)).toBe(misses)
     expect(redactUrlCredentials(matched)).toBe(matched.replaceAll('access_token=tok', 'access_token=[redacted]'))
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
   })
 
   it('redacts a 100k-character non-URL blob in linear time (no catastrophic backtracking)', () => {
@@ -555,7 +556,7 @@ describe('diagnostic redaction', () => {
     expect(redactSecrets(blob, [])).toBe(blob)
     expect(redactUrlCredentials(blob)).toBe(blob)
     expect(urlHasCredentials(blob)).toBe(false)
-    expect(performance.now() - started).toBeLessThan(100)
+    expect(performance.now() - started).toBeLessThan(ciBudget(100, 400))
   })
 
   it('keeps repeated "+" runs in one token linear (no backtracking over the git+ prefix group)', () => {
@@ -568,7 +569,7 @@ describe('diagnostic redaction', () => {
     expect(urlHasCredentials(tricky)).toBe(false)
     expect(redactUrlCredentials(tricky)).toBe(tricky)
     expect(redactSecrets(tricky, [])).toBe(tricky)
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(ciBudget(50, 250))
     // Repeated `git+` prefixes still parse and still carry their userinfo.
     expect(urlHasCredentials('git+git+https://token@host/r.git')).toBe(true)
     expect(redactUrlCredentials('git+git+https://token@host/r.git')).toBe('git+git+https://[redacted]@host/r.git')

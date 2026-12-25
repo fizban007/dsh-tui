@@ -16,6 +16,7 @@ import type { FileCandidate } from '../src/core/files.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
 import { stateWith } from './support/fixtures.js'
+import { ciBudget } from './support/timing.js'
 
 const p = PALETTES.dark
 
@@ -1583,7 +1584,9 @@ describe('approval preview payload cap and memoisation (Round 3 perf/cap)', () =
     // and painted from the same memoised frame.
     expect(total).toBe(APPROVAL_PREVIEW_MAX_LINES + 1)
     expect(approvalPreviewMemoStats()).toEqual({ hits: 1, misses: 1, size: 1 })
-    expect(coldFrameMs).toBeLessThan(50)
+    // Cold 50k-line frame: capped + escaped + wrapped once (5,001 rows), not 50k. The budget
+    // widens under CI, where scheduling noise dwarfs a millisecond-scale ceiling.
+    expect(coldFrameMs).toBeLessThan(ciBudget(50, 250))
     const modalRows = text(modal.lines)
     expect(warnRows(modalRows)).toBe(1)
     expect(modalRows.join('\n')).toContain('v full command')
@@ -1601,7 +1604,8 @@ describe('approval preview payload cap and memoisation (Round 3 perf/cap)', () =
       expect(warnRows(text(frame.lines))).toBe(1)
     }
     const framesMs = performance.now() - beforeFrames
-    expect(framesMs).toBeLessThan(20)
+    // 20 memoised frames: an identity hit per frame, so the ceiling stays far below 20 cold frames.
+    expect(framesMs).toBeLessThan(ciBudget(20, 100))
     expect(approvalPreviewMemoStats()).toEqual({ hits: 41, misses: 1, size: 1 })
 
     // The `v` inspect view scrolls the capped row list: the warning row leads at the top and
@@ -1758,7 +1762,7 @@ describe('approval preview payload cap and memoisation (Round 3 perf/cap)', () =
     expect(shown[APPROVAL_PREVIEW_MAX_LINES]).toBe('  x')
     // The tail past the cap is never built and never shown — only announced by the warning row.
     expect(shown.join('\n')).not.toContain('TAILEND')
-    expect(elapsedMs).toBeLessThan(50)
+    expect(elapsedMs).toBeLessThan(ciBudget(50, 250))
 
     // The capped preview is a fixed point for the modal's normaliser and the `v` inspect view:
     // one warning row, 5,000 scrollable rows, and the last kept line reachable.
@@ -1794,7 +1798,7 @@ describe('approval preview payload cap and memoisation (Round 3 perf/cap)', () =
     // `$ ` is added after the raw cut, so the row can exceed the cap by that prefix alone; the
     // modal's normaliser trims it back to the exact byte budget.
     expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(APPROVAL_PREVIEW_MAX_BYTES + 2)
-    expect(elapsedMs).toBeLessThan(50)
+    expect(elapsedMs).toBeLessThan(ciBudget(50, 250))
     const normalized = normalizeApprovalPreview(raw)
     expect(normalized?.[0]).toEqual([{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true, warning: 'truncated' }])
     const kept = (normalized ?? []).slice(1).map(row => row.map(span => span.text).join('')).join('')

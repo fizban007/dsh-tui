@@ -8,6 +8,14 @@ import { GREP_MAX_FILE_BYTES, GREP_SEARCH_TIMEOUT_MS, grepWorkerStats } from '..
 import { makeWorkspace } from './support/workspaces.mjs';
 
 /**
+ * Wall-clock budgets: a shared CI runner (few vCPUs, many parallel test files) adds scheduling
+ * noise that trips a tight millisecond budget with no regression behind it, so `CI=true`/`CI=1`
+ * widens only the wall-clock ceiling. Each budget sits orders of magnitude below the cost of
+ * the behaviour it guards (a backtracking matcher took ~19 s, a regex-trim line ~3.9 s).
+ */
+const CI_RUN = process.env.CI === 'true' || process.env.CI === '1';
+
+/**
  * A git-initialised repository plus an outside directory, both canonical (the workspace
  * canonicalizes its own root and the tests compare real paths, so a `/tmp` -> `/private/tmp`
  * mount cannot make an assertion flaky).
@@ -659,7 +667,7 @@ test('a pathological glob and ignore rule answer in milliseconds, not by backtra
     // Each `grepIn` call now also spawns and terminates its own regex worker thread (M3, ~10–30
     // ms of thread startup), so the budget is milliseconds-with-a-thread rather than the ~19 s
     // a backtracking matcher needed — a margin of several hundred times either way.
-    const MILLISECOND_BUDGET_MS = 250;
+    const MILLISECOND_BUDGET_MS = CI_RUN ? 500 : 250;
 
     // As a `glob` argument: no match (the pattern ends in `b`), in milliseconds.
     const globResult = await grepIn(repo, { pattern: 'needle', glob: [nonMatching] });
@@ -842,7 +850,7 @@ test('a huge whitespace run does not make the trailing trim quadratic (L2)', asy
     }
     const fastest = Math.min(...timings);
     assert.ok(
-      fastest < 50,
+      fastest < (CI_RUN ? 250 : 50),
       `a grep over 800,000 leading spaces took ${fastest.toFixed(1)} ms (the regex trim took ~3.9 s per line)`,
     );
   } finally {

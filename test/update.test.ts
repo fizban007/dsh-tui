@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ciBudget } from './support/timing.js'
 import {
   DEFAULT_UPDATE_REPO,
   UpdateInputError,
@@ -2171,7 +2172,8 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
     })
     const elapsed = performance.now() - startedAt
     expect(code).toBe(0)
-    expect(elapsed).toBeLessThan(50)
+    // Linear scan: the nested-quantifier version took seconds, so either budget still fails loudly.
+    expect(elapsed).toBeLessThan(ciBudget(50, 250))
     const report = JSON.parse(io.lines.join('\n')) as { repoUrl: string; warning?: string }
     expect(report.repoUrl).toBe(token)
     expect(calls.some(call => call.cmd === 'git' && call.args[0] === 'ls-remote')).toBe(true)

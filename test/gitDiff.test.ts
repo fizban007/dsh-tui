@@ -440,6 +440,67 @@ function isolatedGitEnv(): NodeJS.ProcessEnv {
   })
 }
 
+/**
+ * The executable driver keys the *host* already configures — a CI image's `/etc/gitconfig`
+ * declares `filter.lfs.clean` / `smudge` / `process`, for instance.
+ *
+ * `cleanGitEnv` strips every `GIT_CONFIG*` key (so `GIT_CONFIG_NOSYSTEM` never reaches git)
+ * and the listing runs against the real system config, so a pristine repository can still
+ * list host drivers. A test that asserts an exact listing has to include that baseline
+ * instead of assuming it is empty; the repo-local keys stay compared exactly, so any
+ * unexpected key still fails.
+ */
+let hostBaseline: string[] | undefined
+
+/** The sorted driver keys a pristine repository lists for `env` (never repo-local). */
+async function listingBaseline(env: NodeJS.ProcessEnv): Promise<string[]> {
+  const listed = await listNeutralisableConfig(gitRepo(), env)
+  if (!listed.ok) throw new Error(`cannot read the host git config baseline: ${listed.error ?? 'listing failed'}`)
+  return listedKeys(listed.stdout)
+}
+
+/** {@link listingBaseline} for the isolated environment, computed once per test run. */
+async function hostBaselineKeys(): Promise<string[]> {
+  if (hostBaseline === undefined) hostBaseline = await listingBaseline(isolatedGitEnv())
+  return hostBaseline
+}
+
+/** The listed keys of a repository: the host baseline plus the repo-local keys, sorted. */
+async function expectedListing(repoKeys: readonly string[]): Promise<string[]> {
+  return [...(await hostBaselineKeys()), ...repoKeys].sort()
+}
+
+/**
+ * The neutraliser entries `neutralConfigEntries` must emit for `listed` driver keys: the
+ * filter drivers come first (sorted), each expanding to clean/smudge/process/required, then
+ * the diff drivers (sorted), each expanding to textconv/command.
+ */
+function neutraliserKeysFor(listed: readonly string[]): string[] {
+  const filterDrivers = new Set<string>()
+  const diffDrivers = new Set<string>()
+  for (const key of listed) {
+    const filter = /^filter\.(.*)\.(clean|smudge|process|required)$/s.exec(key)
+    if (filter !== null) {
+      filterDrivers.add(filter[1] ?? '')
+      continue
+    }
+    const diff = /^diff\.(.*)\.(textconv|command)$/s.exec(key)
+    if (diff !== null) diffDrivers.add(diff[1] ?? '')
+  }
+  return [
+    ...[...filterDrivers].sort().flatMap(driver => [
+      `filter.${driver}.clean`,
+      `filter.${driver}.smudge`,
+      `filter.${driver}.process`,
+      `filter.${driver}.required`,
+    ]),
+    ...[...diffDrivers].sort().flatMap(driver => [`diff.${driver}.textconv`, `diff.${driver}.command`]),
+  ]
+}
+
+/** The four neutraliser entries every repository gets, whatever its own config holds. */
+const BASE_NEUTRALISER_KEYS = ['core.fsmonitor', 'diff.external', 'core.pager', 'core.hooksPath']
+
 /** A repo whose `.gitattributes` wires `*.fx` to a `filter.fx.clean` marker script. */
 function filterRepo(markers: string, scripts: string): string {
   const repo = gitRepo()
@@ -459,11 +520,19 @@ function filterRepo(markers: string, scripts: string): string {
 describe('git config neutraliser listing (B2)', () => {
   it('treats git config exit 1 (no matching keys) as an empty listing, not a failure', async () => {
     const repo = gitRepo()
+    const baseline = await hostBaselineKeys()
     const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
-    expect(listed).toEqual({ ok: true, stdout: '' })
-    // Nothing to neutralise beyond the base entries: the call still succeeds.
+    expect(listed.ok).toBe(true)
+    // A pristine repository lists exactly the host's own drivers — nothing repo-local.
+    // On a host with no system config that is the empty listing the exit-1 path produces.
+    expect(listedKeys(listed.stdout)).toEqual(baseline)
+    if (baseline.length === 0) expect(listed).toEqual({ ok: true, stdout: '' })
+    // Nothing to neutralise beyond the base entries and the host's own drivers: the call
+    // still succeeds.
     const entries = await neutralConfigEntries(repo, isolatedGitEnv())
-    expect(entries.map(entry => entry.key)).toEqual(['core.fsmonitor', 'diff.external', 'core.pager', 'core.hooksPath'])
+    const keys = entries.map(entry => entry.key)
+    expect(keys.slice(0, BASE_NEUTRALISER_KEYS.length)).toEqual(BASE_NEUTRALISER_KEYS)
+    expect(keys.slice(BASE_NEUTRALISER_KEYS.length)).toEqual(neutraliserKeysFor(baseline))
   })
 
   it('lists only executable driver keys, so 100k inert diff.algorithm keys cannot hide them', async () => {
@@ -480,7 +549,8 @@ describe('git config neutraliser listing (B2)', () => {
     const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
     expect(listed.ok).toBe(true)
     const keys = listedKeys(listed.stdout)
-    expect(keys).toEqual(['filter.fx.clean', 'filter.fx.smudge'])
+    // The repository's own drivers, plus whatever executable drivers the host configures.
+    expect(keys).toEqual(await expectedListing(['filter.fx.clean', 'filter.fx.smudge']))
     expect(listed.stdout).not.toContain('diff.algorithm')
 
     // The clean filter is still neutralised for the real diff despite the padding.
@@ -500,7 +570,7 @@ describe('git config neutraliser listing (B2)', () => {
     const listed = await listNeutralisableConfig(repo, env)
     expect(listed.ok).toBe(true)
     const keys = listedKeys(listed.stdout)
-    expect(keys).toEqual(['diff.t.c.textconv', 'filter.a.b.clean', 'filter.a.b.smudge'])
+    expect(keys).toEqual(await expectedListing(['diff.t.c.textconv', 'filter.a.b.clean', 'filter.a.b.smudge']))
     const entries = await neutralConfigEntries(repo, env)
     const pairs = new Map(entries.map(entry => [entry.key, entry.value]))
     expect(pairs.get('filter.a.b.clean')).toBe('')
@@ -527,14 +597,14 @@ describe('git config neutraliser listing (B2)', () => {
     expect(listed.ok).toBe(true)
     // The listing is NUL-terminated (`--null`) and untrimmed, so keys whose subsection is
     // empty or contains `\r` / U+2028 / U+2029 survive verbatim.
-    expect(listedKeys(listed.stdout)).toEqual([
+    expect(listedKeys(listed.stdout)).toEqual(await expectedListing([
       'diff.t\u2028c.textconv',
       'filter..clean',
       'filter..smudge',
       'filter.a\rb.clean',
       'filter.a\u2028b.clean',
       'filter.a\u2029b.clean',
-    ].sort())
+    ]))
     const pairs = new Map((await neutralConfigEntries(repo, env)).map(entry => [entry.key, entry.value]))
     expect(pairs.get('filter..clean')).toBe('')
     expect(pairs.get('filter..smudge')).toBe('')
@@ -545,6 +615,47 @@ describe('git config neutraliser listing (B2)', () => {
     expect(pairs.get('filter.a\u2029b.clean')).toBe('')
     expect(pairs.get('diff.t\u2028c.textconv')).toBe('')
     expect(pairs.get('diff.t\u2028c.command')).toBe('')
+  })
+
+  it('keeps the exact listing assertions when the host configures filter.lfs.* (CI baseline)', async () => {
+    // A GitHub Actions Ubuntu image ships `/etc/gitconfig` with `filter.lfs.clean/smudge/
+    // process`. `GIT_CONFIG*` is scrubbed before git runs, so a global `~/.gitconfig` under
+    // an isolated HOME is the same kind of baseline: present in every listing, never
+    // repo-local.
+    const home = tempDir('dsh-tui-gitdiff-hostlfs-')
+    writeFileSync(join(home, '.gitconfig'), [
+      '[filter "lfs"]',
+      '\tclean = git-lfs clean -- %f',
+      '\tsmudge = git-lfs smudge -- %f',
+      '\tprocess = git-lfs filter-process',
+      '',
+    ].join('\n'), 'utf8')
+    const env = cleanGitEnv({ env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home } })
+
+    // The baseline really is in force for this environment.
+    const baseline = await listingBaseline(env)
+    expect(baseline).toEqual(['filter.lfs.clean', 'filter.lfs.process', 'filter.lfs.smudge'])
+    // A pristine repository lists exactly that baseline — nothing else.
+    const pristine = await listNeutralisableConfig(gitRepo(), env)
+    expect(pristine.ok).toBe(true)
+    expect(listedKeys(pristine.stdout)).toEqual(baseline)
+
+    // A repository's own drivers are listed alongside the host baseline, exactly: a missing
+    // or extra repo-local key still fails the comparison.
+    const repo = gitRepo()
+    git(repo, 'config', 'filter.zz.clean', '/bin/true')
+    git(repo, 'config', 'diff.q.textconv', '/bin/true')
+    git(repo, 'config', 'diff.algorithm', 'patience')
+    const listed = await listNeutralisableConfig(repo, env)
+    expect(listed.ok).toBe(true)
+    expect(listedKeys(listed.stdout)).toEqual([...baseline, 'diff.q.textconv', 'filter.zz.clean'].sort())
+    expect(listed.stdout).not.toContain('diff.algorithm')
+
+    // The neutraliser covers the host's drivers too, after the four base entries.
+    const keys = (await neutralConfigEntries(repo, env)).map(entry => entry.key)
+    expect(keys.slice(0, BASE_NEUTRALISER_KEYS.length)).toEqual(BASE_NEUTRALISER_KEYS)
+    expect(keys.slice(BASE_NEUTRALISER_KEYS.length))
+      .toEqual(neutraliserKeysFor([...baseline, 'diff.q.textconv', 'filter.zz.clean']))
   })
 
   it('reports a corrupt .git/config as a single-line neutraliser error', async () => {

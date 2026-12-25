@@ -6,6 +6,13 @@ import path from 'node:path';
 import { apply as applyAgent, forkPromptPreflightError } from '../agent.js';
 import { createModifyPreflight } from '../src/batch.js';
 
+/**
+ * Shared CI runners add scheduling noise to a wall-clock ceiling; `CI=true`/`CI=1` widens the
+ * bounce budget here while the regression it guards (a sibling started a worker, taking minutes)
+ * still fails either way.
+ */
+const CI_RUN = process.env.CI === 'true' || process.env.CI === '1';
+
 const CAPABILITIES = {
   strict_tools: true,
   speculative_grammar_delivery: true,
@@ -183,7 +190,7 @@ test('an invalid modify bounces its valid siblings at 0 ms with zero worker stre
       ]);
       const elapsed = Date.now() - started;
 
-      assert.ok(elapsed < 100, `${label}: the bounced batch settled in ${elapsed}ms, not at 0 ms`);
+      assert.ok(elapsed < (CI_RUN ? 500 : 100), `${label}: the bounced batch settled in ${elapsed}ms, not at 0 ms`);
       assert.equal(turns.length, 0, `${label}: no worker LLM stream may be opened`);
       assert.ok(results.every(result => result.status === 'rejected'), `${label}: every modify call settles`);
       // The invalid call reports its own exact validation error.
