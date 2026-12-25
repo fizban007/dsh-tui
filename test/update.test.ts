@@ -2127,6 +2127,48 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       expect(resolveRepoUrl({ repo: allowed, packageRoot: empty, env: {} }), allowed).toBe(allowed)
     }
   })
+
+  it('scans a pathological repeated "+" repository token in linear time (ReDoS regression)', async () => {
+    // `LOOSE_HTTP_CREDENTIALS` must keep `+` out of its inner scheme class: with
+    // `(?:[a-z][a-z0-9+.-]*\+)*` every `+` in a non-matching token like `a+a+a+…@` could be
+    // consumed either inside the class or as the `git+` prefix separator, so the scan
+    // backtracked exponentially (7.8 s for 30 repeats). `'a+'.repeat(30) + '@'` carries no
+    // credential, so validation accepts it; the scripted runner makes the rest of the run
+    // local, leaving the credential scan as the only measurable cost.
+    const token = 'a+'.repeat(30) + '@'
+    const root = globalRoot()
+    const { runner, calls } = scripted()
+    const io = collect()
+    const startedAt = performance.now()
+    const code = await runUpdate({
+      packageRoot: root, repo: token, check: true, json: true, runner, stdout: io.stdout, stderr: io.stderr,
+    })
+    const elapsed = performance.now() - startedAt
+    expect(code).toBe(0)
+    expect(elapsed).toBeLessThan(50)
+    const report = JSON.parse(io.lines.join('\n')) as { repoUrl: string; warning?: string }
+    expect(report.repoUrl).toBe(token)
+    expect(calls.some(call => call.cmd === 'git' && call.args[0] === 'ls-remote')).toBe(true)
+  })
+
+  it('still strips repeated git+ prefixes around a loose-scheme credential URL', () => {
+    // The `+`-free inner class must not weaken the rule: any number of `git+` prefixes in
+    // front of a loose `https:` userinfo is still a credential.
+    for (const repo of [
+      'git+https:user:SECRET@host/repo.git',
+      'git+git+https:user:SECRET@host/repo.git',
+      'git+git+git+https:/\\user:SECRET@host/repo.git',
+    ]) {
+      let caught: unknown
+      try {
+        resolveRepoUrl({ repo, packageRoot: globalRoot(), env: {} })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, repo).toBeInstanceOf(UpdateInputError)
+      expect((caught as Error).message).toContain('must not embed credentials')
+    }
+  })
 })
 
 describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3, L3)', () => {

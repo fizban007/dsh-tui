@@ -150,8 +150,14 @@ function displayRepoUrl(url: string): string {
  * `https:/\user:pass@host`, `https:\\user:pass@host` (special schemes treat `\` as `/`), and
  * any npm `git+` prefixes in front. The userinfo run stops at whitespace or a path/query/
  * fragment delimiter and is bounded, so a long string of unrelated text stays linear.
+ *
+ * The inner scheme class deliberately omits `+`, exactly like `URL_USERINFO_LOOSE_SOURCE` in
+ * `src/core/redact.ts` (the same rule, kept in one shape): a repeated `git+` prefix is
+ * `[a-z][a-z0-9.-]*\+`, and allowing `+` inside that run too let every `+` in a token like
+ * `a+a+a+…@` be consumed either inside the class or as the prefix separator, which made a
+ * non-matching token backtrack exponentially (7.8 s for `'a+'.repeat(30) + '@'`).
  */
-const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*\+)*https?:[\\/]*[^\s/?#]{1,512}@/i
+const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9.-]*\+)*https?:[\\/]*[^\s/?#]{1,512}@/i
 
 /**
  * Whether ANY `scheme://` segment of a repository URL embeds credentials.
