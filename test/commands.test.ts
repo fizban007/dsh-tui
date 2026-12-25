@@ -27,6 +27,36 @@ describe('slash commands', () => {
     expect(isNativeCommand('/permission')).toBe(true)
     expect(isNativeCommand('/model')).toBe(false)
   })
+  it('parses mixed-case and CJK dsh command tokens (M1)', () => {
+    // dsh resolves its builtin commands by canonical lowercase name, so a mixed-case
+    // spelling must parse to the lowercase slash.
+    expect(parseSlash('/Permission danger-full-access')).toEqual({ name: '/permission', args: 'danger-full-access' })
+    expect(parseSlash('/Compact')).toEqual({ name: '/compact', args: '' })
+    expect(parseSlash('/Plan make a plan')).toEqual({ name: '/plan', args: 'make a plan' })
+    const mixedPermission = parseSlash('/Permission danger-full-access')
+    expect(mixedPermission === undefined ? undefined : isNativeCommand(mixedPermission.name)).toBe(true)
+
+    // The Chinese command tokens dsh itself accepts parse as commands and resolve through
+    // `ALIASES` to the canonical slash, so the profile rows and per-command rules apply.
+    expect(parseSlash('/权限 danger-full-access')).toEqual({ name: '/权限', args: 'danger-full-access' })
+    expect(resolveCommand('/权限')?.name).toBe('/permission')
+    expect(resolveCommand('/压缩')?.name).toBe('/compact')
+    expect(resolveCommand('/计划')?.name).toBe('/plan')
+    expect(resolveCommand('/目标')?.name).toBe('/goal')
+    expect(resolveCommand('/导出')?.name).toBe('/export')
+    for (const alias of ['/权限', '/压缩', '/计划', '/目标']) {
+      expect(isNativeCommand(alias), alias).toBe(true)
+    }
+    // `/export` is a local command, so its Chinese token is not a native command.
+    expect(resolveCommand('/导出')?.kind).toBe('local')
+    expect(isNativeCommand('/导出')).toBe(false)
+    // An unknown CJK token still parses as a command token but resolves to nothing.
+    expect(parseSlash('/未知 x')).toEqual({ name: '/未知', args: 'x' })
+    expect(resolveCommand('/未知')).toBeUndefined()
+    // A bare slash and ordinary text stay non-commands.
+    expect(parseSlash('/')).toBeUndefined()
+    expect(parseSlash('压缩')).toBeUndefined()
+  })
   it('offers slash-menu matches for an unfinished token only', () => {
     expect(menuMatches('/').map(command => command.name)).toContain('/model')
     expect(menuMatches('/mo').map(command => command.name)).toEqual(['/model', '/mouse'])

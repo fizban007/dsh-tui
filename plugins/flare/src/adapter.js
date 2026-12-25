@@ -51,6 +51,36 @@ function fingerprint(value) {
   return createHash('sha256').update(stable(value)).digest('hex');
 }
 
+/**
+ * The rejection of a `/servers` switch that a newer request superseded.
+ *
+ * `code`/`superseded` let the caller tell "the user already asked for another endpoint"
+ * apart from "this endpoint could not be reached": only the latter is a failure worth
+ * reporting, and only the latter leaves the endpoint where it was.
+ */
+function switchSupersededError() {
+  return Object.assign(new Error('Flare endpoint switch superseded by a newer request'), {
+    code: 'SWITCH_SUPERSEDED',
+    superseded: true,
+  });
+}
+
+/** Close a candidate client without letting a close failure mask the switch outcome. */
+function closeCandidate(client) {
+  try {
+    client.close();
+  } catch {
+    /* closing a rejected candidate is best effort */
+  }
+}
+
+/** The probe signal for a sequenced switch: the caller's signal plus this probe's abort. */
+function linkSwitchSignals(callerSignal, probeSignal) {
+  if (callerSignal === undefined || callerSignal === null) return probeSignal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([callerSignal, probeSignal]);
+  return probeSignal;
+}
+
 function canonicalBlock(block) {
   switch (block.type) {
     case 'text':
@@ -173,6 +203,14 @@ export class FlareAdapter extends LlmAdapter {
     this.activeTurns = 0;
     /** Serializes `setBaseURL` calls so two concurrent switches run strictly in order. */
     this.switchQueue = Promise.resolve();
+    /**
+     * The newest sequenced `/servers` switch requested (`setBaseURL` third argument), 0 when
+     * no caller passes a sequence. A probe whose sequence is older than this has been
+     * superseded: it never commits the endpoint the user has already moved past.
+     */
+    this.switchSequence = 0;
+    /** Aborts the probe of the newest sequenced switch when a newer one is requested. */
+    this.activeSwitchAbort = undefined;
   }
 
   /** Build the Flare client for a config; an overridable seam so tests can fake an endpoint. */
@@ -195,41 +233,71 @@ export class FlareAdapter extends LlmAdapter {
    * `emitCapabilities` fires, so `followParallelBudget` re-syncs `maxParallelToolCalls`
    * for the new server, then the superseded client is closed.
    */
-  async setBaseURL(rawUrl, signal) {
+  /**
+   * @param {string} rawUrl candidate endpoint
+   * @param {AbortSignal} [signal] caller cancellation
+   * @param {number} [sequence] monotonic `/servers` switch sequence: a probe older than the
+   *   newest sequence requested is aborted and never commits
+   */
+  async setBaseURL(rawUrl, signal, sequence) {
+    const seq = typeof sequence === 'number' && Number.isFinite(sequence) ? Math.trunc(sequence) : undefined;
+    if (seq !== undefined && seq > this.switchSequence) {
+      this.switchSequence = seq;
+      // A newer switch supersedes the probe still in flight: abort its network wait so the
+      // stale candidate stops burning the queue and can never commit an endpoint the user
+      // has already moved past.
+      const previous = this.activeSwitchAbort;
+      this.activeSwitchAbort = undefined;
+      try {
+        previous?.abort();
+      } catch {
+        /* the probe already settled */
+      }
+    }
     // Serialize: two concurrent switches must run strictly in order, so the newer call
     // always commits last and the loser's client is closed instead of leaking.
-    const run = this.switchQueue.then(() => this.commitBaseURL(rawUrl, signal));
+    const run = this.switchQueue.then(() => this.commitBaseURL(rawUrl, signal, seq));
     this.switchQueue = run.then(() => undefined, () => undefined);
     return await run;
   }
 
-  async commitBaseURL(rawUrl, signal) {
+  async commitBaseURL(rawUrl, signal, sequence) {
     const baseURL = normalizeServerUrl(rawUrl);
+    // Superseded before even probing: the newer switch owns the endpoint.
+    if (sequence !== undefined && sequence < this.switchSequence) throw switchSupersededError();
     // A turn or a worker fork still names a continuation on the current server: switching
     // now would leave its parent id stranded on an endpoint that is about to be closed.
     if (this.activeTurns > 0 || hasActiveContinuationPins()) {
       throw new Error('cannot switch Flare endpoint while a turn or worker is active');
     }
     const nextClient = this.createClient({ ...this.config, baseURL });
+    // A sequenced switch owns the probe abort controller, so the next `/servers` request
+    // can cancel this network wait instead of queueing behind it.
+    const probeAbort = sequence === undefined ? undefined : new AbortController();
+    if (probeAbort !== undefined) this.activeSwitchAbort = probeAbort;
+    const probeSignal = probeAbort === undefined ? signal : linkSwitchSignals(signal, probeAbort.signal);
     let capabilities;
     try {
-      capabilities = await nextClient.getCapabilities(signal);
+      capabilities = await nextClient.getCapabilities(probeSignal);
     } catch (error) {
-      try {
-        nextClient.close();
-      } catch {
-        /* closing a rejected candidate is best effort */
-      }
+      if (this.activeSwitchAbort === probeAbort) this.activeSwitchAbort = undefined;
+      closeCandidate(nextClient);
+      // An aborted probe of a superseded switch is not a failure: the newer switch's
+      // endpoint is the one the user asked for.
+      if (sequence !== undefined && sequence < this.switchSequence) throw switchSupersededError();
       throw error;
+    }
+    if (this.activeSwitchAbort === probeAbort) this.activeSwitchAbort = undefined;
+    // The probe awaited the network: a newer switch may have been requested meanwhile. Its
+    // endpoint is the one the user wants, so this candidate is closed instead of committed.
+    if (sequence !== undefined && sequence < this.switchSequence) {
+      closeCandidate(nextClient);
+      throw switchSupersededError();
     }
     // The probe awaited the network: a turn or a worker fork can have started meanwhile.
     // Re-check before committing, so its continuation is never stranded on the old server.
     if (this.activeTurns > 0 || hasActiveContinuationPins()) {
-      try {
-        nextClient.close();
-      } catch {
-        /* closing a rejected candidate is best effort */
-      }
+      closeCandidate(nextClient);
       throw new Error('cannot switch Flare endpoint while a turn or worker is active');
     }
     const previous = this.client;

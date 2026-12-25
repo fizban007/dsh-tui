@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { cancelBtwWith, renderBtwCard, type BtwItem } from '../src/profiles/btw.js'
+import {
+  btwCardMarkdown, cancelBtwWith, renderBtwCard, settleRejectedBtw, type BtwItem,
+} from '../src/profiles/btw.js'
+import { askDstBtw } from '../src/profiles/dst/state.js'
+import { askBtw } from '../src/profiles/flare/state.js'
+import type { Item } from '../src/core/session.js'
 import { cellWidth, plain, type RenderedLine } from '../src/ui/text.js'
 import { makeProfileHost, stateWith } from './support/fixtures.js'
 
@@ -163,5 +168,105 @@ describe('renderBtwCard width clamping (M5)', () => {
     expectRowWidths(rows, 10)
     // The settled body still reached the card: a clamped custom row carries its text.
     expect(rows.some(row => plain(row.spans).includes('xxxx'))).toBe(true)
+  })
+})
+
+/**
+ * A profile host whose `append` really lands the item in state, so a `/btw` request that
+ * appends its own card can be driven end to end.
+ */
+function btwHost(bridgeMethods: string[]): ReturnType<typeof makeProfileHost> {
+  const fake = makeProfileHost(stateWith([], { sessionId: 's1', bridgeMethods }))
+  fake.host.append = (item) => { fake.host.set({ items: [...fake.host.state.items, item as Item] }) }
+  return fake
+}
+
+describe('btw card rejection settlement (v0.5.2 L4)', () => {
+  const profiles = [
+    { name: 'dst', ask: askDstBtw, methods: ['dst/btw', 'dst/btw-cancel'], request: 'dst/btw', cancel: 'dst/btw-cancel' },
+    { name: 'flare', ask: askBtw, methods: ['flare/btw', 'flare/btw-cancel'], request: 'flare/btw', cancel: 'flare/btw-cancel' },
+  ]
+  for (const profile of profiles) {
+    it(`settles a cancelling ${profile.name} card when the request rejects, so a racing { cancelled: 0 } cannot revive it`, async () => {
+      const fake = btwHost([...profile.methods])
+      let rejectRequest: (error: Error) => void = () => {}
+      let answerCancel: (value: unknown) => void = () => {}
+      fake.host.request = (method: string) => {
+        if (method === profile.request) return new Promise((_resolve, reject) => { rejectRequest = reject })
+        return new Promise((resolve) => { answerCancel = resolve })
+      }
+
+      const pending = profile.ask(fake.host, 'why is it slow?')
+      expect(fake.snapshot().items[0]).toMatchObject({ status: 'running' })
+
+      // Esc: the card moves to `cancelling` while the cancel RPC is in flight.
+      const cancel = cancelBtwWith(fake.host, profile.cancel, MISSING_CAPABILITY)
+      expect(fake.snapshot().items[0]).toMatchObject({ status: 'cancelling' })
+
+      // The run ends first: its rejection is the card's real end, not a status to keep.
+      rejectRequest(new Error('btw cancelled'))
+      await pending
+      expect(fake.snapshot().items[0]).toMatchObject({ status: 'cancelled' })
+
+      // The cancel RPC then answers zero (nothing left to cancel). A card still in
+      // `cancelling` would be moved back to `running` here and stick there forever.
+      answerCancel({ cancelled: 0 })
+      await cancel
+      expect(fake.snapshot().items[0]).toMatchObject({ status: 'cancelled' })
+      // Nothing failed: the card's own rejection settled it before the cancel answered.
+      expect(fake.notices.filter(notice => notice.style === 'err')).toEqual([])
+    })
+  }
+
+  it('settles a cancelling card as error when the request rejects with a real failure', async () => {
+    const fake = btwHost(['dst/btw', 'dst/btw-cancel'])
+    let rejectRequest: (error: Error) => void = () => {}
+    let answerCancel: (value: unknown) => void = () => {}
+    fake.host.request = (method: string) => {
+      if (method === 'dst/btw') return new Promise((_resolve, reject) => { rejectRequest = reject })
+      return new Promise((resolve) => { answerCancel = resolve })
+    }
+    const pending = askDstBtw(fake.host, 'why is it slow?')
+    const cancel = cancelBtwWith(fake.host, 'dst/btw-cancel', MISSING_CAPABILITY)
+    expect(fake.snapshot().items[0]).toMatchObject({ status: 'cancelling' })
+    rejectRequest(new Error('bridge went away'))
+    await pending
+    expect(fake.snapshot().items[0]).toMatchObject({ status: 'error', output: 'btw failed: bridge went away' })
+    answerCancel({ cancelled: 0 })
+    await cancel
+    expect(fake.snapshot().items[0]).toMatchObject({ status: 'error' })
+  })
+
+  it('never revives a card that already settled', () => {
+    const done = btwItem({ status: 'done', output: 'answer' })
+    expect(settleRejectedBtw(done, 'btw cancelled', 10)).toBe(done)
+    const cancelled = btwItem({ status: 'cancelled' })
+    expect(settleRejectedBtw(cancelled, 'boom', 10)).toBe(cancelled)
+    const failed = btwItem({ status: 'error', output: 'btw failed: earlier' })
+    expect(settleRejectedBtw(failed, 'later', 10)).toBe(failed)
+    // A card still mid-cancel settles to the run's real outcome.
+    expect(settleRejectedBtw(btwItem({ status: 'cancelling' }), 'btw cancelled', 25))
+      .toMatchObject({ status: 'cancelled', durationMs: 25 })
+    expect(settleRejectedBtw(btwItem({ status: 'cancelling' }), 'boom', 25))
+      .toMatchObject({ status: 'error', output: 'btw failed: boom', durationMs: 25 })
+  })
+})
+
+describe('btw card Markdown export safety (v0.5.2 L5)', () => {
+  it('keeps an injected question on one escaped line', () => {
+    const markdown = btwCardMarkdown(btwItem({
+      question: 'why?\n\n## Heading\n```js\nrun()\n```',
+      status: 'done',
+      durationMs: 500,
+    }))
+    expect(markdown).toContain('**Question:** why? \\#\\# Heading \\`\\`\\`js run() \\`\\`\\`')
+    // No heading and no code fence opened by the question itself.
+    expect(markdown).not.toContain('\n## Heading')
+    expect(markdown.split('\n').some(line => line.trimStart().startsWith('```'))).toBe(false)
+  })
+
+  it('leaves an ordinary question as plain prose', () => {
+    const markdown = btwCardMarkdown(btwItem({ status: 'done', durationMs: 500 }))
+    expect(markdown).toContain('**Question:** where is the parser?')
   })
 })

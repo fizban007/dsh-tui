@@ -287,25 +287,42 @@ const TEXT_TOKEN_SEPARATOR = /([ \t\r\n\f\v]+)/
 const UNIQUE_QUERY_NAME_SCAN = /access_token|refresh_token|private_token|id_token|client_secret|access_key|api[_-]?key|x-amz-|x-goog-|password|secret|token|jwt|%[0-9A-Fa-f]{2}/i
 
 /**
- * Whether a whitespace-delimited token carries a path before its query/fragment: a URL
- * (`scheme://host/path?…`), a root- or dot-relative path (`/oauth/cb?code=…`, `./cb?key=…`),
- * a scheme-less host (`www.h.com/cb?code=…`, `host:8080/x?token=…`) or a Markdown link
- * destination (`[link](/cb?token=…)`).
+ * A token that carries a path in front of its query/fragment. Only an actual path shape
+ * counts — not any token that happens to contain a `/` somewhere:
  *
- * The prefix is the part before the first `?`, `#` or `;`: a token like `status?code=404` has
- * no `/` there, so its `code=` is not a query parameter.
+ * - a URL with a scheme (`scheme://host/path?…`, including inside prose punctuation such as
+ *   a wrapping backtick or `(https://…)`);
+ * - a root- or dot-relative path (`/oauth/cb?code=…`, `./cb?key=…`, `../cb?key=…`);
+ * - a scheme-less host path (`www.h.com/cb?code=…`, `host:8080/x?token=…`);
+ * - a Markdown link destination (`[link](/cb?token=…)`).
+ *
+ * The prefix tested is the part before the first `?`, `#` or `;`. Ordinary code that merely
+ * contains a slash — `x=a/b;code=5;y=2`, `return n/2?code=1:0` — is not a path: its prefix
+ * starts with neither `/`, `./`, `www.`, a host path nor a scheme, so a generic parameter
+ * name in it stays a word rather than a query parameter.
  */
+const IDENTIFIER_START = /^[A-Za-z0-9]/
+
+/** `host:port/`, `www.`, `./`, `../` or a root path. */
+const PATH_PREFIX = /^(?:[A-Za-z0-9._~-]+:\d{1,5}\/|www\.|\.\.?\/|\/)/i
+
+/** A Markdown link destination opener: `[label](`, whose destination is a path. */
+const MARKDOWN_LINK_PREFIX = /^\[[^\]\n]*\]\(/
+
 function isPathLikeToken(token: string): boolean {
   let cut = token.length
   for (const separator of ['?', '#', ';']) {
     const at = token.indexOf(separator)
     if (at >= 0 && at < cut) cut = at
   }
-  return token.slice(0, cut).includes('/')
+  const prefix = token.slice(0, cut)
+  if (prefix.includes('://')) return true
+  return PATH_PREFIX.test(prefix) || MARKDOWN_LINK_PREFIX.test(prefix)
 }
 
 function replaceSensitiveQueryParam(
   pathLike: boolean,
+  queryShaped: boolean,
   match: string,
   separator: string,
   name: string,
@@ -313,9 +330,19 @@ function replaceSensitiveQueryParam(
 ): string {
   const key = queryParamName(name)
   if (!SENSITIVE_QUERY_SET.has(key)) return match
-  // A generic name (`code`, `key`, `sig`, `auth`) is a query parameter only in a path-like
-  // token; elsewhere it is a word in code or a log line (`status?code=404`).
-  if (AMBIGUOUS_QUERY_NAMES.has(key) && !pathLike) return match
+  if (AMBIGUOUS_QUERY_NAMES.has(key)) {
+    // A generic name (`code`, `key`, `sig`, `auth`) is a query parameter only in a path-like
+    // token; elsewhere it is a word in code or a log line (`status?code=404`).
+    if (!pathLike) return match
+  } else if (!pathLike) {
+    // An unambiguous name outside a path (`cfg?jwt=…`, `host:8080?apikey=…`,
+    // `redirect_uri=/cb?access_token=…`, `x=1&%74oken=…`) is still a query parameter, but
+    // only behind a real query separator on a token that starts like a host or an
+    // identifier. A `;`-separated `name=value` in a non-path token is a statement
+    // (`let a;token=next()`, `a;password=input()`), and a token opening with code
+    // punctuation (`if (x?token=1 : 2)`) is an expression, not a query.
+    if (separator === ';' || !queryShaped) return match
+  }
   const trimmed = trimTrailingValuePunctuation(value)
   // A value made only of closing punctuation (`?token=)`) names no secret: leave it.
   if (trimmed.length === 0) return match
@@ -325,16 +352,21 @@ function replaceSensitiveQueryParam(
 /**
  * Replace the value of every sensitive query/fragment parameter with `[redacted]`.
  *
- * Two rules decide what is a query parameter:
+ * The rules that decide what is a query parameter:
  *
- * - **Unambiguous names** (`access_token`, `password`, `token`, `jwt`, `x-amz-*`, …) redact in
- *   any token, so a bare `redirect_uri=/cb?access_token=SECRET` or `Location: /login#token=…`
- *   is covered without a `scheme://` in sight.
- * - **Generic names** (`code`, `key`, `sig`, `auth`) redact only in a path-like token — one
- *   carrying a `/` before its `?`/`#`/`;` (see {@link isPathLikeToken}). That keeps ordinary
- *   code and log text byte-identical (`return a?code=1:2}`, `x=1;code=5;y=2`,
- *   `status?code=404`, `foo.c;sig=SIGSEGV`, `ts=4;key=val`, `a&key=b`, `cfg?auth=none`), which
- *   a whole-text scan used to mangle inside `/export` transcripts.
+ * - **Path-like tokens** (`scheme://…`, `/…`, `./…`, `../…`, `www.…`, `host:8080/…`,
+ *   `[label](…)`, see {@link isPathLikeToken}) may carry any sensitive name behind any query
+ *   separator — `?`, `&`, `#` or `;`.
+ * - **Generic names** (`code`, `key`, `sig`, `auth`) outside a path-like token are words in
+ *   code or a log line, not query parameters (`return a?code=1:2}`, `x=1;code=5;y=2`,
+ *   `x=a/b;code=5;y=2`, `return n/2?code=1:0`, `status?code=404`, `foo.c;sig=SIGSEGV`,
+ *   `ts=4;key=val`, `a&key=b`, `cfg?auth=none`).
+ * - **Unambiguous names** (`access_token`, `password`, `token`, `jwt`, `x-amz-*`, …) outside
+ *   a path-like token redact behind a real query separator (`?`, `&`, `#`) on a token that
+ *   starts like a host or an identifier — `redirect_uri=/cb?access_token=SECRET`,
+ *   `cfg?jwt=SECRET`, `host:8080?apikey=…`, `x=1&%74oken=…` — but never behind `;`
+ *   (`let a;token=next()`, `a;password=input()`) and never on a token opening with code
+ *   punctuation (`if (x?token=1 : 2)`).
  *
  * Linear: the text is cut on whitespace once and each token is visited once; a token without
  * `=` — or, when the text has no `/`, one the pre-scan finds no unambiguous name (or percent
@@ -352,10 +384,12 @@ function redactSensitiveQueryParams(text: string): string {
       const pathLike = isPathLikeToken(token)
       // A non-path token can only carry an unambiguous name: skip the query regex otherwise.
       if (!pathLike && !UNIQUE_QUERY_NAME_SCAN.test(token)) return token
+      // A non-path token must start like a host or an identifier to be a query at all.
+      const queryShaped = IDENTIFIER_START.test(token)
       return token.replace(
         SENSITIVE_QUERY_PARAM,
         (match: string, separator: string, name: string, value: string) => (
-          replaceSensitiveQueryParam(pathLike, match, separator, name, value)
+          replaceSensitiveQueryParam(pathLike, queryShaped, match, separator, name, value)
         ),
       )
     })

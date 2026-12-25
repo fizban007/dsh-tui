@@ -84,14 +84,41 @@ function parseApprovalJson(text: string): unknown {
  * the prose) is what keeps a `cwd` containing ` (cwd /etc) ` or a newline intact, and what
  * makes `truncated` an explicit flag instead of a text a command could imitate. A reason with
  * neither is a legacy payload, whose `command: … (cwd …)` text is parsed below.
+ *
+ * `malformed` says a marker was present yet no usable action could be read from it (and the
+ * host forwarded none): the payload is a structured one that failed to parse, which is not
+ * the same thing as a legacy reason and must not be previewed as one.
  */
-function readFlareAction(reason: string, forwarded: unknown): { action?: FlareApprovalAction; human: string } {
+function readFlareAction(
+  reason: string,
+  forwarded: unknown,
+): { action?: FlareApprovalAction; human: string; malformed: boolean } {
   const marker = `\n${FLARE_APPROVAL_ACTION_MARKER}`
   const at = reason.lastIndexOf(marker)
   const embedded = at < 0 ? undefined : sanitizeFlareAction(parseApprovalJson(reason.slice(at + marker.length)))
   const action = sanitizeFlareAction(forwarded) ?? embedded
   const human = at < 0 ? reason : reason.slice(0, at)
-  return { ...(action === undefined ? {} : { action }), human }
+  return {
+    ...(action === undefined ? {} : { action }),
+    human,
+    malformed: at >= 0 && action === undefined,
+  }
+}
+
+/** The fail-closed row for a structured approval payload that could not be parsed. */
+const UNREADABLE_ACTION_NOTICE = '⚠ approval action payload unreadable — the structured action failed to parse; reject if unsure'
+
+/**
+ * Preview rows for a structured payload that failed to parse: one explicit warning row, and
+ * nothing rebuilt from the prose.
+ *
+ * Fail closed: the legacy `command: … (cwd …)` preview is clipped to 180 characters, so
+ * falling back to it for a corrupt structured payload could hide the tail of the command
+ * being approved. The row is payload (not a canonical warning mark) so the modal keeps this
+ * wording instead of replacing it with a generic warning.
+ */
+function unreadableApprovalRows(): Span[][] {
+  return [[{ text: UNREADABLE_ACTION_NOTICE, color: 'warn', bold: true }]]
 }
 
 /** One `cwd` label as a single preview row: control characters become visible glyphs. */
@@ -234,7 +261,9 @@ function legacyApprovalRows(toolName: string, detail: string): Span[][] | undefi
  * (`command`/`cwd` or `fileOp`/`path`, plus `truncated`), and also attaches the same object as
  * the request's `action` field. The preview is built from those fields — never by parsing a
  * `(cwd …)` suffix out of the prose — with the legacy text form as the fallback for a reason
- * written before they existed. The ` · ` separator is searched for at a point where what
+ * written before they existed. A reason that carries the marker but whose structured payload
+ * cannot be read fails closed: one explicit `payload unreadable` warning row, never the
+ * clipped legacy preview. The ` · ` separator is searched for at a point where what
  * follows looks like an action, so a ` · ` inside the verdict never splits in the wrong place;
  * anything that does not match leaves the reason as the subtitle alone.
  *
@@ -252,7 +281,7 @@ function flareApprovalPreview(
   forwardedAction?: unknown,
 ): { subtitle?: string; preview?: Span[][] } {
   if (typeof reason !== 'string' || reason.length === 0) return {}
-  const { action, human } = readFlareAction(reason, forwardedAction)
+  const { action, human, malformed } = readFlareAction(reason, forwardedAction)
   const separator = ' · '
   let at = -1
   for (let index = human.indexOf(separator); index >= 0; index = human.indexOf(separator, index + 1)) {
@@ -265,9 +294,11 @@ function flareApprovalPreview(
   // Strip the separator's own padding only: the action payload keeps every byte after it.
   const detail = human.slice(at + separator.length).replace(/^[ \t]+/, '')
   if (verdict.length === 0 || detail.length === 0) return {}
-  const preview = action === undefined
-    ? legacyApprovalRows(toolName, detail)
-    : structuredApprovalRows(toolName, action)
+  // A structured payload that failed to parse fails closed; only a reason with no marker at
+  // all takes the legacy text path.
+  const preview = action !== undefined
+    ? structuredApprovalRows(toolName, action)
+    : malformed ? unreadableApprovalRows() : legacyApprovalRows(toolName, detail)
   return preview === undefined ? {} : { subtitle: verdict, preview }
 }
 

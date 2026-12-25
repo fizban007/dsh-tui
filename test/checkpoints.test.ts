@@ -834,6 +834,42 @@ describe('restoring a checkpoint tree', () => {
     expect(restored.removed).toBe(1)
   })
 
+  it('never reads a `:`-leading filename as git pathspec magic (L2)', async () => {
+    // `git check-ignore` reads a pathspec that starts with `:` as magic: `:!x/AGENTS.md` is
+    // an *exclude* pathspec (fatal for this command) and `:/y` means "y from the repository
+    // root". Either way a real file of that name got an error or a wrong "not ignored"
+    // verdict, so the restore deleted a file the target turn had ignored. Prefixing `./`
+    // makes each path an ordinary pathspec again.
+    for (const rel of [':!x/AGENTS.md', ':/y']) {
+      const repo = gitRepo()
+      const [colonDir] = rel.split('/')
+      mkdirSync(join(repo, colonDir as string), { recursive: true })
+      writeFileSync(join(repo, '.gitignore'), `${rel}\n`, 'utf8')
+      git(repo, 'add', '.gitignore')
+      git(repo, 'commit', '-qm', `ignore ${rel}`)
+      // Turn 1: the colon-named file is ignored, so the snapshot has no entry for it.
+      writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+      writeFileSync(join(repo, rel), 'TOP SECRET\n', 'utf8')
+      const turn1 = await gitTreeSnapshot(repo)
+      expect(await gitTreePaths(repo, turn1 as string), rel).not.toContain(rel)
+
+      // Turn 2: the agent stops ignoring it and creates a plain file too.
+      writeFileSync(join(repo, '.gitignore'), 'other/\n', 'utf8')
+      writeFileSync(join(repo, 'plain.txt'), 'created in turn 2\n', 'utf8')
+      const turn2 = await gitTreeSnapshot(repo)
+      expect(await gitTreePaths(repo, turn2 as string), rel).toContain(rel)
+
+      const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+      // `check-ignore` answered (no pathspec-magic failure on the way).
+      expect(restored.ok, rel).toBe(true)
+      expect(restored.error, rel).toBeUndefined()
+      // Ignored at the target turn, so it survives the restore; the never-ignored file goes.
+      expect(readFileSync(join(repo, rel), 'utf8'), rel).toBe('TOP SECRET\n')
+      expect(existsSync(join(repo, 'plain.txt')), rel).toBe(false)
+      expect(restored.removed, rel).toBe(1)
+    }
+  })
+
   it('reports a non-git directory and an unknown tree instead of throwing', async () => {
     const dir = tempDir('dsh-tui-restore-nogit-')
     const unknown = 'a'.repeat(40)

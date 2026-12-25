@@ -1599,7 +1599,12 @@ export function App({
             void openPermissionPicker()
             return
           }
-          void controller.submit(trimmed, false)
+          // dsh resolves its builtin command tokens by their canonical lowercase name, so
+          // the canonical slash is what reaches the backend: a mixed-case `/Permission …`
+          // or a CJK `/权限 …` executes as the command it names instead of leaking through
+          // as a hidden user prompt.
+          const submission = `/${canonical.slice(1)}${parsed.args.length > 0 ? ` ${parsed.args}` : ''}`
+          void controller.submit(submission, false)
           return
         }
       }

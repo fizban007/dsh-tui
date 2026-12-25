@@ -2670,7 +2670,15 @@ async function checkIgnoredRun(root: string, relPaths: readonly string[], exclud
   const args = excludesFile === undefined
     ? ['check-ignore', '--no-index', '-z', '--stdin']
     : ['-c', `core.excludesFile=${excludesFile}`, 'check-ignore', '--no-index', '-z', '--stdin']
-  const run = await gitWithInput(args, root, env, `${relPaths.join('\0')}\0`)
+  // A path git is handed as a pathspec that STARTS with `:` is pathspec magic, not a
+  // filename: `:!x/AGENTS.md` reads as an exclude pathspec (fatal here — `check-ignore`
+  // does not support that magic) and `:/y` as "y from the repository root", so the answer
+  // would be an error or a wrong ignore verdict for a real file of that name. Prefixing
+  // every path with `./` makes it a plain pathspec again; git echoes the paths back
+  // verbatim, so each one maps back to the repository-relative path it came from.
+  const requested: Array<{ sent: string; rel: string }> = relPaths.map(rel => ({ sent: `./${rel}`, rel }))
+  const bySpec = new Map(requested.map(entry => [entry.sent, entry.rel]))
+  const run = await gitWithInput(args, root, env, `${requested.map(entry => entry.sent).join('\0')}\0`)
   // `check-ignore` exits 1 when nothing matched — that is an answer, not a failure.
   if (run.code !== 0 && run.code !== 1) {
     return {
@@ -2680,7 +2688,12 @@ async function checkIgnoredRun(root: string, relPaths: readonly string[], exclud
     }
   }
   const ignored = new Set<string>()
-  for (const entry of run.stdout.split('\0')) if (entry.length > 0) ignored.add(entry)
+  for (const entry of run.stdout.split('\0')) {
+    if (entry.length === 0) continue
+    // The verbatim echo maps back to the path that went in; a normalising git (or an entry
+    // echoed without the `./`) still resolves by stripping the prefix it did add.
+    ignored.add(bySpec.get(entry) ?? (entry.startsWith('./') ? entry.slice('./'.length) : entry))
+  }
   return { ok: true, ignored }
 }
 

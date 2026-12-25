@@ -1363,6 +1363,64 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     expect(mismatched?.preview).toBeUndefined()
   })
 
+  it('fails closed on a structured action payload that cannot be parsed (L16)', () => {
+    const marker = '⚑flare-action:v1 '
+    const unreadable = '⚠ approval action payload unreadable — the structured action failed to parse; reject if unsure'
+    // A structured payload that is present but unreadable — truncated JSON, a non-object
+    // value, or an object naming no known action kind. None of them may fall back to the
+    // legacy 180-character preview: a clipped command line could hide what is being approved.
+    const human = 'low score · command: make install (cwd /repo)'
+    for (const broken of ['{"kind":"shell_command","command":"make in', 'null', '[]', '{"kind":"bogus"}', '{}', '']) {
+      const reason = `${human}\n${marker}${broken}`
+      const view = flareProfile.approval?.customizeApproval?.(
+        { ...base, toolName: 'flare_shell', reason },
+        stateWith(),
+      )
+      expect(view?.subtitle, broken).toBe('low score')
+      expect(view?.preview, broken).toEqual([[{ text: unreadable, color: 'warn', bold: true }]])
+      // No legacy row is rebuilt from the prose: no `$ ` prompt and no `cwd` row.
+      const texts = (view?.preview ?? []).map(row => plain(row))
+      expect(texts.some(text => text.startsWith('$ ')), broken).toBe(false)
+      expect(texts.some(text => text.startsWith('cwd ')), broken).toBe(false)
+      // Normalisation keeps the producer's wording (it is payload, not a canonicalised
+      // warning mark) and the painted modal shows it in the preview.
+      const normalized = normalizeApprovalPreview(view?.preview)
+      expect((normalized ?? []).map(row => plain(row)), broken).toEqual([unreadable])
+      const picker = approvalPicker(normalized ?? [], view?.subtitle)
+      const painted = rowTexts(pickerLines(picker, PALETTE, 80, 20, PREVIEW_MAX_ROWS, { maxLines: 20 }).lines)
+      expect(painted.some(row => row.includes('unreadable')), broken).toBe(true)
+    }
+    // A file approval with a broken marker fails closed the same way.
+    const file = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_file_op', reason: `low score · write: src/a.ts\n${marker}{oops` },
+      stateWith(),
+    )
+    expect(file?.preview).toEqual([[{ text: unreadable, color: 'warn', bold: true }]])
+    // The request's own structured action still wins when the host forwarded one, however
+    // broken the reason's JSON line is.
+    const forwarded = flareProfile.approval?.customizeApproval?.(
+      {
+        ...base, toolName: 'flare_shell',
+        reason: `${human}\n${marker}{broken`,
+        action: { kind: 'shell_command', command: 'make install', cwd: '/repo', truncated: false },
+      },
+      stateWith(),
+    )
+    expect(forwarded?.preview).toEqual([
+      [{ text: 'cwd /repo', dim: true }],
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'make install', color: 'code' }],
+    ])
+    // A legacy reason with no marker at all keeps taking the legacy text path.
+    const legacy = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_shell', reason: human },
+      stateWith(),
+    )
+    expect(legacy?.preview).toEqual([
+      [{ text: 'cwd /repo', dim: true }],
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'make install', color: 'code' }],
+    ])
+  })
+
   it('does not split on a separator that belongs to the verdict', () => {
     // A ` · ` in the verdict text is only a separator when what follows looks like an action.
     const view = flareProfile.approval?.customizeApproval?.(

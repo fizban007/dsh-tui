@@ -389,6 +389,54 @@ describe('diagnostic redaction', () => {
       .toBe('foo?%74oken=[redacted] status?code=404')
   })
 
+  it('narrows path-like tokens and ;-separated names so code is never over-redacted (v0.5.2 L7)', () => {
+    // A token that merely contains a `/` is not a path-like query token, and outside a real
+    // path an unambiguous secret name needs a `?`/`&`/`#` separator on a host- or
+    // identifier-shaped token — never a `;` statement separator and never a token opening with
+    // code punctuation.
+    for (const code of [
+      'x=a/b;code=5;y=2',
+      'return n/2?code=1:0',
+      'if (x?token=1 : 2)',
+      'let a;token=next()',
+      'a;password=input()',
+    ]) {
+      expect(redactUrlCredentials(code), code).toBe(code)
+      expect(redactSecrets(code, []), code).toBe(code)
+    }
+
+    // Real query tokens of every shape still redact: scheme URLs (including `;`-separated
+    // params), relative paths, host:port paths, Markdown links, bare host queries and
+    // percent-encoded names.
+    const forms: Array<[string, string]> = [
+      ['https://h/x?token=SECRET', 'https://h/x?token=[redacted]'],
+      ['https://h/x;token=SECRET', 'https://h/x;token=[redacted]'],
+      ['GET /oauth/cb?code=SECRET HTTP/1.1', 'GET /oauth/cb?code=[redacted] HTTP/1.1'],
+      ['./cb?key=SECRET', './cb?key=[redacted]'],
+      ['../cb?key=SECRET', '../cb?key=[redacted]'],
+      ['www.h.com/cb?code=SECRET', 'www.h.com/cb?code=[redacted]'],
+      ['host:8080/x?token=SECRET', 'host:8080/x?token=[redacted]'],
+      ['host:8080?apikey=SECRET', 'host:8080?apikey=[redacted]'],
+      ['[link](/cb?code=SECRET)', '[link](/cb?code=[redacted])'],
+      ['redirect_uri=/cb?access_token=SECRET', 'redirect_uri=/cb?access_token=[redacted]'],
+      ['cfg?jwt=SECRET', 'cfg?jwt=[redacted]'],
+      ['x=1&%74oken=SECRET', 'x=1&%74oken=[redacted]'],
+      ['/cb?%61ccess_token=SECRET', '/cb?%61ccess_token=[redacted]'],
+    ]
+    for (const [form, expected] of forms) {
+      expect(redactUrlCredentials(form), form).toBe(expected)
+      expect(redactSecrets(form, []), form).toBe(expected)
+      // Redacting twice is a no-op.
+      expect(redactUrlCredentials(expected), form).toBe(expected)
+    }
+
+    // A real query beside code on the same line is handled independently.
+    expect(redactUrlCredentials('x=a/b;code=5 then /cb?code=SECRET'))
+      .toBe('x=a/b;code=5 then /cb?code=[redacted]')
+    expect(redactUrlCredentials('let a;token=next() https://h/x?token=SECRET'))
+      .toBe('let a;token=next() https://h/x?token=[redacted]')
+  })
+
   it('keeps the path-scoped query scan linear on 200k characters (v0.4.5 L12)', () => {
     const relative = 'GET /oauth/cb?code=SECRET host:8080/x?token=SECRET '.repeat(4_000)
     const slashRun = `${'/'.repeat(200_000)}`

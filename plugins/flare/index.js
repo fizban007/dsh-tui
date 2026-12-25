@@ -120,9 +120,14 @@ export function apply(ctx, config) {
      * Switch the live Flare endpoint: `adapter.setBaseURL` probes the candidate first
      * and only commits when it answers, so a failed switch leaves the old server live.
      * Resolves `{ url, capabilities }` for the new endpoint.
+     *
+     * `sequence` is the caller's monotonic `/servers` switch number: an older probe is
+     * aborted and never commits once a newer sequence has been requested.
      */
-    async setEndpoint(url, signal) {
-      return await adapter.setBaseURL(url, signal);
+    async setEndpoint(url, signal, sequence) {
+      return sequence === undefined
+        ? await adapter.setBaseURL(url, signal)
+        : await adapter.setBaseURL(url, signal, sequence);
     },
   });
   // flare-code fans workers out to the server's `max_concurrency`; the host agent

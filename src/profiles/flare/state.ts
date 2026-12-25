@@ -8,7 +8,7 @@
  * progress or `/btw` logic of its own.
  */
 import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../core/session.js'
-import { cancelBtwWith } from '../btw.js'
+import { cancelBtwWith, settleRejectedBtw } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 import { flareWorkerResult } from './tools.js'
 
@@ -266,13 +266,13 @@ export async function askBtw(host: ProfileNotificationHost, question: string): P
     if (host.state.sessionId !== sessionId) return
     const message = error instanceof Error ? error.message : String(error)
     const durationMs = Math.max(0, Date.now() - startedAt)
-    // `btw cancelled` is the expected rejection of a cancel that is still being
-    // acknowledged — the card stays `cancelling` and `cancelBtw` finishes it.
+    // The rejection is the run's real end: `btw cancelled` settles the card as `cancelled`
+    // and any other failure as `error`, even while a cancel is in flight (`cancelling`). A
+    // card left cancelling would be moved back to `running` by the cancel RPC's
+    // `{ cancelled: 0 }`, and stay running with no request behind it.
     host.set({
       items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? (item.status === 'cancelled' || item.status === 'cancelling'
-            ? item
-            : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
+        ? settleRejectedBtw(item, message, durationMs)
         : item),
     })
   }

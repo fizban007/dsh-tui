@@ -266,10 +266,157 @@ function persistSelection(url: string, name: string | undefined, modelId: string
   }
 }
 
+/** A `/servers` switch the bridge committed, as the TUI needs it to paint the new endpoint. */
+interface CommittedSwitch {
+  url: string
+  name?: string
+  modelId: string
+  servedNames: string[]
+  /**
+   * Whether the reply carried a `maxModelLen` field at all. A reported `0` (or an
+   * unparseable value) means "no window reported" and clears a stale context window; an
+   * absent field leaves the window alone.
+   */
+  windowReported?: boolean
+  maxModelLen?: number
+}
+
+/**
+ * Per-host `/servers` reconciliation state: whether the newest switch attempt failed, and the
+ * last endpoint the bridge committed without the TUI painting it (a switch superseded before
+ * its answer arrived).
+ *
+ * When the newest switch fails, the bridge may already be on that committed endpoint — the
+ * live `flare/set-endpoint` probe of the older switch can commit just before the newer one
+ * starts. Painting it is what keeps the UI (route model, context window, `lastServer`) and
+ * the live endpoint from disagreeing.
+ */
+interface SwitchReconcileState {
+  /** True once the newest switch attempt failed, so nothing else will paint its result. */
+  newestFailed: boolean
+  /** The last committed-not-painted switch, if any. */
+  unpainted?: CommittedSwitch
+}
+
+const switchReconcileByHost = new WeakMap<object, SwitchReconcileState>()
+
+/** The reconciliation state for this host (each host and each test's host is its own). */
+function reconcileStateFor(host: ProfileNotificationHost): SwitchReconcileState {
+  const existing = switchReconcileByHost.get(host)
+  if (existing !== undefined) return existing
+  const created: SwitchReconcileState = { newestFailed: false }
+  switchReconcileByHost.set(host, created)
+  return created
+}
+
+/** Read what the bridge committed out of a `flare/set-endpoint` reply. */
+function readCommittedSwitch(
+  result: { url?: unknown; modelId?: unknown; servedNames?: unknown; maxModelLen?: unknown } | undefined,
+  requestedUrl: string,
+  name: string | undefined,
+): CommittedSwitch {
+  const url = typeof result?.url === 'string' && result.url.length > 0 ? result.url : requestedUrl
+  const modelId = typeof result?.modelId === 'string' ? result.modelId : ''
+  const servedNames = Array.isArray(result?.servedNames)
+    ? result.servedNames.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+    : []
+  const windowReported = result !== null && typeof result === 'object' && 'maxModelLen' in result
+  const rawWindow = result?.maxModelLen
+  const maxModelLen = typeof rawWindow === 'number' && Number.isFinite(rawWindow) && rawWindow > 0
+    ? Math.trunc(rawWindow)
+    : undefined
+  return {
+    url,
+    ...(name === undefined ? {} : { name }),
+    modelId,
+    servedNames,
+    ...(windowReported ? { windowReported: true } : {}),
+    ...(maxModelLen === undefined ? {} : { maxModelLen }),
+  }
+}
+
+/**
+ * Paint a committed `/servers` switch: the context window (Flare routes only — a session on
+ * another provider keeps the window that provider reported), the route's model once
+ * `session/set-config` accepts it (kept as-is when the session refuses), `lastServer`, and
+ * the switch flash/notice.
+ *
+ * `stillLive` is supplied by the live-switch path and re-checked after `session/set-config`,
+ * so a session that moved during the RPC is never painted over. Returns false when the guard
+ * fired.
+ */
+async function paintCommittedSwitch(
+  controller: ProfileController,
+  committed: CommittedSwitch,
+  stillLive?: () => boolean,
+): Promise<boolean> {
+  const host = controller.profileHost
+  const currentRoute = host.state.route
+  const flareRoute = currentRoute.provider === 'flare'
+  if (flareRoute && committed.windowReported === true) {
+    // A reported `0` means the server named no window: the stale one is cleared.
+    host.set({ contextWindow: committed.maxModelLen })
+  }
+  const { modelId, servedNames } = committed
+  const shouldSwitchModel = modelId.length > 0
+    && flareRoute
+    && currentRoute.model !== modelId
+    && (servedNames.length === 0 || !servedNames.includes(currentRoute.model))
+  if (shouldSwitchModel) {
+    if (host.state.bridgeMethods.includes('session/set-config')) {
+      let switched = false
+      try {
+        await host.request('session/set-config', {
+          sessionId: host.state.sessionId,
+          provider: currentRoute.provider,
+          model: modelId,
+        })
+        switched = true
+      } catch {
+        /* the endpoint switched but the session could not take the new model: keep the
+           route the user was on rather than claiming a model the session never selected */
+      }
+      if (stillLive !== undefined && !stillLive()) return false
+      // The route model is painted only once the session accepted it.
+      if (switched) host.set({ route: { ...host.state.route, model: modelId } })
+    } else {
+      // No `session/set-config` on this bridge: the endpoint switch is the only signal, so
+      // the route follows the server's model directly.
+      host.set({ route: { ...host.state.route, model: modelId } })
+    }
+  }
+  const saved = persistSelection(committed.url, committed.name, modelId)
+  const label = committed.name ?? committed.url
+  const modelSuffix = modelId.length > 0 ? ` · ${modelId}` : ''
+  controller.flash?.(`Switched Flare server to ${label}${modelSuffix}`, 4)
+  host.addNotice(`Flare server: ${label}${modelSuffix}`, 'dim')
+  if (saved?.ok !== true) {
+    host.addNotice(`preferences not saved: ${saved?.error ?? 'unknown error'}`, 'warn')
+  }
+  return true
+}
+
+/**
+ * Paint the endpoint the bridge committed while a newer switch was in flight, if any: the
+ * UI catches up with the live endpoint so the route model, context window and `lastServer`
+ * never describe a server the bridge has left.
+ */
+async function resyncCommittedSwitch(controller: ProfileController, reconcile: SwitchReconcileState): Promise<void> {
+  const committed = reconcile.unpainted
+  if (committed === undefined) return
+  reconcile.unpainted = undefined
+  await paintCommittedSwitch(controller, committed)
+}
+
 /**
  * Switch the live Flare endpoint and remember it. The bridge probes the candidate
  * first, so a failed switch leaves the current server live and the saved list — and
  * `lastServer` — untouched.
+ *
+ * The switch generation travels with the request, so the bridge aborts a probe a newer
+ * switch superseded and never commits it. If the newest switch fails while an older one
+ * already committed (the bridge is on that endpoint), the UI re-syncs to it rather than
+ * keeping a route that describes the server the bridge left.
  */
 export async function switchFlareEndpoint(controller: ProfileController, url: string, name?: string): Promise<boolean> {
   const host = controller.profileHost
@@ -282,6 +429,9 @@ export async function switchFlareEndpoint(controller: ProfileController, url: st
   const cleanName = typeof name === 'string' && sanitizeDisplay(name).length > 0 ? sanitizeDisplay(name) : undefined
   const generation = nextSwitchGeneration(host)
   const startSessionId = host.state.sessionId
+  const reconcile = reconcileStateFor(host)
+  // A newer switch is now in flight: its own outcome paints the UI (or re-syncs it).
+  reconcile.newestFailed = false
   /**
    * Whether this switch is still the one the TUI is waiting for: the newest generation (no
    * later switch superseded it while the probe was in flight), no session switch in progress,
@@ -292,68 +442,34 @@ export async function switchFlareEndpoint(controller: ProfileController, url: st
     && !host.state.switching
     && host.state.sessionId === startSessionId
   try {
-    const result = await host.request('flare/set-endpoint', { url }) as {
+    const result = await host.request('flare/set-endpoint', { url, sequence: generation }) as {
       url?: unknown
       modelId?: unknown
       servedNames?: unknown
       maxModelLen?: unknown
     }
+    const committed = readCommittedSwitch(result, url, cleanName)
     // A newer switch was requested while this probe ran, or the session moved on: this
-    // answer is stale, so it paints nothing — the live switch owns the TUI state.
-    if (!stillLive()) return false
-    const activeUrl = typeof result?.url === 'string' && result.url.length > 0 ? result.url : url
-    const modelId = typeof result?.modelId === 'string' ? result.modelId : ''
-    const servedNames = Array.isArray(result?.servedNames)
-      ? result.servedNames.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
-      : []
-    const currentRoute = host.state.route
-    // The context window belongs to the Flare route: a session on another provider keeps the
-    // window that provider reported, however the Flare endpoint switch went.
-    const flareRoute = currentRoute.provider === 'flare'
-    if (flareRoute && result !== null && typeof result === 'object' && 'maxModelLen' in result) {
-      const windowSize = typeof result.maxModelLen === 'number' && Number.isFinite(result.maxModelLen) && result.maxModelLen > 0
-        ? Math.trunc(result.maxModelLen)
-        : undefined
-      host.set({ contextWindow: windowSize })
+    // answer is stale, so it paints nothing — the live switch owns the TUI state. The bridge
+    // may still have committed this endpoint, so it is remembered: if the newest switch
+    // fails, the UI re-syncs to the endpoint the bridge actually kept.
+    if (!stillLive()) {
+      reconcile.unpainted = committed
+      if (reconcile.newestFailed) await resyncCommittedSwitch(controller, reconcile)
+      return false
     }
-    const shouldSwitchModel = modelId.length > 0
-      && flareRoute
-      && currentRoute.model !== modelId
-      && (servedNames.length === 0 || !servedNames.includes(currentRoute.model))
-    if (shouldSwitchModel) {
-      if (host.state.bridgeMethods.includes('session/set-config')) {
-        let switched = false
-        try {
-          await host.request('session/set-config', {
-            sessionId: startSessionId,
-            provider: currentRoute.provider,
-            model: modelId,
-          })
-          switched = true
-        } catch {
-          /* the endpoint switched but the session could not take the new model: keep the
-             route the user was on rather than claiming a model the session never selected */
-        }
-        if (!stillLive()) return false
-        // The route model is painted only once the session accepted it.
-        if (switched) host.set({ route: { ...currentRoute, model: modelId } })
-      } else {
-        // No `session/set-config` on this bridge: the endpoint switch is the only signal, so
-        // the route follows the server's model directly.
-        host.set({ route: { ...currentRoute, model: modelId } })
-      }
-    }
-    const saved = persistSelection(activeUrl, cleanName, modelId)
-    const label = cleanName ?? activeUrl
-    const modelSuffix = modelId.length > 0 ? ` · ${modelId}` : ''
-    controller.flash?.(`Switched Flare server to ${label}${modelSuffix}`, 4)
-    host.addNotice(`Flare server: ${label}${modelSuffix}`, 'dim')
-    if (saved?.ok !== true) {
-      host.addNotice(`preferences not saved: ${saved?.error ?? 'unknown error'}`, 'warn')
-    }
-    return true
+    reconcile.unpainted = undefined
+    return await paintCommittedSwitch(controller, committed, stillLive)
   } catch (error) {
+    // A superseded probe (aborted by a newer switch) is not a failure: the newer switch owns
+    // the UI and paints, or re-syncs, whatever it commits. Reporting it would name an
+    // endpoint the user has already moved past as broken.
+    if (!stillLive()) return false
+    reconcile.newestFailed = true
     host.addNotice(`server switch failed: ${errorMessage(error)}`, 'err')
+    // The bridge may already be on an endpoint an older switch committed: paint it so the UI
+    // never routes, or reports a context window, for a server the bridge has left.
+    await resyncCommittedSwitch(controller, reconcile)
     return false
   }
 }

@@ -12,7 +12,7 @@
  * did.
  */
 import type { Item } from '../../core/session.js'
-import { cancelBtwWith } from '../btw.js'
+import { cancelBtwWith, settleRejectedBtw } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 
 /** The status values `dsh-tool-todo` writes for one checklist entry. */
@@ -425,11 +425,12 @@ export async function askDstBtw(host: ProfileNotificationHost, question: string)
     if (host.state.sessionId !== sessionId) return
     const message = error instanceof Error ? error.message : String(error)
     const durationMs = Math.max(0, Date.now() - startedAt)
+    // The rejection is the run's real end, so it settles the card even while a cancel is
+    // in flight (`cancelling`): a card left cancelling would be moved back to `running` by
+    // the cancel RPC's `{ cancelled: 0 }`, and stay running with no request behind it.
     host.set({
       items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? (item.status === 'cancelled' || item.status === 'cancelling'
-            ? item
-            : { ...item, status: 'error', output: `btw failed: ${message}`, durationMs })
+        ? settleRejectedBtw(item, message, durationMs)
         : item),
     })
   }

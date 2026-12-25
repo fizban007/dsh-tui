@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -85,21 +86,75 @@ function isManifest(file: string): boolean {
   return base === 'package.json' || /^cordis[^/]*\.ya?ml$/i.test(base)
 }
 
-function scannedFiles(): string[] {
+/**
+ * Directories the tree walk skips. A checkout exported without `.git` (a GitHub "Download
+ * ZIP" or `git archive`) carries no ignore rules, so the walk has to know on its own which
+ * directories hold installed dependencies, build output or git internals rather than
+ * repository prose.
+ */
+const WALK_SKIP_DIRS: ReadonlySet<string> = new Set(['node_modules', 'dist', 'release', '.git'])
+
+/** Whether `root` is inside a git work tree (`git ls-files` can answer for it). */
+function insideWorkTree(root: string): boolean {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out.trim() === 'true'
+  } catch {
+    // Not a repository, or no `git` on the box: the walk below is the answer either way.
+    return false
+  }
+}
+
+/**
+ * The tracked files of `root`, or `undefined` when the tree has no git index to ask
+ * (a ZIP export or `git archive` checkout has none).
+ */
+function trackedFiles(root: string): string[] | undefined {
+  if (!insideWorkTree(root)) return undefined
   const listing = execFileSync('git', ['ls-files', '-z'], {
-    cwd: REPO_ROOT,
+    cwd: root,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
   })
-  return listing
-    .split('\0')
-    .filter(name => name.length > 0)
+  return listing.split('\0').filter(name => name.length > 0)
+}
+
+/** Every file under `root`, as forward-slash relative paths, skipping {@link WALK_SKIP_DIRS}. */
+function walkFiles(root: string, relDir = ''): string[] {
+  const dir = relDir.length === 0 ? root : join(root, relDir)
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`
+    // A directory is descended into unless it is build/dependency/git output; a symlink is
+    // neither (`isDirectory` is false for a link) and is skipped so a loop cannot recurse.
+    if (entry.isDirectory()) {
+      if (WALK_SKIP_DIRS.has(entry.name)) continue
+      out.push(...walkFiles(root, rel))
+      continue
+    }
+    if (entry.isFile()) out.push(rel)
+  }
+  return out
+}
+
+/** Every file of `root` the hygiene rules apply to, from git when available and a walk otherwise. */
+function listScannedFiles(root: string): string[] {
+  return (trackedFiles(root) ?? walkFiles(root))
     .filter(name => !EXCLUDED_PREFIXES.some(prefix => name.startsWith(prefix)))
     .filter(name => !SANCTIONED_FIXTURES.has(name))
     .filter(name => !isBinary(name))
     // An entry deleted in the working tree but not yet removed from the index has no
     // content to check: git reports it until the removal is staged.
-    .filter(name => existsSync(join(REPO_ROOT, name)))
+    .filter(name => existsSync(join(root, name)))
+    .sort()
+}
+
+function scannedFiles(): string[] {
+  return listScannedFiles(REPO_ROOT)
 }
 
 /** Every hygiene violation in one text, as `line: rule — why` strings. */
@@ -159,6 +214,42 @@ describe('public hygiene (tracked files)', () => {
       'https://example.com/alice/x',
     ]) {
       expect(CONTENT_RULES.some(rule => rule.pattern.test(clean)), clean).toBe(false)
+    }
+  })
+
+  it('walks the tree when the checkout has no .git (Download ZIP / git archive export)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-hygiene-nogit-'))
+    // The guarded shape is assembled at run time so this file carries no literal of it.
+    const leakText = `const p = ${JSON.stringify(['', 'home', 'alice', 'project'].join('/'))}\n`
+    try {
+      // A tidy export: no git index at all, while the dependency, build, release and
+      // git-internal directories are present and would be walked without the skip list.
+      for (const sub of ['src', 'test', 'node_modules/pkg', 'dist', 'release', '.git']) {
+        mkdirSync(join(dir, sub), { recursive: true })
+      }
+      writeFileSync(join(dir, 'package.json'), '{ "name": "example" }\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'app.ts'), 'export const ok = 1\n', 'utf8')
+      writeFileSync(join(dir, 'test', 'sample.test.ts'), 'export {}\n', 'utf8')
+      for (const skipped of ['node_modules/pkg/index.js', 'dist/cli.js', 'release/x.js', '.git/config']) {
+        writeFileSync(join(dir, skipped), leakText, 'utf8')
+      }
+      // A binary payload, skipped like on the git path.
+      writeFileSync(join(dir, 'src', 'icon.png'), leakText, 'utf8')
+
+      expect(insideWorkTree(dir)).toBe(false)
+      expect(trackedFiles(dir)).toBeUndefined()
+      expect(listScannedFiles(dir)).toEqual(['package.json', 'src/app.ts', 'test/sample.test.ts'])
+
+      // The fallback still validates every walked file: a planted leak is reported, and the
+      // skipped directories never contribute a violation.
+      writeFileSync(join(dir, 'src', 'leak.ts'), leakText, 'utf8')
+      const files = listScannedFiles(dir)
+      expect(files).toEqual(['package.json', 'src/app.ts', 'src/leak.ts', 'test/sample.test.ts'])
+      const violations = files.flatMap(file => violationsIn(file, readFileSync(join(dir, file), 'utf8')))
+      expect(violations).toHaveLength(1)
+      expect(violations[0]).toContain('src/leak.ts:1 embeds a machine-local home-directory path')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

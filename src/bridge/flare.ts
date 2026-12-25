@@ -151,7 +151,14 @@ export async function setEndpoint(host: FlareBridgeHost, params: any): Promise<a
   if (flare === undefined || typeof flare.setEndpoint !== 'function') {
     throw new Error('flare/set-endpoint needs the flare provider in this profile')
   }
-  const result = await flare.setEndpoint(url)
+  // The caller's monotonic switch sequence: a probe superseded by a newer `/servers` switch
+  // is aborted and never commits, so the bridge endpoint is always the newest request.
+  const sequence = typeof params?.sequence === 'number' && Number.isFinite(params.sequence)
+    ? Math.trunc(params.sequence)
+    : undefined
+  const result = sequence === undefined
+    ? await flare.setEndpoint(url)
+    : await flare.setEndpoint(url, undefined, sequence)
   const capabilities = result?.capabilities !== null && typeof result?.capabilities === 'object'
     ? result.capabilities
     : {}

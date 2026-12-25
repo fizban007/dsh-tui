@@ -376,6 +376,31 @@ function btwToolDeniedReason(toolName: string): string {
   return `Tool \`${toolName}\` is not callable in a read-only /btw side question; use read-only tools (${[...DST_BTW_ALLOWED_TOOLS].join(', ')}) or answer directly.`
 }
 
+/** One line of an error's message, for a warning: never `[object Object]`. */
+function warningDetail(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) return error.message
+  const text = String(error)
+  return text.length > 0 ? text : 'unknown error'
+}
+
+/**
+ * Report a degraded read-only tool surface without failing the `/btw` run: through the
+ * child context's own logger when it exposes one, and through the bridge's stderr
+ * (`console.error`) otherwise. A logger (or stderr) that throws never fails the child.
+ */
+function warnChildTools(childCtx: any, message: string): void {
+  try {
+    const logger = childCtx?.logger
+    if (logger !== undefined && logger !== null && typeof logger.warn === 'function') {
+      logger.warn(message)
+      return
+    }
+  } catch { /* a broken logger must not fail the child */ }
+  try {
+    console.error(`dst/btw: ${message}`)
+  } catch { /* a closed stderr must not fail the child */ }
+}
+
 /**
  * Defense in depth for the read-only `/btw` child, registered while its agent is set up:
  *
@@ -386,30 +411,41 @@ function btwToolDeniedReason(toolName: string): string {
  *    so a prepended listener returning `allow` cannot resurrect a mutating call.
  *
  * Both are optional services on the child context: a profile without them keeps the
- * `tools/pre-execute` listener below, and a restriction error never fails the run.
+ * `tools/pre-execute` listener below, and a restriction error never fails the run. A layer
+ * that fails to register is logged rather than swallowed, so a child running with a wider
+ * tool schema than intended is visible in the bridge log.
  */
 function restrictChildTools(childCtx: any, childId: string, childAgent?: unknown): void {
   const tools = childCtx?.tools
   if (tools === undefined || tools === null) return
-  try {
-    if (typeof tools.getAll === 'function' && typeof tools.restrict === 'function') {
-      // The child agent is the scope key its own view is registered under; fall back to the
-      // unscoped listing when the composition keys scopes another way.
-      let listed: readonly unknown[] | undefined
-      if (childAgent !== undefined && childAgent !== null) {
-        try { listed = tools.getAll(childAgent) } catch { listed = undefined }
-      }
-      if (listed === undefined) listed = tools.getAll()
-      const offered: string[] = []
-      for (const definition of listed ?? []) {
-        const name = (definition as { name?: unknown } | undefined)?.name
-        if (typeof name === 'string' && name.length > 0) offered.push(name)
-      }
-      // `restrict` rejects an allow name the scope does not offer, so the mask is the
-      // intersection with what this composition actually registers.
-      tools.restrict({ allow: offered.filter(name => DST_BTW_ALLOWED_TOOLS.has(name)) })
+  if (typeof tools.getAll === 'function' && typeof tools.restrict === 'function') {
+    // The child agent is the scope key its own view is registered under; fall back to the
+    // unscoped listing when the composition keys scopes another way.
+    let listed: readonly unknown[] | undefined
+    if (childAgent !== undefined && childAgent !== null) {
+      try { listed = tools.getAll(childAgent) } catch { listed = undefined }
     }
-  } catch { /* the guard and the pre-execute listener still deny */ }
+    if (listed === undefined) {
+      try { listed = tools.getAll() } catch { listed = undefined }
+    }
+    if (listed === undefined) {
+      warnChildTools(childCtx, 'tools.restrict skipped: the inherited tool list could not be read — the child keeps its full tool schema and is denied at execute time')
+    } else {
+      const offered = new Set<string>()
+      for (const definition of listed) {
+        const name = (definition as { name?: unknown } | undefined)?.name
+        if (typeof name === 'string' && name.length > 0) offered.add(name)
+      }
+      // `restrict` rejects an allow name the scope does not offer, so the allow list is
+      // strictly the inherited tool names intersected with the read-only allowlist.
+      const allow = [...offered].filter(name => DST_BTW_ALLOWED_TOOLS.has(name))
+      try {
+        tools.restrict({ allow })
+      } catch (error) {
+        warnChildTools(childCtx, `tools.restrict failed (${warningDetail(error)}) — the child keeps its full tool schema and is denied at execute time`)
+      }
+    }
+  }
   try {
     if (typeof tools.guard === 'function') {
       tools.guard((exec: any) => {
@@ -420,7 +456,9 @@ function restrictChildTools(childCtx: any, childId: string, childAgent?: unknown
         return btwToolDeniedReason(toolName)
       })
     }
-  } catch { /* the pre-execute listener still denies */ }
+  } catch (error) {
+    warnChildTools(childCtx, `tools.guard registration failed (${warningDetail(error)}) — only the prepended tools/pre-execute listener denies mutating tools`)
+  }
 }
 
 /**

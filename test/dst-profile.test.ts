@@ -1671,6 +1671,68 @@ describe('dst /btw runner: failed turns and read-only tool enforcement (review H
     })
     await expect(ask(harness.runner)).resolves.toEqual({ output: '' })
   })
+
+  it('logs a failed tools.restrict or guard registration instead of swallowing it (L6)', async () => {
+    // A tools service that refuses the restriction: the run still succeeds (the monotonic
+    // guard and the prepended pre-execute listener deny), but the degraded layer is reported
+    // through the child context's logger rather than hidden in a silent catch.
+    const warnings: string[] = []
+    const restricted: Array<{ allow?: string[] }> = []
+    let guardRegistered = 0
+    const logged = btwRunnerHarness({
+      childCtx: () => ({
+        logger: { warn: (message: string) => { warnings.push(String(message)) } },
+        tools: {
+          getAll: () => [{ name: 'read' }, { name: 'glob' }, { name: 'bash' }, { name: 'write' }],
+          restrict: (filter: { allow?: string[] }) => {
+            restricted.push(filter)
+            throw new Error('restrict exploded')
+          },
+          guard: (fn: (exec: unknown) => unknown) => {
+            guardRegistered += 1
+            // The guard is still registered and still denies a mutating tool.
+            expect(String(fn({ name: 'bash' }))).toContain('not callable in a read-only /btw side question')
+            return () => {}
+          },
+        },
+      }),
+      drive: ({ emit, child }) => {
+        emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      },
+    })
+    await expect(ask(logged.runner)).resolves.toEqual({ output: '' })
+    // The allow list is strictly the inherited tool names intersected with the allowlist.
+    expect(restricted).toEqual([{ allow: ['read', 'glob'] }])
+    expect(guardRegistered).toBe(1)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('tools.restrict failed')
+    expect(warnings[0]).toContain('restrict exploded')
+
+    // Without a logger the warning falls back to stderr, so a bridge log still shows a
+    // restriction AND a guard registration that failed.
+    const errors: string[] = []
+    const originalError = console.error
+    console.error = (...args: any[]) => { errors.push(args.map(String).join(' ')) }
+    try {
+      const unlogged = btwRunnerHarness({
+        childCtx: () => ({
+          tools: {
+            getAll: () => [{ name: 'read' }, { name: 'write' }],
+            restrict: () => { throw new Error('restrict exploded') },
+            guard: () => { throw new Error('guard exploded') },
+          },
+        }),
+        drive: ({ emit, child }) => {
+          emit('session/event', { id: child.id }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+        },
+      })
+      await expect(ask(unlogged.runner)).resolves.toEqual({ output: '' })
+    } finally {
+      console.error = originalError
+    }
+    expect(errors.some(line => line.includes('dst/btw: tools.restrict failed (restrict exploded)'))).toBe(true)
+    expect(errors.some(line => line.includes('dst/btw: tools.guard registration failed (guard exploded)'))).toBe(true)
+  })
 })
 
 /** Poll until `predicate` holds, so a test can observe an in-flight run at a known point. */

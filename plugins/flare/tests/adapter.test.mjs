@@ -222,3 +222,126 @@ test('capability refreshes notify observers once per fresh read', async () => {
   assert.deepEqual(seen, [9]);
   adapter.close();
 });
+
+/** A fake endpoint client whose probe outcome the test controls. */
+function stubEndpointClient(baseURL, { probe }) {
+  const client = {
+    baseURL,
+    closed: 0,
+    probeSignals: [],
+    async getCapabilities(signal) {
+      client.probeSignals.push(signal);
+      return await probe(signal, client);
+    },
+    close() {
+      client.closed += 1;
+    },
+  };
+  return client;
+}
+
+/** An adapter whose current endpoint and every candidate are fakes. */
+function adapterWithCandidates(currentUrl, build) {
+  const adapter = new FlareAdapter(fakeContext, {
+    provider: 'flare',
+    baseURL: currentUrl,
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 1000,
+  });
+  const real = adapter.client;
+  const original = stubEndpointClient(currentUrl, { probe: async () => ({ max_concurrency: 1 }) });
+  adapter.client = original;
+  real.close();
+  adapter.createClient = config => build(config.baseURL);
+  return { adapter, original };
+}
+
+test('a switch superseded before its probe starts builds no candidate and never commits', async () => {
+  const built = [];
+  const capsB = { model_id: 'model-B', max_model_len: 65536, supports_vision: false };
+  const { adapter, original } = adapterWithCandidates('http://127.0.0.1:8001', (url) => {
+    const client = stubEndpointClient(url, { probe: async () => capsB });
+    built.push(client);
+    return client;
+  });
+  const first = adapter.setBaseURL('http://127.0.0.1:8002', undefined, 1);
+  const second = adapter.setBaseURL('http://127.0.0.1:8003', undefined, 2);
+
+  await assert.rejects(first, error => error.code === 'SWITCH_SUPERSEDED' && error.superseded === true);
+  const result = await second;
+  assert.equal(result.url, 'http://127.0.0.1:8003');
+  assert.equal(built.length, 1, 'the superseded candidate was never even built');
+  assert.equal(built[0].baseURL, 'http://127.0.0.1:8003');
+  assert.equal(adapter.client, built[0]);
+  assert.equal(adapter.endpointGen, 1, 'only the newer switch committed');
+  assert.equal(original.closed, 1);
+});
+
+test('a newer sequence aborts the probe in flight, so the superseded candidate never commits', async () => {
+  const capsB = { model_id: 'model-B', max_model_len: 65536 };
+  let abortSeen = false;
+  let announceStarted;
+  const started = new Promise((resolve) => { announceStarted = resolve; });
+  const candidates = new Map();
+  const { adapter, original } = adapterWithCandidates('http://127.0.0.1:8001', (url) => {
+    const client = url === 'http://127.0.0.1:8002'
+      ? stubEndpointClient(url, {
+        probe: signal => new Promise((_resolve, reject) => {
+          announceStarted();
+          signal?.addEventListener('abort', () => {
+            abortSeen = true;
+            reject(Object.assign(new Error('probe aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        }),
+      })
+      : stubEndpointClient(url, { probe: async () => capsB });
+    candidates.set(url, client);
+    return client;
+  });
+
+  const first = adapter.setBaseURL('http://127.0.0.1:8002', undefined, 1);
+  await started;
+  const second = adapter.setBaseURL('http://127.0.0.1:8003', undefined, 2);
+
+  await assert.rejects(first, error => error.code === 'SWITCH_SUPERSEDED');
+  const result = await second;
+  assert.equal(abortSeen, true, 'the superseded probe signal was aborted');
+  assert.equal(candidates.get('http://127.0.0.1:8002').closed, 1);
+  assert.equal(result.url, 'http://127.0.0.1:8003');
+  assert.equal(adapter.client, candidates.get('http://127.0.0.1:8003'));
+  assert.equal(adapter.endpointGen, 1, 'only the newer switch committed');
+  assert.equal(original.closed, 1);
+});
+
+test('a superseded probe that ignores the abort still never commits', async () => {
+  const capsA = { model_id: 'model-A', max_model_len: 32768 };
+  const capsB = { model_id: 'model-B', max_model_len: 65536 };
+  let releaseA;
+  const pendingA = new Promise((resolve) => { releaseA = resolve; });
+  const candidates = new Map();
+  const { adapter } = adapterWithCandidates('http://127.0.0.1:8001', (url) => {
+    const client = stubEndpointClient(url, {
+      probe: async () => (url === 'http://127.0.0.1:8002' ? await pendingA : capsB),
+    });
+    candidates.set(url, client);
+    return client;
+  });
+  const emitted = [];
+  adapter.onCapabilities(caps => emitted.push(caps.model_id));
+
+  const first = adapter.setBaseURL('http://127.0.0.1:8002', undefined, 1);
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  const second = adapter.setBaseURL('http://127.0.0.1:8003', undefined, 2);
+  // A's probe ignores the abort and answers last: it must still be closed, not committed.
+  releaseA(capsA);
+
+  await assert.rejects(first, error => error.code === 'SWITCH_SUPERSEDED');
+  const result = await second;
+  assert.equal(result.url, 'http://127.0.0.1:8003');
+  assert.equal(adapter.client, candidates.get('http://127.0.0.1:8003'));
+  assert.equal(candidates.get('http://127.0.0.1:8002').closed, 1);
+  assert.equal(adapter.endpointGen, 1);
+  assert.deepEqual(emitted, ['model-B'], 'only the committed endpoint emits capabilities');
+  assert.equal((await adapter.capabilities()).model_id, 'model-B');
+  adapter.close();
+});

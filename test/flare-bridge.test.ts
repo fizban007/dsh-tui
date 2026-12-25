@@ -301,4 +301,23 @@ describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discov
       supportsVision: false,
     })
   })
+
+  it('forwards the caller\'s switch sequence so a superseded probe can be aborted (M2)', async () => {
+    const setEndpointSpy = vi.fn(async () => ({
+      url: 'http://127.0.0.1:8002',
+      capabilities: { model_id: 'flare-1', served_names: ['flare-1'], max_model_len: 65536, max_concurrency: 4 },
+    }))
+    const h = sessionlessHost({ setEndpoint: setEndpointSpy })
+    await expect(flareRequest(h, 'flare/set-endpoint', { url: 'http://127.0.0.1:8002', sequence: 3 }))
+      .resolves.toMatchObject({ url: 'http://127.0.0.1:8002', modelId: 'flare-1' })
+    expect(setEndpointSpy).toHaveBeenCalledWith('http://127.0.0.1:8002', undefined, 3)
+    // A request without a sequence keeps the plain one-argument provider call.
+    setEndpointSpy.mockClear()
+    await flareRequest(h, 'flare/set-endpoint', { url: 'http://127.0.0.1:8002' })
+    expect(setEndpointSpy).toHaveBeenCalledWith('http://127.0.0.1:8002')
+    // A non-numeric sequence is ignored rather than forwarded as garbage.
+    setEndpointSpy.mockClear()
+    await flareRequest(h, 'flare/set-endpoint', { url: 'http://127.0.0.1:8002', sequence: 'soon' })
+    expect(setEndpointSpy).toHaveBeenCalledWith('http://127.0.0.1:8002')
+  })
 })

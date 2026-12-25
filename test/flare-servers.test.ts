@@ -159,7 +159,7 @@ describe('Wave 1B-2: /servers', () => {
 
     await pickers[1]!.onSelect('__confirm_switch__')
 
-    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } })
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001', sequence: 1 } })
     expect(controller.getSnapshot().contextWindow).toBe(1_000_000)
     expect(controller.getSnapshot().route.model).toBe('flare-max')
     expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to studio · flare-max', seconds: 4 })
@@ -232,7 +232,7 @@ describe('Wave 1B-2: /servers', () => {
 
     await pickers[0]!.onSelect('__confirm_switch__')
 
-    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } }])
+    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001', sequence: 1 } }])
     expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to http://10.0.0.5:8001 · flare-max', seconds: 4 })
     expect(notices).toEqual([{ text: 'Flare server: http://10.0.0.5:8001 · flare-max', style: 'dim' }])
     expect(loadPreferences().prefs).toEqual({
@@ -632,7 +632,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
 
     await confirm.onSelect('__confirm_switch__')
 
-    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'https://gpu.lan:8443' } })
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'https://gpu.lan:8443', sequence: 1 } })
     expect(flashes.at(-1)).toEqual({ text: 'Switched Flare server to secure · flare-max', seconds: 4 })
     expect(notices).toEqual([{ text: 'Flare server: secure · flare-max', style: 'dim' }])
     expect(loadPreferences().prefs.servers).toEqual([{ url: 'https://gpu.lan:8443', name: 'secure' }])
@@ -674,7 +674,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     await runServersCommand(configured.controller, '')
     await configured.pickers[0]!.onSelect(CONFIGURED)
     expect(configured.pickers).toHaveLength(1)
-    expect(configured.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED } })
+    expect(configured.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED, sequence: 1 } })
 
     // A saved endpoint: no confirmation prompt either.
     const saved = harness({
@@ -684,7 +684,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     await runServersCommand(saved.controller, '')
     await saved.pickers[0]!.onSelect('http://10.0.0.5:8001')
     expect(saved.pickers).toHaveLength(1)
-    expect(saved.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } })
+    expect(saved.requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001', sequence: 1 } })
     expect(saved.flashes.at(-1)).toEqual({ text: 'Switched Flare server to studio · flare-max', seconds: 4 })
   })
 
@@ -695,7 +695,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     })
 
     await runServersCommand(controller, '10.0.0.5:8001')
-    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: '10.0.0.5:8001' } }])
+    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: '10.0.0.5:8001', sequence: 1 } }])
     expect(pickers).toEqual([])
 
     await runServersCommand(controller, 'http://10.0.0.77:8001')
@@ -738,7 +738,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     // with a trailing slash) — exactly like selecting that server from the picker.
     await runServersCommand(controller, `${CONFIGURED}/`)
     expect(pickers).toHaveLength(2)
-    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/` } })
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/`, sequence: 1 } })
     expect(flashes.at(-1)).toEqual({ text: `Switched Flare server to ${CONFIGURED}/ · flare-max`, seconds: 4 })
   })
 
@@ -770,7 +770,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     await runServersCommand(nextCommandView, CONFIGURED)
     // Typed the configured endpoint: no credential-confirmation prompt, straight switch.
     expect(pickers).toHaveLength(1)
-    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED } })
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: CONFIGURED, sequence: 1 } })
   })
 
   it('warns instead of switching when there is no picker seam to confirm through', async () => {
@@ -812,7 +812,7 @@ describe('v0.4.2: confirm before sending the Flare API key to an unvetted server
     expect(controller.getSnapshot().contextWindow).toBe(65536)
     expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'flare-next' })
     expect(requests).toEqual([
-      { method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } },
+      { method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001', sequence: 1 } },
       { method: 'session/set-config', params: { sessionId: 's1', provider: 'flare', model: 'flare-next' } },
     ])
 
@@ -872,7 +872,7 @@ describe('v0.5.0: switch state hygiene (M4)', () => {
     expect(ok).toBe(true)
     expect(controller.getSnapshot().contextWindow).toBe(131072)
     expect(controller.getSnapshot().route).toEqual({ provider: 'deepseek-official', model: 'deepseek-chat' })
-    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001' } }])
+    expect(requests).toEqual([{ method: 'flare/set-endpoint', params: { url: 'http://10.0.0.5:8001', sequence: 1 } }])
   })
 
   it('drops a stale switch completion when a newer switch is already live', async () => {
@@ -963,5 +963,130 @@ describe('v0.5.0: switch state hygiene (M4)', () => {
     expect(requests.map(entry => entry.method)).toEqual(['flare/set-endpoint', 'session/set-config'])
     expect(flashes.at(-1)?.text).toBe('Switched Flare server to studio · flare-next')
     expect(notices.map(notice => notice.style)).toEqual(['dim'])
+  })
+})
+
+describe('v0.5.2: superseded switch reconciliation (M2)', () => {
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-servers-m2-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  it('keeps the UI on the live endpoint when a lone switch fails with nothing committed before it', async () => {
+    const { controller, host, flashes, notices, requests } = harness({
+      'flare/set-endpoint': () => { throw new Error('cannot reach B') },
+      'session/set-config': () => { throw new Error('must not be called') },
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({ route: { provider: 'flare', model: 'model-O' }, contextWindow: 131072 })
+
+    await expect(switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')).resolves.toBe(false)
+
+    // Nothing committed, so the UI still describes the endpoint the bridge kept.
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-O' })
+    expect(controller.getSnapshot().contextWindow).toBe(131072)
+    expect(loadPreferences().prefs).toEqual({})
+    expect(flashes).toEqual([])
+    expect(notices).toEqual([{ text: 'server switch failed: cannot reach B', style: 'err' }])
+    expect(requests).toEqual([
+      { method: 'flare/set-endpoint', params: { url: 'http://10.0.0.6:8001', sequence: 1 } },
+    ])
+  })
+
+  it('re-syncs the UI to the endpoint an older switch committed when the newer switch fails (M2)', async () => {
+    // Start on O (131072, model-O); switch to slow A (32768, model-A) and immediately to
+    // offline B. A's probe commits on the bridge just before B starts and fails, so the UI
+    // must end up describing A — never routing O's model to A.
+    const committedA = {
+      url: 'http://10.0.0.5:8001', modelId: 'model-A', servedNames: ['model-A'], maxModelLen: 32768,
+    }
+    // Both orderings of the two answers: A's reply arrives before B's rejection, and after it.
+    for (const ordering of ['a-first', 'b-first'] as const) {
+      let releaseA: ((value: unknown) => void) | undefined
+      let rejectB: ((error: Error) => void) | undefined
+      const { controller, host, flashes, notices, requests } = harness({
+        'flare/set-endpoint': (params: any) => {
+          if (params.url === 'http://10.0.0.5:8001') return new Promise(resolve => { releaseA = resolve })
+          return new Promise((_resolve, reject) => { rejectB = reject })
+        },
+        'session/set-config': (params: any) => ({ selection: { provider: 'flare', model: params.model } }),
+      }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+      host.set({ route: { provider: 'flare', model: 'model-O' }, contextWindow: 131072 })
+
+      const slowA = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'A')
+      const offlineB = switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')
+
+      if (ordering === 'a-first') {
+        // A's committed reply arrives while B's probe is still running: dropped (B is newer),
+        // and remembered until B's own outcome is known.
+        releaseA?.(committedA)
+        await expect(slowA).resolves.toBe(false)
+        expect(controller.getSnapshot().route.model, ordering).toBe('model-O')
+        rejectB?.(new Error('cannot reach B'))
+        await expect(offlineB).resolves.toBe(false)
+      } else {
+        // B fails first: the failure notice is immediate, and A's committed reply re-syncs
+        // the UI when it lands afterwards.
+        rejectB?.(new Error('cannot reach B'))
+        await expect(offlineB).resolves.toBe(false)
+        expect(controller.getSnapshot().route.model, ordering).toBe('model-O')
+        releaseA?.(committedA)
+        await expect(slowA).resolves.toBe(false)
+      }
+
+      // The bridge committed A, so the UI now describes A — never O's model on A's endpoint.
+      expect(controller.getSnapshot().route, ordering).toEqual({ provider: 'flare', model: 'model-A' })
+      expect(controller.getSnapshot().contextWindow, ordering).toBe(32768)
+      expect(loadPreferences().prefs.lastServer, ordering).toEqual({
+        url: 'http://10.0.0.5:8001', name: 'A', model: 'model-A',
+      })
+      expect(
+        requests.filter(entry => entry.method === 'session/set-config').map(entry => (entry.params as { model?: string }).model),
+        ordering,
+      ).toEqual(['model-A'])
+      expect(notices.filter(notice => notice.style === 'err').map(notice => notice.text), ordering)
+        .toEqual(['server switch failed: cannot reach B'])
+      expect(notices.filter(notice => notice.style === 'dim').map(notice => notice.text), ordering)
+        .toEqual(['Flare server: A · model-A'])
+      expect(flashes.at(-1)?.text, ordering).toBe('Switched Flare server to A · model-A')
+    }
+  })
+
+  it('treats a superseded probe rejection as a silent drop, not a failure (M2)', async () => {
+    let rejectA: ((error: Error) => void) | undefined
+    const { controller, host, flashes, notices, requests } = harness({
+      'flare/set-endpoint': (params: any) => {
+        if (params.url === 'http://10.0.0.5:8001') return new Promise((_resolve, reject) => { rejectA = reject })
+        return { url: 'http://10.0.0.6:8001', modelId: 'model-B', servedNames: ['model-B'], maxModelLen: 65536 }
+      },
+      'session/set-config': (params: any) => ({ selection: { provider: 'flare', model: params.model } }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({ route: { provider: 'flare', model: 'model-O' }, contextWindow: 131072 })
+
+    const slowA = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'A')
+    await expect(switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')).resolves.toBe(true)
+
+    // The bridge aborted A's probe because B was requested: its rejection is a drop, not a
+    // failure the user should be told about.
+    rejectA?.(Object.assign(new Error('Flare endpoint switch superseded by a newer request'), {
+      code: 'SWITCH_SUPERSEDED', superseded: true,
+    }))
+    await expect(slowA).resolves.toBe(false)
+
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-B' })
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+    expect(notices).toEqual([{ text: 'Flare server: B · model-B', style: 'dim' }])
+    expect(flashes).toEqual([{ text: 'Switched Flare server to B · model-B', seconds: 4 }])
+    expect(requests.filter(entry => entry.method === 'session/set-config').map(entry => (entry.params as { model?: string }).model))
+      .toEqual(['model-B'])
   })
 })

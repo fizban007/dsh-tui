@@ -68,6 +68,14 @@ export const ALIASES: Record<string, string> = {
   '/clear': '/new',
   '/cd': '/cwd',
   '/branch': '/fork',
+  // The Chinese command tokens dsh itself accepts (`@deepseek-ai/dsh-commands` builtin
+  // aliases). A CJK spelling has to parse as a command and resolve to the same canonical
+  // slash, so the profile's native rows and the per-command rules apply to it too.
+  '/压缩': '/compact',
+  '/权限': '/permission',
+  '/计划': '/plan',
+  '/目标': '/goal',
+  '/导出': '/export',
 }
 
 export const NATIVE_COMMANDS = new Set(COMMANDS.filter(command => command.kind === 'native').map(command => command.name))
@@ -77,9 +85,16 @@ export interface ParsedSlash {
   args: string
 }
 
-/** Parse a leading /command. Returns undefined for ordinary text. */
+/**
+ * Parse a leading /command. Returns undefined for ordinary text.
+ *
+ * The name accepts the ASCII command spelling dsh uses (`/permission`, `/compact`) and the
+ * CJK command tokens dsh also accepts (`/权限`, `/压缩`, `/计划`, `/目标`, `/导出`); the
+ * latter are mapped to their canonical slash through {@link ALIASES}. ASCII is folded to
+ * lower case so `/Permission` parses as `/permission`.
+ */
 export function parseSlash(text: string): ParsedSlash | undefined {
-  const match = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text.trim())
+  const match = /^\/([A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff]+)(?:\s+([\s\S]*))?$/.exec(text.trim())
   if (match === null) return undefined
   return { name: `/${(match[1] ?? '').toLowerCase()}`, args: (match[2] ?? '').trim() }
 }

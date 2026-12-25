@@ -75,10 +75,43 @@ function fencedMarkdown(text: string, language = 'text'): string {
   return `${fence}${language}\n${body}\n${fence}`
 }
 
+/**
+ * Settle a `/btw` card whose bridge request rejected — the run's real end.
+ *
+ * A card still in `cancelling` must not stay there: the run it was cancelling has just
+ * ended, so the cancel RPC answers `{ cancelled: 0 }`, which moves a `cancelling` card
+ * back to `running` — a card stuck running with no request behind it. The rejection
+ * therefore settles the card here: `cancelled` when the rejection is the cancel notice
+ * (`btw cancelled`), `error` for any other failure. A card that already settled
+ * (`cancelled`, `done`, `error`) is returned unchanged.
+ */
+export function settleRejectedBtw(item: BtwItem, message: string, durationMs: number): BtwItem {
+  if (item.status === 'cancelled' || item.status === 'done' || item.status === 'error') return item
+  if (/^btw cancelled$/i.test(message.trim())) {
+    return { ...item, status: 'cancelled', durationMs }
+  }
+  return { ...item, status: 'error', output: `btw failed: ${message}`, durationMs }
+}
+
+/** Markdown-significant characters a question could use to style or structure the line. */
+const QUESTION_MARKDOWN_SPECIAL = /[\\`*_[\]<>#|~]/g
+
+/**
+ * A `/btw` question as one safe Markdown line: whitespace runs (newlines included) collapse
+ * to single spaces, so a question containing `\n\n## Heading` or a code fence can never
+ * start a heading or open a fence of its own, and the characters that would still style
+ * the line are backslash-escaped.
+ */
+function questionMarkdown(text: string): string {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (oneLine.length === 0) return ''
+  return oneLine.replace(QUESTION_MARKDOWN_SPECIAL, '\\$&')
+}
+
 /** A `/btw` side-question card as a Markdown section for `/export`. */
 export function btwCardMarkdown(item: BtwItem): string {
   const parts: string[] = ['### Side question (`/btw`)']
-  parts.push(`**Question:** ${item.question}`)
+  parts.push(`**Question:** ${questionMarkdown(item.question)}`)
   const statusBits: string[] = [item.status]
   if (item.durationMs !== undefined) statusBits.push(exportDuration(item.durationMs))
   parts.push(`**Status:** ${statusBits.join(' · ')}`)

@@ -937,7 +937,7 @@ describe('Flare /servers through the mounted App (zero-bug A)', () => {
     stdin.write('\r')
     await tick()
     await tick()
-    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/` } })
+    expect(requests.at(-1)).toEqual({ method: 'flare/set-endpoint', params: { url: `${CONFIGURED}/`, sequence: 1 } })
     app.unmount()
     await tick()
     expect(stdout.text()).not.toContain('Send API key to this server?')
@@ -4879,6 +4879,54 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
       ['/plan is not available in this profile', 'warn'],
       ['/goal is not available in this profile', 'warn'],
       ['Usage: /compact (no arguments)', 'dim'],
+    ])
+  }, 20_000)
+
+  it('submits mixed-case and CJK native commands in canonical form and guards them alike (M1)', async () => {
+    const { controller, sent, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => new Set(['/compact', '/permission'])
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'flare', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    const submit = async (line: string): Promise<void> => {
+      stdin.write(line)
+      await tick()
+      stdin.write('\r')
+      await tick()
+    }
+    // Mixed-case spellings reach dsh as the canonical lowercase command it resolves, so
+    // they execute instead of leaking as hidden user prompts.
+    await submit('/Permission danger-full-access')
+    await submit('/Compact')
+    // The Chinese tokens dsh accepts are routed the same way.
+    await submit('/权限 danger-full-access')
+    // The `/compact` argument rule and the profile's disabled-command gate apply to the
+    // canonical command however it was spelled.
+    await submit('/压缩 focus on secret')
+    await submit('/Plan make a plan')
+    await submit('/计划 make a plan')
+    await submit('/目标 ship it')
+    app.unmount()
+    await tick()
+
+    expect(sent).toEqual([
+      '/permission danger-full-access',
+      '/compact',
+      '/permission danger-full-access',
+    ])
+    expect(notices).toEqual([
+      ['Usage: /compact (no arguments)', 'dim'],
+      ['/plan is not available in this profile', 'warn'],
+      ['/计划 is not available in this profile', 'warn'],
+      ['/目标 is not available in this profile', 'warn'],
     ])
   }, 20_000)
 
