@@ -26,7 +26,12 @@
  * An entry may also need several services at once (`needs: [...]`), and it is advertised
  * only when every one of them is present: the DST `/btw` verbs fork a transcript through
  * `sessionData` and start the ephemeral child through `agents`, so neither service alone
- * is enough to serve them.
+ * is enough to serve them. The same per-function honesty applies to the Flare side
+ * questions: the side-question verbs are served by the agent plugin mounted on the
+ * provider service (`flare.runBtw` / `flare.cancelBtw`), so a provider-only profile
+ * (`llm-flare` without `flare-agent`) advertises `flare/allow-session`,
+ * `flare/discover-servers` and `flare/set-endpoint` but neither `flare/btw` nor
+ * `flare/btw-cancel`.
  */
 
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
@@ -53,6 +58,8 @@ export type BridgeServiceName =
   | 'permissionPresets'
   | 'agentPresets'
   | 'flare'
+  | 'flareBtw'
+  | 'flareBtwCancel'
   | 'subagents'
   | 'agents'
 
@@ -66,6 +73,14 @@ export interface BridgeServiceAvailability {
   agentPresets?: boolean
   /** The profile mounts the Flare provider (`plugins/flare/index.js` provides the `flare` service). */
   flare?: boolean
+  /**
+   * The mounted Flare provider also exposes `runBtw` — the Flare agent plugin
+   * (`plugins/flare/agent.js`) is loaded, not just the provider. A provider-only profile
+   * has the service but cannot serve `flare/btw`.
+   */
+  flareBtw?: boolean
+  /** The mounted Flare provider also exposes `cancelBtw` (the Flare agent plugin is loaded). */
+  flareBtwCancel?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
   /**
@@ -113,8 +128,13 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'dst/btw', needs: ['sessionData', 'agents'] },
   { method: 'dst/btw-cancel', needs: ['sessionData', 'agents'] },
   { method: 'flare/allow-session', needs: 'flare' },
-  { method: 'flare/btw', needs: 'flare' },
-  { method: 'flare/btw-cancel', needs: 'flare' },
+  // The Flare side-question verbs are served by the Flare agent plugin mounted on the
+  // provider service (`flare.runBtw` / `flare.cancelBtw`): a provider-only profile (no
+  // `flare-agent`) has the `flare` service but neither function, so the verbs would only
+  // fail if advertised (review S08). Each is gated on its own function, so a profile with
+  // one and not the other advertises exactly what it can serve.
+  { method: 'flare/btw', needs: ['flare', 'flareBtw'] },
+  { method: 'flare/btw-cancel', needs: ['flare', 'flareBtwCancel'] },
   // Endpoint discovery and switching need the Flare provider, but no session: a fresh
   // TUI can pick a server before its first prompt.
   { method: 'flare/discover-servers', needs: 'flare' },
@@ -191,5 +211,46 @@ export function bridgeCapabilities(availability: BridgeServiceAvailability = {})
     version: PROTOCOL_VERSION,
     methods: advertisedMethods(availability),
     notifications: advertisedNotifications(availability),
+  }
+}
+
+/** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
+export type BridgeServiceLookup = (name: BridgeServiceName) => unknown
+
+/** Whether `service` exposes a callable `name` — the narrowest probe a verb can make. */
+function hasFunction(service: unknown, name: string): boolean {
+  if (service === undefined || service === null) return false
+  return typeof (service as Record<string, unknown>)[name] === 'function'
+}
+
+/**
+ * Which optional profile services a context mounts, in the shape the capability table
+ * reads. Pure — the caller supplies the lookup — so the probes can be tested without
+ * loading dsh.
+ *
+ * Every probe is the narrow check the matching handler makes, so a capability is only
+ * advertised when the verb would actually work: `sessionData` needs `open`,
+ * `permissionPresets` needs `catalog`, `agents` needs `createFromData`, and the two Flare
+ * side-question verbs need the `runBtw` / `cancelBtw` functions the Flare agent plugin adds
+ * to the provider service — a provider-only profile mounts `flare` without them.
+ */
+export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability {
+  const sessionData = serviceOf('sessionData')
+  const permissionPresets = serviceOf('permissionPresets')
+  const agentPresets = serviceOf('agentPresets')
+  const flare = serviceOf('flare')
+  const agents = serviceOf('agents')
+  return {
+    sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
+    permissionPresets: permissionPresets !== undefined && hasFunction(permissionPresets, 'catalog'),
+    agentPresets: agentPresets !== undefined
+      && (hasFunction(agentPresets, 'remoteExportList')
+        || hasFunction(agentPresets, 'list')
+        || hasFunction(agentPresets, 'select')),
+    flare: flare !== undefined,
+    flareBtw: hasFunction(flare, 'runBtw'),
+    flareBtwCancel: hasFunction(flare, 'cancelBtw'),
+    subagents: serviceOf('subagents') !== undefined,
+    agents: agents !== undefined && hasFunction(agents, 'createFromData'),
   }
 }

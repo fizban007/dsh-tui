@@ -316,6 +316,24 @@ export function cellWidth(text: string): number {
   return width
 }
 
+/**
+ * The Unicode grapheme clusters of `text`, in order — the units {@link graphemeWidth} and
+ * {@link cellWidth} measure, so anything that walks text by terminal cells (selection,
+ * highlighting, copying) walks the same units the row was measured and wrapped in.
+ *
+ * A ZWJ sequence (`👩‍💻`), a flag, a keycap or a base with its combining mark (`e\u0301`) is
+ * one cluster and is never split across a boundary. Printable ASCII is one cluster per
+ * character, so that common case skips the segmenter.
+ */
+export function* graphemeSegments(text: string): Generator<string> {
+  if (text.length === 0) return
+  if (PRINTABLE_ASCII.test(text)) {
+    for (let index = 0; index < text.length; index += 1) yield text[index] ?? ''
+    return
+  }
+  for (const { segment } of graphemeSegmenter.segment(text)) yield segment
+}
+
 export function fitText(text: string, width: number): string {
   // Sanitize before measuring: a label that arrived with ANSI codes, tabs or a carriage
   // return has to be measured by what will actually be printed. A newline is a row break,

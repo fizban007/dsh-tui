@@ -1090,3 +1090,134 @@ describe('v0.5.2: superseded switch reconciliation (M2)', () => {
       .toEqual(['model-B'])
   })
 })
+
+describe('v0.5.3: resyncCommittedSwitch liveness guard (seanettle Low)', () => {
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-servers-resync-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  /** Poll until `predicate` holds, so a test can observe an in-flight RPC at a known point. */
+  const until = async (predicate: () => boolean, label: string): Promise<void> => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (predicate()) return
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    throw new Error(`timed out waiting for ${label}`)
+  }
+
+  /** What the bridge answers for A: the older switch that committed before B failed. */
+  const COMMITTED_A = {
+    url: 'http://10.0.0.5:8001', modelId: 'model-A', servedNames: ['model-A'], maxModelLen: 32768,
+  }
+
+  it('paints nothing and calls no session/set-config while a session switch is in progress, and keeps the record', async () => {
+    let releaseA: ((value: unknown) => void) | undefined
+    let rejectB: ((error: Error) => void) | undefined
+    let failC = false
+    const { controller, host, flashes, notices, requests } = harness({
+      'flare/set-endpoint': (params: any) => {
+        if (params.url === 'http://10.0.0.5:8001') return new Promise(resolve => { releaseA = resolve })
+        if (params.url === 'http://10.0.0.6:8001') return new Promise((_resolve, reject) => { rejectB = reject })
+        if (failC) return Promise.reject(new Error('cannot reach C'))
+        return {}
+      },
+      'session/set-config': (params: any) => ({ selection: { provider: 'flare', model: params.model } }),
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({ route: { provider: 'flare', model: 'model-O' }, contextWindow: 131072 })
+
+    const slowA = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'A')
+    const offlineB = switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')
+    rejectB?.(new Error('cannot reach B'))
+    await expect(offlineB).resolves.toBe(false)
+    expect(notices).toEqual([{ text: 'server switch failed: cannot reach B', style: 'err' }])
+
+    // A session switch (`/rewind`, `/resume`) is now in progress: A's committed answer arrives
+    // while it runs, and the resync it triggers must paint nothing and call no set-config.
+    host.set({ switching: true })
+    releaseA?.(COMMITTED_A)
+    await expect(slowA).resolves.toBe(false)
+
+    expect(requests.filter(entry => entry.method === 'session/set-config')).toEqual([])
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-O' })
+    expect(controller.getSnapshot().contextWindow).toBe(131072)
+    expect(loadPreferences().prefs).toEqual({})
+    expect(flashes).toEqual([])
+    expect(notices).toEqual([{ text: 'server switch failed: cannot reach B', style: 'err' }])
+
+    // The record was kept (the bridge is still on A): a later switch that fails paints it.
+    host.set({ switching: false })
+    failC = true
+    await expect(switchFlareEndpoint(controller, 'http://10.0.0.7:8001', 'C')).resolves.toBe(false)
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-A' })
+    expect(controller.getSnapshot().contextWindow).toBe(32768)
+    expect(loadPreferences().prefs.lastServer).toEqual({ url: 'http://10.0.0.5:8001', name: 'A', model: 'model-A' })
+    expect(
+      requests.filter(entry => entry.method === 'session/set-config').map(entry => (entry.params as { model?: string }).model),
+    ).toEqual(['model-A'])
+  })
+
+  it('never overwrites a newer switch\'s route when a late resync resumes after its session/set-config RPC', async () => {
+    let releaseA: ((value: unknown) => void) | undefined
+    let rejectB: ((error: Error) => void) | undefined
+    let releaseSetConfigA: (() => void) | undefined
+    const { controller, host, flashes, notices, requests } = harness({
+      'flare/set-endpoint': (params: any) => {
+        if (params.url === 'http://10.0.0.5:8001') return new Promise(resolve => { releaseA = resolve })
+        if (params.url === 'http://10.0.0.6:8001') return new Promise((_resolve, reject) => { rejectB = reject })
+        if (params.url === 'http://10.0.0.7:8001') {
+          return { url: 'http://10.0.0.7:8001', modelId: 'model-C', servedNames: ['model-C'], maxModelLen: 65536 }
+        }
+        return {}
+      },
+      'session/set-config': (params: any) => {
+        if (params.model === 'model-A') {
+          return new Promise(resolve => {
+            releaseSetConfigA = () => resolve({ selection: { provider: 'flare', model: 'model-A' } })
+          })
+        }
+        return { selection: { provider: 'flare', model: params.model } }
+      },
+    }, { methods: [...SERVER_METHODS, 'session/set-config'] })
+    host.set({ route: { provider: 'flare', model: 'model-O' }, contextWindow: 131072 })
+
+    const slowA = switchFlareEndpoint(controller, 'http://10.0.0.5:8001', 'A')
+    const offlineB = switchFlareEndpoint(controller, 'http://10.0.0.6:8001', 'B')
+    rejectB?.(new Error('cannot reach B'))
+    await expect(offlineB).resolves.toBe(false)
+
+    // A's committed answer triggers the resync, which pauses inside its set-config RPC.
+    releaseA?.(COMMITTED_A)
+    await until(() => releaseSetConfigA !== undefined, "A's resync set-config RPC")
+
+    // A newer switch lands and paints while that RPC is still in flight.
+    await expect(switchFlareEndpoint(controller, 'http://10.0.0.7:8001', 'C')).resolves.toBe(true)
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-C' })
+
+    // A's resync resumes: it must not overwrite C's route, lastServer, flash or notice.
+    releaseSetConfigA?.()
+    await expect(slowA).resolves.toBe(false)
+
+    expect(controller.getSnapshot().route).toEqual({ provider: 'flare', model: 'model-C' })
+    expect(controller.getSnapshot().contextWindow).toBe(65536)
+    expect(loadPreferences().prefs.lastServer).toEqual({ url: 'http://10.0.0.7:8001', name: 'C', model: 'model-C' })
+    expect(flashes).toEqual([{ text: 'Switched Flare server to C · model-C', seconds: 4 }])
+    expect(notices.map(notice => notice.text)).toEqual([
+      'server switch failed: cannot reach B',
+      'Flare server: C · model-C',
+    ])
+    expect(
+      requests.filter(entry => entry.method === 'session/set-config').map(entry => (entry.params as { model?: string }).model),
+    ).toEqual(['model-A', 'model-C'])
+  })
+})

@@ -341,9 +341,10 @@ function readCommittedSwitch(
  * `session/set-config` accepts it (kept as-is when the session refuses), `lastServer`, and
  * the switch flash/notice.
  *
- * `stillLive` is supplied by the live-switch path and re-checked after `session/set-config`,
- * so a session that moved during the RPC is never painted over. Returns false when the guard
- * fired.
+ * `stillLive` is checked before anything is written and again after `session/set-config`, so
+ * a superseded or mid-session-switch paint never mutates the context window, calls
+ * `session/set-config`, or overwrites a route a newer switch already painted. Returns false
+ * when the guard fired.
  */
 async function paintCommittedSwitch(
   controller: ProfileController,
@@ -351,6 +352,11 @@ async function paintCommittedSwitch(
   stillLive?: () => boolean,
 ): Promise<boolean> {
   const host = controller.profileHost
+  // Nothing is written unless this paint is still the one the TUI is waiting for: a late
+  // resync must not call `session/set-config` while a session switch is in progress (the
+  // session moving mid-RPC would apply the config to the wrong one) nor paint a context
+  // window or route over a newer switch that has already landed.
+  if (stillLive !== undefined && !stillLive()) return false
   const currentRoute = host.state.route
   const flareRoute = currentRoute.provider === 'flare'
   if (flareRoute && committed.windowReported === true) {
@@ -400,12 +406,33 @@ async function paintCommittedSwitch(
  * Paint the endpoint the bridge committed while a newer switch was in flight, if any: the
  * UI catches up with the live endpoint so the route model, context window and `lastServer`
  * never describe a server the bridge has left.
+ *
+ * A resync is always late — it runs after the newest switch failed, or when a superseded
+ * commit's answer arrives — so it paints under its own liveness guard: the switch generation
+ * and session it starts in must still be current, no session switch may be in progress, and
+ * `paintCommittedSwitch` re-checks the same guard after its `session/set-config` RPC. A
+ * resync that is itself superseded (a newer switch has landed, or the session moved) paints
+ * nothing and drops the record; one held back only by a session switch in progress keeps the
+ * record, because the bridge is still on that endpoint.
  */
-async function resyncCommittedSwitch(controller: ProfileController, reconcile: SwitchReconcileState): Promise<void> {
+async function resyncCommittedSwitch(controller: ProfileController, reconcile: SwitchReconcileState): Promise<boolean> {
   const committed = reconcile.unpainted
-  if (committed === undefined) return
+  if (committed === undefined) return false
   reconcile.unpainted = undefined
-  await paintCommittedSwitch(controller, committed)
+  const host = controller.profileHost
+  const generation = currentSwitchGeneration(host)
+  const startSessionId = host.state.sessionId
+  const stillLive = (): boolean => currentSwitchGeneration(host) === generation
+    && !host.state.switching
+    && host.state.sessionId === startSessionId
+  if (!stillLive()) {
+    // A session switch is transient — the bridge stays on the committed endpoint — so the
+    // record is kept for the next switch outcome to paint. A newer switch or another
+    // session owns the TUI state now: the stale record is dropped.
+    if (host.state.sessionId === startSessionId && host.state.switching) reconcile.unpainted = committed
+    return false
+  }
+  return await paintCommittedSwitch(controller, committed, stillLive)
 }
 
 /**

@@ -94,8 +94,16 @@ function yamlScalar(value: string): string {
 }
 
 /**
- * Normalize and validate `--flare-url`: trimmed, an `http://`/`https://` endpoint, and no
- * embedded `user:pass@` (it is written into a profile file and echoed in the summary).
+ * Normalize and validate `--flare-url`: trimmed, a parseable `http://`/`https://` URL with
+ * a host, and no embedded `user:pass@` (it is written into a profile file and echoed in
+ * the summary).
+ *
+ * The URL is checked in full — `new URL(...)` plus an explicit http/https protocol and a
+ * non-empty hostname — not by its `http://` prefix alone: `http://` and `http://:8001`
+ * satisfy the prefix test yet name no host, and a profile written with either holds no
+ * usable endpoint, so its first probe fails with no adapter registered (review B09).
+ * Validation runs before any profile directory is created, so bad input leaves the
+ * `DSH_HOME` untouched.
  */
 export function normalizeFlareUrl(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined
@@ -106,6 +114,18 @@ export function normalizeFlareUrl(raw: string | undefined): string | undefined {
   }
   if (!/^https?:\/\//i.test(url)) {
     throw new SetupInputError('--flare-url must start with http:// or https://')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new SetupInputError('--flare-url must name a host (expected http://host:port or https://host:port)')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new SetupInputError('--flare-url must start with http:// or https://')
+  }
+  if (parsed.hostname.length === 0) {
+    throw new SetupInputError('--flare-url must name a host (expected http://host:port or https://host:port)')
   }
   return url
 }

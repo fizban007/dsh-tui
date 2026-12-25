@@ -276,11 +276,23 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
   })
 
   it('a Flare bridge advertises the flare/* verbs and both Flare notification streams', () => {
+    // The Flare profile mounts the provider and its agent plugin, so `runBtw` / `cancelBtw`
+    // are on the service and the side-question verbs are advertised beside the rest of the
+    // `flare/*` surface.
     const capabilities = bridgeCapabilities({
-      sessionData: true, permissionPresets: true, agentPresets: true, flare: true,
+      sessionData: true, permissionPresets: true, agentPresets: true,
+      flare: true, flareBtw: true, flareBtwCancel: true,
     })
     expect(capabilities.methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/btw', 'flare/btw-cancel']))
     expect(capabilities.notifications).toEqual(['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'])
+    // Provider-only (`flare-agent` disabled): the other `flare/*` verbs stay advertised and
+    // the two side-question verbs are left out (review S08).
+    const providerOnly = bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true, flare: true,
+    })
+    expect(providerOnly.methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint']))
+    expect(providerOnly.methods).not.toContain('flare/btw')
+    expect(providerOnly.methods).not.toContain('flare/btw-cancel')
   })
 
   it('offers /preset only when the bridge advertises preset/list', () => {

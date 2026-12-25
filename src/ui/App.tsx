@@ -21,9 +21,10 @@ import {
   nextCodePoint, normalizePaste, prevCodePoint,
 } from '../core/input.js'
 import {
-  buildLogLinesSplit, cellWidth, createLogRenderCache, sanitizeRow, sanitizeRowCached, sliceViewport, streamingLines, wrapParagraphs,
+  buildLogLinesSplit, cellWidth, createLogRenderCache, mutableTailStart, sanitizeRow, sanitizeRowCached, sliceViewport, streamingLines, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
+import type { Item, SessionState } from '../core/session.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
   menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewRowCount,
@@ -108,6 +109,63 @@ export function safeRows(lines: RenderedLine[], width: number): RenderedLine[] {
  */
 export function inlineView(fullscreen: boolean, lines: RenderedLine[], width: number): RenderedLine[] {
   return fullscreen ? [] : safeRows(lines, width)
+}
+
+/**
+ * The most rows the composer may occupy. A longer draft scrolls inside this window, so a
+ * long prompt never takes the whole frame from the transcript (review S13).
+ */
+const MAX_COMPOSER_ROWS = 6
+
+/**
+ * Transcript rows the frame keeps for the transcript when it has room for them: the composer
+ * shrinks its window (down to one row) before the transcript is pushed off the frame.
+ */
+const MIN_TRANSCRIPT_ROWS = 3
+
+/**
+ * The terminal's current size, read from the stdout stream itself.
+ *
+ * The first paint used a hardcoded 100x30, so a narrower terminal painted its first frame
+ * wrapped at 100 columns and Ink's `<Static>` printed those rows for good; the resize that
+ * followed wrapped the same rows again and re-emitted settled content (review S11). The
+ * stream's own dimensions are known before the first render, so the first paint is already
+ * at the terminal's real width.
+ */
+function streamDims(stream: unknown): { cols: number; rows: number } {
+  const out = stream as { columns?: unknown; rows?: unknown } | undefined
+  const columns = typeof out?.columns === 'number' && out.columns > 0 ? out.columns : undefined
+  const rows = typeof out?.rows === 'number' && out.rows > 0 ? out.rows : undefined
+  if (columns !== undefined && rows !== undefined) return { cols: columns, rows }
+  const proc = process.stdout as unknown as { columns?: number; rows?: number }
+  return {
+    cols: columns ?? (typeof proc.columns === 'number' && proc.columns > 0 ? proc.columns : 100),
+    rows: rows ?? (typeof proc.rows === 'number' && proc.rows > 0 ? proc.rows : 30),
+  }
+}
+
+/**
+ * What has already been handed to Ink's `<Static>` for one session.
+ *
+ * `<Static>` prints each row of its `items` array once and keeps an internal index of how
+ * many it printed; it can never take a row back. The feed is therefore **append-only**: rows
+ * already emitted stay exactly as printed, and a render only appends rows for transcript
+ * items that settled since. Rewrapping the committed rows on a resize used to grow the array
+ * and make `<Static>` print its tail again — a settled answer's end marker appeared twice
+ * (review S11).
+ */
+interface StaticFeed {
+  sessionId: string
+  /** The content width the emitted rows were wrapped at. */
+  width: number
+  /** How many leading transcript items have been printed. */
+  items: number
+  /** Those items, so a replaced or replayed transcript starts a fresh feed. */
+  refs: Item[]
+  /** The append-only row list `<Static>` is given. */
+  rows: RenderedLine[]
+  /** Bumped when the feed is reset, so `<Static>` remounts with a fresh printed-row index. */
+  generation: number
 }
 
 /**
@@ -319,7 +377,10 @@ export function App({
   const capabilities = state.bridgeMethods
   const shortcuts = profileShortcuts(profile?.shortcutOverrides, profile?.extraShortcuts)
   const [, setTick] = useState(0)
-  const [dims, setDims] = useState({ cols: 100, rows: 30 })
+  // The stream is read BEFORE the first paint: the initial dimensions are the terminal's
+  // real ones, so nothing is wrapped at a placeholder width and reprinted on resize (S11).
+  const { stdout } = useStdout()
+  const [dims, setDims] = useState(() => streamDims(stdout))
   const [input, setInput] = useState('')
   const [cursor, setCursor] = useState(0)
   /**
@@ -451,8 +512,19 @@ export function App({
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
   renderCache.current ??= createLogRenderCache()
+  /**
+   * The append-only rows Ink's `<Static>` has been given this session (S11): rows already
+   * printed stay byte-for-byte as printed and only newly settled items' rows are appended.
+   */
+  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, items: 0, refs: [], rows: [], generation: 0 })
+  /**
+   * A private render cache for the one question a resize asks: how many rows the items
+   * already printed occupy at the new width. Keeping it apart from `renderCache` means the
+   * measurement never replaces the live transcript's cached render.
+   */
+  const staticPrefixCache = useRef<LogRenderCache | undefined>(undefined)
+  staticPrefixCache.current ??= createLogRenderCache()
   const { exit, suspendTerminal } = useApp()
-  const { stdout } = useStdout()
   const { stdin } = useStdin()
   const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
   const palette = PALETTES[resolvedTheme]
@@ -478,7 +550,10 @@ export function App({
       off?: (event: string, listener: () => void) => void
     }
     const update = (): void => {
-      setDims({ cols: stream.columns ?? 100, rows: stream.rows ?? 30 })
+      const next = streamDims(stream)
+      // The same size keeps the same state object: the effect's first run (already applied by
+      // the lazy initial state) then costs only the tick.
+      setDims(previous => (previous.cols === next.cols && previous.rows === next.rows ? previous : next))
       setTick(value => value + 1)
     }
     update()
@@ -1847,6 +1922,31 @@ export function App({
       : { text: '? for shortcuts', flash: false }
   const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
 
+  const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
+  // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
+  // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
+  const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
+  const bottomLines: RenderedLine[] = activePicker !== undefined
+    ? []
+    : searchOpen
+      // Search owns the bottom row while it is open: the query, the match count and the
+      // keys that move between matches.
+      ? [searchBarLine(searchQuery, searchMatches.length, searchIndex, width)]
+      : menu.length > 0
+        ? menuView
+        : mentionView.length > 0
+          ? mentionView
+          : helpOpen ? helpGrid.lines : footerView
+  /**
+   * The composer, bounded and scrolled to the caret (review S13).
+   *
+   * A long wrapped draft used to grow the composer without limit: on a 40x10 terminal it
+   * pushed the transcript off the frame (breaking the 1-row fullscreen invariant) and left
+   * neither the end of the draft nor the cursor on screen. The rows are capped at
+   * {@link MAX_COMPOSER_ROWS} and at whatever the frame has left after the rest of the
+   * chrome and a {@link MIN_TRANSCRIPT_ROWS} transcript floor, then windowed so the row
+   * carrying the cursor — and, with the caret at the end, the newest text — stays visible.
+   */
   const inputView: RenderedLine[] = (() => {
     const placeholder = state.switching
       ? 'Switching session…'
@@ -1882,34 +1982,37 @@ export function App({
       if (afterText.length > 0) spans.push({ text: afterText, ...pill })
     }
     if (at === undefined) spans.push({ text: ' ', inverse: true })
-    return wrapParagraphs(spans, Math.max(4, width - 2)).map((line, index) => ({
-      spans: [{ text: index === 0 ? '› ' : '  ', ...(index === 0 ? { color: 'accent', bold: true } : {}) }, ...line.spans],
+    const wrapped = wrapParagraphs(spans, Math.max(4, width - 2))
+    // The wrapped row carrying the caret: the one holding the inverse cursor cell (a caret
+    // at the end of the draft is drawn as a trailing inverse space).
+    let cursorRow = wrapped.length - 1
+    for (let index = 0; index < wrapped.length; index += 1) {
+      if ((wrapped[index]?.spans ?? []).some(span => span.inverse === true)) { cursorRow = index; break }
+    }
+    // Rows the frame paints whatever the composer does: the activity block, the queue strip,
+    // the two rules and the bottom block. The composer takes what is left — capped, and
+    // leaving the transcript its floor while the frame has room for it.
+    const chrome = activity.length + queueView.length + 1 + 1 + bottomLines.length
+    const available = Math.max(1, rows - chrome)
+    const maxRows = Math.max(1, Math.min(MAX_COMPOSER_ROWS, available - MIN_TRANSCRIPT_ROWS))
+    const height = Math.min(wrapped.length, maxRows)
+    // Scroll so the caret row is inside the window; at the tail that shows the newest text.
+    const first = Math.max(0, Math.min(cursorRow - (height - 1), wrapped.length - height))
+    return wrapped.slice(first, first + height).map((line, index) => ({
+      spans: [
+        { text: first + index === 0 ? '› ' : '  ', ...(first + index === 0 ? { color: 'accent', bold: true } : {}) },
+        ...line.spans,
+      ],
     }))
   })()
-
-  // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
-  // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
-  const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
-  const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
-  const bottomLines: RenderedLine[] = activePicker !== undefined
-    ? []
-    : searchOpen
-      // Search owns the bottom row while it is open: the query, the match count and the
-      // keys that move between matches.
-      ? [searchBarLine(searchQuery, searchMatches.length, searchIndex, width)]
-      : menu.length > 0
-        ? menuView
-        : mentionView.length > 0
-          ? mentionView
-          : helpOpen ? helpGrid.lines : footerView
   const pickerOpen = activePicker !== undefined && pickerView !== undefined
   const fixedLines = pickerOpen
     ? 1 + pickerView.lines.length
     : activity.length + queueView.length + 1 + inputView.length + 1 + bottomLines.length
-  // With a picker open the picker owns the hard budget (`rows - 1`), so the transcript gets
-  // whatever remains — down to 0 rows on a tiny terminal — and never a forced 3-row floor
-  // that would push the modal past the frame and overlap it.
-  const viewportHeight = pickerOpen ? Math.max(0, rows - fixedLines) : Math.max(3, rows - fixedLines)
+  // The fullscreen frame paints exactly `rows` rows: the transcript takes what the chrome
+  // leaves, down to 0 on a tiny terminal. A picker owns the hard budget (`rows - 1`), and a
+  // bounded composer means neither case needs a forced floor that would push past the frame.
+  const viewportHeight = Math.max(0, rows - fixedLines)
   const slice = sliceViewport(logLines, viewportHeight, anchor)
 
   // The timeline rail: only worth its two columns on a terminal wide enough to spare
@@ -2841,7 +2944,54 @@ export function App({
     rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth),
     width,
   )
-  const committedView = inlineView(fullscreen, committedLines, width)
+  // ---- inline `<Static>` feed (review S11) ---------------------------------------------------
+  // `<Static>` prints each row once and keeps its own printed-row index, so the list it is
+  // given must only ever grow. Rows already printed stay exactly as printed — rewrapping them
+  // on a resize is what re-emitted a settled answer — and only rows for transcript items that
+  // settled since are appended.
+  let staticRows: RenderedLine[] = []
+  if (!fullscreen) {
+    // The same boundary `buildLogLinesSplit` used: the first item whose rows can still change.
+    const liveItem = mutableTailStart(state, profile)
+    const feed = staticFeed.current
+    const prefixSame = feed.sessionId === state.sessionId
+      && feed.refs.length <= state.items.length
+      && feed.refs.every((item, index) => state.items[index] === item)
+    if (!prefixSame) {
+      // A different session, a replayed transcript or a replaced item: start a fresh feed and
+      // let `<Static>` remount with a new key, so its printed-row index starts at zero again.
+      staticFeed.current = {
+        sessionId: state.sessionId, width: contentWidth, items: 0, refs: [],
+        rows: [], generation: feed.generation + 1,
+      }
+    }
+    const current = staticFeed.current
+    if (liveItem > current.items) {
+      let printedRows: number
+      if (current.width === contentWidth) {
+        // Same width: the printed rows are a prefix of the committed rows.
+        printedRows = current.rows.length
+      } else if (current.items === 0) {
+        printedRows = 0
+      } else {
+        // A resize landed between commits: measure where the already-printed items end at the
+        // new width (through a private cache, so the live render's cache is untouched) and
+        // append only the rows of the items that settled since.
+        const prefixState: SessionState = { ...state, items: state.items.slice(0, current.items) }
+        printedRows = buildLogLinesSplit(
+          prefixState, contentWidth, expanded, palette, folds, staticPrefixCache.current, profile,
+        ).lines.length
+      }
+      const fresh = committedLines.slice(Math.min(printedRows, committedLines.length))
+      if (fresh.length > 0) {
+        current.rows = [...current.rows, ...inlineView(false, fresh, width)]
+        current.width = contentWidth
+        current.items = liveItem
+        current.refs = state.items.slice(0, liveItem)
+      }
+    }
+    staticRows = current.rows
+  }
   const liveTailView = inlineView(fullscreen, liveTail, width)
   const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
   const activityView = safeRows(activity, width)
@@ -2862,7 +3012,7 @@ export function App({
           </Box>
         )
         : (
-          <Static key={state.sessionId} items={committedView}>
+          <Static key={`${state.sessionId}:${staticFeed.current.generation}`} items={staticRows}>
             {(line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />}
           </Static>
         )}

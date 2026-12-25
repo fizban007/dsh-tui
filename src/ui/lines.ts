@@ -10,8 +10,8 @@ import { markdownLines, streamingMarkdownLines } from './markdown.js'
 import { pairDiffBlock, renderDiffTextSpans, renderUnifiedDiff, type DiffSegment } from './diff.js'
 
 import {
-  cellWidth, clampRow, decorOf, duration, fitText, graphemeWidth, gutter, kfmt, mergeSpans, padText, pastTense, plain,
-  reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
+  cellWidth, clampRow, decorOf, duration, fitText, graphemeSegments, graphemeWidth, gutter, kfmt, mergeSpans, padText,
+  pastTense, plain, reasoningTitle, sanitizeRow, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
 } from './text.js'
 import type { ClickTarget, FoldOverrides, RenderedLine, Span } from './text.js'
 
@@ -19,9 +19,9 @@ import type { ClickTarget, FoldOverrides, RenderedLine, Span } from './text.js'
 // measurement, wrapping and sanitization). Re-exported here so every existing importer of
 // this module keeps working untouched.
 export {
-  cellWidth, clampRow, decorOf, duration, fitText, graphemeWidth, gutter, kfmt, mergeSpans, padText, pastTense, plain,
-  reasoningTitle, sanitizeRow, sanitizeRowCached, sanitizeTerminalText, shortPath, wrapParagraphs, wrapSpans,
-  type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
+  cellWidth, clampRow, decorOf, duration, fitText, graphemeSegments, graphemeWidth, gutter, kfmt, mergeSpans, padText,
+  pastTense, plain, reasoningTitle, sanitizeRow, sanitizeRowCached, sanitizeTerminalText, shortPath, wrapParagraphs,
+  wrapSpans, type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from './text.js'
 /**
  * A profile's argument-summary hook, as `headerSpans` consumes it: given a tool name
@@ -437,6 +437,14 @@ interface RenderTrack {
   splitLine: number | undefined
   /** Line offset per item index (only filled for the items this render walked). */
   itemLines?: number[]
+  /**
+   * Line offset of the tool group that consumed each tool result, keyed by the result's
+   * item id. A group draws its results out of transcript order (every result of a step
+   * arrives after all its calls), so a result's own rows start where its group does: a
+   * live-tail split naming a consumed result has to point at the group's first row, not
+   * past the rows already emitted for it.
+   */
+  consumedLines?: Map<number, number>
 }
 
 /** One finalized run of transcript items: everything up to and including a `turn-end`. */
@@ -809,7 +817,19 @@ function renderLogItems(
   const lead = (): Span[] => st.inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
   for (let i = start; i < items.length; i++) {
     const item = items[i]
-    if (item === undefined || consumed.has(item.id)) continue
+    if (item === undefined) continue
+    if (consumed.has(item.id)) {
+      // A result its call's group already drew: its rows began where that group did, so a
+      // live-tail split naming this item points at the group's first row. Recording it
+      // keeps the tail honest when the split lands on an out-of-order result (interleaved
+      // parallel calls, where the results come after every call of the step).
+      const groupLine = track?.consumedLines?.get(item.id)
+      if (track !== undefined && groupLine !== undefined) {
+        if (track.itemLines !== undefined) track.itemLines[i] = groupLine
+        if (track.splitLine === undefined && i === track.splitItem) track.splitLine = groupLine
+      }
+      continue
+    }
     // Recorded before anything is emitted for this item, so the gap row leading into the
     // live tail belongs to the live tail too (it is what `<Static>` must not print yet).
     if (track !== undefined) {
@@ -919,24 +939,37 @@ function renderLogItems(
         break
       }
       case 'tool-call': {
-        if (ctx.profile?.tools?.isLaneTool?.(item.name) === true) {
+        // Group by the class the live-tail split measures (`toolGroupClass`), so a rendered
+        // group is exactly the item run `mutableTailStart` sees. A lane call sitting among
+        // ordinary calls — `read`, `subagent`, then the `read` result — starts its own
+        // group instead of being swallowed into theirs, so its live rows are never
+        // committed early and a folded group can never hold a lane's running summary.
+        const cls = toolGroupClass(item, ctx.profile)
+        // The line a consumed result's group starts on (the row's own item offset, gap
+        // included), recorded so a live-tail split naming an out-of-order result lands on
+        // the group's first row.
+        const groupLine = out.length
+        if (cls === 'lane') {
           // Profile lane tools (a provider's worker calls): consecutive calls of the
-          // same kind render as their own lanes, one per call.
-          const isLane = (name: string): boolean => ctx.profile?.tools?.isLaneTool?.(name) === true
+          // same class render as their own lanes, one per call.
           const entries: ToolEntry[] = []
           let j = i
           while (j < items.length) {
             const next = items[j]
-            if (next?.kind === 'tool-call' && isLane(next.name)) {
+            if (next?.kind === 'tool-call' && toolGroupClass(next, ctx.profile) === 'lane') {
               const result = results.get(next.callId)
-              if (result !== undefined) consumed.add(result.id)
+              if (result !== undefined) {
+                consumed.add(result.id)
+                track?.consumedLines?.set(result.id, groupLine)
+              }
               const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
               entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
               j++
               continue
             }
-            if (next?.kind === 'tool-result' && isLane(next.name)) {
+            if (next?.kind === 'tool-result' && toolGroupClass(next, ctx.profile) === 'lane') {
               consumed.add(next.id)
+              track?.consumedLines?.set(next.id, groupLine)
               j++
               continue
             }
@@ -957,21 +990,33 @@ function renderLogItems(
           i = j - 1
           break
         }
-        const shell = item.name === 'bash'
+        const shell = cls === 'bash'
         const entries: ToolEntry[] = []
         let j = i
         while (j < items.length) {
           const next = items[j]
           if (next === undefined) break
-          if (next.kind === 'tool-call' && (next.name === 'bash') === shell) {
+          // Same class run only: a lane call inside an ordinary run ends this group, so the
+          // lane keeps its own rows (and its own liveness) instead of being summarized into
+          // a folded group whose summary can then go stale.
+          if (toolGroupClass(next, ctx.profile) !== cls) break
+          if (next.kind === 'tool-call') {
             const result = results.get(next.callId)
             const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
             entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
-            if (result !== undefined) consumed.add(result.id)
+            if (result !== undefined) {
+              consumed.add(result.id)
+              track?.consumedLines?.set(result.id, groupLine)
+            }
             j++
             continue
           }
-          if (next.kind === 'tool-result' && (next.name === 'bash') === shell) { consumed.add(next.id); j++; continue }
+          if (next.kind === 'tool-result') {
+            consumed.add(next.id)
+            track?.consumedLines?.set(next.id, groupLine)
+            j++
+            continue
+          }
           break
         }
         gap('tool')
@@ -1067,7 +1112,11 @@ export function buildLogLinesSplit(
   profile?: ProfileExtension,
 ): LogRender {
   const activeProfile = activeProfileOf(state, profile)
-  const w = Math.max(24, width)
+  // The real terminal width decides the wrap: a 24-cell floor wrapped rows wider than a
+  // narrow terminal, and the paint gate (clamp/sanitize) then silently dropped the tail of
+  // every row (review S12). `wrapSpans`/`markdownLines` clamp to 4 cells themselves, so a
+  // tiny width still renders one grapheme per row instead of losing text.
+  const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
   const ctx: LogContext = {
     width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,
     ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
@@ -1137,6 +1186,7 @@ export function buildLogLinesSplit(
   const track: RenderTrack = {
     splitItem: liveItem,
     splitLine: undefined,
+    consumedLines: new Map<number, number>(),
     ...(itemLines === undefined ? {} : { itemLines }),
   }
   renderLogItems(items, results, state, ctx, folds, out, turnOffsets, st, consumed, start, boundary, track)
@@ -1222,7 +1272,8 @@ function activeTurnCollapsed(state: SessionState, folds: FoldOverrides): boolean
  * the real assistant message lands. Hidden while the active turn is folded.
  */
 export function streamingLines(state: SessionState, width: number, folds: FoldOverrides = {}): RenderedLine[] {
-  const w = Math.max(24, width)
+  // Same rule as the committed transcript (review S12): wrap to the cells the terminal has.
+  const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
   const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
   if (liveText.length === 0 || activeTurnCollapsed(state, folds)) return []
   const mark = [{ text: BRANCH, color: 'rule' }]

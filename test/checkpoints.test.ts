@@ -750,7 +750,9 @@ describe('restoring a checkpoint tree', () => {
     expect(turn2).toBeDefined()
 
     const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
-    expect(restored).toEqual({ ok: true, restored: 3, removed: 1 })
+    // Two files are written (a.txt changed, b.txt was deleted); staged.txt already matches
+    // the target tree, so it is not checked out at all (v0.5.3 S03).
+    expect(restored).toEqual({ ok: true, restored: 2, removed: 1 })
     // a.txt is back to its turn-1 content, b.txt is back, c.txt is gone.
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('after turn 1\n')
     expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('created in turn 1\n')
@@ -807,7 +809,8 @@ describe('restoring a checkpoint tree', () => {
 
     // The rewind is started from `sub` but must put the whole repository back.
     const restored = await restoreGitTree(sub, turn1 as string, { currentTree: turn2 as string })
-    expect(restored).toEqual({ ok: true, restored: 3, removed: 2 })
+    // root.txt and sub/s.txt are written; a.txt is unchanged and left alone (v0.5.3 S03).
+    expect(restored).toEqual({ ok: true, restored: 2, removed: 2 })
     expect(readFileSync(join(repo, 'root.txt'), 'utf8')).toBe('root two\n')
     expect(existsSync(join(repo, 'rootnew.txt'))).toBe(false)
     expect(readFileSync(join(sub, 's.txt'), 'utf8')).toBe('sub two\n')
@@ -2650,5 +2653,121 @@ describe('checkpoint tree pins survive git gc (v0.5.3 B11)', () => {
     expect(bad.ok).toBe(false)
     expect(bad.available).toBe(false)
     expect(bad.error).toContain('not a git tree id')
+  })
+})
+
+describe('restore writes only files that changed and prunes what it removes (v0.5.3 S03, S04)', () => {
+  it('leaves a 0600 file untouched when its bytes already match the target tree (S03)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'secret.key'), 'private key material\n', 'utf8')
+    chmodSync(join(repo, 'secret.key'), 0o600)
+    git(repo, 'add', 'secret.key')
+    git(repo, 'commit', '-qm', 'add secret')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    // The `/rewind 0` shape: snapshot the working tree, then restore the checkpoint's tree.
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    // Nothing differed from the tree, so nothing was checked out: `checkout-index -a -f`
+    // used to rewrite the file and let git recreate it with the umask's `0644`.
+    expect(restored.restored).toBe(0)
+    expect(statSync(join(repo, 'secret.key')).mode & 0o777).toBe(0o600)
+    expect(readFileSync(join(repo, 'secret.key'), 'utf8')).toBe('private key material\n')
+  })
+
+  it('keeps a restrictive mode when the content really changed (S03)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'secret.key'), 'v1\n', 'utf8')
+    chmodSync(join(repo, 'secret.key'), 0o600)
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    writeFileSync(join(repo, 'secret.key'), 'v2\n', 'utf8')
+    chmodSync(join(repo, 'secret.key'), 0o600)
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(restored.restored).toBe(1)
+    expect(readFileSync(join(repo, 'secret.key'), 'utf8')).toBe('v1\n')
+    // Git recreated the file; its owner-only bits survive the checkout.
+    expect(statSync(join(repo, 'secret.key')).mode & 0o777).toBe(0o600)
+  })
+
+  it('follows the target tree executable bit while keeping owner-only bits (S03)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'tool.sh'), '#!/bin/sh\necho v1\n', 'utf8')
+    chmodSync(join(repo, 'tool.sh'), 0o755)
+    git(repo, 'add', 'tool.sh')
+    git(repo, 'commit', '-qm', 'add tool')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    writeFileSync(join(repo, 'tool.sh'), '#!/bin/sh\necho v2\n', 'utf8')
+    chmodSync(join(repo, 'tool.sh'), 0o600)
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(restored.restored).toBe(1)
+    // Owner-only bits are kept, and the tree's executable bit is applied on top (0700).
+    const mode = statSync(join(repo, 'tool.sh')).mode & 0o777
+    expect(mode & 0o111).toBe(0o100)
+    expect(mode & 0o077).toBe(0)
+  })
+
+  it('removes `..abc`, a dangling symlink, and prunes the directories it empties (S04)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(turn1).toBeDefined()
+
+    // A later turn creates a name that merely starts with two dots, a symlink whose target
+    // is missing, and a file in a subdirectory.
+    writeFileSync(join(repo, '..abc'), 'dots\n', 'utf8')
+    symlinkSync('missing-target', join(repo, 'link'))
+    mkdirSync(join(repo, 'sub'), { recursive: true })
+    writeFileSync(join(repo, 'sub', 'a'), 'nested\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(turn2).toBeDefined()
+    const listed = await gitTreePaths(repo, turn2 as string)
+    expect(listed).toEqual(expect.arrayContaining(['..abc', 'link', 'sub/a']))
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored).toEqual({ ok: true, restored: 0, removed: 3 })
+    expect(existsSync(join(repo, '..abc'))).toBe(false)
+    expect(() => lstatSync(join(repo, 'link'))).toThrow()
+    expect(existsSync(join(repo, 'sub', 'a'))).toBe(false)
+    // The emptied directory is pruned too; the repository root itself stays.
+    expect(existsSync(join(repo, 'sub'))).toBe(false)
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true)
+  })
+
+  it('reports a candidate that is a directory on disk instead of claiming success (S04)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(turn1).toBeDefined()
+
+    // A later turn: a regular file `blocked` that is a directory by the time of the restore.
+    writeFileSync(join(repo, 'blocked'), 'was a file\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(turn2).toBeDefined()
+    rmSync(join(repo, 'blocked'))
+    mkdirSync(join(repo, 'blocked'))
+    writeFileSync(join(repo, 'blocked', 'kept.txt'), 'untracked work\n', 'utf8')
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toContain('could not remove')
+    expect(restored.error).toContain('blocked')
+    expect(restored.removed).toBe(0)
+    // The directory standing in the file's place holds work no snapshot describes.
+    expect(readFileSync(join(repo, 'blocked', 'kept.txt'), 'utf8')).toBe('untracked work\n')
   })
 })

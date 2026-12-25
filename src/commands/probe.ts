@@ -55,6 +55,12 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
       bridge: caps?.dshTui ?? null,
       overlay: active.overlaySummary,
       diagnostics: active.diagnostics(),
+      // `--overlay` in JSON mode: the requested overlay text travels inside the object, so
+      // stdout stays one JSON document a caller can `JSON.parse` (a plain-text block
+      // appended after it broke every machine-readable consumer — review B10).
+      ...(options.json && options.showOverlay
+        ? { overlayPath: active.overlayPath, overlayText: active.overlayText }
+        : {}),
     }
     if (options.json) {
       console.log(JSON.stringify(report, null, 2))
@@ -74,7 +80,9 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
         for (const line of report.diagnostics.slice(0, 12)) console.log(`  ${line}`)
       }
     }
-    if (options.showOverlay) console.log(`\n--- overlay (${active.overlayPath}) ---\n${active.overlayText}`)
+    // Human mode prints the overlay as a trailing block; JSON mode already carries it in
+    // the report object above, so nothing follows the JSON document on stdout.
+    if (options.showOverlay && !options.json) console.log(`\n--- overlay (${active.overlayPath}) ---\n${active.overlayText}`)
     await active.close()
     return 0
   } finally {

@@ -5092,3 +5092,159 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
     expect(sent).toEqual(['onetwo'])
   }, 20_000)
 })
+
+describe('inline Static freeze and bounded composer (S11, S13)', () => {
+  /** How many times `marker` occurs in `text`. */
+  function occurrences(text: string, marker: string): number {
+    return text.split(marker).length - 1
+  }
+
+  /** Screen rows of one Ink frame: escapes stripped, blanks kept so index = screen row. */
+  function frameRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** One settled turn whose answer ends in a marker that is easy to count in the output. */
+  function settledState(): SessionState {
+    return baseState([
+      { id: 1, kind: 'user', text: 'greet me' },
+      { id: 2, kind: 'assistant', text: `${'HELLO '.repeat(32)}ENDMARK` },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false })
+  }
+
+  function mountInline(
+    controller: SessionController,
+    columns: number,
+    rows = 30,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  function mountFullscreenDebug(
+    controller: SessionController,
+    columns: number,
+    rows: number,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      // `debug` paints the whole frame from the top, so a frame's rows are the screen rows.
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('prints a settled answer once when an inline session resumes on a 30-column terminal (S11)', async () => {
+    // The first paint used a hardcoded 100 columns, so the committed rows were wrapped at
+    // 100 and printed by `<Static>`; the resize that followed rewrapped them at 30, grew the
+    // item list, and `<Static>` printed its tail again — the end marker came out twice.
+    const { controller } = fakeController(settledState())
+    const { app, stdout } = mountInline(controller, 30)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(occurrences(out, 'ENDMARK')).toBe(1)
+    // The first paint really was at the terminal's own width.
+    expect(out).toContain('─'.repeat(30))
+  }, 20_000)
+
+  it('does not re-emit settled rows when an inline session shrinks from 100 to 30 columns (S11)', async () => {
+    const first = settledState()
+    const { controller, set } = fakeController(first)
+    const { app, stdout } = mountInline(controller, 100)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    // The terminal narrows: the frame is redrawn at 30 columns.
+    stdout.columns = 30
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    // Nothing settled since, so nothing may be appended to the printed rows.
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    // A turn that settles after the resize still prints — exactly once, and without
+    // rewrapping the rows already on screen. The earlier items keep their identities, as
+    // the controller appends to its list rather than rebuilding it.
+    set({
+      ...first,
+      items: [
+        ...first.items,
+        { id: 4, kind: 'user', text: 'again' },
+        { id: 5, kind: 'assistant', text: 'LATERMARK' },
+        { id: 6, kind: 'turn-end', outcome: 'completed' },
+      ],
+    })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(occurrences(out, 'ENDMARK')).toBe(1)
+    expect(occurrences(out, 'LATERMARK')).toBe(1)
+    // The frame that was painted after the resize is the 30-column one.
+    expect(stdout.lastFrame()).toContain('─'.repeat(30))
+    expect(stdout.lastFrame()).not.toContain('─'.repeat(31))
+  }, 20_000)
+
+  it('bounds the composer and keeps the caret and tail on screen at 40x10 (S13)', async () => {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'hi' },
+      { id: 2, kind: 'assistant', text: 'TRANSCRIPT-ROW' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountFullscreenDebug(controller, 40, 10)
+    await tick()
+    const draft = `begin${'X'.repeat(400)}end`
+    stdin.write(draft)
+    await tick()
+    const tail = frameRows(stdout.frames().at(-1) ?? '')
+    // The fullscreen frame is the terminal's own height and never wider than it.
+    expect(tail.filter(row => row.length > 0).length).toBeLessThanOrEqual(10)
+    for (const row of tail) expect(cellWidth(row), JSON.stringify(row)).toBeLessThanOrEqual(40)
+    // The composer is bounded, and its window has scrolled to the caret at the end: the
+    // draft's tail is on screen while the transcript above it still has rows.
+    const composerRows = tail.filter(row => row.includes('X'))
+    expect(composerRows.length).toBeGreaterThanOrEqual(1)
+    expect(composerRows.length).toBeLessThanOrEqual(6)
+    expect(tail.some(row => row.includes('X') && row.includes('end')), JSON.stringify(tail)).toBe(true)
+    expect(tail.some(row => row.includes('TRANSCRIPT-ROW')), JSON.stringify(tail)).toBe(true)
+
+    // Moving the caret to the start scrolls the same window to the head of the draft.
+    stdin.write('\x01')
+    await tick()
+    const head = frameRows(stdout.frames().at(-1) ?? '')
+    expect(head.some(row => row.includes('begin')), JSON.stringify(head)).toBe(true)
+    for (const row of head) expect(cellWidth(row), JSON.stringify(row)).toBeLessThanOrEqual(40)
+    app.unmount()
+    await tick()
+  }, 20_000)
+})

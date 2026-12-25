@@ -4,8 +4,10 @@
  * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
- * `agentPresets`, `dst/btw` needs `sessionData` plus `agents`, and the whole `flare/*`
- * surface needs the Flare provider).
+ * `agentPresets`, `dst/btw` needs `sessionData` plus `agents`, the `flare/*` surface needs
+ * the Flare provider, and the Flare side-question verbs additionally need the agent plugin
+ * mounted on it — `flare/btw` and `flare/btw-cancel` are advertised per verb from the
+ * provider's `runBtw` / `cancelBtw` functions).
  * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
  * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
  * this plugin is still subscribed.
@@ -16,7 +18,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
-import { bridgeCapabilities, type BridgeServiceAvailability } from './capabilities.js'
+import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
 import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
@@ -144,34 +146,13 @@ class BridgeServer extends BaseServer {
    * never cached: a service that goes away must stop being advertised.
    *
    * Each probe is the narrow check the corresponding handler needs — the capability is
-   * only advertised when the verb would actually work. `service()` resolves through
-   * `ctx.get` inside a try/catch (then a guarded property read), so a missing optional
-   * service never trips a Cordis inject guard.
+   * only advertised when the verb would actually work (the probes themselves live in
+   * `probeServiceAvailability`, pure and testable without loading dsh). `serviceOf`
+   * resolves through `ctx.get` inside a try/catch (then a guarded property read), so a
+   * missing optional service never trips a Cordis inject guard.
    */
   private serviceAvailability(): BridgeServiceAvailability {
-    const sessionData = serviceOf(this.ctxRef, 'sessionData')
-    const permissionPresets = serviceOf(this.ctxRef, 'permissionPresets')
-    const agentPresets = serviceOf(this.ctxRef, 'agentPresets')
-    const flare = serviceOf(this.ctxRef, 'flare')
-    const agents = serviceOf(this.ctxRef, 'agents')
-    return {
-      sessionData: sessionData !== undefined && typeof sessionData.open === 'function',
-      permissionPresets: permissionPresets !== undefined && typeof permissionPresets.catalog === 'function',
-      agentPresets: agentPresets !== undefined
-        && (typeof agentPresets.remoteExportList === 'function'
-          || typeof agentPresets.list === 'function'
-          || typeof agentPresets.select === 'function'),
-      // The Flare provider service (`plugins/flare/index.js`): its `flare/*` verbs and the two
-      // Flare-only notification streams exist only when it is mounted.
-      flare: flare !== undefined,
-      // The subagent runner (`@deepseek-ai/dsh-subagent`): its lifecycle and child-session
-      // activity are relayed on `dsh-tui/subagent-progress` only when it is mounted.
-      subagents: serviceOf(this.ctxRef, 'subagents') !== undefined,
-      // `agents` with `createFromData` (`@deepseek-ai/dsh-agent-loop`) is what spins up the
-      // ephemeral child a `dst/btw` side question runs on: without it the verb would only
-      // fail, so it is advertised together with `sessionData` only when this probe holds.
-      agents: agents !== undefined && typeof agents.createFromData === 'function',
-    }
+    return probeServiceAvailability(name => serviceOf(this.ctxRef, name))
   }
 
   /** The host `./flare.ts` handlers need: the provider service plus session lookups. */

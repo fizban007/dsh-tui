@@ -201,6 +201,27 @@ describe('dst setup: --flare-url', () => {
     expect(() => normalizeFlareUrl('http://user@host:8001')).toThrow(/must not embed credentials/)
   })
 
+  it('rejects an endpoint that names no host before any profile directory exists (B09)', () => {
+    // `http://` passes an `http://` prefix test yet names no endpoint at all: writing it
+    // into the flare profile produced an install that reported success and then failed its
+    // first probe with no adapter registered.
+    for (const bad of ['http://', 'https://', 'http://:8001', 'http://?x=1']) {
+      expect(() => normalizeFlareUrl(bad), bad).toThrow(SetupInputError)
+      expect(() => normalizeFlareUrl(bad), bad).toThrow(/must name a host/)
+    }
+    // A real endpoint still passes unchanged, and the earlier messages are untouched.
+    expect(normalizeFlareUrl('https://flare.example:8001')).toBe('https://flare.example:8001')
+    expect(() => normalizeFlareUrl('http://user:pass@host:8001')).toThrow(/must not embed credentials/)
+
+    // The check runs before anything is written: the DSH_HOME is not even given a
+    // `profiles/` directory.
+    const packageRoot = makePackageRoot()
+    const home = temp('dsh-home-')
+    expect(() => installProfiles({ packageRoot, dshHome: home, profiles: ['flare'], flareUrl: 'http://' }))
+      .toThrow(SetupInputError)
+    expect(existsSync(join(home, 'profiles'))).toBe(false)
+  })
+
   it('rewrites only llm-flare baseURL and leaves every other row intact', () => {
     const rewritten = rewriteFlareBaseUrl(FIXTURE_PATCH, 'http://gpu.example:9000')
     expect(rewritten).toContain('    baseURL: http://gpu.example:9000\n')
@@ -322,6 +343,13 @@ describe('dst setup: CLI', () => {
     expect(await main(['setup', '--flare-url', 'http://user:pw-marker@host:8001'])).toBe(2)
     expect(error.mock.calls.flat().join('\n')).toContain('must not embed credentials')
     expect(error.mock.calls.flat().join('\n')).not.toContain('pw-marker')
+
+    // A host-less endpoint exits 2 and creates nothing (review B09).
+    const freshHome = temp('dsh-home-')
+    error.mockClear()
+    expect(await main(['setup', '--dsh-home', freshHome, '--only', 'flare', '--flare-url', 'http://'])).toBe(2)
+    expect(error.mock.calls.flat().join('\n')).toContain('must name a host')
+    expect(existsSync(join(freshHome, 'profiles'))).toBe(false)
   })
 
   it('advertises setup in --help', async () => {

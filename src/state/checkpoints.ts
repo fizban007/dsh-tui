@@ -1,7 +1,7 @@
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /**
  * Per-turn rewind checkpoints.
@@ -2921,7 +2921,16 @@ export async function gitTreePaths(cwd: string, tree: string, options: GitRunOpt
 }
 
 export type TreeEntriesResult =
-  | { ok: true; paths: string[]; gitlinks: Set<string> }
+  | {
+    ok: true
+    paths: string[]
+    gitlinks: Set<string>
+    /**
+     * The git mode of each non-gitlink entry (`100644`, `100755`, `120000`), so a restore
+     * knows the executable bit and the symlink kind of every path it writes.
+     */
+    modes: Map<string, string>
+  }
   | { ok: false; error: string }
 
 /**
@@ -2955,6 +2964,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
   if (formatted.ok) {
     const paths: string[] = []
     const gitlinks = new Set<string>()
+    const modes = new Map<string, string>()
     for (const entry of formatted.stdout.split('\0')) {
       if (entry.length === 0) continue
       const tab = entry.indexOf('\t')
@@ -2963,9 +2973,12 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
       const rel = entry.slice(tab + 1)
       if (rel.length === 0) continue
       if (mode === '160000') gitlinks.add(rel)
-      else paths.push(rel)
+      else {
+        paths.push(rel)
+        modes.set(rel, mode)
+      }
     }
-    return { ok: true, paths, gitlinks }
+    return { ok: true, paths, gitlinks, modes }
   }
   if (formatted.overflow === true) return overflow()
   const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
@@ -2975,6 +2988,7 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
   }
   const paths: string[] = []
   const gitlinks = new Set<string>()
+  const modes = new Map<string, string>()
   for (const entry of plain.stdout.split('\0')) {
     if (entry.length === 0) continue
     const tab = entry.indexOf('\t')
@@ -2983,9 +2997,12 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
     const rel = entry.slice(tab + 1)
     if (rel.length === 0) continue
     if (meta[0] === '160000' || meta[1] === 'commit') gitlinks.add(rel)
-    else paths.push(rel)
+    else {
+      paths.push(rel)
+      modes.set(rel, meta[0] ?? '')
+    }
   }
-  return { ok: true, paths, gitlinks }
+  return { ok: true, paths, gitlinks, modes }
 }
 
 /**
@@ -3293,6 +3310,40 @@ async function differingFromTree(
 }
 
 /**
+ * Every path of `tree` whose working-tree entry differs from it — by content, type or
+ * executable bit — read against the restore's temporary index (`git diff <tree>`, whose
+ * stat cache starts empty, so the comparison is by content).
+ *
+ * A restore writes only these paths: `git checkout-index -a -f` rewrote every file of the
+ * tree, replacing bytes that already matched (and, for a file git has to recreate, widening
+ * a restrictive mode such as `0600` to what the umask allows — v0.5.3 S03). No pathspec is
+ * passed, so a large tree cannot overflow the argv limit.
+ */
+async function changedFromTree(
+  root: string,
+  tree: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
+  const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree], root, env)
+  if (!result.ok) {
+    return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, result, 'git diff failed') }
+  }
+  return { ok: true, paths: new Set(result.stdout.split('\0').filter(entry => entry.length > 0)) }
+}
+
+/**
+ * The mode a restored file should end up with: the target tree's executable bit on the
+ * permission bits the file had before the checkout, so a restrictive mode (`0600`) is not
+ * widened to the umask default when git has to recreate the file (v0.5.3 S03).
+ */
+function restoredFileMode(previousMode: number, treeMode: string | undefined): number {
+  if (treeMode !== '100755') return previousMode & ~0o111
+  // Group/other readable already (0644, 0664): the executable bits mirror them; a
+  // restrictive owner-only file (0600) only gains the owner's execute bit (0700).
+  return (previousMode & 0o044) !== 0 ? previousMode | 0o111 : previousMode | 0o100
+}
+
+/**
  * Files the restore's checkout would overwrite or delete that no checkpoint holds
  * (audit S18).
  *
@@ -3550,6 +3601,10 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   // from the temporary index below so `checkout-index` cannot clobber the submodule.
   const target = listed.paths
   const targetGitlinks = listed.gitlinks
+  /** Git mode of each target file (`100644` / `100755` / `120000`), for the mode restore. */
+  const targetModes = listed.modes
+  /** Files actually written by the checkout (unchanged ones are left alone — S03). */
+  let restoredCount = 0
   // The pre-rewind tree's listing decides which files a later turn created, so it has
   // to be readable before anything is written: an overflowing or unreadable listing
   // used to skip the removals and still report success, leaving those files behind
@@ -3628,8 +3683,41 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
       currentGitlinks,
     )
     if (!obstruction.ok) return fail(obstruction.error)
-    const checkout = await gitChecked(['checkout-index', '-a', '-f'], root, env)
-    if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout))
+    // Only the files whose working-tree entry differs from the tree are written (v0.5.3
+    // S03): `checkout-index -a -f` rewrote every path of the tree, replacing bytes that
+    // already matched and letting git recreate — and so widen — a file with a restrictive
+    // mode. The comparison runs against the temporary index, so it sees the content, not
+    // the repository's own staged state.
+    const changed = await changedFromTree(root, tree, env)
+    if (!changed.ok) return fail(changed.error)
+    const toCheckout = target.filter(rel => !skipped.has(rel) && changed.paths.has(rel))
+    // The permission bits each file had before the checkout, so they survive it.
+    const previousModes = new Map<string, number>()
+    for (const rel of toCheckout) {
+      try {
+        const stat = lstatSync(resolve(root, rel))
+        if (stat.isFile()) previousModes.set(rel, stat.mode & 0o7777)
+      } catch { /* absent on disk: nothing to preserve */ }
+    }
+    if (toCheckout.length > 0) {
+      // `--stdin -z` keeps a large change set off the argv limit.
+      const checkout = await gitWithInput(
+        ['checkout-index', '-f', '-z', '--stdin'],
+        root,
+        env,
+        `${toCheckout.join('\0')}\0`,
+      )
+      if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout))
+      restoredCount = toCheckout.length
+      for (const rel of toCheckout) {
+        const previous = previousModes.get(rel)
+        const treeMode = targetModes.get(rel)
+        if (previous === undefined || treeMode === '120000') continue
+        try {
+          chmodSync(resolve(root, rel), restoredFileMode(previous, treeMode))
+        } catch { /* a mode that cannot be set leaves the umask default */ }
+      }
+    }
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true })
@@ -3657,31 +3745,65 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
       // must not claim the rewind finished (audit S17).
       return {
         ok: false,
-        restored: target.length,
+        restored: restoredCount,
         removed: 0,
         error: `could not ask git which paths the target tree ignores, so the files a later turn created were left in place: ${checked.error ?? 'git check-ignore failed'}`,
       }
     }
+    const failedRemovals: string[] = []
     for (const rel of candidates) {
       if (checked.ignored.has(rel)) continue
       const absolute = resolve(root, rel)
       const within = relative(root, absolute)
-      if (within.length === 0 || within.startsWith('..')) continue
-      if (!existsSync(absolute)) continue
+      // A path that leaves the repository is never touched. The guard is on whole `..`
+      // segments, not a `..` prefix: `..abc` is an ordinary file name a later turn created,
+      // and the old prefix test skipped it (v0.5.3 S04).
+      if (within.length === 0 || within === '..' || within.startsWith(`..${sep}`) || isAbsolute(within)) continue
+      // `lstat`, not `existsSync`: a dangling symlink (`link -> missing`) is a file the
+      // later turn created, and `existsSync` follows the link and reports it absent (S04).
+      let stat
       try {
+        stat = lstatSync(absolute)
+      } catch {
+        continue // already gone (or below something that is not a directory)
+      }
+      try {
+        if (stat.isDirectory()) {
+          // The checkout just replaced a file the recovery tree held with a directory the
+          // target tree needs (`obj` → `obj/a`): that directory is the target's, not a
+          // leftover. Any other directory at a blob's path holds content no snapshot
+          // describes, so it is reported rather than deleted.
+          if (target.some(entry => entry.startsWith(`${rel}/`))) continue
+          failedRemovals.push(`${rel} (a directory, not a file)`)
+          continue
+        }
         rmSync(absolute, { force: true })
         removed += 1
-      } catch { /* best effort: a file we cannot remove is left in place */ continue }
-      // Prune directories the removal emptied, stopping at the repository root.
+      } catch (error) {
+        failedRemovals.push(`${rel} (${error instanceof Error ? error.message : String(error)})`)
+        continue
+      }
+      // Prune the directories the removal emptied, stopping before the repository root.
+      // `rmdir` removes an empty directory only, so a directory that still holds anything
+      // stops the walk without a separate emptiness check.
       let parent = dirname(absolute)
-      while (parent !== root && parent.startsWith(root) && existsSync(parent)) {
+      while (parent !== root && parent.startsWith(`${root}${sep}`)) {
         try {
-          if (readdirSync(parent).length > 0) break
-          rmSync(parent, { recursive: false, force: true })
-        } catch { break }
+          rmdirSync(parent)
+        } catch {
+          break // not empty, already gone, or not removable
+        }
         parent = dirname(parent)
       }
     }
+    if (failedRemovals.length > 0) {
+      return {
+        ok: false,
+        restored: restoredCount,
+        removed,
+        error: `removed ${removed} file${removed === 1 ? '' : 's'} a later turn created, but could not remove ${failedRemovals.length}: ${failedRemovals.join(', ')} — the working tree is not fully restored`,
+      }
+    }
   }
-  return { ok: true, restored: target.length, removed }
+  return { ok: true, restored: restoredCount, removed }
 }

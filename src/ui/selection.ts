@@ -1,5 +1,5 @@
 /** Text selection for the fullscreen transcript: pi's double/triple-click word/line ranges and cell slicing. */
-import { cellWidth, type RenderedLine, type Span } from './text.js'
+import { cellWidth, graphemeSegments, graphemeWidth, type RenderedLine, type Span } from './text.js'
 
 export interface SelectionPoint { row: number; col: number }
 
@@ -99,13 +99,28 @@ export function selectionColumns(lineWidth: number, row: number, selection: Text
   return { start, end }
 }
 
-/** Characters of *text* whose cells overlap [start, end). */
+/**
+ * Whether a grapheme cluster of `width` cells that begins at column `col` is part of the
+ * selected range [start, end).
+ *
+ * Selection walks the same units the row was measured in (`graphemeSegments` +
+ * `graphemeWidth`), so a wide cluster — a ZWJ emoji like `👩‍💻`, a flag, a CJK ideograph, or
+ * a base with its combining mark (`e\u0301`) — is selected whole when any of its cells is
+ * and never half-copied (`👩‍💻 abc.t`). A zero-width cluster (a combining mark with no base
+ * of its own) belongs to the cell it sits at, so it is kept when that cell is selected.
+ */
+function clusterSelected(col: number, width: number, start: number, end: number): boolean {
+  if (col >= end) return false
+  return width === 0 ? col >= start : col + width > start
+}
+
+/** Characters of *text* whose cells overlap [start, end), one grapheme cluster at a time. */
 export function textInColumns(text: string, start: number, end: number): string {
   let out = ''
   let col = 0
-  for (const ch of text) {
-    const width = cellWidth(ch)
-    if (col >= start && col < end) out += ch
+  for (const cluster of graphemeSegments(text)) {
+    const width = graphemeWidth(cluster)
+    if (clusterSelected(col, width, start, end)) out += cluster
     col += width
   }
   return out
@@ -167,15 +182,19 @@ function inverseSpans(spans: Span[], start: number, end: number): Span[] {
   for (const span of spans) {
     let run = ''
     let runSelected: boolean | undefined
-    for (const ch of span.text) {
-      const selected = col >= start && col < end
+    // Grapheme clusters, not code points: the highlight has to split where the row was
+    // measured (`cellWidth`), so a ZWJ emoji or a base with its combining mark is painted
+    // as one unit and matches what a copy of the same columns yields.
+    for (const cluster of graphemeSegments(span.text)) {
+      const width = graphemeWidth(cluster)
+      const selected = clusterSelected(col, width, start, end)
       if (runSelected !== undefined && selected !== runSelected) {
         push(span, run, runSelected)
         run = ''
       }
       runSelected = selected
-      run += ch
-      col += cellWidth(ch)
+      run += cluster
+      col += width
     }
     if (run.length > 0 && runSelected !== undefined) push(span, run, runSelected)
   }

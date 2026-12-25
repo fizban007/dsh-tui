@@ -182,3 +182,32 @@ describe('diagnostic credential redaction', () => {
     }
   })
 })
+
+describe('probe --json --overlay stays machine-readable (review B10)', () => {
+  it('keeps stdout one JSON document that carries the overlay path and text', async () => {
+    const { out, err } = await captureConsole(() => runProbe({ target: target(), mode: 'stock', json: true, showOverlay: true }))
+    expect(err).toBe('')
+    // `JSON.parse` accepts the whole of stdout: the requested overlay travels inside the
+    // report object, not as a heading + YAML block appended after it (which made every
+    // machine-readable consumer's `JSON.parse` fail).
+    const report = JSON.parse(out) as { overlay?: unknown; overlayPath?: unknown; overlayText?: unknown }
+    expect(report.overlay).toBeDefined()
+    expect(typeof report.overlayPath).toBe('string')
+    expect(String(report.overlayPath).length).toBeGreaterThan(0)
+    expect(String(report.overlayText)).toContain('- insert:')
+    expect(out).not.toContain('--- overlay (')
+  })
+
+  it('prints the overlay as a trailing block in human mode and omits it from plain JSON', async () => {
+    const human = await captureConsole(() => runProbe({ target: target(), mode: 'stock', json: false, showOverlay: true }))
+    expect(human.err).toBe('')
+    expect(human.out).toContain('--- overlay (')
+    expect(human.out).toContain('- insert:')
+
+    const plain = await captureConsole(() => runProbe({ target: target(), mode: 'stock', json: true, showOverlay: false }))
+    const parsed = JSON.parse(plain.out) as Record<string, unknown>
+    expect(parsed.overlay).toBeDefined()
+    expect(Object.prototype.hasOwnProperty.call(parsed, 'overlayText')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(parsed, 'overlayPath')).toBe(false)
+  })
+})

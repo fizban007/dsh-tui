@@ -70,7 +70,13 @@ export async function allowSession(host: FlareBridgeHost, params: any): Promise<
   return {}
 }
 
-/** `flare/btw`: run a read-only side-question Flare worker forked from the trunk continuation. */
+/**
+ * `flare/btw`: run a read-only side-question Flare worker forked from the trunk continuation.
+ *
+ * `flare.runBtw` is added to the provider service by the Flare agent plugin, so a
+ * provider-only profile mounts the service without it: the verb is advertised only when
+ * this probe holds (`probeServiceAvailability` in `./capabilities.ts`).
+ */
 export async function runBtw(host: FlareBridgeHost, params: any): Promise<any> {
   const sessionId = params?.sessionId
   if (typeof sessionId !== 'string' || sessionId.length === 0) {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cellWidth, fitText, formatOsc8, graphemeWidth, hyperlinksSupported, mergeSpans, plain, safeHref, sanitizeRow,
-  sanitizeRowCached, sanitizeTerminalText, stripTerminalControls, wrapParagraphs, wrapSpans,
+  cellWidth, fitText, formatOsc8, graphemeSegments, graphemeWidth, hyperlinksSupported, mergeSpans, plain, safeHref,
+  sanitizeRow, sanitizeRowCached, sanitizeTerminalText, stripTerminalControls, wrapParagraphs, wrapSpans,
 } from '../src/ui/text.js'
 
 /**
@@ -67,6 +67,21 @@ describe('grapheme cluster widths (Ink parity)', () => {
     expect(graphemeWidth('\u0301')).toBe(0)
     expect(cellWidth('e\u0301')).toBe(1)
     expect(cellWidth('e\u0301e\u0301')).toBe(2)
+  })
+
+  it('iterates grapheme clusters so callers walk the same units cellWidth measures', () => {
+    // What selection copies and highlights has to be the clusters a row was measured in: a
+    // ZWJ emoji, a flag or a decomposed accent is one cluster, never split.
+    expect([...graphemeSegments('👩‍💻 abc.txt')]).toEqual(['👩‍💻', ' ', 'a', 'b', 'c', '.', 't', 'x', 't'])
+    expect([...graphemeSegments('cafe\u0301')]).toEqual(['c', 'a', 'f', 'e\u0301'])
+    expect([...graphemeSegments('a👨‍👩‍👧‍👦b')]).toEqual(['a', '👨‍👩‍👧‍👦', 'b'])
+    expect([...graphemeSegments('')]).toEqual([])
+    expect([...graphemeSegments('plain ascii')].join('')).toBe('plain ascii')
+    // The clusters' widths add up to the row's measured width, whatever the text holds.
+    for (const text of ['👩‍💻 abc.txt', 'cafe\u0301', 'हिन्दी में परीक्षण', '1\uFE0F\u20E3 🇺🇸']) {
+      const clusterWidth = [...graphemeSegments(text)].reduce((sum, cluster) => sum + graphemeWidth(cluster), 0)
+      expect(clusterWidth, JSON.stringify(text)).toBe(cellWidth(text))
+    }
   })
 
   it('treats VS15 as text presentation (1) and VS16 as emoji presentation (2)', () => {

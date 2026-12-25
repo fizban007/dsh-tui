@@ -193,3 +193,50 @@ describe('soft-wrapped rows join on copy (Wave 1)', () => {
     expect(selectionText(gutted, whole(gutted))).toBe('hello world foo bar\nsecond line')
   })
 })
+
+describe('selection walks grapheme clusters (v0.5.3 S14)', () => {
+  const marks = (line: RenderedLine | undefined): string[] =>
+    (line?.spans ?? []).map(span => `${span.inverse === true ? 'I' : '-'}${span.text}`)
+
+  it('copies a whole row that starts with a ZWJ emoji instead of stopping a cell short', () => {
+    const rows: RenderedLine[] = [{ spans: [{ text: '👩‍💻 abc.txt' }] }]
+    const width = cellWidth('👩‍💻 abc.txt')
+    expect(width).toBe(10)
+    // The old code-point walk added the emoji's two code points as 4 cells, so the last
+    // column fell outside the selection and `abc.txt` came back as `abc.t`.
+    expect(textInColumns('👩‍💻 abc.txt', 0, width)).toBe('👩‍💻 abc.txt')
+    const selection: TextSelection = {
+      start: { row: 0, col: 0 }, end: { row: 0, col: width - 1 }, endBoundary: false,
+    }
+    expect(selectionText(rows, selection)).toBe('👩‍💻 abc.txt')
+    // The highlight takes the cluster whole and leaves the rest of the row unselected.
+    const painted = applySelection(rows, { start: { row: 0, col: 0 }, end: { row: 0, col: 1 }, endBoundary: false })
+    expect(marks(painted[0])).toEqual(['I👩‍💻', '- abc.txt'])
+    // A highlight in the middle of a row starts and ends on cluster boundaries too.
+    const mid: RenderedLine[] = [{ spans: [{ text: 'say 👩‍💻 ok' }] }]
+    const midPainted = applySelection(mid, { start: { row: 0, col: 4 }, end: { row: 0, col: 5 }, endBoundary: false })
+    expect(marks(midPainted[0])).toEqual(['-say ', 'I👩‍💻', '- ok'])
+    expect(textInColumns('say 👩‍💻 ok', 4, 6)).toBe('👩‍💻')
+  })
+
+  it('keeps a combining mark with the letter it modifies', () => {
+    const text = 'cafe\u0301'
+    expect(cellWidth(text)).toBe(4)
+    expect(textInColumns(text, 0, 4)).toBe('cafe\u0301')
+    // Selecting only the last cell keeps the decomposed accent with its base letter.
+    expect(textInColumns(text, 3, 4)).toBe('e\u0301')
+    const rows: RenderedLine[] = [{ spans: [{ text }] }]
+    expect(selectionText(rows, { start: { row: 0, col: 2 }, end: { row: 0, col: 3 }, endBoundary: false }))
+      .toBe('fe\u0301')
+  })
+
+  it('selects a wide cluster whole when the drag starts or ends inside it', () => {
+    // A drag that begins on the emoji's second cell still copies the whole cluster…
+    expect(textInColumns('👩‍💻 abc.txt', 1, 10)).toBe('👩‍💻 abc.txt')
+    // …and one that stops inside the cluster keeps the cluster and nothing after it.
+    expect(textInColumns('👩‍💻 abc.txt', 0, 1)).toBe('👩‍💻')
+    // An ideograph is one 2-cell cluster for the same reason.
+    expect(textInColumns('中文 x', 0, cellWidth('中文 x'))).toBe('中文 x')
+    expect(textInColumns('中文 x', 1, 2)).toBe('中')
+  })
+})

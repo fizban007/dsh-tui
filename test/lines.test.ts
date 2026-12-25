@@ -11,6 +11,7 @@ import type { Item, ShellItem } from '../src/ui/controller.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
 import { btwLines, flareResultLines } from '../src/profiles/flare/render.js'
 import { flareWorkerResult } from '../src/profiles/flare/tools.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
 import { stateWith } from './support/fixtures.js'
 
 const p = PALETTES.dark
@@ -1719,5 +1720,100 @@ describe('local shell cards !<command> (Wave 2A)', () => {
     // a settled card is final and may be committed.
     expect(mutableTailStart(stateWith([running]))).toBe(0)
     expect(mutableTailStart(stateWith([shellItem()]))).toBe(1)
+  })
+})
+
+describe('tool groups share the live-tail classification (v0.5.3 S10)', () => {
+  // The DST profile marks `subagent` as a lane tool: a lane call beside ordinary tool calls
+  // is the mixed group the review rendered as `user`, `read` call, `subagent` call, `read`
+  // result.
+  const mixed: Item[] = [
+    { id: 1, kind: 'user', text: 'look at the repo' },
+    { id: 2, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"/a"}', startedAt: 0 },
+    { id: 3, kind: 'tool-call', callId: 's1', name: 'subagent', args: '{"agent":"explore","mission":"find it"}', startedAt: 0 },
+    { id: 4, kind: 'tool-result', callId: 'c1', name: 'read', status: 'ok', output: 'a' },
+  ]
+  const rowsOf = (lines: RenderedLine[], width = 100): string[] =>
+    lines.map(row => textOf([sanitizeRow(row, width)])[0] ?? '')
+
+  it('keeps a live subagent lane out of the committed prefix when ordinary calls sit beside it', () => {
+    const state = stateWith(mixed)
+    expect(mutableTailStart(state, dstProfile)).toBe(2)
+    const split = buildLogLinesSplit(state, 100, false, p, {}, undefined, dstProfile)
+    const rows = rowsOf(split.lines)
+    const committed = rows.slice(0, split.liveStart)
+    const live = rows.slice(split.liveStart)
+    // The read call keeps its own completed group in the committed prefix, so its summary is
+    // final rather than a folded group holding a lane's running state.
+    expect(committed).toContain(' ├─ Read 1 file')
+    expect(committed.some(row => row.includes('subagent'))).toBe(false)
+    // The running subagent lane — header and its reserved rows — lives entirely in the live
+    // tail, which is what inline mode repaints instead of committing to `<Static>`.
+    expect(live.some(row => row.startsWith(' ├─ subagent(explore)') && row.includes('running'))).toBe(true)
+    expect(rows.filter(row => row.includes('subagent(')).length).toBe(1, 'the lane is drawn once')
+  })
+
+  it('keeps a finished lane its own group instead of folding it into a stale summary', () => {
+    const settled: Item[] = [
+      ...mixed,
+      { id: 5, kind: 'tool-result', callId: 's1', name: 'subagent', status: 'ok', output: 'found it' },
+    ]
+    const state = stateWith(settled)
+    const split = buildLogLinesSplit(state, 100, false, p, {}, undefined, dstProfile)
+    const rows = rowsOf(split.lines)
+    // The lane is never swallowed by the surrounding read group: no mixed summary, one read
+    // row, one lane row.
+    expect(rows.some(row => row.includes('Read 1 file, called 1 tool'))).toBe(false)
+    expect(rows.filter(row => row.includes(' ├─ Read 1 file')).length).toBe(1)
+    expect(rows.filter(row => row.includes('subagent(explore)')).length).toBe(1)
+    // Its rows stay in the live tail while the group is the last thing in the transcript,
+    // matching the index `mutableTailStart` names for the trailing group.
+    expect(split.liveStart).toBe(3)
+    expect(rows.slice(split.liveStart).some(row => row.includes('subagent(explore)'))).toBe(true)
+  })
+
+  it('commits only the prompt while the lane comes first and the read call is still running', () => {
+    // Reversed calls: the lane is unanswered at index 1, so the tail starts at the lane and
+    // nothing of either group is committed.
+    const reversed: Item[] = [
+      mixed[0]!,
+      mixed[2]!,
+      mixed[1]!,
+      mixed[3]!,
+    ]
+    const state = stateWith(reversed)
+    expect(mutableTailStart(state, dstProfile)).toBe(1)
+    const split = buildLogLinesSplit(state, 100, false, p, {}, undefined, dstProfile)
+    const rows = rowsOf(split.lines)
+    const committed = rows.slice(0, split.liveStart)
+    expect(committed.some(row => row.includes(' ├─'))).toBe(false)
+    expect(committed.some(row => row.includes(' › look at the repo'))).toBe(true)
+    expect(rows.slice(split.liveStart).some(row => row.includes('subagent(explore)'))).toBe(true)
+  })
+})
+
+describe('narrow terminal wrapping (v0.5.3 S12)', () => {
+  const answer = '0123456789ABCDEFGHIJklmnopqrst'
+  /** Join a row's body: the 4-cell lead gutter is decoration, a soft wrap is not a newline. */
+  const bodyText = (row: RenderedLine): string => (textOf([row])[0] ?? '').replace(/^[ ├│─]{4}/, '')
+
+  it('preserves every character of an answer wrapped into 20 columns', () => {
+    const rows = buildLogLines(stateWith([{ id: 1, kind: 'assistant', text: answer }]), 20, false, p)
+      .map(row => sanitizeRow(row, 20))
+    expect(rows.length).toBeGreaterThan(1)
+    for (const row of rows) expect(cellWidth(textOf([row])[0] ?? '')).toBeLessThanOrEqual(20)
+    // Every row after the first is a soft wrap of the same reply: joining the bodies back
+    // yields the whole answer — the 24-cell floor used to wrap wider than the terminal and
+    // let the paint gate drop `GHIJ` between the two rows.
+    expect(rows.slice(1).every(row => row.softWrap === true)).toBe(true)
+    expect(rows.map(bodyText).join('')).toBe(answer)
+  })
+
+  it('wraps the provisional streaming tail to the same cells', () => {
+    const lines = streamingLines(stateWith({ live: { reasoning: '', text: answer, tools: {} } }), 20)
+    const rows = lines.map(row => sanitizeRow(row, 20))
+    expect(rows.length).toBeGreaterThan(1)
+    for (const row of rows) expect(cellWidth(textOf([row])[0] ?? '')).toBeLessThanOrEqual(20)
+    expect(rows.map(bodyText).join('')).toBe(answer)
   })
 })
