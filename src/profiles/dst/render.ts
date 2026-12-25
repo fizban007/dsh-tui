@@ -368,7 +368,7 @@ function firstString(args: Record<string, unknown>, ...keys: string[]): string |
   return undefined
 }
 
-/** The DSH-base and custom-web tools whose arguments deserve a short summary. */
+/** The DSH-base and web tools whose arguments deserve a short summary. */
 export function dstArgSummary(name: string, args: Record<string, unknown>): string | undefined {
   switch (name) {
     case 'web_search':

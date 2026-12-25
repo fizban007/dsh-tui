@@ -110,11 +110,14 @@ describe('dsh-tui setup: fresh install', () => {
       dsh: { profile: { bundles: string[] } }
     }
     expect(flarePackage.dsh.profile.bundles).toEqual(['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'])
-    expect(readFileSync(join(flareDir, 'package.json'), 'utf8')).not.toContain('dsh-flare')
+    expect(readFileSync(join(flareDir, 'package.json'), 'utf8')).not.toContain('link:')
     expect(readFileSync(join(flareDir, 'cordis.yml'), 'utf8')).toContain('[]')
     // The plugins are mounted by path: no node_modules link, no package name anywhere.
     expect(existsSync(join(flareDir, 'node_modules'))).toBe(false)
-    for (const file of readTree(flareDir)) expect(file.text, file.path).not.toContain('dsh-flare')
+    for (const file of readTree(flareDir)) {
+      expect(file.text, file.path).not.toContain('link:')
+      expect(file.text, file.path).not.toContain('node_modules')
+    }
     // Without --flare-url the insert block is followed by the template byte-for-byte.
     const flarePatch = readFileSync(join(flareDir, 'cordis.patch.yml'), 'utf8')
     expect(flarePatch).toBe(`${expectedFlareInsert(packageRoot)}\n${FIXTURE_PATCH}`)

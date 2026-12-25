@@ -5,10 +5,10 @@ import { describe, expect, it } from 'vitest'
 import { configPath, loadTargets, resolveTarget } from '../src/config.js'
 
 describe('targets', () => {
-  it('has the three built-ins and a default target', () => {
+  it('has the two built-ins and a default target', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
     const targets = loadTargets(env)
-    expect(Object.keys(targets).sort()).toEqual(['dsh-tui', 'flare', 'freehand'])
+    expect(Object.keys(targets).sort()).toEqual(['dsh-tui', 'flare'])
     expect(resolveTarget({}, env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
     expect(resolveTarget({ profile: 'flare' }, env)).toMatchObject({ name: 'flare', profile: 'flare' })
   })
@@ -39,9 +39,9 @@ describe('targets', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-alias-'))
     const dir = join(home, '.config', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'config.toml'), '[targets.quick]\nprofile = "freehand"\nmodel = "fast"\n')
+    writeFileSync(join(dir, 'config.toml'), '[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
-    expect(resolveTarget({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', profile: 'freehand', model: 'fast' })
+    expect(resolveTarget({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
   })
   it('validates target entries and paths with actionable errors', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-bad-'))

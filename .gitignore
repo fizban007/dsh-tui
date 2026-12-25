@@ -10,6 +10,3 @@ profiles/*/.plugin-manager/
 
 # local research scratch (probe scripts, spikes) — never tracked
 research/
-
-# external reviewer audit notes — local only, never tracked
-docs/audit.md

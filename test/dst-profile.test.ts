@@ -197,7 +197,7 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
   })
 
   it('advertises the subagent stream only for a profile that mounts the runner', () => {
-    // The DSH-base profile (`dsh-base` + `custom-web` + subagents).
+    // The DSH-base profile (`dsh-base` + subagents).
     const dst = bridgeCapabilities({ sessionData: true, permissionPresets: true, agentPresets: true, subagents: true })
     expect(dst.notifications).toEqual(['dsh-tui/stream', 'dsh-tui/subagent-progress'])
     expect(dst.methods).not.toContain('flare/btw')

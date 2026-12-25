@@ -4,7 +4,7 @@
  * No Flare commands, hints, worker lanes or `/btw` — instead everything the DSH-base
  * rows bring with them: plan mode (`/plan`, `exit_plan_mode`), goals (`/goal`), the
  * session todo list (`todo_write`, `/todos`), live subagent lanes, footer badges for
- * that state, and argument summaries for the DSH-base and custom-web tools.
+ * that state, and argument summaries for the DSH-base web and subagent tools.
  *
  * All of it reaches the core through `ProfileExtension`: the core stores the profile's
  * state in `SessionState.profileState`, passes it to the renderers and never reads its

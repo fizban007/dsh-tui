@@ -1,4 +1,4 @@
-/** Freehand's palette, colour math, and sizes, with a dsh wordmark in place of freehand's braille f. */
+/** Palette, colour math and sizes after Microsoft FreeHand (MIT), with a dsh wordmark in place of its braille f. */
 
 export type ThemeName = 'dark' | 'light'
 
@@ -39,7 +39,7 @@ export const BRANCH = ' ├─ '
 export const CLOSE = ' ╰─ '
 export const INDENT = ' │    '
 
-/** Dark unless the terminal's background (COLORFGBG) says light — freehand's fallback without an OSC 11 reply. */
+/** Dark unless the terminal's background (COLORFGBG) says light — FreeHand's fallback without an OSC 11 reply. */
 export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {
   const fgbg = env.COLORFGBG ?? ''
   const background = Number.parseInt(fgbg.split(';').at(-1) ?? '', 10)
@@ -409,7 +409,7 @@ function hexFromOklch(L: number, C: number, h: number): string | undefined {
   }).join('')
 }
 
-/** From *grey* (lightness only) to *colour* along that colour's own hue, as freehand tints the working dot. */
+/** From *grey* (lightness only) to *colour* along that colour's own hue, as FreeHand tints the working dot. */
 export function tint(grey: string, colour: string, t: number, lift = 0): string {
   const u = Math.max(0, Math.min(1, t))
   const [l1, c1, h] = oklch(colour)
@@ -430,7 +430,7 @@ export function ramp(stops: string[], t: number): string {
   return blend(stops[i] ?? '#000000', stops[i + 1] ?? '#000000', u - Math.floor(u))
 }
 
-/** Colours for n letters with freehand's slow band of light: grey lit toward white (dark) or the text colour (light). */
+/** Colours for n letters with FreeHand's slow band of light: grey lit toward white (dark) or the text colour (light). */
 export function shimmerColors(n: number, secs: number, p: Palette): string[] {
   const peak = isDark(p) ? WHITE : p.text
   const period = Math.max(SWEEP, (n + 8) / 9)
@@ -443,7 +443,7 @@ export function shimmerColors(n: number, secs: number, p: Palette): string[] {
   return out
 }
 
-/** The dsh wordmark in ANSI-shadow block strokes (replaces freehand's braille script f). */
+/** The dsh wordmark in ANSI-shadow block strokes (replaces FreeHand's braille script f). */
 export const LOGO_MARK = [
   '██████╗ ███████╗██╗  ██╗',
   '██╔══██╗██╔════╝██║  ██║',
@@ -464,7 +464,7 @@ export function logoRows(p: Palette): LogoCell[][] {
     const cells: LogoCell[] = []
     ;[...row].forEach((ch, index) => {
       if (ch === ' ') { cells.push({ ch }); return }
-      // Spectrum flows across the wordmark with a slight downward drift (freehand's ribbon feel).
+      // Spectrum flows across the wordmark with a slight downward drift (FreeHand's ribbon feel).
       const t = 0.88 * (index / Math.max(1, LOGO_WIDTH - 1)) + 0.12 * (rowIndex / rowSpan)
       cells.push({ ch, color: ramp(stops, Math.min(1, t)) })
     })

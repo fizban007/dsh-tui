@@ -23,18 +23,18 @@ function spansOf(lines: RenderedLine[]): Span[] {
   return lines.flatMap(line => line.spans)
 }
 
-describe('text helpers (freehand)', () => {
+describe('text helpers (FreeHand)', () => {
   it('fits and wraps by terminal cells', () => {
     expect(fitText('abcdef', 4)).toBe('abc…')
     expect(cellWidth('日本')).toBe(4)
     expect(textOf(wrapSpans([{ text: 'abcdef', color: 'cyan' }], 4))).toEqual(['abcd', 'ef'])
   })
-  it('past tense follows freehand IRREGULAR rules', () => {
+  it('past tense follows FreeHand IRREGULAR rules', () => {
     expect(pastTense('Clarifying the task')).toBe('Clarified the task')
     expect(pastTense('Reading and writing files')).toBe('Read and wrote files')
     expect(pastTense('Something')).toBe('Something')
   })
-  it('duration and reasoning titles follow freehand', () => {
+  it('duration and reasoning titles follow FreeHand', () => {
     expect(duration(12)).toBe('12s')
     expect(duration(65)).toBe('1m 05s')
     expect(reasoningTitle('**Planning the fix**\n\nLook at the file')).toEqual({ title: 'Planning the fix', body: 'Look at the file' })

@@ -359,7 +359,7 @@ Verification of the migration:
 
 - Flare must advertise `continuations-grpc` and be reachable from the DSH
   process. The wire contract is vendored at
-  `proto/continuations.proto` from NVIDIA/hyperflare-inference.
+  `proto/continuations.proto` from NVIDIA/hyperflare-inference (Apache-2.0).
 - The `flare-agent` worker path requires Linux with unprivileged user
   namespaces and overlayfs (`unshare -Ur -m`); without them `modify` fails
   closed instead of mutating the repository.

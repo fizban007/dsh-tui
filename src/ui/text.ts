@@ -541,7 +541,7 @@ export function sanitizeRowCached(row: RenderedLine, width: number): RenderedLin
   return result
 }
 
-/** Body beside *mark* on its first line and *rest* on the others (freehand's gutter); body wraps inside. */
+/** Body beside *mark* on its first line and *rest* on the others (FreeHand's gutter); body wraps inside. */
 export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[]): RenderedLine[] {
   const markText = plain(mark)
   const restSpans = rest ?? [{ text: ' '.repeat(cellWidth(markText)) }]
@@ -557,7 +557,7 @@ export function gutter(mark: Span[], body: Span[], width: number, rest?: Span[])
   }))
 }
 
-// ---- freehand's text helpers ------------------------------------------------------------------------------------ //
+// ---- text helpers after Microsoft FreeHand (MIT) ----------------------------------------------------------------- //
 const IRREGULAR: Record<string, string> = {
   being: 'was', beginning: 'began', breaking: 'broke', bringing: 'brought', building: 'built',
   buying: 'bought', catching: 'caught', choosing: 'chose', coming: 'came', cutting: 'cut',
@@ -573,7 +573,7 @@ const IRREGULAR: Record<string, string> = {
 }
 const NOT_VERBS = new Set(['anything', 'billing', 'ceiling', 'evening', 'everything', 'morning', 'nothing', 'pricing', 'something', 'spring', 'string', 'thing', 'things'])
 
-/** "Clarifying the task" -> "Clarified the task" (freehand's past_tense). */
+/** "Clarifying the task" -> "Clarified the task" (FreeHand's past_tense). */
 export function pastTense(title: string): string {
   const words = title.split(' ')
   const past = (word: string): string | undefined => {
@@ -615,7 +615,7 @@ export function shortPath(path: string, home: string = process.env.HOME ?? ''): 
   return path
 }
 
-/** Extract the reasoning step's title the way freehand does: "**Title**" or the first line. */
+/** Extract the reasoning step's title the way FreeHand does: "**Title**" or the first line. */
 export function reasoningTitle(text: string): { title: string; body: string } {
   const match = /^\s*\*\*(.+?)\*\*\s*/s.exec(text)
   // The label lands on the one-line activity row, so every whitespace run (a multi-line

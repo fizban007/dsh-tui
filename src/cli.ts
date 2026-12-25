@@ -15,7 +15,7 @@ import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
 
-const USAGE = `dsh-tui — a small, freehand-shaped TUI for the DeepSeek Harness
+const USAGE = `dsh-tui — a small, terminal-native TUI for the DeepSeek Harness
 
 Usage:
   dsh-tui [tui] [options]             interactive UI
@@ -25,7 +25,7 @@ Usage:
   dsh-tui update [options]            upgrade dsh-tui to the latest release
 
 Options:
-  -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare, freehand)
+  -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare)
   --provider <name>     override provider route
   --model <name>        override model
   --effort <name>       override reasoning effort

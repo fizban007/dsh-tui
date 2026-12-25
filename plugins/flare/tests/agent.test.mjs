@@ -80,7 +80,7 @@ test('progress updates block is the Flare-native inter-dispatch wording inserted
   // Turn-ending caveat: an update that rides in its own reply ends the turn, so it must
   // share the response with the next dispatch.
   assert.match(PROGRESS_UPDATES, /Put each update in the same response as the next dispatch; a reply without a tool call ends your turn\.$/);
-  // The old Freehand-specific "Before a lengthy operation" narration is gone.
+  // The old FreeHand-specific "Before a lengthy operation" narration is gone.
   assert.doesNotMatch(PROGRESS_UPDATES, /Before a lengthy operation/);
   const prompt = withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT);
   assert.ok(prompt.includes('\n\nProgress updates:\n'));

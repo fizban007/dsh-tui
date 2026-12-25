@@ -1,4 +1,4 @@
-/** Freehand's log grammar, ported from freehand/ui.py: thread, banded user turns, cards, diffs, receipts. */
+/** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
 import {
   BRANCH, BRAND_NAME, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
@@ -55,7 +55,7 @@ function activeProfileOf(state: SessionState, profile?: ProfileExtension): Profi
 // re-exports keep every existing importer working.
 export { inlineSpans, markdownLines } from './markdown.js'
 
-// ---- bash runs: freehand's command kinds and summary line -------------------------------------------------------- //
+// ---- bash runs: FreeHand's command kinds and summary line -------------------------------------------------------- //
 const KINDS: Record<string, [string, string, string, string]> = {
   search: ['Searching for', 'Searched for', 'pattern', 'patterns'],
   read: ['Reading', 'Read', 'file', 'files'],

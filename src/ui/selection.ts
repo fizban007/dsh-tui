@@ -183,7 +183,7 @@ function inverseSpans(spans: Span[], start: number, end: number): Span[] {
 }
 
 /**
- * Paint the selection inverse onto the visible lines (freehand's reverse-video selection).
+ * Paint the selection inverse onto the visible lines (FreeHand's reverse-video selection).
  * The highlight starts at the row's text: the gutter is never painted as selected, which
  * is what gets copied.
  */

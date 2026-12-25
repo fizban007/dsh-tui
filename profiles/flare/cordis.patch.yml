@@ -1,9 +1,9 @@
 # Your patch layer for this dsh profile, applied after every bundle layer:
 # a top-level YAML array of loader patch entries (id-targeted config
 # overrides, disables, and insert lists; `!!js` expressions allowed).
-# The home layer pins `agent-default-model` to example-provider for every profile.
-# Disable that row here and mount a profile-local default so this profile
-# selects the Flare adapter without changing the other profiles.
+# The home layer pins `agent-default-model` to its own default provider for
+# every profile. Disable that row here and mount a profile-local default so
+# this profile selects the Flare adapter without changing the other profiles.
 - id: agent-default-model
   disabled: true
 - insert:
@@ -139,7 +139,7 @@
 # learns a new value. Set `llm-flare.followMaxConcurrency: false` to keep a
 # fixed budget of your own.
 
-# Session titles otherwise follow the home layer's example-provider route. Keep the
+# Session titles otherwise follow the home layer's default route. Keep the
 # profile local: the deterministic first-prompt title fallback still runs.
 - id: session-title-llm
   disabled: true

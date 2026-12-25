@@ -33,8 +33,8 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(text.length).toBe(100)
   })
   it('names the active target in the slash segment', () => {
-    const other = footerLine(stateWith({ target: 'freehand', profile: 'freehand' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
-    expect(other.startsWith(' DSH  / freehand local-model')).toBe(true)
+    const other = footerLine(stateWith({ target: 'other', profile: 'other' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    expect(other.startsWith(' DSH  / other local-model')).toBe(true)
     const long = footerLine(stateWith({ target: 'a-very-long-target-name' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
     expect(long).toContain(' / a-very-long-tar… ')
   })

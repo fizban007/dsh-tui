@@ -40,7 +40,7 @@ import { redactUrlCredentials } from '../core/redact.js'
 import { VERSION } from '../version.js'
 
 /** Where releases live when nothing else names a repository. */
-export const DEFAULT_UPDATE_REPO = 'git@github.com:fizban007/dsh-tui.git'
+export const DEFAULT_UPDATE_REPO = 'https://github.com/fizban007/dsh-tui.git'
 
 /** Bad `dsh-tui update` input (`--repo` with credentials, flag-like `--ref`): exit 2. */
 export class UpdateInputError extends Error {

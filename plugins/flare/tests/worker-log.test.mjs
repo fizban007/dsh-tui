@@ -403,7 +403,7 @@ function findDshEntry() {
   } catch {
     /* dsh is not on PATH */
   }
-  candidates.push('/home/user/.npm-global/bin/dsh', '/usr/local/bin/dsh', '/usr/bin/dsh');
+  candidates.push(path.join(os.homedir(), '.npm-global', 'bin', 'dsh'), '/usr/local/bin/dsh', '/usr/bin/dsh');
   for (const candidate of candidates) {
     try {
       const real = fs.realpathSync(candidate);

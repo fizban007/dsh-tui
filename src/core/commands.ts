@@ -142,7 +142,7 @@ export function shownCommands(
   return allCommands(extraCommands).filter(command => commandAvailable(command, available, capabilities))
 }
 
-/** Commands shown while the input is an unfinished /command token (freehand: starts-with, then inside matches). */
+/** Commands shown while the input is an unfinished /command token (FreeHand: starts-with, then inside matches). */
 export function menuMatches(
   input: string,
   available?: ReadonlySet<string>,

@@ -1,4 +1,4 @@
-/** Freehand's input-area chrome, ported from freehand/tui.py (_activity, _footer, _menu, _help, picker_body). */
+/** Input-area chrome after Microsoft FreeHand (MIT) (`freehand/tui.py`: _activity, _footer, _menu, _help, picker_body). */
 import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
 import type { FileCandidate } from '../core/files.js'
 import {
@@ -290,7 +290,7 @@ function pathBase(path: string): string {
 /**
  * The footer, following flare-code's render_footer: a badge, the model and effort, the repo, a working spinner
  * with the Esc hint, and a muted telemetry block (tokens/s, context use, cache hit), degrading by width the way
- * flare's does. Freehand's flash and `? for shortcuts` hint are kept.
+ * flare's does. FreeHand's flash and `? for shortcuts` hint are kept.
  */
 export function footerLine(
   state: SessionState,
@@ -1935,7 +1935,7 @@ export function helpCommandLines(
   return out
 }
 
-/** /status: a dim label column and its value, freehand's grid. */
+/** /status: a dim label column and its value, FreeHand's grid. */
 export function statusInfoLines(rows: Array<[string, string]>): Span[][] {
   const widest = Math.max(12, ...rows.map(([label]) => cellWidth(label)))
   const labelWidth = widest + 2

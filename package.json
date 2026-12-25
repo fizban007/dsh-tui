@@ -2,10 +2,13 @@
   "name": "dsh-tui",
   "version": "0.4.5",
   "type": "module",
-  "description": "A small, freehand-shaped terminal UI for the DeepSeek Harness (dsh)",
+  "description": "A fast, terminal-native TUI, JSON-RPC bridge and profile wrapper for the DeepSeek Harness (dsh)",
+  "license": "Apache-2.0",
+  "author": "fizban007 <fizban007@giantflares.com>",
+  "homepage": "https://github.com/fizban007/dsh-tui#readme",
   "repository": {
     "type": "git",
-    "url": "git@github.com:fizban007/dsh-tui.git"
+    "url": "https://github.com/fizban007/dsh-tui.git"
   },
   "bin": {
     "dsh-tui": "dist/cli.js",
@@ -46,6 +49,8 @@
     "vitest": "^5.1.2"
   },
   "files": [
+    "LICENSE",
+    "NOTICE",
     "dist",
     "plugins/flare/index.js",
     "plugins/flare/agent.js",

@@ -1,4 +1,4 @@
-/** Input editing helpers, following prompt_toolkit's Emacs bindings (freehand's editor). */
+/** Input editing helpers, following prompt_toolkit's Emacs bindings (FreeHand's editor). */
 
 export interface EditResult { value: string; position: number }
 

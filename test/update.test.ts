@@ -320,6 +320,9 @@ describe('semver and remote helpers', () => {
     // Blank values fall through to the next candidate.
     expect(resolveRepoUrl({ repo: '   ', packageRoot: withRepo, env: { DSH_TUI_UPDATE_REPO: '  ' } }))
       .toBe('git@example.com:pkg/repo.git')
+    // The default is an https clone URL: a default update needs no ssh key or agent.
+    expect(DEFAULT_UPDATE_REPO).toBe('https://github.com/fizban007/dsh-tui.git')
+    expect(DEFAULT_UPDATE_REPO.startsWith('https://')).toBe(true)
   })
 
   it('rejects credentialed or flag-like repository URLs without echoing the secret', () => {

@@ -53,7 +53,7 @@ describe('profile resolution (capability first, never the name alone)', () => {
   it('falls back to the profile name only when nothing else is known', () => {
     expect(resolveProfile({ profile: 'flare' }).id).toBe('flare')
     expect(resolveProfile({ profile: 'dst' }).id).toBe('dst')
-    expect(resolveProfile({ profile: 'freehand' }).id).toBe('dst')
+    expect(resolveProfile({ profile: 'custom' }).id).toBe('dst')
     expect(resolveProfile().id).toBe('dst')
   })
 })

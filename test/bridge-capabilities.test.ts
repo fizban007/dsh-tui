@@ -190,7 +190,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       methods: ALL_METHODS,
       notifications: ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
     })
-    // A DSH-base profile (`dsh-base` + `custom-web` + `subagents`): the core verbs,
+    // A DSH-base profile (`dsh-base` + `subagents`): the core verbs,
     // session/fork and the subagent stream.
     const dstProfile = bridgeCapabilities({
       sessionData: true,

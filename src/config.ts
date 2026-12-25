@@ -7,7 +7,6 @@ import type { ResolvedTarget, TargetSpec } from './types.js'
 /** Built-in targets: a name maps to a dsh profile. User config extends or overrides them. */
 export const BUILTIN_TARGETS: Record<string, TargetSpec> = {
   'dsh-tui': { profile: 'dsh-tui' },
-  freehand: { profile: 'freehand' },
   flare: { profile: 'flare' },
 }
 

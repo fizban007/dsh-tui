@@ -13,10 +13,14 @@
  *   2. runs `npm pack --ignore-scripts --pack-destination release --json` (the build above
  *      already ran, so no lifecycle scripts may run again);
  *   3. verifies the tarball: every file a profile install needs is present, nothing local
- *      leaked in (no firecrawl bundle, no node_modules, no lockfiles, no research scratch,
- *      no dev-checkout profile manifests), and no packaged `profiles/` file mentions a
- *      machine-local path, the removed firecrawl bundle or the removed `dsh-flare`
- *      package name (Flare ships as `plugins/flare/`, mounted by path).
+ *      leaked in (no node_modules, no lockfiles, no research scratch, no dev-checkout
+ *      profile manifests), and no packaged text file carries a personal home-directory
+ *      path, a provider-internal (CGNAT / overlay-mesh) IP address or MagicDNS name, a
+ *      credential-looking token, or — in a `package.json` / `cordis*.yml` manifest — an
+ *      absolute `link:`/`file:` path.
+ *
+ * Every content pattern below is purely structural: none of them names a private string, so
+ * the guard itself cannot leak what it is guarding against.
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
@@ -40,36 +44,61 @@ const REQUIRED_ENTRIES = [
 
 /** Tarball entries that must never ship: they would break portability or leak the dev setup. */
 const FORBIDDEN_ENTRIES = [
-  { pattern: /firecrawl/i, why: 'the removed custom-web bundle' },
   { pattern: /(^|\/)node_modules\//, why: 'installed dependencies (npm installs them on the target)' },
   { pattern: /(^|\/)\.plugin-manager\//, why: 'dsh plugin-manager runtime state' },
   { pattern: /pnpm-lock/, why: 'a lockfile' },
   { pattern: /(^|\/)research\//, why: 'local research scratch' },
-  { pattern: /^package\/profiles\/dsh-tui\/package\.json$/, why: "the dev checkout's firecrawl-enabled dsh-tui profile manifest" },
-  { pattern: /^package\/profiles\/flare\/package\.json$/, why: "the dev checkout's machine-linked flare profile manifest" },
+  { pattern: /^package\/profiles\/dsh-tui\/package\.json$/, why: 'a dev-checkout profile manifest' },
+  { pattern: /^package\/profiles\/flare\/package\.json$/, why: 'a dev-checkout profile manifest' },
   { pattern: /(^|\/)plugins\/flare\/tests\//, why: 'flare worker tests' },
   { pattern: /(^|\/)dist\/bridge\//, why: 'dead per-file bridge output (the bridge ships as dist/dsh-tui-bridge.mjs)' },
 ]
 
-/** Text a packaged `profiles/` file must never contain: local paths and removed names. */
+/**
+ * Content a packaged text file must never carry. Every pattern is structural: it describes a
+ * shape (a home-directory path, a CGNAT address, a token prefix, a key header) and names no
+ * private value, so the guard leaks nothing itself.
+ */
 const LEAK_PATTERNS = [
-  { pattern: /firecrawl/i, why: 'mentions the removed custom-web bundle' },
-  { pattern: /@alex\/dsh-flare/, why: 'names the removed dsh-flare package (Flare now ships as plugins/flare/)' },
-  { pattern: /\/home\//, why: 'embeds a machine-local /home/ path' },
-  { pattern: /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, why: 'embeds a private CGNAT/Tailscale IP address' },
+  // A home-directory path with a user segment: `/home/<name>/` or `/Users/<name>/`. Explicit
+  // placeholder users, CI accounts and literal docs spellings are allowed.
+  { pattern: /\/(?:home|Users)\/(?!x\b|user\b|someone\b|nobody\b|runner\b|ci\b|example\b)[a-z0-9._-]+\//i, why: 'embeds a machine-local home-directory path' },
+  // RFC 6598 carrier-grade NAT — the range overlay-mesh (Tailscale-style) addresses use.
+  { pattern: /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, why: 'embeds a provider-internal (CGNAT / overlay-mesh) IP address' },
+  { pattern: /\.ts\.net\b/, why: 'embeds an overlay-mesh MagicDNS name' },
+  { pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/, why: 'embeds a GitHub access token' },
+  { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/, why: 'embeds a fine-grained GitHub token' },
+  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/, why: 'embeds a private key block' },
 ]
+
+/** A manifest (`package.json` or `cordis*.yml`) must not point at an absolute local path. */
+const ABSOLUTE_MANIFEST_PATH = /\b(?:link|file):\//
+
+/** Binary payloads are not scanned as text: an image or archive carries no prose to leak. */
+const BINARY_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.tgz', '.gz', '.zip'])
+
+function isBinaryEntry(entry) {
+  const dot = entry.lastIndexOf('.')
+  return dot > entry.lastIndexOf('/') && BINARY_EXTENSIONS.has(entry.slice(dot).toLowerCase())
+}
+
+function isManifestEntry(entry) {
+  const base = entry.split('/').pop() ?? ''
+  return base === 'package.json' || /^cordis[^/]*\.ya?ml$/i.test(base)
+}
 
 function fail(message) {
   console.error(`pack-release: ${message}`)
   process.exit(1)
 }
 
-function run(command, args, { capture = true } = {}) {
+function run(command, args, { capture = true, maxBuffer } = {}) {
   const result = spawnSync(command, args, {
     cwd: root,
     encoding: 'utf8',
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     env: process.env,
+    ...(maxBuffer === undefined ? {} : { maxBuffer }),
   })
   if (result.error !== undefined) fail(`${command} could not run: ${result.error.message}`)
   return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
@@ -169,15 +198,21 @@ for (const entry of entries) {
 }
 if (violations.length > 0) fail(`tarball contains files that must not ship:\n  ${violations.join('\n  ')}`)
 
+// Every packaged text file is scanned, not only `profiles/`: a leaked path, address or token
+// can sit in a shipped source file, a bundled `dist/` artifact or a profile manifest alike.
+const LEAK_SCAN_MAX_BUFFER = 64 * 1024 * 1024
 for (const entry of files) {
-  if (!entry.startsWith('package/profiles/')) continue
-  const content = run('tar', ['-xOf', tarball, entry])
+  if (isBinaryEntry(entry)) continue
+  const content = run('tar', ['-xOf', tarball, entry], { maxBuffer: LEAK_SCAN_MAX_BUFFER })
   if (content.status !== 0) {
     process.stderr.write(content.stderr)
     fail(`cannot read ${entry} out of ${tarball}`)
   }
   for (const leak of LEAK_PATTERNS) {
     if (leak.pattern.test(content.stdout)) fail(`packaged ${entry} ${leak.why}`)
+  }
+  if (isManifestEntry(entry) && ABSOLUTE_MANIFEST_PATH.test(content.stdout)) {
+    fail(`packaged ${entry} embeds an absolute link:/ or file:/ path`)
   }
 }
 

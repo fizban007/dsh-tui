@@ -17,9 +17,9 @@ describe('input history', () => {
     expect(loadHistory('flare', 200, env)).toEqual([])
     expect(appendHistory('first prompt', 'flare', env)).toEqual({ ok: true })
     expect(appendHistory('   ', 'flare', env)).toEqual({ ok: true })
-    expect(appendHistory('second prompt', 'freehand', env)).toEqual({ ok: true })
+    expect(appendHistory('second prompt', 'other', env)).toEqual({ ok: true })
     expect(loadHistory('flare', 200, env)).toEqual(['first prompt'])
-    expect(loadHistory('freehand', 200, env)).toEqual(['second prompt'])
+    expect(loadHistory('other', 200, env)).toEqual(['second prompt'])
     expect(historyPath('flare', env)).toContain('history-flare.jsonl')
   })
 
