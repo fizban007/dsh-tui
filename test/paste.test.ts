@@ -8,6 +8,7 @@ import {
   expandPastePills,
   findPastePills,
   formatPastePill,
+  highestPasteIdIn,
   pruneUnusedPills,
   reconcilePastePills,
   segmentTextWithPills,
@@ -419,5 +420,17 @@ describe('smart paste folding (Wave 2C)', () => {
       { text: 'text [Pasted #99 · 10 lines]', isPill: false },
     ])
     expect(segmentTextWithPills('', store)).toEqual([])
+  })
+})
+
+describe('highestPasteIdIn', () => {
+  it('finds the highest #N named by any pill-shaped token, tracked or literal', () => {
+    expect(highestPasteIdIn('')).toBe(0)
+    expect(highestPasteIdIn('no pills here')).toBe(0)
+    expect(highestPasteIdIn('compare with [Pasted #1 · 7 lines] from yesterday')).toBe(1)
+    expect(highestPasteIdIn('[Pasted #3 · 2 lines] and [Pasted #12 · 9 lines]')).toBe(12)
+    // Singular `line` and a token embedded in running text both count: it is the literal
+    // shape history can carry, not a store lookup.
+    expect(highestPasteIdIn('x[Pasted #4 · 1 line]y')).toBe(4)
   })
 })

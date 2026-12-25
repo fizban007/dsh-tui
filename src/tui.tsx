@@ -8,6 +8,7 @@ import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
 import { PALETTES, envThemeOverride, probeTerminalTheme, resolveTheme } from './ui/theme.js'
 import type { ThemeName } from './ui/theme.js'
+import { cleanupExternalEditorTempDirs, isExternalEditorOpen } from './core/editor.js'
 import { loadPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
@@ -30,6 +31,37 @@ const ENTER_ALT_SCREEN = '\x1b[?1049h'
 const MOUSE_TRACKING_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 /** Leaving the screen always releases mouse reporting, whether or not it was ever on. */
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h'
+
+/** What a fatal signal does to the running TUI: ignored, a clean shutdown, or a hard exit. */
+export type TuiSignalOutcome = 'ignored' | 'shutdown' | 'hard'
+
+/**
+ * Decide — and apply — what a fatal signal does to a running TUI.
+ *
+ * `SIGINT` is what an ISIG editor (`code --wait`, `sublime -w`) relays when the user presses
+ * Ctrl+C inside it: the terminal sends the signal to the whole foreground process group, so
+ * the TUI receives it too while an external editor owns the terminal. It is ignored then —
+ * shutting down would kill the TUI mid-edit and take the editor with it (and the user's
+ * draft), when all they meant was to cancel something inside the editor. Once the editor is
+ * gone, or for `SIGTERM`/`SIGHUP`, the TUI shuts down once: the second signal exits hard,
+ * and the first removes any editor draft temp dirs before tearing the screen down.
+ *
+ * A plain function so the TUI-level signal behaviour is testable without a TTY.
+ */
+export function applyTuiSignal(
+  signal: NodeJS.Signals,
+  state: { readonly exiting: boolean },
+  actions: { shutdown: () => void; hardExit: () => void },
+): TuiSignalOutcome {
+  if (signal === 'SIGINT' && isExternalEditorOpen()) return 'ignored'
+  if (state.exiting) {
+    actions.hardExit()
+    return 'hard'
+  }
+  cleanupExternalEditorTempDirs()
+  actions.shutdown()
+  return 'shutdown'
+}
 
 export async function runTui(options: TuiOptions): Promise<number> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
@@ -119,24 +151,32 @@ export async function runTui(options: TuiOptions): Promise<number> {
     process.once('exit', leaveAltScreen)
   }
   let exiting = false
-  const onSignal = (): void => {
-    if (exiting) { process.exit(1); return }
-    exiting = true
-    programStatus.clear()
-    leaveAltScreen()
-    const timer = setTimeout(() => { process.exit(1) }, 5000)
-    timer.unref?.()
-    void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
+  /** What a fatal signal does once it is not ignored: tear the screen down and close. */
+  const shutdownActions = {
+    hardExit: (): void => { process.exit(1) },
+    shutdown: (): void => {
+      exiting = true
+      programStatus.clear()
+      leaveAltScreen()
+      const timer = setTimeout(() => { process.exit(1) }, 5000)
+      timer.unref?.()
+      void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
+    },
   }
+  const onSigint = (): void => {
+    // Ignored while an ISIG editor (`code --wait`, `sublime -w`) owns the terminal: that
+    // SIGINT was the user's Ctrl+C inside the editor, relayed to the whole foreground group.
+    applyTuiSignal('SIGINT', { exiting }, shutdownActions)
+  }
+  const onSigterm = (): void => { applyTuiSignal('SIGTERM', { exiting }, shutdownActions) }
+  const onSighup = (): void => { applyTuiSignal('SIGHUP', { exiting }, shutdownActions) }
   // `on` rather than `once`: a `once` listener removes itself before it runs, which makes
   // Ink's `signal-exit` see itself as the only remaining listener and re-raise the signal —
-  // killing the process before `onSignal` can close the controller and remove the overlay.
-  // `SIGINT` joins them so an external `kill -INT` tears the alt screen and the overlay temp
-  // dir down the same way a Ctrl+C at the prompt does. All three are detached again with
-  // `process.off` in the `finally` below.
-  process.on('SIGTERM', onSignal)
-  process.on('SIGHUP', onSignal)
-  process.on('SIGINT', onSignal)
+  // killing the process before the handler can close the controller and remove the overlay.
+  // All three are detached again with `process.off` in the `finally` below.
+  process.on('SIGTERM', onSigterm)
+  process.on('SIGHUP', onSighup)
+  process.on('SIGINT', onSigint)
   const app = render(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
@@ -152,9 +192,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
     await controller.close()
     process.off('exit', clearOnExit)
     programStatus.clear()
-    process.off('SIGTERM', onSignal)
-    process.off('SIGHUP', onSignal)
-    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSigterm)
+    process.off('SIGHUP', onSighup)
+    process.off('SIGINT', onSigint)
     if (fullscreen) {
       process.off('exit', leaveAltScreen)
       leaveAltScreen()

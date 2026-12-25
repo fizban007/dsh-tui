@@ -1,4 +1,6 @@
 /** Freehand's palette, colour math, and sizes, with a dsh wordmark in place of freehand's braille f. */
+import { StringDecoder } from 'node:string_decoder'
+
 export type ThemeName = 'dark' | 'light'
 
 export interface Palette {
@@ -65,8 +67,12 @@ const OSC11_QUERY = '\x1b]11;?\x07'
  * terminal until it lands too (otherwise the tty echoes `\x1b[?1;2;4c` onto the screen).
  */
 const DA1_QUERY = '\x1b[c'
-/** A complete OSC 11 colour reply (BEL- or ST-terminated). */
-const OSC11_REPLY_SOURCE = '\\x1b\\]11;rgb:[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}(?:\\x07|\\x1b\\\\)'
+/**
+ * A complete OSC 11 colour reply (BEL- or ST-terminated): `rgb:` with three channels, or
+ * the urxvt `rgba:` form with a fourth alpha channel (ignored for luminance).
+ */
+const OSC11_REPLY_SOURCE =
+  '\\x1b\\]11;rgba?:[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4})?(?:\\x07|\\x1b\\\\)'
 /** A complete DA1 reply (`\x1b[?...c`). */
 const DA1_REPLY_SOURCE = '\\x1b\\[\\?[0-9;]*c'
 const DA1_REPLY = new RegExp(DA1_REPLY_SOURCE)
@@ -104,12 +110,14 @@ function stripTerminalReplies(buffer: string): string {
 }
 
 /**
- * Parse a terminal's OSC 11 reply (`\x1b]11;rgb:<r>/<g>/<b>` terminated by BEL or ST).
+ * Parse a terminal's OSC 11 reply (`\x1b]11;rgb:<r>/<g>/<b>` or urxvt's
+ * `rgba:<r>/<g>/<b>/<a>`, terminated by BEL or ST).
  * Terminals report 1–4 hex digits per channel, so each value is scaled from that
- * width to 0–255. Anything that is not a complete, well-formed reply is `undefined`.
+ * width to 0–255; the `rgba:` alpha channel is ignored (the background is opaque for
+ * luminance purposes). Anything that is not a complete, well-formed reply is `undefined`.
  */
 export function parseOsc11Color(reply: string): RgbColor | undefined {
-  const match = /\x1b\]11;rgb:([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)/.exec(reply)
+  const match = /\x1b\]11;rgba?:([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})(?:\/[0-9a-fA-F]{1,4})?(?:\x07|\x1b\\)/.exec(reply)
   if (match === null) return undefined
   const channel = (hex: string | undefined): number => {
     const digits = hex ?? ''
@@ -169,6 +177,12 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     let timer: ReturnType<typeof setTimeout> | undefined
     /** The theme the OSC 11 reply named: held until the trailing DA1 reply lands as well. */
     let pendingTheme: ThemeName | undefined
+    /**
+     * Decodes raw stdin bytes: a multi-byte UTF-8 character (a typed emoji, an accented
+     * letter) can be split across two `data` chunks, and `Buffer#toString('utf8')` would
+     * turn each half into U+FFFD replacement characters instead of the character typed.
+     */
+    const decoder = new StringDecoder('utf8')
     const signalHandlers: Array<[NodeJS.Signals, () => void]> = []
 
     const restoreTerminal = (): void => {
@@ -206,7 +220,7 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     }
 
     const onData = (chunk: string | Buffer): void => {
-      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      buffer += typeof chunk === 'string' ? decoder.end() + chunk : decoder.write(chunk)
       // A reply arrives in one or two chunks; cap the buffer so a chatty terminal
       // cannot grow it without bound while we wait for the terminators.
       if (buffer.length > 8192) buffer = buffer.slice(-8192)
@@ -236,6 +250,9 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
       } catch { /* listener removal is best effort */ }
       detachSignals()
       restoreTerminal()
+      // Flush the decoder so a trailing multi-byte character split across chunks is
+      // completed before the buffer is examined.
+      buffer += decoder.end()
       // Whatever the user typed during the probe (a Ctrl+C included) belongs to the TUI,
       // not to the bit bucket: put it back after stripping the terminal's own replies.
       const leftover = stripTerminalReplies(buffer)

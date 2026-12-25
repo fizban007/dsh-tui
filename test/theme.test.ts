@@ -59,6 +59,16 @@ describe('parseOsc11Color', () => {
     expect(parseOsc11Color('\x1b]11;rgb:Af/Af/Af\x1b\\')).toEqual({ r: 175, g: 175, b: 175 })
   })
 
+  it('accepts the urxvt rgba: form and ignores the alpha channel', () => {
+    expect(parseOsc11Color('\x1b]11;rgba:ffff/ffff/ffff/ffff\x07')).toEqual({ r: 255, g: 255, b: 255 })
+    expect(parseOsc11Color('\x1b]11;rgba:0000/0000/0000/8080\x1b\\')).toEqual({ r: 0, g: 0, b: 0 })
+    expect(parseOsc11Color('\x1b]11;rgba:f/0/8/a\x07')).toEqual({ r: 255, g: 0, b: 136 })
+    // The alpha value never changes the colour: only the RGB channels are read.
+    expect(parseOsc11Color('\x1b]11;rgba:1a1a/2b2b/3c3c/0000\x07')).toEqual({ r: 26, g: 43, b: 60 })
+    // An rgba reply still needs its terminator.
+    expect(parseOsc11Color('\x1b]11;rgba:ffff/ffff/ffff/ffff')).toBeUndefined()
+  })
+
   it('rejects incomplete, over-long and foreign replies', () => {
     expect(parseOsc11Color('\x1b]11;rgb:ffff/ffff/ffff')).toBeUndefined()
     expect(parseOsc11Color('\x1b]11;rgb:ffff/ffff')).toBeUndefined()
@@ -151,6 +161,31 @@ describe('probeTerminalTheme', () => {
     expect(stdin.listenerCount('data')).toBe(0)
     // Both terminal replies are stripped; only the typed keys come back.
     expect(String(stdin.read() ?? '')).toBe('ab')
+  })
+
+  it('maps a urxvt rgba: reply to its theme and strips the whole reply', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 500, env })
+    stdin.emit('data', Buffer.from('x\x1b]11;rgba:ffff/ffff/ffff/ffff\x07\x1b[?1;2;4c'))
+    expect(await pending).toBe('light')
+    expect(stdin.isRaw).toBe(false)
+    expect(String(stdin.read() ?? '')).toBe('x')
+  })
+
+  it('decodes a multi-byte UTF-8 key split across data chunks without replacement characters', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    // `é` is two UTF-8 bytes (0xC3 0xA9); a chunk boundary can split them. Decoding each
+    // chunk on its own would yield two U+FFFD replacement characters.
+    const bytes = Buffer.from('é\x1b]11;rgb:0000/0000/0000\x07', 'utf8')
+    stdin.emit('data', bytes.subarray(0, 1))
+    stdin.emit('data', bytes.subarray(1))
+    expect(await pending).toBe('dark')
+    const leftover = String(stdin.read() ?? '')
+    expect(leftover).toBe('é')
+    expect(leftover).not.toContain('\uFFFD')
   })
 
   it('returns the OSC 11 theme at the timeout when no DA1 reply ever arrives', async () => {

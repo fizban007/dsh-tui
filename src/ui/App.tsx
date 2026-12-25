@@ -8,7 +8,8 @@ import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
   countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
-  formatPastePill, pruneUnusedPills, reconcilePastePills, segmentTextWithPills, shouldFoldPaste,
+  formatPastePill, highestPasteIdIn, pruneUnusedPills, reconcilePastePills, segmentTextWithPills,
+  shouldFoldPaste,
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
@@ -110,16 +111,17 @@ export function inlineView(fullscreen: boolean, lines: RenderedLine[], width: nu
 /**
  * A terminal's late answer to the startup OSC 11 / DA1 probe: a very slow terminal can
  * reply after the 400 ms window closed, and those bytes then reach Ink's input as plain
- * text. Strip them (complete reply, or the printable residue `11;rgb:…` when the ESC was
- * eaten by the key parser) so they never end up in the prompt draft.
+ * text. Strip them (complete reply — `rgb:` or urxvt's `rgba:` with its alpha channel — or
+ * the printable residue `11;rgb:…` when the ESC was eaten by the key parser) so they never
+ * end up in the prompt draft.
  */
 const LATE_TERMINAL_REPLY = new RegExp(
   [
-    '\\x1b\\]11;(?:rgb:)?[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2}(?:\\x07|\\x1b\\\\)?',
+    '\\x1b\\]11;rgba?:[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2,3}(?:\\x07|\\x1b\\\\)?',
     '\\x1b\\]11;[^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)',
     '\\x1b\\[\\?[0-9;]*c',
     // The same replies with their ESC swallowed by the key parser.
-    '11;rgb:[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2}(?:\\x07|\\x1b\\\\)?',
+    '11;rgba?:[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2,3}(?:\\x07|\\x1b\\\\)?',
     '\\[\\?[0-9;]+c',
   ].join('|'),
   'g',
@@ -133,15 +135,15 @@ const LATE_TERMINAL_REPLY = new RegExp(
 const LATE_REPLY_WINDOW_MS = 2000
 
 /**
- * One whole input chunk that is nothing but an ESC-stripped OSC 11 RGB reply.
+ * One whole input chunk that is nothing but an ESC-stripped OSC 11 RGB(A) reply.
  *
  * Ink's key parser eats the leading `ESC ]` of a terminal reply before handing the rest to
  * the input handler, so a very slow terminal answering the startup probe long after the
- * 2 s window delivers `11;rgb:1e1e/1e1e/1e1e` as if it were typed. Anchored on both ends so
- * ordinary typing that merely mentions such text (`grep "[?1c" f; echo 11;rgb:ab/cd/ef`) is
- * never rewritten.
+ * 2 s window delivers `11;rgb:1e1e/1e1e/1e1e` (or urxvt's `11;rgba:…/…`) as if it were
+ * typed. Anchored on both ends so ordinary typing that merely mentions such text
+ * (`grep "[?1c" f; echo 11;rgb:ab/cd/ef`) is never rewritten.
  */
-const BARE_OSC11_REPLY = /^11;rgb:[0-9a-fA-F]{1,4}(?:\/[0-9a-fA-F]{1,4}){2}(?:\x07|\x1b\\)?$/
+const BARE_OSC11_REPLY = /^11;rgba?:[0-9a-fA-F]{1,4}(?:\/[0-9a-fA-F]{1,4}){2,3}(?:\x07|\x1b\\)?$/
 
 /**
  * Remove stray late OSC 11 / DA1 reply fragments from terminal input text.
@@ -400,8 +402,23 @@ export function App({
    */
   const pasteStore = useRef(new Map<number, string>())
   const nextPasteId = useRef(1)
+  /**
+   * The draft's folded pastes while the user browses prompt history (`↑`/`↓`). History
+   * entries are plain text — they can mention a literal `[Pasted #1 · 7 lines]` that merely
+   * looks like a live pill — so the store is stashed and emptied for the duration of the
+   * browsing, and handed back when `↓` returns to the draft.
+   */
+  const draftPills = useRef<Map<number, string> | undefined>(undefined)
   /** Drop every folded paste (session switch, a submission that went through, an editor edit). */
-  const clearPasteStore = (): void => { pasteStore.current.clear() }
+  const clearPasteStore = (): void => {
+    pasteStore.current.clear()
+    draftPills.current = undefined
+  }
+  /** Move the pill allocator past every `#N` any pill-shaped token in `text` names. */
+  const bumpPasteIdPast = (text: string): void => {
+    const highest = highestPasteIdIn(text)
+    if (highest >= nextPasteId.current) nextPasteId.current = highest + 1
+  }
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
   const renderCache = useRef<LogRenderCache | undefined>(undefined)
@@ -462,6 +479,8 @@ export function App({
     // A folded paste still sitting in the composer keeps its stored text across the switch:
     // prune only the entries no live pill token refers to instead of clearing the whole store.
     pruneUnusedPills(inputRef.current, pasteStore.current)
+    // A stash from browsing history belonged to the session being left.
+    draftPills.current = undefined
   }, [state.sessionId])
   useEffect(() => {
     setApprovalIndex(0)
@@ -1086,8 +1105,12 @@ export function App({
     }
     if (current.action === 'history') {
       // Fill the prompt rather than sending it: the point of the history picker is to
-      // edit an earlier prompt (or resend it unchanged with Enter).
+      // edit an earlier prompt (or resend it unchanged with Enter). The entry is plain
+      // text: live folded pastes are dropped rather than ever spliced into it, and the
+      // allocator moves past any `#N` the entry itself mentions.
       setPicker(undefined)
+      clearPasteStore()
+      bumpPasteIdPast(row.value)
       setInput(row.value)
       setCursor(row.value.length)
       setHistoryIndex(null)
@@ -1129,6 +1152,9 @@ export function App({
         // The prompt the rewind retracted goes back in the input, so it can be edited
         // and re-sent straight away instead of being retyped.
         if (choice.text.length > 0) {
+          // A recovered prompt is plain text: no live folded paste may splice into it.
+          clearPasteStore()
+          bumpPasteIdPast(choice.text)
           setInput(choice.text)
           setCursor(choice.text.length)
           setHistoryIndex(null)
@@ -1542,6 +1568,8 @@ export function App({
     // A pill the edit removed (or rewrote) leaves its verbatim text behind: drop what the
     // draft no longer names.
     pruneUnusedPills(reconciled.value, pasteStore.current)
+    // Editing abandons any history browsing: a stashed draft's pastes are gone for good.
+    draftPills.current = undefined
     setInput(reconciled.value)
     setCursor(Math.max(0, Math.min(reconciled.value.length, position)))
     setMenuDismissed(false)
@@ -1669,6 +1697,7 @@ export function App({
     setInput(`${input.slice(0, mentionToken.start)}${fragment}${input.slice(mentionToken.end)}`)
     setCursor(mentionToken.start + fragment.length)
     setHistoryIndex(null)
+    draftPills.current = undefined
     setMenuDismissed(false)
     setMentionDismissed(false)
   }
@@ -2463,12 +2492,44 @@ export function App({
       }
       if (history.length === 0) return
       if (key.upArrow) {
-        if (historyIndex === null) { draft.current = input; setHistoryIndex(history.length - 1); const entry = history[history.length - 1] ?? ''; setInput(entry); setCursor(entry.length) }
-        else { const next = Math.max(0, historyIndex - 1); setHistoryIndex(next); const entry = history[next] ?? ''; setInput(entry); setCursor(entry.length) }
+        if (historyIndex === null) {
+          // Entering history: stash the draft's folded pastes and hand the store's place to
+          // plain history text. A history entry can mention a literal `[Pasted #1 · 7 lines]`
+          // that merely looks like a live pill — with the store empty, submit and Ctrl+G
+          // expand nothing, so the entry is restored/submitted verbatim.
+          draft.current = input
+          draftPills.current = new Map(pasteStore.current)
+          pasteStore.current = new Map()
+          const entry = history[history.length - 1] ?? ''
+          bumpPasteIdPast(entry)
+          setHistoryIndex(history.length - 1)
+          setInput(entry)
+          setCursor(entry.length)
+        } else {
+          const next = Math.max(0, historyIndex - 1)
+          const entry = history[next] ?? ''
+          bumpPasteIdPast(entry)
+          setHistoryIndex(next)
+          setInput(entry)
+          setCursor(entry.length)
+        }
       } else if (historyIndex !== null) {
         const next = historyIndex + 1
-        if (next >= history.length) { setHistoryIndex(null); setInput(draft.current); setCursor(draft.current.length) }
-        else { setHistoryIndex(next); const entry = history[next] ?? ''; setInput(entry); setCursor(entry.length) }
+        if (next >= history.length) {
+          // Back down to the draft: its folded pastes return with its text, so the pills
+          // still in the composer expand to the pasted blocks they stood for.
+          setHistoryIndex(null)
+          setInput(draft.current)
+          setCursor(draft.current.length)
+          pasteStore.current = draftPills.current ?? new Map()
+          draftPills.current = undefined
+        } else {
+          const entry = history[next] ?? ''
+          bumpPasteIdPast(entry)
+          setHistoryIndex(next)
+          setInput(entry)
+          setCursor(entry.length)
+        }
       }
       return
     }
@@ -2536,14 +2597,19 @@ export function App({
       // A slow terminal answering the startup OSC 11/DA1 probe can deliver its reply after
       // the probe window closed: that is not typing, so drop it instead of the draft. The
       // grace window keeps real typing that merely looks like a reply (grep "[?1c" …).
-      const typed = stripLateReply(chunk)
+      // `\x07` is Ctrl+G: when the terminal coalesces it into one typed chunk with
+      // typeahead (`ab\x07cd`), Ink cannot split it into a key event — the raw BEL must
+      // never land in the draft either (only the surrounding typed text does).
+      const typed = stripLateReply(chunk).replace(/\x07/g, '')
       if (typed.length === 0) return
       edit((value, position) => ({ value: value.slice(0, position) + typed + value.slice(position), position: position + typed.length }))
     }
   }, { isActive: true })
 
   // Bracketed paste: Ink enables it for this hook and delivers the whole pasted string here, including
-  // newlines, so it can never be mistaken for Enter/useInput chunks.
+  // newlines, so it can never be mistaken for Enter/useInput chunks. Pasted text is the user's
+  // own clipboard, never a terminal reply, so `stripLateReply` is deliberately NOT applied
+  // here: pasting a literal `11;rgb:0/0/0` (or a DA1 fragment) lands verbatim in the draft.
   usePaste((text) => {
     const pasted = normalizePaste(text)
     if (pasted.length === 0 || helpOpen || diffOverlay !== undefined) return

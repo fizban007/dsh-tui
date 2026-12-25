@@ -40,6 +40,61 @@ function swallowEditorSignal(): void {
 }
 
 /**
+ * Private draft directories of editors that are open right now (`/tmp/dsh-tui-edit-*`).
+ *
+ * The normal path removes its own directory in `finally`; this module-wide set exists for
+ * the abnormal exits — a terminating signal or a crash between `mkdtempSync` and the
+ * read-back would otherwise strand the user's draft in the temp directory.
+ */
+const activeEditorDirs = new Set<string>()
+
+/** How many external editors are running right now. */
+let openEditors = 0
+
+/** True once the one-time `exit` cleanup hook has been installed. */
+let exitCleanupInstalled = false
+
+/** Install the `exit` cleanup hook the first time an editor opens a draft directory. */
+function ensureExitCleanupHook(): void {
+  if (exitCleanupInstalled) return
+  exitCleanupInstalled = true
+  try {
+    process.on('exit', cleanupExternalEditorTempDirs)
+  } catch {
+    /* a platform without an exit event relies on the signal handlers instead */
+  }
+}
+
+/**
+ * Remove every temp draft directory an editor still has open.
+ *
+ * Idempotent and never throws: the `exit` hook and a terminating signal (or a test) may
+ * both call it for the same directory, and a directory that cannot be deleted must never
+ * block an exit.
+ */
+export function cleanupExternalEditorTempDirs(): void {
+  for (const dir of [...activeEditorDirs]) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      activeEditorDirs.delete(dir)
+    } catch {
+      /* best effort: an undeletable temp dir never blocks an exit */
+    }
+  }
+}
+
+/**
+ * Whether an external editor currently owns the terminal (Ctrl+G, `code --wait`, …).
+ *
+ * An ISIG editor (`code --wait`, `sublime -w`) shares this process's foreground process
+ * group, so a Ctrl+C inside it sends SIGINT to the TUI as well: while this is true the
+ * TUI ignores SIGINT and leaves the editor to decide what the key means.
+ */
+export function isExternalEditorOpen(): boolean {
+  return openEditors > 0
+}
+
+/**
  * Split a shell-style command line into argv (`$EDITOR="code --wait"`).
  *
  * Honours single quotes (fully literal, backslashes included), double quotes (backslash
@@ -239,6 +294,12 @@ export async function editInExternalEditor(initialText: string, opts: EditInEdit
   const swallowed: NodeJS.Signals[] = []
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-edit-'))
+    // Track the directory and the open editor from the very first moment the draft exists:
+    // a terminating signal (or a crash) before `finally` can then still remove it, and the
+    // TUI knows an ISIG editor owns the terminal (so it ignores a relayed SIGINT).
+    activeEditorDirs.add(dir)
+    openEditors += 1
+    ensureExitCleanupHook()
     try {
       chmodSync(dir, 0o700)
     } catch {
@@ -302,6 +363,8 @@ export async function editInExternalEditor(initialText: string, opts: EditInEdit
       } catch {
         /* a temp dir that will not delete must not hide the edit's result */
       }
+      // Gone (or beyond deleting): stop tracking it so an `exit` never retries it.
+      activeEditorDirs.delete(dir)
     }
     if (suspended) {
       try {
@@ -310,6 +373,8 @@ export async function editInExternalEditor(initialText: string, opts: EditInEdit
         /* the terminal restore is the caller's problem; never lose the draft over it */
       }
     }
+    // The editor is closed: a SIGINT from here on is the TUI's own Ctrl+C again.
+    if (dir !== undefined) openEditors = Math.max(0, openEditors - 1)
   }
   const before = normalizePaste(initialText)
   const text = trimEditorNewline(normalizePaste(edited ?? ''), before)

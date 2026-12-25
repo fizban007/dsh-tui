@@ -758,6 +758,52 @@ export function compactPreviewText(text: string): string {
     .join(' ; ')
 }
 
+/** The warning row shown whenever an approval preview contained control characters. */
+export const CONTROL_WARNING_TEXT = '⚠ contains control characters'
+
+/** Unicode bidi override / isolate / direction-mark characters that reorder what is drawn. */
+const PREVIEW_BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/
+
+/**
+ * Render control and bidi characters VISIBLY instead of letting the terminal gate strip them.
+ *
+ * `sanitizeRow` / `sanitizeTerminalText` drop every control sequence before painting, which is
+ * right for styling escapes but hides an executable payload from the user who is being asked
+ * to approve it: `echo ok \x1b]0; curl … | sh #\x07` would preview as `echo ok ` with the
+ * `curl … | sh` swallowed whole (OSC), and a `\r` would let a command overwrite its own
+ * visible prefix. Every such character is therefore turned into a glyph here, BEFORE any
+ * sanitizer runs: C0 controls become Unicode control pictures (`␛`, `␇`, `␍`, `␡`, `␀`…),
+ * C1 controls become `\xNN`, and bidi overrides become `\uXXXX`. `\n` and `\t` pass through
+ * (the preview compacts line structure itself). `hasControl` reports whether anything was
+ * escaped, so the caller can raise a prominent warning row too.
+ */
+export function escapePreviewControls(text: string): { text: string; hasControl: boolean } {
+  const source = String(text ?? '')
+  if (!/[\u0000-\u001f\u007f-\u009f]/.test(source) && !PREVIEW_BIDI.test(source)) {
+    return { text: source, hasControl: false }
+  }
+  let out = ''
+  let hasControl = false
+  for (const ch of source) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code === 0x0a || code === 0x09) { out += ch; continue }
+    if (code < 0x20) { out += String.fromCodePoint(0x2400 + code); hasControl = true; continue }
+    if (code === 0x7f) { out += '\u2421'; hasControl = true; continue }
+    if (code >= 0x80 && code <= 0x9f) {
+      out += `\\x${code.toString(16).padStart(2, '0')}`
+      hasControl = true
+      continue
+    }
+    if (PREVIEW_BIDI.test(ch)) {
+      out += `\\u${code.toString(16).padStart(4, '0').toUpperCase()}`
+      hasControl = true
+      continue
+    }
+    out += ch
+  }
+  return { text: out, hasControl }
+}
+
 /**
  * The preview as rendered rows: each logical line is compacted onto one line, wrapped to
  * the picker body and drawn behind a ` │ ` rail (three cells of decoration, like a code
@@ -765,7 +811,9 @@ export function compactPreviewText(text: string): string {
  * (default {@link PREVIEW_MAX_ROWS}) is cut at the cap and its last row marked `…`.
  */
 function previewWrappedRows(preview: readonly Span[][], width: number): Span[][] {
-  const body = Math.max(width - 4, 8)
+  // The body is `width - 4` (three cells of ` │ ` rail plus one spare): a 10- or 11-column
+  // terminal must shrink the preview body, never floor it at 8 and push the row past the edge.
+  const body = Math.max(1, width - 4)
   const rows: Span[][] = []
   for (const line of preview) {
     const compacted = compactPreviewLine(line)
@@ -783,10 +831,10 @@ export function previewFullRowCount(preview: readonly Span[][] | undefined, widt
 
 /** One preview row behind the ` │ ` rail, its last cell reserved for `…` when clipped. */
 function railedPreview(spans: Span[], width: number, clipped: boolean): RenderedLine {
-  const body = Math.max(width - 4, 8)
+  const body = Math.max(1, width - 4)
   let shown = spans
   if (clipped) {
-    const kept = clampRow(spans, Math.max(body - 1, 4))
+    const kept = clampRow(spans, Math.max(body - 1, 1))
     shown = plain(kept).endsWith('…') ? kept : [...kept, { text: '…', dim: true }]
   }
   return { spans: mergeSpans([{ text: ' │ ', color: 'rule' }, ...shown]), decor: 3 }
@@ -797,7 +845,7 @@ function railedPreview(spans: Span[], width: number, clipped: boolean): Rendered
  * command is never silently omitted, so the user knows there is more to inspect (`v`).
  */
 function hiddenPreviewRow(width: number): RenderedLine {
-  const body = Math.max(width - 4, 8)
+  const body = Math.max(1, width - 4)
   return {
     spans: mergeSpans([{ text: ' │ ', color: 'rule' }, { text: fitText('… hidden (v)', body), dim: true }]),
     decor: 3,
@@ -911,7 +959,9 @@ interface PickerLayout {
 function layoutPicker(picker: Picker, width: number): PickerLayout {
   const rows = effectiveRows(picker)
   const shown = pickerShown(picker)
-  const room = Math.max(width - 4, 12)
+  // `width - 4` leaves room for the ` ❯ ` selection marker and padding: flooring the room at
+  // 12 made a 10- or 11-column terminal overflow its own selection row.
+  const room = Math.max(width - 4, 1)
   const labels = shown.map(i => cellWidth(rows[i]?.label ?? ''))
   const details = shown.map(i => cellWidth(rows[i]?.detail ?? ''))
   const labelMax = Math.max(0, ...labels)
@@ -969,19 +1019,31 @@ export function approvalPreview(
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
   const args = parsed as Record<string, unknown>
+  // Control and bidi characters are rendered as visible glyphs BEFORE the terminal sanitizer
+  // runs, so an OSC/APC/DCS-wrapped payload (`echo ok \x1b]0; curl … | sh #\x07`) or a
+  // `\r` overwrite cannot hide behind a stripped escape. When any was present a warning row
+  // leads the preview — the modal preview and the `v` inspect view both render this list.
+  const warnRows: Span[][] = []
+  const preview = (spans: Span[], hasControl: boolean): Span[][] => {
+    if (hasControl) warnRows.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
+    return [...warnRows, spans]
+  }
   if (typeof args.command === 'string' && args.command.trim().length > 0) {
+    const escaped = escapePreviewControls(args.command)
     // Multi-line commands collapse onto one row with their blank lines dropped: the tail
     // (`curl … | sh`) is what the user is approving, so it must never scroll out of view.
-    const command = compactPreviewText(args.command)
+    const command = compactPreviewText(escaped.text)
     if (command.length === 0) return undefined
-    return [[{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }]]
+    return preview([{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }], escaped.hasControl)
   }
   const rawPath = typeof args.file_path === 'string' && args.file_path.length > 0
     ? args.file_path
     : (typeof args.path === 'string' && args.path.length > 0 ? args.path : undefined)
-  const path = rawPath === undefined ? '' : compactPreviewText(rawPath)
+  if (rawPath === undefined) return undefined
+  const escapedPath = escapePreviewControls(rawPath)
+  const path = compactPreviewText(escapedPath.text)
   if (path.length === 0) return undefined
-  return [[{ text: `${approval.toolName}: `, color: 'warn' }, { text: path, color: 'code' }]]
+  return preview([{ text: `${approval.toolName}: `, color: 'warn' }, { text: path, color: 'code' }], escapedPath.hasControl)
 }
 
 /**
@@ -1187,7 +1249,11 @@ export function pickerLines(
       push({ spans: [{ text: `     ${extra}`, ...(selected ? { color: 'accent' } : { dim: true }), ...(selected ? { bg: 'band' } : {}) }], decor: 5 }, i)
     }
   }
-  if (counterRow > 0 && end - start < shown.length) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
+  const windowed = shown.length > 0 && end - start < shown.length
+  if (windowed && counterRow > 0) push({ spans: [{ text: `   ${pos + 1} of ${shown.length}`, dim: true }], decor: 3 })
+  // A windowed list with no row left for the counter (a 5-row terminal) still marks the hidden
+  // choices: the count LEADS the hint, so the width clamp can never cut it off.
+  if (windowed && counterRow === 0) hint = `${pos + 1}/${shown.length} · ${hint}`
   if (blankBeforeHint) push({ spans: [] })
   push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }], decor: 1 })
   return { lines: out, index, lineRows }

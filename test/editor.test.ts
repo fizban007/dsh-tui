@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  cleanupExternalEditorTempDirs,
   editInExternalEditor,
+  isExternalEditorOpen,
   resolveEditor,
   splitCommandLine,
   type EditInEditorOptions,
@@ -391,5 +393,50 @@ describe('editInExternalEditor', () => {
     expect(justAfterExit).toEqual({ int: baseline.int + 1, quit: baseline.quit + 1 })
     // And it is gone once the editor call has returned.
     expect(counts()).toEqual(baseline)
+  })
+
+  it('tracks an open editor and removes its temp draft dir on cleanup (the exit hook path)', async () => {
+    expect(isExternalEditorOpen()).toBe(false)
+    let file = ''
+    let release: (() => void) | undefined
+    const pending = editInExternalEditor('draft', {
+      env: { EDITOR: 'vi' },
+      run: (_command, args): Promise<EditorRunResult> => {
+        file = args[args.length - 1] ?? ''
+        return new Promise<EditorRunResult>((resolve) => {
+          release = () => { resolve({ status: 0, signal: null }) }
+        })
+      },
+    })
+    // The edit ran up to the awaited editor call synchronously: the draft dir exists and the
+    // TUI can see that an editor owns the terminal.
+    await new Promise<void>(resolve => { setImmediate(resolve) })
+    const dir = dirname(file)
+    expect(existsSync(dir)).toBe(true)
+    expect(isExternalEditorOpen()).toBe(true)
+    // The one-time `exit` hook that removes stranded draft dirs is installed and idempotent.
+    expect(process.listeners('exit')).toContain(cleanupExternalEditorTempDirs)
+
+    // The exit hook deletes the still-open draft directory (a crash or SIGKILL mid-edit),
+    // and a second cleanup — the exit hook after a signal cleanup — is harmless.
+    cleanupExternalEditorTempDirs()
+    expect(existsSync(dir)).toBe(false)
+    expect(() => cleanupExternalEditorTempDirs()).not.toThrow()
+
+    release?.()
+    const result = await pending
+    // The draft vanished under the editor: a clean failure, never a throw.
+    expect(result.ok).toBe(false)
+    expect(isExternalEditorOpen()).toBe(false)
+    expect(existsSync(dir)).toBe(false)
+  })
+
+  it('reports no open editor once a normal edit finishes, even when it fails', async () => {
+    expect(isExternalEditorOpen()).toBe(false)
+    await edited('draft', 'edited')
+    expect(isExternalEditorOpen()).toBe(false)
+    const failing = fakeEditor(() => {}, { status: 1, signal: null })
+    await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: failing.run })
+    expect(isExternalEditorOpen()).toBe(false)
   })
 })

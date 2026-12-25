@@ -253,6 +253,26 @@ export function reconcilePastePills(
   return { value, rekeys }
 }
 
+/**
+ * The highest `#N` named by any pill-shaped token in `text`, tracked or not.
+ *
+ * Prompt history is plain text that can carry a literal `[Pasted #1 · 7 lines]` (typed by
+ * hand, or recorded by an earlier session). Moving the allocator past every such id means a
+ * fresh pill is never born with an id whose token the draft already displays — the two would
+ * be indistinguishable once the history entry is loaded.
+ */
+export function highestPasteIdIn(text: string): number {
+  const value = String(text ?? '')
+  if (value.length === 0) return 0
+  let highest = 0
+  const pattern = new RegExp(PILL_SOURCE, 'g')
+  for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+    const id = Number.parseInt(match[1] ?? '', 10)
+    if (Number.isFinite(id) && id > highest) highest = id
+  }
+  return highest
+}
+
 /** Drop stored pastes whose pill no longer appears in the draft (deleted or replaced). */
 export function pruneUnusedPills(value: string, store: Map<number, string>): void {
   if (store.size === 0) return
