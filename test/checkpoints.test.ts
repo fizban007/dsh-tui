@@ -356,6 +356,59 @@ describe('rewind checkpoints', () => {
     expect((await captureTurnCheckpoint({ sessionId: 's', turn: 0, cwd: repo, env })).ok).toBe(false)
   })
 
+  it('never rounds a turn or a recorded seq, so an invalid value stays visible (v0.4.5 M2)', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    // A fractional or negative turn is not a turn: it used to be floored (1.5 -> 1,
+    // -0.5 -> 0), filing the checkpoint under a turn the caller never asked for.
+    for (const turn of [1.5, -0.5, 0, -1, 2 ** 53]) {
+      const result = await captureTurnCheckpoint({ sessionId: 's-badturn', turn, cwd: repo, env })
+      expect(result.ok, String(turn)).toBe(false)
+      expect(result.error, String(turn)).toContain('turn must be a positive integer')
+    }
+    expect(loadCheckpoints('s-badturn', env)).toEqual([])
+    // A baseline capture for the same invalid turns captures nothing either.
+    for (const turn of [1.5, -0.5]) {
+      expect((await captureBaselineCheckpoint({ sessionId: 's-badturn-base', turn, cwd: repo, env })).ok, String(turn)).toBe(false)
+    }
+    expect(loadCheckpoints('s-badturn-base', env)).toEqual([])
+
+    // A fractional or negative `seq` is stored verbatim. Rounding it to 1 would look like a
+    // valid event position, so `/rewind` would cut the fork at the wrong event instead of
+    // refusing the checkpoint as unreplayable.
+    const fractional = await captureTurnCheckpoint({ sessionId: 's-fracseq', turn: 1, seq: 1.5, cwd: repo, env })
+    expect(fractional.ok).toBe(true)
+    expect(fractional.checkpoint?.seq).toBe(1.5)
+    expect(loadCheckpoints('s-fracseq', env)[0]?.seq).toBe(1.5)
+
+    const negative = await captureTurnCheckpoint({ sessionId: 's-negseq', turn: 1, seq: -0.5, cwd: repo, env })
+    expect(negative.ok).toBe(true)
+    expect(loadCheckpoints('s-negseq', env)[0]?.seq).toBe(-0.5)
+
+    // The store parse keeps an invalid seq as written and drops entries whose turn is not a
+    // positive safe integer, instead of rounding either one back into a valid-looking value.
+    const { env: handEnv } = stateEnv()
+    const file = checkpointsPath('s-hand', handEnv)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${JSON.stringify({
+      version: 2,
+      entries: [
+        { sessionId: 's-hand', turn: 1.5, tree: 'a'.repeat(40), createdAt: 1 },
+        { sessionId: 's-hand', turn: 0, tree: 'b'.repeat(40), createdAt: 1 },
+        { sessionId: 's-hand', turn: 2, seq: 2.5, tree: 'c'.repeat(40), createdAt: 1 },
+      ],
+    }, null, 2)}\n`, 'utf8')
+    const loaded = loadCheckpoints('s-hand', handEnv)
+    expect(loaded.map(entry => entry.turn)).toEqual([2])
+    expect(loaded[0]?.seq).toBe(2.5)
+
+    // A pre-rewind state is keyed by the exact turn too: a fractional one is refused rather
+    // than filed under the turn it would round to.
+    expect(saveRewindState('s-hand', 1.5, 'a'.repeat(40), handEnv).ok).toBe(false)
+    expect(saveRewindState('s-hand', -0.5, 'a'.repeat(40), handEnv).ok).toBe(false)
+    expect(loadCheckpoints('s-hand', handEnv).map(entry => entry.turn)).toEqual([2])
+  })
+
   it('treats a corrupt store as empty and recovers on the next save', async () => {
     const repo = gitRepo()
     const { env } = stateEnv()
@@ -2106,6 +2159,9 @@ describe('staged pending rewind marker', () => {
       pending({ currentTree: 'b'.repeat(39) }), pending({ currentTree: undefined }),
       pending({ repoRoot: '' }), pending({ repoRoot: undefined }),
       pending({ targetTurn: 0 }), pending({ targetTurn: 'one' }), pending({ targetTurn: Number.NaN }),
+      // A turn is never rounded: 1.5 used to be floored to 1 (and -0.5 to 0) before the
+      // marker was validated, aiming a restore at a turn the record never named.
+      pending({ targetTurn: 1.5 }), pending({ targetTurn: -0.5 }), pending({ targetTurn: 2 ** 53 }),
       pending({ childSessionId: '' }), pending({ fromSessionId: '' }),
       pending({ createdAt: Number.NaN }), pending({ infoExclude: 42 }),
       null, 'marker', [],

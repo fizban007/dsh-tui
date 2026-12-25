@@ -334,6 +334,60 @@ describe('diagnostic redaction', () => {
       .toBe('status?code=404 and host:8080/x?token=[redacted]')
   })
 
+  it('redacts bare apikey and percent-encoded parameter names on any token (v0.4.5 M1)', () => {
+    // Two unambiguous spellings carried no literal the pre-scan could see: the undecorated
+    // `apikey` (only `api_key`/`api-key` were listed) and a percent-encoded name (`%74oken`
+    // is `token`). On a token with no `/` before its `?`/`#` both were skipped and leaked.
+    const forms: Array<[string, string]> = [
+      ['host:8080?apikey=XyZ987', 'host:8080?apikey=[redacted]'],
+      ['cfg?apikey=XyZ987', 'cfg?apikey=[redacted]'],
+      ['foo?%74oken=XyZ987', 'foo?%74oken=[redacted]'],
+      ['foo?%70assword=XyZ987', 'foo?%70assword=[redacted]'],
+      ['/cb?%61ccess_token=XyZ987', '/cb?%61ccess_token=[redacted]'],
+      ['https://h/x?apikey=XyZ987', 'https://h/x?apikey=[redacted]'],
+      // A percent escape in front of a generic name keeps its clear spelling's path rule.
+      ['GET /cb?%63ode=XyZ987 HTTP/1.1', 'GET /cb?%63ode=[redacted] HTTP/1.1'],
+    ]
+    for (const [form, expected] of forms) {
+      expect(redactUrlCredentials(form), form).toBe(expected)
+      expect(redactSecrets(form, []), form).toBe(expected)
+      // Redacting twice is a no-op: `[redacted]` never matches again.
+      expect(redactUrlCredentials(expected), form).toBe(expected)
+    }
+
+    // The percent escape is a scan trigger, never a verdict: a generic name still needs a
+    // path before its separator, and a stray escape redacts nothing on its own.
+    for (const kept of [
+      'status?%63ode=404',
+      'foo?%61uth=none',
+      'foo.c;%73ig=SIGSEGV',
+      'ts=4;%6bey=val',
+      'progress=50%&done=1',
+      'decodeURIComponent("%74oken=abc")',
+    ]) {
+      expect(redactUrlCredentials(kept), kept).toBe(kept)
+      expect(redactSecrets(kept, []), kept).toBe(kept)
+    }
+
+    // Ordinary code and log text is still byte-identical.
+    for (const code of [
+      'return a?code=1:2}',
+      'x=1;code=5;y=2',
+      'status?code=404',
+      'foo.c;sig=SIGSEGV',
+      'ts=4;key=val',
+      'a&key=b',
+      'cfg?auth=none',
+    ]) {
+      expect(redactUrlCredentials(code), code).toBe(code)
+      expect(redactSecrets(code, []), code).toBe(code)
+    }
+
+    // One line: the encoded parameter redacts while the code fragment beside it survives.
+    expect(redactSecrets('foo?%74oken=XyZ987 status?code=404', []))
+      .toBe('foo?%74oken=[redacted] status?code=404')
+  })
+
   it('keeps the path-scoped query scan linear on 200k characters (v0.4.5 L12)', () => {
     const relative = 'GET /oauth/cb?code=SECRET host:8080/x?token=SECRET '.repeat(4_000)
     const slashRun = `${'/'.repeat(200_000)}`
@@ -350,6 +404,31 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials(oneBigValue)).toBe('/x?key=[redacted]')
     expect(redactUrlCredentials(manySeparators)).toBe(manySeparators)
     expect(performance.now() - started).toBeLessThan(50)
+  })
+
+  it('keeps the percent-encoded query scan linear on 200k characters (v0.4.5 M1)', () => {
+    // Every input here trips the pre-scan through a percent escape or an encoded name, which
+    // is the path that used to be skipped: the scan, the token cut and the per-token decode
+    // all stay single linear passes.
+    const code = 'status?code=404 foo.c;sig=SIGSEGV ts=4;key=val a&key=b '.repeat(4_000)
+    const encoded = 'foo?%74oken=XyZ987 cfg?apikey=XyZ987 '.repeat(6_000)
+    const escapes = '%41%42%43=1 '.repeat(18_000)
+    const oneBig = `${'x'.repeat(200_000)}=1&%74oken=abc`
+    expect(code.length).toBeGreaterThanOrEqual(200_000)
+    expect(encoded.length).toBeGreaterThanOrEqual(200_000)
+    expect(escapes.length).toBeGreaterThanOrEqual(200_000)
+    expect(oneBig.length).toBeGreaterThanOrEqual(200_000)
+    // The tightest probe is a percent escape at the very end of a 200k token: the pre-scan
+    // cannot answer until it has walked the whole text, once.
+    const tailEscape = `${'a=1&'.repeat(50_000)}x=1&%74oken=abc`
+    expect(tailEscape.length).toBeGreaterThanOrEqual(200_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(code)).toBe(code)
+    expect(redactUrlCredentials(encoded)).toBe(encoded.replaceAll('XyZ987', '[redacted]'))
+    expect(redactUrlCredentials(escapes)).toBe(escapes)
+    expect(redactUrlCredentials(oneBig)).toBe(oneBig.replace('%74oken=abc', '%74oken=[redacted]'))
+    expect(redactUrlCredentials(tailEscape)).toBe(tailEscape.replace('&%74oken=abc', '&%74oken=[redacted]'))
+    expect(performance.now() - started).toBeLessThan(150)
   })
 
   it('detects and redacts horizontal/unicode whitespace inside user:pass@ userinfo (Round 3 follow-up)', () => {

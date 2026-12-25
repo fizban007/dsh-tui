@@ -285,9 +285,10 @@ function parsePendingRewind(parsed: unknown): PendingRewindRecord | undefined {
   const { fromSessionId, childSessionId, targetTurn, tree, currentTree, repoRoot, createdAt, infoExclude } = record
   if (typeof fromSessionId !== 'string' || fromSessionId.length === 0) return undefined
   if (typeof childSessionId !== 'string' || childSessionId.length === 0) return undefined
-  if (typeof targetTurn !== 'number' || !Number.isFinite(targetTurn)) return undefined
-  const turn = Math.trunc(targetTurn)
-  if (turn < 1) return undefined
+  // The turn is never rounded: a fractional or unsafe value is not a turn a restore can
+  // be aimed at, so the marker is dropped rather than repaired into a different turn.
+  if (typeof targetTurn !== 'number' || !Number.isSafeInteger(targetTurn) || targetTurn < 1) return undefined
+  const turn = targetTurn
   if (!isPendingRewindOid(tree) || !isPendingRewindOid(currentTree)) return undefined
   if (typeof repoRoot !== 'string' || repoRoot.length === 0) return undefined
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return undefined
@@ -1412,7 +1413,10 @@ function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoi
   for (const entry of list) {
     if (entry === null || typeof entry !== 'object') continue
     const candidate = entry as Record<string, unknown>
-    if (typeof candidate.turn !== 'number' || !Number.isFinite(candidate.turn)) continue
+    // A turn is a positive safe integer and is never rounded: a fractional or negative
+    // value is not a turn any rewind could name, so the entry is dropped instead of being
+    // floored into the wrong turn's checkpoint.
+    if (typeof candidate.turn !== 'number' || !Number.isSafeInteger(candidate.turn) || candidate.turn < 1) continue
     if (typeof candidate.tree !== 'string' || candidate.tree.length === 0) continue
     const rewind = candidate.rewind !== null && typeof candidate.rewind === 'object' ? candidate.rewind as Record<string, unknown> : undefined
     const repoRoot = typeof candidate.repoRoot === 'string' && candidate.repoRoot.length > 0 ? candidate.repoRoot : undefined
@@ -1427,8 +1431,11 @@ function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoi
       : undefined
     out.push({
       sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 ? candidate.sessionId : sessionId,
-      turn: Math.trunc(candidate.turn),
-      ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: Math.trunc(candidate.seq) } : {}),
+      turn: candidate.turn,
+      // The recorded `seq` is kept verbatim, never truncated: a fractional or negative
+      // value has to survive the round trip so `/rewind` refuses the checkpoint as
+      // unreplayable instead of silently cutting the fork at a rounded event position.
+      ...(typeof candidate.seq === 'number' && Number.isFinite(candidate.seq) ? { seq: candidate.seq } : {}),
       tree: candidate.tree,
       createdAt: typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : 0,
       ...(repoRoot === undefined ? {} : { repoRoot }),
@@ -2027,8 +2034,10 @@ export function saveRewindState(
   infoExclude?: string,
 ): SaveResult {
   try {
-    const at = Math.trunc(turn)
-    if (!isTreeId(tree) || !Number.isFinite(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
+    // `turn` is never rounded: the entry this records is keyed by the exact turn number,
+    // so a fractional or unsafe value is refused rather than filed under a floored one.
+    const at = turn
+    if (!isTreeId(tree) || !Number.isSafeInteger(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
     const root = typeof repoRoot === 'string' && repoRoot.length > 0 ? canonicalRoot(repoRoot) : undefined
     const exclude = typeof infoExclude === 'string' && infoExclude.length > 0 ? infoExclude : undefined
     return withStoreLock(sessionId, env, (file) => {
@@ -2090,8 +2099,8 @@ export function saveRewindState(
 export async function captureTurnCheckpoint(input: CaptureInput): Promise<CheckpointResult> {
   const sessionId = input.sessionId
   if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'sessionId must not be empty' }
-  const turn = Math.trunc(input.turn)
-  if (!Number.isFinite(turn) || turn < 1) return { ok: false, error: 'turn must be a positive integer' }
+  const turn = input.turn
+  if (!Number.isSafeInteger(turn) || turn < 1) return { ok: false, error: 'turn must be a positive integer' }
   const env = input.env ?? process.env
   const snapshot = await snapshotWorkingTree(input.cwd, input.signal === undefined ? {} : { signal: input.signal })
   const now = input.now ?? Date.now
@@ -2118,7 +2127,9 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
   const checkpoint: TurnCheckpoint = {
     sessionId,
     turn,
-    ...(typeof input.seq === 'number' && Number.isFinite(input.seq) ? { seq: Math.trunc(input.seq) } : {}),
+    // The event's `seq` is stored verbatim: never truncated, so a fractional or negative
+    // value reaches `/rewind` as recorded and is refused as unreplayable there.
+    ...(typeof input.seq === 'number' && Number.isFinite(input.seq) ? { seq: input.seq } : {}),
     tree,
     createdAt: now(),
     ...(snapshot.repoRoot === undefined ? {} : { repoRoot: snapshot.repoRoot }),
@@ -2150,8 +2161,8 @@ export async function captureTurnCheckpoint(input: CaptureInput): Promise<Checkp
  * tree, `seq` and any pre-rewind state — is returned unchanged.
  */
 export async function captureBaselineCheckpoint(input: Omit<CaptureInput, 'seq'>): Promise<CheckpointResult> {
-  const turn = Math.trunc(input.turn)
-  const existing = Number.isFinite(turn) && turn >= 1
+  const turn = input.turn
+  const existing = Number.isSafeInteger(turn) && turn >= 1
     ? loadCheckpoints(input.sessionId, input.env ?? process.env).find(entry => entry.turn === turn)
     : undefined
   if (existing !== undefined) return { ok: true, checkpoint: existing }

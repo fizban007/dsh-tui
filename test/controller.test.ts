@@ -3522,7 +3522,12 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
   })
 
   it('refuses a checkpoint whose recorded seq is not a valid event position (H1/L9)', async () => {
-    for (const [label, seq] of [['negative', -1], ['unsafe', 2 ** 53]] as const) {
+    // A fractional or negative-fractional `seq` reaches the guard verbatim: the store parse
+    // used to floor it (1.5 -> 1, -0.5 -> 0), which turned an invalid event position into a
+    // valid-looking one and cut the fork at the wrong event.
+    for (const [label, seq] of [
+      ['negative', -1], ['unsafe', 2 ** 53], ['fractional', 1.5], ['negative-fractional', -0.5],
+    ] as const) {
       const fx = fixture(`dsh-tui-unreplayable-${label}-seq-`)
       try {
         const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''

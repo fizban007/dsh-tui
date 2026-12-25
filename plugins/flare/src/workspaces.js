@@ -232,6 +232,11 @@ function parseGlobAst(pattern) {
           if (code >= lo && code <= hi) { hit = true; break; }
         }
       }
+      // A bracket expression names one character *inside* a path segment: a negated class
+      // (`[!a-z]`, `[^a-z]`) means "any character not listed", which as a regex also admitted
+      // the path separator and let one class bridge two directories (`a[!0-9]x` matched
+      // `a/bx`). `/` matches a class only when a positive class lists it.
+      if (negated && ch === '/') return false;
       return negated ? !hit : hit;
     };
     return { type: 'class', test };
@@ -525,7 +530,10 @@ class GrepLineMatcher {
   /** Spawn the worker on first use: a search with no candidate files never pays for a thread. */
   ensureWorker() {
     if (this.worker !== undefined) return this.worker;
-    const worker = new Worker(new URL('./grep-worker.js', import.meta.url));
+    // `execArgv: []`: the worker is a plain module URL, so none of the host process's flags
+    // apply to it. Inheriting them (the default) broke startup under a host launched with
+    // `--input-type=module` or an `--import` preload meant for the parent's entry point.
+    const worker = new Worker(new URL('./grep-worker.js', import.meta.url), { execArgv: [] });
     worker.on('message', (message) => {
       const settle = this.pending.get(message?.id);
       if (settle === undefined) return;
@@ -1465,6 +1473,28 @@ export class OverlayWorkspace {
           return fail(`path ${rawPath} cannot be searched: resolved symlink escapes repository workspace or enters .git/`);
         }
         return fail(`path ${relative} resolves outside the repository workspace`);
+      }
+      // A symlink's canonical target is what the search descends into, so it has to be
+      // visible in the merged overlay view too: an overlay that deleted the target (a
+      // `.wh.src` marker, a char-device whiteout, an opaque parent) while the link stays
+      // intact would otherwise leak the deleted tree through `srclink`. The canonical path
+      // is resolved segment by segment exactly as the requested path was above.
+      if (canonicalRelative.length > 0 && canonicalRelative !== relative) {
+        const canonicalSegments = canonicalRelative.split('/');
+        let walkedCanonical = '';
+        for (let index = 0; index < canonicalSegments.length; index += 1) {
+          const segment = canonicalSegments[index] ?? '';
+          const entries = await readEffectiveDirectory(this, walkedCanonical);
+          const entry = entries.get(segment);
+          if (entry === undefined) return missingPath();
+          const isLeaf = index === canonicalSegments.length - 1;
+          // Every segment on the way is a directory in the merged view, and a directory
+          // target has to still be a directory there (a whiteout of `src` leaves nothing
+          // to walk).
+          if (!isLeaf && entry.kind !== 'dir') return missingPath();
+          if (isLeaf && resolvedStat?.isDirectory() === true && entry.kind !== 'dir') return missingPath();
+          walkedCanonical = walkedCanonical.length === 0 ? segment : `${walkedCanonical}/${segment}`;
+        }
       }
     }
     // A target that is not a regular file or a directory — a FIFO, a socket, a device node —

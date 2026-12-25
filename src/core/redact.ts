@@ -278,8 +278,13 @@ const TEXT_TOKEN_SEPARATOR = /([ \t\r\n\f\v]+)/
  * A cheap pre-scan for the unambiguous parameter names (plus the `x-amz-`/`x-goog-` families):
  * when none of them appears anywhere in the text and the text carries no `/`, no token can be
  * redacted, so the token cut and the query regex are skipped entirely.
+ *
+ * `api[_-]?key` covers the undecorated `apikey` spelling beside `api_key` and `api-key`. A
+ * percent escape hides a name's clear spelling from this scan (`%74oken` is `token`), so any
+ * `%XX` sequence also trips it: the escape is only a trigger, and the per-token decode in
+ * {@link queryParamName} still decides whether the name is sensitive.
  */
-const UNIQUE_QUERY_NAME_SCAN = /access_token|refresh_token|private_token|id_token|client_secret|access_key|api[_-]key|x-amz-|x-goog-|password|secret|token|jwt/i
+const UNIQUE_QUERY_NAME_SCAN = /access_token|refresh_token|private_token|id_token|client_secret|access_key|api[_-]?key|x-amz-|x-goog-|password|secret|token|jwt|%[0-9A-Fa-f]{2}/i
 
 /**
  * Whether a whitespace-delimited token carries a path before its query/fragment: a URL
@@ -332,8 +337,9 @@ function replaceSensitiveQueryParam(
  *   a whole-text scan used to mangle inside `/export` transcripts.
  *
  * Linear: the text is cut on whitespace once and each token is visited once; a token without
- * `=` — or, when the text has no `/`, one without an unambiguous name — is skipped without the
- * query regex, and the query pattern inside a token cannot cross the whitespace boundary.
+ * `=` — or, when the text has no `/`, one the pre-scan finds no unambiguous name (or percent
+ * escape) in — is skipped without the query regex, and the query pattern inside a token cannot
+ * cross the whitespace boundary.
  */
 function redactSensitiveQueryParams(text: string): string {
   if (!text.includes('=')) return text

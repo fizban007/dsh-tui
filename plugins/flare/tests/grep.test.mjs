@@ -917,3 +917,107 @@ test('an explicit symlink to a directory inside the repository is searched via i
     await cleanup();
   }
 });
+
+test('a negated glob character class never matches a path separator (L1)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, {
+      'src/x.ts': 'needle in src x\n',
+      'src/1x.ts': 'needle in src 1x\n',
+      'src-x.ts': 'needle in the flat sibling\n',
+    });
+    // A bracket expression names one character inside a single path segment. `src[!0-9]x.ts`
+    // matched the nested `src/x.ts` while the negated class was allowed to consume `/`.
+    const negatedBracket = await grepIn(repo, { pattern: 'needle', glob: ['src[!0-9]x.ts'] });
+    assert.equal(negatedBracket.isError, false);
+    assert.equal(negatedBracket.content, 'src-x.ts:1:needle in the flat sibling');
+    const caretNegation = await grepIn(repo, { pattern: 'needle', glob: ['src[^0-9]x.ts'] });
+    assert.equal(caretNegation.content, 'src-x.ts:1:needle in the flat sibling');
+
+    // The negated class still matches an ordinary character in its own segment, and a
+    // positive class that lists `/` explicitly is the only way one consumes a separator.
+    const positive = await grepIn(repo, { pattern: 'needle', glob: ['src[/]x.ts'] });
+    assert.equal(positive.isError, false);
+    assert.equal(positive.content, 'src/x.ts:1:needle in src x');
+    const digit = await grepIn(repo, { pattern: 'needle', glob: ['src/[0-9]x.ts'] });
+    assert.equal(digit.content, 'src/1x.ts:1:needle in src 1x');
+
+    // Ignore rules use the same matcher, so an `.ignore` class cannot hide across a directory.
+    await writeFiles(repo, { '.ignore': 'src[!0-9]x.ts\n' });
+    const ignored = await grepIn(repo, { pattern: 'needle' });
+    assert.equal(ignored.isError, false);
+    assert.equal(ignored.content, [
+      'src/1x.ts:1:needle in src 1x',
+      'src/x.ts:1:needle in src x',
+    ].join('\n'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a symlink does not leak an overlay-deleted target directory (L2)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  const workspace = makeWorkspace(repo);
+  try {
+    await writeFiles(repo, {
+      'src/app.txt': 'needle in src\n',
+      'docs/readme.md': 'needle in docs\n',
+    });
+    await fs.symlink('src', path.join(repo, 'srclink'));
+    // Control: with the target intact the link walks the canonical `src` directory.
+    const before = await workspace.grep({ pattern: 'needle', path: 'srclink' });
+    assert.equal(before.isError, false);
+    assert.equal(before.content, 'src/app.txt:1:needle in src');
+
+    // The overlay deletes `src` with a whiteout marker while the link stays on disk: the
+    // link still resolves, so the target's overlay visibility is what decides.
+    await fs.mkdir(workspace.upper, { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, '.wh.src'), '');
+    const whiteout = await workspace.grep({ pattern: 'needle', path: 'srclink' });
+    assert.equal(whiteout.isError, true);
+    assert.equal(whiteout.content, 'Error: grep: path srclink does not exist inside the repository workspace');
+
+    // Same when an upper regular file shadows the target directory.
+    await fs.rm(path.join(workspace.upper, '.wh.src'));
+    await fs.writeFile(path.join(workspace.upper, 'src'), 'needle in the upper file\n');
+    const shadowed = await workspace.grep({ pattern: 'needle', path: 'srclink' });
+    assert.equal(shadowed.isError, true);
+    assert.equal(shadowed.content, 'Error: grep: path srclink does not exist inside the repository workspace');
+    // The upper file itself is still searchable at its own path.
+    const direct = await workspace.grep({ pattern: 'needle', path: 'src' });
+    assert.equal(direct.isError, false);
+    assert.equal(direct.content, 'src:1:needle in the upper file');
+  } finally {
+    await workspace.dispose();
+    await cleanup();
+  }
+});
+
+test('the grep worker starts cleanly under a host launched with --input-type=module (L3)', async () => {
+  const { repo, cleanup } = await makeFixture();
+  try {
+    await writeFiles(repo, { 'a.txt': 'needle here\n' });
+    const workspacesUrl = new URL('../src/workspaces.js', import.meta.url).href;
+    // `--input-type=module` is a flag for `-e`/stdin input; a worker thread that inherited it
+    // through `execArgv` refused to load its file URL (`--input-type can only be used with
+    // string input via --eval, --print, or STDIN`), which surfaced as a grep error.
+    const script = [
+      `import { OverlayWorkspace } from ${JSON.stringify(workspacesUrl)};`,
+      `const workspace = new OverlayWorkspace(${JSON.stringify(repo)}, { readOnly: false });`,
+      "const result = await workspace.grep({ pattern: 'needle' });",
+      'await workspace.dispose();',
+      'console.log(JSON.stringify(result));',
+    ].join('\n');
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      cwd: repo,
+      timeout: 30_000,
+    });
+    const last = stdout.trim().split('\n').pop() ?? '';
+    const parsed = JSON.parse(last);
+    assert.equal(parsed.isError, false, `the worker inherited the host's --input-type: ${parsed.content}`);
+    assert.equal(parsed.content, 'a.txt:1:needle here');
+  } finally {
+    await cleanup();
+  }
+});
