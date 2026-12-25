@@ -944,7 +944,14 @@ function renderLogItems(
             { text: `Thought (${count} ${count === 1 ? 'line' : 'lines'})`, dim: true },
           ]
           if (!open) spans.push({ text: ' · Ctrl-T to expand', dim: true })
-          out.push({ spans, click: target, decor: 3 })
+          // Clamped like every other row: at a narrow width the header would otherwise run
+          // past the viewport (widths 20..35 emitted 39-cell rows). `clampRow` collapses the
+          // row to one plain span when it has to shorten, so the muted style is re-applied.
+          out.push({
+            spans: clampRow(spans, w).map(span => ({ ...span, dim: true })),
+            click: target,
+            decor: 3,
+          })
           if (open) {
             for (const line of lines) {
               out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w).map(rendered => ({ ...rendered, click: target })))

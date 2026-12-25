@@ -404,6 +404,32 @@ describe('log grammar', () => {
     const empty: Item[] = [{ id: 3, kind: 'reasoning', title: '', body: '', text: '   \n\n' }]
     expect(textOf(buildLogLines(stateWith(empty, { thinking: 'full' }), 60, false, p))).toEqual([])
   })
+  it('clamps the Thought header to the viewport at narrow widths', () => {
+    const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo\nthree\nfour' }]
+    // The folded header is 39 cells wide at full length (` ▸ Thought (4 lines) · Ctrl-T to
+    // expand`): widths 20..35 used to emit a row wider than the terminal, which wraps and
+    // corrupts every row below on the fullscreen viewport.
+    for (const width of [10, 20, 35, 60, 120]) {
+      for (const mode of ['titles', 'full'] as const) {
+        const lines = buildLogLines(stateWith(four, { thinking: mode }), width, false, p)
+        expect(lines.length).toBeGreaterThan(0)
+        for (const line of lines) {
+          expect(cellWidth(line.spans.map(span => span.text).join(''))).toBeLessThanOrEqual(width)
+        }
+        // The header stays one muted click target after clamping (clampRow collapses it to a
+        // single plain span; the muted style is re-applied).
+        const header = lines[0]
+        expect(header?.click).toEqual({ kind: 'reasoning', id: 2, expanded: mode === 'full' })
+        expect(header?.spans.every(span => span.dim === true)).toBe(true)
+        expect(cellWidth(header?.spans.map(span => span.text).join('') ?? '')).toBeLessThanOrEqual(width)
+      }
+    }
+    // The header fits whole at 60 cells and is shortened at 20 and 35.
+    expect(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)))
+      .toEqual([' ▸ Thought (4 lines) · Ctrl-T to expand'])
+    expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 20, false, p))[0] ?? '')).toBeLessThanOrEqual(20)
+    expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 35, false, p))[0] ?? '')).toBeLessThanOrEqual(35)
+  })
   it('folds non-bash tool calls to a summary like shell commands and expands to the call and output', () => {
     const items: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'c1', name: 'read', args: '{"file_path":"/tmp/a.txt"}', startedAt: 0 },

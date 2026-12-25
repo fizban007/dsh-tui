@@ -13,7 +13,7 @@ import {
 } from '../src/catalog.js';
 import { FlareAdapter } from '../src/adapter.js';
 import { nudgeText, runWorker } from '../src/worker.js';
-import { makeWorkspace, releasing } from './support/workspaces.mjs';
+import { makeWorkspace, releasing, requireOverlayShell } from './support/workspaces.mjs';
 import { allowUnsafe, clearSessionState } from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
 
@@ -712,9 +712,15 @@ test('adapter emits live trunk preview deltas before official chunks', async () 
   assert.ok(order.indexOf('preview:text-delta') < order.indexOf('official:block-start'));
 });
 
-test('worker shell uses Append prefill and continues from the appended continuation', async () => {
+test('worker shell uses Append prefill and continues from the appended continuation', async (t) => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-'));
   await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
+  // The worker's `shell` call runs in an overlay mount (`unshare -Ur -m`), which the GitHub
+  // Ubuntu 24.04 runners refuse through AppArmor: skip there instead of failing.
+  if (!(await requireOverlayShell(t, makeWorkspace(repo)))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const starts = [];
   const appended = [];
   const client = {
@@ -2097,9 +2103,15 @@ test('without a maxRounds budget the loop guard is what stops a varying-free rep
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-test('a single-shell round that stops before executing deletes the eagerly appended continuation', async () => {
+test('a single-shell round that stops before executing deletes the eagerly appended continuation', async (t) => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-leak-'));
   await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
+  // Round 1 does execute its `shell` call in an overlay mount, which needs unprivileged
+  // user namespaces: skip on runners that refuse them (GitHub Ubuntu 24.04 AppArmor).
+  if (!(await requireOverlayShell(t, makeWorkspace(repo)))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
   const appended = [];
   const deleted = [];
   const starts = [];
