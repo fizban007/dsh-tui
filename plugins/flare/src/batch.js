@@ -30,7 +30,8 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  * @param {(applied: any, context: any) => void} [options.onApplied] notified once per batch
  * @param {(outcome: { applied?: any, error?: any, missing: number }, context: any) => void} [options.onLateSettled]
  *   called when a batch settles with no awaiting caller (deadline, turn end, session
- *   dispose) — `missing` is how many expected siblings never reported
+ *   dispose, or a last joiner counted without an owner) — `missing` is how many
+ *   expected siblings never reported
  * @param {number} [options.deadlineMs] bounded-completion window (tests shrink it)
  */
 export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, deadlineMs = MODIFY_BATCH_DEADLINE_MS } = /** @type {any} */ ({})) {
@@ -144,9 +145,14 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     // pre-batch base), so neither can silently overwrite the other.
     const previous = inflight.get(key);
     batch.done = previous === undefined ? settleThisBatch() : previous.then(() => settleThisBatch());
-    if (late && typeof onLateSettled === 'function') {
-      // Nobody awaits this flush (deadline, turn end, session dispose), so the
-      // outcome is reported instead of vanishing.
+    // A flush with no awaiting caller reports through `onLateSettled`: a late flush
+    // (deadline, turn end, session dispose) and equally the last joiner of a batch that
+    // has no owner — a sibling counted from a `tool/result` DSH never dispatched (a
+    // refused approval, a policy refusal). Only a joiner that owns a tool call reads the
+    // apply/merge outcome, so without `lastJoiner` the failure would vanish otherwise
+    // (review F04).
+    if ((late || lastJoiner === undefined) && typeof onLateSettled === 'function') {
+      // Nobody awaits this flush, so the outcome is reported instead of vanishing.
       batch.done.then(
         applied => { try { onLateSettled({ applied, missing }, batch.context ?? {}); } catch { /* a notice never interrupts */ } },
         error => { try { onLateSettled({ error, missing }, batch.context ?? {}); } catch { /* a notice never interrupts */ } },

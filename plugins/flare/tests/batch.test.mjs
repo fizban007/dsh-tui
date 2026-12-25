@@ -265,6 +265,66 @@ test('a late flush reports its failure instead of discarding it', async (t) => {
   assert.deepEqual(unhandled, [], 'the swallowed rejection is reported, not unhandled');
 });
 
+// Review F04: a sibling DSH refused is counted from its `tool/result` with no owner, so
+// it can be the last joiner of a batch nobody awaits. Its apply/merge failure has to be
+// reported, not swallowed.
+test('a last joiner with no owner reports an apply failure instead of swallowing it (F04)', async () => {
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async () => { throw new Error('destination unwritable'); },
+    merge: async () => { throw new Error('destination unwritable'); },
+    onLateSettled: (outcome) => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's14' };
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // Sibling A ran and joined with its owner: it returned early and awaits nothing.
+    assert.equal(
+      await batcher.join({
+        key: 's14:c', expected: 2, workspace: 'w1', context, owner: { callId: 'a', task: 'edit a' },
+      }),
+      undefined,
+    );
+    // Sibling B was refused before dispatch: its result counts it with no owner, so it
+    // triggers the flush with no awaiting caller to surface the failure to.
+    await assert.rejects(
+      batcher.join({ key: 's14:c', expected: 2, success: false, callId: 'b', context }),
+      /destination unwritable/,
+    );
+    await tick();
+    assert.equal(late.length, 1, 'the ownerless flush reports its outcome');
+    assert.match(String(late[0].error?.message), /destination unwritable/);
+    assert.equal(late[0].missing, 0);
+    assert.equal(late[0].applied, undefined);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  assert.deepEqual(unhandled, [], 'the reported rejection is not also unhandled');
+});
+
+test('a last joiner with an owner receives the failure itself and emits no late notice (F04)', async () => {
+  const late = [];
+  const batcher = createModifyBatcher({
+    apply: async () => { throw new Error('destination unwritable'); },
+    merge: async () => { throw new Error('destination unwritable'); },
+    onLateSettled: (outcome) => late.push(outcome),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's15' };
+  await batcher.join({
+    key: 's15:c', expected: 2, workspace: 'w1', context, owner: { callId: 'a', task: 'edit a' },
+  });
+  await assert.rejects(
+    batcher.join({
+      key: 's15:c', expected: 2, workspace: 'w2', context, owner: { callId: 'b', task: 'edit b' },
+    }),
+    /destination unwritable/,
+  );
+  await tick();
+  assert.deepEqual(late, [], 'only an unawaited flush reports through the notice channel');
+});
+
 test('one dispatched worker is counted once however many times it reports', async () => {
   const merges = [];
   const batcher = createModifyBatcher({
@@ -381,15 +441,21 @@ test('parallel siblings that run past the deadline still settle together through
   assert.deepEqual(late, [], 'nothing timed out under a running worker');
   assert.deepEqual(merges, []);
 
-  // One sibling finishes; the other is still running past another deadline.
-  assert.equal(await batcher.join({ key: 's30:c', expected: 2, workspace: 'w1', context, callId: 'call-1' }), undefined);
+  // One sibling finishes; the other is still running past another deadline. Both report
+  // through their owner, the shape a running modify worker joins with, so the last joiner
+  // is the awaiting caller and its outcome is not a late notice (review F04).
+  assert.equal(await batcher.join({
+    key: 's30:c', expected: 2, workspace: 'w1', context, owner: { callId: 'call-1', task: 'edit 1' },
+  }), undefined);
   t.mock.timers.tick(MODIFY_BATCH_DEADLINE_MS * 3);
   await tick();
   assert.deepEqual(late, [], 'the still-running sibling pauses the deadline');
   assert.equal(merges.length, 0);
 
   // The second sibling finally reports well past 30 s: both worktrees merge.
-  const merged = await batcher.join({ key: 's30:c', expected: 2, workspace: 'w2', context, callId: 'call-2' });
+  const merged = await batcher.join({
+    key: 's30:c', expected: 2, workspace: 'w2', context, owner: { callId: 'call-2', task: 'edit 2' },
+  });
   assert.deepEqual(merged.modified_paths, ['w1', 'w2']);
   assert.deepEqual(merges, [['w1', 'w2']]);
   assert.deepEqual(applied, [], 'neither worktree was applied outside the merge');
@@ -409,8 +475,12 @@ test('a concurrency-limited sibling pauses the deadline when it finally starts',
   const context = { repoRoot: '/repo', sessionId: 's31' };
   batcher.arm({ key: 's31:c', expected: 3, context, callId: 'a' });
   batcher.arm({ key: 's31:c', expected: 3, context, callId: 'b' });
-  assert.equal(await batcher.join({ key: 's31:c', expected: 3, workspace: 'w1', context, callId: 'a' }), undefined);
-  assert.equal(await batcher.join({ key: 's31:c', expected: 3, workspace: 'w2', context, callId: 'b' }), undefined);
+  assert.equal(await batcher.join({
+    key: 's31:c', expected: 3, workspace: 'w1', context, owner: { callId: 'a', task: 'edit a' },
+  }), undefined);
+  assert.equal(await batcher.join({
+    key: 's31:c', expected: 3, workspace: 'w2', context, owner: { callId: 'b', task: 'edit b' },
+  }), undefined);
 
   // Both slots are free and the third sibling has not started yet: the backstop
   // deadline runs — but it is cleared the moment the third sibling is dispatched.
@@ -423,7 +493,9 @@ test('a concurrency-limited sibling pauses the deadline when it finally starts',
   await tick();
   assert.deepEqual(late, [], 'the timer was cleared when the third sibling started');
 
-  const merged = await batcher.join({ key: 's31:c', expected: 3, workspace: 'w3', context, callId: 'c' });
+  const merged = await batcher.join({
+    key: 's31:c', expected: 3, workspace: 'w3', context, owner: { callId: 'c', task: 'edit c' },
+  });
   assert.deepEqual(merged.modified_paths, ['w1', 'w2', 'w3']);
   assert.deepEqual(merges, [['w1', 'w2', 'w3']]);
   assert.equal(late.length, 0);

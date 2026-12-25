@@ -34,6 +34,11 @@ export function strictToolsEnabled(capabilities) {
   return Boolean(capabilities?.strict_tools && capabilities?.speculative_grammar_delivery);
 }
 
+/**
+ * The per-turn tool restriction under strict tools. `allowedTools` may be empty: the field
+ * is a possibly-empty subset of the continuation's declared tools, and an empty subset is
+ * what stops a turn from calling anything in the shared wire catalog (review F14).
+ */
 export function allowedToolChoice(allowedTools, requireToolCall) {
   return {
     mode: 'TOOL_CHOICE_ALLOWED',

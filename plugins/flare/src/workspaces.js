@@ -1137,8 +1137,65 @@ async function isOverlayOpaqueDirectory(dir) {
   }
 }
 
+/**
+ * Whether an upper-layer directory is opaque: the overlay shows no lower entry beneath it.
+ *
+ * Overlayfs records that state as an xattr (`trusted.overlay.opaque` / `user.overlay.opaque`),
+ * and an overlay materialised by hand names the same state with a `.wh..wh..opq` marker
+ * inside the upper directory. `rm -rf d && mkdir d` is what produces it in a worker.
+ */
+async function isOpaqueUpperDirectory(dir) {
+  const names = await fsp.readdir(dir).catch(() => []);
+  if (names.includes('.wh..wh..opq')) return true;
+  return isOverlayOpaqueDirectory(dir);
+}
+
+/**
+ * Visit every lower-layer entry hidden beneath an opaque upper directory.
+ *
+ * An opaque upper directory shows no lower entry beneath it, so a lower entry the upper
+ * layer does not re-create is hidden — and when the upper layer re-created a *directory* of
+ * the same name, the opaque ancestor still hides that lower tree, so the walk continues
+ * inside it. Both readers of this state go through here: `changedFiles()` reports the hidden
+ * entries as deletions of the change set (what the sibling merge applies), and
+ * `applyToRepo()` removes them from the repository (including the ignored paths the change
+ * set leaves out), so the two paths cannot drift apart (review F05).
+ *
+ * @param {string} upperDir upper-layer directory that is opaque
+ * @param {string} lowerDir repository directory it shadows
+ * @param {string} relDir repository-relative path of both directories
+ * @param {(entry: { rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }) => Promise<void>} visit
+ * @returns {Promise<void>}
+ */
+async function forEachOpaqueHiddenEntry(upperDir, lowerDir, relDir, visit) {
+  const present = new Set(
+    (await fsp.readdir(upperDir).catch(() => [])).filter(name => !name.startsWith('.wh.')),
+  );
+  for (const name of await fsp.readdir(lowerDir).catch(() => [])) {
+    const rel = relDir.length > 0 ? `${relDir}/${name}` : name;
+    const lowerPath = path.join(lowerDir, name);
+    const lowerStat = await lstatOrUndefined(lowerPath);
+    if (lowerStat === undefined) continue;
+    if (present.has(name)) {
+      const upperPath = path.join(upperDir, name);
+      const upperStat = await lstatOrUndefined(upperPath);
+      if (upperStat?.isDirectory() === true && lowerStat.isDirectory()) {
+        await forEachOpaqueHiddenEntry(upperPath, lowerPath, rel, visit);
+      }
+      continue;
+    }
+    await visit({ rel, lowerPath, lowerStat });
+  }
+}
+
 function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
   return new Promise((resolve) => {
+    // An already-aborted signal must not start the child at all: the abort event has
+    // already fired, so the listener installed below would never run (review F11).
+    if (signal?.aborted === true) {
+      resolve({ code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, aborted: true });
+      return;
+    }
     let child;
     try {
       child = spawn(command, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1163,6 +1220,9 @@ function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
       kill();
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+    // Re-check once the listener is in place: an abort that landed between the spawn and
+    // this line already fired its event, so the listener alone would miss it.
+    if (signal?.aborted === true) onAbort();
     const emit = (chunk) => {
       chunks.push(chunk);
       if (typeof onOutput === 'function') {
@@ -1249,10 +1309,28 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
 }
 
 /**
+ * Whether `bytes` survive a decode/re-encode round trip unchanged.
+ *
+ * A text edit is read → decode → splice → encode, and decoding a buffer that is not valid
+ * UTF-8 replaces each invalid sequence with U+FFFD: re-encoding then rewrites every such
+ * byte in the file (`ff 20 68 69` becomes `ef bf bd 20 68 69`). Comparing the bytes the
+ * text encodes back to is the exact test for "a text edit is lossless here" (review F07).
+ * @param {Buffer} bytes
+ * @returns {boolean}
+ */
+function isUtf8RoundTrippable(bytes) {
+  return Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes);
+}
+
+/**
  * Give an upper-layer copy of an existing repository file the repository's own permission
  * bits. Writing the copy would otherwise create it 0644, silently clearing an executable
  * bit — and the change set (which compares modes) would then report a `chmod` nobody
  * asked for.
+ *
+ * Only the copy-up that creates the upper file calls this: an upper file that already
+ * exists carries the mode this worker gave it, and re-applying the repository's bits would
+ * silently undo a `chmod +x` made earlier in the same workspace (review F08).
  */
 async function preserveLowerMode(repoRoot, relative, upperPath) {
   if (path.isAbsolute(relative)) return;
@@ -1963,7 +2041,17 @@ export class OverlayWorkspace {
     }
     let before;
     try {
-      before = (await this.readEffective(trimmed)).bytes.toString('utf8');
+      const bytes = (await this.readEffective(trimmed)).bytes;
+      // A file that is not valid UTF-8 cannot be text-edited without rewriting its invalid
+      // bytes as U+FFFD, i.e. corrupting content no edit ever touched (review F07).
+      if (!isUtf8RoundTrippable(bytes)) {
+        return {
+          content: `Error: Edit ${trimmed}: file is not valid UTF-8 — a text edit would replace its non-UTF-8 bytes`,
+          summary: `Edit ${trimmed} (not UTF-8)`,
+          isError: true,
+        };
+      }
+      before = bytes.toString('utf8');
     } catch (error) {
       return { content: `Error: Edit ${trimmed}: ${error.message}`, summary: `Edit ${trimmed}`, isError: true };
     }
@@ -1989,9 +2077,13 @@ export class OverlayWorkspace {
     // First copy-up of an inside-repo path: record what the repository held before this
     // workspace wrote it, so a merge knows the base this edit was made against.
     if (targetPath.inside === true) await this.recordBaseSnapshot(relative);
+    // Only the write that creates the upper copy inherits the repository's permission
+    // bits; an upper file that already exists keeps the mode this workspace gave it, so a
+    // `chmod +x` made in the overlay survives the next edit (review F08).
+    const copyingUp = (await lstatOrUndefined(upperPath)) === undefined;
     await fsp.mkdir(path.dirname(upperPath), { recursive: true });
     await fsp.writeFile(upperPath, after, 'utf8');
-    await preserveLowerMode(this.repoRoot, relative, upperPath);
+    if (copyingUp) await preserveLowerMode(this.repoRoot, relative, upperPath);
     const diff = unifiedDiff(relative, before, after);
     const changed = after.split('\n').length - before.split('\n').length;
     const added = diff.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).length;
@@ -2065,6 +2157,10 @@ export class OverlayWorkspace {
     // First copy-up of an inside-repo path: record what the repository held before this
     // workspace wrote it, so a merge knows the base this write was made against.
     if (inside) await this.recordBaseSnapshot(relative);
+    // Only the write that creates the upper copy inherits the repository's permission
+    // bits: rewriting an existing upper file keeps the mode this workspace gave it, so a
+    // `chmod +x` made in the overlay survives the next write (review F08).
+    const copyingUp = (await lstatOrUndefined(upperPath)) === undefined;
     try {
       await fsp.mkdir(path.dirname(upperPath), { recursive: true });
       await fsp.writeFile(upperPath, content, 'utf8');
@@ -2073,7 +2169,7 @@ export class OverlayWorkspace {
       // report it as a tool error rather than throwing out of the tool call.
       return { content: `Error: Write ${trimmed}: ${error.message}`, summary: `Write ${trimmed}`, isError: true };
     }
-    await preserveLowerMode(this.repoRoot, relative, upperPath);
+    if (copyingUp) await preserveLowerMode(this.repoRoot, relative, upperPath);
     const lines = content.split('\n').length;
     const size = formatSize(Buffer.byteLength(content, 'utf8'));
     return {
@@ -2091,6 +2187,15 @@ export class OverlayWorkspace {
     const cwdRelRaw = String(cwd ?? '.').trim() || '.';
     let cwdAbsolute = path.resolve(this.repoRoot, cwdRelRaw);
     const cwdSummary = `Run ${clampChars(commandText, 60)}`;
+    // A cancelled call never starts a command: refuse here, and again after the approval
+    // await, because an abort that lands while the authorizer is pending would otherwise
+    // reach `runCommand` already fired (review F11).
+    const cancelled = {
+      content: `Error: Run ${clampChars(commandText, 60)}: cancelled`,
+      summary: `${clampChars(commandText, 60)} (cancelled)`,
+      isError: true,
+    };
+    if (signal?.aborted === true) return cancelled;
     const escapeError = {
       content: `Error: Run: working directory escapes repository: ${cwdRelRaw}`,
       summary: cwdSummary,
@@ -2142,6 +2247,8 @@ export class OverlayWorkspace {
         };
       }
     }
+    // An abort during the approval await: the approval said yes, the turn is over.
+    if (signal?.aborted === true) return cancelled;
     const timeout = Math.min(
       Math.max(Number(timeoutSeconds ?? DEFAULT_SHELL_TIMEOUT_SECS) || DEFAULT_SHELL_TIMEOUT_SECS, 1),
       MAX_SHELL_TIMEOUT_SECS,
@@ -2200,6 +2307,36 @@ export class OverlayWorkspace {
   }
 
   /**
+   * Report the repository entries hidden by an opaque upper directory as deletions of the
+   * change set.
+   *
+   * `rm -rf d && mkdir d && touch d/fresh` leaves `d` opaque: the merged view shows no
+   * repository entry beneath it any more. The repository apply removed those entries in its
+   * own walk of the raw upper layer, but the change set — the source the sibling merge and
+   * `diff()` read — never named them, so a parallel merge left every deleted file of `d`
+   * behind (review F05). Walking the repository tree here gives both paths one list.
+   *
+   * A lower entry the upper layer re-created is not deleted; when both sides are directories
+   * the walk continues inside them, because the opaque ancestor hides the lower tree however
+   * deep the upper copy goes — the same walk `applyToRepo` removes entries with
+   * ({@link forEachOpaqueHiddenEntry}).
+   *
+   * @param {string} upperDir upper-layer directory that is opaque
+   * @param {string} lowerDir repository directory the opaque entry shadows
+   * @param {string} relDir repository-relative path of both directories
+   * @param {(change: { rel: string, kind: string }) => void} report collects the change
+   */
+  async reportOpaqueDeletions(upperDir, lowerDir, relDir, report) {
+    await forEachOpaqueHiddenEntry(upperDir, lowerDir, relDir, async ({ rel, lowerStat }) => {
+      // An always-ignored directory tree (node_modules, target, …) is not part of the
+      // change set whether it was created or deleted.
+      if (lowerStat.isDirectory() && ALWAYS_IGNORED_DIRS.has(rel.split('/').pop() ?? '')) return;
+      if (await this.isAlwaysIgnoredDeletion(rel)) return;
+      report({ rel, kind: 'deleted' });
+    });
+  }
+
+  /**
    * File creations, modifications and deletions in the upper layer that are part of
    * the repository's change set: always-ignored directories and gitignored paths
    * (`.gitignore`, `.git/info/exclude`, minus tracked-but-ignored files) are left
@@ -2207,6 +2344,16 @@ export class OverlayWorkspace {
    */
   async changedFiles() {
     const changes = [];
+    // A path can be named twice by the two collectors below — a `.wh.<name>` marker inside an
+    // opaque directory reports the same deletion the opaque walk does — so one id per
+    // (kind, rel) keeps the list one change per path.
+    const reported = new Set();
+    const report = (change) => {
+      const key = `${change.kind}\u0000${change.rel}`;
+      if (reported.has(key)) return;
+      reported.add(key);
+      changes.push(change);
+    };
     const walk = async (dir, relDir) => {
       let entries;
       try {
@@ -2220,7 +2367,7 @@ export class OverlayWorkspace {
         const stat = await lstatOrUndefined(upperPath);
         if (stat === undefined) continue;
         if (stat.isCharacterDevice()) {
-          if (!(await this.isAlwaysIgnoredDeletion(rel))) changes.push({ rel, kind: 'deleted' });
+          if (!(await this.isAlwaysIgnoredDeletion(rel))) report({ rel, kind: 'deleted' });
           continue;
         }
         if (stat.isDirectory()) {
@@ -2228,31 +2375,38 @@ export class OverlayWorkspace {
           // __pycache__) hold for the whole tree — but only for directories, so a
           // regular file (or link) that happens to share the name still counts.
           if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
+          // An opaque upper directory (`rm -rf d && mkdir d`) hides the whole lower tree
+          // beneath it: every repository entry it does not re-create is a deletion of this
+          // change set, the same one the repository apply performs.
+          if (await isOpaqueUpperDirectory(upperPath)) {
+            await this.reportOpaqueDeletions(upperPath, path.join(this.repoRoot, rel), rel, report);
+          }
           await walk(upperPath, rel);
           continue;
         }
+        if (entry.name === '.wh..wh..opq') continue;
         if (entry.name.startsWith('.wh.')) {
           const target = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
-          if (!(await this.isAlwaysIgnoredDeletion(target))) changes.push({ rel: target, kind: 'deleted' });
+          if (!(await this.isAlwaysIgnoredDeletion(target))) report({ rel: target, kind: 'deleted' });
           continue;
         }
         const lowerPath = path.join(this.repoRoot, rel);
         const lowerStat = await lstatOrUndefined(lowerPath);
         if (lowerStat === undefined) {
-          changes.push({ rel, kind: 'created', after: upperPath });
+          report({ rel, kind: 'created', after: upperPath });
           continue;
         }
         if (stat.isSymbolicLink() || lowerStat.isSymbolicLink()) {
           const a = stat.isSymbolicLink() ? await fsp.readlink(upperPath) : undefined;
           const b = lowerStat.isSymbolicLink() ? await fsp.readlink(lowerPath) : undefined;
-          if (a !== b) changes.push({ rel, kind: 'modified', after: upperPath });
+          if (a !== b) report({ rel, kind: 'modified', after: upperPath });
           continue;
         }
         if (stat.isFile() && lowerStat.isDirectory()) {
           // `rm -rf zdir && echo z > zdir`: the overlay holds a regular file where the
           // repository holds a directory. Neither branch below matched, so the change used
           // to be invisible to `diff()` and to the sibling merge — the file never landed.
-          changes.push({ rel, kind: 'modified', after: upperPath });
+          report({ rel, kind: 'modified', after: upperPath });
           continue;
         }
         if (stat.isFile() && lowerStat.isFile()) {
@@ -2262,7 +2416,7 @@ export class OverlayWorkspace {
           // when the bytes are identical.
           const modeChanged = (stat.mode & 0o777) !== (lowerStat.mode & 0o777);
           if (!upperBytes.equals(lowerBytes) || modeChanged) {
-            changes.push({ rel, kind: 'modified', before: lowerBytes, after: upperPath });
+            report({ rel, kind: 'modified', before: lowerBytes, after: upperPath });
           }
         }
       }
@@ -2378,12 +2532,18 @@ export class OverlayWorkspace {
             await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
           }
           await fsp.mkdir(dest, { recursive: true });
-          if (await isOverlayOpaqueDirectory(upperPath)) {
-            // Opaque dir: remove repository entries that are absent from this upper dir.
-            const present = new Set((await fsp.readdir(upperPath)).filter(name => !name.startsWith('.wh.')));
-            for (const name of await fsp.readdir(dest).catch(() => [])) {
-              if (!present.has(name)) await fsp.rm(path.join(dest, name), { recursive: true, force: true }).catch(() => {});
-            }
+          if (await isOpaqueUpperDirectory(upperPath)) {
+            // Opaque dir: every repository entry this upper dir does not re-create is gone,
+            // however deep it sits. `changedFiles()` reports the same deletions for the
+            // change set, so the sibling merge removes them too (review F05); this walk
+            // still owns the ignored paths the change set leaves out.
+            await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel, lowerPath, lowerStat }) => {
+              if (this.writeEscapesRepo(hiddenRel, false)) {
+                block(hiddenRel);
+                return;
+              }
+              await fsp.rm(lowerPath, { recursive: lowerStat.isDirectory(), force: true }).catch(() => {});
+            });
           }
           await walkUpper(upperPath, rel);
           continue;

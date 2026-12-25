@@ -198,6 +198,90 @@ test('createRootContinuation preserves prior conversation turns and replaces a l
   adapter.close();
 });
 
+/**
+ * An adapter with the flare wire catalog whose transport records every StartTurn, answers
+ * a one-block text turn, and reports the given capabilities.
+ */
+function strictCatalogAdapter(capabilities) {
+  const adapter = new FlareAdapter(fakeContext, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 120000,
+    catalog: 'flare',
+  });
+  const real = adapter.client;
+  const starts = [];
+  adapter.client = {
+    baseURL: 'http://127.0.0.1:8001',
+    getCapabilities: async () => capabilities,
+    createContinuation: async () => ({ continuation_id: 'root-1' }),
+    async *sessionTurn(start) {
+      starts.push(start);
+      yield { text_delta: { text: 'ok' } };
+      yield {
+        completed: {
+          prompt_tokens: 8,
+          reused_tokens: 0,
+          output_tokens: 1,
+          finish_reason: 'stop',
+          continuation: { continuation_id: 'cont-1' },
+        },
+      };
+    },
+    close() {},
+  };
+  real.close();
+  return { adapter, starts };
+}
+
+const MAIN_TURN_INPUT = {
+  provider: 'flare',
+  model: 'local-model',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+};
+
+async function drain(generator) {
+  for await (const chunk of generator) void chunk;
+}
+
+test('a turn offering no tools still sends an empty allowed tool list (F14)', async () => {
+  const strict = { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false };
+  const { adapter, starts } = strictCatalogAdapter(strict);
+  // `tools: []` is a caller offering nothing — under a fixed catalog + strict tools the
+  // root tools must still be blocked, so the restriction may not be omitted on the wire.
+  await drain(adapter.generate({ ...MAIN_TURN_INPUT, tools: [] }));
+  assert.deepEqual(starts[0].tool_choice, {
+    mode: 'TOOL_CHOICE_ALLOWED',
+    allowed_tools: [],
+    require_tool_call: false,
+  });
+  // The same turn with the main-thread tools offered, and with tools unspecified: both
+  // restrict to the catalog's main tools, as before.
+  await drain(adapter.generate({
+    ...MAIN_TURN_INPUT,
+    tools: [{ name: 'scout', description: 's', parameters: {} }, { name: 'not-in-catalog', description: 'x', parameters: {} }],
+  }));
+  assert.deepEqual(starts[1].tool_choice, {
+    mode: 'TOOL_CHOICE_ALLOWED',
+    allowed_tools: ['scout'],
+    require_tool_call: false,
+  });
+  await drain(adapter.generate({ ...MAIN_TURN_INPUT }));
+  assert.deepEqual(starts[2].tool_choice, {
+    mode: 'TOOL_CHOICE_ALLOWED',
+    allowed_tools: ['scout', 'audit', 'modify'],
+    require_tool_call: false,
+  });
+  adapter.close();
+
+  // A server without strict tools gets no tool_choice at all, empty list included.
+  const plain = strictCatalogAdapter({ supports_vision: false });
+  await drain(plain.adapter.generate({ ...MAIN_TURN_INPUT, tools: [] }));
+  assert.equal('tool_choice' in plain.starts[0], false);
+  plain.adapter.close();
+});
+
 test('capability refreshes notify observers once per fresh read', async () => {
   const adapter = new FlareAdapter(fakeContext, {
     provider: 'flare',
@@ -343,5 +427,122 @@ test('a superseded probe that ignores the abort still never commits', async () =
   assert.equal(adapter.endpointGen, 1);
   assert.deepEqual(emitted, ['model-B'], 'only the committed endpoint emits capabilities');
   assert.equal((await adapter.capabilities()).model_id, 'model-B');
+  adapter.close();
+});
+
+/** An adapter whose transport records every StartTurn and replays the given event lists. */
+function recordingAdapter(turns) {
+  const adapter = new FlareAdapter(fakeContext, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 120000,
+    catalog: 'flare',
+  });
+  const real = adapter.client;
+  const starts = [];
+  adapter.client = {
+    baseURL: 'http://127.0.0.1:8001',
+    getCapabilities: async () => ({ strict_tools: true, speculative_grammar_delivery: true, supports_vision: false }),
+    createContinuation: async () => ({ continuation_id: 'root-1' }),
+    deleteContinuation: async () => {},
+    async *sessionTurn(start) {
+      starts.push(start);
+      for (const event of turns[starts.length - 1] ?? []) yield event;
+    },
+    close() {},
+  };
+  real.close();
+  return { adapter, starts };
+}
+
+const TOOL_CALL_TURN = [
+  {
+    tool_call_delta: {
+      call_index: 0, id: 'call-1', name: 'scout', arguments_delta: '{}', completed: true, arguments_json: '{}',
+    },
+  },
+  {
+    completed: {
+      prompt_tokens: 10,
+      reused_tokens: 0,
+      output_tokens: 5,
+      finish_reason: 'tool_calls',
+      continuation: { continuation_id: 'cont-anchor' },
+    },
+  },
+];
+
+const TEXT_TURN = [
+  { text_delta: { text: 'done' } },
+  {
+    completed: {
+      prompt_tokens: 12,
+      reused_tokens: 4,
+      output_tokens: 1,
+      finish_reason: 'stop',
+      continuation: { continuation_id: 'cont-next' },
+    },
+  },
+];
+
+test('an incremental tool result keeps the tool name full-history mapping gives it (F16)', async () => {
+  const { adapter, starts } = recordingAdapter([TOOL_CALL_TURN, TEXT_TURN]);
+  // Turn 1: a persistent session whose only block is a `scout` tool call, which also
+  // records the replayState the next turn's anchor resumes from.
+  const blocks = [];
+  let replayState;
+  for await (const chunk of adapter.generate({
+    provider: 'flare', model: 'local-model', sessionId: 'sess-f16', tools: [],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  })) {
+    if (chunk.type === 'block-end') blocks.push(chunk.block);
+    if (chunk.type === 'finish') replayState = chunk.replayState;
+  }
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0], { type: 'tool-call', id: 'call-1', name: 'scout', arguments: '{}' });
+  assert.equal(replayState.response.continuationId, 'cont-anchor');
+
+  // Turn 2: the history now holds that assistant message plus the tool result answering
+  // the call it declared, so the anchored turn sends only the suffix as its delta.
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    { role: 'assistant', content: blocks, source: { kind: 'model', replayState } },
+    { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: 'scout report' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+  await drain(adapter.generate({
+    provider: 'flare', model: 'local-model', sessionId: 'sess-f16', tools: [], messages: history,
+  }));
+  const anchored = starts[1];
+  assert.equal(anchored.parent_continuation_id, 'cont-anchor', 'the turn resumed from the anchor');
+  assert.equal(anchored.delta_messages.length, 2, 'only the suffix after the anchor is sent');
+  const deltaResult = anchored.delta_messages[0].parts[0].tool_result;
+  assert.equal(deltaResult.id, 'call-1');
+  assert.equal(deltaResult.name, 'scout', 'the delta names the tool the anchor declared');
+  // Full-history mapping of the same conversation agrees on the name.
+  const full = await adapter.mapMessages(history, true, new Map());
+  assert.equal(full[2].parts[0].tool_result.name, 'scout');
+  assert.equal(full[2].parts[0].tool_result.name, deltaResult.name);
+
+  // A fresh continuation built from history sends the same suffix as its delta: the tool
+  // call it answers lives in the prefix, so its name has to survive that split too.
+  const rebuild = recordingAdapter([TEXT_TURN]);
+  await drain(rebuild.adapter.generate({
+    provider: 'flare', model: 'local-model', sessionId: 'sess-f16-rebuild', tools: [],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call-9', name: 'grep', arguments: '{"pattern":"x"}' }],
+      },
+      { role: 'tool', toolCallId: 'call-9', content: [{ type: 'text', text: 'match' }] },
+      { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+    ],
+  }));
+  const rebuiltDelta = rebuild.starts[0].delta_messages[0].parts[0].tool_result;
+  assert.equal(rebuiltDelta.id, 'call-9');
+  assert.equal(rebuiltDelta.name, 'grep');
+  rebuild.adapter.close();
   adapter.close();
 });

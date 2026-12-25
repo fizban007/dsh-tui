@@ -160,6 +160,28 @@ function hasToolCalls(message) {
   return message.content.some(block => block.type === 'tool-call');
 }
 
+/**
+ * Every `tool-call` id → name declared in `messages`.
+ *
+ * A tool result names its tool only by call id, so the name has to come from the message
+ * that declared the call. Mapping a suffix of the history on its own (a continuation delta)
+ * would lose every name declared before the suffix unless the caller passes this map along
+ * (review F16).
+ * @param {any[]} messages
+ * @returns {Map<string, string>}
+ */
+function toolNamesFrom(messages) {
+  const names = new Map();
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === 'tool-call' && typeof block.id === 'string') {
+        names.set(block.id, block.name);
+      }
+    }
+  }
+  return names;
+}
+
 function finishReason(raw, hasToolCallsValue) {
   if (raw === 'tool_calls') return { kind: 'tool-calls' };
   if (raw === 'length' || raw === 'max_tokens') return { kind: 'max-tokens' };
@@ -445,7 +467,15 @@ export class FlareAdapter extends LlmAdapter {
     if (anchor !== undefined) {
       turn = {
         parentId: anchor.state.continuationId,
-        delta: await this.mapMessages(input.slice(anchor.index + 1), true, new Map()),
+        // The suffix carries the tool results for calls the anchor (and the history before
+        // it) declared: seed the id→name map from that prefix so a delta-mapped tool result
+        // names its tool like full-history mapping does (review F16).
+        delta: await this.mapMessages(
+          input.slice(anchor.index + 1),
+          true,
+          new Map(),
+          toolNamesFrom(input.slice(0, anchor.index + 1)),
+        ),
         requireExactPrefix: hasToolCalls(anchor.message),
       };
     } else {
@@ -529,7 +559,9 @@ export class FlareAdapter extends LlmAdapter {
       continuation: info,
       turn: {
         parentId: info.continuation_id,
-        delta: await this.mapMessages(delta, true, new Map()),
+        // Tool results in the delta answer calls declared in the prefix continuation: seed
+        // the id→name map from the prefix so the delta names them the same way (review F16).
+        delta: await this.mapMessages(delta, true, new Map(), toolNamesFrom(prefix)),
         requireExactPrefix: false,
       },
     };
@@ -655,7 +687,11 @@ export class FlareAdapter extends LlmAdapter {
         ? MAIN_ALLOWED_TOOLS
         : options.tools.map(tool => tool.name).filter(name => catalogNames.has(name));
       const allowed = offered.filter(name => catalogNames.has(name));
-      if (strictToolsEnabled(capabilities) && allowed.length > 0) {
+      if (strictToolsEnabled(capabilities)) {
+        // Always send the restriction, even for an empty list: the wire catalog is shared
+        // with every worker branch, so omitting `tool_choice` when the caller offers no
+        // tools leaves the whole declared catalog — the root's `scout`/`audit`/`modify`
+        // included — callable on this turn (review F14).
         start.tool_choice = allowedToolChoice(allowed, false);
       }
     }
@@ -795,8 +831,20 @@ export class FlareAdapter extends LlmAdapter {
     for (const chunk of out) yield chunk;
   }
 
-  async mapMessages(messages, wire, imageCache) {
-    const toolNames = new Map();
+  /**
+   * Map DSH messages onto wire parts.
+   *
+   * `seedToolNames` carries the call-id→name map of the history before `messages`
+   * (`{@link toolNamesFrom}`) — required whenever `messages` is a suffix whose tool results
+   * answer calls declared earlier, so the delta naming matches full-history mapping
+   * (review F16).
+   * @param {any[]} messages
+   * @param {boolean} wire
+   * @param {Map<string, string>} imageCache
+   * @param {Map<string, string>} [seedToolNames]
+   */
+  async mapMessages(messages, wire, imageCache, seedToolNames = undefined) {
+    const toolNames = new Map(seedToolNames ?? []);
     for (const message of messages) {
       for (const block of message.content) {
         if (block.type === 'tool-call' && typeof block.id === 'string') {

@@ -1094,6 +1094,209 @@ test('/btw on a non-Flare resumed session forwards derived history and closes tr
   await fs.rm(repo, { recursive: true, force: true });
 });
 
+/**
+ * A flare service whose `sessionTurn` answers every round with a `finish` tool call, and
+ * that records the StartTurn payload it was handed, plus the roots it minted and retired.
+ */
+function btwHarness({ turns }) {
+  const starts = [];
+  const roots = [];
+  const retired = [];
+  const service = {
+    client: {
+      async *sessionTurn(start) {
+        starts.push(start);
+        const answer = typeof turns === 'function' ? turns(start, starts.length) : turns;
+        if (answer?.error !== undefined) {
+          yield { error: answer.error };
+          return;
+        }
+        const finishArgs = JSON.stringify({ success: true, summary: answer?.summary ?? 'side answer', pins: [] });
+        yield {
+          tool_call_delta: {
+            call_index: 0, id: 'call-finish', name: 'finish',
+            arguments_delta: finishArgs, completed: true, arguments_json: finishArgs,
+          },
+        };
+        yield { completed: { continuation: { continuation_id: 'btw-cont' }, finish_reason: 'tool_calls', prompt_tokens: 5, reused_tokens: 0, output_tokens: 2 } };
+      },
+      async deleteContinuation() {},
+    },
+    adapter: {
+      fixedCatalog: true,
+      async capabilities() {
+        return { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false, allow_logprobs: true, max_model_len: 100000 };
+      },
+      async createRootContinuation(request) {
+        roots.push(request);
+        return `root-${roots.length}`;
+      },
+      retireContinuation(id) { retired.push(id); },
+    },
+  };
+  return { service, starts, roots, retired };
+}
+
+/** Apply the Flare agent plugin over `service` for a session whose derived history is fixed. */
+function btwAgent(service, repo, history) {
+  const ctx = {
+    get(name) {
+      if (name === 'flare') return service;
+      if (name === 'workingDirectory') return { get: () => repo };
+      return undefined;
+    },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+    on() {},
+  };
+  applyAgent(ctx, {
+    systemPrompt: 'TRUNK PROMPT',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: false,
+    allowUnsafe: true,
+    safetyThreshold: 0.9,
+  });
+  const session = { id: 'sess-btw-f15', header: { cwd: repo }, deriveMessages: () => history };
+  return { session, agent: { session, model: { current: () => ({ reasoningEffort: undefined }) } } };
+}
+
+test('/btw replays the user message the trunk wrote after its anchor continuation (F15)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-tail-'));
+  const { service, starts } = btwHarness({ turns: {} });
+  // A main-thread turn whose modify call is still running, followed by the user's next
+  // message: the fork continues the anchor continuation, so that text has to be in its delta.
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'edit a.txt' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'call-mod', name: 'modify', arguments: '{"task":"edit a.txt"}' }],
+      source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+    },
+    { role: 'user', content: [{ type: 'text', text: 'what does foo.ts export?' }] },
+  ];
+  const { agent } = btwAgent(service, repo, history);
+  const result = await service.runBtw({
+    agent, question: 'where is x defined?', callId: 'btw-tail', signal: new AbortController().signal,
+  });
+  assert.match(result.output, /side answer/);
+  const first = starts[0];
+  assert.equal(first.parent_continuation_id, 'trunk-cont');
+  assert.equal(first.delta_messages.length, 3);
+  // The pending modify call is closed with the side-question ignore directive...
+  assert.equal(first.delta_messages[0].role, 'ROLE_TOOL');
+  assert.equal(first.delta_messages[0].parts[0].tool_result.id, 'call-mod');
+  assert.match(first.delta_messages[0].parts[0].tool_result.content, /SIDE QUESTION \(\/btw\)/);
+  // ... the trunk's trailing user message is replayed verbatim ...
+  assert.equal(first.delta_messages[1].role, 'ROLE_USER');
+  assert.equal(first.delta_messages[1].parts[0].text, 'what does foo.ts export?');
+  // ... and the side question itself comes last.
+  assert.equal(first.delta_messages[2].role, 'ROLE_USER');
+  assert.match(first.delta_messages[2].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  assert.match(first.delta_messages[2].parts[0].text, /where is x defined\?/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw answers a call the trunk already finished with its real result (F15)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-pairs-'));
+  const { service, starts } = btwHarness({ turns: {} });
+  // Two main-thread calls: `scout` already has its recorded result, `audit` is still pending.
+  const history = [
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool-call', id: 'call-a', name: 'scout', arguments: '{"question":"a"}' },
+        { type: 'tool-call', id: 'call-b', name: 'audit', arguments: '{"question":"b"}' },
+      ],
+      source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+    },
+    { role: 'tool', toolCallId: 'call-a', content: [{ type: 'text', text: 'scout answer' }] },
+    { role: 'user', content: [{ type: 'text', text: 'and now?' }] },
+  ];
+  const { agent } = btwAgent(service, repo, history);
+  await service.runBtw({
+    agent, question: 'quick check', callId: 'btw-pairs', signal: new AbortController().signal,
+  });
+  const delta = starts[0].delta_messages;
+  assert.equal(delta.length, 4);
+  // The answered call keeps its real result, named the way the anchor declared it.
+  assert.equal(delta[0].role, 'ROLE_TOOL');
+  assert.deepEqual(
+    { id: delta[0].parts[0].tool_result.id, name: delta[0].parts[0].tool_result.name, content: delta[0].parts[0].tool_result.content },
+    { id: 'call-a', name: 'scout', content: 'scout answer' },
+  );
+  // Only the still-pending call gets the ignore directive, and it is not counted twice.
+  assert.equal(delta[1].parts[0].tool_result.id, 'call-b');
+  assert.equal(delta[1].parts[0].tool_result.name, 'audit');
+  assert.match(delta[1].parts[0].tool_result.content, /SIDE QUESTION \(\/btw\)/);
+  assert.deepEqual(delta.slice(2).map(message => message.role), ['ROLE_USER', 'ROLE_USER']);
+  assert.equal(delta[2].parts[0].text, 'and now?');
+  assert.match(delta[3].parts[0].text, /quick check/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw rebuilds once on a missing parent continuation and answers from the new root (F15)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-rebuild-'));
+  const { service, starts, roots, retired } = btwHarness({
+    turns: (start, count) => (count === 1
+      ? { error: { code: 'not_found', message: 'no such continuation: trunk-cont' } }
+      : { summary: 'rebuilt side answer' }),
+  });
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'check foo.ts' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'foo.ts exports x' }],
+      source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+    },
+    { role: 'user', content: [{ type: 'text', text: 'and bar.ts?' }] },
+  ];
+  const { agent } = btwAgent(service, repo, history);
+  const result = await service.runBtw({
+    agent, question: 'what is in bar.ts?', callId: 'btw-rebuild', signal: new AbortController().signal,
+  });
+  assert.match(result.output, /rebuilt side answer/);
+  // One root minted from the trunk prompt plus the whole history; the fork retried on it.
+  assert.equal(roots.length, 1);
+  assert.match(roots[0].systemText, /TRUNK PROMPT/);
+  assert.equal(roots[0].messages, history);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].parent_continuation_id, 'trunk-cont');
+  assert.equal(starts[1].parent_continuation_id, 'root-1');
+  // The root embeds the history, so its delta is just the side question.
+  assert.equal(starts[1].delta_messages.length, 1);
+  assert.match(starts[1].delta_messages[0].parts[0].text, /SCOUT — \/btw SIDE QUESTION/);
+  // The minted root belonged to this run alone and is retired when it ends.
+  assert.deepEqual(retired, ['root-1']);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
+test('/btw rebuilds only once when the minted root is also missing (F15)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-rebuild-fail-'));
+  const { service, starts, roots } = btwHarness({
+    turns: () => ({ error: { code: 'not_found', message: 'no such continuation' } }),
+  });
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'hi' }],
+      source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+    },
+  ];
+  const { agent } = btwAgent(service, repo, history);
+  const result = await service.runBtw({
+    agent, question: 'anything?', callId: 'btw-rebuild-fail', signal: new AbortController().signal,
+  });
+  // Two attempts only: the parent, then the single rebuilt root.
+  assert.equal(roots.length, 1);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].parent_continuation_id, 'root-1');
+  assert.match(result.output, /success: false/);
+  assert.match(result.output, /not_found/);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('/btw without the fixed flare catalog still needs a trunk continuation', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-btw-no-root-'));
   const flareService = {

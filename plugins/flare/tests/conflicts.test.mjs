@@ -140,6 +140,93 @@ test('parallel writes to `f` and `f/child` are a structural conflict in both mer
   }
 });
 
+test('an opaque directory deletion reaches the parallel merge the way the single apply performs it (F05)', async () => {
+  // `rm -rf d && mkdir d && touch d/fresh` leaves the re-created `d` opaque: every repository
+  // entry beneath it that the upper layer does not re-create is gone. The change set named
+  // the re-created file but never those deletions, so the single repository apply removed
+  // them while the sibling merge — which reads the change set — left them all on disk.
+  const exists = async (target) => fs.lstat(target).then(() => true, () => false);
+  const seed = async (repo) => {
+    for (const [rel, content] of [
+      ['d/old.txt', 'repository copy that is deleted\n'],
+      ['d/keep.txt', 'kept byte for byte\n'],
+      ['d/sub/deep.txt', 'under a re-created subdirectory\n'],
+      ['d/gone/deeper.txt', 'under a directory the overlay dropped\n'],
+      ['other.txt', 'untouched\n'],
+    ]) {
+      await fs.mkdir(path.dirname(path.join(repo, rel)), { recursive: true });
+      await fs.writeFile(path.join(repo, rel), content);
+    }
+  };
+  /** A workspace whose upper layer re-created `d` opaquely, as the overlayfs shell does. */
+  const opaqueWorkspace = async (repo) => {
+    const workspace = makeWorkspace(repo);
+    await fs.mkdir(path.join(workspace.upper, 'd', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, 'd', '.wh..wh..opq'), '');
+    await fs.writeFile(path.join(workspace.upper, 'd', 'fresh.txt'), 'recreated\n');
+    // A lower name the worker re-created with identical bytes is not a deletion.
+    await fs.writeFile(path.join(workspace.upper, 'd', 'keep.txt'), 'kept byte for byte\n');
+    await fs.writeFile(path.join(workspace.upper, 'd', 'sub', 'new.txt'), 'new under a re-created subdirectory\n');
+    return workspace;
+  };
+  const expectApplied = async (repo, label) => {
+    assert.equal(await fs.readFile(path.join(repo, 'd/fresh.txt'), 'utf8'), 'recreated\n', label);
+    assert.equal(await fs.readFile(path.join(repo, 'd/keep.txt'), 'utf8'), 'kept byte for byte\n', label);
+    assert.equal(
+      await fs.readFile(path.join(repo, 'd/sub/new.txt'), 'utf8'),
+      'new under a re-created subdirectory\n',
+      label,
+    );
+    for (const gone of ['d/old.txt', 'd/sub/deep.txt', 'd/gone', 'd/gone/deeper.txt']) {
+      assert.equal(await exists(path.join(repo, gone)), false, `${label}: ${gone} is gone`);
+    }
+  };
+
+  // The change set names the deletions the merge has to perform.
+  {
+    const repo = await makeRepo('flare-opaque-single-');
+    try {
+      await seed(repo);
+      const workspace = await opaqueWorkspace(repo);
+      const changes = (await workspace.changedFiles())
+        .map(change => `${change.kind} ${change.rel}`)
+        .sort();
+      assert.deepEqual(changes, [
+        'created d/fresh.txt',
+        'created d/sub/new.txt',
+        'deleted d/gone',
+        'deleted d/old.txt',
+        'deleted d/sub/deep.txt',
+      ]);
+      const applied = await workspace.applyToRepo();
+      await expectApplied(repo, 'single apply');
+      assert.ok(applied.modified_paths.includes('d/old.txt'), JSON.stringify(applied.modified_paths));
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+
+  // A parallel merge reaches the same repository state in either order of its siblings.
+  for (const opaqueFirst of [true, false]) {
+    const label = opaqueFirst ? 'merge, opaque sibling first' : 'merge, opaque sibling last';
+    const repo = await makeRepo('flare-opaque-merge-');
+    try {
+      await seed(repo);
+      const opaque = await opaqueWorkspace(repo);
+      const sibling = makeWorkspace(repo);
+      const written = await sibling.write('other.txt', 'edited by a sibling\n');
+      assert.equal(written.isError, false, `${label}: ${written.content}`);
+      const merged = await mergeModifyWorkspaces(repo, opaqueFirst ? [opaque, sibling] : [sibling, opaque]);
+      await expectApplied(repo, label);
+      assert.equal(await fs.readFile(path.join(repo, 'other.txt'), 'utf8'), 'edited by a sibling\n', label);
+      assert.deepEqual(merged.conflicts, [], label);
+      assert.ok(merged.modified_paths.includes('d/old.txt'), `${label}: ${JSON.stringify(merged.modified_paths)}`);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
 test('a NUL byte past the first 8 KiB keeps a binary conflict and writes no text markers (F06)', async () => {
   // `looksBinary` used to probe only the first 8,192 bytes, so a NUL after that point let
   // `git merge-file` write text conflict markers into binary content.

@@ -7,9 +7,11 @@ import { makeWorkspace } from './support/workspaces.mjs';
 import { ancestorObstruction } from '../src/workspaces.js';
 
 /**
- * F01 and F09 of the v0.5.3 review: a nested write (`f/child`) must not convert an existing
- * file `f` into a directory, and a missing or non-string argument must be refused at runtime
- * instead of truncating a file or inserting the literal `undefined`.
+ * F01, F07, F08 and F09 of the v0.5.3 review: a nested write (`f/child`) must not convert an
+ * existing file `f` into a directory; a text edit must not rewrite non-UTF-8 bytes it was
+ * never asked to touch; a permission change made in the overlay must survive later writes;
+ * and a missing or non-string argument must be refused at runtime instead of truncating a
+ * file or inserting the literal `undefined`.
  */
 
 /** A canonical repository directory, removed by the caller. */
@@ -181,6 +183,84 @@ test('edit validates its target and replacement arguments at runtime (F09)', asy
     assert.equal(deleted.isError, false, deleted.content);
     assert.equal(await fs.readFile(path.join(workspace.upper, 'a.txt'), 'utf8'), 'one\n');
     assert.ok(!(await fs.readFile(path.join(workspace.upper, 'a.txt'), 'utf8')).includes('undefined'));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('edit refuses a file whose bytes are not valid UTF-8 instead of rewriting them (F07)', async () => {
+  const repo = await makeRepo();
+  // "hi \xff ok\n": the 0xff has no UTF-8 decoding, so a decode/re-encode round trip
+  // would silently turn it into U+FFFD (ef bf bd) and grow the file.
+  const binary = Buffer.from([0x68, 0x69, 0x20, 0xff, 0x20, 0x6f, 0x6b, 0x0a]);
+  try {
+    await fs.writeFile(path.join(repo, 'latin1.txt'), binary);
+    const workspace = makeWorkspace(repo);
+
+    const refused = await workspace.edit('latin1.txt', 'ok', 'fine');
+    assert.equal(refused.isError, true, 'a lossy edit is refused');
+    assert.match(refused.content, /latin1\.txt: file is not valid UTF-8/);
+    assert.equal(await exists(path.join(workspace.upper, 'latin1.txt')), false, 'nothing is copied up');
+    assert.deepEqual(await workspace.changedFiles(), []);
+
+    // The repository's bytes are untouched, byte for byte.
+    assert.deepEqual(await fs.readFile(path.join(repo, 'latin1.txt')), binary);
+
+    // Valid UTF-8 with multi-byte characters still round-trips losslessly.
+    const multilingual = 'héllo wörld 日本語 🚀\n';
+    await fs.writeFile(path.join(repo, 'multilingual.txt'), multilingual);
+    const edited = await workspace.edit('multilingual.txt', 'wörld', 'WÖRLD');
+    assert.equal(edited.isError, false, edited.content);
+    assert.equal(
+      await fs.readFile(path.join(workspace.upper, 'multilingual.txt'), 'utf8'),
+      'héllo WÖRLD 日本語 🚀\n',
+    );
+    // The repository's own copy is untouched until the overlay is applied.
+    assert.equal(await fs.readFile(path.join(repo, 'multilingual.txt'), 'utf8'), multilingual);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a chmod made in the overlay survives later writes and edits of the same path (F08)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'run.sh': 'echo hi\n', 'tool.sh': 'echo tool\n' });
+    await fs.chmod(path.join(repo, 'run.sh'), 0o644);
+    await fs.chmod(path.join(repo, 'tool.sh'), 0o755);
+    const workspace = makeWorkspace(repo);
+    const upperMode = async (name) => (await fs.lstat(path.join(workspace.upper, name))).mode & 0o777;
+
+    // The first copy-up still inherits the repository's mode, executable bit included.
+    const first = await workspace.edit('tool.sh', 'tool', 'TOOL');
+    assert.equal(first.isError, false, first.content);
+    assert.equal(await upperMode('tool.sh'), 0o755, 'the copy-up keeps the repository mode');
+
+    // The worker marks its copy executable in the overlay …
+    const created = await workspace.write('run.sh', 'echo hi\n');
+    assert.equal(created.isError, false, created.content);
+    assert.equal(await upperMode('run.sh'), 0o644);
+    await fs.chmod(path.join(workspace.upper, 'run.sh'), 0o755);
+
+    // … and a later edit or write of the same path must not reset it to the lower 0644.
+    const edited = await workspace.edit('run.sh', 'hi', 'there');
+    assert.equal(edited.isError, false, edited.content);
+    assert.equal(await upperMode('run.sh'), 0o755, 'the edit kept the overlay chmod');
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'run.sh'), 'utf8'), 'echo there\n');
+
+    const rewritten = await workspace.write('run.sh', 'echo rewritten\n');
+    assert.equal(rewritten.isError, false, rewritten.content);
+    assert.equal(await upperMode('run.sh'), 0o755, 'the write kept the overlay chmod');
+
+    // The change set reports the executable mode, and applying it carries it into the repo.
+    assert.deepEqual(
+      (await workspace.changedFiles()).map(change => change.rel).sort(),
+      ['run.sh', 'tool.sh'],
+    );
+    await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'run.sh'))).mode & 0o777, 0o755);
+    assert.equal(await fs.readFile(path.join(repo, 'run.sh'), 'utf8'), 'echo rewritten\n');
+    assert.equal(await fs.readFile(path.join(repo, 'tool.sh'), 'utf8'), 'echo TOOL\n');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

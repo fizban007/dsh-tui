@@ -686,6 +686,121 @@ export async function hydrateImagePins(repoRoot, requested, maxBytes, options = 
   return { pins, dropped };
 }
 
+/**
+ * The tool result a `/btw` fork sends for a main-thread call whose result has not been
+ * recorded yet: it closes the assistant's tool-call block so the fork's delta is a valid
+ * continuation, and tells the side-question model to ignore the call entirely.
+ */
+const BTW_IGNORE_DIRECTIVE = "[SIDE QUESTION (/btw) — this main-thread tool call is running in a separate worker; ignore it here and answer ONLY the user's side question below.]";
+
+/** The call id a DSH `tool` message answers, or '' when it names none. */
+function dshToolCallId(message) {
+  const id = message?.toolCallId ?? message?.source?.callId ?? '';
+  return typeof id === 'string' ? id : '';
+}
+
+/**
+ * Wire message(s) for one DSH transcript message replayed in a `/btw` fork delta.
+ *
+ * The fork continues the anchor continuation, so anything the trunk wrote after it — the
+ * real tool results of the anchor's calls, and the user text of a turn it has not continued
+ * yet — has to be replayed for the side question to see the same conversation the user is
+ * looking at (review F15). `toolNames` resolves a tool result's name from the calls the
+ * whole history declares: the suffix alone does not name them (review F16).
+ * @param {any} message DSH transcript message
+ * @param {Map<string, string> | undefined} toolNames
+ * @returns {any[]} wire delta messages
+ */
+function btwWireMessages(message, toolNames) {
+  if (message === null || typeof message !== 'object') return [];
+  const content = Array.isArray(message.content) ? message.content : [];
+  if (message.role === 'tool') {
+    const callId = dshToolCallId(message);
+    const texts = [];
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+      else if (block?.type === 'file') texts.push(`[file: ${block.attachment?.name ?? 'attachment'}]`);
+      else if (block?.type === 'image') texts.push('[image]');
+    }
+    const name = toolNames instanceof Map ? (toolNames.get(callId) ?? '') : '';
+    return [toolResultMessage(callId, name, texts.join('\n'), message.isError === true)];
+  }
+  const parts = [];
+  for (const block of content) {
+    switch (block?.type) {
+      case 'text':
+        if (typeof block.text === 'string' && block.text.length > 0) parts.push({ text: block.text });
+        break;
+      case 'reasoning':
+        if (typeof block.text === 'string' && block.text.length > 0) parts.push({ reasoning: block.text });
+        break;
+      case 'tool-call':
+        parts.push({
+          tool_call: {
+            id: block.id,
+            name: block.name,
+            arguments_json: typeof block.arguments === 'string' ? block.arguments : '{}',
+          },
+        });
+        break;
+      case 'file':
+        parts.push({ text: `[file: ${block.attachment?.name ?? 'attachment'}]` });
+        break;
+      case 'image':
+        parts.push({ text: '[image]' });
+        break;
+      default:
+        break;
+    }
+  }
+  if (parts.length === 0) return [];
+  return [{ role: ROLE[message.role] ?? ROLE.user, parts }];
+}
+
+/**
+ * The first delta of a `/btw` fork: one result per main-thread call of the anchor turn
+ * (the real result when the transcript already has it, the ignore directive for a call
+ * still running), then every remaining message the trunk wrote after the anchor, then the
+ * side question itself (review F15).
+ */
+function btwForkDelta(allTurnCalls, trailing, toolNames, prompt) {
+  const answers = new Map();
+  for (const message of trailing) {
+    if (message?.role !== 'tool') continue;
+    const callId = dshToolCallId(message);
+    if (callId.length > 0 && !answers.has(callId)) answers.set(callId, message);
+  }
+  const deltas = [];
+  const consumed = new Set();
+  for (const call of allTurnCalls) {
+    const answer = answers.get(call.id);
+    if (answer === undefined) {
+      deltas.push(toolResultMessage(call.id, call.name, BTW_IGNORE_DIRECTIVE, false));
+      continue;
+    }
+    consumed.add(answer);
+    deltas.push(...btwWireMessages(answer, toolNames));
+  }
+  for (const message of trailing) {
+    if (consumed.has(message)) continue;
+    deltas.push(...btwWireMessages(message, toolNames));
+  }
+  deltas.push(textMessage('user', prompt));
+  return deltas;
+}
+
+/**
+ * Whether a turn failure means the server no longer holds the parent continuation: a
+ * transport NOT_FOUND/FAILED_PRECONDITION (`rebuildable`) or a stream `error` event with
+ * that code. Such a fork can be rebuilt once from a root minted off the trunk history.
+ */
+function isMissingParentError(error) {
+  if (error === null || typeof error !== 'object') return false;
+  if (/** @type {{ rebuildable?: unknown }} */ (error).rebuildable === true) return true;
+  const code = typeof error.code === 'string' ? error.code.toLowerCase() : '';
+  return code === 'not_found' || code === 'failed_precondition';
+}
+
 function buildForkActivationDeltas(allTurnCalls, activeCallId, activeAssignment, statusLabel, userDirective) {
   const total = allTurnCalls.length;
   const activeIndex = allTurnCalls.findIndex(call => call.id === activeCallId);
@@ -911,6 +1026,9 @@ export async function runWorker({
   onSummary,
   onImagePins = undefined,
   maxRounds = MAX_ROUNDS,
+  btwTrailing = [],
+  btwToolNames = undefined,
+  rebuildBtwRoot = undefined,
 }) {
   // 128 rounds by default. The loop guard (a repetition loop breaks twice then terminates,
   // and the progress guard terminates identical calls and redundant reads), the output
@@ -934,22 +1052,17 @@ export async function runWorker({
       ? 'ACTIVE READ-ONLY TRANSACTION'
       : 'ACTIVE EDIT TRANSACTION';
   const prompt = workerUserPrompt(kind, assignment, capabilities);
+  // The transcript the trunk wrote after the `/btw` anchor continuation, replayed in the
+  // fork's first delta (review F15). A rebuilt root embeds the whole history, so it carries
+  // none of it.
+  let btwTrailingMessages = kind === 'btw' && Array.isArray(btwTrailing) ? btwTrailing : [];
   let deltaMessages;
   if (kind === 'btw') {
-    // `/btw` side questions fork the live trunk read-only. When main-thread tool calls are
-    // pending, close them with an ignore directive first (mirroring flare-code) so the model
-    // sees a valid tool-call/result sequence while keeping the exact prefix.
-    if (allTurnCalls.length > 0) {
-      deltaMessages = allTurnCalls.map(call => toolResultMessage(
-        call.id,
-        call.name,
-        "[SIDE QUESTION (/btw) — this main-thread tool call is running in a separate worker; ignore it here and answer ONLY the user's side question below.]",
-        false,
-      ));
-      deltaMessages.push(textMessage('user', prompt));
-    } else {
-      deltaMessages = [textMessage('user', prompt)];
-    }
+    // `/btw` side questions fork the live trunk read-only: every main-thread tool call of the
+    // anchor turn is answered (the real result when the transcript has it, the ignore
+    // directive while it is still running), then whatever the trunk wrote after the anchor —
+    // a new user message included — then the side question itself.
+    deltaMessages = btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt);
   } else {
     deltaMessages = buildForkActivationDeltas(allTurnCalls, activeCallId, assignment, statusLabel, prompt);
   }
@@ -1008,6 +1121,8 @@ export async function runWorker({
   let disallowedToolHits = 0;
   let prematureFinishRetries = 0;
   let emptyToolRetries = 0;
+  /** True once a `/btw` fork rebuilt a lost parent continuation into a fresh root (review F15). */
+  let btwRebuildAttempted = false;
   let isFirstRound = true;
   let loopBreaksUsed = 0;
   let roundLimitNudgeSent = false;
@@ -1203,6 +1318,35 @@ export async function runWorker({
             image_pins: [],
           };
           break;
+        }
+        // The server no longer holds the parent continuation this fork asked to continue (a
+        // restart, an eviction, a failed exact-prefix check): rebuild the side question once
+        // on a root minted from the trunk prompt and history, exactly as the trunk adapter
+        // does for its own turns (review F15). A rebuilt root embeds the history, so its
+        // delta replays any unclosed trailing call and the question, nothing more.
+        if (kind === 'btw'
+          && !btwRebuildAttempted
+          && round === 0
+          && typeof rebuildBtwRoot === 'function'
+          && isMissingParentError(error)) {
+          btwRebuildAttempted = true;
+          emitProgress({ phase: 'nudge', round: round + 1, message: nudgeText('parent continuation missing — rebuilding /btw root') });
+          let rebuilt;
+          try {
+            rebuilt = await rebuildBtwRoot();
+          } catch {
+            // A root that cannot be minted leaves the original parent failure as the result.
+            throw error;
+          }
+          if (typeof rebuilt?.parentContinuationId === 'string' && rebuilt.parentContinuationId.length > 0) {
+            currentContinuationId = rebuilt.parentContinuationId;
+            allTurnCalls = Array.isArray(rebuilt.allTurnCalls) ? rebuilt.allTurnCalls : [];
+            btwTrailingMessages = [];
+            deltaMessages = btwForkDelta(allTurnCalls, btwTrailingMessages, btwToolNames, prompt);
+            // The failed attempt consumed no round: retry as the same first round.
+            round -= 1;
+            continue;
+          }
         }
         throw error;
       }

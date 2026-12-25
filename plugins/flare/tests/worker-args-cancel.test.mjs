@@ -5,9 +5,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runWorker } from '../src/worker.js';
+import { makeWorkspace } from './support/workspaces.mjs';
 
 /**
- * F09 and F10 of the v0.5.1 review (Wave 2):
+ * F09, F10 and F11 of the review (Waves 2 and 4B):
  *
  * - F09: a workspace tool call whose required string argument is missing or mistyped is
  *   refused with a readable tool error before the workspace is touched. A missing `content`
@@ -16,6 +17,9 @@ import { runWorker } from '../src/worker.js';
  *   intentionally supplied empty string stays valid.
  * - F10: a cancellation that lands while the worker awaits its continuation cleanup or the
  *   diff discards the overlay and reports `cancelled` instead of committing the edit.
+ * - F11: a shell command is never started once its signal has aborted — neither when the
+ *   abort lands while the approval is pending nor when the signal is already aborted at
+ *   entry.
  */
 
 async function makeRepo(prefix = 'flare-worker-args-') {
@@ -236,6 +240,56 @@ test('a cancel during the awaited continuation cleanup discards the modify overl
     assert.equal(summaries[0].outcome, 'cancelled');
     // The overlay was discarded: the repository file keeps its pre-worker bytes.
     assert.equal(await fs.readFile(path.join(repo, 'f.txt'), 'utf8'), 'one\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a shell command cancelled while its approval is pending never starts (F11)', async () => {
+  const repo = await makeRepo();
+  try {
+    const workspace = makeWorkspace(repo);
+    const controller = new AbortController();
+    const seen = [];
+    workspace.setAuthorizer(async (action) => {
+      seen.push(action);
+      // The turn ends while the approval is outstanding, and the approval still comes
+      // back positive: the command has to be refused rather than started after the abort.
+      controller.abort();
+      return { ok: true };
+    });
+
+    const result = await workspace.shell('touch marker.txt', '.', 30, controller.signal);
+
+    assert.equal(seen.length, 1, 'the approval was requested before the abort');
+    assert.equal(seen[0].kind, 'shell_command');
+    assert.equal(result.isError, true);
+    assert.match(result.content, /Run touch marker\.txt: cancelled/);
+    assert.match(result.summary, /\(cancelled\)$/);
+    // Nothing spawned: the marker exists neither in the repository nor in the overlay.
+    await assert.rejects(fs.stat(path.join(repo, 'marker.txt')), { code: 'ENOENT' });
+    assert.deepEqual(await workspace.changedFiles(), []);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a shell command given an already-aborted signal asks no approval and never starts (F11)', async () => {
+  const repo = await makeRepo();
+  try {
+    const workspace = makeWorkspace(repo);
+    const controller = new AbortController();
+    controller.abort();
+    const seen = [];
+    workspace.setAuthorizer(async (action) => { seen.push(action); return { ok: true }; });
+
+    const result = await workspace.shell('touch marker.txt', '.', 30, controller.signal);
+
+    assert.equal(result.isError, true);
+    assert.match(result.content, /Run touch marker\.txt: cancelled/);
+    assert.deepEqual(seen, [], 'a cancelled command never reaches the authorizer');
+    await assert.rejects(fs.stat(path.join(repo, 'marker.txt')), { code: 'ENOENT' });
+    assert.deepEqual(await workspace.changedFiles(), []);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

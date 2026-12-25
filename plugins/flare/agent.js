@@ -317,9 +317,32 @@ function lastAssistantContinuation(session, currentBaseURL) {
         arguments: block.arguments,
         continuationId: response.continuationId,
       }));
-    return { continuationId: response.continuationId, calls };
+    // The transcript written after the anchor: the tool results answering its calls and any
+    // user text of a turn the trunk has not continued yet. A fork that replays the
+    // continuation needs those messages in its delta, or a mid-turn side question answers
+    // without the latest user message (review F15).
+    return { continuationId: response.continuationId, calls, trailing: messages.slice(index + 1) };
   }
   return undefined;
+}
+
+/**
+ * Every call-id→tool-name pair the transcript declares, so a message replayed from a
+ * suffix of the history names its tool the way full-history mapping does (review F16).
+ * @param {any[]} messages
+ * @returns {Map<string, string>}
+ */
+function historyToolNames(messages) {
+  const names = new Map();
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const content = Array.isArray(message?.content) ? message.content : [];
+    for (const block of content) {
+      if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+        names.set(block.id, block.name);
+      }
+    }
+  }
+  return names;
 }
 
 /**
@@ -933,9 +956,48 @@ export function apply(ctx, config) {
       const key = `${session.id}\u0000${callId}`;
       btwRuns.set(key, { controller, sessionId: session.id, callId });
       // `/btw` forks from the same trunk continuation a worker does: pin it for the run.
-      // A root minted for a fresh session is pinned once it exists (below).
+      // A root minted for a fresh session — or minted again when the server no longer holds
+      // the parent — is pinned once it exists, releasing whatever was pinned before.
+      let pinnedContinuationId = anchor === undefined ? undefined : anchor.continuationId;
       let releaseContinuation = anchor === undefined ? () => {} : pinContinuation(anchor.continuationId);
       let rootContinuationId;
+      /**
+       * Pin the continuation this run now forks from, releasing the previous one: a rebuild
+       * replaces the parent for the rest of the run.
+       */
+      const repinContinuation = (id) => {
+        if (pinnedContinuationId === id) return;
+        const release = releaseContinuation;
+        pinnedContinuationId = id;
+        releaseContinuation = pinContinuation(id);
+        release();
+      };
+      /**
+       * Mint a temporary continuation from the trunk system prompt plus the derived history,
+       * owned by this run: for a session with no Flare continuation yet, and for a fork whose
+       * parent the server no longer holds (a restart or an eviction) — the rebuild the trunk
+       * adapter performs, done once for `/btw` by the caller that can mint a root.
+       */
+      const mintBtwRoot = async () => {
+        const history = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+        const rootId = await flareService.adapter.createRootContinuation({
+          sessionId: session.id,
+          systemText: trunkSystemPrompt(session),
+          messages: history,
+          signal: runSignal,
+          reasoningEffort: model?.reasoningEffort,
+        });
+        if (typeof rootId !== 'string' || rootId.length === 0) {
+          throw new Error('flare /btw could not mint a root continuation for this session');
+        }
+        const previousRoot = rootContinuationId;
+        rootContinuationId = rootId;
+        if (previousRoot !== undefined && previousRoot !== rootId) {
+          flareService.adapter.retireContinuation?.(previousRoot);
+        }
+        repinContinuation(rootId);
+        return { parentContinuationId: rootId, allTurnCalls: trailingToolCalls(history) };
+      };
       // `/btw` leaves the same compact worker-log record as a worker tool call, so a
       // replayed session can show the side question too. Exactly one, however it ends.
       const recorder = createWorkerRecorder({
@@ -958,22 +1020,18 @@ export function apply(ctx, config) {
           // Fresh session, in-flight first turn, or cross-profile resume without a Flare
           // continuation: mint a temporary continuation from the trunk system prompt plus
           // any existing derived messages, and pin it until the worker finishes.
-          const history = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
-          allTurnCalls = trailingToolCalls(history);
-          const rootId = await flareService.adapter.createRootContinuation({
-            sessionId: session.id,
-            systemText: trunkSystemPrompt(session),
-            messages: history,
-            signal: runSignal,
-            reasoningEffort: model?.reasoningEffort,
-          });
-          if (typeof rootId !== 'string' || rootId.length === 0) {
-            throw new Error('flare /btw could not mint a root continuation for this fresh session');
-          }
-          rootContinuationId = rootId;
-          parentContinuationId = rootId;
-          releaseContinuation = pinContinuation(rootId);
+          const minted = await mintBtwRoot();
+          parentContinuationId = minted.parentContinuationId;
+          allTurnCalls = minted.allTurnCalls;
         }
+        // What the trunk wrote after the anchor continuation: the results answering its tool
+        // calls and any user text of a turn it has not continued yet. The fork's delta
+        // replays it so a mid-turn side question sees the latest user message (review F15).
+        // A minted root already embeds the whole history, so it carries no trailing context.
+        const btwTrailing = anchor === undefined ? [] : anchor.trailing;
+        const btwToolNames = historyToolNames(
+          typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [],
+        );
         const authorizer = createWorkerAuthorizer({
           ctx,
           agent,
@@ -993,6 +1051,11 @@ export function apply(ctx, config) {
           kind: 'btw',
           assignment: clean,
           allTurnCalls,
+          btwTrailing,
+          btwToolNames,
+          // The server may no longer hold the parent continuation (a restart, an eviction):
+          // the worker rebuilds once against a root minted from the trunk prompt and history.
+          rebuildBtwRoot: canMintRoot ? mintBtwRoot : undefined,
           parentContinuationId,
           activeCallId: callId,
           repoRoot,
