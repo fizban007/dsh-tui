@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import {
   isExternalEditorOpen,
   resolveEditor,
   splitCommandLine,
+  terminateExternalEditors,
   type EditInEditorOptions,
   type EditorResult,
   type EditorRunOptions,
@@ -439,4 +440,57 @@ describe('editInExternalEditor', () => {
     await editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: failing.run })
     expect(isExternalEditorOpen()).toBe(false)
   })
+
+  it('terminates a live editor child and reports the signal (the TUI SIGTERM/SIGHUP path)', async () => {
+    // A PID-only SIGTERM/SIGHUP (a process manager, `kill <pid>`) must not orphan the editor
+    // on the tty: the TUI's shutdown path calls terminateExternalEditors() before it deletes
+    // the draft directory, so the child is signalled first and the edit settles as killed.
+    const dir = tempDir()
+    const pidFile = join(dir, 'editor.pid')
+    const script = join(dir, 'editor.sh')
+    // `exec sleep` keeps the pid the script wrote: the child node spawned IS the sleeper.
+    writeFileSync(script, '#!/bin/sh\necho $$ > "$PID_FILE"\nexec sleep 60\n')
+    chmodSync(script, 0o755)
+    const pending = editInExternalEditor('draft', {
+      cwd: dir,
+      env: { ...process.env, EDITOR: script, PID_FILE: pidFile },
+    })
+    const pid = await waitForPid(pidFile)
+    // The editor process is genuinely alive while it "owns the terminal".
+    expect(() => process.kill(pid, 0)).not.toThrow()
+    terminateExternalEditors()
+    const result = await pending
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('editor terminated by SIGTERM')
+    // Gone (the `close` event fires after the child is reaped), and a second call — the exit
+    // hook after a signal cleanup — never signals an unrelated process.
+    await waitForGone(pid)
+    expect(() => terminateExternalEditors()).not.toThrow()
+    expect(isExternalEditorOpen()).toBe(false)
+  })
 })
+
+/** Wait for a pid file written by a spawned editor script to hold a usable pid. */
+async function waitForPid(pidFile: string): Promise<number> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (existsSync(pidFile)) {
+      const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+      if (Number.isSafeInteger(pid) && pid > 0) return pid
+    }
+    await new Promise<void>(resolve => { setTimeout(resolve, 10) })
+  }
+  throw new Error(`editor pid file was never written: ${pidFile}`)
+}
+
+/** Wait until a pid is no longer signalable (the child exited and was reaped). */
+async function waitForGone(pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return
+    }
+    await new Promise<void>(resolve => { setTimeout(resolve, 10) })
+  }
+  throw new Error(`editor child ${pid} was not terminated`)
+}

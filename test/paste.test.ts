@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_PASTE_ID,
   PASTE_FOLD_MIN_CHARS,
   PASTE_FOLD_MIN_LINES,
+  allocatePasteId,
   countPasteLines,
   deleteBackwardWithPills,
   deleteForwardWithPills,
@@ -9,6 +11,8 @@ import {
   findPastePills,
   formatPastePill,
   highestPasteIdIn,
+  isPasteId,
+  nextPasteIdAfter,
   pruneUnusedPills,
   reconcilePastePills,
   segmentTextWithPills,
@@ -432,5 +436,74 @@ describe('highestPasteIdIn', () => {
     // Singular `line` and a token embedded in running text both count: it is the literal
     // shape history can carry, not a store lookup.
     expect(highestPasteIdIn('x[Pasted #4 · 1 line]y')).toBe(4)
+  })
+
+  it('ignores ids the allocator can never issue (M5: past MAX_SAFE_INTEGER or the 1e9 cap)', () => {
+    // `[Pasted #9007199254740993 · 7 lines]` parses to 9007199254740992, where `+ 1` rounds
+    // back to the same value: parking the allocator there used to freeze it, so every later
+    // paste was handed the same id and overwrote the previous one. Such an id is not a pill.
+    expect(highestPasteIdIn('[Pasted #9007199254740993 · 7 lines]')).toBe(0)
+    expect(highestPasteIdIn('[Pasted #9007199254740992 · 7 lines]')).toBe(0)
+    expect(highestPasteIdIn(`[Pasted #${MAX_PASTE_ID + 1} · 7 lines]`)).toBe(0)
+    expect(highestPasteIdIn(`[Pasted #1${'0'.repeat(400)} · 7 lines]`)).toBe(0)
+    // The bounds themselves are real ids: MAX_PASTE_ID still counts, and a valid token beside
+    // an absurd one is still seen.
+    expect(highestPasteIdIn(`[Pasted #${MAX_PASTE_ID} · 7 lines]`)).toBe(MAX_PASTE_ID)
+    expect(highestPasteIdIn('[Pasted #9007199254740993 · 7 lines] then [Pasted #5 · 9 lines]')).toBe(5)
+  })
+})
+
+describe('paste-id allocation is bounded and safe (M5)', () => {
+  it('accepts only safe positive ids up to the 1e9 cap and wraps cleanly', () => {
+    expect(isPasteId(1)).toBe(true)
+    expect(isPasteId(MAX_PASTE_ID)).toBe(true)
+    expect(isPasteId(0)).toBe(false)
+    expect(isPasteId(-1)).toBe(false)
+    expect(isPasteId(1.5)).toBe(false)
+    expect(isPasteId(Number.NaN)).toBe(false)
+    expect(isPasteId(Number.POSITIVE_INFINITY)).toBe(false)
+    expect(isPasteId(MAX_PASTE_ID + 1)).toBe(false)
+    expect(isPasteId(9_007_199_254_740_993)).toBe(false)
+    // Incrementing always yields a safe id, wrapping to 1 at the cap rather than leaving it.
+    expect(nextPasteIdAfter(1)).toBe(2)
+    expect(nextPasteIdAfter(MAX_PASTE_ID - 1)).toBe(MAX_PASTE_ID)
+    expect(nextPasteIdAfter(MAX_PASTE_ID)).toBe(1)
+    expect(nextPasteIdAfter(9_007_199_254_740_993)).toBe(1)
+  })
+
+  it('allocates the first free id from a starting hint, skipping taken ones', () => {
+    expect(allocatePasteId(1, () => false)).toEqual({ id: 1, next: 2 })
+    // An out-of-range hint is pulled back to 1 instead of being handed out verbatim.
+    expect(allocatePasteId(9_007_199_254_740_993, () => false)).toEqual({ id: 1, next: 2 })
+    expect(allocatePasteId(0, () => false)).toEqual({ id: 1, next: 2 })
+    const taken = new Set([1, 2, 3])
+    expect(allocatePasteId(1, id => taken.has(id))).toEqual({ id: 4, next: 5 })
+    // Wrapping at the cap keeps going from 1.
+    expect(allocatePasteId(MAX_PASTE_ID, id => id === MAX_PASTE_ID)).toEqual({ id: 1, next: 2 })
+  })
+
+  it('gives up after a hard iteration bound instead of spinning forever', () => {
+    // Every candidate is taken: the search must stop (fast) and report that it found nothing,
+    // never loop without end and never return a taken id.
+    const started = performance.now()
+    expect(allocatePasteId(1, () => true)).toBeUndefined()
+    expect(performance.now() - started).toBeLessThan(1_000)
+  })
+
+  it('never overwrites an existing paste when no id is free', () => {
+    // A store holding ids 1..10001 leaves no free candidate inside the bounded window: the
+    // genuine pill is left where it is (id 1, its stored text intact) instead of the re-key
+    // clobbering id 10001's paste or minting an id the draft already shows literally.
+    const store = new Map<number, string>()
+    for (let id = 1; id <= 10_001; id += 1) store.set(id, `stored ${id}`)
+    const pill1 = formatPastePill(1, 1)
+    const before = pill1
+    const after = `${pill1} ${pill1}`
+    const reconciled = reconcilePastePills(before, after, store, () => 1)
+    expect(reconciled.rekeys).toEqual([])
+    expect(reconciled.value).toBe(after)
+    expect(store.get(1)).toBe('stored 1')
+    expect(store.get(10_001)).toBe('stored 10001')
+    expect(store.size).toBe(10_001)
   })
 })

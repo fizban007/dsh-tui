@@ -42,11 +42,19 @@ function flareApprovalTitle(toolName: string): string | undefined {
  * Split a Flare approval's reason into the safety verdict (the modal's subtitle) and a
  * prominent preview of the action itself.
  *
- * `plugins/flare/src/safety.js` sends `${verdict} · ${describeAction(action)}`, where the
- * action reads `command: <cmd> (cwd <dir>)` for a shell command or `<op>: <path>` for a
- * file operation. The separator is searched for at a point where what follows looks like
- * one of those, so a ` · ` inside the command itself never splits in the wrong place.
+ * `plugins/flare/src/safety.js` sends `${verdict} · ${describeActionDetail(action)}`, where
+ * the action reads `command: <raw cmd> (cwd <dir>)` for a shell command or `<op>: <raw path>`
+ * for a file operation. The separator is searched for at a point where what follows looks
+ * like one of those, so a ` · ` inside the command itself never splits in the wrong place.
  * Anything that does not match leaves the reason as the subtitle alone.
+ *
+ * The action payload is passed through byte for byte: no clipping (a 200-character command
+ * still shows its `… | sh` tail in the `v` inspect view), no whitespace collapsing and no
+ * newline folding. Only the *rows* are structured — a multi-line command becomes one preview
+ * row per line, so a `#` comment on line 1 can never make line 2 look commented out, and the
+ * modal's row cap (with its `…` truncation marker) plus `v` are what handle long commands.
+ * Control characters are escaped centrally in `chrome.ts`'s `normalizeApprovalPreview`, so a
+ * raw `\r` here renders as `␍` and raises the warning row.
  */
 function flareApprovalPreview(
   toolName: string,
@@ -56,55 +64,48 @@ function flareApprovalPreview(
   const separator = ' · '
   let at = -1
   for (let index = reason.indexOf(separator); index >= 0; index = reason.indexOf(separator, index + 1)) {
-    const action = reason.slice(index + separator.length).trim()
-    if (/^command:\s/.test(action) || /^[A-Za-z][\w-]*:\s/.test(action)) { at = index; break }
+    const following = reason.slice(index + separator.length).replace(/^[ \t]+/, '')
+    if (/^command:/.test(following) || /^[A-Za-z][\w-]*:\s/.test(following)) { at = index; break }
   }
   if (at <= 0) return {}
   // The verdict is a one-line subtitle: newlines and blank runs collapse to single spaces.
   const verdict = reason.slice(0, at).trim().replace(/\s+/g, ' ')
-  const action = reason.slice(at + separator.length).trim()
+  // Strip the separator's own padding only: the action payload keeps every byte after it.
+  const action = reason.slice(at + separator.length).replace(/^[ \t]+/, '')
   if (verdict.length === 0 || action.length === 0) return {}
   if (toolName === 'flare_shell') {
-    const shell = /^command:\s*([\s\S]*)$/.exec(action)
+    const shell = /^command: ?([\s\S]*)$/.exec(action)
     if (shell === null) return {}
-    let command = (shell[1] ?? '').trim()
+    let body = shell[1] ?? ''
     let cwd: string | undefined
-    const withCwd = /\s+\(cwd\s+([^()]+)\)$/.exec(command)
+    // A literal space separates the command from `(cwd <dir>)`: matching `\s+` would eat a
+    // trailing `\r`/`\n` of the command itself, which is exactly what must stay visible.
+    const withCwd = / +\(cwd[ \t]+([^()]+)\)$/.exec(body)
     if (withCwd !== null) {
-      command = command.slice(0, withCwd.index).trimEnd()
+      body = body.slice(0, withCwd.index)
       cwd = withCwd[1]?.trim()
     }
-    // A multi-line command collapses onto one row with its blank lines dropped: the tail
-    // (`| sh`) and the `cwd` row below it must stay in view on a narrow terminal.
-    command = compactCommandText(command)
-    if (command.length === 0) return {}
-    const preview: Span[][] = [[{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }]]
-    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${compactCommandText(cwd)}`, dim: true }])
+    // One row per line. Pure space/tab lines are dropped (the renderer would drop them and
+    // they hide the tail); a line carrying a control character is kept even if "blank".
+    const lines = body.split('\n').filter(line => !/^[ \t]*$/.test(line))
+    if (lines.length === 0) return {}
+    const preview: Span[][] = lines.map((line, index) => (
+      index === 0
+        ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
+        : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
+    ))
+    if (cwd !== undefined && cwd.length > 0) preview.push([{ text: `cwd ${cwd}`, dim: true }])
     return { subtitle: verdict, preview }
   }
-  const file = /^([A-Za-z][\w-]*):\s*([\s\S]+)$/.exec(action)
+  const file = /^([A-Za-z][\w-]*):[ \t]*([\s\S]*)$/.exec(action)
   if (file === null) return {}
   const op = file[1] ?? 'access'
-  const path = compactCommandText(file[2] ?? '')
-  if (path.length === 0) return {}
+  const path = file[2] ?? ''
+  if (path.trim().length === 0) return {}
   return {
     subtitle: verdict,
     preview: [[{ text: `${op}: `, color: 'warn', bold: true }, { text: path, color: 'code' }]],
   }
-}
-
-/**
- * Collapse a multi-line command (or path) onto one line: blank lines are dropped and the
- * remaining lines are joined with ` ; `, so a command written as `git status\n\n\n\ncurl …`
- * can never hide its real tail behind empty rows in the approval modal.
- */
-function compactCommandText(text: string): string {
-  return String(text ?? '')
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map(line => line.trim().replace(/\s+/g, ' '))
-    .filter(line => line.length > 0)
-    .join(' ; ')
 }
 
 /** One inline Markdown code span, safe against backticks inside the value. */

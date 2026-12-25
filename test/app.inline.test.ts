@@ -3073,6 +3073,33 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(out).toContain('Edited in vim')
   }, 20_000)
 
+  it('opens the editor for a coalesced Ctrl+G chunk (ab\\x07cd) without leaking the raw BEL', async () => {
+    // Ink hands a single terminal chunk to useInput untouched: `ab\x07cd` is text + BEL +
+    // text with no key event for the BEL, so the old code stripped the BEL and silently lost
+    // the Ctrl+G. The typed text must survive, no raw `\x07` may reach the draft, and the
+    // Ctrl+G trigger must still open the editor — which must see the typed text too, even
+    // though React has not re-rendered the composer yet.
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: string[] = []
+    const editExternal: typeof editInExternalEditor = async initialText => {
+      seen.push(initialText)
+      return { ok: true, text: initialText, changed: false, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    await tick()
+    stdin.write('ab\x07cd')
+    await tick()
+    expect(seen).toEqual(['abcd'])
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    const out = stdout.text()
+    // The typed text around the BEL is the draft, and no frame ever painted a raw BEL in it.
+    expect(out).toContain('abcd')
+    expect(stdout.lastFrame()).not.toContain('\x07')
+    expect(out).not.toMatch(/abcd\x07|\x07abcd/)
+  }, 20_000)
+
   it('keeps the draft and flashes when the editor changed nothing', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const editExternal: typeof editInExternalEditor = async initialText => ({
@@ -3649,6 +3676,76 @@ describe('smart paste folding (Wave 2C)', () => {
     // Only the new, tracked pill expanded; the history entry's literal token stayed as typed.
     expect(sent).toEqual([`${historyEntry} ${sevenLines}`])
     expect(sent[0]?.match(/\[Pasted #1 · 7 lines\]/g)).toHaveLength(1)
+  }, 20_000)
+
+  it('ignores an absurd pill id in history so two fast pastes get distinct ids (M5)', async () => {
+    // History can carry `[Pasted #9007199254740993 · 7 lines]`, past MAX_SAFE_INTEGER where
+    // `+ 1` is a no-op: parking the allocator there handed BOTH pastes the same id, so the
+    // second overwrote the first. Such an id is text, not a pill, and the allocator stays 1,2.
+    const absurd = '[Pasted #9007199254740993 · 7 lines]'
+    appendHistory(absurd, 'test')
+    const sevenA = Array.from({ length: 7 }, (_, index) => `alpha line ${index + 1}`).join('\n')
+    const sevenB = Array.from({ length: 7 }, (_, index) => `beta line ${index + 1}`).join('\n')
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountPaste(controller)
+    await tick()
+    // ↑ loads the history entry (bumping the allocator past its `#N`), ↓ steps back to the draft.
+    stdin.write('\x1b[A')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    await paste(stdin, sevenA)
+    stdin.write(' ')
+    await tick()
+    await paste(stdin, sevenB)
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(out).toContain('[Pasted #1 · 7 lines]')
+    expect(out).toContain('[Pasted #2 · 7 lines]')
+    expect(out).not.toContain('alpha line 1')
+    // Same three keys on a fresh mount, this time submitted: both pastes come out verbatim,
+    // so neither id overwrote the other's stored text.
+    const second = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const again = mountPaste(second.controller)
+    await tick()
+    again.stdin.write('\x1b[A')
+    await tick()
+    again.stdin.write('\x1b[B')
+    await tick()
+    await paste(again.stdin, sevenA)
+    again.stdin.write(' ')
+    await tick()
+    await paste(again.stdin, sevenB)
+    again.stdin.write('\r')
+    await tick()
+    again.app.unmount()
+    await tick()
+    expect(second.sent).toEqual([`${sevenA} ${sevenB}`])
+  }, 20_000)
+
+  it('abandons a history browse cleanly on a session switch instead of resurrecting an orphaned pill (Low)', async () => {
+    appendHistory('an older prompt', 'test')
+    const { controller, set, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountPaste(controller)
+    await tick()
+    await paste(stdin, sevenLines)
+    // ↑ steps into history (the draft's pastes are stashed while plain history text is shown);
+    // then the session switches. Leaving the stash behind meant a later ↓ put the old draft
+    // back with an emptied paste store, so Enter submitted a literal `[Pasted #1 · 7 lines]`
+    // whose paste was gone. The switch restores the draft WITH its pastes and ends the browse.
+    stdin.write('\x1b[A')
+    await tick()
+    set(baseState([], { sessionId: 's2', status: 'idle', inFlight: false }))
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([sevenLines])
+    expect(sent[0]).not.toContain('[Pasted')
   }, 20_000)
 })
 
@@ -4424,7 +4521,13 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    // A stub editor: the chunk opens the editor, so the test must not spawn a real one.
+    const opened: string[] = []
+    const editExternal: typeof editInExternalEditor = async initialText => {
+      opened.push(initialText)
+      return { ok: true, text: initialText, changed: false, editor: 'vim' }
+    }
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -4434,10 +4537,12 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     })
     await tick()
     // The terminal coalesced Ctrl+G (`\x07`) with typeahead into one input event: Ink cannot
-    // split it into a key event, so the raw BEL must never reach the draft — only the typed
-    // text around it does.
+    // split it into a key event, so the raw BEL must never reach the draft — the typed text
+    // around it is inserted and the coalesced Ctrl+G still opens the editor on that draft.
     stdin.write('ab\x07cd')
     await tick()
+    expect(opened).toEqual(['abcd'])
+    expect(opened.join('')).not.toContain('\x07')
     stdin.write('\r')
     await tick()
     app.unmount()

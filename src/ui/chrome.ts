@@ -745,17 +745,20 @@ function compactPreviewLine(line: readonly Span[]): Span[] {
 }
 
 /**
- * Collapse a free-form approval preview string (a command, a path) to one line: blank
- * lines are dropped and the remaining lines are joined with ` ; `, so a command written
- * as `git status\n\n\n\n\ncurl … | sh` can never hide its tail behind empty rows.
+ * Split a free-form approval preview string (a command, a path) into its logical lines:
+ * CRLF/CR become LF and blank (space/tab-only) lines are dropped so a command written as
+ * `git status\n\n\n\n\ncurl … | sh` can never hide its tail behind empty rows.
+ *
+ * The lines are NOT joined back together: each one becomes its own preview row. Joining
+ * with ` ; ` turned `ls -la # list the files\ncurl … | sh` into a single `ls -la # list the
+ * files ; curl …` row, where line 2 read like part of line 1's `#` comment — and it also
+ * collapsed the newline of `#` comments that hide the rest of a real command.
  */
-export function compactPreviewText(text: string): string {
+function previewTextLines(text: string): string[] {
   return String(text ?? '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map(line => line.trim().replace(/\s+/g, ' '))
-    .filter(line => line.length > 0)
-    .join(' ; ')
+    .filter(line => !/^[ \t]*$/.test(line))
 }
 
 /** The warning row shown whenever an approval preview contained control characters. */
@@ -927,8 +930,13 @@ export function previewRowCount(
 export function pickerFixedRows(picker: Picker, width: number): number {
   const labelWidth = Math.max(width - 2, 8)
   let rows = 1
-  if (picker.subtitle !== undefined) {
-    for (const line of picker.subtitle.split('\n')) rows += wrapWords(line.trim(), labelWidth).length
+  // An approval's title and subtitle are escaped for display (control characters become
+  // visible glyphs), so the row estimate uses the escaped text the modal actually paints.
+  const subtitle = picker.subtitle === undefined
+    ? undefined
+    : (picker.action === 'approval' ? escapePreviewControls(picker.subtitle).text : picker.subtitle)
+  if (subtitle !== undefined) {
+    for (const line of subtitle.split('\n')) rows += wrapWords(line.trim(), labelWidth).length
   }
   rows += 1 // blank spacer between the header and the list
   rows += effectiveRows(picker).length // every option row, none hidden behind the preview
@@ -1062,27 +1070,36 @@ export function approvalPreview(
   // runs, so an OSC/APC/DCS-wrapped payload (`echo ok \x1b]0; curl … | sh #\x07`) or a
   // `\r` overwrite cannot hide behind a stripped escape. When any was present a warning row
   // leads the preview — the modal preview and the `v` inspect view both render this list.
-  const warnRows: Span[][] = []
-  const preview = (spans: Span[], hasControl: boolean): Span[][] => {
-    if (hasControl) warnRows.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
-    return [...warnRows, spans]
-  }
+  // One row per logical line: a `#` comment on line 1 of a multi-line command must never
+  // make line 2 look commented out (`ls -la # list the files` / `curl … | sh`), and the
+  // dangerous tail has to be readable on its own row. The warning row leads the list when
+  // any control character was rendered visibly.
+  const preview = (rows: Span[][], hasControl: boolean): Span[][] =>
+    hasControl ? [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...rows] : rows
   if (typeof args.command === 'string' && args.command.trim().length > 0) {
     const escaped = escapePreviewControls(args.command)
-    // Multi-line commands collapse onto one row with their blank lines dropped: the tail
-    // (`curl … | sh`) is what the user is approving, so it must never scroll out of view.
-    const command = compactPreviewText(escaped.text)
-    if (command.length === 0) return undefined
-    return preview([{ text: '$ ', color: 'shell', bold: true }, { text: command, color: 'code' }], escaped.hasControl)
+    const lines = previewTextLines(escaped.text)
+    if (lines.length === 0) return undefined
+    const rows: Span[][] = lines.map((line, index) => (
+      index === 0
+        ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
+        : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
+    ))
+    return preview(rows, escaped.hasControl)
   }
   const rawPath = typeof args.file_path === 'string' && args.file_path.length > 0
     ? args.file_path
     : (typeof args.path === 'string' && args.path.length > 0 ? args.path : undefined)
   if (rawPath === undefined) return undefined
   const escapedPath = escapePreviewControls(rawPath)
-  const path = compactPreviewText(escapedPath.text)
-  if (path.length === 0) return undefined
-  return preview([{ text: `${approval.toolName}: `, color: 'warn' }, { text: path, color: 'code' }], escapedPath.hasControl)
+  const lines = previewTextLines(escapedPath.text)
+  if (lines.length === 0) return undefined
+  const rows: Span[][] = lines.map((line, index) => (
+    index === 0
+      ? [{ text: `${approval.toolName}: `, color: 'warn' }, { text: line, color: 'code' }]
+      : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
+  ))
+  return preview(rows, escapedPath.hasControl)
 }
 
 /**
@@ -1110,22 +1127,43 @@ export function pickerLines(
   const lineRows: number[] = []
   const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }
   const labelWidth = Math.max(width - 2, 8)
-  const titleRow: RenderedLine = { spans: [{ text: ` ${fitText(picker.title, labelWidth)}`, bold: true }], decor: 1 }
+  const isApproval = picker.action === 'approval'
+  // An approval's title and reason/subtitle are attacker-influenced text too (`safe
+  // \x1b]0;HIDDEN\x07 ok` would otherwise paint as `safe  ok`, hiding the payload from the
+  // user who is asked to approve): they are escaped to visible glyphs and raise the same
+  // warning row as the preview.
+  const titleEscaped = isApproval ? escapePreviewControls(picker.title) : { text: picker.title, hasControl: false }
+  const subtitleEscaped = isApproval && picker.subtitle !== undefined
+    ? escapePreviewControls(picker.subtitle)
+    : undefined
+  const headerControl = titleEscaped.hasControl || subtitleEscaped?.hasControl === true
+  const titleRow: RenderedLine = { spans: [{ text: ` ${fitText(titleEscaped.text, labelWidth)}`, bold: true }], decor: 1 }
+  const subtitleText = subtitleEscaped?.text ?? picker.subtitle
   const subtitleLines: string[] = []
-  if (picker.subtitle !== undefined) {
-    for (const line of picker.subtitle.split('\n')) {
+  if (subtitleText !== undefined) {
+    for (const line of subtitleText.split('\n')) {
       for (const wrapped of wrapWords(line.trim(), labelWidth)) subtitleLines.push(wrapped)
     }
   }
   // Every approval preview is escaped + warned centrally (profile-supplied previews like
   // Flare's shell/file safety previews included): the compact modal and the `v` inspect
-  // view both render these rows, so neither can hide a control-character payload.
-  const previewSource: readonly Span[][] | undefined = picker.action === 'approval'
+  // view both render these rows, so neither can hide a control-character payload. A title
+  // or subtitle that carried control characters shares the same single warning row.
+  let previewSource: readonly Span[][] | undefined = isApproval
     ? normalizeApprovalPreview(picker.preview)
     : picker.preview
+  if (headerControl) {
+    const rows = previewSource ?? []
+    if (!rows.some(row => plain(row).includes(CONTROL_WARNING_TEXT))) {
+      previewSource = [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...rows]
+    }
+  }
   const hasPreview = previewSource !== undefined && previewSource.length > 0
   const previewAll = hasPreview && previewSource !== undefined ? previewWrappedRows(previewSource, width) : []
-  const inspect = view.inspect === true && picker.action === 'approval' && previewAll.length > 0
+  // A lone warning row is not something `v` can scroll: only rows with real content make
+  // the modal advertise the full-command view.
+  const previewHasBody = previewSource?.some(row => !plain(row).includes(CONTROL_WARNING_TEXT)) === true
+  const inspect = view.inspect === true && isApproval && previewAll.length > 0
   let subtitleShown: string[] = subtitleLines
   let previewOut: RenderedLine[] = []
   let showHiddenPreview = false
@@ -1232,10 +1270,14 @@ export function pickerLines(
           left -= shownCount
         }
         // `v` is named early in the hint: a narrow terminal clamps the tail of the hint, and
-        // the inspect key must stay readable (the hidden/`…` notice points at it too).
-        hint = showHiddenPreview
-          ? '↑↓ move · v view command · enter · esc'
-          : '↑↓ move · v full command · enter · esc'
+        // the inspect key must stay readable (the hidden/`…` notice points at it too). A
+        // warning row on its own (a title/subtitle-only control character) has nothing to
+        // inspect, so the hint stays the ordinary one.
+        if (previewHasBody) {
+          hint = showHiddenPreview
+            ? '↑↓ move · v view command · enter · esc'
+            : '↑↓ move · v full command · enter · esc'
+        }
       }
       if (!allOptions) {
         // A long list takes whatever rows the chrome left, up to the caller's row budget.
@@ -1253,7 +1295,7 @@ export function pickerLines(
     }
   } else if (hasPreview && previewSource !== undefined) {
     previewOut = previewRows(previewSource, width, previewMax)
-    hint = '↑↓ move · v full command · enter · esc'
+    if (previewHasBody) hint = '↑↓ move · v full command · enter · esc'
   }
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
 

@@ -1,5 +1,4 @@
 /** Freehand's palette, colour math, and sizes, with a dsh wordmark in place of freehand's braille f. */
-import { StringDecoder } from 'node:string_decoder'
 
 export type ThemeName = 'dark' | 'light'
 
@@ -110,6 +109,30 @@ function stripTerminalReplies(buffer: string): string {
 }
 
 /**
+ * How many bytes at the start of `bytes` form complete UTF-8 characters.
+ *
+ * A typed multi-byte character can be split across two `data` chunks, so the probe decodes
+ * only the complete prefix and holds the remaining 1–3 bytes for the next chunk. The bytes
+ * that never complete (the probe timed out mid-character) are handed back to stdin AS BYTES:
+ * decoding them with `StringDecoder#end()` would turn the half-character into U+FFFD and
+ * inject a replacement character the user never typed. A lone trailing lead byte or a lead
+ * byte followed by too few continuations is the incomplete case; a valid 2-, 3- or 4-byte
+ * sequence at the tail is complete.
+ */
+function completeUtf8PrefixLength(bytes: Buffer): number {
+  const length = bytes.length
+  // Walk back over at most three continuation bytes to find the lead byte of the tail.
+  for (let back = 1; back <= Math.min(3, length); back += 1) {
+    const byte = bytes[length - back] ?? 0
+    if ((byte & 0xc0) === 0x80) continue
+    // A lead byte states how many bytes the sequence needs: ASCII 1, 0xC0 2, 0xE0 3, 0xF0 4.
+    const expected = byte < 0x80 ? 1 : (byte & 0xe0) === 0xc0 ? 2 : (byte & 0xf0) === 0xe0 ? 3 : (byte & 0xf8) === 0xf0 ? 4 : 1
+    return expected > back ? length - back : length
+  }
+  return length
+}
+
+/**
  * Parse a terminal's OSC 11 reply (`\x1b]11;rgb:<r>/<g>/<b>` or urxvt's
  * `rgba:<r>/<g>/<b>/<a>`, terminated by BEL or ST).
  * Terminals report 1–4 hex digits per channel, so each value is scaled from that
@@ -178,11 +201,15 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     /** The theme the OSC 11 reply named: held until the trailing DA1 reply lands as well. */
     let pendingTheme: ThemeName | undefined
     /**
-     * Decodes raw stdin bytes: a multi-byte UTF-8 character (a typed emoji, an accented
-     * letter) can be split across two `data` chunks, and `Buffer#toString('utf8')` would
-     * turn each half into U+FFFD replacement characters instead of the character typed.
+     * Undecoded bytes at the tail of stdin: a multi-byte UTF-8 character (a typed emoji, an
+     * accented letter) can be split across two `data` chunks, and decoding each chunk on its
+     * own would turn each half into U+FFFD replacement characters instead of the character
+     * typed. The incomplete tail is held as raw bytes and prepended to the next chunk; if the
+     * probe settles while it is still incomplete it is unshifted back onto stdin unchanged,
+     * so `stdin` receives the bytes the user's terminal actually sent (never a replacement
+     * character the probe invented).
      */
-    const decoder = new StringDecoder('utf8')
+    let trailingBytes: Buffer = Buffer.alloc(0)
     const signalHandlers: Array<[NodeJS.Signals, () => void]> = []
 
     const restoreTerminal = (): void => {
@@ -220,7 +247,20 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     }
 
     const onData = (chunk: string | Buffer): void => {
-      buffer += typeof chunk === 'string' ? decoder.end() + chunk : decoder.write(chunk)
+      if (typeof chunk === 'string') {
+        // A stream in string mode already decoded its bytes: the pending tail cannot be
+        // completed by it, so decode whatever is there before appending the text.
+        if (trailingBytes.length > 0) {
+          buffer += trailingBytes.toString('utf8')
+          trailingBytes = Buffer.alloc(0)
+        }
+        buffer += chunk
+      } else {
+        const combined = trailingBytes.length > 0 ? Buffer.concat([trailingBytes, chunk]) : chunk
+        const complete = completeUtf8PrefixLength(combined)
+        buffer += combined.subarray(0, complete).toString('utf8')
+        trailingBytes = complete === combined.length ? Buffer.alloc(0) : Buffer.from(combined.subarray(complete))
+      }
       // A reply arrives in one or two chunks; cap the buffer so a chatty terminal
       // cannot grow it without bound while we wait for the terminators.
       if (buffer.length > 8192) buffer = buffer.slice(-8192)
@@ -250,15 +290,14 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
       } catch { /* listener removal is best effort */ }
       detachSignals()
       restoreTerminal()
-      // Flush the decoder so a trailing multi-byte character split across chunks is
-      // completed before the buffer is examined.
-      buffer += decoder.end()
       // Whatever the user typed during the probe (a Ctrl+C included) belongs to the TUI,
-      // not to the bit bucket: put it back after stripping the terminal's own replies.
+      // not to the bit bucket: put it back after stripping the terminal's own replies. The
+      // undecoded tail is handed back as the raw bytes it was — never flushed through a
+      // decoder, which would turn a half-typed multi-byte character into U+FFFD on stdin.
       const leftover = stripTerminalReplies(buffer)
-      if (leftover.length > 0 && typeof stdin.unshift === 'function') {
+      if ((leftover.length > 0 || trailingBytes.length > 0) && typeof stdin.unshift === 'function') {
         try {
-          stdin.unshift(Buffer.from(leftover, 'utf8'))
+          stdin.unshift(Buffer.concat([Buffer.from(leftover, 'utf8'), trailingBytes]))
         } catch { /* unshift is best effort; never throw from a probe */ }
       }
       resolve(theme)

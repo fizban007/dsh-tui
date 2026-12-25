@@ -7,9 +7,9 @@ import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandida
 import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
-  countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
-  formatPastePill, highestPasteIdIn, pruneUnusedPills, reconcilePastePills, segmentTextWithPills,
-  shouldFoldPaste,
+  allocatePasteId, countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
+  formatPastePill, highestPasteIdIn, isPasteId, nextPasteIdAfter, pruneUnusedPills, reconcilePastePills,
+  segmentTextWithPills, shouldFoldPaste,
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
@@ -415,10 +415,18 @@ export function App({
     pasteStore.current.clear()
     draftPills.current = undefined
   }
-  /** Move the pill allocator past every `#N` any pill-shaped token in `text` names. */
+  /**
+   * Move the pill allocator past every `#N` any pill-shaped token in `text` names.
+   *
+   * `highestPasteIdIn` only reports ids the allocator can actually issue (safe, positive, at
+   * most `MAX_PASTE_ID`), so a history entry carrying `[Pasted #9007199254740993 · 7 lines]`
+   * leaves the counter alone instead of parking it where `+ 1` is a no-op; and the counter
+   * itself never leaves the valid range, so `nextPasteIdAfter` keeps it incrementing.
+   */
   const bumpPasteIdPast = (text: string): void => {
+    if (!isPasteId(nextPasteId.current)) nextPasteId.current = 1
     const highest = highestPasteIdIn(text)
-    if (highest >= nextPasteId.current) nextPasteId.current = highest + 1
+    if (highest >= nextPasteId.current) nextPasteId.current = nextPasteIdAfter(highest)
   }
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
@@ -477,11 +485,27 @@ export function App({
     // not steal Esc/Ctrl+C from the new session: abort every shell still in flight, and say
     // so — the card it was streaming into is no longer part of the session on screen.
     if (abortRunningShells()) showFlash('Shell command cancelled (session switched)', 3)
+    // A history browse from the session being left is abandoned: the composer is
+    // showing a plain history entry whose pills were never live, and the draft typed before
+    // ↑ — with its stashed pastes — is still in `draft.current`/`draftPills.current`. Leaving
+    // that stash around let a later `↓` put the old draft back with an emptied paste store,
+    // resurrecting a literal `[Pasted #N · M lines]` token whose paste was gone. Put the
+    // draft and its pastes back now, so the composer, the store and the cursor agree again.
+    // (`historyIndex` is this render's value: the effect runs for the render that switched.)
+    let composer = inputRef.current
+    if (historyIndex !== null) {
+      const restoredPills = draftPills.current ?? new Map<number, string>()
+      pasteStore.current = restoredPills
+      composer = draft.current
+      setHistoryIndex(null)
+      setInput(composer)
+      setCursor(composer.length)
+    }
+    draft.current = ''
+    draftPills.current = undefined
     // A folded paste still sitting in the composer keeps its stored text across the switch:
     // prune only the entries no live pill token refers to instead of clearing the whole store.
-    pruneUnusedPills(inputRef.current, pasteStore.current)
-    // A stash from browsing history belonged to the session being left.
-    draftPills.current = undefined
+    pruneUnusedPills(composer, pasteStore.current)
   }, [state.sessionId])
   useEffect(() => {
     setApprovalIndex(0)
@@ -574,7 +598,7 @@ export function App({
    * bracketed paste for render modes Ink does not manage. `mouseTracking.current` is
    * deliberately left alone — `resume` needs it to turn mouse reporting back on.
    */
-  const openExternalEditor = (): void => {
+  const openExternalEditor = (draftOverride?: string): void => {
     if (editorOpen.current) return
     editorOpen.current = true
     let suspended = false
@@ -661,8 +685,10 @@ export function App({
         // `suspendTerminal` takes the terminal.
         await new Promise<void>(resolve => { setImmediate(resolve) })
         // A folded paste is handed over verbatim: the editor edits the pasted text itself,
-        // not the one-line pill that stands for it in the prompt.
-        const draft = expandPastePills(input, pasteStore.current)
+        // not the one-line pill that stands for it in the prompt. A caller that just applied
+        // an edit to the draft in this same chunk (coalesced `ab\x07cd`) passes the resulting
+        // text directly: the render's `input` would still be the pre-edit draft.
+        const draft = draftOverride ?? expandPastePills(input, pasteStore.current)
         // `suspendTerminal`'s callback is typed `void | Promise<void>`: the result is carried
         // out through a local rather than the callback's return value.
         let result: Awaited<ReturnType<typeof editExternal>> | undefined
@@ -1551,7 +1577,12 @@ export function App({
     else void controller.submit(trimmed)
   }
 
-  const edit = (transform: (value: string, position: number) => { value: string; position: number }): void => {
+  /**
+   * Apply one composer edit (typing, paste, delete) and return the draft that results, so a
+   * caller that must hand the very same text on — Ctrl+G combined with typeahead in one
+   * chunk opens the editor on the text it just inserted — never reads a stale render value.
+   */
+  const edit = (transform: (value: string, position: number) => { value: string; position: number }): string => {
     clearHint()
     const result = transform(input, cursor)
     // Typing (or pasting) the exact text of an issued pill token is literal text, not a
@@ -1559,7 +1590,13 @@ export function App({
     // ordinary characters (never expanded, never deleted atomically). The pre-edit cursor
     // anchors the mapping, so pasting a literal token in front of the real pill (even
     // directly at offset 0 with no separator) still re-keys the real pill, not the copy.
-    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => nextPasteId.current++, cursor)
+    // The allocator never leaves the valid id range, so a re-keyed pill always gets a safe,
+    // incrementing id even after an absurd `#N` in a history-derived draft.
+    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => {
+      const id = isPasteId(nextPasteId.current) ? nextPasteId.current : 1
+      nextPasteId.current = nextPasteIdAfter(id)
+      return id
+    }, cursor)
     let position = result.position
     for (const rekey of reconciled.rekeys) {
       const growth = (rekey.end - rekey.start) - (rekey.oldEnd - rekey.oldStart)
@@ -1578,6 +1615,7 @@ export function App({
     setHistoryIndex(null)
     // Typing between two Esc presses means the second one is not a double-Esc rewind.
     lastEsc.current = undefined
+    return reconciled.value
   }
 
   /**
@@ -1588,12 +1626,23 @@ export function App({
   const insertPastedText = (pasted: string): void => {
     if (shouldFoldPaste(pasted)) {
       const lines = countPasteLines(pasted)
-      // Never hand out an id whose token the draft already contains as typed text: the pill
-      // would be born indistinguishable from the literal copy sitting beside it.
-      let id = nextPasteId.current++
-      while (input.includes(formatPastePill(id, lines))) id = nextPasteId.current++
-      pasteStore.current.set(id, pasted)
-      edit((value, position) => insertText(value, position, formatPastePill(id, lines)))
+      // Never hand out an id whose token the draft already contains as typed text (the pill
+      // would be born indistinguishable from the literal copy sitting beside it) nor one the
+      // store already tracks (that would overwrite a live paste). The search is bounded and
+      // every candidate is a safe, bounded id — an absurd id in a history-derived draft can
+      // therefore never spin the allocator.
+      const picked = allocatePasteId(nextPasteId.current, id =>
+        pasteStore.current.has(id) || input.includes(formatPastePill(id, lines)))
+      if (picked === undefined) {
+        // Every id in the allocation window is taken by a literal token in the draft: keep
+        // the paste inline rather than minting an indistinguishable pill or clobbering one.
+        edit((value, position) => insertText(value, position, pasted))
+        showFlash('Pasted inline (no free pill id)', 3)
+        return
+      }
+      nextPasteId.current = picked.next
+      pasteStore.current.set(picked.id, pasted)
+      edit((value, position) => insertText(value, position, formatPastePill(picked.id, lines)))
       showFlash(`Folded ${lines} pasted lines (Ctrl+G to edit)`, 3)
       return
     }
@@ -2601,12 +2650,25 @@ export function App({
       // A slow terminal answering the startup OSC 11/DA1 probe can deliver its reply after
       // the probe window closed: that is not typing, so drop it instead of the draft. The
       // grace window keeps real typing that merely looks like a reply (grep "[?1c" …).
+      const cleaned = stripLateReply(chunk)
       // `\x07` is Ctrl+G: when the terminal coalesces it into one typed chunk with
-      // typeahead (`ab\x07cd`), Ink cannot split it into a key event — the raw BEL must
-      // never land in the draft either (only the surrounding typed text does).
-      const typed = stripLateReply(chunk).replace(/\x07/g, '')
-      if (typed.length === 0) return
-      edit((value, position) => ({ value: value.slice(0, position) + typed + value.slice(position), position: position + typed.length }))
+      // typeahead (`ab\x07cd`), Ink cannot split it into a key event. Neither half may be
+      // lost — the raw BEL must never land in the draft, and the Ctrl+G trigger must not be
+      // dropped either. The surrounding text becomes ordinary typing and the editor opens
+      // on the draft that results, so `abcd` is preserved and the editor sees it.
+      if (cleaned.includes('\x07')) {
+        const typeText = cleaned.replace(/\x07/g, '')
+        const draft = typeText.length === 0
+          ? input
+          : edit((value, position) => ({
+              value: value.slice(0, position) + typeText + value.slice(position),
+              position: position + typeText.length,
+            }))
+        openExternalEditor(draft)
+        return
+      }
+      if (cleaned.length === 0) return
+      edit((value, position) => ({ value: value.slice(0, position) + cleaned + value.slice(position), position: position + cleaned.length }))
     }
   }, { isActive: true })
 

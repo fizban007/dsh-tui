@@ -12,6 +12,7 @@
  * the caller restores; and the private temp directory is always removed, even on failure.
  */
 import { spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -48,6 +49,16 @@ function swallowEditorSignal(): void {
  */
 const activeEditorDirs = new Set<string>()
 
+/**
+ * Editor child processes that are running right now (the ones {@link defaultRun} spawned).
+ *
+ * A PID-only `SIGTERM`/`SIGHUP` (a process manager, `kill <pid>`) must not leave the editor
+ * owning the terminal after this process is gone: the child inherits the tty, so an orphaned
+ * `vim` keeps the terminal in raw/alternate-screen state with nobody left to restore it. The
+ * TUI's signal path terminates these children before it removes their draft directories.
+ */
+const activeEditorChildren = new Set<ChildProcess>()
+
 /** How many external editors are running right now. */
 let openEditors = 0
 
@@ -79,6 +90,26 @@ export function cleanupExternalEditorTempDirs(): void {
       activeEditorDirs.delete(dir)
     } catch {
       /* best effort: an undeletable temp dir never blocks an exit */
+    }
+  }
+}
+
+/**
+ * Terminate every external editor child that is still running (`SIGTERM` by default).
+ *
+ * Called from the TUI's shutdown path BEFORE {@link cleanupExternalEditorTempDirs}: an
+ * editor still holding the terminal would otherwise outlive this process, keep the tty in
+ * raw/alternate-screen mode and keep editing a draft that is about to be deleted. Each child
+ * is dropped from the set as it is signalled, so a second call never re-signals a reused PID;
+ * best effort and never throws (a child that already exited is simply gone).
+ */
+export function terminateExternalEditors(signal: NodeJS.Signals = 'SIGTERM'): void {
+  for (const child of [...activeEditorChildren]) {
+    activeEditorChildren.delete(child)
+    try {
+      child.kill(signal)
+    } catch {
+      /* the child already exited: nothing left to terminate */
     }
   }
 }
@@ -240,8 +271,18 @@ function defaultRun(command: string, args: string[], opts: EditorRunOptions): Pr
         ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
         ...(opts.env === undefined ? {} : { env: opts.env }),
       })
-      child.once('error', (error) => { finish({ status: null, signal: null, error }) })
-      child.once('close', (code, signal) => { finish({ status: code, signal: signal ?? null }) })
+      // Track the live child so a terminating signal can take the editor down with us, and
+      // stop tracking it the moment it exits either way (a settled editor is not ours to
+      // signal later — its PID may be reused).
+      activeEditorChildren.add(child)
+      child.once('error', (error) => {
+        activeEditorChildren.delete(child)
+        finish({ status: null, signal: null, error })
+      })
+      child.once('close', (code, signal) => {
+        activeEditorChildren.delete(child)
+        finish({ status: code, signal: signal ?? null })
+      })
     } catch (error) {
       finish({ status: null, signal: null, error: error instanceof Error ? error : new Error(String(error)) })
     }

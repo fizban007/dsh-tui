@@ -128,13 +128,43 @@ export class SafetyScreener {
   }
 }
 
-/** One-line description of the screened action for DSH's approval reason. */
+/** The working directory a screened action runs in, when it has one. */
+function actionCwd(action) {
+  const cwd = typeof action.cwd === 'string' && action.cwd.length > 0 ? action.cwd : action.repo_root;
+  return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined;
+}
+
+/**
+ * One-line, clipped description of the screened action: the compact form for logs and denial
+ * reasons. Whitespace runs collapse to a space and a long command is cut at 180 characters,
+ * which is right for a log line but wrong for the approval modal — see
+ * {@link describeActionDetail} for the payload the preview is built from.
+ */
 function describeAction(action) {
   if (action.kind === 'shell_command') {
     const command = String(action.command ?? '').replace(/\s+/g, ' ').trim();
     const clipped = command.length > 180 ? `${command.slice(0, 179)}…` : command;
-    const cwd = typeof action.cwd === 'string' && action.cwd.length > 0 ? action.cwd : action.repo_root;
-    return `command: ${clipped}${typeof cwd === 'string' && cwd.length > 0 ? ` (cwd ${cwd})` : ''}`;
+    const cwd = actionCwd(action);
+    return `command: ${clipped}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
+  }
+  return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
+}
+
+/**
+ * Exact description of the screened action for the approval modal's preview: the raw command
+ * (or file target) verbatim — never clipped, never whitespace-collapsed, with `\r` and `\n`
+ * intact.
+ *
+ * The TUI's Flare profile splits this payload into one preview row per line and the modal
+ * renders control characters as visible glyphs plus a warning row. A clipped one-liner could
+ * therefore never show the tail of a long command (`echo … ; curl … | sh` is decided by the
+ * last 20 characters, not the first 179) nor let a raw `\r` overwrite its own visible prefix
+ * be seen for what it is. Only the verdict prefix needs to stay short: it is the subtitle.
+ */
+function describeActionDetail(action) {
+  if (action.kind === 'shell_command') {
+    const cwd = actionCwd(action);
+    return `command: ${String(action.command ?? '')}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
   }
   return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
 }
@@ -257,10 +287,10 @@ export function createWorkerAuthorizer({
     // the usual fail-closed path below still runs.
     if (turnIsOpen(ctx, agent) === false) {
       if (allowIdleTurn && !untrusted) return { ok: true };
-      return { ok: false, reason: `unsafe action denied (${verdict.reason}; no turn is open to ask for approval)` };
+      return { ok: false, reason: `unsafe action denied (${verdict.reason}; no turn is open to ask for approval) — ${describeAction(action)}` };
     }
     if (approval === undefined) {
-      return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
+      return { ok: false, reason: `unsafe action denied (${verdict.reason}) — ${describeAction(action)}` };
     }
     return withApprovalLock(sessionId, async () => {
       if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
@@ -273,13 +303,17 @@ export function createWorkerAuthorizer({
           // Aborting withdraws a pending question; without this an Esc during the
           // modal (or a `/btw` cancel) leaves the worker blocked until it is answered.
           ...(signal === undefined ? {} : { signal }),
-          reason: `${verdict.reason} · ${describeAction(action)}`,
+          // The verdict is the modal's subtitle; the payload after ` · ` is the EXACT action,
+          // split into preview rows by the TUI's Flare profile — the complete command (never
+          // clipped at 180 characters, `\r`/`\n` intact) so the `v` inspect view shows what
+          // the worker is actually asking to run and a raw `\r` is rendered visibly.
+          reason: `${verdict.reason} · ${describeActionDetail(action)}`,
         });
       } catch (error) {
-        return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval error: ${error?.message ?? String(error)})` };
+        return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval error: ${error?.message ?? String(error)}) — ${describeAction(action)}` };
       }
       if (outcome === 'allowed-once') return { ok: true };
-      return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval ${outcome})` };
+      return { ok: false, reason: `unsafe action denied (${verdict.reason}; approval ${outcome}) — ${describeAction(action)}` };
     });
   };
 }

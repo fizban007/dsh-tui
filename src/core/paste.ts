@@ -32,6 +32,52 @@ export function formatPastePill(id: number, lineCount: number): string {
   return `[Pasted #${id} · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}]`
 }
 
+/**
+ * The largest pill id this module will parse, print or allocate (`1e9`).
+ *
+ * Prompt history is arbitrary text, so it can carry a pill-shaped token whose number is
+ * absurd — `[Pasted #9007199254740993 · 7 lines]` (past `Number.MAX_SAFE_INTEGER`, where
+ * `+ 1` silently stops changing anything) or simply gigantic. Such an id is not a pill:
+ * reading it into an allocator would either spin forever (`id + 1 === id`) or, once
+ * wrapped, hand out an id another paste already owns. Bounding ids keeps every one of them
+ * a safe positive integer that increments strictly.
+ */
+export const MAX_PASTE_ID = 1_000_000_000
+
+/** How many candidate ids one allocation may skip before giving up (never an endless loop). */
+const PASTE_ID_ALLOCATION_ATTEMPTS = 10_000
+
+/** Whether `id` is a pill id this module will parse, print, store or allocate. */
+export function isPasteId(id: number): boolean {
+  return Number.isSafeInteger(id) && id > 0 && id <= MAX_PASTE_ID
+}
+
+/** The id after `id`, kept inside `[1, MAX_PASTE_ID]` so it always increments and stays safe. */
+export function nextPasteIdAfter(id: number): number {
+  return isPasteId(id) && id < MAX_PASTE_ID ? id + 1 : 1
+}
+
+/**
+ * Allocate an id starting at `from` that `isTaken` rejects, skipping taken candidates in
+ * ascending order (wrapping at {@link MAX_PASTE_ID}) for at most
+ * {@link PASTE_ID_ALLOCATION_ATTEMPTS} tries.
+ *
+ * `undefined` means every id in that window is taken — the caller must then refuse to mint
+ * a pill rather than reuse an id another paste or a literal token in the draft already
+ * names (which would overwrite a stored paste or make the two indistinguishable).
+ */
+export function allocatePasteId(
+  from: number,
+  isTaken: (id: number) => boolean,
+): { id: number; next: number } | undefined {
+  let candidate = isPasteId(from) ? Math.floor(from) : 1
+  for (let attempt = 0; attempt < PASTE_ID_ALLOCATION_ATTEMPTS; attempt += 1) {
+    if (!isTaken(candidate)) return { id: candidate, next: nextPasteIdAfter(candidate) }
+    candidate = nextPasteIdAfter(candidate)
+  }
+  return undefined
+}
+
 /** One active pill token found in a draft: its store id and its `[start, end)` offsets. */
 export interface PastePillMatch {
   id: number
@@ -60,7 +106,8 @@ export function findPastePills(value: string, store: ReadonlyMap<number, string>
   const pattern = new RegExp(PILL_SOURCE, 'g')
   for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
     const id = Number.parseInt(match[1] ?? '', 10)
-    if (!Number.isFinite(id)) continue
+    // A token naming an id outside the allocator's range can never be a tracked pill.
+    if (!isPasteId(id)) continue
     const text = store.get(id)
     if (text === undefined) continue
     // Exact issued-token match: a hand-typed token with the same id but another line count
@@ -230,13 +277,35 @@ export function reconcilePastePills(
     if (text === undefined) continue
     const lineCount = countPasteLines(text)
     // Never re-key onto an id whose token is already sitting in the draft as typed literal
-    // text (or one still tracked): the re-keyed pill would be indistinguishable from it.
-    let nextId = allocateId()
-    let nextToken = formatPastePill(nextId, lineCount)
-    for (let guard = 0; guard < 10_000 && (store.has(nextId) || value.includes(nextToken)); guard += 1) {
-      nextId = allocateId()
-      nextToken = formatPastePill(nextId, lineCount)
+    // text (or one still tracked, or this pill's own id): the re-keyed pill would be
+    // indistinguishable from it, or the store entry would be overwritten. The search is
+    // bounded and every candidate is a safe, bounded id, so a hostile allocation source can
+    // neither spin forever nor make us overwrite another paste's stored text.
+    const free = (candidate: number): boolean =>
+      candidate !== entry.id
+      && !store.has(candidate)
+      && !value.includes(formatPastePill(candidate, lineCount))
+    let nextId: number | undefined
+    let walk = 1
+    for (let attempt = 0; attempt < PASTE_ID_ALLOCATION_ATTEMPTS && nextId === undefined; attempt += 1) {
+      const raw = allocateId()
+      if (isPasteId(raw) && free(Math.floor(raw))) {
+        nextId = Math.floor(raw)
+        break
+      }
+      // The source handed out an unusable id (out of range, this pill's own, or one another
+      // paste / a literal copy in the draft already names): fall back to a bounded ascending
+      // walk, so the search always terminates and never reuses an occupied id.
+      if (free(walk)) {
+        nextId = walk
+        break
+      }
+      walk = nextPasteIdAfter(walk)
     }
+    // No free id inside the bound: leave the genuine pill where it is rather than clobbering
+    // another paste or minting a token the draft already shows literally.
+    if (nextId === undefined) continue
+    const nextToken = formatPastePill(nextId, lineCount)
     store.delete(entry.id)
     store.set(nextId, text)
     value = value.slice(0, entry.start) + nextToken + value.slice(entry.end)
@@ -268,7 +337,10 @@ export function highestPasteIdIn(text: string): number {
   const pattern = new RegExp(PILL_SOURCE, 'g')
   for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
     const id = Number.parseInt(match[1] ?? '', 10)
-    if (Number.isFinite(id) && id > highest) highest = id
+    // Only a real pill id moves the allocator: a history entry carrying an absurd number
+    // (`#9007199254740993`, where `+ 1` is a no-op) is text, not a pill, and must never
+    // wedge or wrap the allocation counter.
+    if (isPasteId(id) && id > highest) highest = id
   }
   return highest
 }

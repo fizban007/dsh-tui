@@ -188,6 +188,41 @@ describe('probeTerminalTheme', () => {
     expect(leftover).not.toContain('\uFFFD')
   })
 
+  it('hands an incomplete trailing UTF-8 sequence back as raw bytes, never U+FFFD', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    // The first two bytes of a 4-byte emoji (😀 = F0 9F 98 80) arrived just as the probe's
+    // timeout cut it off mid-character. Flushing a StringDecoder here would emit U+FFFD, and
+    // unshifting that would inject a replacement character the user never typed: the raw
+    // bytes are handed back instead, for the composer to complete.
+    stdin.emit('data', Buffer.from([0xf0, 0x9f]))
+    expect(await pending).toBeUndefined()
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.listenerCount('data')).toBe(0)
+    const raw = stdin.read()
+    expect(Buffer.isBuffer(raw)).toBe(true)
+    expect((raw as Buffer).equals(Buffer.from([0xf0, 0x9f]))).toBe(true)
+    expect((raw as Buffer).includes(Buffer.from('\uFFFD', 'utf8'))).toBe(false)
+  })
+
+  it('still decodes a complete multi-byte character split across chunks byte by byte', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    // The same emoji, this time completed before the timeout: each byte arrives in its own
+    // chunk, and the reassembled character must come back intact with no replacement marks.
+    const bytes = Buffer.from('😀\x1b]11;rgb:0000/0000/0000\x07', 'utf8')
+    stdin.emit('data', bytes.subarray(0, 1))
+    stdin.emit('data', bytes.subarray(1, 2))
+    stdin.emit('data', bytes.subarray(2, 3))
+    stdin.emit('data', bytes.subarray(3))
+    expect(await pending).toBe('dark')
+    const leftover = String(stdin.read() ?? '')
+    expect(leftover).toBe('😀')
+    expect(leftover).not.toContain('\uFFFD')
+  })
+
   it('returns the OSC 11 theme at the timeout when no DA1 reply ever arrives', async () => {
     const stdin = fakeStdin()
     const { stream: stdout } = fakeStdout()

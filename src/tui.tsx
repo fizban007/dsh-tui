@@ -8,7 +8,7 @@ import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
 import { PALETTES, envThemeOverride, probeTerminalTheme, resolveTheme } from './ui/theme.js'
 import type { ThemeName } from './ui/theme.js'
-import { cleanupExternalEditorTempDirs, isExternalEditorOpen } from './core/editor.js'
+import { cleanupExternalEditorTempDirs, isExternalEditorOpen, terminateExternalEditors } from './core/editor.js'
 import { loadPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
@@ -44,7 +44,8 @@ export type TuiSignalOutcome = 'ignored' | 'shutdown' | 'hard'
  * shutting down would kill the TUI mid-edit and take the editor with it (and the user's
  * draft), when all they meant was to cancel something inside the editor. Once the editor is
  * gone, or for `SIGTERM`/`SIGHUP`, the TUI shuts down once: the second signal exits hard,
- * and the first removes any editor draft temp dirs before tearing the screen down.
+ * and the first terminates any editor child still running and removes its draft temp dirs
+ * before tearing the screen down (a PID-only `SIGTERM` must not orphan `vim` on the tty).
  *
  * A plain function so the TUI-level signal behaviour is testable without a TTY.
  */
@@ -58,6 +59,9 @@ export function applyTuiSignal(
     actions.hardExit()
     return 'hard'
   }
+  // The editor child first, then its draft directory: a child that outlived the delete would
+  // recreate and keep writing the file we just removed, and would hold the tty in raw mode.
+  terminateExternalEditors()
   cleanupExternalEditorTempDirs()
   actions.shutdown()
   return 'shutdown'

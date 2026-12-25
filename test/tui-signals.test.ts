@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { applyTuiSignal } from '../src/tui.js'
 import { editInExternalEditor, type EditorRunResult } from '../src/core/editor.js'
@@ -86,6 +87,35 @@ describe('TUI fatal signals around the external editor (M7)', () => {
     }
   })
 
+  it('terminates a real editor child on SIGTERM/SIGHUP so it is never orphaned on the tty', async () => {
+    // A PID-only SIGTERM/SIGHUP reaches this process but not the editor it spawned: the child
+    // inherits the tty, so leaving it running would keep the terminal in raw/alternate-screen
+    // mode with no TUI left to restore it. The signal path signs the child off first.
+    for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+      const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-signal-editor-'))
+      try {
+        const pidFile = join(dir, 'editor.pid')
+        const script = join(dir, 'editor.sh')
+        // `exec sleep` keeps the pid the script wrote: the spawned child is the sleeper.
+        writeFileSync(script, '#!/bin/sh\necho $$ > "$PID_FILE"\nexec sleep 60\n')
+        chmodSync(script, 0o755)
+        const pending = editInExternalEditor('draft', {
+          cwd: dir,
+          env: { ...process.env, EDITOR: script, PID_FILE: pidFile },
+        })
+        const pid = await waitForEditorPid(pidFile)
+        const actions = { shutdown: () => {}, hardExit: () => {} }
+        expect(applyTuiSignal(signal, { exiting: false }, actions)).toBe('shutdown')
+        const result = await pending
+        expect(result.ok).toBe(false)
+        if (!result.ok) expect(result.error).toBe('editor terminated by SIGTERM')
+        await waitForEditorGone(pid)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
   it('exits hard on a second signal once shutdown is in flight', () => {
     const events: string[] = []
     const actions = {
@@ -96,3 +126,28 @@ describe('TUI fatal signals around the external editor (M7)', () => {
     expect(events).toEqual(['hard'])
   })
 })
+
+/** Wait for a pid file written by a spawned editor script to hold a usable pid. */
+async function waitForEditorPid(pidFile: string): Promise<number> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (existsSync(pidFile)) {
+      const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+      if (Number.isSafeInteger(pid) && pid > 0) return pid
+    }
+    await new Promise<void>(resolve => { setTimeout(resolve, 10) })
+  }
+  throw new Error(`editor pid file was never written: ${pidFile}`)
+}
+
+/** Wait until a pid is no longer signalable (the child exited and was reaped). */
+async function waitForEditorGone(pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return
+    }
+    await new Promise<void>(resolve => { setTimeout(resolve, 10) })
+  }
+  throw new Error(`editor child ${pid} was not terminated`)
+}
