@@ -24,7 +24,11 @@ import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js
  * beneath it; and an overlay shell command's base, deletion scopes and ancestor kinds must
  * come from a snapshot of the repository taken BEFORE the command runs, so an editor save
  * made while the command ran — or between a `rm` and the worker's recreation — is a conflict
- * rather than the base (Round-4 T09, T15).
+ * rather than the base (Round-4 T09, T15) — and that snapshot is taken for writable
+ * workspaces only, stops at the caller's abort between entries and read chunks, and hashes
+ * a gitignored binary without holding its bytes (Round-5 U23); and the repository's own
+ * `.git/index` is validated against the index the workspace opened with, so the worker's
+ * staged copy never reverts a staging the user made in the repository meanwhile (Round-5 U12).
  */
 
 /** A canonical repository directory, removed by the caller. */
@@ -860,6 +864,214 @@ test('apply keeps the files the editor saved under a re-created directory (R14)'
     assert.match(modified.reason, /the repository entry d\/old\.txt was changed after this worker removed d; kept it/);
     // The preserved entries are not claimed as changes of this apply.
     assert.deepEqual(applied.modified_paths, ['d/fresh', 'd/gone', 'd/sub/deep.txt']);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A temporary git repository whose `.gitignore` hides `*.bin`, holding `count` ignored
+ * files of `size` bytes each and one tracked file (Round-5 U23 fixture).
+ * @param {number} count
+ * @param {number} size
+ */
+async function makeIgnoredBinaryRepo(count, size) {
+  const repo = await makeRepo();
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  await writeFiles(repo, { '.gitignore': '*.bin\n', 'a.txt': 'tracked\n' });
+  const payload = Buffer.alloc(size, 0x41);
+  for (let index = 0; index < count; index += 1) {
+    await fs.writeFile(path.join(repo, `blob-${index}.bin`), payload);
+  }
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.gitignore', 'a.txt'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: repo });
+  return repo;
+}
+
+test('a read-only shell snapshots nothing and records no base (U23)', async () => {
+  const repo = await makeIgnoredBinaryRepo(8, 2 * 1024 * 1024);
+  const originalReadFile = fs.readFile;
+  /** Every repository file the process read while the shell ran. */
+  const reads = [];
+  fs.readFile = async function countedReadFile(target, ...rest) {
+    if (String(target).startsWith(repo)) reads.push(String(target));
+    return await originalReadFile.call(this, target, ...rest);
+  };
+  try {
+    const workspace = makeWorkspace(repo, { readOnly: true });
+    const ran = await workspace.shell('mkdir f && echo A > f/child', '.', 30);
+    assert.equal(ran.isError, false, ran.content);
+    // A read-only worker (scout, audit, /btw) never applies back, so the pre-command base it
+    // would record is never consulted: not one file of the checkout was hashed, ignored
+    // binaries included (Round-5 U23).
+    assert.deepEqual(reads, [], 'the read-only shell read no repository file at all');
+    assert.equal(workspace.baseSnapshots.size, 0);
+    assert.equal(workspace.ancestorSnapshots.size, 0);
+    assert.equal(workspace.deletionScopes.size, 0);
+    // The command itself still ran in the overlay.
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'f', 'child'), 'utf8'), 'A\n');
+  } finally {
+    fs.readFile = originalReadFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a writable shell stops its base snapshot at an abort (U23)', async () => {
+  const repo = await makeRepo();
+  const tracked = {};
+  for (let index = 0; index < 40; index += 1) tracked[`f${index}.txt`] = `${'x'.repeat(1024)}\n`;
+  await writeFiles(repo, tracked);
+  const controller = new AbortController();
+  const originalReadFile = fs.readFile;
+  /** Repository files the snapshot read before the walk noticed the abort. */
+  const reads = [];
+  fs.readFile = async function abortingReadFile(target, ...rest) {
+    if (String(target).startsWith(repo)) {
+      reads.push(String(target));
+      // The signal fires while the very first file is being read: the walk has to stop at
+      // the next check instead of loading the other 39 (Round-5 U23).
+      controller.abort();
+    }
+    return await originalReadFile.call(this, target, ...rest);
+  };
+  try {
+    const workspace = makeWorkspace(repo);
+    const ran = await workspace.shell('true', '.', 30, controller.signal);
+    assert.equal(ran.isError, true, ran.content);
+    assert.match(ran.content, /cancelled/);
+    assert.equal(reads.length, 1, `the walk stopped after the first file (read ${reads.length})`);
+    // The cancelled snapshot is not mistaken for a base: nothing was recorded from it.
+    assert.equal(workspace.baseSnapshots.size, 0);
+  } finally {
+    fs.readFile = originalReadFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a huge file stops loading between chunks once the shell is aborted (U23)', async () => {
+  const repo = await makeRepo();
+  await writeFiles(repo, { 'g.txt': 'unrelated\n' });
+  const huge = path.join(repo, 'huge.bin');
+  await fs.writeFile(huge, Buffer.alloc(3 * 1024 * 1024, 0x42));
+  const controller = new AbortController();
+  const originalOpen = fs.open;
+  const originalReadFile = fs.readFile;
+  let chunkReads = 0;
+  let wholeFileRead = false;
+  fs.open = async function countingOpen(target, ...rest) {
+    const handle = await originalOpen.call(this, target, ...rest);
+    if (String(target) === huge) {
+      const originalRead = handle.read.bind(handle);
+      handle.read = async (...args) => {
+        chunkReads += 1;
+        if (chunkReads === 1) controller.abort();
+        return await originalRead(...args);
+      };
+    }
+    return handle;
+  };
+  fs.readFile = async function watchingReadFile(target, ...rest) {
+    if (String(target) === huge) wholeFileRead = true;
+    return await originalReadFile.call(this, target, ...rest);
+  };
+  try {
+    const workspace = makeWorkspace(repo);
+    const ran = await workspace.shell('true', '.', 30, controller.signal);
+    assert.equal(ran.isError, true, ran.content);
+    assert.match(ran.content, /cancelled/);
+    // A file larger than one chunk is streamed, so the abort lands between chunks instead of
+    // after the whole 3 MiB had been read into memory (Round-5 U23).
+    assert.equal(wholeFileRead, false, 'the huge file never took the whole-file read path');
+    assert.equal(chunkReads, 1, `the huge file stopped after its first chunk (read ${chunkReads})`);
+  } finally {
+    fs.open = originalOpen;
+    fs.readFile = originalReadFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A git repository with one commit holding `a` and `b`, for the staging tests (U12).
+ * @param {string} repo
+ */
+async function initTwoFileRepo(repo) {
+  const git = (args, env = {}) => execFileSync('git', args, { cwd: repo, env: { ...process.env, ...env } });
+  git(['init', '-q']);
+  await writeFiles(repo, { a: 'old a\n', b: 'old b\n' });
+  git(['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', 'a', 'b']);
+  git(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+}
+
+/**
+ * Stage `a`'s overlay content into the workspace's own copy of the git index, the way a
+ * worker's `git add a` inside its overlay leaves it in the upper layer.
+ * @param {string} repo
+ * @param {any} workspace
+ */
+async function stageWorkerIndex(repo, workspace) {
+  const workerIndex = path.join(workspace.upper, '.git', 'index');
+  await fs.mkdir(path.dirname(workerIndex), { recursive: true });
+  await fs.copyFile(path.join(repo, '.git', 'index'), workerIndex);
+  execFileSync('git', ['--git-dir', path.join(repo, '.git'), '--work-tree', workspace.upper, 'add', 'a'], {
+    cwd: repo,
+    env: { ...process.env, GIT_INDEX_FILE: workerIndex },
+  });
+  return workerIndex;
+}
+
+test('single apply keeps a git index the editor staged in while the worker ran (U12)', async () => {
+  const repo = await makeRepo();
+  const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  try {
+    await initTwoFileRepo(repo);
+    const workspace = makeWorkspace(repo);
+    await workspace.write('a', 'worker a\n');
+    const workerIndex = await stageWorkerIndex(repo, workspace);
+
+    // The editor stages `b` in the live repository while the worker is still running, then
+    // keeps editing `b` in the worktree (unstaged). The worker's overlay holds its own
+    // `.git/index` with `a` staged.
+    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
+    git(['add', 'b']);
+    await fs.writeFile(path.join(repo, 'b'), 'later draft\n');
+
+    const applied = await workspace.applyToRepo();
+
+    // The repository's own staging survived: `git show :b` is the editor's staged blob, not
+    // the `old b` blob the applied worker index used to revert it to (Round-5 U12).
+    assert.equal(git(['show', ':b']), 'staged only\n');
+    assert.equal(git(['show', ':a']), 'old a\n', 'the worker index was not copied over the live index');
+    assert.ok(applied.modified_paths.includes('a'), 'the worker content edit still landed');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'worker a\n');
+
+    // The staging conflict is reported, and the worker's own index is preserved beside the
+    // live one so the staging it held is not lost either.
+    const staging = applied.conflicts.find(conflict => conflict.rel === '.git/index');
+    assert.ok(staging !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(staging.kind, 'structural');
+    assert.match(staging.reason, /staging conflict .*git index changed while this worker ran; kept the repository's index/);
+    assert.deepEqual(staging.candidates, ['.git/index.conflict']);
+    assert.deepEqual(await fs.readFile(path.join(repo, '.git', 'index.conflict')), await fs.readFile(workerIndex));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('single apply still lands a worker staged index when the repository index did not change (U12)', async () => {
+  const repo = await makeRepo();
+  const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  try {
+    await initTwoFileRepo(repo);
+    const workspace = makeWorkspace(repo);
+    await workspace.write('a', 'worker a\n');
+    await stageWorkerIndex(repo, workspace);
+
+    // Nothing staged in the live repository since the workspace opened: the worker's own
+    // staging is the only index change and lands, exactly as before.
+    const applied = await workspace.applyToRepo();
+    assert.equal(git(['show', ':a']), 'worker a\n');
+    assert.equal(applied.conflicts.some(conflict => conflict.rel === '.git/index'), false);
+    assert.equal(await exists(path.join(repo, '.git', 'index.conflict')), false);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

@@ -477,6 +477,34 @@ export function stripCodeFence(raw) {
   return candidate.trim();
 }
 
+/** The `Compacted session context:` wrapper the handoff formatter prints, in any case. */
+const HANDOFF_WRAPPER_LABEL = /^Compacted\s+session\s+context:\s*/i;
+
+/**
+ * A compaction answer with its wrapper layers removed: a Markdown fence in any language tag
+ * and any case (```` ```JSON ````, ```` ```json ````, ```` ``` ````) and the
+ * `Compacted session context:` label line, stripped until nothing is left to strip
+ * (Round-4 T08, Round-5 U24).
+ *
+ * The answer is classified, validated and formatted after this, so a valid handoff that
+ * arrived behind the formatter's own label formats as a structured handoff — not as a
+ * duplicated header around raw JSON — and a blank one is still recognised as an attempt at
+ * the handoff rather than read as prose.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function unwrapCompactionAnswer(raw) {
+  let candidate = String(raw ?? '').trim();
+  for (let pass = 0; pass < 4; pass += 1) {
+    const before = candidate;
+    candidate = stripCodeFence(candidate).trim();
+    candidate = candidate.replace(HANDOFF_WRAPPER_LABEL, '').trim();
+    if (candidate === before) break;
+  }
+  return candidate;
+}
+
 /** The exact top-level keys {@link buildCompactionSchema} declares (`additionalProperties: false`). */
 const HANDOFF_KEYS = new Set(['goal', 'completed_edits', 'open_issues', 'touched_files']);
 
@@ -508,7 +536,9 @@ const TOUCHED_FILE_KEYS = new Set(['path', 'note']);
  * @returns {{ goal: string, completed_edits: string[], open_issues: string[], touched_files: Array<{ path: string, note: string }> } | undefined}
  */
 export function parseCompactionPayload(raw, allowedPaths = undefined) {
-  const candidate = stripCodeFence(raw);
+  // The same normalisation the answer is classified under: a payload behind a fence or the
+  // formatter's own label is still that payload (Round-5 U24).
+  const candidate = unwrapCompactionAnswer(raw);
   let parsed;
   try {
     parsed = JSON.parse(candidate);
@@ -548,8 +578,11 @@ export function parseCompactionPayload(raw, allowedPaths = undefined) {
 
 /** Parse the schema-constrained compaction answer and format flare-code's handoff prompt. */
 export function formatCompactionHandoff(raw, touchedFiles = new Set()) {
-  const trimmed = String(raw ?? '').trim();
-  const parsed = parseCompactionPayload(raw, touchedFiles);
+  // Validate and format the SAME normalised answer (Round-5 U24): a valid handoff that came
+  // behind the formatter's own label used to re-parse as `undefined` here and be printed as
+  // a second `Compacted session context:` header around raw JSON.
+  const trimmed = unwrapCompactionAnswer(raw);
+  const parsed = parseCompactionPayload(trimmed, touchedFiles);
   if (parsed === undefined) return `Compacted session context:\n${trimmed}`;
   let out = 'Compacted session context:\n';
   out += `Goal: ${parsed.goal.trim()}\n`;

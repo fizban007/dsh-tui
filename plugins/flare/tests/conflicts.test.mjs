@@ -1697,3 +1697,281 @@ test('a long or occupied candidate name still preserves the bytes in both apply 
     },
   );
 });
+
+test('a staged edit never rewrites a hardlinked backup through the shared inode (U14)', async () => {
+  // The editor saved `f` (`old`), backed it up as a hard link and put that link back at `f`:
+  // `backup` and `f` now share one inode. Writing the edit in place rewrote the backup too,
+  // even though no change ever named it.
+  await onBothApplyPaths(
+    'flare-u14-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const edited = await workspace.edit('f', 'old', 'worker');
+      assert.equal(edited.isError, false, edited.content);
+      await fs.writeFile(path.join(repo, 'backup'), 'old\n');
+      await fs.rm(path.join(repo, 'f'));
+      await fs.link(path.join(repo, 'backup'), path.join(repo, 'f'));
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).nlink, 2);
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n', mode);
+      // The unreported backup kept its bytes: the write landed on a fresh inode.
+      assert.equal(await fs.readFile(path.join(repo, 'backup'), 'utf8'), 'old\n', mode);
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).nlink, 1, mode);
+      assert.equal(applied.modified_paths.includes('f'), true, mode);
+      assert.equal(applied.conflicts.some(conflict => conflict.rel === 'f'), false, mode);
+    },
+  );
+});
+
+test('non-UTF-8 live bytes stay untouched and are never given text markers (U16)', async () => {
+  // The editor saved bytes that are not valid UTF-8 (`[210, 255, 245]`). Decoding them for
+  // a text merge replaces them with U+FFFD; the apply keeps the bytes as they are and
+  // preserves the worker's edit as a candidate instead.
+  await onBothApplyPaths(
+    'flare-u16-utf8-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const edited = await workspace.edit('f', 'old', 'worker');
+      assert.equal(edited.isError, false, edited.content);
+      await fs.writeFile(path.join(repo, 'f'), Buffer.from([210, 255, 245]));
+    },
+    async (repo, applied, mode) => {
+      const stayed = await fs.readFile(path.join(repo, 'f'));
+      assert.deepEqual([...stayed], [210, 255, 245], mode);
+      assert.equal(stayed.includes(Buffer.from('<<<<<<<', 'ascii')), false, mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'binary', mode);
+      assert.equal(conflict.candidates.includes('f.theirs'), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.theirs'), 'utf8'), 'worker\n', mode);
+    },
+  );
+});
+
+test('without a git merge tool the live text file is kept and the incoming bytes preserved (U16)', async () => {
+  const originalPath = process.env.PATH;
+  const emptyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-u16-empty-path-'));
+  try {
+    await onBothApplyPaths(
+      'flare-u16-nogit-',
+      async (repo, workspace) => {
+        await fs.writeFile(path.join(repo, 'f'), 'old\n');
+        const edited = await workspace.edit('f', 'old', 'worker');
+        assert.equal(edited.isError, false, edited.content);
+        await fs.writeFile(path.join(repo, 'f'), 'user\n');
+        // Nothing executable on PATH: `git merge-file` cannot be spawned at all.
+        process.env.PATH = emptyDir;
+      },
+      async (repo, applied, mode) => {
+        process.env.PATH = originalPath;
+        // The live file keeps the editor's bytes: no UTF-8 round trip, no markers written.
+        assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', mode);
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'text', mode);
+        assert.match(conflict.reason, /merge tool unavailable — kept the repository's file and preserved this change as f\.conflict/, mode);
+        assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n', mode);
+        assert.equal(applied.modified_paths.includes('f'), false, mode);
+        assert.equal(applied.modified_paths.includes('f.conflict'), true, mode);
+      },
+    );
+  } finally {
+    process.env.PATH = originalPath;
+    await fs.rm(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test('a candidate the filesystem refuses falls back to a writable flat name (U15)', async () => {
+  // The editor deleted `f/n` and left `f` in place, but nothing may be written inside `f`
+  // (a 0555 directory answers EACCES). The conflict copy must not be thrown away: the
+  // allocation skips the refused name and writes the flat root-level candidate instead.
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo('flare-u15-');
+    const originalWriteFile = fs.writeFile;
+    try {
+      const workspace = makeWorkspace(repo);
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'n'), 'old\n');
+      const edited = await workspace.edit('f/n', 'old', 'worker');
+      assert.equal(edited.isError, false, edited.content);
+      await fs.rm(path.join(repo, 'f', 'n'));
+      const inside = path.join(repo, 'f') + path.sep;
+      fs.writeFile = async function refusingWriteFile(target, ...rest) {
+        if (String(target).startsWith(inside)) {
+          throw Object.assign(new Error(`EACCES: permission denied, open '${target}'`), { code: 'EACCES' });
+        }
+        return await originalWriteFile.call(this, target, ...rest);
+      };
+      let applied;
+      try {
+        applied = mode === 'single'
+          ? await workspace.applyToRepo()
+          : await mergeModifyWorkspaces(repo, [workspace]);
+      } finally {
+        fs.writeFile = originalWriteFile;
+      }
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/n');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.deepEqual(conflict.candidates, ['f~n.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f~n.conflict'), 'utf8'), 'worker\n', mode);
+      assert.equal(applied.modified_paths.includes('f~n.conflict'), true, mode);
+      assert.equal(applied.modified_paths.includes('f/n'), false, mode);
+    } finally {
+      fs.writeFile = originalWriteFile;
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a refused link creation or removal is a conflict, not a modification (U21)', async () => {
+  // Link creation refused inside `f` (as a 0555 directory would answer): the change is
+  // reported as a conflict and never added to `modified_paths`.
+  const originalSymlink = fs.symlink;
+  const originalRm = fs.rm;
+  try {
+    await onBothApplyPaths(
+      'flare-u21-link-',
+      async (repo, workspace) => {
+        await fs.mkdir(path.join(repo, 'f'));
+        await fs.writeFile(path.join(repo, 'target.txt'), 'target\n');
+        await fs.mkdir(path.join(workspace.upper, 'f'), { recursive: true });
+        await fs.symlink('target.txt', path.join(workspace.upper, 'f', 'link'));
+        await workspace.recordBaseSnapshot('f/link');
+        const blocked = path.join(repo, 'f', 'link');
+        fs.symlink = async function refusingSymlink(target, dest, ...rest) {
+          if (String(dest) === blocked) {
+            throw Object.assign(new Error(`EACCES: permission denied, symlink '${blocked}'`), { code: 'EACCES' });
+          }
+          return await originalSymlink.call(this, target, dest, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.symlink = originalSymlink;
+        assert.equal(await fs.lstat(path.join(repo, 'f', 'link')).then(() => true, () => false), false, mode);
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f/link');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /could not create the symlink f\/link \(EACCES/, mode);
+        assert.deepEqual(conflict.candidates, ['f/link.conflict'], mode);
+        assert.equal(await fs.readFile(path.join(repo, 'f', 'link.conflict'), 'utf8'), 'target.txt', mode);
+        assert.equal(applied.modified_paths.includes('f/link'), false, mode);
+        assert.equal(applied.modified_paths.includes('f/link.conflict'), true, mode);
+      },
+    );
+    // Removal refused: the old file is still there and the deletion is not claimed.
+    await onBothApplyPaths(
+      'flare-u21-remove-',
+      async (repo, workspace) => {
+        await fs.mkdir(path.join(repo, 'f'));
+        await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+        const shelled = await workspace.shell('rm f/old');
+        assert.equal(shelled.isError, false, shelled.content);
+        const doomed = path.join(repo, 'f', 'old');
+        fs.rm = async function refusingRm(target, ...rest) {
+          if (String(target) === doomed) {
+            throw Object.assign(new Error(`EACCES: permission denied, unlink '${doomed}'`), { code: 'EACCES' });
+          }
+          return await originalRm.call(this, target, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.rm = originalRm;
+        assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n', mode);
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f/old');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /could not remove the file f\/old \(EACCES/, mode);
+        assert.equal(applied.modified_paths.includes('f/old'), false, mode);
+      },
+    );
+  } finally {
+    fs.symlink = originalSymlink;
+    fs.rm = originalRm;
+  }
+});
+
+test('a file replaced by an empty directory is a structural change in both apply paths (U22)', async () => {
+  // `rm f && mkdir f` over a regular `f`: the single apply created the directory, while the
+  // sibling merge never saw the transition at all — the change walk only descended into the
+  // empty upper directory and emitted nothing — and left the old regular file in place.
+  await onBothApplyPaths(
+    'flare-u22-empty-dir-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      await fs.writeFile(path.join(repo, 'g.txt'), 'g\n');
+      const shelled = await workspace.shell('rm f && mkdir f');
+      assert.equal(shelled.isError, false, shelled.content);
+      const changes = await workspace.changedFiles();
+      assert.deepEqual(changes.map(change => change.rel), ['f'], JSON.stringify(changes));
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.deepEqual(await fs.readdir(path.join(repo, 'f')), [], mode);
+      assert.deepEqual(applied.conflicts, [], mode);
+      assert.deepEqual(applied.modified_paths, ['f'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'g\n', mode);
+    },
+  );
+
+  // An editor save at that path after the staging is kept and reported in both paths.
+  await onBothApplyPaths(
+    'flare-u22-editor-save-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const shelled = await workspace.shell('rm f && mkdir f');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.writeFile(path.join(repo, 'f'), 'user\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(
+        conflict.reason,
+        /the repository entry f changed after this worker staged a directory there; kept the repository's entry/,
+        mode,
+      );
+      assert.deepEqual(applied.modified_paths, [], mode);
+    },
+  );
+
+  // The sibling merge with an unrelated worker writing `g.txt` behaves the same as the
+  // single apply: the replacement lands (and the sibling's file with it) when nothing
+  // changed at `f`, and the editor's file is kept and reported when it did.
+  for (const editorSaves of [false, true]) {
+    const label = editorSaves ? 'editor saved' : 'nothing changed';
+    const repo = await makeRepo('flare-u22-sibling-');
+    try {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const shelled = makeWorkspace(repo);
+      const other = makeWorkspace(repo);
+      const ran = await shelled.shell('rm f && mkdir f', '.', 30);
+      assert.equal(ran.isError, false, `${label}: ${ran.content}`);
+      const edited = await other.write('g.txt', 'sibling edit\n');
+      assert.equal(edited.isError, false, `${label}: ${edited.content}`);
+      if (editorSaves) await fs.writeFile(path.join(repo, 'f'), 'user\n');
+
+      const merged = await mergeModifyWorkspaces(repo, [shelled, other]);
+      assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'sibling edit\n', label);
+      if (editorSaves) {
+        assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, label);
+        assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', label);
+        const conflict = merged.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, `${label}: ${JSON.stringify(merged.conflicts)}`);
+        assert.match(conflict.reason, /changed after this worker staged a directory there/, label);
+        assert.equal(merged.conflicts.length, 1, `${label}: ${JSON.stringify(merged.conflicts)}`);
+        assert.deepEqual(merged.modified_paths, ['g.txt'], label);
+      } else {
+        assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, label);
+        assert.deepEqual(merged.conflicts, [], label);
+        assert.deepEqual(merged.modified_paths, ['f', 'g.txt'], label);
+      }
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});

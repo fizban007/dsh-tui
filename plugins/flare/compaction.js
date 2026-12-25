@@ -10,11 +10,10 @@ import {
   allowedToolChoice,
   buildCompactionPrompt,
   buildCompactionSchema,
-  codeFenceLanguage,
   formatCompactionHandoff,
   parseCompactionPayload,
   strictToolsEnabled,
-  stripCodeFence,
+  unwrapCompactionAnswer,
 } from './src/catalog.js';
 import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
 
@@ -202,46 +201,84 @@ function summaryText(result) {
   return parts.join('\n');
 }
 
-/** The `Compacted session context:` wrapper the handoff formatter prints, in any case. */
-const SUMMARY_WRAPPER_LABEL = /^Compacted\s+session\s+context:\s*/i;
-
 /**
  * Strip the wrapper layers a compaction answer may carry — a Markdown fence in any language
  * tag and any case (```` ```JSON ````, ```` ```json ````, ```` ``` ````), and the
  * `Compacted session context:` label line — until nothing is left to strip (Round-4 T08).
  *
- * The answer is classified after this, so a blank structured answer wrapped in ```` ```JSON ````
- * or prefixed with the formatter's label is still recognised as an attempt at the handoff
- * rather than read as prose.
+ * The same normalisation the catalog applies to a payload it parses or formats (Round-5
+ * U24), so an answer is classified, validated and formatted as the same thing.
  */
 function unwrapSummary(text) {
-  let candidate = String(text ?? '').trim();
-  for (let pass = 0; pass < 4; pass += 1) {
-    const before = candidate;
-    candidate = stripCodeFence(candidate).trim();
-    candidate = candidate.replace(SUMMARY_WRAPPER_LABEL, '').trim();
-    if (candidate === before) break;
-  }
-  return candidate;
+  return unwrapCompactionAnswer(text);
 }
 
 /** Fence languages that claim the fenced body is JSON. */
 const JSON_FENCE_LANGUAGES = new Set(['json', 'jsonc', 'json5', 'ndjson', 'jsonl']);
 
 /**
- * Whether a compaction answer is shaped like JSON rather than prose (Round-4 T08): it opens as
- * an object or an array (a truncated `{"goal":"` included), or it arrived inside a fence whose
- * language tag names JSON. Such an answer is a structured handoff attempt, so it must parse
- * and satisfy the strict schema — never pass as a prose summary.
+ * The body of a JSON-tagged Markdown fence anywhere in `text`, or `undefined` when the text
+ * holds none (Round-5 U07).
+ *
+ * A blank handoff fenced behind an introductory sentence — `Here is the summary:` followed
+ * by a ```` ```json ```` block — was read as prose because only a fence at the very start of
+ * the answer counted; its body is the structured answer that has to satisfy the schema.
+ *
+ * @param {string} text
+ * @returns {string | undefined}
  */
-function looksLikeJson(core, raw) {
-  const trimmed = core.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
-  return JSON_FENCE_LANGUAGES.has(codeFenceLanguage(raw));
+function jsonFencedBody(text) {
+  const open = /(?:`{3,}|~{3,})[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\r?\n/.exec(text);
+  if (open === null || !JSON_FENCE_LANGUAGES.has(String(open[1] ?? '').toLowerCase())) return undefined;
+  const rest = text.slice(open.index + open[0].length);
+  const close = /(?:`{3,}|~{3,})/.exec(rest);
+  return (close === null ? rest : rest.slice(0, close.index)).trim();
 }
 
-/** The handoff labels a summary may print; a summary carrying only these says nothing. */
-const HANDOFF_LABEL_PREFIX = /^(?:Compacted\s+session\s+context:|Goal:|Completed\s+edits:|Open\s+issues:|Touched\s+files:)\s*/i;
+/**
+ * A leading JSON array literal: `[` then a JSON value start — a quoted string, a number, an
+ * object, a nested array, a keyword — or the closing `]` (Round-5 U20).
+ *
+ * A bracketed prose label (`[parser] Fixed the lexer.`) and a Markdown link (`[text](url)`)
+ * start with a bare word instead, so they stay prose rather than being rejected as a broken
+ * array.
+ */
+const JSON_ARRAY_START = /^\[\s*(?:[\]"{[]|-?[0-9]|true\b|false\b|null\b)/;
+
+/** Whether one trimmed line opens a JSON value: an object, a real array literal, or `null`. */
+function opensJsonValue(line) {
+  if (line.startsWith('{')) return true;
+  if (line === 'null') return true;
+  return JSON_ARRAY_START.test(line);
+}
+
+/**
+ * The JSON body a compaction answer carries, or `undefined` when the answer is prose
+ * (Round-4 T08, Round-5 U07/U20).
+ *
+ * A structured handoff attempt is a JSON-tagged fence anywhere in the text, or a line that
+ * opens a JSON value — a truncated `{"goal":"` included — together with everything after it.
+ * A blank payload introduced by a prose line, a bare `null` and an actual array literal are
+ * therefore all recognised and held to the strict schema, while bracket-prefixed prose and
+ * Markdown links stay prose.
+ *
+ * @param {string} text
+ * @returns {string | undefined}
+ */
+function jsonBody(text) {
+  const fenced = jsonFencedBody(text);
+  if (fenced !== undefined) return fenced;
+  const lines = text.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (line.length === 0) continue;
+    if (opensJsonValue(line)) return lines.slice(index).join('\n').trim();
+  }
+  return undefined;
+}
+
+/** The handoff labels a summary may print, with or without a colon (Round-5 U07). */
+const HANDOFF_LABEL_PREFIX = /^(?:Compacted\s+session\s+context:|(?:Goal|Completed\s+edits|Open\s+issues|Touched\s+files):?)\s*/i;
 
 /** Bold / italic / inline-code emphasis around a label (`**Goal:**`, `_Open issues:_`). */
 const EMPHASIS_WRAPPER = /^[*_`]+|[*_`]+$/g;
@@ -249,17 +286,19 @@ const EMPHASIS_WRAPPER = /^[*_`]+|[*_`]+$/g;
 /** A generic heading that names the document rather than saying anything in it. */
 const GENERIC_HEADING = /^(?:compacted\s+session\s+context|(?:session\s+|compaction\s+|conversation\s+)?summary|handoff)$/i;
 
-/** A Markdown heading marker, a bullet / numbered-list marker. */
+/** A Markdown heading marker, a bullet / numbered-list marker, and a horizontal rule. */
 const HEADING_MARKUP = /^#{1,6}\s*/;
 const BULLET_MARKUP = /^(?:[-*+](?:\s+|$)|\d+[.)](?:\s+|$))/;
+const HORIZONTAL_RULE = /^(?:-{3,}|\*{3,}|_{3,})$/;
 
 /**
- * The content lines of a summary once handoff labels, heading markup, emphasis wrappers and
- * bullet markers are stripped (Round-3 R09, Round-4 T08).
+ * The content lines of a summary once handoff labels, heading markup, emphasis wrappers,
+ * bullet markers and horizontal rules are stripped (Round-3 R09, Round-4 T08, Round-5 U07).
  *
  * A heading-only Markdown skeleton — `## Goal:` / `## Completed edits:` / `## Open issues:` /
- * `## Touched files:`, bold or plain — leaves nothing here, so it is boilerplate rather than a
- * summary, while real prose (in bullets, under headings, or bare) keeps its text.
+ * `## Touched files:`, with or without colons, bold or plain — leaves nothing here, so it is
+ * boilerplate rather than a summary, while real prose (in bullets, under headings, or bare)
+ * keeps its text.
  */
 function summaryResidue(text) {
   const lines = [];
@@ -274,6 +313,7 @@ function summaryResidue(text) {
       if (line === before) break;
     }
     if (line.length === 0) continue;
+    if (HORIZONTAL_RULE.test(line)) continue;
     if (GENERIC_HEADING.test(line)) continue;
     lines.push(line);
   }
@@ -293,11 +333,15 @@ function summaryResidue(text) {
  * answer arrived in — a Markdown fence in any case (```` ```JSON ````), the
  * `Compacted session context:` label — is stripped:
  * - no text at all, or only whitespace: nothing was summarized;
- * - JSON-shaped text (`{…}`, `[…]`, a truncated `{"goal":"`, anything in a json-tagged fence):
- *   a structured handoff attempt, usable only when `parseCompactionPayload` accepts it — an
- *   array, a fragment, an extra key or a blank goal is a schema violation;
- * - text whose content is nothing but handoff labels, generic headings and their markup — the
- *   formatter's empty shell, or a heading-only Markdown skeleton: no summary at all.
+ * - JSON-shaped text — an object or a real array literal (a truncated `{"goal":"` included), a
+ *   bare `null`, or anything in a json-tagged fence anywhere in the answer, even behind an
+ *   introductory sentence (Round-5 U07): a structured handoff attempt, usable only when
+ *   `parseCompactionPayload` accepts it — an array, a fragment, an extra key or a blank goal
+ *   is a schema violation. Bracket-prefixed prose (`[parser] Fixed the lexer.`) and Markdown
+ *   links (`[text](url)`) stay prose (Round-5 U20);
+ * - text whose content is nothing but handoff labels — with or without a colon (Round-5 U07) —
+ *   generic headings, horizontal rules and their markup: the formatter's empty shell, or a
+ *   heading-only Markdown skeleton, so no summary at all.
  *
  * Valid basic prose is kept as-is.
  *
@@ -310,8 +354,9 @@ export function basicSummaryRejectionReason(result, touchedFiles = undefined) {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return 'the summary was empty';
   const core = unwrapSummary(trimmed);
-  if (looksLikeJson(core, trimmed)) {
-    if (parseCompactionPayload(core, touchedFiles) === undefined) {
+  const json = jsonBody(trimmed);
+  if (json !== undefined) {
+    if (parseCompactionPayload(json, touchedFiles) === undefined) {
       return 'the summary is not a valid handoff payload';
     }
     return undefined;
@@ -538,7 +583,11 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       } catch { /* logging never decides a compaction */ }
       return this.basicSummary(input, agent, signal, touched);
     }
-    const handoff = formatCompactionHandoff(text, touched);
+    // The validated answer is formatted as the same normalised payload (Round-5 U24): the
+    // formatter used to re-parse the raw text, so a valid handoff behind the `Compacted
+    // session context:` label — or a fence — came back as a duplicated header around raw
+    // JSON. `rawOutput` still carries the model's own response verbatim.
+    const handoff = formatCompactionHandoff(unwrapSummary(text), touched);
     return {
       summary: [{ type: 'text', text: handoff }],
       rawOutput: [{ type: 'text', text }],

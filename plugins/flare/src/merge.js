@@ -332,15 +332,33 @@ function looksBinary(buffer) {
   return buffer.includes(0);
 }
 
-function lineEnding(text) {
-  return text.length === 0 || text.endsWith('\n') ? '' : '\n';
+/**
+ * Whether a buffer survives a UTF-8 decode/re-encode round trip unchanged.
+ *
+ * A text merge decodes all three sides; bytes that are not valid UTF-8 come back as U+FFFD,
+ * so writing the merge result would rewrite content no side ever touched (`[210, 255, 245]`
+ * becomes three replacement characters). A side that cannot be decoded is treated as binary
+ * (Round-5 U16).
+ * @param {Buffer | undefined} buffer
+ * @returns {boolean}
+ */
+function decodesAsUtf8(buffer) {
+  if (buffer === undefined) return true;
+  return Buffer.from(buffer.toString('utf8'), 'utf8').equals(buffer);
 }
 
-/** Git's two-sided conflict markers (ours / theirs) for a text file. */
-function conflictMarkers(_base, ours, theirs) {
-  const oursText = ours?.toString('utf8') ?? '';
-  const theirsText = theirs?.toString('utf8') ?? '';
-  return `<<<<<<< ours\n${oursText}${lineEnding(oursText)}=======\n${theirsText}${lineEnding(theirsText)}>>>>>>> theirs\n`;
+/**
+ * How a filesystem failure reads in a conflict reason: its errno code with the message
+ * (`EACCES: permission denied, unlink 'f'`), or the message alone when there is no code
+ * (Round-5 U21).
+ * @param {any} error
+ * @returns {string}
+ */
+function describeFsError(error) {
+  const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (code === undefined) return message;
+  return message.startsWith(`${code}:`) ? message : `${code}: ${message}`;
 }
 
 async function gitMergeFile(base, ours, theirs) {
@@ -561,14 +579,37 @@ async function createCandidateDirs(canonicalRoot, dir) {
  * so a regular-file proposal would land in the link's target — which may be another
  * repository file or, through a sibling's link, a path the change never named — while `dest`
  * kept pointing at it. A regular file replaces the link; it is never written through it.
+ *
+ * A live file with more than one hard link shares its inode with another name — a backup
+ * (`backup=old`) the change never mentions (Round-5 U14). Writing in place would rewrite
+ * every link, so the content goes to a sibling temp file with the intended mode and is
+ * atomically renamed over `dest`: only the named path takes the new bytes, and the other
+ * link keeps the bytes it had.
+ *
+ * Every removal and write is allowed to throw (Round-5 U21): the callers report the refusal
+ * as a conflict instead of claiming the change landed.
  */
 async function writeRepoFile(canonicalRoot, dest, content, mode) {
   await ensureRepoDir(canonicalRoot, path.dirname(dest));
   const existing = await lstatOrUndefined(dest);
   if (existing?.isSymbolicLink() === true) {
-    await fs.rm(dest, { force: true }).catch(() => {});
+    await fs.rm(dest, { force: true });
   } else if (existing?.isDirectory() === true) {
-    await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(dest, { recursive: true, force: true });
+  }
+  if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
+    // `rename` keeps the mode of the temp file and replaces only `dest`'s directory entry:
+    // the other names for the old inode keep their bytes (Round-5 U14).
+    const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.apply-${randomBytes(6).toString('hex')}`);
+    try {
+      await fs.writeFile(tmp, content);
+      if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
+      await fs.rename(tmp, dest);
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+    return;
   }
   await fs.writeFile(dest, content);
   if (mode !== undefined) await fs.chmod(dest, mode).catch(() => {});
@@ -955,7 +996,13 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       await fs.writeFile(dest, bytes, { flag: 'wx' });
     } catch (error) {
       const code = error?.code;
-      if (code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG') return false;
+      // A name this process may not write (a `0555` parent answering EACCES/EPERM) is not
+      // this attempt's name either: skipping it lets the allocator try the writable
+      // root-level fallback instead of throwing the only staged copy away (Round-5 U15).
+      if (code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG'
+        || code === 'EACCES' || code === 'EPERM') {
+        return false;
+      }
       throw error;
     }
     candidateBytes.set(candidateRel, bytes);
@@ -1566,6 +1613,45 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         for (const candidate of candidates) addModified(candidate, owner);
       };
       /**
+       * Run one destination mutation and, when the filesystem refuses it, report an explicit
+       * conflict instead of claiming the change landed (Round-5 U21).
+       *
+       * A `0555` parent answers `EACCES` on `unlink`, `symlink` or `writeFile`, and the change
+       * used to be listed in `modified_paths` as though the link had been created or the file
+       * removed. The path is only added to `modified_paths` after the mutation actually
+       * succeeds; on failure the incoming proposal (bytes or link target) is preserved as a
+       * candidate beside the untouched entry and the errno is named in the reason.
+       *
+       * @param {() => Promise<void>} mutate the write / link / removal to perform
+       * @param {string} action what the mutation was doing, for the reason text
+       * @returns {Promise<boolean>} whether the mutation succeeded
+       */
+      const mutateOrConflict = async (mutate, action) => {
+        try {
+          await mutate();
+          return true;
+        } catch (error) {
+          const detail = describeFsError(error);
+          const candidates = [];
+          if (theirsBytes !== undefined) {
+            const written = await allocateCandidate(`${change.rel}.conflict`, theirsBytes);
+            if (written !== undefined) candidates.push(written);
+          }
+          const subject = theirsLink !== undefined ? 'this symlink' : 'this file';
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: theirsBytes === undefined
+              ? `structural conflict — could not ${action} ${change.rel} (${detail}); kept the repository's entry`
+              : `structural conflict — could not ${action} ${change.rel} (${detail}); kept the repository's entry and ${preservedLabel(candidates, subject)}`,
+            candidates,
+            ...owned,
+          });
+          for (const candidate of candidates) addModified(candidate, owner);
+          return false;
+        }
+      };
+      /**
        * How the live directory at `change.rel` stands against the deletion scope the
        * workspace captured when its overlay removed or replaced that tree (Round-3 R14,
        * Round-4 T12): `preserved` names every entry the editor added or changed since —
@@ -1627,10 +1713,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           if (recordedKind === 'symlink' && recordedLink === live.link) {
             // The editor has not touched the link the worker started from: the worker's
             // target replaces it, removing the link itself (never its target).
-            await fs.rm(dest, { force: true }).catch(() => {});
-            await ensureRepoDir(canonicalRoot, path.dirname(dest));
-            await fs.symlink(theirsLink, dest).catch(() => {});
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(async () => {
+              await fs.rm(dest, { force: true });
+              await ensureRepoDir(canonicalRoot, path.dirname(dest));
+              await fs.symlink(theirsLink, dest);
+            }, 'replace the symlink');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           if (recordedKind === 'symlink' && recordedLink === theirsLink) {
@@ -1647,10 +1735,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // preserves this link's target beside it.
           const state = await liveDirectoryScope();
           if (mayReplaceLiveDirectory(state)) {
-            await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-            await ensureRepoDir(canonicalRoot, path.dirname(dest));
-            await fs.symlink(theirsLink, dest).catch(() => {});
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(async () => {
+              await fs.rm(dest, { recursive: true, force: true });
+              await ensureRepoDir(canonicalRoot, path.dirname(dest));
+              await fs.symlink(theirsLink, dest);
+            }, 'replace the directory with the symlink');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLiveDirectory(state, candidates => recordedKind === 'dir'
@@ -1664,10 +1754,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             && live.bytes.equals(recordedFileBytes);
           if (liveUnchanged && recordedKind === 'file') {
             // The worker replaced an unchanged file with a link: unlink, never write through.
-            await fs.rm(dest, { force: true }).catch(() => {});
-            await ensureRepoDir(canonicalRoot, path.dirname(dest));
-            await fs.symlink(theirsLink, dest).catch(() => {});
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(async () => {
+              await fs.rm(dest, { force: true });
+              await ensureRepoDir(canonicalRoot, path.dirname(dest));
+              await fs.symlink(theirsLink, dest);
+            }, 'replace the file with the symlink');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLive(candidates => `structural conflict — the repository holds a regular file at ${change.rel} that this symlink (-> ${theirsLink}) cannot replace; kept the file and ${preservedLabel(candidates, 'this symlink')}`);
@@ -1686,9 +1778,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           await keepLive(candidates => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker staged this symlink); kept it deleted and ${preservedLabel(candidates, 'this symlink')}`);
           continue;
         }
-        await ensureRepoDir(canonicalRoot, path.dirname(dest));
-        await fs.symlink(theirsLink, dest).catch(() => {});
-        addModified(change.rel, owner);
+        const landed = await mutateOrConflict(async () => {
+          await ensureRepoDir(canonicalRoot, path.dirname(dest));
+          await fs.symlink(theirsLink, dest);
+        }, 'create the symlink');
+        if (landed) addModified(change.rel, owner);
         continue;
       }
 
@@ -1709,15 +1803,15 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker removed it; kept the directory`, 'text');
             continue;
           }
-          await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-          addModified(change.rel, owner);
+          const landed = await mutateOrConflict(() => fs.rm(dest, { recursive: true, force: true }), 'remove the directory');
+          if (landed) addModified(change.rel, owner);
           continue;
         }
         if (live.kind === 'symlink') {
           if (recordedKind === undefined
             || (recordedKind === 'symlink' && recordedLink === live.link)) {
-            await fs.rm(dest, { force: true }).catch(() => {});
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(() => fs.rm(dest, { force: true }), 'remove the symlink');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that changed after this worker removed it; kept the symlink`, 'text');
@@ -1728,15 +1822,15 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             (baseBytes !== undefined && live.bytes !== undefined && live.bytes.equals(baseBytes)
               && !modeChanged(live.mode, baseMode)));
           if (recordedKind === undefined || unchanged) {
-            await fs.rm(dest, { force: true }).catch(() => {});
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(() => fs.rm(dest, { force: true }), 'remove the file');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLive(candidates => `delete-vs-edit conflict — the repository changed ${change.rel} after this worker removed it; kept the repository's file`, 'text');
           continue;
         }
-        await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        addModified(change.rel, owner);
+        const landed = await mutateOrConflict(() => fs.rm(dest, { recursive: true, force: true }), 'remove');
+        if (landed) addModified(change.rel, owner);
         continue;
       }
 
@@ -1750,9 +1844,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // keeps the directory and preserves this file beside it.
           const state = await liveDirectoryScope();
           if (mayReplaceLiveDirectory(state)) {
-            await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-            await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(async () => {
+              await fs.rm(dest, { recursive: true, force: true });
+              await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
+            }, 'replace the directory with a file');
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a file; kept the directory and ${preservedLabel(candidates, 'this file')}`);
@@ -1762,8 +1858,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           if (recordedKind === 'symlink' && recordedLink === live.link) {
             // The worker replaced an unchanged link with a regular file: `writeRepoFile`
             // unlinks the link first, so the file never lands in the link's target.
-            await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
-            addModified(change.rel, owner);
+            const landed = await mutateOrConflict(
+              () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode)),
+              'replace the symlink with a file',
+            );
+            if (landed) addModified(change.rel, owner);
             continue;
           }
           await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that this regular file cannot replace; kept the symlink and ${preservedLabel(candidates, 'this file')}`);
@@ -1785,6 +1884,48 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         }
       }
 
+      // (e) An incoming directory (Round-5 U22): a staged directory that replaces a tracked
+      // leaf — `rm f && mkdir f` over a regular file or a symlink. The change set names the
+      // directory itself even when it holds no children, so the parallel apply validates and
+      // reports the transition exactly as the single apply does: the worker's own
+      // replacement lands only while the live entry is still the one it started from, and a
+      // file or link the editor saved or changed at that path since is kept and reported.
+      if (theirsStat?.isDirectory() === true) {
+        const kindLabel = (kind) => ENTRY_KIND_LABEL[kind] ?? (kind === 'absent' ? 'absent' : kind);
+        if (live.kind === 'dir') continue;
+        if (live.kind === 'file') {
+          const unchanged = recordedKind === undefined
+            || (recordedKind === 'file' && live.bytes !== undefined && baseBytes !== undefined
+              && live.bytes.equals(baseBytes) && !modeChanged(live.mode, baseMode));
+          if (!unchanged) {
+            await keepLive(() => recordedKind === 'file'
+              ? `structural conflict — the repository entry ${change.rel} changed after this worker staged a directory there; kept the repository's entry`
+              : `structural conflict — the repository entry ${change.rel} is a regular file now but was ${kindLabel(recordedKind)} when this worker staged a directory there; kept the repository's entry`);
+            continue;
+          }
+        } else if (live.kind === 'symlink') {
+          if (!(recordedKind === 'symlink' && recordedLink === live.link)) {
+            await keepLive(() => recordedKind === 'symlink'
+              ? `structural conflict — the repository entry ${change.rel} changed after this worker staged a directory there; kept the repository's entry`
+              : `structural conflict — the repository entry ${change.rel} is a symlink now but was ${kindLabel(recordedKind)} when this worker staged a directory there; kept the repository's entry`);
+            continue;
+          }
+        } else if (live.kind === 'other') {
+          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedLabel(candidates, 'this change')}`);
+          continue;
+        }
+        // The worker's own replacement: the live leaf (unchanged since the base, or absent)
+        // becomes the staged empty directory. Children the staged directory holds are their
+        // own changes of the set and land on their own.
+        const landed = await mutateOrConflict(async () => {
+          await fs.rm(dest, { recursive: true, force: true });
+          await ensureRepoDir(canonicalRoot, path.dirname(dest));
+          await fs.mkdir(dest, { recursive: true });
+        }, 'replace the entry with a directory');
+        if (landed) addModified(change.rel, owner);
+        continue;
+      }
+
       const oursStat = live.stat;
       const ours = live.kind === 'file' ? live.bytes : undefined;
       // What the repository holds right now, permissions included: a `chmod` an earlier
@@ -1792,24 +1933,31 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const oursMode = live.kind === 'file' ? live.mode : undefined;
       if (theirs === undefined) {
         // Non-file entry with no supported merge semantics: copy it directly.
-        await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        await ensureRepoDir(canonicalRoot, path.dirname(dest));
-        if (theirsStat?.isDirectory()) await fs.cp(change.after, dest, { recursive: true });
-        addModified(change.rel, owner);
+        const landed = await mutateOrConflict(async () => {
+          await fs.rm(dest, { recursive: true, force: true });
+          await ensureRepoDir(canonicalRoot, path.dirname(dest));
+          if (theirsStat?.isDirectory()) await fs.cp(change.after, dest, { recursive: true });
+        }, 'replace with');
+        if (landed) addModified(change.rel, owner);
         continue;
       }
       if (bytesEqual(ours, baseBytes)) {
-        if (theirs === undefined) await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-        else await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode));
-        addModified(change.rel, owner);
+        const landed = await mutateOrConflict(
+          () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode)),
+          'write',
+        );
+        if (landed) addModified(change.rel, owner);
         continue;
       }
       if (bytesEqual(theirs, baseBytes)) {
         // An earlier sibling already applied the same result or this worker kept the current
         // state — but a `chmod` this worker made is a real change of its own and must land.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
-          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
-          addModified(change.rel, owner);
+          const landed = await mutateOrConflict(
+            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
+            'apply the mode to',
+          );
+          if (landed) addModified(change.rel, owner);
         }
         continue;
       }
@@ -1818,12 +1966,16 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // same way): the first already wrote them, so this is not a conflict — but the
         // mode still has to follow the incoming sibling's `chmod`.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
-          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
-          addModified(change.rel, owner);
+          const landed = await mutateOrConflict(
+            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
+            'apply the mode to',
+          );
+          if (landed) addModified(change.rel, owner);
         }
         continue;
       }
-      if (looksBinary(ours) || looksBinary(baseBytes) || looksBinary(theirs)) {
+      if (looksBinary(ours) || looksBinary(baseBytes) || looksBinary(theirs)
+        || !decodesAsUtf8(ours) || !decodesAsUtf8(baseBytes) || !decodesAsUtf8(theirs)) {
         // Never write UTF-8 markers into a binary file. Keep the sibling that is
         // already in place (ours) and preserve the original bytes and the incoming
         // candidate beside it, so nothing is destroyed.
@@ -1856,19 +2008,29 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         theirs ?? Buffer.alloc(0),
       );
       if (result === undefined) {
-        const merged = conflictMarkers(baseBytes, ours, theirs);
-        await writeRepoFile(canonicalRoot, dest, Buffer.from(merged), mergedMode(theirsStat, oursMode, baseMode));
+        // Round-5 U16: without a merge tool the live file stays byte-for-byte — never
+        // decoded through UTF-8 or stamped over with markers — and the incoming bytes are
+        // preserved as a candidate beside it.
+        const candidates = [];
+        const written = await allocateCandidate(`${change.rel}.conflict`, theirs);
+        if (written !== undefined) candidates.push(written);
         conflicts.push({
           rel: change.rel,
           kind: 'text',
-          reason: 'merge tool unavailable — conflict markers written',
-          candidates: [],
+          reason: `merge tool unavailable — kept the repository's file and ${preservedLabel(candidates, 'this change')}`,
+          candidates,
           ...owned,
         });
-      } else {
-        // The merged text keeps the mode already in the repository unless this sibling
-        // changed it from the base — a text-only edit must not clear an earlier `chmod +x`.
-        await writeRepoFile(canonicalRoot, dest, result.content, mergedMode(theirsStat, oursMode, baseMode));
+        for (const candidate of candidates) addModified(candidate, owner);
+        continue;
+      }
+      // The merged text keeps the mode already in the repository unless this sibling
+      // changed it from the base — a text-only edit must not clear an earlier `chmod +x`.
+      const mergedLanded = await mutateOrConflict(
+        () => writeRepoFile(canonicalRoot, dest, result.content, mergedMode(theirsStat, oursMode, baseMode)),
+        'write the merged text of',
+      );
+      if (mergedLanded) {
         if (result.conflicts > 0) {
           conflicts.push({
             rel: change.rel,
@@ -1878,8 +2040,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             ...owned,
           });
         }
+        addModified(change.rel, owner);
       }
-      addModified(change.rel, owner);
     }
   }
   // Every candidate a conflict reports has to be on disk when the merge returns (re-audit

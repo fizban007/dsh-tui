@@ -1416,6 +1416,63 @@ async function classifyScopedDeletion(scope, rel, absPath) {
   return { removals, dirs, preserved };
 }
 
+/** How much of one file a snapshot reads per chunk, so an abort lands between them. */
+const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+
+/**
+ * Read one file for a repository snapshot, checking `stopped` before the read and between
+ * chunks, so a huge file never keeps loading after the shell was cancelled (Round-5 U23).
+ *
+ * Files no larger than one chunk take the plain read; a larger one is streamed through a
+ * handle, which also lets `keepBytes` be false: an ignored file contributes only its digest
+ * to a deletion scope (its bytes are never used as a base, since ignored paths never enter
+ * the change set), so a 128 MiB ignored binary is hashed without ever being held in RAM.
+ *
+ * @param {string} absPath
+ * @param {number | undefined} size `lstat().size` of the entry
+ * @param {() => boolean} stopped whether the snapshot has been cancelled
+ * @param {boolean} keepBytes whether the caller needs the bytes, not just the digest
+ * @returns {Promise<{ bytes: Buffer | undefined, digest: string | undefined } | undefined>}
+ *   `undefined` when the snapshot was cancelled while reading
+ */
+async function readFileForSnapshot(absPath, size, stopped, keepBytes) {
+  if (stopped()) return undefined;
+  if (size !== undefined && size <= SNAPSHOT_CHUNK_BYTES) {
+    const bytes = await fsp.readFile(absPath).catch(() => undefined);
+    if (bytes === undefined) return { bytes: undefined, digest: undefined };
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    return { bytes: keepBytes ? bytes : undefined, digest };
+  }
+  let handle;
+  try {
+    handle = await fsp.open(absPath, 'r');
+  } catch {
+    return { bytes: undefined, digest: undefined };
+  }
+  const hash = createHash('sha256');
+  const chunks = [];
+  let total = 0;
+  try {
+    const buffer = Buffer.allocUnsafe(SNAPSHOT_CHUNK_BYTES);
+    for (;;) {
+      if (stopped()) return undefined;
+      const { bytesRead } = await handle.read(buffer, 0, SNAPSHOT_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      hash.update(chunk);
+      if (keepBytes) {
+        chunks.push(Buffer.from(chunk));
+        total += bytesRead;
+      }
+    }
+  } catch {
+    return { bytes: undefined, digest: undefined };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+  return { bytes: keepBytes ? Buffer.concat(chunks, total) : undefined, digest: hash.digest('hex') };
+}
+
 /**
  * A snapshot of the repository tree as it stood before an overlay mutation ran: every
  * non-ignored entry beneath (and including) `root` keyed by its repository-relative path,
@@ -1430,15 +1487,27 @@ async function classifyScopedDeletion(scope, rel, absPath) {
  * base the worker actually worked from.
  *
  * Always-ignored trees (`node_modules`, `.git`, …) are recorded as one coarse entry instead
- * of being read: they never take part in the change set.
+ * of being read: they never take part in the change set. The walk honours the caller's
+ * `AbortSignal` and deadline at every entry and between read chunks (Round-5 U23): once the
+ * shell is cancelled the snapshot stops and returns `undefined`, instead of hashing the rest
+ * of the repository first. Gitignored files keep their digest (a deletion scope still tells
+ * whether one changed) but not their bytes, which is what keeps a huge ignored binary out of
+ * RAM.
  *
  * @param {string} repoRoot canonical repository root
  * @param {string} root repository-relative path to snapshot (`''` for the whole repository)
- * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, ignoredTree?: boolean }>>}
+ * @param {{ signal?: AbortSignal, deadlineAt?: number }} [options] cancellation for the walk
+ * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, ignoredTree?: boolean }> | undefined>}
+ *   `undefined` when the snapshot was cancelled before it finished
  */
-async function snapshotRepositoryTree(repoRoot, root = '') {
+async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
+  const { signal, deadlineAt } = options;
+  const stopped = () => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
   const snapshot = new Map();
+  /** Files whose bytes are read in the second pass, once the ignore rules are known. */
+  const files = [];
   const walk = async (relPath, absPath) => {
+    if (stopped()) return;
     const stat = await lstatOrUndefined(absPath);
     if (stat === undefined) return;
     const kind = entryKindOf(stat);
@@ -1451,6 +1520,7 @@ async function snapshotRepositoryTree(repoRoot, root = '') {
       }
       snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
       for (const child of await fsp.readdir(absPath).catch(() => [])) {
+        if (stopped()) return;
         await walk(relPath.length > 0 ? `${relPath}/${child}` : child, path.join(absPath, child));
       }
       return;
@@ -1461,15 +1531,33 @@ async function snapshotRepositoryTree(repoRoot, root = '') {
       return;
     }
     if (kind === 'file') {
-      const bytes = await fsp.readFile(absPath).catch(() => undefined);
-      const digest = bytes === undefined ? undefined : createHash('sha256').update(bytes).digest('hex');
-      snapshot.set(relPath, { kind: 'file', mode, bytes, linkTarget: undefined, digest });
+      // Recorded by kind now, filled with its digest (and its bytes, unless gitignored) once
+      // the whole listing is known and one batched `check-ignore` has answered.
+      snapshot.set(relPath, { kind: 'file', mode, bytes: undefined, linkTarget: undefined, digest: undefined });
+      files.push({ rel: relPath, absPath, size: stat.size });
       return;
     }
     snapshot.set(relPath, { kind, mode, bytes: undefined, linkTarget: undefined, digest: '' });
   };
   await walk(root, root.length === 0 ? repoRoot : path.join(repoRoot, root));
-  return snapshot;
+  if (stopped()) return undefined;
+  // Ignored paths never enter the change set, so their bytes are never a base: hashing them
+  // without keeping the bytes keeps a repository full of ignored binaries cheap (Round-5 U23).
+  const ignored = files.length === 0
+    ? new Set()
+    : (await gitIgnoredRelPaths(repoRoot, files.map(file => file.rel))) ?? new Set();
+  for (const file of files) {
+    const read = await readFileForSnapshot(file.absPath, file.size, stopped, !ignored.has(file.rel));
+    if (read === undefined) return undefined;
+    snapshot.set(file.rel, {
+      kind: 'file',
+      mode: snapshot.get(file.rel)?.mode,
+      bytes: read.bytes,
+      linkTarget: undefined,
+      digest: read.digest,
+    });
+  }
+  return stopped() ? undefined : snapshot;
 }
 
 /**
@@ -1595,6 +1683,42 @@ function unifiedDiff(rel, before, after) {
   for (const line of oldChunk) lines.push(`-${line}`);
   for (const line of newChunk) lines.push(`+${line}`);
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The absolute path of the repository's own git index: `<root>/.git/index`, or the index of
+ * the git directory a linked worktree's `.git` file names (Round-5 U12).
+ *
+ * @param {string} repoRoot canonical repository root
+ * @returns {string}
+ */
+function resolveGitIndexPath(repoRoot) {
+  const dotGit = path.join(repoRoot, '.git');
+  try {
+    const stat = fs.lstatSync(dotGit);
+    if (stat.isFile()) {
+      const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+      if (match?.[1] !== undefined) {
+        return path.join(path.resolve(repoRoot, match[1].trim()), 'index');
+      }
+    }
+  } catch {
+    /* not a git checkout: nothing to protect */
+  }
+  return path.join(dotGit, 'index');
+}
+
+/**
+ * The bytes of a git index file, or `undefined` when it does not exist.
+ * @param {string} indexPath
+ * @returns {Buffer | undefined}
+ */
+function readGitIndexBytes(indexPath) {
+  try {
+    return fs.readFileSync(indexPath);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1751,6 +1875,20 @@ export class OverlayWorkspace {
     fs.mkdirSync(this.merged, { recursive: true });
     this.shellSeq = 0;
     this.authorizer = undefined;
+    /**
+     * The repository's own git index — the path and the bytes it held when this workspace
+     * opened (Round-5 U12).
+     *
+     * A worker that stages inside its overlay (`git add a`) writes a copy of the index into
+     * the upper layer, and the apply used to copy it over the live `.git/index` blindly: a
+     * `git add b` the user ran in the meantime was reverted, `git show :b` returning the old
+     * blob again. The index is validated state like any other destination: the live index is
+     * compared with the bytes recorded here, and one that changed independently is kept
+     * intact and reported as a staging conflict instead of being overwritten.
+     */
+    this.gitIndexPath = resolveGitIndexPath(this.repoRoot);
+    /** @type {Buffer | undefined} */
+    this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
     /**
      * The lower-layer state each path had when this workspace first copied it up
      * (`rel → { bytes, mode, kind }`), recorded before the copy-up overwrites anything — the
@@ -3058,7 +3196,17 @@ export class OverlayWorkspace {
     // repository while the command runs — a file saved above a directory the command created,
     // a same-path edit — would otherwise be sampled afterwards and mistaken for the base the
     // worker worked from. Never re-sampled after the command exits.
-    const preCommand = await snapshotRepositoryTree(this.repoRoot);
+    //
+    // A read-only workspace (`scout`, `audit`, `/btw`) never applies back to the repository,
+    // so the base it would record is never consulted: it skips the snapshot and the base
+    // recording entirely instead of hashing every file in the checkout before `true` runs
+    // (Round-5 U23). A writable one stops the walk at the caller's abort or at the command's
+    // own deadline, and a cancelled snapshot (`undefined`) falls back to the live repository
+    // as before rather than recording a half-walked tree as the base.
+    const deadlineAt = Date.now() + timeout * 1000;
+    const preCommand = this.readOnly
+      ? undefined
+      : await snapshotRepositoryTree(this.repoRoot, '', { signal, deadlineAt });
     const result = await runCommand(
       'unshare',
       ['-Ur', '-m', 'sh', '-c', wrapper, 'sh', this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText],
@@ -3070,8 +3218,8 @@ export class OverlayWorkspace {
     // Whatever the command wrote is in the upper layer now: record the entry kind of every
     // ancestor, the deletion scopes and each path's own base from the pre-command snapshot,
     // the way a file-tool write records its base before the copy-up (Round-3 R11, Round-4
-    // T09/T15).
-    await this.recordUpperAncestors(preCommand);
+    // T09/T15). A read-only workspace records nothing — it never applies (Round-5 U23).
+    if (!this.readOnly) await this.recordUpperAncestors(preCommand);
     const text = stripAnsi(result.stdout.toString('utf8'));
     let trailer;
     if (result.timedOut) trailer = `\n[timed out after ${timeout}s; exit code: 124]`;
@@ -3304,6 +3452,23 @@ export class OverlayWorkspace {
           // __pycache__) hold for the whole tree — but only for directories, so a
           // regular file (or link) that happens to share the name still counts.
           if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
+          // A staged directory that replaces a tracked leaf — `rm f && mkdir f` over a
+          // regular file or a symlink the workspace recorded in its base (Round-5 U22) — is
+          // a structural change of its own, and it is named even when the new directory
+          // holds no children: the walk only ever descended into such a directory, so the
+          // sibling merge never saw the transition and left the old regular file in place
+          // while the single apply created the directory. Reporting the directory here puts
+          // the replacement through the one shared apply engine, so both paths validate and
+          // conflict it identically. A directory merely staged over empty space is not this
+          // transition (an editor file that appears there later is the ancestor check's
+          // conflict, for the paths beneath it).
+          const replacedKind = this.baseSnapshots.get(rel)?.kind;
+          if (replacedKind === 'file' || replacedKind === 'symlink') {
+            const lower = await lstatOrUndefined(path.join(this.repoRoot, rel));
+            if (lower === undefined || !lower.isDirectory()) {
+              report({ rel, kind: 'modified', after: upperPath });
+            }
+          }
           // An opaque upper directory (`rm -rf d && mkdir d`) hides the whole lower tree
           // beneath it: every repository entry it does not re-create is a deletion of this
           // change set, the same one the repository apply performs.
@@ -3432,6 +3597,54 @@ export class OverlayWorkspace {
    * `blocked write outside repository through symlink` reason, and stays out of
    * `modified_paths`.
    */
+  /**
+   * Land — or refuse to land — the worker's copy of the repository's git index (Round-5 U12).
+   *
+   * A worker that staged inside its overlay (`git add a`) leaves a copy of the index in the
+   * upper layer, and the raw apply walk used to copy it over the live `.git/index` blindly:
+   * a staging the user made in the repository meanwhile (`git add b`) was reverted, the
+   * index going back to what this workspace started from. The index is validated like any
+   * other destination — the live bytes are compared with the bytes the repository held when
+   * this workspace opened:
+   * - unchanged (or both absent): the worker's staging lands, as it always did;
+   * - changed independently: the live index is kept intact, the worker's own index is
+   *   preserved beside it as a candidate, and a staging conflict is reported.
+   *
+   * @param {string} dest absolute path of the live index
+   * @param {string} upperPath absolute path of the upper-layer index
+   * @param {Array<{ rel: string, kind: string, reason: string, candidates: string[] }>} conflicts
+   * @returns {Promise<void>}
+   */
+  async applyGitIndex(dest, upperPath, conflicts) {
+    const workerStat = await lstatOrUndefined(upperPath);
+    if (workerStat === undefined) return;
+    const workerBytes = workerStat.isFile() ? await fsp.readFile(upperPath).catch(() => undefined) : undefined;
+    const liveStat = await lstatOrUndefined(dest);
+    const liveBytes = liveStat?.isFile() === true ? await fsp.readFile(dest).catch(() => undefined) : undefined;
+    const base = this.gitIndexBase;
+    const unchanged = base === undefined
+      ? liveBytes === undefined
+      : liveBytes !== undefined && base.equals(liveBytes);
+    if (unchanged) {
+      // Nothing staged in the repository since this workspace opened: the worker's own
+      // staging is the only change to the index and lands as before.
+      await copyAppliedFile(upperPath, dest, '.git/index', workerStat);
+      return;
+    }
+    // The repository's index changed while this worker ran: keep the repository's index —
+    // overwriting it would revert whatever the user staged — and preserve the worker's index
+    // beside it so nothing the worker staged is lost either.
+    const candidate = workerBytes === undefined
+      ? undefined
+      : await writeRepoConflictCandidate(this.repoRoot, '.git/index.conflict', workerBytes);
+    conflicts.push({
+      rel: '.git/index',
+      kind: 'structural',
+      reason: `staging conflict — the repository's git index changed while this worker ran; kept the repository's index${candidate === undefined ? '' : ` and preserved this worker's index as ${candidate}`}`,
+      candidates: candidate === undefined ? [] : [candidate],
+    });
+  }
+
   async applyToRepo() {
     const changes = await this.changedFiles();
     // The change set is applied by the shared engine — the same code path the parallel
@@ -3542,6 +3755,12 @@ export class OverlayWorkspace {
           continue;
         }
         if (changeRels.has(rel)) continue;
+        if (dest === this.gitIndexPath) {
+          // The worker's staged index is validated against the repository's own (Round-5
+          // U12): a copy never overwrites a `.git/index` that changed independently.
+          await this.applyGitIndex(dest, upperPath, conflicts);
+          continue;
+        }
         if (stat.isSymbolicLink()) {
           // The link replaces its destination, so only the destination's parent matters.
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }

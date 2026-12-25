@@ -141,8 +141,30 @@ thread registers only `scout`, `audit`, and `modify`:
   base so identical links converge while divergent ones keep the first target and
   preserve the other, an editor's deletion of a file the worker edited is reported as a
   delete-vs-edit conflict instead of being resurrected, a binary file (a NUL anywhere in
-  base, live or worker) is never given text markers, and a content-only edit applies its
-  mode as a delta from the recorded base so a live `chmod` survives.
+  base, live or worker, or bytes that are not valid UTF-8) is never given text markers — a
+  missing `git merge-file` keeps the live file byte-for-byte and preserves the incoming
+  bytes as `<path>.conflict` — a write onto a live file that shares its inode with another
+  link (`nlink > 1`) goes through a sibling temp file and `rename`, so an unreported
+  hardlinked backup keeps its bytes, and a content-only edit applies its
+  mode as a delta from the recorded base so a live `chmod` survives. A mutation the
+  filesystem refuses (`EACCES` from a `0555` parent on `unlink`, `symlink` or `writeFile`)
+  is reported as a conflict naming the errno, with the incoming proposal preserved as a
+  candidate, and the path is only listed in `modified_paths` once it actually landed; a
+  candidate name the process may not write is skipped so allocation falls back to the flat
+  root-level name, and a settlement that could not preserve (or threw) keeps its overlay
+  workspace alive and discloses its path (Round-5 U14, U15, U16, U21). A staged directory
+  that replaces a tracked leaf the workspace recorded in its base (`rm f && mkdir f` over
+  a regular file or a symlink) is itself a change of the set, even when the new directory
+  holds no children, so the sibling merge applies or conflicts the transition exactly as
+  the single apply does: the replacement lands while the live entry is still the recorded
+  base and an editor's later file is kept with a structural conflict (Round-5 U22).
+  The repository's own
+  `.git/index` is validated the same way instead of being copied blindly: when a worker
+  staged inside its overlay (`git add a`) while the user staged in the repository
+  (`git add b`), the live index is kept intact — `git show :b` still returning what was
+  staged — the worker's index copy is preserved as `.git/index.conflict`, and a staging
+  conflict is reported; an untouched live index takes the worker's staging as before
+  (Round-5 U12).
 - A path a worker removed with `shell` (`rm f`) stays writable: the deletion
   marker the overlay left in the upper layer — an overlayfs `0/0` whiteout or a
   `.wh.<name>` marker — is cleared before the write, and put back when the write
@@ -195,7 +217,13 @@ thread registers only `scout`, `audit`, and `modify`:
   from; the same pre-deletion snapshot is kept when a whiteout or `.wh.` marker
   records a removal, so a worker that removes `f` and later recreates it edited
   from the file that stood there at the removal, not from an editor save made in
-  between (Round-4 T15).
+  between (Round-4 T15). That snapshot is taken for writable workspaces only: a
+  read-only one (`scout`, `audit`, `/btw`) never applies back, so it hashes
+  nothing and records no base at all, and a writable walk honours the shell's
+  `AbortSignal` and deadline at every entry and between read chunks — a
+  gitignored file keeps its digest but not its bytes, so a huge ignored binary
+  is hashed without being held in memory and a cancelled shell stops the walk
+  where it stands (Round-5 U23).
   A sibling that reports after its batch flushed merges alone, so the paths the
   earlier settlement already landed take part in the same rule: a landed `f` and a
   late `f/child` (or the reverse) is a structural conflict with the directory form
@@ -451,7 +479,17 @@ thread registers only `scout`, `audit`, and `modify`:
   strictly before it can replace history: a blank `goal`, a non-string or blank
   `completed_edits`/`open_issues` item, or a `touched_files` entry missing its
   `note` or citing a path the session never touched makes the answer invalid, so
-  it falls back to basic compaction instead of persisting an empty handoff.
+  it falls back to basic compaction instead of persisting an empty handoff. The
+  same strictness holds for the basic fallback's own output after its wrapper is
+  stripped (a Markdown fence in any case, the `Compacted session context:`
+  label): a JSON-shaped answer — an object or array literal, a bare `null`, or a
+  JSON-tagged fence anywhere in the text, even behind an introductory sentence —
+  must satisfy the schema, while bracket-prefixed prose (`[parser] Fixed the
+  lexer.`) and Markdown links stay prose; a summary that is only handoff headings
+  (with or without colons), rules and labels is boilerplate. A valid handoff is
+  validated and formatted as the same normalised payload, so one that arrived
+  behind the label formats as a structured handoff instead of a duplicated header
+  around raw JSON, while `rawOutput` keeps the model's own response verbatim.
 - Workspace tool arguments are validated before dispatch: a missing or mistyped
   required string is a readable tool error and touches nothing. Name-like
   fields (`path`, `command`) reject whitespace-only values, `write.content` and

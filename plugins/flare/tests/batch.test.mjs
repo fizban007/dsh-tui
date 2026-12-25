@@ -1007,3 +1007,67 @@ test('dispose(prefix) clears a settled record immediately when nothing is in fli
   await tick();
   assert.deepEqual(applied, ['w1', 'w2']);
 });
+
+test('a settlement that throws keeps its overlay and names where it is (U15)', async () => {
+  // A candidate write the filesystem refused (EACCES) throws out of the merge: the batch
+  // used to dispose the workspace in its `finally`, destroying the only copy of what had
+  // not landed. It stays, and the error names where it is.
+  const disposed = [];
+  const workspace = { root: '/tmp/dsh-flare-ws-u15-retained', dispose: async () => { disposed.push(workspace.root); } };
+  const batcher = createModifyBatcher({
+    apply: async () => { throw new Error('candidate write failed'); },
+    merge: async () => ({}),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's-u15' };
+  await assert.rejects(
+    batcher.join({ key: 's-u15:c', expected: 1, workspace, context }),
+    (error) => {
+      assert.match(String(error?.message), /candidate write failed/);
+      assert.match(String(error?.message), /overlay kept for recovery at \/tmp\/dsh-flare-ws-u15-retained/);
+      return true;
+    },
+  );
+  assert.deepEqual(disposed, [], 'the workspace was not disposed');
+});
+
+test('a settlement that could not preserve conflict content reports the retained overlay (U15)', async () => {
+  const disposed = [];
+  const workspace = { root: '/tmp/dsh-flare-ws-u15-unpreserved', dispose: async () => { disposed.push(workspace.root); } };
+  const batcher = createModifyBatcher({
+    apply: async () => ({ modified_paths: [], conflicts: [], unpreserved: true }),
+    merge: async () => ({}),
+  });
+  const context = { repoRoot: '/repo', sessionId: 's-u15b' };
+  const applied = await batcher.join({ key: 's-u15b:c', expected: 1, workspace, context });
+  assert.equal(applied.unpreserved, true);
+  assert.deepEqual(applied.retained_overlays, ['/tmp/dsh-flare-ws-u15-unpreserved']);
+  assert.deepEqual(disposed, [], 'the workspace was not disposed');
+});
+
+test('a thrown settlement leaves the real overlay upper layer on disk (U15)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-u15-'));
+  const workspace = makeWorkspace(repo);
+  try {
+    const wrote = await workspace.write('f', 'staged bytes\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    // One workspace settles through `apply`; the stub throws the way a candidate write the
+    // filesystem refused throws out of the merge engine.
+    const batcher = createModifyBatcher({
+      apply: async () => { throw new Error('EACCES: permission denied, open candidate'); },
+      merge: async () => ({}),
+    });
+    const context = { repoRoot: repo, sessionId: 's-u15c' };
+    await assert.rejects(
+      batcher.join({ key: 's-u15c:c', expected: 1, workspace, context }),
+      (error) => {
+        assert.match(String(error?.message), /overlay kept for recovery at/);
+        assert.equal(String(error?.message).includes(workspace.root), true);
+        return true;
+      },
+    );
+    // The overlay upper layer - the only copy of the staged change - is still on disk.
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'f'), 'utf8'), 'staged bytes\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

@@ -32,6 +32,24 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  */
 
 /**
+ * The overlay directories of the workspaces a settlement retained for recovery, for the
+ * disclosure a settlement that could not preserve (or threw mid-apply) attaches (Round-5
+ * U15): the overlay's upper layer is the only remaining copy of whatever did not land, so
+ * the result (or the thrown error) names where it is. Fakes without a `root` contribute
+ * nothing.
+ * @param {any[]} workspaces
+ * @returns {string[]}
+ */
+function overlayPaths(workspaces) {
+  const paths = [];
+  for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
+    const root = workspace?.root;
+    if (typeof root === 'string' && root.length > 0) paths.push(root);
+  }
+  return paths;
+}
+
+/**
  * @param {object} options
  * @param {(workspace: any, context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: BaseSnapshot, landed?: Map<string, any> }) => Promise<any>} options.apply apply one accepted worktree (capturing `meta.baseSnapshot` before it writes)
  * @param {(workspaces: any[], context: any, meta: { owners: Map<any, any>, lastJoiner: any, baseSnapshot?: BaseSnapshot, landed?: Map<string, any> }) => Promise<any>} options.merge 3-way merge several (`meta.landed` = what earlier settlements of the same key already landed)
@@ -179,6 +197,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
       const { workspaces, context } = batch;
       /** Whether the settlement could not preserve a conflict's content: the workspace stays. */
       let keepWorkspaces = false;
+      /** Overlay directories kept for recovery, disclosed in the result or the error. */
+      const retained = [];
       try {
         const applied = await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot, landed);
         // Record what this settlement landed before the next settlement for the key
@@ -188,9 +208,25 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
         recordLanded(landed, applied, lastJoiner ?? fallbackOwner);
         // A settlement that could not preserve some conflict's content has its overlay
         // upper layer as the only remaining copy of it: keep the workspace for recovery
-        // instead of disposing it (Round-4 T16/T20).
+        // instead of disposing it (Round-4 T16/T20), and say where it is (Round-5 U15).
         keepWorkspaces = applied?.unpreserved === true;
+        if (keepWorkspaces) {
+          for (const entry of overlayPaths(workspaces)) retained.push(entry);
+          if (retained.length > 0 && applied !== null && typeof applied === 'object') {
+            return { ...applied, retained_overlays: retained };
+          }
+        }
         return applied;
+      } catch (error) {
+        // A settlement that threw (a candidate write the filesystem refused, a mid-apply
+        // failure) may have left content that exists only in the overlay's upper layer:
+        // keep every workspace of this batch and disclose where they are (Round-5 U15).
+        keepWorkspaces = true;
+        for (const entry of overlayPaths(workspaces)) retained.push(entry);
+        if (retained.length > 0 && error instanceof Error) {
+          error.message = `${error.message} — overlay kept for recovery at ${retained.join(', ')}`;
+        }
+        throw error;
       } finally {
         // The batch owns every worktree handed to it (a worker that returned early
         // must not dispose its upper layer before the merge reads it): release them
