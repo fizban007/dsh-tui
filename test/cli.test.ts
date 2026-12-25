@@ -69,6 +69,19 @@ describe('dst update CLI wiring', () => {
     expect(out).toContain('--check')
     expect(out).toContain('--ref <tag|branch>')
     expect(out).toContain('--repo <url>')
+    expect(out).toContain('--rollback <rev>')
+  })
+
+  it('keeps a --rollback value attached to its flag and refuses a flag-like one (T07)', async () => {
+    expect(parseCliArgs(['update', '--rollback', 'abc123def456']).values).toMatchObject({ rollback: 'abc123def456' })
+    expect(extractResume(['update', '--rollback', 'abc123def456']))
+      .toEqual({ args: ['update', '--rollback', 'abc123def456'], resumePicker: false })
+    const joined = await run(['update', '--rollback=-bad'])
+    expect(joined.code).toBe(2)
+    expect(joined.err).toContain('must not start with "-"')
+    const both = await run(['update', '--rollback', 'abc123', '--check'])
+    expect(both.code).toBe(2)
+    expect(both.err).toContain('choose either --check or --rollback')
   })
 
   it('keeps --ref and --repo values attached to their flags, not positionals', () => {

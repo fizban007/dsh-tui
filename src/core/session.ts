@@ -302,6 +302,17 @@ export interface SessionState<P = unknown> {
    */
   switching: boolean
   items: Item[]
+  /**
+   * Transcript ids of optimistic `user` echoes of prompts (or steers) that are still waiting
+   * on the predecessor turn's checkpoint capture and have not reached dsh yet (Round-4 T17).
+   *
+   * Such an echo can still vanish: a `cancel()` — or a session switch, fork or `/rewind` —
+   * invalidates its admission and removes the item from {@link items} again, so it must
+   * never be committed to an append-only renderer like Ink's `<Static>`, which prints a row
+   * once and cannot take it back. {@link mutableTailStart} keeps every item named here in
+   * the live tail; an id leaves this list the moment its prompt is dispatched or dropped.
+   */
+  pendingEchoIds?: readonly number[]
   live: LiveState
   /** Parent tool-call id -> latest progress from its running flare worker. */
   workerProgress?: Record<string, WorkerProgress>

@@ -52,6 +52,7 @@ Setup options (dst setup):
 Update options (dst update):
   --check               report whether an update is available without changing anything
   --ref <tag|branch>    update to a specific tag or branch (default: the latest vX.Y.Z tag)
+  --rollback <rev>      move a linked checkout back to a commit through the collision preflight
   --repo <url>          repository to update from (no user:pass@ on http(s); default: package.json repository)
   --force               reinstall even when already on the latest version
   --json                print the result as JSON
@@ -114,7 +115,7 @@ const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'setup', 'update'])
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
-  '--url', '--flare-url', '--only', '--ref', '--repo',
+  '--url', '--flare-url', '--only', '--ref', '--repo', '--rollback',
 ])
 
 /**
@@ -153,6 +154,7 @@ const CLI_OPTIONS = {
   check: { type: 'boolean', default: false },
   ref: { type: 'string' },
   repo: { type: 'string' },
+  rollback: { type: 'string' },
 } as const
 
 /**
@@ -361,6 +363,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       currentVersion: VERSION,
       ...(values.repo === undefined ? {} : { repo: values.repo }),
       ...(values.ref === undefined ? {} : { ref: values.ref }),
+      ...(values.rollback === undefined ? {} : { rollback: values.rollback }),
       check: values.check === true,
       force: values.force === true,
       json: values.json === true,

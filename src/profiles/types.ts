@@ -189,8 +189,12 @@ export interface ProfileExtension {
     /**
      * Handle a profile-specific approval choice (e.g. `allowed-session`).
      * Return true when the choice was consumed.
+     *
+     * `approvalId` names the request the modal painted when the choice was made: a hook
+     * that awaits the bridge must answer exactly that request, and answer nothing when it
+     * has been replaced or settled meanwhile (Round-4 T01).
      */
-    handleApprovalChoice?(value: string, controller: ProfileController): Promise<boolean> | boolean
+    handleApprovalChoice?(value: string, controller: ProfileController, approvalId?: string): Promise<boolean> | boolean
   }
   readonly tools?: {
     /** Whether calls to this tool render as a profile lane (instead of a tool card). */

@@ -2340,7 +2340,13 @@ export function listRecoveryPins(
  *
  * The key is `recovery-<time>-<random>` and is checked against existing refs before the pin
  * is written, so two partial restores of the same session never share a reference and the
- * temporary `restore-target` pin stays free for the next attempt. Never throws.
+ * temporary `restore-target` pin stays free for the next attempt.
+ *
+ * A recovery reference is what a partial-restore notice advertises as the way back to the
+ * tree a failed restore stopped midway through, so the pin is read back after it is written
+ * and reported as failed (its ref dropped again) unless the ref really names `tree`
+ * (Round-4 T06): an advertised reference that does not exist is worse than none, because
+ * `git gc` would prune the tree it claimed to keep. Never throws.
  */
 export function pinRecoveryTree(
   repoRoot: string,
@@ -2358,6 +2364,13 @@ export function pinRecoveryTree(
       if (readCheckpointPinTree(repoRoot, sessionId, key, env) !== undefined) continue
       const pinned = pinCheckpointTree(repoRoot, sessionId, key, tree, env)
       if (!pinned.ok) return { ok: false, error: pinned.error }
+      // Read the ref back: a pin that silently failed to write must not be advertised as the
+      // way back to the tree (Round-4 T06). Its own ref is dropped again so a failed attempt
+      // leaves nothing behind.
+      if (readCheckpointPinTree(repoRoot, sessionId, key, env) !== tree) {
+        unpinCheckpointTree(repoRoot, sessionId, key, env)
+        return { ok: false, error: `could not verify the recovery ref ${checkpointPinRef(sessionId, key)}` }
+      }
       return { ok: true, key, ref: checkpointPinRef(sessionId, key) }
     }
     return { ok: false, error: 'could not allocate a unique recovery ref' }

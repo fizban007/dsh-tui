@@ -6,7 +6,10 @@ import React from 'react'
 import { render } from 'ink'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App, stripLateTerminalReplies } from '../src/ui/App.js'
-import type { SessionController, SessionState, ShellItem } from '../src/ui/controller.js'
+import { SessionController } from '../src/ui/controller.js'
+import type { SessionState, ShellItem } from '../src/ui/controller.js'
+import * as checkpointState from '../src/state/checkpoints.js'
+import { makeFakeConnection } from './support/fixtures.js'
 import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import { editInExternalEditor } from '../src/core/editor.js'
@@ -65,11 +68,20 @@ function baseState(items: SessionState['items'], extra: Partial<SessionState> = 
 function fakeController(initial: SessionState): {
   controller: SessionController
   set: (next: SessionState) => void
+  /** Advance the live state without notifying the app (the pre-paint divergence). */
+  silentSet: (next: SessionState) => void
   hints: string[]
   sent: string[]
   thinking: SessionState['thinking'][]
   notices: Array<[string, string | undefined]>
   answers: string[]
+  /** The request id each answer was sent for (`undefined` when none was passed). */
+  answerIds: Array<string | undefined>
+  /**
+   * The queued approval requests, head first — what the stub's `answerApproval` resolves
+   * by id, the way the real controller's queue does (Round-4 T01).
+   */
+  approvalQueue: NonNullable<SessionState['pendingApproval']>[]
   /**
    * Gate for the local-shell capture admission: absent means "admitted at once". `activeShells`
    * mirrors the real controller's registration of a `!<command>` that has been admitted and
@@ -86,6 +98,8 @@ function fakeController(initial: SessionState): {
   const thinking: SessionState['thinking'][] = []
   const notices: Array<[string, string | undefined]> = []
   const answers: string[] = []
+  const answerIds: Array<string | undefined> = []
+  const approvalQueue: NonNullable<SessionState['pendingApproval']>[] = initial.pendingApproval === undefined ? [] : [initial.pendingApproval]
   const notify = (): void => { for (const listener of [...listeners]) listener() }
   // Shell ids are allocated past any item id the test built, so a local `!` card can
   // never collide with a fixture item while still updating the snapshot the App reads.
@@ -98,9 +112,24 @@ function fakeController(initial: SessionState): {
     addInfo: noop, addCommand: noop,
     stderrTail: () => [],
     close: async () => {},
-    // The approval modal answers through this: record each outcome so a test can tell an
-    // approval apart from a cancel or a no-op.
-    answerApproval: (outcome: string) => { answers.push(outcome) },
+    // The approval modal answers through this: record each outcome (and the request id it
+    // was sent for) so a test can tell an approval apart from a cancel or a no-op. Answers
+    // resolve by request id exactly like the controller's own queue: a stale id answers
+    // nothing, and answering the request on screen advances the modal to the next queued
+    // one (Round-4 T01).
+    answerApproval: (outcome: string, id?: string) => {
+      answerIds.push(id)
+      const head = snapshot.pendingApproval
+      const target = id === undefined ? head : approvalQueue.find(entry => entry.id === id)
+      if (target === undefined) return
+      answers.push(outcome)
+      const at = approvalQueue.indexOf(target)
+      if (at !== -1) approvalQueue.splice(at, 1)
+      if (head?.id === target.id) {
+        snapshot = { ...snapshot, pendingApproval: approvalQueue[0] }
+        notify()
+      }
+    },
     // `/export` scrubs env secrets through the controller: identity here, and a test that
     // cares overrides it to prove the redaction actually ran on the exported Markdown.
     redactText: (text: string) => text,
@@ -178,17 +207,35 @@ function fakeController(initial: SessionState): {
       return count
     },
   }
+  /**
+   * Follow the request a state carries: the queue holds what the screen shows. A test that
+   * wants two queued requests pushes the second onto `approvalQueue` after calling `set`.
+   */
+  const syncApprovalQueue = (next: SessionState): void => {
+    if (next.pendingApproval === undefined) approvalQueue.splice(0, approvalQueue.length)
+    else if (approvalQueue[0]?.id !== next.pendingApproval.id) approvalQueue.splice(0, approvalQueue.length, next.pendingApproval)
+  }
   return {
     controller: stub as unknown as SessionController,
     set: (next: SessionState) => {
       snapshot = next
+      syncApprovalQueue(next)
       notify()
+    },
+    // Advance the controller's live state without telling the app: the screen keeps the
+    // closure of the last render while the controller already answers about the new request
+    // (the divergence a key handled in the same tick as a replacement sees, Round-4 T01).
+    silentSet: (next: SessionState) => {
+      snapshot = next
+      syncApprovalQueue(next)
     },
     hints,
     sent,
     thinking,
     notices,
     answers,
+    answerIds,
+    approvalQueue,
     captureAdmission,
   }
 }
@@ -1343,6 +1390,95 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     expect(calls).toEqual([[2, { restoreTree: false }], [2, { restoreTree: true }]])
     expect(restore.stdout.text()).toContain('Rewound 2 turns to child-9 · rewound')
   })
+
+  it('resolves the rewind confirmation against the row a coalesced arrow moved to (Round-4 T02)', async () => {
+    const { controller, calls } = rewindController()
+    const { app, stdin } = mountPlain(controller)
+    await tick()
+    await doubleEsc(stdin)
+    // Target 2 is the turn with a checkpoint: its confirmation step offers restoring the
+    // files (row 0) and conversation only (row 1).
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // `↓` + Enter in one stdin write: the arrow moves off "restore files" onto "conversation
+    // only", and Enter has to confirm the row it reached — reading the painted index would
+    // have restored the working tree the user had just moved away from.
+    stdin.write('\x1b[B\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([[2, { restoreTree: false }]])
+  })
+
+  it('needs a fresh action for the confirmation step a coalesced key just opened (Round-4 T02)', async () => {
+    const { controller, calls } = rewindController()
+    const { app, stdin } = mountPlain(controller)
+    await tick()
+    await doubleEsc(stdin)
+    // `↓`, Enter and a second Enter in one write: the first Enter opens the confirmation
+    // step, and the second belongs to the frame of the target list that the step replaced —
+    // it may not confirm the new step's default ("restore files").
+    stdin.write('\x1b[B\r\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([])
+  })
+
+  it('does not confirm the restore-files step from a press armed on the rewind target list (Round-4 T03)', async () => {
+    const { controller, calls } = rewindController()
+    // Three completed turns, each with a checkpoint, newest first.
+    const stub = controller as unknown as {
+      rewindTargets: () => Array<{ turnsBack: number; turn: number; text: string; hasCheckpoint: boolean }>
+    }
+    stub.rewindTargets = () => ([
+      { turnsBack: 1, turn: 3, text: 'third prompt', hasCheckpoint: true },
+      { turnsBack: 2, turn: 2, text: 'second prompt', hasCheckpoint: true },
+      { turnsBack: 3, turn: 1, text: 'first prompt', hasCheckpoint: true },
+    ])
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      // `debug` paints every frame from the top, blank rows included, so a frame's line
+      // index IS its screen row — the coordinate an SGR mouse report carries.
+      debug: true,
+    })
+    await tick()
+    await doubleEsc(stdin)
+    await tick()
+    const rows = (stdout.frames().at(-1) ?? '')
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+    const targetRow = rows.findIndex(row => row.includes('third prompt'))
+    expect(targetRow, `picker rows: ${JSON.stringify(rows)}`).toBeGreaterThan(-1)
+
+    // Press and hold on the first target row...
+    stdin.write(`\x1b[<0;7;${targetRow + 1}M`)
+    await tick()
+    // ...open its confirmation step with Enter while the button is still down...
+    stdin.write('\r')
+    await tick()
+    // ...and release on the very same cell. The rows under the pointer are now the
+    // confirmation step's ("Rewind conversation & restore files" is its first row), and a
+    // hold that started on the target list confirms nothing of that step.
+    stdin.write(`\x1b[<0;7;${targetRow + 1}m`)
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([])
+  }, 20_000)
 
   it('offers only the conversation-only rewind for a turn without a checkpoint', async () => {
     const { controller, calls } = rewindController()
@@ -5478,6 +5614,55 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
     expect(sent).toEqual([])
     expect(notices).toEqual([])
   }, 20_000)
+
+  it('stops a held press from committing once Ctrl+F has begun the search view (Round-4 T04)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows: 10 })
+    await tick()
+    stdin.write('/rewind')
+    await tick()
+    const menu = screenRows(stdout.frames().at(-1) ?? '')
+    const rewindRow = menu.findIndex(row => row.includes(' /rewind '))
+    expect(rewindRow, `menu: ${JSON.stringify(menu)}`).toBeGreaterThan(-1)
+    // Press on the painted `/rewind` row: the press is armed on the menu…
+    stdin.write(`\x1b[<0;7;${rewindRow + 1}M`)
+    await tick()
+    // …Ctrl+F begins the search view, and the release arrives before the search bar paints.
+    // The frame on screen is still the menu, so the release used to commit the row the
+    // pointer had been pressed on and run `rewindSession(1)`.
+    stdin.write('\x06')
+    stdin.write(`\x1b[<0;7;${rewindRow + 1}m`)
+    await tick()
+    const after = screenRows(stdout.frames().at(-1) ?? '')
+    expect(after.some(row => row.includes('type to search')), `frame: ${JSON.stringify(after)}`).toBe(true)
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('hits nothing in the bottom rows between Ctrl+F and the search bar painting (Round-4 T04)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows: 10 })
+    await tick()
+    stdin.write('/rewind')
+    await tick()
+    const menu = screenRows(stdout.frames().at(-1) ?? '')
+    const rewindRow = menu.findIndex(row => row.includes(' /rewind '))
+    expect(rewindRow, `menu: ${JSON.stringify(menu)}`).toBeGreaterThan(-1)
+    // Ctrl+F and a whole click on the row the menu was painted on, before React can repaint:
+    // the press used to arm the hidden `/rewind` row and the release ran `rewindSession(1)`.
+    stdin.write('\x06')
+    stdin.write(`\x1b[<0;7;${rewindRow + 1}M`)
+    stdin.write(`\x1b[<0;7;${rewindRow + 1}m`)
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
 })
 
 describe('inline Static freeze and bounded composer (S11, S13)', () => {
@@ -5766,12 +5951,21 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
   }, 20_000)
 })
 
-describe('coalesced keys in the approval modal (Round-3 R01)', () => {
+describe('coalesced keys in the approval modal (Round-3 R01, Round-4 T01)', () => {
   const approval = (id: string, callId = 'c1'): NonNullable<SessionState['pendingApproval']> => ({
     id, callId, toolName: 'bash',
     reason: 'needs your approval',
     resolve: () => {},
   })
+
+  /** Every screen row of a fullscreen `debug` frame: blank rows kept, so index = screen row. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
 
   /** A fullscreen debug mount (every frame is the whole screen) over the approval modal. */
   function mountApprovalModal(state: SessionState): {
@@ -5779,9 +5973,12 @@ describe('coalesced keys in the approval modal (Round-3 R01)', () => {
     stdin: PassThrough
     stdout: Capture
     set: (next: SessionState) => void
+    silentSet: (next: SessionState) => void
     answers: string[]
+    answerIds: Array<string | undefined>
+    approvalQueue: NonNullable<SessionState['pendingApproval']>[]
   } {
-    const { controller, set, answers } = fakeController(state)
+    const { controller, set, silentSet, answers, answerIds, approvalQueue } = fakeController(state)
     const stdin = fakeStdin()
     const stdout = new Capture()
     stdout.columns = 60
@@ -5795,7 +5992,7 @@ describe('coalesced keys in the approval modal (Round-3 R01)', () => {
       patchConsole: false,
       debug: true,
     })
-    return { app, stdin, stdout, set, answers }
+    return { app, stdin, stdout, set, silentSet, answers, answerIds, approvalQueue }
   }
 
   it('confirms the row a down arrow reached on separate ticks (R01)', async () => {
@@ -5826,26 +6023,197 @@ describe('coalesced keys in the approval modal (Round-3 R01)', () => {
     expect(answers).toEqual(['rejected'])
   }, 20_000)
 
-  it('never confirms the previous approval after the request is replaced (R01)', async () => {
+  it('never confirms the previous approval after the request is replaced (R01, T01)', async () => {
     const first = baseState([{ id: 1, kind: 'user', text: 'first' }], {
       status: 'idle', inFlight: false, pendingApproval: approval('a1', 'c1'),
     })
-    const { app, stdin, set, answers } = mountApprovalModal(first)
+    const { app, stdin, set, silentSet, answers, answerIds } = mountApprovalModal(first)
     await tick()
     // Move the selection onto Reject for the first request.
     stdin.write('\x1b[B')
     await tick()
-    // The request is replaced by the next one while the key handler still holds the old
-    // render, and Enter lands in the same tick: the old row (Reject) must not be sent as
-    // the answer to the new request, which starts on its own first row.
-    set(baseState([{ id: 1, kind: 'user', text: 'second' }], {
+    // The controller moves on to the next request while the screen still shows the render
+    // painted for A, and Enter lands in that gap: neither the old row (Reject) nor the old
+    // request answers the new one, which needs its own fresh action (Round-4 T01).
+    const second = baseState([{ id: 1, kind: 'user', text: 'second' }], {
       status: 'idle', inFlight: false, pendingApproval: approval('a2', 'c2'),
-    }))
+    })
+    silentSet(second)
     stdin.write('\r')
     await tick()
+    await tick()
+    expect(answers).toEqual([])
+    expect(answerIds).toEqual([])
+    // Once the new request has painted, its own Enter answers it — and names its id.
+    set(second)
+    await tick()
+    stdin.write('\r')
     await tick()
     app.unmount()
     await tick()
     expect(answers).toEqual(['allowed-once'])
+    expect(answerIds).toEqual(['a2'])
+  }, 20_000)
+
+  it('rejects the painted approval and leaves a queued one un-answered until its own action (T01)', async () => {
+    const { app, stdin, answers, answerIds, approvalQueue } = mountApprovalModal(
+      baseState([{ id: 1, kind: 'user', text: 'first' }], {
+        status: 'idle', inFlight: false, pendingApproval: approval('a1', 'c1'),
+      }),
+    )
+    // A second request queues behind the one on screen.
+    approvalQueue.push(approval('a2', 'c2'))
+    await tick()
+    // One stdin write: Up (onto Reject) + Enter rejects A, then Up + Enter meant for the
+    // modal that has not painted yet. A's answer must not let the leftover keys answer B
+    // — the request now live but never shown.
+    stdin.write('\x1b[A\r\x1b[A\r')
+    await tick()
+    expect(answers).toEqual(['rejected'])
+    expect(answerIds).toEqual(['a1'])
+    // B painted on its first row; its own Up + Enter now rejects it.
+    await tick()
+    stdin.write('\x1b[A\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['rejected', 'rejected'])
+    expect(answerIds).toEqual(['a1', 'a2'])
+  }, 20_000)
+
+  it('ends a held press on the approval choice rows when the inspect view opens (Round-4 T03)', async () => {
+    const { app, stdin, stdout, answers } = mountApprovalModal(baseState([
+      { id: 1, kind: 'user', text: 'run it' },
+      // The tool call the approval belongs to names the command the preview shows, so `v`
+      // has a body to open.
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command: 'rm -rf build' }), startedAt: 0 },
+    ], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a1'),
+    }))
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    const allowRow = frame.findIndex(row => row.includes('Allow once'))
+    expect(allowRow, `modal: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    // Press and hold on Allow once…
+    stdin.write(`\x1b[<0;7;${allowRow + 1}M`)
+    await tick()
+    // …open the full-command inspect view (`v`) while the button is still down: the rows
+    // under the pointer are no longer the choice rows the press was armed on…
+    stdin.write('v')
+    await tick()
+    // …and releasing on the same cell confirms nothing.
+    stdin.write(`\x1b[<0;7;${allowRow + 1}m`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual([])
+  }, 20_000)
+
+  it('never confirms a replaced approval with a held mouse press (T01)', async () => {
+    const { app, stdin, stdout, answers, answerIds, approvalQueue } = mountApprovalModal(
+      baseState([{ id: 1, kind: 'user', text: 'first' }], {
+        status: 'idle', inFlight: false, pendingApproval: approval('a1', 'c1'),
+      }),
+    )
+    approvalQueue.push(approval('a2', 'c2'))
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    const allowRow = frame.findIndex(row => row.includes('Allow once'))
+    expect(allowRow, `modal: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    // Press and hold on A's Allow row…
+    stdin.write(`\x1b[<0;7;${allowRow + 1}M`)
+    await tick()
+    // …reject A from the keyboard…
+    stdin.write('\x1b[B\r')
+    await tick()
+    await tick()
+    // …and release on the very same coordinates, where B's Allow row now sits: the press
+    // was armed against A, so it confirms nothing about B.
+    stdin.write(`\x1b[<0;7;${allowRow + 1}m`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['rejected'])
+    expect(answerIds).toEqual(['a1'])
+  }, 20_000)
+})
+
+describe('pending prompt echo in the live tail (Round-4 T17)', () => {
+  /**
+   * A prompt written to the transcript while it still waits on the predecessor turn's
+   * checkpoint capture is a row that can still vanish: a `cancel()` (or a switch, fork or
+   * `/rewind`) invalidates its admission and removes it again. Inline mode's `<Static>`
+   * prints a row once and never takes it back, so such an echo has to stay in the mutable
+   * tail until `session/query` really goes out — and a session with no title must not be
+   * named after a prompt that never reached dsh (Round-4 T17).
+   */
+  it('keeps a waiting prompt out of the static transcript and names no title from it (T17)', async () => {
+    const stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-t17-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = stateHome
+    let captureStarted = false
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const capture = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async () => {
+      captureStarted = true
+      await gate
+      return { ok: false, skipped: true }
+    })
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    const userTexts = (): string[] => controller.getSnapshot().items
+      .filter(item => item.kind === 'user')
+      .map(item => (item as { text: string }).text)
+    let controller: SessionController
+    try {
+      const { connection, notify } = makeFakeConnection({}, { target: { cwd: stateHome } })
+      controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      // A turn ends and its checkpoint capture is held open: the next prompt has to wait
+      // for it before it may reach dsh.
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } })
+      notify('session.status', { sessionId, status: 'idle' })
+      await flush()
+      expect(captureStarted).toBe(true)
+      controller.addNotice('PRIORITEM', 'dim')
+
+      const { app, stdout } = mountInline(controller)
+      await tick()
+
+      // The prompt shows in the composer's transcript at once, but has not reached dsh…
+      void controller.submit('CANCELED')
+      await tick()
+      expect(userTexts()).toEqual(['CANCELED'])
+      expect(controller.getSnapshot().pendingEchoIds).toEqual([controller.getSnapshot().items.at(-1)?.id])
+      // …so the untitled session is not named after it yet.
+      expect(controller.getSnapshot().title).toBe('')
+
+      // Cancelled while it waits: the echo leaves the transcript, and because it was never
+      // committed to `<Static>` it leaves no row behind in the printed output.
+      await controller.cancel()
+      expect(controller.getSnapshot().pendingEchoIds).toEqual([])
+      expect(userTexts()).toEqual([])
+      expect(controller.getSnapshot().stopping).toBe(false)
+      release()
+      await flush()
+      app.unmount()
+      await tick()
+
+      const out = stdout.text()
+      expect(out).toContain('PRIORITEM')
+      expect(out.split('PRIORITEM').length - 1).toBe(1)
+      expect(out).not.toContain('CANCELED')
+      expect(controller.getSnapshot().title).toBe('')
+      expect(userTexts()).toEqual([])
+    } finally {
+      release()
+      capture.mockRestore()
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(stateHome, { recursive: true, force: true })
+    }
   }, 20_000)
 })

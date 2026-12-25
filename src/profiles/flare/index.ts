@@ -414,10 +414,13 @@ export const flareProfile: ProfileExtension = {
           : {}),
       }
     },
-    async handleApprovalChoice(value, controller): Promise<boolean> {
+    async handleApprovalChoice(value, controller, approvalId = undefined): Promise<boolean> {
       if (value !== 'allowed-session') return false
       const pending = controller.getSnapshot().pendingApproval
       if (pending === undefined) return true
+      // The choice belongs to the request the modal painted: a request that has since been
+      // replaced or answered is not the one to grant for (Round-4 T01).
+      if (approvalId !== undefined && pending.id !== approvalId) return true
       if (!controller.getSnapshot().bridgeMethods.includes('flare/allow-session')) {
         controller.answerApproval('allowed-once', pending.id)
         return true

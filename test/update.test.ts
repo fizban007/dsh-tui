@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1789,7 +1789,10 @@ describe('runUpdate: rollback keeps edits made during the install (B07)', () => 
     expect(message).toContain(`HEAD is at ${moved.slice(0, 12)} on main`)
     expect(message).toContain(`the previous commit is ${previous.slice(0, 12)}`)
     expect(message).toContain(`git branch before-rollback ${moved.slice(0, 12)}`)
-    expect(message).toContain(`Roll back by hand with: cd ${checkout} && git checkout main && git reset --keep ${previous} && npm run build`)
+    // Round-4 T07: while a collision remains no manual reset recipe is printed — the advice
+    // points at the guarded retry, which re-runs the collision preflight before Git moves.
+    expect(message).not.toContain('Roll back by hand with:')
+    expect(message).toContain(`Retry the rollback with: dst update --rollback ${previous} (it repeats this collision check immediately before moving Git).`)
     expect(message).not.toContain('git stash')
     expect(message).not.toContain('git reset --hard')
   }, 30_000)
@@ -2118,7 +2121,9 @@ describe('runUpdate: forward collisions and rollback guidance (Round-3 R07, R08)
     expect(message).toContain(`HEAD is at ${moved.slice(0, 12)} on main`)
     expect(message).toContain(`the previous commit is ${previous.slice(0, 12)}`)
     expect(message).toContain(`git branch before-rollback ${moved.slice(0, 12)}`)
-    expect(message).toContain(`Roll back by hand with: cd ${checkout} && git checkout main && git reset --keep ${previous} && npm run build`)
+    // Round-4 T07: the manual reset recipe is withheld while a collision remains.
+    expect(message).not.toContain('Roll back by hand with:')
+    expect(message).toContain(`Retry the rollback with: dst update --rollback ${previous} (it repeats this collision check immediately before moving Git).`)
     expect(message).not.toContain('git stash')
     expect(message).not.toContain('git reset --hard')
   }, 30_000)
@@ -2167,10 +2172,130 @@ describe('runUpdate: forward collisions and rollback guidance (Round-3 R07, R08)
     expect(message).toContain('Move or back up notes.txt, src/cli.ts before retrying.')
     expect(message).toContain(`HEAD is at ${MOVED_COMMIT.slice(0, 12)} on main and the previous commit is ${HEAD_COMMIT.slice(0, 12)}`)
     expect(message).toContain(`git branch before-rollback ${MOVED_COMMIT.slice(0, 12)}`)
-    expect(message).toContain(`Roll back by hand with: cd ${root} && git checkout main && git reset --keep ${HEAD_COMMIT} && npm run build`)
+    // Round-4 T07: colliding paths withhold the manual reset recipe; the guarded retry that
+    // re-runs the collision check before moving Git is printed instead.
+    expect(message).not.toContain('Roll back by hand with:')
+    expect(message).toContain(`Retry the rollback with: dst update --rollback ${HEAD_COMMIT} (it repeats this collision check immediately before moving Git).`)
     expect(message).not.toContain('git reset --hard')
     expect(message).not.toContain('git stash')
   })
+
+  it('names every ignored recreated file — both a.txt and b.txt — and keeps them (T07)', async () => {
+    // Release A tracks a.txt and b.txt; release B drops and ignores both. A failed install
+    // recreates both with personal content, so the rollback would overwrite both — and the
+    // old single-obstruction scan named only a.txt, so following the printed advice lost b.
+    const { source, checkout, previous, env, git } = realRollbackFixture({
+      beforeOld: dir => {
+        writeFileSync(join(dir, 'a.txt'), 'a old\n')
+        writeFileSync(join(dir, 'b.txt'), 'b old\n')
+      },
+      beforeIncoming: dir => {
+        rmSync(join(dir, 'a.txt'), { force: true })
+        rmSync(join(dir, 'b.txt'), { force: true })
+        writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\na.txt\nb.txt\n')
+      },
+    })
+    const { runner, calls } = realGitRunner(env, (args) => {
+      if (args[0] === 'install') {
+        writeFileSync(join(checkout, 'a.txt'), 'personal a\n')
+        writeFileSync(join(checkout, 'b.txt'), 'personal b\n')
+        return { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' }
+      }
+      if (args[0] === 'run' && args[1] === 'build') {
+        touchDist(checkout)
+        return { ...OK }
+      }
+      return { ...OK }
+    }, checkout)
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    })).toBe(1)
+
+    // Neither ignored file was touched and nothing was reset.
+    expect(readFileSync(join(checkout, 'a.txt'), 'utf8')).toBe('personal a\n')
+    expect(readFileSync(join(checkout, 'b.txt'), 'utf8')).toBe('personal b\n')
+    const moved = git(['rev-parse', 'HEAD'], checkout)
+    expect(moved).not.toBe(previous)
+    expect(git(['rev-parse', 'main'], checkout)).toBe(moved)
+    expect(calls.some(key => key.startsWith('git reset'))).toBe(false)
+    expect(calls.some(key => key.startsWith('git checkout'))).toBe(false)
+
+    // Both colliding paths are named in the guidance, and no manual reset recipe is printed
+    // while a collision remains: the guarded retry is offered instead.
+    const message = io.errors.join('\n')
+    expect(message).toContain('untracked or ignored a.txt would be overwritten by the rollback')
+    expect(message).toContain('untracked or ignored b.txt would be overwritten by the rollback')
+    expect(message).toContain('Move or back up a.txt, b.txt before retrying.')
+    expect(message).not.toContain('Roll back by hand with:')
+    expect(message).toContain(`Retry the rollback with: dst update --rollback ${previous} (it repeats this collision check immediately before moving Git).`)
+    expect(message).not.toContain('git stash')
+    expect(message).not.toContain('git reset --hard')
+
+    // The guarded retry re-runs the collision preflight before moving Git: with the files
+    // still in place it refuses again, naming both, and leaves everything where it was.
+    const retryBlocked = realGitRunner(env, () => ({ ...OK }), checkout)
+    const blockedIo = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner: retryBlocked.runner,
+      stdout: blockedIo.stdout,
+      stderr: blockedIo.stderr,
+      rollback: previous,
+    })).toBe(1)
+    const blocked = blockedIo.errors.join('\n')
+    expect(blocked).toContain('untracked or ignored a.txt would be overwritten by the rollback')
+    expect(blocked).toContain('untracked or ignored b.txt would be overwritten by the rollback')
+    expect(blocked).toContain('Move or back up a.txt, b.txt before retrying.')
+    expect(blocked).toContain(`${moved.slice(0, 12)} was left where it was.`)
+    expect(readFileSync(join(checkout, 'a.txt'), 'utf8')).toBe('personal a\n')
+    expect(readFileSync(join(checkout, 'b.txt'), 'utf8')).toBe('personal b\n')
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(moved)
+    expect(retryBlocked.calls.some(key => key.startsWith('git reset') || key.startsWith('git checkout'))).toBe(false)
+
+    // With both files moved out of the way the same guarded retry lands: the branch is reset
+    // back to the previous commit with --keep, the recreated contents survive aside, and the
+    // old release's files are back.
+    renameSync(join(checkout, 'a.txt'), join(checkout, 'a.saved'))
+    renameSync(join(checkout, 'b.txt'), join(checkout, 'b.saved'))
+    const retryOk = realGitRunner(env, (args) => {
+      if (args[0] === 'run' && args[1] === 'build') {
+        touchDist(checkout)
+        return { ...OK }
+      }
+      return { ...OK }
+    }, checkout)
+    const okIo = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner: retryOk.runner,
+      stdout: okIo.stdout,
+      stderr: okIo.stderr,
+      rollback: previous,
+    })).toBe(0)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
+    expect(git(['rev-parse', 'main'], checkout)).toBe(previous)
+    expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('one\n')
+    expect(readFileSync(join(checkout, 'a.txt'), 'utf8')).toBe('a old\n')
+    expect(readFileSync(join(checkout, 'b.txt'), 'utf8')).toBe('b old\n')
+    expect(readFileSync(join(checkout, 'a.saved'), 'utf8')).toBe('personal a\n')
+    expect(readFileSync(join(checkout, 'b.saved'), 'utf8')).toBe('personal b\n')
+    expect(okIo.lines.join('\n')).toContain(`Rolled back dst (checkout) to ${previous.slice(0, 12)}`)
+    expect(retryOk.calls).toContain(`git reset --keep ${previous}`)
+    expect(okIo.errors.filter(line => !line.startsWith('warning: using a non-default repository'))).toEqual([])
+  }, 30_000)
 })
 
 describe('runUpdate: SIGINT/SIGTERM handling', () => {

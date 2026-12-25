@@ -280,6 +280,13 @@ interface PopupPress {
   signature: string
 }
 
+/**
+ * Which view owns the bottom rows of the frame: the active picker or approval modal, the
+ * `Ctrl+F` search bar, the `/` command menu, the `@` file menu, the `?` help grid, or the
+ * plain footer.
+ */
+type BottomPanel = 'picker' | 'search' | 'menu' | 'mention' | 'help' | 'footer'
+
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
   titles: 'folded to “Thinking...” (the default; click to expand)',
   full: 'each step’s whole reasoning shown',
@@ -350,6 +357,22 @@ function questionPicker(question: QuestionItem, index: number, total: number, ch
     allowTyped: !multi,
   }
 }
+
+/**
+ * One open picker instance, tagged with the generation that identifies the transition
+ * that opened it (Round-4 T02).
+ *
+ * A picker's selected row used to live only in React state, so a coalesced key chunk
+ * (`↓` + Enter in one stdin write) read the previous render's index when Enter arrived and
+ * chose the row the user had just moved off — for the rewind confirmation step that meant
+ * restoring the working tree after the user picked "conversation only". Every instance now
+ * keeps its selection in a synchronous mirror (`livePicker`): a row move updates the mirror
+ * first and then schedules the repaint, a transition (opening, replacing or closing a
+ * picker, including the rewind list → confirmation step) starts a new generation whose
+ * selection is its own first row, and a key handled against a frame that painted an older
+ * generation is ignored, so a replaced step takes its own fresh action.
+ */
+type PickerInstance = Picker & { gen: number }
 
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
@@ -477,7 +500,77 @@ export function App({
   const draft = useRef('')
   const historyWarned = useRef(false)
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
-  const [picker, setPicker] = useState<Picker | undefined>(undefined)
+  /**
+   * The picker currently open, readable synchronously.
+   *
+   * This ref — not the `picker` state a render painted — is the authority for every
+   * non-approval picker: moves, filter edits and transitions all go through {@link setPicker},
+   * which records the new instance here before scheduling the repaint, so a key arriving in
+   * the same stdin chunk as the arrow that moved the selection still resolves against the
+   * row the arrow reached (Round-4 T02). `gen` identifies the transition: a fresh picker
+   * object (an open, a step change, a close) gets a new generation and starts on its own
+   * first row, while a move or filter edit carries the current generation through.
+   */
+  const livePicker = useRef<PickerInstance | undefined>(undefined)
+  const pickerGen = useRef(0)
+  /**
+   * Which view owns the bottom rows as the last painted frame laid them out, mirrored
+   * synchronously so a mouse event arriving before that frame repaints still knows a
+   * transition has begun (Round-4 T04).
+   *
+   * `bottomPanel` is computed while rendering, so the key handler that opens the `Ctrl+F`
+   * search bar and a mouse report landing in the same tick both still see the previous
+   * frame's panel: hit-testing read that stale paint and armed a hidden `/` menu row under
+   * the search bar. This mirror is written by every view transition (and by each painted
+   * frame); hit-testing is enabled only while it agrees with the panel the frame painted.
+   * `undefined` means a transition's outcome is not known until the next frame (the picker
+   * closed, the diff overlay opened), so nothing in the bottom rows may be hit meanwhile.
+   */
+  const livePanel = useRef<BottomPanel | undefined>(undefined)
+  const [picker, setPickerState] = useState<PickerInstance | undefined>(undefined)
+  /**
+   * Open, replace, move, edit or close the active picker.
+   *
+   * A plain `Picker` value (no `gen`) is a new instance: the generation advances and the
+   * selection starts at its own `index`. A value that carries the `gen` of the instance
+   * being moved (a row move, a filter edit, a question row toggle) keeps that generation,
+   * so keys in the same chunk still resolve against it. `undefined` closes the picker and
+   * retires its generation.
+   */
+  const setPicker = (
+    next: Picker | PickerInstance | undefined | ((current: PickerInstance | undefined) => PickerInstance | undefined),
+  ): void => {
+    const previous = livePicker.current
+    const resolved = typeof next === 'function' ? next(previous) : next
+    if (resolved === undefined) {
+      pickerGen.current += 1
+      livePicker.current = undefined
+      // Closing a picker ends any press armed on its rows: the release lands on a view that
+      // no longer holds that row (Round-4 T03). Which view takes the bottom rows back is
+      // only known once the next frame paints (the `/` menu may reopen, or the footer), so
+      // bottom-row hit-testing stays off until then (Round-4 T04).
+      pickerPress.current = undefined
+      livePanel.current = undefined
+      setPickerState(undefined)
+      return
+    }
+    const given = (resolved as { gen?: number }).gen
+    const gen = typeof given === 'number' ? given : (pickerGen.current += 1)
+    // Opening a picker, replacing it, or advancing to another step (the rewind target list →
+    // its restore-files confirmation) starts a new generation, and a pending mouse press
+    // armed on the previous step ends synchronously: releasing over rows that only look like
+    // the ones pressed confirms nothing (Round-4 T03). A move inside the same instance — a
+    // click or arrow carries its own generation through — keeps the press alive for its
+    // release.
+    if (previous === undefined || previous.gen !== gen) {
+      pickerPress.current = undefined
+      // The picker owns the bottom rows from this instant, before the frame paints: a mouse
+      // event in the same tick must not hit the menu the picker is replacing (Round-4 T04).
+      livePanel.current = 'picker'
+    }
+    livePicker.current = { ...resolved, gen }
+    setPickerState(livePicker.current)
+  }
   const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
   /**
    * The approval modal's selected row, readable synchronously.
@@ -497,8 +590,18 @@ export function App({
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
-  /** The turn the double-Esc picker's second step is confirming. */
-  const [rewindChoice, setRewindChoice] = useState<{ turnsBack: number; text: string } | undefined>(undefined)
+  /**
+   * The turn the double-Esc picker's second step is confirming, readable synchronously.
+   *
+   * The confirmation step is a picker instance of its own, and the turn it confirms is set
+   * in the same synchronous transition that opens it — a `Picker` state render would still
+   * be the previous step when the confirmation key arrives in the same stdin chunk
+   * (Round-4 T02). Nothing paints it directly, so a ref is the whole state.
+   */
+  const rewindChoice = useRef<{ turnsBack: number; text: string } | undefined>(undefined)
+  const setRewindChoice = (next: { turnsBack: number; text: string } | undefined): void => {
+    rewindChoice.current = next
+  }
   /** Ctrl+F: transcript search mode, its query and the match the viewport is on. */
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -523,8 +626,49 @@ export function App({
   const press = useRef<{ x: number; y: number } | undefined>(undefined)
   const selectionGesture = useRef<SelectionGesture | undefined>(undefined)
   const lastTextClick = useRef<TextClickState | undefined>(undefined)
-  const pickerPress = useRef<{ x: number; y: number; row: number } | undefined>(undefined)
+  /**
+   * A mouse press armed on a picker row: where it landed, which row it named, the value that
+   * row stood for, and what the frame showed at that moment — the approval request's id, or
+   * the picker instance's `gen` (Round-4 T03).
+   *
+   * A release answers only the very target the press was armed against: a press on A's Allow
+   * released after A was rejected and B took the modal over confirms nothing (Round-4 T01),
+   * and a press on one picker step released after the picker moved to another step — the
+   * rewind target list opening its restore-files confirmation — confirms nothing either:
+   * every picker transition clears the pending press synchronously ({@link setPicker}) and
+   * the release re-reads the row's value off the live instance before committing
+   * (Round-4 T02, T03).
+   */
+  const pickerPress = useRef<{ x: number; y: number; row: number; value: string; approvalId?: string; gen?: number } | undefined>(undefined)
   const popupPress = useRef<PopupPress | undefined>(undefined)
+  /**
+   * Drop every pending mouse press, synchronously.
+   *
+   * A press armed on a picker row or a popup row belongs to the view that was on screen when
+   * it landed. Any transition to another view — a picker step, the search bar, the help
+   * grid, a diff overlay, the approval inspect view — ends it in the same tick, so the
+   * release can never commit against rows that replaced the ones pressed (Round-4 T03).
+   */
+  const invalidatePointerPresses = (): void => {
+    pickerPress.current = undefined
+    popupPress.current = undefined
+  }
+  /**
+   * Begin a view transition that takes the bottom rows over — or hands them back.
+   *
+   * The panel a frame paints (`bottomPanel`) is only recomputed when React renders, so the
+   * key handler opening the search bar and a mouse event arriving in the same tick both
+   * still see the frame that was on screen before. Reading that stale paint armed the hidden
+   * `/` menu under the search bar, and a release in the same tick ran `rewindSession(1)`
+   * (Round-4 T04). The transition records the panel it is heading to — `undefined` when
+   * only the next frame knows how the bottom rows end up — and drops every pending press in
+   * this same tick; bottom-row hit-testing is off until a painted frame agrees with the
+   * mirror again.
+   */
+  const beginPanelTransition = (panel: BottomPanel | undefined): void => {
+    livePanel.current = panel
+    invalidatePointerPresses()
+  }
   const busySince = useRef<number | undefined>(undefined)
   /** When the last idle Esc landed: a second one inside DOUBLE_ESC_MS rewinds. */
   const lastEsc = useRef<number | undefined>(undefined)
@@ -639,6 +783,10 @@ export function App({
     setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
     setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
     press.current = undefined; pickerPress.current = undefined; popupPress.current = undefined
+    // A session switch closes every view (search, help, pickers, the diff overlay) at once:
+    // bottom-row hit-testing stays off until the new session's first frame paints
+    // (Round-4 T04).
+    livePanel.current = undefined
     setRewindChoice(undefined); lastEsc.current = undefined
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
@@ -1270,11 +1418,19 @@ export function App({
       return
     }
     if (current.action === 'approval') {
+      // The request this row was chosen for: the modal that painted the choice names it,
+      // and an action computed against a request that has since been replaced answers
+      // nothing instead of the request now on screen (Round-4 T01).
+      const approvalId = current.approvalId
+      const live = controller.getSnapshot().pendingApproval
+      if (approvalId === undefined || live === undefined || live.id !== approvalId) return
       // A profile may add its own choices (Flare's `Allow for session`) and handles
-      // them itself; anything else is one of the protocol's outcomes.
+      // them itself; anything else is one of the protocol's outcomes. The id rides along
+      // into the profile hook so a grant that awaited the bridge still answers the request
+      // the user actually chose for.
       if (profile?.approval?.handleApprovalChoice !== undefined
-        && await profile.approval.handleApprovalChoice(row.value, controller)) return
-      controller.answerApproval(row.value as ApprovalOutcome)
+        && await profile.approval.handleApprovalChoice(row.value, controller, approvalId)) return
+      controller.answerApproval(row.value as ApprovalOutcome, approvalId)
       return
     }
     if (current.action === 'question') {
@@ -1352,7 +1508,7 @@ export function App({
       return
     }
     if (current.action === 'rewind-confirm') {
-      const choice = rewindChoice
+      const choice = rewindChoice.current
       setPicker(undefined)
       setRewindChoice(undefined)
       if (choice === undefined) return
@@ -1499,16 +1655,26 @@ export function App({
         res.notRepo === true ? 'Not a git repository' : `diff failed: ${res.error}`,
         res.notRepo === true ? 'dim' : 'err',
       )
-      if (keepScroll) setDiffOverlay(undefined)
+      if (keepScroll) {
+        beginPanelTransition(undefined)
+        setDiffOverlay(undefined)
+      }
       return
     }
     if (res.files.length === 0 && res.untrackedFiles.length === 0 && res.stagedDiff.length === 0 && res.unstagedDiff.length === 0) {
       showFlash(`Working tree clean (${res.branch})`, 3)
       controller.addNotice(`Working tree clean (${res.branch})`, 'dim')
-      if (keepScroll) setDiffOverlay(undefined)
+      if (keepScroll) {
+        beginPanelTransition(undefined)
+        setDiffOverlay(undefined)
+      }
       return
     }
     const maxScroll = Math.max(0, buildDiffOverlayLines(res, tab, width).length - overlayViewport)
+    // The overlay owns the frame from here on: a press armed on the view underneath it ends
+    // in this tick, and bottom-row hit-testing stays off until the overlay's own frame paints
+    // (Round-4 T03, T04).
+    beginPanelTransition(undefined)
     setDiffOverlay(current => {
       // A refresh that lands after the overlay was closed must not reopen it.
       if (keepScroll && current === undefined) return current
@@ -1878,7 +2044,12 @@ export function App({
   // Sync the approval selection before anything reads or paints it: a different request
   // starts on its own first row, and a repaint already queued by the effect below can never
   // carry the previous request's row over (re-audit R01).
-  if (approvalChoice.current.id !== approval?.id) approvalChoice.current = { id: approval?.id, index: 0 }
+  if (approvalChoice.current.id !== approval?.id) {
+    approvalChoice.current = { id: approval?.id, index: 0 }
+    // A press armed on the previous approval's rows belongs to that request: the rows of
+    // the replacement are a different target even where they line up (Round-4 T03).
+    pickerPress.current = undefined
+  }
   /**
    * The id of the approval the controller is asking about *right now*. A key handled in the
    * same tick as a replaced or newly arrived approval still closes over the previous
@@ -1886,6 +2057,13 @@ export function App({
    * live snapshot, not from that closure (re-audit R01).
    */
   const liveApprovalId = (): string | undefined => controller.getSnapshot().pendingApproval?.id
+  /**
+   * Whether the approval this render painted is still the request the controller is asking
+   * about. Every action on the modal — navigation, confirmation, cancellation, a click —
+   * requires it: a key handled against a request that has since been replaced is a no-op
+   * until the new request has painted and received its own action (Round-4 T01).
+   */
+  const paintedApprovalLive = (): boolean => approval !== undefined && approval.id === liveApprovalId()
   /**
    * The approval row a key must act on: the synchronous ref when it belongs to the live
    * request, the first row otherwise — a coalesced `↓` + Enter then confirms the row the
@@ -1900,9 +2078,14 @@ export function App({
    * Move the approval selection: the ref updates in the same tick, so a coalesced `↓` +
    * Enter (or a click on a row then Enter) confirms the row the user moved to. The tick
    * schedule only paints it.
+   *
+   * The move is scoped to the request this render painted: an arrow (or a press) computed
+   * against a request that has been replaced moves nothing, so a selection armed for A can
+   * never carry over to B (Round-4 T01).
    */
   const selectApprovalRow = (index: number): void => {
-    const id = liveApprovalId() ?? approval?.id
+    const id = approval?.id
+    if (id === undefined || id !== liveApprovalId()) return
     if (approvalChoice.current.id === id && approvalChoice.current.index === index) return
     approvalChoice.current = { id, index }
     setApprovalTick(tick => tick + 1)
@@ -1930,7 +2113,14 @@ export function App({
   const approvalPreviewRows = approval === undefined
     ? undefined
     : (approvalView?.preview ?? approvalPreview(approval, state.items))
-  const activePicker: Picker | undefined = approval !== undefined
+  /**
+   * The picker this frame paints.
+   *
+   * For a non-approval picker the `gen` of the instance it came from rides along, so a key
+   * or click handler can tell whether the frame it belongs to is still the open instance or
+   * has been replaced since (Round-4 T02).
+   */
+  const activePicker: (Picker & { gen?: number }) | undefined = approval !== undefined
     ? {
         action: 'approval', approvalId: approval.id, title: `Allow ${approvalName}?`,
         ...(approvalSubtitle === undefined ? {} : { subtitle: approvalSubtitle }),
@@ -2119,7 +2309,7 @@ export function App({
    * ever reach the view that is actually on screen, so the `Ctrl+F` search bar or the `?`
    * help grid standing over the `/` menu cannot dispatch a hidden command (re-audit R03).
    */
-  const bottomPanel: 'picker' | 'search' | 'menu' | 'mention' | 'help' | 'footer' = activePicker !== undefined
+  const bottomPanel: BottomPanel = activePicker !== undefined
     ? 'picker'
     : searchOpen
       ? 'search'
@@ -2128,6 +2318,11 @@ export function App({
         : mentionView.length > 0
           ? 'mention'
           : helpOpen ? 'help' : 'footer'
+  /**
+   * This frame is the view that now owns the bottom rows: whatever transition ran while it
+   * was being built is committed, so bottom-row hit-testing is live again (Round-4 T04).
+   */
+  livePanel.current = bottomPanel
   const bottomLines: RenderedLine[] = bottomPanel === 'picker'
     ? []
     : bottomPanel === 'search'
@@ -2431,6 +2626,14 @@ export function App({
 
   const handleMouse = (event: SgrMouseEvent): void => {
     if (!fullscreen || !mouseCapture) return
+    /**
+     * Whether the bottom rows of the frame this closure painted are still the view that owns
+     * them now. A transition (search opening, a picker opening or closing, the help grid, the
+     * diff overlay, a session switch) records where it is heading the instant it begins, so
+     * a press or release arriving before the repaint finds the mirror disagreeing with the
+     * painted panel and hits nothing until a frame painted the new view (Round-4 T04).
+     */
+    const panelHit = livePanel.current === bottomPanel
     const direction = wheelDirection(event.button)
     if (diffOverlay !== undefined) {
       // The overlay owns the wheel while it is open: it scrolls the diff, nothing else.
@@ -2450,12 +2653,16 @@ export function App({
       // The approval prompt keeps the transcript scrollable (wheel scrolls the buffer; Up/Down or click
       // still choose Allow/Reject). List pickers keep wheel-for-selection.
       if (activePicker !== undefined && pickerView !== undefined && activePicker.action !== 'approval') {
-        const shown = pickerShown(activePicker)
+        // The list picker the wheel scrolls is the one open now, not the frame's copy: a
+        // wheel notch landing with an arrow key must move the same selection (Round-4 T02).
+        const live = livePicker.current
+        if (live === undefined) return
+        const shown = pickerShown(live)
         if (shown.length === 0) return
-        const pos = Math.max(0, shown.indexOf(pickerView.index ?? -1))
+        const pos = Math.max(0, shown.indexOf(live.index ?? -1))
         const next = shown[Math.max(0, Math.min(shown.length - 1, pos + direction))]
         if (next === undefined) return
-        setPicker({ ...activePicker, index: next })
+        setPicker({ ...live, index: next })
         return
       }
       setSelection(undefined)
@@ -2474,9 +2681,29 @@ export function App({
       if (activePicker !== undefined) {
         const hit = pickerPress.current
         pickerPress.current = undefined
-        if (hit !== undefined && hit.x === event.x && hit.y === event.y) {
-          const row = effectiveRows(activePicker)[hit.row]
-          if (row !== undefined) void choosePicker(activePicker, row)
+        if (panelHit && hit !== undefined && hit.x === event.x && hit.y === event.y) {
+          // An approval release answers the request the press was armed against: a hold
+          // that started on A's modal and ends on B's confirms neither (Round-4 T01).
+          if (activePicker.action === 'approval') {
+            if (hit.approvalId !== activePicker.approvalId || !paintedApprovalLive()) return
+            const row = effectiveRows(activePicker)[hit.row]
+            // The row under the press must still stand for the value it was armed on: a
+            // repaint the press outlived (the full-command inspect view) confirms nothing
+            // (Round-4 T03).
+            if (row === undefined || row.value !== hit.value) return
+            void choosePicker(activePicker, row)
+            return
+          }
+          // A list-picker release answers the step the press was armed on: the picker open
+          // now must be that same instance (`gen`), and the row it lands on must still stand
+          // for the value the pressed row named — a hold that started on the rewind target
+          // list and ends on the restore-files confirmation's row confirmed that step
+          // instead (Round-4 T02, T03).
+          const live = livePicker.current
+          if (live === undefined || live.gen !== hit.gen || live.gen !== activePicker.gen) return
+          const row = effectiveRows(live)[hit.row]
+          if (row === undefined || row.value !== hit.value) return
+          void choosePicker(live, row)
         }
         return
       }
@@ -2493,7 +2720,7 @@ export function App({
         // another view taking the bottom rows over used to run whatever had moved under the
         // pointer (re-audit R03, re-audit R04).
         if (hit.x !== event.x || hit.y !== event.y) return
-        if (paintedPopup === undefined || paintedPopup.kind !== hit.kind) return
+        if (!panelHit || paintedPopup === undefined || paintedPopup.kind !== hit.kind) return
         if (popupSignature(hit.kind) !== hit.signature) return
         if (popupTargetIdentity(hit.kind, hit.index) !== hit.identity) return
         if (hit.kind === 'menu') {
@@ -2539,15 +2766,32 @@ export function App({
     }
     if (!isLeftButton(event)) return
     press.current = { x: event.x, y: event.y }
-    if (activePicker !== undefined && pickerView !== undefined) {
+    if (panelHit && activePicker !== undefined && pickerView !== undefined) {
       selectionGesture.current = undefined
       setSelection(undefined)
+      // A press on the approval modal only arms for the request it painted: after a
+      // replacement the visible rows belong to a request the press never saw (Round-4 T01).
+      if (activePicker.action === 'approval' && !paintedApprovalLive()) return
+      // The list picker this frame painted must still be the one open: a click landing on a
+      // frame whose step has already been replaced (`gen` moved on) arms nothing
+      // (Round-4 T02).
+      const live = activePicker.action === 'approval' ? activePicker : livePicker.current
+      if (live === undefined) return
+      if (activePicker.action !== 'approval' && live.gen !== activePicker.gen) return
       const lineIndex = event.y - pickerTop
       const row = lineIndex >= 0 ? pickerView.lineRows[lineIndex] : undefined
-      if (row !== undefined && row >= 0) {
-        if (activePicker.action === 'approval') selectApprovalRow(row)
-        else setPicker({ ...activePicker, index: row })
-        pickerPress.current = { x: event.x, y: event.y, row }
+      // The row's own value is part of what the press is armed on: the release re-reads it
+      // and commits only when the row under the pointer still stands for it (Round-4 T03).
+      const rowEntry = row !== undefined && row >= 0 ? effectiveRows(live)[row] : undefined
+      if (row !== undefined && rowEntry !== undefined) {
+        if (live.action === 'approval') selectApprovalRow(row)
+        else setPicker({ ...live, index: row })
+        pickerPress.current = {
+          x: event.x, y: event.y, row, value: rowEntry.value,
+          ...(live.action === 'approval' && live.approvalId !== undefined
+            ? { approvalId: live.approvalId }
+            : { gen: live.gen }),
+        }
       }
       return
     }
@@ -2555,8 +2799,9 @@ export function App({
     // Only the popup that is actually painted at the bottom of the frame can be clicked: while
     // the search bar, the help grid or a picker owns those rows the menu underneath is
     // invisible, and arming its targets made a click on the visible search bar run a hidden
-    // slash command (re-audit R03).
-    if (paintedPopup !== undefined && inPopupBlock(paintedPopup.rows, paintedPopup.top, event.y)) {
+    // slash command (re-audit R03) — nor one whose view a transition in flight is already
+    // replacing (Round-4 T04).
+    if (panelHit && paintedPopup !== undefined && inPopupBlock(paintedPopup.rows, paintedPopup.top, event.y)) {
       selectionGesture.current = undefined
       setSelection(undefined)
       // The row under the pointer names its own choice (no row arithmetic): the pagination
@@ -2621,13 +2866,40 @@ export function App({
   useEffect(() => {
     // Ink drops SGR mouse reports before useInput, so read them off stdin directly (partial frames buffered).
     let pending = ''
+    /**
+     * Mouse events parsed off stdin and waiting for their turn.
+     *
+     * Ink reads keys through a `readable` listener, which runs on the next tick of the
+     * event loop (and repaints on its own throttle), while this `data` listener runs
+     * synchronously inside the write that delivered the chunk. A key and a mouse report
+     * that arrived together — `Ctrl+F` immediately followed by a click — were therefore
+     * handled in the opposite order from the one they were sent in: the click ran against a
+     * screen the key had already replaced (Round-4 T04). The events are queued and handled
+     * in a microtask, which runs after Ink's queued input has been dispatched, so every
+     * mouse event is processed against the state its own chunk left behind.
+     */
+    const queued: SgrMouseEvent[] = []
+    let flushing = false
+    const flush = (): void => {
+      flushing = false
+      while (queued.length > 0) {
+        const event = queued.shift()
+        if (event !== undefined) mouseRef.current(event)
+      }
+    }
     const onData = (data: Buffer | string): void => {
       pending += typeof data === 'string' ? data : data.toString('utf8')
       const pattern = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
       let last = 0
       for (const match of pending.matchAll(pattern)) {
         const events = parseMouseChunk(match[0])
-        if (events !== undefined) for (const event of events) mouseRef.current(event)
+        if (events !== undefined) {
+          for (const event of events) queued.push(event)
+          if (!flushing) {
+            flushing = true
+            queueMicrotask(flush)
+          }
+        }
         last = (match.index ?? 0) + match[0].length
       }
       const rest = pending.slice(last)
@@ -2710,7 +2982,13 @@ export function App({
         setDiffOverlay(current => current === undefined ? current : { ...current, tab: nextTab, scroll: 0 })
         return
       }
-      if (key.escape || (chunk === 'q' && plain) || (key.ctrl && chunk === 'c')) { setDiffOverlay(undefined); return }
+      if (key.escape || (chunk === 'q' && plain) || (key.ctrl && chunk === 'c')) {
+        // Closing the overlay hands the screen back to the view underneath; bottom-row
+        // hit-testing waits for the frame that paints it (Round-4 T04).
+        beginPanelTransition(undefined)
+        setDiffOverlay(undefined)
+        return
+      }
       if (chunk === 'r' && plain) { void openDiffOverlay(diffOverlay.tab, true); return }
       if (key.upArrow || (chunk === 'k' && plain)) { scrollTo(overlayScroll - 1); return }
       if (key.downArrow || (chunk === 'j' && plain)) { scrollTo(overlayScroll + 1); return }
@@ -2721,21 +2999,41 @@ export function App({
       return
     }
     if (activePicker !== undefined && pickerView !== undefined) {
-      if (activePicker.action === 'approval') {
-        // The modal was closed (or its request answered) between this render and this key:
-        // answering now would cancel or confirm a request that is no longer pending.
-        if (liveApprovalId() === undefined) return
+      // Every non-approval picker resolves its keys against the instance that is open now
+      // (`livePicker`), not the copy this frame painted: a coalesced `↓` + Enter in one
+      // stdin write must confirm the row the arrow reached (Round-4 T02). A key handled
+      // against a frame whose step has already been replaced (an older `gen`) acts on
+      // nothing — the new step takes its own fresh action, exactly as an approval needs its
+      // own action for a fresh request (Round-4 T01).
+      if (activePicker.action !== 'approval') {
+        const liveNow = livePicker.current
+        if (liveNow === undefined || liveNow.gen !== activePicker.gen) return
+      }
+      /** The picker these keys act on: the live instance, or the painted approval modal. */
+      const pickerNow: Picker & { gen?: number } = activePicker.action === 'approval'
+        ? activePicker
+        : (livePicker.current as PickerInstance)
+      if (pickerNow.action === 'approval') {
+        // The modal painted one request, and only that request takes these keys: when the
+        // request was answered or replaced between this render and this key, navigating,
+        // confirming or cancelling now would act on a request the user never chose for
+        // (Round-4 T01).
+        if (!paintedApprovalLive()) return
         // `v` toggles the full-command inspect view; while it is open the arrows and paging
         // keys scroll the command and Esc returns to the modal (it does not cancel the
         // approval). Enter does nothing there — approving needs a look at the choices, so
         // leave the inspect view first.
         if (approvalPreviewRowsTotal > 0 && !key.ctrl && !key.meta && chunk === 'v') {
+          // The inspect view repaints the modal's rows, so a press armed on the choice
+          // rows ends here instead of confirming whatever lands in the same position
+          // (Round-4 T03).
+          invalidatePointerPresses()
           setApprovalInspect(current => !current)
           setApprovalInspectScroll(0)
           return
         }
         if (approvalInspectActive) {
-          const windowRows = Math.max(1, pickerInspectWindow(activePicker, width, pickerMaxLines ?? Math.max(1, rows - 1)))
+          const windowRows = Math.max(1, pickerInspectWindow(pickerNow, width, pickerMaxLines ?? Math.max(1, rows - 1)))
           const maxScroll = Math.max(0, approvalPreviewRowsTotal - windowRows)
           // Clamp the stored scroll before applying a delta: a terminal resized larger after
           // `End` leaves the state past the new end, and the first `↑` must move at once.
@@ -2769,26 +3067,31 @@ export function App({
         if (anchor !== null && key.end) { setAnchor(null); return }
         if (anchor !== null && key.home) { setAnchor(0); return }
       }
-      const pickerRows = effectiveRows(activePicker)
-      const shown = pickerShown(activePicker)
+      const pickerRows = effectiveRows(pickerNow)
+      const shown = pickerShown(pickerNow)
       /**
-       * The row the picker's actions resolve against. For an approval it is the synchronous
-       * ref, not the painted `pickerView.index`: coalesced `↓` + Enter reads the selection
-       * the arrows just moved to instead of the one the last render painted (re-audit R01).
+       * The row the picker's actions resolve against, always the synchronous selection: for
+       * an approval the ref keyed by the request id, for a list picker the live instance's
+       * own `index`. Neither reads the painted `pickerView.index`, so coalesced `↓` + Enter
+       * reads the row the arrow just moved to instead of the one the last render painted
+       * (re-audit R01, Round-4 T02).
        */
-      const livePickerIndex = (): number | undefined => (activePicker.action === 'approval'
+      const livePickerIndex = (): number | undefined => (pickerNow.action === 'approval'
         ? approvalSelection()
-        : pickerView.index)
+        : pickerNow.index)
       const move = (step: number): void => {
         if (shown.length === 0) return
         const pos = Math.max(0, shown.indexOf(livePickerIndex() ?? -1))
         const next = shown[(pos + step + shown.length) % shown.length] ?? 0
-        if (activePicker.action === 'approval') selectApprovalRow(next)
-        else setPicker({ ...activePicker, index: next })
+        if (pickerNow.action === 'approval') selectApprovalRow(next)
+        else setPicker({ ...pickerNow, index: next })
       }
       if (key.escape) {
-        if (activePicker.action === 'approval') controller.answerApproval('cancelled')
-        else if (activePicker.action === 'question') {
+        // Esc cancels exactly the request the modal painted — never whatever request
+        // happens to be live at this instant (Round-4 T01).
+        if (pickerNow.action === 'approval') {
+          if (pickerNow.approvalId !== undefined) controller.answerApproval('cancelled', pickerNow.approvalId)
+        } else if (pickerNow.action === 'question') {
           setPicker(undefined)
           setQuestionFlow(undefined)
           controller.cancelQuestion()
@@ -2803,23 +3106,23 @@ export function App({
       // nothing matched. `pickerView.index` is undefined when nothing is visible.
       const selectedIndex = livePickerIndex()
       const selectedRow = selectedIndex === undefined ? undefined : pickerRows[selectedIndex]
-      if (activePicker.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
+      if (pickerNow.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
         if (key.return || chunk === ' ') {
-          if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
+          if (selectedRow !== undefined) void choosePicker(pickerNow, selectedRow)
           return
         }
       }
       if (key.return) {
-        if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
+        if (selectedRow !== undefined) void choosePicker(pickerNow, selectedRow)
         return
       }
-      if (activePicker.filterable) {
+      if (pickerNow.filterable) {
         if (key.backspace || key.delete) {
-          setPicker({ ...activePicker, filter: [...activePicker.filter].slice(0, -1).join(''), index: 0 })
+          setPicker({ ...pickerNow, filter: [...pickerNow.filter].slice(0, -1).join(''), index: 0 })
           return
         }
         if (!key.ctrl && !key.meta && !key.escape && !key.return && !key.tab && chunk.length > 0) {
-          setPicker({ ...activePicker, filter: activePicker.filter + chunk, index: 0 })
+          setPicker({ ...pickerNow, filter: pickerNow.filter + chunk, index: 0 })
           return
         }
       }
@@ -2828,13 +3131,18 @@ export function App({
     if (helpOpen) {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setHelpPage(page => Math.max(0, page - 1)); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { setHelpPage(page => Math.min(helpGrid.pages - 1, page + 1)); return }
-      if (key.escape || key.return || chunk === '?') { setHelpOpen(false); return }
+      if (key.escape || key.return || chunk === '?') {
+        beginPanelTransition(undefined)
+        setHelpOpen(false)
+        return
+      }
       return
     }
     if (searchOpen) {
       // Search mode owns the keyboard until Esc (or Ctrl+F again) closes it: typing edits
       // the query, Enter / Ctrl+N / ↓ step forward and Ctrl+P / ↑ back.
       if (key.escape || (key.ctrl && chunk === 'f')) {
+        beginPanelTransition(undefined)
         setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
         return
       }
@@ -2944,9 +3252,18 @@ export function App({
       return
     }
     if (key.ctrl && chunk === 'r') { openHistoryPicker(); return }
-    if (fullscreen && key.ctrl && chunk === 'f') { setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return }
+    if (fullscreen && key.ctrl && chunk === 'f') {
+      // The search bar takes the bottom rows over: any press armed on the view it replaces
+      // ends in this same tick, and bottom-row hits stay off until the search bar's own
+      // frame paints (Round-4 T03, T04).
+      beginPanelTransition('search')
+      setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return
+    }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
-    if (chunk === '?' && draftText.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
+    if (chunk === '?' && draftText.length === 0 && !key.ctrl && !key.meta) {
+      beginPanelTransition('help')
+      setHelpOpen(true); setHelpPage(0); return
+    }
 
     if (livePopups.mentionToken !== undefined && livePopups.mentionMatches.length > 0) {
       const count = livePopups.mentionMatches.length
@@ -3182,9 +3499,14 @@ export function App({
     const pasted = normalizePaste(text)
     if (pasted.length === 0 || helpOpen || diffOverlay !== undefined) return
     if (activePicker !== undefined && pickerView !== undefined) {
-      if (activePicker.filterable) {
+      // The filter field belongs to the picker open now: a paste landing with a key that
+      // moved the selection appends to the live filter, and a paste for a frame whose step
+      // was already replaced is dropped (Round-4 T02).
+      const live = livePicker.current
+      if (live === undefined || live.gen !== activePicker.gen) return
+      if (live.filterable) {
         const filterText = pasted.replace(/\s+/g, ' ')
-        setPicker({ ...activePicker, filter: activePicker.filter + filterText, index: 0 })
+        setPicker({ ...live, filter: live.filter + filterText, index: 0 })
       }
       return
     }

@@ -1817,3 +1817,21 @@ describe('narrow terminal wrapping (v0.5.3 S12)', () => {
     expect(rows.map(bodyText).join('')).toBe(answer)
   })
 })
+
+describe('pending prompt echoes stay in the live tail (Round-4 T17)', () => {
+  it('holds an echo waiting on the capture out of the static prefix, and releases it at dispatch', () => {
+    const notice: Item = { id: 1, kind: 'notice', text: 'PRIORITEM', style: 'dim' }
+    const echo: Item = { id: 2, kind: 'user', text: 'CANCELED' }
+    // Printed transcript is `notice`, then the echo: while the prompt still waits on the
+    // predecessor turn's capture its id is published as pending, so inline mode may commit
+    // the notice but must keep the echo in the mutable tail — a cancel removes that item
+    // again, and an appended-only `<Static>` could not take its row back.
+    const waiting = stateWith([notice, echo], { pendingEchoIds: [2] })
+    expect(mutableTailStart(waiting)).toBe(1)
+    // Once the prompt is dispatched its id leaves the pending set and the item is final.
+    const dispatched = stateWith([notice, echo], { pendingEchoIds: [] })
+    expect(mutableTailStart(dispatched)).toBe(2)
+    // A pending id that names no item of the transcript changes nothing.
+    expect(mutableTailStart(stateWith([notice], { pendingEchoIds: [2] }))).toBe(1)
+  })
+})

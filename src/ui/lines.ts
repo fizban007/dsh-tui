@@ -744,17 +744,27 @@ function shellLines(item: ShellItem, width: number, open: boolean, inTurn: boole
  *   same class could still join it and change the group's summary;
  * - a profile-owned item that reports itself live (`profile.items.isLiveItem`): its
  *   steps, output and meta keep changing until it settles;
- * - a local `!` shell card that is still running: its output grows until it exits.
+ * - a local `!` shell card that is still running: its output grows until it exits;
+ * - the optimistic `user` echo of a prompt (or steer) still waiting on the predecessor
+ *   turn's checkpoint capture (`state.pendingEchoIds`, Round-4 T17): its admission can be
+ *   invalidated by a cancel, a switch or a `/rewind`, which removes the item again — a row
+ *   printed to `<Static>` in the meantime would stay in the permanent transcript as if the
+ *   prompt had been sent.
  */
 export function mutableTailStart(state: SessionState, profile?: ProfileExtension): number {
   const activeProfile = activeProfileOf(state, profile)
   const items = state.items
   const answered = new Set<string>()
   for (const item of items) if (item.kind === 'tool-result') answered.add(item.callId)
+  const pendingEchoes = state.pendingEchoIds === undefined ? undefined : new Set(state.pendingEchoIds)
   let live = items.length
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]
     if (item === undefined) continue
+    if (pendingEchoes !== undefined && pendingEchoes.has(item.id)) {
+      live = Math.min(live, index)
+      break
+    }
     if (activeProfile.items?.isLiveItem?.(item) === true) {
       live = Math.min(live, index)
       break
@@ -1132,7 +1142,11 @@ export function buildLogLinesSplit(
   const profileStateSame = cache !== undefined && cache.profileState === state.profileState
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
-  if (keyHit && progressSame && profileStateSame && cache.items === items && cache.lines !== undefined) {
+  // `liveItem` is part of the check because it can move without the item array changing: a
+  // pending `user` echo leaves the live tail the moment its prompt is dispatched (the item
+  // stays, only `pendingEchoIds` shrinks — Round-4 T17), and a cached render would keep it
+  // in the tail, painting the sent prompt twice.
+  if (keyHit && progressSame && profileStateSame && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
     return {
       lines: cache.lines,
       liveStart: cache.liveLine ?? cache.lines.length,

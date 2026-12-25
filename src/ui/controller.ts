@@ -329,6 +329,10 @@ export class SessionController {
    * generation in the same tick it sends `session/cancel`, a switch or a rewind bumps it in
    * `withSwitch` — so the entry is dropped from the transcript instead of staying there as
    * a message the assistant never saw.
+   *
+   * The ids are published on the state as `pendingEchoIds` so the renderer keeps those
+   * echoes in its mutable tail: an inline `<Static>` that printed one could not take it back
+   * when the item is dropped (Round-4 T17).
    */
   private readonly pendingEchoes = new Map<number, { sessionId: string; admission: number; prompt: boolean }>()
   /**
@@ -538,8 +542,9 @@ export class SessionController {
     // new session waits for them.
     this.capturesInFlight.clear()
     // Echoes still waiting on those captures belong to the session being replaced; the
-    // transcript they were written into is gone with it (Round-3 R21).
+    // transcript they were written into is gone with it (Round-3 R21, Round-4 T17).
     this.pendingEchoes.clear()
+    this.publishPendingEchoes()
   }
 
   /**
@@ -605,17 +610,31 @@ export class SessionController {
    * the command only when nothing invalidated it while it waited, registering its card id
    * as an active local shell for as long as it runs (Round-3 R06).
    *
-   * Admission and registration are one synchronous step after the wait, so a `/rewind`
-   * that starts in between either bumps the admission generation (refusing the shell) or
-   * sees the shell in {@link activeShells} and refuses itself — the two can never run at
-   * the same time.
+   * Admission and registration are one synchronous continuation: the capture is awaited
+   * directly here and the session, generation, closing, `switching` and `switchDepth`
+   * checks run with no further `await` before {@link activeShells} takes the id, so a
+   * `/rewind` starting in this tick either takes the switch lock and bumps the admission
+   * generation (refusing the shell) or sees the shell already registered and refuses
+   * itself — there is no microtask gap where both could pass (Round-4 T05).
    *
    * @param id the shell card's transcript id (see {@link appendShell})
    * @returns whether the command may start; `false` means nothing ran and the card must be
    *   settled as cancelled
    */
   async awaitShellAdmission(id: number): Promise<boolean> {
-    if (!(await this.awaitCaptureAdmission())) return false
+    const sessionId = this.state.sessionId
+    const admission = this.admissionGen
+    await this.settleCapture()
+    // One synchronous continuation from here: nothing may await between the checks and the
+    // registration, or a rewind could enter the switch lock in that gap and still see the
+    // shell unregistered while this call reports it admitted (Round-4 T05).
+    if (this.closing
+      || this.state.sessionId !== sessionId
+      || admission !== this.admissionGen
+      || this.state.switching
+      || this.switchDepth > 0) {
+      return false
+    }
     this.activeShells.add(id)
     return true
   }
@@ -774,12 +793,42 @@ export class SessionController {
   }
 
   /**
-   * Book the optimistic `user` echo of a prompt or steer that is about to wait for the
-   * predecessor turn's checkpoint capture, under the admission it was booked with
-   * (Round-3 R21).
+   * Publish the ids of the echoes still waiting on a capture on the state, so every renderer
+   * keeps them in its mutable tail rather than committing them as transcript rows
+   * (Round-4 T17). Only a real change notifies: the common path holds no echo at all.
    */
-  private trackPendingEcho(id: number, sessionId: string, admission: number, prompt: boolean): void {
+  private publishPendingEchoes(): void {
+    const ids = [...this.pendingEchoes.keys()]
+    const current = this.state.pendingEchoIds ?? []
+    if (ids.length === current.length && ids.every((id, index) => id === current[index])) return
+    this.set({ pendingEchoIds: ids })
+  }
+
+  /**
+   * Write the optimistic `user` echo of a prompt or steer that is about to wait for the
+   * predecessor turn's checkpoint capture, and book it under the admission it was booked
+   * with (Round-3 R21, Round-4 T17).
+   *
+   * The item and its pending marker reach the state in one update: a renderer that painted
+   * the echo a moment before its id was published would see a settled user row and commit
+   * it to an append-only `<Static>`, which the cancellation of the admission could then no
+   * longer take back.
+   */
+  private appendPendingEcho(id: number, text: string, sessionId: string, admission: number, prompt: boolean): void {
     this.pendingEchoes.set(id, { sessionId, admission, prompt })
+    this.set({
+      items: [...this.state.items, { id, kind: 'user', text }],
+      pendingEchoIds: [...this.pendingEchoes.keys()],
+    })
+  }
+
+  /**
+   * Drop one echo from the pending set: the prompt either went out (its item is now a real
+   * transcript row, so the renderer may commit it) or its admission was invalidated and its
+   * item is removed separately.
+   */
+  private untrackPendingEcho(id: number): void {
+    if (this.pendingEchoes.delete(id)) this.publishPendingEchoes()
   }
 
   /** Drop one unsent echo item from the transcript, if it is still there. */
@@ -797,12 +846,15 @@ export class SessionController {
    */
   private invalidatePendingEchoes(): { prompt: boolean } {
     let prompt = false
+    let dropped = false
     for (const [id, entry] of [...this.pendingEchoes]) {
       if (entry.admission === this.admissionGen) continue
       this.pendingEchoes.delete(id)
+      dropped = true
       this.removeEchoItem(id)
       if (entry.prompt) prompt = true
     }
+    if (dropped) this.publishPendingEchoes()
     return { prompt }
   }
 
@@ -1104,12 +1156,22 @@ export class SessionController {
       this.set({ hint: 'still running' })
       return
     }
-    // The optimistic echo is tracked by id: if this prompt is cancelled (or a switch or
-    // rewind starts) while it waits for the capture below, it never reaches dsh and the
-    // item leaves the transcript again (Round-3 R21).
+    // A previous turn's checkpoint capture may still be snapshotting the working tree in
+    // the background: a prompt that reaches dsh before it finishes can mutate the tree and
+    // be captured as that turn's own state (review S06). Wait for the capture here — the
+    // composer stays responsive, because typing never waits on `submit`.
+    const requestSessionId = this.state.sessionId
+    // The admission this prompt was booked under: `cancel()` bumps the generation in the
+    // same tick it sends `session/cancel`, so a prompt parked on the capture sees that the
+    // user cancelled it meanwhile (re-audit H03).
+    const admission = this.admissionGen
+    // The optimistic echo is booked in the same synchronous step that writes it: if this
+    // prompt is cancelled (or a switch or rewind starts) while it waits for the capture
+    // below, it never reaches dsh and the item leaves the transcript again — and until it
+    // goes out the id stays published as a pending echo, so no renderer commits the row to
+    // an append-only `<Static>` it could never take back (Round-3 R21, Round-4 T17).
     const echoId = echo ? this.nextId++ : undefined
-    if (echoId !== undefined) this.append({ id: echoId, kind: 'user', text: clean })
-    if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
+    if (echoId !== undefined) this.appendPendingEcho(echoId, clean, requestSessionId, admission, true)
     // The prompt that starts this turn is that turn's label in the rewind picker (review
     // B05). A native command submitted with `echo: false` appends no user message, so its
     // turn starts with no label until a steer gives it one.
@@ -1121,16 +1183,6 @@ export class SessionController {
     // drain a follow-up onto the turn that is starting now.
     this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
-    // A previous turn's checkpoint capture may still be snapshotting the working tree in
-    // the background: a prompt that reaches dsh before it finishes can mutate the tree and
-    // be captured as that turn's own state (review S06). Wait for the capture here — the
-    // composer stays responsive, because typing never waits on `submit`.
-    const requestSessionId = this.state.sessionId
-    // The admission this prompt was booked under: `cancel()` bumps the generation in the
-    // same tick it sends `session/cancel`, so a prompt parked on the capture sees that the
-    // user cancelled it meanwhile (re-audit H03).
-    const admission = this.admissionGen
-    if (echoId !== undefined) this.trackPendingEcho(echoId, requestSessionId, admission, true)
     await this.settleCapture()
     if (this.closing || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
       // The session went away (or was replaced), or the prompt was cancelled while it
@@ -1139,19 +1191,22 @@ export class SessionController {
       // keep any queued follow-up parked instead of firing it onto the cancelled turn.
       const invalidated = admission !== this.admissionGen
       if (echoId !== undefined) {
-        this.pendingEchoes.delete(echoId)
         // An invalidated prompt never reached dsh, so its optimistic echo leaves the
         // transcript — and with no server turn behind it, the `stopping` flag the cancel
         // set would never be cleared by a reply (Round-3 R21).
         if (invalidated) this.removeEchoItem(echoId)
+        this.untrackPendingEcho(echoId)
       }
       this.set(invalidated ? { inFlight: false, stopping: false } : { inFlight: false })
       if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
       if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       return
     }
-    // The prompt is going out: its echo is the session's own message from here on.
-    if (echoId !== undefined) this.pendingEchoes.delete(echoId)
+    // The prompt is going out: its echo is the session's own message from here on, and a
+    // session with no title yet takes the prompt that actually reached dsh as its label —
+    // a prompt an admission invalidated never named the session (Round-4 T17).
+    if (echoId !== undefined) this.untrackPendingEcho(echoId)
+    if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
     // The receipt is counted before the request goes out, so a `session.query.completed`
     // that arrives before the promise resolves is still attributed to this query (review
     // B01). What it is worth is decided by the receipt itself, in `recordQueryReceipt`.
@@ -1287,12 +1342,6 @@ export class SessionController {
       await this.submit(clean)
       return
     }
-    const echoId = this.nextId++
-    this.append({ id: echoId, kind: 'user', text: clean })
-    // A steer belongs to the turn it steers: it only names that turn when nothing else
-    // has (a turn started by a native command), so a follow-up never renames it (review B05).
-    if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
-    this.set({ hint: '' })
     // A steer can race the capture a just-ended turn left running: wait for it so the
     // steered prompt cannot mutate the tree the capture is snapshotting (review S06). The
     // transcript already shows what was typed, so typing stays responsive while this waits.
@@ -1301,11 +1350,17 @@ export class SessionController {
     // synchronously, so a steer parked on the capture never reaches dsh after the cancel
     // (re-audit H03).
     const admission = this.admissionGen
-    this.trackPendingEcho(echoId, steerSessionId, admission, false)
+    // Written and booked with the echo itself: a steer whose admission a cancel invalidates
+    // is removed again, so the renderer must not have committed it (Round-3 R21, Round-4 T17).
+    const echoId = this.nextId++
+    this.appendPendingEcho(echoId, clean, steerSessionId, admission, false)
+    // A steer belongs to the turn it steers: it only names that turn when nothing else
+    // has (a turn started by a native command), so a follow-up never renames it (review B05).
+    if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
+    this.set({ hint: '' })
     await this.settleCapture()
     if (this.closing || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
       const invalidated = admission !== this.admissionGen
-      this.pendingEchoes.delete(echoId)
       // A steer the cancel invalidated never reached dsh: its transcript echo goes too
       // (Round-3 R21). `stopping` stays — the turn it was steering may still be running.
       if (invalidated) {
@@ -1313,9 +1368,10 @@ export class SessionController {
         if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       }
+      this.untrackPendingEcho(echoId)
       return
     }
-    this.pendingEchoes.delete(echoId)
+    this.untrackPendingEcho(echoId)
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
     // own completion (by kind, see `recordQueryReceipt`) still belongs to this turn. It has
@@ -2263,10 +2319,32 @@ export class SessionController {
       unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
       throw new Error('could not pin both trees this rewind swaps — refusing to restore with no way back')
     }
+    // The durable recovery reference for the tree being restored is created and verified
+    // BEFORE the swap record moves and before a single file is written (Round-4 T06).
+    //
+    // A partial restore advertises this unique `recovery-<unique>` ref as the way back to the
+    // target tree, so the ref has to exist already: creating it only after the failure — and
+    // falling back to the temporary `restore-target` key when creation failed, which the same
+    // branch then unpinned at once — advertised a ref that did not exist while `git gc`
+    // pruned the tree it claimed to keep. `pinRecoveryTree` verifies its own write and the
+    // re-read below repeats it; a failure refuses the swap with nothing moved and no ref left.
+    const recovery: { ok: boolean; key?: string; ref?: string; error?: string } = pinRoot === undefined
+      ? { ok: true }
+      : pinRecoveryTree(pinRoot, from, tree)
+    const recoveryKey = recovery.ok ? recovery.key : undefined
+    const recoveryHolds = recovery.ok
+      && (pinRoot === undefined || (recoveryKey !== undefined && pinHolds(recoveryKey, tree)))
+    if (!recoveryHolds) {
+      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      throw new Error(`could not pin the tree this rewind restores for recovery — refusing to restore with no way back${recovery.error === undefined ? '' : ` (${recovery.error})`}`)
+    }
     const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
     if (!recorded.ok) {
       unpinTemporary(RESTORE_TARGET_PIN_KEY)
       unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
     // The entry's undo pin now keeps the snapshot reachable; the temporary pin is only kept
@@ -2297,17 +2375,20 @@ export class SessionController {
       //
       // The target tree cannot keep the temporary `restore-target` pin: that name belongs
       // to the next `/rewind 0`, which would overwrite this reference and then delete it on
-      // its own success — dropping the tree this attempt had only partly written. A unique
-      // `recovery-<unique>` ref keeps it reachable until a restore of that very tree
-      // finishes (Round-3 R05).
-      const recovery = pinRoot === undefined
-        ? undefined
-        : pinRecoveryTree(pinRoot, from, tree)
-      const recoveryKey = recovery?.ok === true && recovery.key !== undefined ? recovery.key : RESTORE_TARGET_PIN_KEY
+      // its own success — dropping the tree this attempt had only partly written. The unique
+      // `recovery-<unique>` ref created and verified before the swap keeps it reachable until
+      // a restore of that very tree finishes (Round-3 R05); it is kept exactly as it was
+      // pruned-free, never replaced by a temporary key that is about to be unpinned
+      // (Round-4 T06).
       unpinTemporary(RESTORE_TARGET_PIN_KEY)
       if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      // Only a verified recovery ref is advertised as the way back: a pin that could not be
+      // written refused this swap long before the checkout ran.
+      const recoveryRef = recoveryKey !== undefined
+        ? checkpointPinRef(from, recoveryKey)
+        : checkpointPinRef(from, RESTORE_TARGET_PIN_KEY)
       this.addNotice(
-        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${checkpointPinRef(from, recoveryKey)}`,
+        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${recoveryRef}`,
         'err',
       )
     } else {
@@ -2320,6 +2401,10 @@ export class SessionController {
       this.restoreUndoDestination(from, latest.turn, previousRewind)
       unpinTemporary(RESTORE_TARGET_PIN_KEY)
       unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      // Nothing was restored, so the recovery reference this attempt created is owed to
+      // nothing: exactly that one ref is dropped again. An older recovery ref naming the
+      // same tree belongs to an earlier partial restore and stays (Round-4 T06).
+      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
     return {
