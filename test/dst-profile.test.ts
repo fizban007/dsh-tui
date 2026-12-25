@@ -877,9 +877,15 @@ describe('subagent lane rendering', () => {
     expect(rows[0]).toContain('find the retry helper')
     expect(rows[0]).toContain('running · r2 · bash grep -n retry src')
     expect(rows[0]).not.toContain('├─')
-    // The two calls hang off one thin rail: the older one ticked, the newest still running.
+    // The glyph sits on column 1 — the column the main thread's `▸ Thought` marker and the
+    // outer turn rail sit on — so the lane is no longer one cell to their left.
+    expect(rows[0]!.indexOf('⠋')).toBe(1)
+    expect(rows[0]!.startsWith(' ⠋ Explorer')).toBe(true)
+    // The two calls hang off one thin rail, its rule right under the role's first letter.
     expect(lines).toHaveLength(3)
-    expect(rows[1]).toContain('  │ ')
+    expect(rows[1]).toContain('   │ ')
+    expect(rows[1]!.indexOf('│')).toBe(rows[0]!.indexOf('Explorer'))
+    expect(rows.slice(1).every(row => row.startsWith('   │ '))).toBe(true)
     expect(rows[1]).toContain('✓ Read src/a.ts')
     expect(rows[2]).toContain('⠋ Run grep -n retry src')
     expectRowsFit(lines!, 100, 'running lane')
@@ -895,7 +901,10 @@ describe('subagent lane rendering', () => {
     const rows = rowTexts(compact)
     // Header + elision + the newest five calls.
     expect(compact).toHaveLength(7)
-    expect(rows[1]).toContain('  │ … 2 earlier tool calls')
+    expect(rows[1]).toContain('   │ … 2 earlier tool calls')
+    // Single-character ellipsis with a space, never a three-dot run.
+    expect(rows[1]).not.toContain('...')
+    expect(rows[1]).not.toContain('..')
     expect(rows[2]).toContain('✓ Read src/f2.ts')
     expect(rows[6]).toContain('⠋ Read src/f6.ts')
     expectRowsFit(compact, 100, 'compact running lane')
@@ -1016,7 +1025,7 @@ describe('subagent lane rendering', () => {
     const rows = rowTexts(renderSubagentLane(entry, logCtx(100, false, liveState({ kid: child })), {})!)
     expect(rows[1]).toContain('✓ Web Search retry helper docs')
     // A narration step carries no tool glyph: a quiet `↳ text` row on the same rail.
-    expect(rows[2]).toContain('  │ ↳ searching the docs')
+    expect(rows[2]).toContain('   │ ↳ searching the docs')
   })
 
   it('keeps one screen row per line at every width from 4 to 120', () => {
@@ -1028,6 +1037,32 @@ describe('subagent lane rendering', () => {
       expectRowsFit(renderSubagentLane(finished, logCtx(width, false), {})!, width, `finished@${width}`)
       expectRowsFit(renderSubagentLane(finished, logCtx(width, true), {})!, width, `finished-open@${width}`)
     }
+  })
+
+  it('keeps column-1 glyph alignment, the rail under the role and breathing room before the notes', () => {
+    const mission = 'find every place the retry helper is called, including the tests and the docs'
+    const runningEntry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: mission }) }
+    // A mission that fits keeps two spaces before the status notes; a long one is cut with
+    // `…` and the notes survive whole behind the same gap.
+    const roomy = rowTexts(renderSubagentLane(runningEntry, logCtx(120, false, liveState({})), {})!)[0]!
+    expect(roomy).toBe(` ⠋ Explorer ${mission}  running`)
+    for (const width of [40, 60, 80]) {
+      const rows = renderSubagentLane(runningEntry, logCtx(width, false, liveState({})), {})!
+      const head = rowTexts(rows)[0]!
+      expect(cellWidth(head)).toBeLessThanOrEqual(width)
+      expect(head, `width=${width}`).toMatch(/^ ⠋ Explorer .*… {2}running$/)
+      expectRowsFit(rows, width)
+    }
+
+    // The finished lane uses the same column-1 glyph and gap before its duration.
+    const finished = subagentResult('sub-1', 'done\n', 'ok')
+    const okRow = rowTexts(renderSubagentLane(finished, logCtx(100, false), {})!)[0]!
+    expect(okRow).toBe(' ✓ Explorer find the retry helper  4.2s')
+    expect(okRow.indexOf('✓')).toBe(1)
+    const failed = subagentResult('sub-1', 'boom\n', 'error')
+    const failRow = rowTexts(renderSubagentLane(failed, logCtx(100, false), {})!)[0]!
+    expect(failRow.startsWith(' ✗ Explorer')).toBe(true)
+    expect(failRow.indexOf('✗')).toBe(1)
   })
 
   it('declines every call that is not a subagent', () => {

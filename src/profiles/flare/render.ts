@@ -188,13 +188,30 @@ const RUNNING_TAIL_CALLS = 5
 /** Tool-call rows a finished lane shows by default: the newest four calls, still scannable. */
 const FINISHED_TAIL_CALLS = 4
 /**
- * The single thin muted rail every row beneath a worker header hangs off. The header keeps
- * its status glyph at column 0 and the role at column 2, so the rail sits right under the
- * role's first letter — no box elbows, no nested rails (v0.5.4).
+ * The single thin muted rail every row beneath a worker header hangs off.
+ *
+ * The header starts with one leading space so its status glyph sits on column 1 — the same
+ * column as the main thread's `▸ Thought` marker and the outer turn rail (`│`), where the
+ * glyph at column 0 left the worker lanes one cell to the left of everything else
+ * (v0.5.4 polish). The role starts at column 3, and the rail's own rule sits right under
+ * the role's first letter — no box elbows, no nested rails.
  */
-const WORKER_RAIL = '  │ '
-/** The deeper mark an expanded thinking tail hangs off, inside the worker rail. */
-const THINKING_RAIL = '  │   '
+const WORKER_RAIL = '   │ '
+/**
+ * The deeper mark an expanded thinking tail hangs off, inside the worker rail: it lands on
+ * the column the call verbs start at, so a thought wraps flush under `Run`/`Read`.
+ */
+const THINKING_RAIL = '   │   '
+/**
+ * Cells reserved between a worker header's mission text and its metadata suffix, so a
+ * truncated mission (`…`) always keeps visible breathing room before `(N pins) (overlayfs) r2`.
+ */
+const HEADER_METADATA_GAP = 2
+/**
+ * Cells reserved between a tool call's own trailing notes: one space before `(exit N)`, two
+ * before the duration (` (exit 0)  155ms` / `  12ms`) so the suffix is scannable.
+ */
+const CALL_DURATION_GAP = 2
 /** Deterministic spinner frame: a repaint must not flicker. */
 const WORKER_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
 /** Per-call status glyphs: a call that finished cleanly, one that failed, one still running. */
@@ -398,10 +415,24 @@ function workerCallFactsFromStep(step: Extract<FlareWorkerStep, { kind: 'tool' }
 }
 
 /**
+ * Whether a tool call is a `finish` that succeeded — and so adds nothing to the rail: the
+ * green `✓` on the lane's own header already says the worker finished cleanly, so the row
+ * is omitted (and not counted by the elision row) while a FAILED `finish` still shows
+ * (v0.5.4 polish).
+ */
+function isRedundantFinish(call: WorkerCallFact): boolean {
+  if (call.tool !== 'finish' || call.pending) return false
+  if (call.isError === true) return false
+  return call.exitCode === undefined || call.exitCode === 0
+}
+
+/**
  * One tool-call row inside the worker rail:
- * `  │ ✓ Run pnpm test (exit 0) 155ms` — status glyph, bold Title-Case verb, accent
- * argument text, a muted `(exit N)` for a Run, and the muted duration. Clamped to the
- * terminal width, so it is always one screen row.
+ * `   │ ✓ Run pnpm test (exit 0)  155ms` — status glyph, bold Title-Case verb, accent
+ * argument text, a muted `(exit N)` for a Run, and the muted duration. The trailing notes
+ * are reserved before the arguments are truncated, so a long Run command is shortened with
+ * `…` while its exit status and duration always survive. Clamped to the terminal width, so
+ * it is always one screen row.
  */
 function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
   const railWidth = cellWidth(WORKER_RAIL)
@@ -416,10 +447,14 @@ function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
   }
   if (call.durationMs !== undefined) {
     const duration = formatCallDuration(call.durationMs)
-    if (duration.length > 0) notes.push({ text: ` ${duration}`, dim: true })
+    if (duration.length > 0) notes.push({ text: `${' '.repeat(CALL_DURATION_GAP)}${duration}`, dim: true })
   }
+  // The whole trailing suffix — `(exit N)` and the duration — is reserved before the
+  // arguments are truncated: a long `Run` command is shortened with `…` and the outcome
+  // facts always survive at the right edge (v0.5.4 polish).
   const noteWidth = cellWidth(plain(notes))
-  const argsRoom = width - railWidth - 2 - cellWidth(verb) - noteWidth - 1
+  const glyphWidth = cellWidth(`${glyph} `)
+  const argsRoom = width - railWidth - glyphWidth - cellWidth(verb) - noteWidth - 1
   const args = call.args.length === 0 || argsRoom < 2 ? '' : fitText(call.args, argsRoom)
   return clampRow([
     { text: WORKER_RAIL, color: 'rule' },
@@ -456,40 +491,60 @@ function earlierCallsLabel(count: number): string {
   return `${count} earlier tool call${count === 1 ? '' : 's'}`
 }
 
-/** Separate the header's trailing muted notes with single blank cells (span-preserving). */
-function joinNotes(parts: Span[]): Span[] {
+/**
+ * The metadata suffix of a finished worker's header: each note preceded by one space, the
+ * run's duration — when there is one — preceded by {@link HEADER_METADATA_GAP} spaces so
+ * the timing reads apart from the status notes (`r5  1.2s`), span-preserving.
+ */
+function headerSuffix(parts: readonly Span[], duration: Span | undefined): Span[] {
   const out: Span[] = []
   for (const part of parts) {
     if (part.text.length === 0) continue
-    out.push({ text: ' ' }, part)
+    if (out.length > 0) out.push({ text: ' ' })
+    out.push(part)
+  }
+  if (duration !== undefined && duration.text.length > 0) {
+    if (out.length > 0) out.push({ text: ' '.repeat(HEADER_METADATA_GAP) })
+    out.push(duration)
   }
   return out
 }
 
 /**
  * The worker header row — status glyph, bold Title-Case role, the mission text, then any
- * muted notes (pins, overlayfs, status, rounds, diff counts, duration). The mission is
- * fitted into the room left once the notes are placed, so the notes always survive a
- * narrow terminal and the row never exceeds `width`.
+ * muted notes (status, pins, overlayfs, rounds, diff counts, duration).
+ *
+ * The status glyph starts on column 1 (` ${glyph} `), lined up with the main thread's
+ * `▸ Thought` marker and the outer turn rail. The metadata suffix and the
+ * {@link HEADER_METADATA_GAP}-cell gap before it are reserved BEFORE the mission is
+ * truncated, so a shortened mission (`…`) always keeps visible breathing room before
+ * `(N pins) (overlayfs) r2  1.3s` and the notes never run off the right edge.
  */
 function workerHeaderSpans(
   glyph: string,
   glyphColor: string,
   role: string,
   snippet: string,
-  notes: Span[],
+  suffix: Span[],
   snippetColor: string | undefined,
   width: number,
 ): Span[] {
-  const glyphText = `${glyph} `
-  const fixed = cellWidth(glyphText) + cellWidth(role) + cellWidth(plain(notes))
-  const room = width - fixed - 1
+  // One leading space puts the glyph on column 1 and the role on column 3, where the rail
+  // beneath it (`WORKER_RAIL`) hangs its rule under the role's first letter.
+  const glyphText = ` ${glyph} `
+  const prefixWidth = cellWidth(glyphText) + cellWidth(role)
+  // A mission is always separated from the suffix by the full gap; a header with no mission
+  // needs only one cell before its notes.
+  const gap = suffix.length === 0 ? 0 : snippet.length === 0 ? 1 : HEADER_METADATA_GAP
+  const suffixWidth = suffix.length === 0 ? 0 : cellWidth(plain(suffix)) + gap
+  const snippetLead = snippet.length === 0 ? 0 : 1
+  const room = width - prefixWidth - suffixWidth - snippetLead
   const shown = snippet.length === 0 || room < 2 ? '' : fitText(snippet, room)
   return clampRow([
     { text: glyphText, color: glyphColor },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(snippetColor === undefined ? {} : { color: snippetColor }) }]),
-    ...notes,
+    ...(suffix.length === 0 ? [] : [{ text: ' '.repeat(gap) }, ...suffix]),
   ], width)
 }
 
@@ -563,7 +618,11 @@ function pushWorkerSteps(
       push(workerNudgeRowSpans(step.message, width), railWidth)
       continue
     }
-    push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
+    const facts = workerCallFactsFromStep(step)
+    // A `finish` that succeeded is already said by the header's green `✓` — only a failed
+    // one earns a rail row (v0.5.4 polish).
+    if (isRedundantFinish(facts)) continue
+    push(workerCallRowSpans(facts, width), railWidth)
   }
 }
 
@@ -596,14 +655,18 @@ function pushWorkerReason(
 /**
  * One Flare worker lane (v0.5.4 stock-Flare grammar):
  *
- * - a header row — `⠋ Scout find the parsers` while running, `✓ Scout find the parsers
- *   (1 pin) 22.7s` when finished — with the status glyph at column 0 and the bold
- *   Title-Case role beside it (no box elbows, no parentheses around the mission);
- * - a single thin muted `  │ ` rail underneath it carrying the newest tool calls: the
- *   last five while running, the last four once finished, each with a status glyph
- *   (`✓` / `✗` / `⠋`), a bold Title-Case verb, the accent argument text, a muted
- *   `(exit N)` for a Run and its muted duration (`155ms` / `2.3s`), preceded by an
- *   elision row (`… N earlier row(s)` / `… N earlier tool call(s)`) when calls were cut;
+ * - a header row — ` ⠋ Scout find the parsers` while running, ` ✓ Scout find the parsers
+ *   (1 pin) r5  1.2s` when finished — with the status glyph on column 1 (lined up with
+ *   the main thread's `▸ Thought` marker and the outer turn rail), the bold Title-Case
+ *   role beside it (no box elbows, no parentheses around the mission) and the metadata
+ *   suffix reserved behind a two-cell gap before the mission is truncated;
+ * - a single thin muted `   │ ` rail underneath it, its rule under the role's first
+ *   letter, carrying the newest tool calls: the last five while running, the last four
+ *   once finished, each with a status glyph (`✓` / `✗` / `⠋`), a bold Title-Case verb,
+ *   the accent argument text, then the reserved trailing `(exit N)` for a Run and the
+ *   muted duration (` (exit 0)  155ms` / `  2.3s`), preceded by an elision row
+ *   (`… N earlier row(s)` / `… N earlier tool call(s)`) when calls were cut. A `finish`
+ *   that succeeded takes no rail row (or elision slot): the header's green `✓` says it;
  * - the fixed-height running thinking preview inside the rail (one row collapsed, five
  *   rows under `/thinking full`, none when finished or off);
  * - click the header (or `Ctrl+O`) to expand: a running lane shows every recorded call,
@@ -628,8 +691,12 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const out: RenderedLine[] = []
   const railWidth = cellWidth(WORKER_RAIL)
+  // A rail's decoration never exceeds the terminal: below the rail's own width (a 4-cell
+  // terminal) the row is clamped to what fits and its `decor` is clamped with it.
+  const decorFor = (decor: number): number => Math.max(0, Math.min(decor, width))
   const push = (spans: Span[], decor = 0): void => {
-    out.push({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) })
+    const clamped = decorFor(decor)
+    out.push({ spans: mergeSpans(spans), click: target, ...(clamped > 0 ? { decor: clamped } : {}) })
   }
   /**
    * A row that already went through `sanitizeRow` (the paint gate): the model's own
@@ -637,7 +704,8 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
    * row that skipped the gate could paint across two screen rows.
    */
   const pushSafe = (spans: Span[], decor = 0): void => {
-    out.push(sanitizeRow({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) }, width))
+    const clamped = decorFor(decor)
+    out.push(sanitizeRow({ spans: mergeSpans(spans), click: target, ...(clamped > 0 ? { decor: clamped } : {}) }, width))
   }
   /**
    * The live thinking preview of a running worker — always at a FIXED height inside the
@@ -698,12 +766,16 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const mission = (record?.task ?? workerTaskText(call.args, call.name)).replace(/\s+/g, ' ').trim()
 
   if (running) {
-    // `⠋ Scout find the parsers` — the newest activity lives in the rail rows themselves.
+    // ` ⠋ Scout find the parsers` — the newest activity lives in the rail rows themselves.
     push(workerHeaderSpans(WORKER_SPINNER, 'accent', role, mission, [], 'accent', width))
-    const calls = workerActivityRows(progress)
+    const recorded = workerActivityRows(progress)
+    // A `finish` that succeeded is already said by the header's green `✓`: its row is
+    // omitted from the rail and from the elision count (v0.5.4 polish).
+    const calls = recorded.filter(row => !isRedundantFinish(workerCallFactsFromActivity(row)))
+    const redundant = recorded.length - calls.length
     // How many calls the ring has seen in total: `rollTotal` counts the ones it trimmed, so
     // the elision row names every earlier call, not only those still in the window.
-    const total = Math.max(calls.length, progress?.rollTotal ?? 0)
+    const total = Math.max(calls.length, (progress?.rollTotal ?? 0) - redundant)
     const shown = open ? calls : calls.slice(-RUNNING_TAIL_CALLS)
     const earlier = Math.max(0, total - shown.length)
     if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width), railWidth)
@@ -732,16 +804,20 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     if (flare.removed > 0) noteParts.push({ text: `−${flare.removed}`, color: 'err' })
   }
   const durationMs = result.durationMs ?? (record !== undefined && record.durationMs > 0 ? record.durationMs : undefined)
-  if (durationMs !== undefined) {
-    const runTime = formatRunDuration(durationMs)
-    if (runTime.length > 0) noteParts.push({ text: runTime, dim: true })
-  }
+  const runTime = durationMs === undefined ? '' : formatRunDuration(durationMs)
+  const durationSpan: Span | undefined = runTime.length > 0 ? { text: runTime, dim: true } : undefined
   const headerFailed = laneFailedForGlyph(failed, record)
-  push(workerHeaderSpans(headerFailed ? CALL_FAIL : CALL_OK, headerFailed ? 'err' : 'ok', role, mission, joinNotes(noteParts), undefined, width))
+  push(workerHeaderSpans(
+    headerFailed ? CALL_FAIL : CALL_OK, headerFailed ? 'err' : 'ok',
+    role, mission, headerSuffix(noteParts, durationSpan), undefined, width,
+  ))
 
-  const toolSteps = (record?.steps ?? []).filter(
-    (step): step is Extract<FlareWorkerStep, { kind: 'tool' }> => step.kind === 'tool',
-  )
+  // Only the tool calls that earn a rail row: a succeeded `finish` is already said by the
+  // header's green `✓`, so it neither occupies a tail slot nor counts in the elision row
+  // (v0.5.4 polish). A failed `finish` stays visible.
+  const toolSteps = (record?.steps ?? [])
+    .filter((step): step is Extract<FlareWorkerStep, { kind: 'tool' }> => step.kind === 'tool')
+    .filter(step => !isRedundantFinish(workerCallFactsFromStep(step)))
   if (open) {
     // Expanded: every recorded tool call, then the full result body (or the raw output).
     if (record !== undefined) {

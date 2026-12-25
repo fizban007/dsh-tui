@@ -22,13 +22,20 @@ import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, 
 
 /**
  * The single thin muted rail every row beneath a subagent header hangs off (v0.5.4):
- * the status glyph sits at column 0 and the role at column 2, so the rail sits right under
- * the role's first letter — no box elbows, no nested rails. The same rail the Flare worker
- * lanes use, duplicated here so the two profiles never import from each other.
+ * the header starts with one leading space, so the status glyph sits on column 1 — the
+ * column the main thread's `▸ Thought` marker and the outer turn rail sit on — and the
+ * role starts at column 3. The rail's rule hangs right under the role's first letter —
+ * no box elbows, no nested rails. The same rail the Flare worker lanes use, duplicated
+ * here so the two profiles never import from each other.
  */
-const DST_RAIL = '  │ '
+const DST_RAIL = '   │ '
 /** Child tool calls a running lane shows by default: the newest five. */
 const RUNNING_TAIL_CALLS = 5
+/**
+ * Cells reserved between a header's mission text and its status notes, so a mission cut
+ * with `…` always keeps visible breathing room before `running · r2` / `4.2s`.
+ */
+const HEADER_METADATA_GAP = 2
 /** Deterministic spinner frame: a repaint must not flicker. */
 const SPINNER = FOOTER_SPINNER[0] ?? '⠋'
 /** Per-call status glyphs: a call that finished cleanly, one that failed. */
@@ -258,8 +265,13 @@ function dstToolVerb(tool: string): string {
 /**
  * The subagent header row — status glyph, bold Title-Case role, the mission text, then the
  * lane's own status notes (running round/activity, or the finished status and duration).
- * The mission is fitted into the room the notes leave, so the notes survive a narrow
- * terminal and the row never exceeds `width`.
+ *
+ * The status glyph starts on column 1 (` ${glyph} `), lined up with the main thread's
+ * `▸ Thought` marker and the outer turn rail, and the role starts at column 3 where the
+ * rail beneath it hangs. The notes and the {@link HEADER_METADATA_GAP}-cell gap before
+ * them are reserved BEFORE the mission is cut with `…`, so a shortened mission keeps
+ * visible breathing room before its notes and the notes survive a narrow terminal — the
+ * row never exceeds `width`.
  */
 function dstHeaderSpans(
   glyph: string,
@@ -270,21 +282,26 @@ function dstHeaderSpans(
   missionColor: string | undefined,
   width: number,
 ): Span[] {
-  const glyphText = `${glyph} `
-  const fixed = cellWidth(glyphText) + cellWidth(role) + cellWidth(plain(notes))
-  const room = width - fixed - 1
+  const glyphText = ` ${glyph} `
+  const prefixWidth = cellWidth(glyphText) + cellWidth(role)
+  // A mission is always separated from the notes by the full gap; a header with no mission
+  // needs only one cell before its notes.
+  const gap = notes.length === 0 ? 0 : mission.length === 0 ? 1 : HEADER_METADATA_GAP
+  const notesWidth = notes.length === 0 ? 0 : cellWidth(plain(notes)) + gap
+  const missionLead = mission.length === 0 ? 0 : 1
+  const room = width - prefixWidth - notesWidth - missionLead
   const shown = mission.length === 0 || room < 2 ? '' : fitText(mission, room)
   return clampRow([
     { text: glyphText, color: glyphColor },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(missionColor === undefined ? {} : { color: missionColor }) }]),
-    ...notes,
+    ...(notes.length === 0 ? [] : [{ text: ' '.repeat(gap) }, ...notes]),
   ], width)
 }
 
 /**
  * One child tool call inside the subagent rail:
- * `  │ ✓ Read src/a.ts` / `  │ ⠋ Run grep -n retry src` — status glyph, bold Title-Case
+ * `   │ ✓ Read src/a.ts` / `   │ ⠋ Run grep -n retry src` — status glyph, bold Title-Case
  * verb and the accent argument summary. A narration step (no tool) stays a quiet `↳ text`
  * row on the same rail. Clamped to the terminal width, so it is always one screen row.
  */
@@ -309,7 +326,7 @@ function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string
   ], width)
 }
 
-/** `  │ … N earlier tool call(s)` — the child calls the compact tail leaves out. */
+/** `   │ … N earlier tool call(s)` — the child calls the compact tail leaves out. */
 function laneElisionSpans(count: number, width: number): Span[] {
   return clampRow([
     { text: DST_RAIL, color: 'rule' },
