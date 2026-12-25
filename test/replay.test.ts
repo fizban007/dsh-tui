@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { countTurnEnds, replayEvents, turnCountAuthority } from '../src/core/replay.js'
+import { countTurnEnds, createCompactionBoundaryTracker, replayEvents, turnCountAuthority } from '../src/core/replay.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 
 function counter(): () => number {
@@ -117,6 +117,63 @@ describe('session replay', () => {
       { type: 'compaction/summary', time: 2550, data: { compactionId: 'c1' } },
       { type: 'compaction/end', time: 2600, data: { compactionId: 'c1', turn: null } },
       ...turn(2, 'q2'),
+    ])).toEqual(['Context compacted · earlier turns summarized for the model'])
+  })
+
+  it('classifies a compaction boundary per attempt, not per log (R15)', () => {
+    const tracker = createCompactionBoundaryTracker()
+    // The completed summary belongs to its own attempt, and that attempt's end is a boundary.
+    expect(tracker.observe({ type: 'compaction/start', data: { compactionId: 'c1' } })).toBe(false)
+    expect(tracker.observe({ type: 'compaction/summary', data: { compactionId: 'c1' } })).toBe(true)
+    expect(tracker.observe({ type: 'compaction/end', data: { compactionId: 'c1', turn: null } })).toBe(true)
+    // A later attempt that wrote no summary of its own is prune-only, even though the log
+    // already holds one — with an attempt id and without one.
+    expect(tracker.observe({ type: 'compaction/start', data: { compactionId: 'c2' } })).toBe(false)
+    expect(tracker.observe({ type: 'compaction/end', data: { compactionId: 'c2', turn: null } })).toBe(false)
+    expect(tracker.observe({ type: 'compaction/end', data: { turn: null } })).toBe(false)
+    // A mid-turn attempt that did not fail replaced history without needing a summary.
+    expect(tracker.observe({ type: 'compaction/end', data: { compactionId: 'c3', turn: 2 } })).toBe(true)
+    // A failed attempt is never a boundary, even when it wrote a summary.
+    expect(tracker.observe({ type: 'compaction/start', data: { compactionId: 'c4' } })).toBe(false)
+    expect(tracker.observe({ type: 'compaction/summary', data: { compactionId: 'c4' } })).toBe(true)
+    expect(tracker.observe({ type: 'compaction/end', data: { compactionId: 'c4', turn: 2, error: 'boom' } })).toBe(false)
+  })
+
+  it('replays the compaction notice once when a prune-only attempt follows a summary compaction (R15)', () => {
+    const turn = (n: number, text: string) => [
+      { type: 'turn/start', time: n * 1000, data: { turn: n } },
+      { type: 'user/message', time: n * 1000 + 1, data: { content: [{ type: 'text', text }], source: { kind: 'user' } } },
+      { type: 'assistant/message', time: n * 1000 + 2, data: { message: { content: [{ type: 'text', text: `answer ${n}` }] } } },
+      { type: 'turn/end', time: n * 1000 + 3, data: { reason: { kind: 'completed' } } },
+    ]
+    const notices = (events: unknown[]) => replayEvents(events, counter()).items
+      .filter(item => item.kind === 'notice')
+      .map(item => (item as { text: string }).text)
+
+    // `c3` wrote a summary and replaced history; `c4`, a turn later, is a prune-only
+    // standalone transaction (`turn: null`, no summary of its own). The earlier summary
+    // must not vouch for `c4`: one notice, not two.
+    expect(notices([
+      ...turn(1, 'q1'),
+      { type: 'compaction/start', time: 2500, data: { compactionId: 'c3' } },
+      { type: 'compaction/summary', time: 2550, data: { compactionId: 'c3' } },
+      { type: 'compaction/end', time: 2600, data: { compactionId: 'c3', turn: null } },
+      ...turn(2, 'q2'),
+      { type: 'compaction/start', time: 5500, data: { compactionId: 'c4' } },
+      { type: 'compaction/end', time: 5600, data: { compactionId: 'c4', turn: null } },
+      ...turn(3, 'q3'),
+    ])).toEqual(['Context compacted · earlier turns summarized for the model'])
+
+    // The same when the events carry no attempt id: the association is the open
+    // `compaction/start`..`compaction/end` window, which closes with its own end.
+    expect(notices([
+      ...turn(1, 'q1'),
+      { type: 'compaction/start', time: 2500, data: {} },
+      { type: 'compaction/summary', time: 2550, data: {} },
+      { type: 'compaction/end', time: 2600, data: { turn: null } },
+      ...turn(2, 'q2'),
+      { type: 'compaction/end', time: 5600, data: { turn: null } },
+      ...turn(3, 'q3'),
     ])).toEqual(['Context compacted · earlier turns summarized for the model'])
   })
 

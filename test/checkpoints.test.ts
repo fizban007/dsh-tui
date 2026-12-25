@@ -22,8 +22,12 @@ import {
   loadPendingRewind,
   pendingRewindPath,
   pinCheckpointTree,
+  pinRecoveryTree,
+  readCheckpointPinTree,
+  releaseRecoveryPinsForTree,
   unpinCheckpointTree,
   unpinSessionCheckpointTrees,
+  listRecoveryPins,
   savePendingRewind,
   type PendingRewindRecord,
   GIT_LISTING_MAX_BYTES,
@@ -2703,6 +2707,46 @@ describe('checkpoint tree pins survive git gc (v0.5.3 B11)', () => {
     expect(bad.ok).toBe(false)
     expect(bad.available).toBe(false)
     expect(bad.error).toContain('not a git tree id')
+  })
+
+  it('gives each partial-restore recovery its own ref and retires only the tree it names (Round-3 R05)', () => {
+    const repo = gitRepo()
+    const first = git(repo, 'write-tree')
+    writeFileSync(join(repo, 'b.txt'), 'other\n', 'utf8')
+    git(repo, 'add', '-A')
+    const second = git(repo, 'write-tree')
+    expect(first).not.toBe(second)
+
+    // Two partial restores of the same tree never share a reference, and neither can take
+    // the temporary `restore-target` key a following `/rewind 0` claims and deletes.
+    const one = pinRecoveryTree(repo, 'sess-r05', first)
+    const two = pinRecoveryTree(repo, 'sess-r05', first)
+    const elsewhere = pinRecoveryTree(repo, 'sess-r05', second)
+    expect(one).toMatchObject({ ok: true })
+    expect(two).toMatchObject({ ok: true })
+    expect(one.key).not.toBe(two.key)
+    expect(one.key?.startsWith('recovery-')).toBe(true)
+    expect(elsewhere.ok).toBe(true)
+    for (const pin of [one, two, elsewhere]) {
+      expect(pin.ref).toBe(checkpointPinRef('sess-r05', pin.key as string))
+      expect(readCheckpointPinTree(repo, 'sess-r05', pin.key as string)).toBe(pin === elsewhere ? second : first)
+    }
+    expect(readCheckpointPinTree(repo, 'sess-r05', 'recovery-missing')).toBeUndefined()
+    expect(pinRecoveryTree(repo, 'sess-r05', 'not-a-tree').ok).toBe(false)
+
+    // Listing reports every recovery ref of the session, and nothing of another session.
+    expect(listRecoveryPins(repo, 'sess-r05').map(pin => pin.key).sort())
+      .toEqual([one.key as string, two.key as string, elsewhere.key as string].sort())
+    expect(listRecoveryPins(repo, 'sess-other')).toEqual([])
+
+    // Resolving one tree retires exactly the refs that keep it reachable.
+    expect(releaseRecoveryPinsForTree(repo, 'sess-r05', first).sort()).toEqual([one.key as string, two.key as string].sort())
+    expect(listRecoveryPins(repo, 'sess-r05').map(pin => pin.key)).toEqual([elsewhere.key as string])
+    expect(readCheckpointPinTree(repo, 'sess-r05', one.key as string)).toBeUndefined()
+    expect(releaseRecoveryPinsForTree(repo, 'sess-r05', 'not-a-tree')).toEqual([])
+    // The session's store going away clears whatever recovery refs are left.
+    expect(unpinSessionCheckpointTrees(repo, 'sess-r05').ok).toBe(true)
+    expect(listRecoveryPins(repo, 'sess-r05')).toEqual([])
   })
 })
 

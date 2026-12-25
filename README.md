@@ -58,7 +58,7 @@ dst update --check                # check whether a newer vX.Y.Z tag is availabl
 dst update                        # upgrade global install or linked git checkout in place
 ```
 
-`dst update` defaults to `https://github.com/fizban007/dsh-tui.git` (override with `--repo <url>` or `DSH_TUI_UPDATE_REPO`, pin with `--ref <tag|branch>`, or force with `--force`). Global npm installs build and pack in an isolated temp directory; linked git checkouts fast-forward cleanly with automatic `dist/` backup and rollback on failure or signal.
+`dst update` defaults to `https://github.com/fizban007/dsh-tui.git` (override with `--repo <url>` or `DSH_TUI_UPDATE_REPO`, pin with `--ref <tag|branch>`, or force with `--force`). Global npm installs build and pack in an isolated temp directory; linked git checkouts fast-forward cleanly with automatic `dist/` backup and rollback on failure or signal. Both the forward move and the rollback inspect the paths the incoming commit adds and refuse rather than overwrite an untracked or ignored local file (the move also passes `--no-overwrite-ignore` where Git supports it); when a rollback has to stop it prints the colliding paths and both revisions and resets with `git reset --keep`, so no local file or commit is discarded by the recovery it suggests.
 
 ### Release tarball
 

@@ -70,10 +70,14 @@ function fakeController(initial: SessionState): {
   thinking: SessionState['thinking'][]
   notices: Array<[string, string | undefined]>
   answers: string[]
-  /** Gate for the local-shell capture admission: absent means "admitted at once". */
-  captureAdmission: { pending?: Promise<boolean> }
+  /**
+   * Gate for the local-shell capture admission: absent means "admitted at once". `activeShells`
+   * mirrors the real controller's registration of a `!<command>` that has been admitted and
+   * not yet settled (Round-3 R06).
+   */
+  captureAdmission: { pending?: Promise<boolean>; activeShells: number[] }
 } {
-  const captureAdmission: { pending?: Promise<boolean> } = {}
+  const captureAdmission: { pending?: Promise<boolean>; activeShells: number[] } = { activeShells: [] }
   let snapshot = initial
   const listeners = new Set<() => void>()
   const noop = (): void => {}
@@ -121,6 +125,17 @@ function fakeController(initial: SessionState): {
     awaitCaptureAdmission: async (): Promise<boolean> => (
       captureAdmission.pending === undefined ? true : await captureAdmission.pending
     ),
+    // Booking a local shell is the same wait plus the controller's own registration, which a
+    // `/rewind` reads to refuse while a command runs (Round-3 R06).
+    awaitShellAdmission: async (id: number): Promise<boolean> => {
+      const admitted = captureAdmission.pending === undefined ? true : await captureAdmission.pending
+      if (admitted) captureAdmission.activeShells.push(id)
+      return admitted
+    },
+    releaseShell: (id: number): void => {
+      const at = captureAdmission.activeShells.indexOf(id)
+      if (at !== -1) captureAdmission.activeShells.splice(at, 1)
+    },
     // A local `!<command>` card: `appendShell` returns its id and `updateShell` patches
     // it in place, exactly like the real controller's item mutations.
     appendShell: (command: string, startedAt: number = Date.now()): number => {
@@ -3086,6 +3101,26 @@ describe('local shell passthrough ! (Wave 2A)', () => {
     await tick()
   })
 
+  it('registers a running !<command> until it settles, so a rewind refuses under it (R06)', async () => {
+    const { controller, captureAdmission } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let release: (value: LocalShellResult) => void = () => {}
+    const runShell: typeof runLocalShell = () => new Promise<LocalShellResult>((resolve) => { release = resolve })
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!sleep 5')
+    await tick()
+    // Admitted and running: the card id is booked with the controller, which is what makes
+    // `/rewind` refuse while the command may still write into the working tree.
+    expect(captureAdmission.activeShells).toHaveLength(1)
+    expect(shellItems(controller)).toMatchObject([{ command: 'sleep 5', status: 'running' }])
+    release(result({ output: 'done\n' }))
+    await tick()
+    expect(captureAdmission.activeShells).toEqual([])
+    expect(shellItems(controller)).toMatchObject([{ status: 'done', output: 'done\n' }])
+    app.unmount()
+    await tick()
+  })
+
   it('shows a usage notice for a bare ! and runs nothing', async () => {
     const { controller, sent, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     let calls = 0
@@ -5339,6 +5374,110 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
       rmSync(cwd, { recursive: true, force: true })
     }
   }, 20_000)
+
+  /** Six ↓ presses from `/` put the menu selection on `/rewind` (the row after `/fork`). */
+  async function downToRewind(stdin: PassThrough): Promise<void> {
+    for (let step = 0; step < 6; step += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
+  }
+
+  it('runs the command an up arrow reached on separate ticks (R02)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows: 10 })
+    await tick()
+    stdin.write('/')
+    await tick()
+    await downToRewind(stdin)
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    expect(open.some(row => row.includes(' /rewind ')), `menu: ${JSON.stringify(open)}`).toBe(true)
+    // Control: with a tick between the arrow and Enter, the moved row is the one that runs.
+    stdin.write('\x1b[A')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['fork:'])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('runs the command an up arrow moved to when the arrow and Enter share one write (R02)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows: 10 })
+    await tick()
+    stdin.write('/')
+    await tick()
+    await downToRewind(stdin)
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    expect(open.some(row => row.includes(' /rewind ')), `menu: ${JSON.stringify(open)}`).toBe(true)
+    // One write: the ↑ and the CR reach the key handler in the same tick, before React
+    // re-renders. Enter used to read the painted (pre-arrow) row — the selection sat on
+    // `/rewind` — and ran `rewindSession(1)` instead of the `/fork` the arrow moved to.
+    stdin.write('\x1b[A\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['fork:'])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('never runs a hidden slash command when the search bar owns the bottom row (R03)', async () => {
+    for (const rows of [10, 30]) {
+      const { controller, notices, sent, calls } = recordingCommands()
+      const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows })
+      await tick()
+      stdin.write('/rewind')
+      await tick()
+      // Ctrl+F paints the search bar where the `/rewind` menu row stood: the menu is no
+      // longer on screen, so a click on the visible bar must dispatch nothing.
+      stdin.write('\x06')
+      await tick()
+      const frame = screenRows(stdout.frames().at(-1) ?? '')
+      const at = `60x${rows}: ${JSON.stringify(frame)}`
+      const searchRow = frame.findIndex(row => row.includes('type to search'))
+      expect(searchRow, at).toBeGreaterThan(-1)
+      // Column 7 of the search bar (the `/` glyph and the typed query): the press used to
+      // arm the hidden `/rewind` row and the release ran `rewindSession(1)`.
+      await click(stdin, 6, searchRow)
+      expect(calls, at).toEqual([])
+      expect(sent, at).toEqual([])
+      expect(notices, at).toEqual([])
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
+  it('does not run the command a held mouse press was on once the query changed (R04)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows: 10 })
+    await tick()
+    stdin.write('/')
+    await tick()
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    const copyRow = open.findIndex(row => row.includes(' /copy '))
+    expect(copyRow, `menu: ${JSON.stringify(open)}`).toBeGreaterThan(-1)
+    // Press and hold on the `/copy` row…
+    stdin.write(`\x1b[<0;7;${copyRow + 1}M`)
+    await tick()
+    // …type a different command while the button is still down…
+    stdin.write('rewind')
+    await tick()
+    const typed = screenRows(stdout.frames().at(-1) ?? '')
+    expect(typed.some(row => row.includes(' /rewind ')), `menu: ${JSON.stringify(typed)}`).toBe(true)
+    // …and release on the same coordinates: the row there is now `/rewind`, but the press
+    // was on `/copy`, so nothing may run (it used to fire `rewindSession(1)`).
+    stdin.write(`\x1b[<0;7;${copyRow + 1}m`)
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual([])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
 })
 
 describe('inline Static freeze and bounded composer (S11, S13)', () => {
@@ -5624,5 +5763,89 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
     for (const row of head) expect(cellWidth(row), JSON.stringify(row)).toBeLessThanOrEqual(40)
     app.unmount()
     await tick()
+  }, 20_000)
+})
+
+describe('coalesced keys in the approval modal (Round-3 R01)', () => {
+  const approval = (id: string, callId = 'c1'): NonNullable<SessionState['pendingApproval']> => ({
+    id, callId, toolName: 'bash',
+    reason: 'needs your approval',
+    resolve: () => {},
+  })
+
+  /** A fullscreen debug mount (every frame is the whole screen) over the approval modal. */
+  function mountApprovalModal(state: SessionState): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+    set: (next: SessionState) => void
+    answers: string[]
+  } {
+    const { controller, set, answers } = fakeController(state)
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 60
+    stdout.rows = 20
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout, set, answers }
+  }
+
+  it('confirms the row a down arrow reached on separate ticks (R01)', async () => {
+    const { app, stdin, answers } = mountApprovalModal(baseState([{ id: 1, kind: 'user', text: 'run it' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a1'),
+    }))
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['rejected'])
+  }, 20_000)
+
+  it('confirms the row a coalesced down arrow + Enter moved to (R01)', async () => {
+    const { app, stdin, answers } = mountApprovalModal(baseState([{ id: 1, kind: 'user', text: 'run it' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a1'),
+    }))
+    await tick()
+    // One stdin write: the down arrow and the CR reach the key handler in the same tick,
+    // before React re-renders. Enter used to read the painted (pre-arrow) row and approve.
+    stdin.write('\x1b[B\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['rejected'])
+  }, 20_000)
+
+  it('never confirms the previous approval after the request is replaced (R01)', async () => {
+    const first = baseState([{ id: 1, kind: 'user', text: 'first' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a1', 'c1'),
+    })
+    const { app, stdin, set, answers } = mountApprovalModal(first)
+    await tick()
+    // Move the selection onto Reject for the first request.
+    stdin.write('\x1b[B')
+    await tick()
+    // The request is replaced by the next one while the key handler still holds the old
+    // render, and Enter lands in the same tick: the old row (Reject) must not be sent as
+    // the answer to the new request, which starts on its own first row.
+    set(baseState([{ id: 1, kind: 'user', text: 'second' }], {
+      status: 'idle', inFlight: false, pendingApproval: approval('a2', 'c2'),
+    }))
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
   }, 20_000)
 })

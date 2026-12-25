@@ -1338,6 +1338,23 @@ function installRecoveryCommand(packageRoot: string): string {
   return `cd ${shellQuote(packageRoot)} && ${install} && npm run build`
 }
 
+/**
+ * How to put the checkout back on `previousHead` by hand without discarding work
+ * (Round-3 R08).
+ *
+ * `git reset --keep` moves the branch and rewrites the files the two commits differ in while
+ * refusing — never silently discarding — an untracked or modified file in the way, so the
+ * recovery never needs `git stash --include-untracked` (which misses ignored files) or
+ * `git reset --hard` (which drops whatever the working tree holds) and never pops a stash
+ * this update did not create.
+ */
+function manualRollbackCommand(packageRoot: string, previousBranch: string | null, previousHead: string): string {
+  const target = previousBranch === null
+    ? `--detach ${shellQuote(previousHead)}`
+    : shellQuote(previousBranch)
+  return `cd ${shellQuote(packageRoot)} && git checkout ${target} && git reset --keep ${shellQuote(previousHead)} && npm run build`
+}
+
 /** Lock file name kept inside the checkout's git directory while an update runs. */
 const UPDATE_LOCK_NAME = 'dsh-tui-update.lock'
 
@@ -1740,23 +1757,37 @@ function firstUntrackedIn(packageRoot: string, relDir: string, tracked: Readonly
 }
 
 /**
- * Why writing the incoming rollback path `rel` would destroy working-tree content no commit
- * owns, or `undefined` when it may be written (re-audit H06).
- *
- * `rel` is a path the rollback adds from `previousHead`; `tracked` is the checkout's index
- * (equal to the current commit, because the rollback re-verified a clean tree). A file,
- * symlink or directory at `rel` that git does not track — untracked *or* ignored, since
- * `git reset --keep` refuses a plain untracked leaf but silently overwrites an ignored one —
- * would be replaced, and a non-directory at an ancestor of `rel` (besides a tracked one, a
- * type change the rollback itself makes) stands where the rollback needs a directory. A
- * directory at `rel` is an obstruction only when it holds untracked content: an empty or
- * all-tracked one is the current release's own tree, which git replaces with the file.
+ * A revision move that would destroy untracked or ignored working-tree content: what to say
+ * about it, and the exact paths standing in the way (Round-3 R08 prints those paths instead
+ * of a generic stash recipe).
  */
-function rollbackPathObstruction(
+interface IncomingObstruction {
+  /** One-line reason the move is refused. */
+  message: string
+  /** The colliding working-tree paths, when the obstruction names any. */
+  paths: string[]
+}
+
+/**
+ * Why writing the incoming path `rel` would destroy working-tree content no commit owns, or
+ * `undefined` when it may be written (re-audit H06, Round-3 R07).
+ *
+ * `rel` is a path the revision move adds from the target commit; `tracked` is the checkout's
+ * index. A file, symlink or directory at `rel` that git does not track — untracked *or*
+ * ignored, since git refuses a plain untracked leaf but silently overwrites an ignored one —
+ * would be replaced, and a non-directory at an ancestor of `rel` (besides a tracked one, a
+ * type change the move itself makes) stands where the move needs a directory. A directory at
+ * `rel` is an obstruction only when it holds untracked content: an empty or all-tracked one
+ * is the outgoing release's own tree, which git replaces with the file.
+ *
+ * `label` names the move in the message: `the rollback` or `the update`.
+ */
+function incomingPathObstructionAt(
   packageRoot: string,
   rel: string,
   tracked: ReadonlySet<string>,
-): string | undefined {
+  label: string,
+): { message: string; path: string } | undefined {
   const parts = rel.split('/').filter(part => part.length > 0)
   for (let index = 0; index < parts.length - 1; index += 1) {
     const prefix = parts.slice(0, index + 1).join('/')
@@ -1764,61 +1795,86 @@ function rollbackPathObstruction(
     if (stat === undefined) break
     if (stat.isDirectory()) continue
     if (!tracked.has(prefix)) {
-      return `untracked or ignored ${prefix} stands where the rollback would create ${rel}`
+      return { message: `untracked or ignored ${prefix} stands where ${label} would create ${rel}`, path: prefix }
     }
     break
   }
   const leaf = lstatSyncOrUndefined(join(packageRoot, rel))
   if (leaf === undefined) return undefined
   if (!leaf.isDirectory()) {
-    return tracked.has(rel) ? undefined : `untracked or ignored ${rel} would be overwritten by the rollback`
+    return tracked.has(rel)
+      ? undefined
+      : { message: `untracked or ignored ${rel} would be overwritten by ${label}`, path: rel }
   }
   const stray = firstUntrackedIn(packageRoot, rel, tracked)
   return stray === undefined
     ? undefined
-    : `untracked or ignored ${stray} would be lost when the rollback replaces ${rel}`
+    : { message: `untracked or ignored ${stray} would be lost when ${label} replaces ${rel}`, path: stray }
 }
 
 /**
- * Why a rollback's own revision move would destroy untracked or ignored working-tree
- * content, or `undefined` when it is safe (re-audit H06).
+ * Why moving the checkout from `fromRev` to `toRev` would destroy untracked or ignored
+ * working-tree content, or `undefined` when it is safe (re-audit H06, Round-3 R07).
  *
- * A rollback writes every path `previousHead` holds that the checkout's current commit does
- * not — a file the incoming release dropped is created again. `git status
- * --untracked-files=no` cannot see content at those paths: git does not track, so does not
- * report, untracked or ignored files. A file recreated during the failed install (whether
- * by the install itself or by a new ignore rule that now covers it, which makes it invisible
- * to plain `git status` too) was therefore replaced by the old release's bytes. Every
+ * The move writes every path `toRev` holds that `fromRev` does not: the paths
+ * `--diff-filter=A` reports. `git status --untracked-files=no` cannot see content at those
+ * paths — git does not track, so does not report, untracked or ignored files — and an
+ * ignored file is overwritten silently by git's own merge and checkout as well. Every
  * incoming path is checked against the working tree before any revision moves, so an
- * obstruction stops the rollback with the content intact.
+ * obstruction stops the move with the content intact; `--no-overwrite-ignore` then makes git
+ * itself refuse an ignored collision as a second line of defence.
+ *
+ * The same probe guards both directions: the forward update (`from` = the current commit,
+ * `to` = the fetched commit, Round-3 R07) and the rollback (`from` = where the update moved
+ * to, `to` = the previous commit, re-audit H06).
  */
-async function rollbackIncomingObstruction(
+async function incomingPathsObstruction(
   packageRoot: string,
   env: NodeJS.ProcessEnv,
   plainRunner: UpdateRunner,
-  currentHead: string,
-  previousHead: string,
-): Promise<string | undefined> {
-  if (currentHead.length === 0 || currentHead === previousHead) return undefined
+  fromRev: string,
+  toRev: string,
+  label: string,
+): Promise<IncomingObstruction | undefined> {
+  if (fromRev.length === 0 || fromRev === toRev) return undefined
   // `diff-tree` compares the two commits directly; `--diff-filter=A` keeps only paths the
-  // rollback creates (renames off; NUL-separated so any file name stays whole).
+  // move creates (renames off; NUL-separated so any file name stays whole).
   const incoming = await plainRunner(
     'git',
-    ['diff-tree', '-r', '--no-renames', '--name-only', '--diff-filter=A', '-z', currentHead, previousHead],
+    ['diff-tree', '-r', '--no-renames', '--name-only', '--diff-filter=A', '-z', fromRev, toRev],
     { cwd: packageRoot, env, timeoutMs: 30_000 },
   )
-  if (!incoming.ok) return `git diff-tree failed: ${describeFailure(incoming)}`
+  if (!incoming.ok) return { message: `git diff-tree failed: ${describeFailure(incoming)}`, paths: [] }
   const paths = incoming.stdout.split('\0').filter(path => path.length > 0)
   const present = paths.filter(rel => existsInWorktree(packageRoot, rel))
   if (present.length === 0) return undefined
   const listed = await plainRunner('git', ['ls-files', '-z'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-  if (!listed.ok) return `git ls-files failed: ${describeFailure(listed)}`
+  if (!listed.ok) return { message: `git ls-files failed: ${describeFailure(listed)}`, paths: [] }
   const tracked = new Set(listed.stdout.split('\0').filter(path => path.length > 0))
   for (const rel of present) {
-    const blocked = rollbackPathObstruction(packageRoot, rel, tracked)
-    if (blocked !== undefined) return blocked
+    const blocked = incomingPathObstructionAt(packageRoot, rel, tracked, label)
+    if (blocked !== undefined) return { message: blocked.message, paths: [blocked.path] }
   }
   return undefined
+}
+
+/**
+ * Whether this git accepts `--no-overwrite-ignore` on `merge` and `checkout` (Git 2.14+,
+ * Round-3 R07). An older git does not know the flag, so it is only passed when the installed
+ * git reports a version that has it; the collision probe above is what refuses regardless.
+ */
+async function supportsNoOverwriteIgnore(
+  plainRunner: UpdateRunner,
+  packageRoot: string,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const version = await plainRunner('git', ['--version'], { cwd: packageRoot, env, timeoutMs: 10_000 })
+  if (!version.ok) return false
+  const match = /(\d+)\.(\d+)/.exec(version.stdout)
+  if (match === null) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 2 || (major === 2 && minor >= 14)
 }
 
 /**
@@ -1883,6 +1939,11 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
   const restoreLabel = previousHead.slice(0, 12)
   const buildEnv = localBuildEnv(env)
   const recovery = installRecoveryCommand(packageRoot)
+  /** How to put the checkout back on `previousHead` by hand, without discarding work. */
+  const manualRollback = manualRollbackCommand(packageRoot, previousBranch, previousHead)
+  /** Where the checkout is now, for the recovery guidance: the commit and the branch. */
+  const describeHead = (state: { head: string; branch: string | null }): string =>
+    `${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'}${state.branch === null ? ' (detached HEAD)' : ` on ${state.branch}`}`
 
   /**
    * Read the checkout's real HEAD and branch through the non-abortable `plainRunner`: the
@@ -1917,28 +1978,36 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
    * HEAD, the index and the working tree are all verified first — and so is the untracked
    * or ignored content the rollback's own paths would overwrite (re-audit H06).
    */
-  const rollbackObstruction = async (state: { head: string; branch: string | null }): Promise<string | undefined> => {
+  const rollbackObstruction = async (state: { head: string; branch: string | null }): Promise<IncomingObstruction | undefined> => {
     const expectedBranch = moveDetached ? null : previousBranch
     if (state.branch !== expectedBranch) {
-      return `the checkout moved to ${state.branch === null ? 'a detached HEAD' : `branch ${state.branch}`} instead of ${expectedBranch === null ? 'the detached checkout the update moved to' : `branch ${expectedBranch}`}`
+      return {
+        message: `the checkout moved to ${state.branch === null ? 'a detached HEAD' : `branch ${state.branch}`} instead of ${expectedBranch === null ? 'the detached checkout the update moved to' : `branch ${expectedBranch}`}`,
+        paths: [],
+      }
     }
     if (movedTo.length > 0 && state.head !== movedTo && state.head !== previousHead) {
-      return `HEAD is now at ${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'} instead of ${movedTo.slice(0, 12)}`
+      return {
+        message: `HEAD is now at ${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'} instead of ${movedTo.slice(0, 12)}`,
+        paths: [],
+      }
     }
     // `--untracked-files=no`: an untracked file that no rollback path lands on is not a
     // change the rollback could discard — the paths it does land on are checked below.
     const status = await plainRunner('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-    if (!status.ok) return `git status failed: ${describeFailure(status)}`
+    if (!status.ok) return { message: `git status failed: ${describeFailure(status)}`, paths: [] }
     const changes = status.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0)
     if (changes.length > 0) {
       const shown = changes.slice(0, 5).join(', ')
       const more = changes.length > 5 ? `, +${changes.length - 5} more` : ''
-      return `the checkout has changes made after the fast-forward (${shown}${more})`
+      // The exact paths, so the recovery guidance can name them instead of a stash recipe.
+      const paths = changes.map(change => change.replace(/^[A-Za-z?!]{1,2}\s+/, '').trim())
+      return { message: `the checkout has changes made after the fast-forward (${shown}${more})`, paths }
     }
     // Untracked or ignored content at a path the rollback itself writes: git does not report
     // it in the status above, and `git reset --keep` would overwrite an ignored file or an
     // untracked directory there silently (re-audit H06).
-    return await rollbackIncomingObstruction(packageRoot, env, plainRunner, state.head, previousHead)
+    return await incomingPathsObstruction(packageRoot, env, plainRunner, state.head, previousHead, 'the rollback')
   }
 
   // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
@@ -2006,7 +2075,17 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // move left it, the rollback stops with the user's work intact instead of resetting it.
     const obstruction = await rollbackObstruction(state)
     if (obstruction !== undefined) {
-      reportRollback(`${label}; rollback stopped before touching git: ${obstruction} — your changes were kept; roll back by hand with: cd ${shellQuote(packageRoot)} && git stash --include-untracked && git checkout ${shellQuote(previousBranch ?? previousHead)} && git reset --hard ${shellQuote(previousHead)} && npm run build && git stash pop`)
+      // Round-3 R08: no `git stash --include-untracked` / `git reset --hard` / `git stash pop`
+      // recipe — it misses ignored files, discards commits on the branch tip, and a `stash pop`
+      // can pick up a stash this update never created. The exact colliding paths and both
+      // revisions are printed instead, and the manual roll-back preserves the moved tip.
+      const colliding = obstruction.paths.length > 0
+        ? ` Move or back up ${obstruction.paths.join(', ')} before retrying.`
+        : ''
+      const revisions = movedHead
+        ? ` HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; keep the moved tip with git branch before-rollback ${state.head.slice(0, 12)}.`
+        : ''
+      reportRollback(`${label}; rollback stopped before touching git: ${obstruction.message} — your changes were kept.${colliding}${revisions} Roll back by hand with: ${manualRollback}`)
       return code
     }
     // A signal that landed after the move but before the forward install or build ever
@@ -2079,8 +2158,10 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     if (!restored) {
       // Every interpolated value that can carry shell metacharacters is quoted: the package
       // root, the branch name (`;`, `$`, quotes and backticks are legal in git refs) and the
-      // commit (already hex, quoted for symmetry).
-      reportRollback(`${label}; rollback failed (${gitFailure}) — recover with: cd ${shellQuote(packageRoot)} && git checkout ${shellQuote(previousBranch ?? previousHead)} && git reset --hard ${shellQuote(previousHead)} && npm run build`)
+      // commit (already hex, quoted for symmetry). Round-3 R08: both revisions are printed and
+      // the recipe resets with `--keep`, never `--hard` / `stash pop`, so the working tree and
+      // the moved tip survive.
+      reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; recover with: ${manualRollback}`)
       return code
     }
     const moved = movedHead || branchChanged
@@ -2136,6 +2217,23 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // instead of starting the move.
     if (signalNow() !== undefined) return await rollback('interrupted')
 
+    // Round-3 R07: the forward move overwrites untracked and ignored working-tree files with
+    // no complaint from git — an ignored file at a path the incoming release starts tracking
+    // is replaced silently by both `merge --ff-only` and `checkout --detach`. The same
+    // incoming-path probe the rollback runs guards the forward move: the paths the fetched
+    // commit adds over the current one are checked against the working tree before any
+    // revision moves, so an obstruction refuses the update with the file's bytes intact.
+    const incomingObstruction = await incomingPathsObstruction(packageRoot, env, plainRunner, previousHead, 'FETCH_HEAD', 'the update')
+    if (incomingObstruction !== undefined) {
+      const colliding = incomingObstruction.paths.length > 0
+        ? ` Move or back up ${incomingObstruction.paths.join(', ')} before retrying.`
+        : ''
+      return failed(`${incomingObstruction.message} — ${previousHead.slice(0, 12)} was left where it was.${colliding}`)
+    }
+    // `--no-overwrite-ignore` (Git 2.14+) makes git itself refuse an ignored collision rather
+    // than overwrite it; the probe above is what refuses on an older git.
+    const overwriteFlag = (await supportsNoOverwriteIgnore(plainRunner, packageRoot, env)) ? ['--no-overwrite-ignore'] : []
+
     // Move to the target. Only a fast-forward of the branch the user is already on moves a
     // branch; every other target (a tag, another branch, a commit) is checked out detached
     // at the fetched commit, so no local branch is ever moved or later reset by this update.
@@ -2147,19 +2245,19 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     if (ctx.refExplicit === true) {
       const tagProbe = await plainRunner('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${targetRef}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
       if (tagProbe.ok && tagProbe.stdout.trim().length > 0) {
-        const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const checkedOut = await plainRunner('git', ['checkout', '--detach', ...overwriteFlag, 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
         moveDetached = true
       } else if (previousBranch !== null && targetRef === previousBranch) {
-        const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const merged = await plainRunner('git', ['merge', '--ff-only', ...overwriteFlag, 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!merged.ok) return await rollback(`cannot fast-forward ${targetRef}: ${describeFailure(merged)}`)
       } else {
-        const checkedOut = await plainRunner('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: packageRoot, env })
+        const checkedOut = await plainRunner('git', ['checkout', '--detach', ...overwriteFlag, 'FETCH_HEAD'], { cwd: packageRoot, env })
         if (!checkedOut.ok) return await rollback(`git checkout --detach ${targetRef} failed: ${describeFailure(checkedOut)}`)
         moveDetached = true
       }
     } else {
-      const merged = await plainRunner('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: packageRoot, env })
+      const merged = await plainRunner('git', ['merge', '--ff-only', ...overwriteFlag, 'FETCH_HEAD'], { cwd: packageRoot, env })
       if (!merged.ok) return await rollback(`cannot fast-forward main to ${targetRef}: ${describeFailure(merged)}`)
     }
 

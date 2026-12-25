@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -2113,7 +2114,7 @@ function checkpointTurnPinKey(turn: number): string {
 }
 
 /** Ref key of the pre-rewind (undo) tree recorded beside a turn. */
-function checkpointRewindPinKey(turn: number): string {
+export function checkpointRewindPinKey(turn: number): string {
   return `turn-${turn}-rewind`
 }
 
@@ -2130,6 +2131,30 @@ const PENDING_TREE_PIN_KEY = 'pending-tree'
  * it any more.
  */
 export const RESTORE_TARGET_PIN_KEY = 'restore-target'
+/**
+ * Ref key of the pre-restore snapshot a `/rewind 0` pins until the swap record owns it
+ * (Round-3 R05).
+ *
+ * `saveRewindState` moves the entry's long-term undo pin (`turn-<n>-rewind`) onto the
+ * snapshot, but a save that cannot write its pin — or a restore that fails right after it —
+ * would leave the displaced state reachable only through a pin that was moved or never
+ * written. Pinning the snapshot under its own temporary key first lets the controller
+ * verify both swap trees are reachable before the record is touched; the temporary pin is
+ * released once the entry's own undo pin names the snapshot.
+ */
+export const RESTORE_SNAPSHOT_PIN_KEY = 'restore-snapshot'
+/**
+ * Ref key prefix of a durable partial-restore recovery reference (Round-3 R05).
+ *
+ * A `/rewind 0` that stops after writing some paths leaves the state it displaced recorded
+ * as the entry's undo state, while the tree it was restoring — already partly written into
+ * the working tree — is named by no store field any more. Keeping that tree reachable
+ * needs a pin of its own that a later `/rewind 0` cannot claim: the temporary
+ * {@link RESTORE_TARGET_PIN_KEY} is the *next* attempt's key, so the recovery reference
+ * lives under `refs/dsh-tui/checkpoints/<session>/recovery-<unique>` and is retired only
+ * once the tree is restored successfully or the session's store is gone.
+ */
+export const RECOVERY_PIN_KEY_PREFIX = 'recovery-'
 /** Ref key of the recovery point a staged `/rewind` marker records. */
 const PENDING_CURRENT_PIN_KEY = 'pending-current'
 
@@ -2235,6 +2260,138 @@ export function unpinSessionCheckpointTrees(
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * The tree one pin ref of `sessionId` points at, or `undefined` when the ref is absent,
+ * unreadable, or names something that is not a git tree id.
+ *
+ * The controller verifies that a pin really holds the tree it thinks before it moves a swap
+ * record past the state it replaces (Round-3 R05): a pin that silently failed to write
+ * would otherwise leave a displaced tree reachable by nothing.
+ */
+export function readCheckpointPinTree(
+  repoRoot: string,
+  sessionId: string,
+  key: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return undefined
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    const result = gitCheckedSync(['rev-parse', '--verify', '--quiet', checkpointPinRef(sessionId, key)], repoRoot, env)
+    const tree = result.ok ? result.stdout.trim() : ''
+    return isTreeId(tree) ? tree : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** One durable partial-restore recovery reference: the ref key and the tree it keeps. */
+export interface RecoveryPin {
+  key: string
+  ref: string
+  tree: string
+}
+
+/**
+ * Every durable partial-restore recovery reference of `sessionId`, oldest first.
+ *
+ * Listed through the fail-closed neutraliser; an unreadable listing is reported as none, so
+ * callers treat "cannot answer" as "nothing to retire" rather than deleting refs blindly.
+ */
+export function listRecoveryPins(
+  repoRoot: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): RecoveryPin[] {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return []
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return []
+    const neutral = neutralEnvForPins(repoRoot, env)
+    if (neutral === undefined) return []
+    // Listed by the session's directory: `for-each-ref` matches a pattern on whole path
+    // components, so the `recovery-` key prefix is filtered here instead.
+    const sessionPrefix = checkpointPinRef(sessionId, '')
+    const listed = gitWithNeutralSync(['for-each-ref', '--format=%(refname) %(objectname)', sessionPrefix], repoRoot, neutral)
+    if (!listed.ok) return []
+    const pins: RecoveryPin[] = []
+    for (const line of listed.stdout.split('\n')) {
+      const trimmed = line.trim()
+      const space = trimmed.indexOf(' ')
+      if (space <= 0) continue
+      const ref = trimmed.slice(0, space)
+      const tree = trimmed.slice(space + 1).trim()
+      if (!ref.startsWith(sessionPrefix) || !isTreeId(tree)) continue
+      const key = ref.slice(sessionPrefix.length)
+      if (key.startsWith(RECOVERY_PIN_KEY_PREFIX) && key.length > RECOVERY_PIN_KEY_PREFIX.length) {
+        pins.push({ key, ref, tree })
+      }
+    }
+    return pins
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Pin a tree under a durable, unique recovery ref so it survives `git gc` for as long as the
+ * store needs it, and a later `/rewind 0` cannot claim the same name (Round-3 R05).
+ *
+ * The key is `recovery-<time>-<random>` and is checked against existing refs before the pin
+ * is written, so two partial restores of the same session never share a reference and the
+ * temporary `restore-target` pin stays free for the next attempt. Never throws.
+ */
+export function pinRecoveryTree(
+  repoRoot: string,
+  sessionId: string,
+  tree: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: boolean; key?: string; ref?: string; error?: string } {
+  try {
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return { ok: false, error: 'a pin needs a repository root' }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return { ok: false, error: 'a pin needs a session id' }
+    if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
+    const stamp = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const key = `${RECOVERY_PIN_KEY_PREFIX}${stamp}${attempt === 0 ? '' : `-${attempt}`}`
+      if (readCheckpointPinTree(repoRoot, sessionId, key, env) !== undefined) continue
+      const pinned = pinCheckpointTree(repoRoot, sessionId, key, tree, env)
+      if (!pinned.ok) return { ok: false, error: pinned.error }
+      return { ok: true, key, ref: checkpointPinRef(sessionId, key) }
+    }
+    return { ok: false, error: 'could not allocate a unique recovery ref' }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Retire every durable recovery reference that keeps `tree` reachable — the tree was
+ * resolved: a restore of it finished, so the reference it needed is owed to nothing any
+ * more. Recovery refs naming a different tree are left alone. Never throws.
+ *
+ * @returns the keys whose refs were dropped
+ */
+export function releaseRecoveryPinsForTree(
+  repoRoot: string,
+  sessionId: string,
+  tree: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const released: string[] = []
+  try {
+    if (!isTreeId(tree)) return released
+    const neutral = neutralEnvForPins(repoRoot, env)
+    if (neutral === undefined) return released
+    for (const pin of listRecoveryPins(repoRoot, sessionId, env)) {
+      if (pin.tree !== tree) continue
+      if (gitWithNeutralSync(['update-ref', '-d', pin.ref], repoRoot, neutral).ok) released.push(pin.key)
+    }
+  } catch {
+    return released
+  }
+  return released
 }
 
 /**

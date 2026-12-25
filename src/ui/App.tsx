@@ -257,6 +257,29 @@ interface SelectionGesture {
 
 interface TextClickState { time: number; row: number; wordStart: number; wordEnd: number; count: number }
 
+/**
+ * A composer popup row the mouse button went down on — the `/` command menu or the `@` file
+ * menu — recorded with the exact target it stood for and the state of the popup it was
+ * painted in.
+ *
+ * The release used to commit `menu[hit.index]` out of whatever list was current then, so a
+ * query typed while the button was held (or a view that took the bottom rows over) ran a
+ * command the user never pressed on (re-audit R03, re-audit R04). Both the identity — the
+ * command name, or the file path — and the signature have to still match at release.
+ */
+interface PopupPress {
+  x: number
+  y: number
+  /** Which popup the pressed row belonged to. */
+  kind: 'menu' | 'mention'
+  /** The row's index in that popup's list. */
+  index: number
+  /** What the row stood for: a command name (`/rewind`) or a workspace-relative file path. */
+  identity: string
+  /** The painted popup state when the press landed: view, layout, draft, caret and rows. */
+  signature: string
+}
+
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
   titles: 'folded to “Thinking...” (the default; click to expand)',
   full: 'each step’s whole reasoning shown',
@@ -411,6 +434,10 @@ export function App({
   /** Write the composer: synchronous mirror first, then the React state that paints it. */
   const setDraft = (value: string, position: number = value.length): void => {
     const clamped = Math.max(0, Math.min(value.length, position))
+    // A changed draft is a new popup query: its selection starts on the top row again,
+    // synchronously, so a key landing in the same tick as an edit — or a paste and the Enter
+    // that ends it — never runs the row highlighted for the text that is gone (re-audit R02).
+    if (value !== liveDraft.current.value) popupChoice.current = { menu: 0, mention: 0 }
     liveDraft.current = { value, position: clamped }
     setInput(value)
     setCursor(clamped)
@@ -431,17 +458,39 @@ export function App({
   const mountedAt = useRef(Date.now())
   const stripLateReply = (chunk: string): string =>
     stripLateTerminalReplies(chunk, Date.now() - mountedAt.current <= LATE_REPLY_WINDOW_MS)
-  const [menuIndex, setMenuIndex] = useState(0)
   const [menuDismissed, setMenuDismissed] = useState(false)
-  const [mentionIndex, setMentionIndex] = useState(0)
   const [mentionDismissed, setMentionDismissed] = useState(false)
+  /**
+   * The row each composer popup has selected, readable synchronously.
+   *
+   * The selection used to live only in React state, so a coalesced key chunk (`↑` + Enter
+   * in one stdin write) read the previous render's index when Enter arrived and ran the
+   * command the user had just moved off (re-audit R02). The ref is the authority: every
+   * arrow / click move updates it in the same tick, an edit of the draft resets it
+   * synchronously (a new query starts on its top row again, which is what the `input`
+   * effect used to do a render later), and Enter reads it instead of the painted row;
+   * `popupTick` only schedules the repaint.
+   */
+  const popupChoice = useRef<{ menu: number; mention: number }>({ menu: 0, mention: 0 })
+  const [, setPopupTick] = useState(0)
   const [historyIndex, setHistoryIndex] = useState<number | null>(null)
   const draft = useRef('')
   const historyWarned = useRef(false)
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   const [picker, setPicker] = useState<Picker | undefined>(undefined)
   const [questionFlow, setQuestionFlow] = useState<{ pending: PendingQuestion; index: number; answers: QuestionAnswer[]; checked: string[] } | undefined>(undefined)
-  const [approvalIndex, setApprovalIndex] = useState(0)
+  /**
+   * The approval modal's selected row, readable synchronously.
+   *
+   * The selection used to live only in React state, so a coalesced key chunk (`↓` + Enter
+   * in one stdin write) read the previous render's index when Enter arrived and confirmed
+   * the row the user had just moved off (re-audit R01), and an approval replaced between
+   * keys carried the old row over. The ref is the authority: it is reset synchronously
+   * whenever the pending approval's id changes, updated synchronously by every arrow / click
+   * move, and read by Enter; `approvalTick` only schedules the repaint.
+   */
+  const approvalChoice = useRef<{ id: string | undefined; index: number }>({ id: undefined, index: 0 })
+  const [, setApprovalTick] = useState(0)
   /** `v` in the approval modal: the full-command inspect view (scrollable preview). */
   const [approvalInspect, setApprovalInspect] = useState(false)
   const [approvalInspectScroll, setApprovalInspectScroll] = useState(0)
@@ -475,8 +524,7 @@ export function App({
   const selectionGesture = useRef<SelectionGesture | undefined>(undefined)
   const lastTextClick = useRef<TextClickState | undefined>(undefined)
   const pickerPress = useRef<{ x: number; y: number; row: number } | undefined>(undefined)
-  const menuPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
-  const mentionPress = useRef<{ x: number; y: number; index: number } | undefined>(undefined)
+  const popupPress = useRef<PopupPress | undefined>(undefined)
   const busySince = useRef<number | undefined>(undefined)
   /** When the last idle Esc landed: a second one inside DOUBLE_ESC_MS rewinds. */
   const lastEsc = useRef<number | undefined>(undefined)
@@ -590,7 +638,7 @@ export function App({
   useEffect(() => {
     setAnchor(null); setToolOpen(new Map()); setReasoningOpen(new Map()); setTurnOpen(new Map())
     setSelection(undefined); selectionGesture.current = undefined; lastTextClick.current = undefined
-    press.current = undefined; pickerPress.current = undefined; menuPress.current = undefined; mentionPress.current = undefined
+    press.current = undefined; pickerPress.current = undefined; popupPress.current = undefined
     setRewindChoice(undefined); lastEsc.current = undefined
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
@@ -621,11 +669,11 @@ export function App({
     pruneUnusedPills(composer, pasteStore.current)
   }, [state.sessionId])
   useEffect(() => {
-    setApprovalIndex(0)
+    // The selection itself resets synchronously in the render body (`approvalChoice`), so a
+    // key that arrives before this effect can never act on the previous request's row.
     setApprovalInspect(false)
     setApprovalInspectScroll(0)
   }, [state.pendingApproval])
-  useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])
   useEffect(() => {
     if (flash === undefined) return
     const timer = setTimeout(() => {
@@ -1617,6 +1665,8 @@ export function App({
     const startedAt = Date.now()
     const settle = (result: LocalShellResult): void => {
       runningShells.current.delete(id)
+      // The command is over: `/rewind` may restore the tree again (Round-3 R06).
+      controller.releaseShell(id)
       const status = result.cancelled ? 'cancelled' : (result.exitCode === 0 && result.error === undefined ? 'done' : 'error')
       controller.updateShell(id, {
         status,
@@ -1632,12 +1682,15 @@ export function App({
     // turn's checkpoint capture: a `!<command>` that wrote to the working tree while a
     // capture was still snapshotting would be recorded as that turn's checkpoint (review
     // S06, re-audit M03). The wait also re-checks the session, an Esc that aborted the card
-    // while it waited, and shutdown.
+    // while it waited, and shutdown — and a session switch or `/rewind` invalidates the
+    // admission outright (Round-3 R06), while a run that has started is registered with the
+    // controller so a `/rewind` refuses to restore the tree under it.
     void (async () => {
-      const admitted = await controller.awaitCaptureAdmission()
+      const admitted = await controller.awaitShellAdmission(id)
       if (!admitted || abort.signal.aborted) {
         // Nothing ran: settle the card as cancelled rather than leaving it "running".
         if (runningShells.current.get(id) === abort) runningShells.current.delete(id)
+        controller.releaseShell(id)
         controller.updateShell(id, {
           status: 'cancelled', output: '', exitCode: null, signal: null, durationMs: Date.now() - startedAt,
         })
@@ -1822,6 +1875,38 @@ export function App({
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
   const approval = state.pendingApproval
+  // Sync the approval selection before anything reads or paints it: a different request
+  // starts on its own first row, and a repaint already queued by the effect below can never
+  // carry the previous request's row over (re-audit R01).
+  if (approvalChoice.current.id !== approval?.id) approvalChoice.current = { id: approval?.id, index: 0 }
+  /**
+   * The id of the approval the controller is asking about *right now*. A key handled in the
+   * same tick as a replaced or newly arrived approval still closes over the previous
+   * render's `approval`, so the id — and with it the selected row — has to come from the
+   * live snapshot, not from that closure (re-audit R01).
+   */
+  const liveApprovalId = (): string | undefined => controller.getSnapshot().pendingApproval?.id
+  /**
+   * The approval row a key must act on: the synchronous ref when it belongs to the live
+   * request, the first row otherwise — a coalesced `↓` + Enter then confirms the row the
+   * arrows just moved to, and a replaced approval never carries the old row over.
+   */
+  const approvalSelection = (): number => {
+    const id = liveApprovalId()
+    if (id === undefined) return 0
+    return approvalChoice.current.id === id ? approvalChoice.current.index : 0
+  }
+  /**
+   * Move the approval selection: the ref updates in the same tick, so a coalesced `↓` +
+   * Enter (or a click on a row then Enter) confirms the row the user moved to. The tick
+   * schedule only paints it.
+   */
+  const selectApprovalRow = (index: number): void => {
+    const id = liveApprovalId() ?? approval?.id
+    if (approvalChoice.current.id === id && approvalChoice.current.index === index) return
+    approvalChoice.current = { id, index }
+    setApprovalTick(tick => tick + 1)
+  }
   // The active profile may rename the request and offer its own choices (Flare's
   // `Allow for session`); the core only knows the protocol's own outcomes. The result is
   // memoised per request identity: a 1 MB reason would otherwise be re-parsed and re-split
@@ -1855,7 +1940,7 @@ export function App({
           ...(approvalView?.extraChoices ?? []),
           { label: 'Reject', value: 'rejected' },
         ],
-        index: approvalIndex, filter: '', filterable: false,
+        index: approvalChoice.current.index, filter: '', filterable: false,
       }
     : picker === undefined
       ? undefined
@@ -1935,12 +2020,15 @@ export function App({
    * The composer popups for one (draft, caret) pair: the `/` command menu and the `@` file
    * menu, each with the row its index selects.
    *
-   * Paint and key dispatch have to agree on which rows exist. The render body derives the
-   * popups from its React state; a key handler has to derive them from `liveDraft`, because
-   * one stdin chunk can deliver a bracketed paste and the Enter that ends it before React
-   * re-renders (review B04, re-audit H05). Both come through here, so Enter dispatches the
-   * row the popup would paint for the text that is really in the composer — `/rewind` plus
-   * a pasted ` 0` plus Enter used to run `/rewind` (`rewindSession(1)`), not `/rewind 0`.
+   * Paint and key dispatch have to agree on which rows exist and which one is selected. The
+   * render body derives the popups from its React state and the selection ref
+   * (`popupChoice`); a key handler derives them again from `liveDraft` and the same ref,
+   * because one stdin chunk can deliver a bracketed paste and the Enter that ends it — or an
+   * arrow and the Enter that follows it — before React re-renders (review B04, re-audit H05,
+   * re-audit R02). Both come through here, so Enter dispatches the row the popup would paint
+   * for the text that is really in the composer — `/rewind` plus a pasted ` 0` plus Enter
+   * used to run `/rewind` (`rewindSession(1)`), not `/rewind 0`, and `↑` + Enter used to run
+   * the command the arrow had just moved off.
    *
    * `dismissed` is the Esc state: a slash menu wins over a mention, and either popup stays
    * dismissed until the composer is edited.
@@ -1972,7 +2060,20 @@ export function App({
       mentionSelection: fileSelection,
     }
   }
-  const popups = composerPopups(input, cursor, menuIndex, mentionIndex, { menu: menuDismissed, mention: mentionDismissed })
+  /**
+   * Move one popup's selection: the ref updates in the same tick, so a coalesced `↑`/`↓` +
+   * Enter (or a click on a row then Enter) runs the row the user moved to (re-audit R02).
+   * The tick schedule only paints it.
+   */
+  const selectPopupRow = (popup: 'menu' | 'mention', index: number): void => {
+    if (popupChoice.current[popup] === index) return
+    popupChoice.current[popup] = index
+    setPopupTick(tick => tick + 1)
+  }
+  const popups = composerPopups(input, cursor, popupChoice.current.menu, popupChoice.current.mention, {
+    menu: menuDismissed,
+    mention: mentionDismissed,
+  })
   const menu = popups.menu
   const menuSelection = popups.menuSelection
   const menuView = menu.length > 0
@@ -2012,17 +2113,32 @@ export function App({
   const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
 
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
-  const bottomLines: RenderedLine[] = activePicker !== undefined
-    ? []
+  /**
+   * Which view owns the bottom rows right now, in the same precedence {@link bottomLines}
+   * paints with. Mouse hit-testing reads this instead of the popup state: a click may only
+   * ever reach the view that is actually on screen, so the `Ctrl+F` search bar or the `?`
+   * help grid standing over the `/` menu cannot dispatch a hidden command (re-audit R03).
+   */
+  const bottomPanel: 'picker' | 'search' | 'menu' | 'mention' | 'help' | 'footer' = activePicker !== undefined
+    ? 'picker'
     : searchOpen
+      ? 'search'
+      : menu.length > 0
+        ? 'menu'
+        : mentionView.length > 0
+          ? 'mention'
+          : helpOpen ? 'help' : 'footer'
+  const bottomLines: RenderedLine[] = bottomPanel === 'picker'
+    ? []
+    : bottomPanel === 'search'
       // Search owns the bottom row while it is open: the query, the match count and the
       // keys that move between matches.
       ? [searchBarLine(searchQuery, searchMatches.length, searchIndex, width)]
-      : menu.length > 0
+      : bottomPanel === 'menu'
         ? menuView
-        : mentionView.length > 0
+        : bottomPanel === 'mention'
           ? mentionView
-          : helpOpen ? helpGrid.lines : footerView
+          : bottomPanel === 'help' ? helpGrid.lines : footerView
   /**
    * The composer, bounded and scrolled to the caret (review S13).
    *
@@ -2189,6 +2305,50 @@ export function App({
     : undefined
   const mentionStart = mentionWindow?.start ?? 0
   /**
+   * The popup whose rows are actually painted at the bottom of the frame — the `/` command
+   * menu or the `@` file menu — with the row its block starts on.
+   *
+   * `undefined` while another view owns those rows: the `Ctrl+F` search bar, the `?` help
+   * grid, a picker, or the plain footer. A mouse press reads this rather than the popup
+   * state, so a click on a painted search bar can never arm the hidden menu underneath it
+   * (re-audit R03).
+   */
+  const paintedPopup: { kind: 'menu' | 'mention'; rows: readonly RenderedLine[]; top: number } | undefined =
+    bottomPanel === 'menu'
+      ? { kind: 'menu', rows: menuView, top: menuTop }
+      : bottomPanel === 'mention'
+        ? { kind: 'mention', rows: mentionView, top: mentionTop }
+        : undefined
+  /**
+   * What one row of the painted popup stands for: the command name it would run, or the
+   * file path it would accept. A mouse press records it and the release demands to find the
+   * very same target still painted on that row (re-audit R04).
+   */
+  const popupTargetIdentity = (kind: 'menu' | 'mention', index: number): string | undefined =>
+    kind === 'menu' ? menu[index]?.name : mentionMatches[index]?.path
+  /**
+   * The painted state of one popup, as a signature a held mouse press can compare against:
+   * which view owns the rows, the terminal size the rows were wrapped to, the draft and caret
+   * (a query typed while the button is held), and the exact list of rows on screen.
+   *
+   * The selection is deliberately left out: pressing a row selects it, and that repaint must
+   * not invalidate its own release.
+   */
+  const popupSignature = (kind: 'menu' | 'mention'): string => {
+    const composer = liveDraft.current
+    const items = kind === 'menu'
+      ? menu.map(match => match.name)
+      : mentionMatches.map(candidate => `${candidate.kind}:${candidate.path}`)
+    return [
+      kind, bottomPanel, String(width), String(rows),
+      composer.value, String(composer.position), items.join('\u0000'),
+    ].join('\u0001')
+  }
+  // Another view taking the bottom rows over (search, help, a picker, the diff overlay) ends
+  // any pending popup press: its release belongs to rows that are no longer painted there
+  // (re-audit R03).
+  useEffect(() => { popupPress.current = undefined }, [bottomPanel])
+  /**
    * The choice a screen row names in one of the popups, read off the rows actually drawn:
    * `selectable` is set by the renderer on the rows that stand for a match, and absent on
    * the pagination footer (`3 of 24 · ↑↓ for more`) and any other chrome row, which is what
@@ -2320,25 +2480,28 @@ export function App({
         }
         return
       }
-      if (menuPress.current !== undefined) {
-        const hit = menuPress.current
-        menuPress.current = undefined
-        if (hit.x === event.x && hit.y === event.y) {
-          // The choice recorded off the row the press landed on: pressing selects that row,
-          // which can scroll the window around it, so re-reading the row under the pointer
-          // would commit the neighbour that scrolled into place.
-          const match = menu[hit.index]
-          if (match !== undefined) submitText(match.name)
+      if (popupPress.current !== undefined) {
+        const hit = popupPress.current
+        popupPress.current = undefined
+        // The choice recorded off the row the press landed on: pressing selects that row,
+        // which can scroll the window around it, so re-reading the row under the pointer
+        // would commit the neighbour that scrolled into place.
+        //
+        // It only commits when the very same target is still painted there: the same popup
+        // kind, the same command name (or file path) on that row, and the same popup state —
+        // view, layout, draft and caret. A query typed while the button was held, a resize, or
+        // another view taking the bottom rows over used to run whatever had moved under the
+        // pointer (re-audit R03, re-audit R04).
+        if (hit.x !== event.x || hit.y !== event.y) return
+        if (paintedPopup === undefined || paintedPopup.kind !== hit.kind) return
+        if (popupSignature(hit.kind) !== hit.signature) return
+        if (popupTargetIdentity(hit.kind, hit.index) !== hit.identity) return
+        if (hit.kind === 'menu') {
+          submitText(hit.identity)
+          return
         }
-        return
-      }
-      if (mentionPress.current !== undefined) {
-        const hit = mentionPress.current
-        mentionPress.current = undefined
-        if (hit.x === event.x && hit.y === event.y) {
-          const candidate = mentionMatches[hit.index]
-          if (candidate !== undefined) acceptMention(candidate)
-        }
+        const candidate = mentionMatches[hit.index]
+        if (candidate !== undefined) acceptMention(candidate)
         return
       }
       const gesture = selectionGesture.current
@@ -2382,32 +2545,32 @@ export function App({
       const lineIndex = event.y - pickerTop
       const row = lineIndex >= 0 ? pickerView.lineRows[lineIndex] : undefined
       if (row !== undefined && row >= 0) {
-        if (activePicker.action === 'approval') setApprovalIndex(row)
+        if (activePicker.action === 'approval') selectApprovalRow(row)
         else setPicker({ ...activePicker, index: row })
         pickerPress.current = { x: event.x, y: event.y, row }
       }
       return
     }
     if (helpOpen) { selectionGesture.current = undefined; return }
-    if (menu.length > 0 && inPopupBlock(menuView, menuTop, event.y)) {
+    // Only the popup that is actually painted at the bottom of the frame can be clicked: while
+    // the search bar, the help grid or a picker owns those rows the menu underneath is
+    // invisible, and arming its targets made a click on the visible search bar run a hidden
+    // slash command (re-audit R03).
+    if (paintedPopup !== undefined && inPopupBlock(paintedPopup.rows, paintedPopup.top, event.y)) {
       selectionGesture.current = undefined
       setSelection(undefined)
       // The row under the pointer names its own choice (no row arithmetic): the pagination
       // footer carries none, so pressing it selects nothing and dispatches nothing.
-      const index = popupChoiceAt(menuView, menuTop, event.y)
-      if (index !== undefined && menu[index] !== undefined) {
-        setMenuIndex(index)
-        menuPress.current = { x: event.x, y: event.y, index }
-      }
-      return
-    }
-    if (mentionView.length > 0 && inPopupBlock(mentionView, mentionTop, event.y)) {
-      selectionGesture.current = undefined
-      setSelection(undefined)
-      const index = popupChoiceAt(mentionView, mentionTop, event.y)
-      if (index !== undefined && mentionMatches[index] !== undefined) {
-        setMentionIndex(index)
-        mentionPress.current = { x: event.x, y: event.y, index }
+      const index = popupChoiceAt(paintedPopup.rows, paintedPopup.top, event.y)
+      const identity = index === undefined ? undefined : popupTargetIdentity(paintedPopup.kind, index)
+      if (index !== undefined && identity !== undefined) {
+        selectPopupRow(paintedPopup.kind, index)
+        // The press records what the row stands for and the popup it was painted in; the
+        // release commits only if that exact target is still there (re-audit R04).
+        popupPress.current = {
+          x: event.x, y: event.y, kind: paintedPopup.kind, index, identity,
+          signature: popupSignature(paintedPopup.kind),
+        }
       }
       return
     }
@@ -2425,8 +2588,7 @@ export function App({
       return
     }
     pickerPress.current = undefined
-    menuPress.current = undefined
-    mentionPress.current = undefined
+    popupPress.current = undefined
     setSelection(undefined)
     const point = pointAt(event.x, event.y)
     if (point === undefined) { selectionGesture.current = undefined; return }
@@ -2514,17 +2676,25 @@ export function App({
     // (review B04). Every read of the draft in a key handler comes from here.
     const draftText = liveDraft.current.value
     const caret = liveDraft.current.position
-    // The popups this render painted describe the render's draft and caret. A coalesced
-    // stdin chunk — a bracketed paste plus the CR that ends it — has already rewritten
-    // `liveDraft` while React has not re-rendered, so the closure's menu still names the
-    // commands of the text from before the paste: `/rewind` + pasted ` 0` + Enter ran
-    // `/rewind` (`rewindSession(1)`) instead of the `/rewind 0` now in the composer (review
-    // B04, re-audit H05). A moved draft or caret is a new query, so its popup starts at the
-    // top row again — exactly what the re-render resets the index to — and an edit reopens
-    // a popup Esc had dismissed.
-    const livePopups = draftText === input && caret === cursor
-      ? popups
-      : composerPopups(draftText, caret, 0, 0, { menu: false, mention: false })
+    // The popups this render painted describe the render's draft, caret and selection, and a
+    // coalesced stdin chunk arrives before React re-renders: a bracketed paste plus the CR
+    // that ends it has already rewritten `liveDraft`, and an arrow earlier in the same chunk
+    // has already moved `popupChoice` — but the closure's `popups` still names the commands
+    // and the row of the text from before (review B04, re-audit H05, re-audit R02: `↑` +
+    // Enter ran the command the user had just moved off). The popups are therefore derived
+    // here for every key, from the live draft and the synchronous selection ref, so Enter
+    // dispatches the row the arrow moved to. A moved draft or caret is a new query, so its
+    // popup starts at the top row again — the edit already reset the ref to it — and an edit
+    // reopens a popup Esc had dismissed.
+    const livePopups = composerPopups(
+      draftText,
+      caret,
+      popupChoice.current.menu,
+      popupChoice.current.mention,
+      draftText === input && caret === cursor
+        ? { menu: menuDismissed, mention: mentionDismissed }
+        : { menu: false, mention: false },
+    )
     if (diffOverlay !== undefined) {
       // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
       // all sit behind it, so nothing typed here can leak into the prompt or steer a turn.
@@ -2552,6 +2722,9 @@ export function App({
     }
     if (activePicker !== undefined && pickerView !== undefined) {
       if (activePicker.action === 'approval') {
+        // The modal was closed (or its request answered) between this render and this key:
+        // answering now would cancel or confirm a request that is no longer pending.
+        if (liveApprovalId() === undefined) return
         // `v` toggles the full-command inspect view; while it is open the arrows and paging
         // keys scroll the command and Esc returns to the modal (it does not cancel the
         // approval). Enter does nothing there — approving needs a look at the choices, so
@@ -2598,11 +2771,19 @@ export function App({
       }
       const pickerRows = effectiveRows(activePicker)
       const shown = pickerShown(activePicker)
+      /**
+       * The row the picker's actions resolve against. For an approval it is the synchronous
+       * ref, not the painted `pickerView.index`: coalesced `↓` + Enter reads the selection
+       * the arrows just moved to instead of the one the last render painted (re-audit R01).
+       */
+      const livePickerIndex = (): number | undefined => (activePicker.action === 'approval'
+        ? approvalSelection()
+        : pickerView.index)
       const move = (step: number): void => {
         if (shown.length === 0) return
-        const pos = Math.max(0, shown.indexOf(pickerView.index ?? -1))
+        const pos = Math.max(0, shown.indexOf(livePickerIndex() ?? -1))
         const next = shown[(pos + step + shown.length) % shown.length] ?? 0
-        if (activePicker.action === 'approval') setApprovalIndex(next)
+        if (activePicker.action === 'approval') selectApprovalRow(next)
         else setPicker({ ...activePicker, index: next })
       }
       if (key.escape) {
@@ -2620,7 +2801,8 @@ export function App({
       // unfiltered list, so indexing it with a fallback (`?? 0`) selected a hidden
       // row — a session, permission or model the filter had filtered out — whenever
       // nothing matched. `pickerView.index` is undefined when nothing is visible.
-      const selectedRow = pickerView.index === undefined ? undefined : pickerRows[pickerView.index]
+      const selectedIndex = livePickerIndex()
+      const selectedRow = selectedIndex === undefined ? undefined : pickerRows[selectedIndex]
       if (activePicker.action === 'question' && questionFlow?.pending.questions[questionFlow.index]?.multiSelect === true) {
         if (key.return || chunk === ' ') {
           if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
@@ -2768,8 +2950,8 @@ export function App({
 
     if (livePopups.mentionToken !== undefined && livePopups.mentionMatches.length > 0) {
       const count = livePopups.mentionMatches.length
-      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMentionIndex((livePopups.mentionSelection - 1 + count) % count); return }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMentionIndex((livePopups.mentionSelection + 1) % count); return }
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { selectPopupRow('mention', (livePopups.mentionSelection - 1 + count) % count); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { selectPopupRow('mention', (livePopups.mentionSelection + 1) % count); return }
       if (key.tab || (key.return && !key.ctrl && !key.meta)) {
         const candidate = livePopups.mentionMatches[livePopups.mentionSelection]
         if (candidate !== undefined) acceptMention(candidate)
@@ -2779,8 +2961,8 @@ export function App({
 
     if (livePopups.menu.length > 0) {
       const count = livePopups.menu.length
-      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMenuIndex((livePopups.menuSelection - 1 + count) % count); return }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMenuIndex((livePopups.menuSelection + 1) % count); return }
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { selectPopupRow('menu', (livePopups.menuSelection - 1 + count) % count); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { selectPopupRow('menu', (livePopups.menuSelection + 1) % count); return }
       if (key.tab) {
         const match = livePopups.menu[livePopups.menuSelection]
         if (match !== undefined) { setDraft(match.name); setMenuDismissed(true) }

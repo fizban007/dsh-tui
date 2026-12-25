@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
@@ -4126,6 +4126,80 @@ describe('staged pending rewind and unreplayable checkpoints', () => {
       control.restore()
     }
   })
+
+  it('rewinds past a later prune-only compaction to a checkpoint captured after a summary compaction (R15)', async () => {
+    // A summary compaction (`c3`) really did replace history; the checkpoint below was
+    // captured after it. A later prune-only standalone attempt (`c4`, a `turn: null` end with
+    // no summary of its own) replaced nothing, so it is not a boundary — the classification
+    // is per attempt, not "did this log hold a summary anywhere" (Round-3 R15).
+    const turn1 = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'user/message', time: 1001, data: { content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 2000, data: { reason: { kind: 'completed' } } },
+    ]
+    const summaryCompaction = [
+      { type: 'compaction/start', time: 2100, data: { compactionId: 'c3' } },
+      { type: 'compaction/summary', time: 2200, data: { compactionId: 'c3' } },
+      { type: 'compaction/end', time: 2300, data: { compactionId: 'c3', turn: null } },
+    ]
+    const turn2 = [
+      { type: 'turn/start', time: 3000, data: { turn: 2 } },
+      { type: 'user/message', time: 3001, data: { content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 4000, data: { reason: { kind: 'completed' } } },
+    ]
+    const pruneOnly = [
+      { type: 'compaction/start', time: 4100, data: { compactionId: 'c4' } },
+      { type: 'compaction/end', time: 4200, data: { compactionId: 'c4', turn: null } },
+    ]
+    const turn3 = [
+      { type: 'turn/start', time: 5000, data: { turn: 3 } },
+      { type: 'user/message', time: 5001, data: { content: [{ type: 'text', text: 'third' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 6000, data: { reason: { kind: 'completed' } } },
+    ]
+    const events = [...turn1, ...summaryCompaction, ...turn2, ...pruneOnly, ...turn3]
+
+    // Control: turn 1 sits BEFORE the summary compaction, so its checkpoint still predates a
+    // real boundary (the summary at index 4) and is refused.
+    const before = fixture('dsh-tui-r15-before-')
+    try {
+      const tree1 = (await gitTreeSnapshot(before.repo)) ?? ''
+      const { connection, calls } = bridge(before.repo, events, 'child-r15-before')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+      saveCheckpoint({ sessionId: parent, turn: 1, seq: 2, tree: tree1, createdAt: 1, repoRoot: before.repo })
+      writeFileSync(join(before.repo, 'a.txt'), 'two\n', 'utf8')
+
+      // `turnCount` is 3: `/rewind 2` cuts at turn 1, whose checkpoint predates the summary.
+      await expect(controller.rewindSession(2)).rejects.toThrow(/CHECKPOINT_UNREPLAYABLE.*predates a compaction boundary/)
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(false)
+      expect(readFileSync(join(before.repo, 'a.txt'), 'utf8')).toBe('two\n')
+    } finally {
+      before.restore()
+    }
+
+    // Turn 2 sits after the summary compaction and before the prune-only attempt: the
+    // checkpoint is replayable and the rewind restores its tree.
+    const after = fixture('dsh-tui-r15-after-')
+    try {
+      const tree2 = (await gitTreeSnapshot(after.repo)) ?? ''
+      const { connection, calls } = bridge(after.repo, events, 'child-r15-after')
+      const controller = new SessionController(connection)
+      const parent = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+      saveCheckpoint({ sessionId: parent, turn: 2, seq: 8, tree: tree2, createdAt: 1, repoRoot: after.repo })
+      writeFileSync(join(after.repo, 'a.txt'), 'three\n', 'utf8')
+
+      // `/rewind 1` cuts at turn 2: the checkpoint sits after the real compaction and before
+      // the prune-only attempt, so it is replayable.
+      const info = await controller.rewindSession(1)
+      expect(info).toMatchObject({ sessionId: 'child-r15-after', turn: 2, treeRestored: true })
+      expect(calls.some(call => call[0] === 'session/fork')).toBe(true)
+      expect(readFileSync(join(after.repo, 'a.txt'), 'utf8')).toBe('one\n')
+    } finally {
+      after.restore()
+    }
+  })
 })
 
 describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
@@ -4281,15 +4355,194 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       expect(snapshotTree).not.toBe(checkpointTree)
       expect(entry?.rewind?.createdAt).toBeGreaterThan(1)
       // … and both swap trees are pinned: the snapshot as the entry's undo tree, the
-      // restore target under its own ref.
+      // restore target under a durable unique recovery ref — never the temporary
+      // `restore-target` key the next `/rewind 0` would claim (Round-3 R05).
       const pins = pinsOf(fx.repo)
       expect(pins).toContain(`${checkpointPinRef(sessionId, 'turn-1-rewind')} ${snapshotTree as string}`)
-      expect(pins).toContain(`${checkpointPinRef(sessionId, 'restore-target')} ${checkpointTree}`)
+      const recovery = pins
+        .map(line => line.split(' '))
+        .filter(([ref]) => ref.startsWith(checkpointPinRef(sessionId, 'recovery-')))
+      const recoveryRef = recovery.find(([, tree]) => tree === checkpointTree)?.[0] ?? ''
+      expect(recoveryRef.startsWith(`${checkpointPinRef(sessionId, 'recovery-')}`)).toBe(true)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-target')} `))).toBe(false)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-snapshot')} `))).toBe(false)
       // The transcript names the partial restore and where the displaced state went.
       const notices = noticesOf(controller)
       expect(notices.some(text => text.startsWith('rewind: the working tree was only partly restored'))).toBe(true)
-      expect(notices.some(text => text.includes(checkpointPinRef(sessionId, 'restore-target')))).toBe(true)
+      expect(notices.some(text => text.includes(recoveryRef))).toBe(true)
       expect(notices.some(text => text.startsWith('Restored '))).toBe(false)
+    } finally {
+      vi.restoreAllMocks()
+      fx.restore()
+    }
+  })
+
+  it('keeps a partial-restore recovery ref through the next /rewind 0 and git gc --prune=now (R05)', async () => {
+    const fx = fixture('dsh-tui-r05-')
+    try {
+      // Turn 1's checkpoint is the committed state; the tree a `/rewind 0` will restore is
+      // the undo swap an earlier `/rewind` recorded — a state holding `f/item` with unique
+      // bytes — and it survives this operation only through its own pin.
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      mkdirSync(join(fx.repo, 'f'))
+      writeFileSync(join(fx.repo, 'f', 'item'), 'user data\n', 'utf8')
+      const undoTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      expect(undoTree).not.toBe('')
+      expect(undoTree).not.toBe(checkpointTree)
+
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+      expect(saveRewindState(sessionId, 1, undoTree, undefined, () => 4242, fx.repo).ok).toBe(true)
+
+      // The state the failed restore displaces: `f/item` recreated, `a.txt` edited, and a
+      // file the target tree does not hold so the restore has a removal candidate to check.
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      writeFileSync(join(fx.repo, 'f', 'item'), 'recreated\n', 'utf8')
+      writeFileSync(join(fx.repo, 'later.txt'), 'made after the checkpoint\n', 'utf8')
+      // The review's reproduction: a read-only `f` (`0555`) makes `checkout-index` fail on
+      // `f/item` after it already wrote `a.txt`. A root process bypasses directory
+      // permissions, so there the same post-checkout failure is produced through a
+      // `core.excludesFile` that is a directory once the checkout has run.
+      chmodSync(join(fx.repo, 'f'), 0o555)
+      let modeBlocksWrites = true
+      try {
+        writeFileSync(join(fx.repo, 'f', 'probe.txt'), 'x')
+        rmSync(join(fx.repo, 'f', 'probe.txt'), { force: true })
+        modeBlocksWrites = false
+      } catch {
+        modeBlocksWrites = true
+      }
+      if (!modeBlocksWrites) {
+        // Root: no mode blocks the write, so the restore point's checkout is made to
+        // succeed and the ignore check that follows it to fail. `core.excludesFile` names
+        // `f`, which is absent while the pre-restore snapshot is taken (a missing excludes
+        // file is empty to git) and is a directory once the checkout has restored `f/item`.
+        rmSync(join(fx.repo, 'f'), { recursive: true, force: true })
+        execFileSync('git', ['-C', fx.repo, 'config', 'core.excludesFile', join(fx.repo, 'f')])
+      }
+
+      const first = await controller.rewindSession(0)
+      expect(first).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: false })
+      const partialNotice = noticesOf(controller).find(text => text.startsWith('rewind: the working tree was only partly restored'))
+      expect(partialNotice).toBeDefined()
+      // The notice names a durable recovery ref of this session — not the temporary
+      // `restore-target` key the next `/rewind 0` would claim and then delete.
+      const recoveryRef = partialNotice?.match(/refs\/dsh-tui\/checkpoints\/\S+/)?.[0] ?? ''
+      expect(recoveryRef.startsWith(checkpointPinRef(sessionId, 'recovery-'))).toBe(true)
+      const pins = pinsOf(fx.repo)
+      expect(pins).toContain(`${recoveryRef} ${undoTree}`)
+      expect(pins).toContain(`${checkpointPinRef(sessionId, 'turn-1-rewind')} ${(loadCheckpoints(sessionId).find(item => item.turn === 1)?.rewind?.tree) as string}`)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-target')} `))).toBe(false)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-snapshot')} `))).toBe(false)
+
+      // Clear the obstruction and follow the advice: `/rewind 0` restores the displaced
+      // state. That attempt takes the temporary `restore-target` pin again — and must not
+      // take the recovery reference with it.
+      chmodSync(join(fx.repo, 'f'), 0o755)
+      if (!modeBlocksWrites) execFileSync('git', ['-C', fx.repo, 'config', '--unset', 'core.excludesFile'])
+      const second = await controller.rewindSession(0)
+      expect(second).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: true })
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      const afterRetry = pinsOf(fx.repo)
+      expect(afterRetry.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-target')} `))).toBe(false)
+      expect(afterRetry).toContain(`${recoveryRef} ${undoTree}`)
+      // The recovery reference is the only owner of the target tree: no store field and no
+      // other pin names it (the swap record now holds the state the failed attempt saved).
+      expect(afterRetry.filter(line => line.split(' ')[1] === undoTree)).toEqual([`${recoveryRef} ${undoTree}`])
+
+      // Aggressive maintenance: the target tree and its unique blob stay reachable only
+      // because the recovery reference still points at the tree.
+      execFileSync('git', ['-C', fx.repo, 'gc', '--prune=now', '--quiet'])
+      const catFile = (spec: string): boolean => {
+        try {
+          execFileSync('git', ['-C', fx.repo, 'cat-file', '-e', spec], { stdio: 'pipe' })
+          return true
+        } catch {
+          return false
+        }
+      }
+      expect(catFile(`${undoTree}^{tree}`)).toBe(true)
+      const blobId = execFileSync('git', ['-C', fx.repo, 'rev-parse', `${undoTree}:f/item`], { encoding: 'utf8' }).trim()
+      expect(execFileSync('git', ['-C', fx.repo, 'cat-file', '-p', blobId], { encoding: 'utf8' })).toBe('user data\n')
+      // Control: the reference really is the only owner of that tree.
+      execFileSync('git', ['-C', fx.repo, 'update-ref', '-d', recoveryRef])
+      execFileSync('git', ['-C', fx.repo, 'gc', '--prune=now', '--quiet'])
+      expect(catFile(`${undoTree}^{tree}`)).toBe(false)
+    } finally {
+      vi.restoreAllMocks()
+      fx.restore()
+    }
+  })
+
+  it('retires a partial-restore recovery ref once that tree is restored (R05)', async () => {
+    const fx = fixture('dsh-tui-r05-retire-')
+    try {
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'b.txt'), 'unique bytes\n', 'utf8')
+      const undoTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      writeFileSync(join(fx.repo, 'b.txt'), 'replaced\n', 'utf8')
+
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+      expect(saveRewindState(sessionId, 1, undoTree, undefined, () => 4242, fx.repo).ok).toBe(true)
+
+      // A restore that stopped after writing leaves the target tree under a recovery ref.
+      vi.spyOn(checkpointState, 'restoreGitTree').mockResolvedValueOnce({
+        ok: false, restored: 1, removed: 0, error: 'git checkout-index failed', wroteFiles: true,
+      })
+      await controller.rewindSession(0)
+      const recoveryOf = (): string[] => pinsOf(fx.repo)
+        .filter(line => line.startsWith(`${checkpointPinRef(sessionId, 'recovery-')}`))
+      expect(recoveryOf()).toContain(`${recoveryOf()[0]?.split(' ')[0]} ${undoTree}`)
+
+      // Point the swap back at that same tree and restore it for real: the tree is
+      // resolved, so the reference it needed is retired.
+      expect(saveRewindState(sessionId, 1, undoTree, undefined, () => 4343, fx.repo).ok).toBe(true)
+      const retry = await controller.rewindSession(0)
+      expect(retry).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: true })
+      expect(readFileSync(join(fx.repo, 'b.txt'), 'utf8')).toBe('unique bytes\n')
+      expect(recoveryOf()).toEqual([])
+    } finally {
+      vi.restoreAllMocks()
+      fx.restore()
+    }
+  })
+
+  it('refuses the /rewind 0 before moving the swap record when a swap pin cannot be written (R05)', async () => {
+    const fx = fixture('dsh-tui-r05-pin-')
+    try {
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'two\n', 'utf8')
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+
+      // The snapshot pin the swap record depends on cannot be written: the restore refuses
+      // before `saveRewindState` moves the entry's undo state, so nothing is displaced and
+      // the working tree is untouched.
+      const pin = checkpointState.pinCheckpointTree
+      vi.spyOn(checkpointState, 'pinCheckpointTree').mockImplementation((root, sid, key, tree, env) =>
+        key === 'restore-snapshot' ? { ok: false, error: 'refused by test' } : pin(root, sid, key, tree, env))
+      await expect(controller.rewindSession(0)).rejects.toThrow(/could not pin both trees this rewind swaps/)
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('two\n')
+      const entry = loadCheckpoints(sessionId).find(item => item.turn === 1)
+      expect(entry?.rewind).toBeUndefined()
+      expect(entry?.tree).toBe(checkpointTree)
+      const pins = pinsOf(fx.repo)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-target')} `))).toBe(false)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-snapshot')} `))).toBe(false)
     } finally {
       vi.restoreAllMocks()
       fx.restore()
@@ -4420,6 +4673,67 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
     }
   }, 30_000)
 
+  it('removes the echo of a prompt cancelled before it reached dsh and clears stopping (R21)', async () => {
+    const fx = fixture('dsh-tui-r21-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started: number[] = []
+    const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      started.push(input.turn)
+      await gate
+      return await realCapture(input)
+    })
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const { connection, notify, calls } = fakeConnection({
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+      const userEchoes = (): string[] => controller.getSnapshot().items
+        .filter(item => item.kind === 'user')
+        .map(item => (item as { text: string }).text)
+
+      // Turn 3 ends with `f=third`, its capture is held, and a queued follow-up parks on it.
+      expect(controller.enqueuePrompt('make fourth')).toBe(true)
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      notify('session.status', { sessionId, status: 'idle' })
+      await until(() => controller.getSnapshot().inFlight, 'the drained prompt to park on the capture')
+      expect(started).toEqual([4])
+      // The parked prompt reads as the user's message while it waits for the capture.
+      expect(userEchoes()).toEqual(['make fourth'])
+
+      // Cancelled while parked: the prompt never reached dsh, so its echo leaves the
+      // transcript and `stopping` — which no server reply will ever settle — clears at once.
+      await controller.cancel()
+      expect(calls.some(call => call[0] === 'session/cancel')).toBe(true)
+      expect(userEchoes()).toEqual([])
+      expect(controller.getSnapshot().stopping).toBe(false)
+
+      release()
+      await until(
+        () => started.length === 1 && !controller.getSnapshot().inFlight,
+        'the cancelled admission to settle busy state',
+      )
+      await flushAll()
+      // Releasing the capture changes nothing: no echo, no stopping, and nothing sent.
+      expect(calls.filter(call => call[0] === 'session/query')).toEqual([])
+      expect(userEchoes()).toEqual([])
+      expect(controller.getSnapshot().stopping).toBe(false)
+      expect(readFileSync(join(fx.repo, 'f.txt'), 'utf8')).toBe('third\n')
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
   it('never dispatches a steer that was cancelled while it waited for the capture (H03)', async () => {
     const fx = fixture('dsh-tui-h03-steer-')
     const realCapture = checkpointState.captureTurnCheckpoint
@@ -4512,6 +4826,86 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       expect(await controller.awaitCaptureAdmission()).toBe(true)
     } finally {
       spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('never starts a waiting local shell across a rewind, nor a rewind under a running one (R06)', async () => {
+    const fx = fixture('dsh-tui-r06-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    const realRestore = checkpointState.restoreGitTree
+    let releaseCapture: () => void = () => {}
+    const captureGate = new Promise<void>((resolve) => { releaseCapture = resolve })
+    let releaseCheckout: () => void = () => {}
+    const checkoutGate = new Promise<void>((resolve) => { releaseCheckout = resolve })
+    let checkoutStarted: () => void = () => {}
+    const inCheckout = new Promise<void>((resolve) => { checkoutStarted = resolve })
+    const captureSpy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      await captureGate
+      return await realCapture(input)
+    })
+    const restoreSpy = vi.spyOn(checkpointState, 'restoreGitTree').mockImplementation(async (...args) => {
+      // A deliberately delayed checkout: the window a local `!<command>` could write into.
+      checkoutStarted()
+      await checkoutGate
+      return await realRestore(...args)
+    })
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const { connection, notify } = fakeConnection({
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+      const turn1Tree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId, turn: 1, tree: turn1Tree, createdAt: 1, repoRoot: fx.repo })
+
+      // Turn 4 ends and its capture is still snapshotting the tree.
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      const shellId = controller.appendShell('touch written-during-rewind')
+      const shellAdmission = controller.awaitShellAdmission(shellId)
+      let admitted: boolean | undefined
+      void shellAdmission.then(value => { admitted = value })
+      await flushAll()
+      expect(admitted).toBeUndefined()
+
+      // `/rewind 0` starts while the shell waits on the capture: the switch invalidates the
+      // pending admission synchronously, so the shell never starts once the capture settles.
+      const rewind = controller.rewindSession(0)
+      await flushAll()
+      releaseCapture()
+      expect(await shellAdmission).toBe(false)
+      await inCheckout
+
+      // Mid-checkout the switch lock still holds: a shell booked now is refused outright,
+      // so nothing can write into the tree the restore is rewriting.
+      const lateId = controller.appendShell('touch written-mid-checkout')
+      expect(await controller.awaitShellAdmission(lateId)).toBe(false)
+      releaseCheckout()
+      const info = await rewind
+      expect(info.turnsBack).toBe(0)
+      expect(existsSync(join(fx.repo, 'written-during-rewind'))).toBe(false)
+
+      // A shell that has actually been admitted blocks a rewind: its writes would race the
+      // checkout, and the restore would overwrite what it just wrote.
+      const runningId = controller.appendShell('sleep 30')
+      expect(await controller.awaitShellAdmission(runningId)).toBe(true)
+      await expect(controller.rewindSession(0)).rejects.toThrow(/local shell is still running/)
+      expect(controller.getSnapshot().hint).toBe('local shell running')
+      // Once the command settles the rewind is allowed again — and a rewind that ran while
+      // the registration was stale would be the bug this refusal exists to prevent.
+      controller.releaseShell(runningId)
+      restoreSpy.mockImplementation(async (...args) => await realRestore(...args))
+      await expect(controller.rewindSession(0)).resolves.toMatchObject({ turnsBack: 0 })
+    } finally {
+      captureSpy.mockRestore()
+      restoreSpy.mockRestore()
       fx.restore()
     }
   }, 30_000)

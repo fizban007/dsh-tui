@@ -48,38 +48,87 @@ function record(value: unknown): Record<string, any> | undefined {
 }
 
 /**
- * Whether a session event is a compaction boundary: the model's history was replaced
- * there, so what a fork would replay of the target's turns is no longer the surface the
- * checkpoint was captured on — and the only event that may announce a completed
- * compaction (review L01: the notice and the replayed notice are gated on this).
+ * Classifies compaction events into attempts and decides, one event at a time, whether
+ * that event is a compaction boundary: the model's history was replaced there, so what a
+ * fork would replay of the target's turns is no longer the surface the checkpoint was
+ * captured on — and the only event that may announce a completed compaction (review L01:
+ * the notice and the replayed notice are gated on this).
  *
- * `compaction/summary` is the completed summary itself. `compaction/end` closes one
- * attempt and is only a boundary when that attempt actually replaced history:
+ * `compaction/summary` is the completed summary itself, and it belongs to the attempt
+ * that wrote it: the attempt named by `data.compactionId`, or, when events carry no id,
+ * the open `compaction/start`..`compaction/end` window. `compaction/end` closes one
+ * attempt and is only a boundary when *that* attempt replaced history:
  * - `data.error` set marks an unsuccessful attempt — nothing was replaced, and a failed
  *   compaction leaves every turn's surface exactly as the checkpoint saw it.
- * - `data.turn === null` marks a standalone transaction between turns; without a
- *   `compaction/summary` in the log (a prune-only or failed standalone compaction) no
- *   turn range was rewritten, so nothing a fork replays has changed.
- *
- * @param event the session event to classify
- * @param hasSummary whether the log holds a `compaction/summary` event
+ * - `data.turn === null` marks a standalone transaction between turns; only an attempt
+ *   that wrote a `compaction/summary` of its own replaced a turn range. A prune-only
+ *   standalone attempt after an earlier summary compaction replaced nothing, so it is
+ *   not a boundary and must not be announced a second time or fail a replayable
+ *   checkpoint (Round-3 R15: a log-wide "did any summary exist" flag classified it as
+ *   one).
  */
-export function isCompactionBoundary(event: Record<string, any> | undefined, hasSummary: boolean): boolean {
-  const type = event?.type
-  if (type === 'compaction/summary') return true
-  if (type !== 'compaction/end') return false
-  const data = (event?.data ?? {}) as { error?: unknown; turn?: unknown }
-  if (Boolean(data.error)) return false
-  if (data.turn === null && !hasSummary) return false
-  return true
+export interface CompactionBoundaryTracker {
+  /**
+   * Feed the next session event in log order.
+   *
+   * @param event the session event to classify
+   * @returns whether this event is a compaction boundary
+   */
+  observe(event: Record<string, any> | undefined): boolean
 }
 
-/** Whether a log holds a completed compaction summary, anywhere in its events. */
-export function logHasCompactionSummary(events: readonly unknown[]): boolean {
-  for (const event of events) {
-    if (record(event)?.type === 'compaction/summary') return true
+/** How many attempt ids a tracker remembers: a session's compaction attempts, far fewer. */
+const MAX_TRACKED_COMPACTION_ATTEMPTS = 256
+
+/**
+ * A fresh {@link CompactionBoundaryTracker}: one per log walk (replay, the rewind boundary
+ * check) and one for the live session event stream.
+ */
+export function createCompactionBoundaryTracker(): CompactionBoundaryTracker {
+  /** Attempt ids whose attempt wrote a `compaction/summary`. */
+  const summarised = new Set<string>()
+  /** The attempt id of the open `compaction/start`..`compaction/end` window, when it names one. */
+  let openId: string | undefined
+  /** Whether the open attempt window wrote a summary without naming an attempt id. */
+  let openSummarised = false
+  const attemptId = (event: Record<string, any> | undefined): string | undefined => {
+    const raw = (event?.data ?? {})?.compactionId
+    return typeof raw === 'string' && raw.length > 0 ? raw : undefined
   }
-  return false
+  return {
+    observe(event) {
+      const type = event?.type
+      if (type === 'compaction/start') {
+        openId = attemptId(event)
+        openSummarised = false
+        return false
+      }
+      if (type === 'compaction/summary') {
+        const id = attemptId(event) ?? openId
+        if (id !== undefined) {
+          summarised.add(id)
+          // Bounded memory: a long session compacts many times.
+          if (summarised.size > MAX_TRACKED_COMPACTION_ATTEMPTS) {
+            const oldest = summarised.values().next().value
+            if (oldest !== undefined) summarised.delete(oldest)
+          }
+        } else {
+          openSummarised = true
+        }
+        return true
+      }
+      if (type !== 'compaction/end') return false
+      const data = (event?.data ?? {}) as { error?: unknown; turn?: unknown }
+      const id = attemptId(event) ?? openId
+      const wroteSummary = (id !== undefined && summarised.has(id)) || openSummarised
+      // The attempt is over: its window cannot vouch for a later standalone transaction.
+      openId = undefined
+      openSummarised = false
+      if (Boolean(data.error)) return false
+      if (data.turn === null && !wroteSummary) return false
+      return true
+    },
+  }
 }
 
 /** What a resume's replay says about the session's absolute turn count. */
@@ -165,9 +214,10 @@ export function replayEvents(
   let explicitTitle: string | undefined
   let firstPrompt: string | undefined
   let compacted = false
-  // Whether the log holds a completed summary anywhere: a standalone (`turn: null`)
-  // `compaction/end` only replaced history when one did (review L01).
-  const hasSummary = logHasCompactionSummary(events)
+  // Which compaction attempt each `compaction/summary` belongs to: a standalone
+  // (`turn: null`) `compaction/end` only replaced history when its OWN attempt wrote a
+  // summary (review L01, Round-3 R15).
+  const compactionEvents = createCompactionBoundaryTracker()
   let sessionUsage: SessionUsage | undefined
   /** The prompt that started the turn now being replayed (its first user message). */
   let pendingTurnPrompt: string | undefined
@@ -262,12 +312,19 @@ export function replayEvents(
         }
         break
       }
+      case 'compaction/start':
+      case 'compaction/summary': {
+        // Fed to the tracker so a later `compaction/end` knows whether its OWN attempt
+        // wrote a summary (Round-3 R15); neither event announces anything by itself.
+        compactionEvents.observe(event)
+        break
+      }
       case 'compaction/end': {
         // Only an attempt that actually replaced history is announced: a failed
         // compaction (`data.error`) or a prune-only standalone transaction left every
         // turn exactly as it was, so the transcript must not claim a compaction
         // (review L01).
-        if (isCompactionBoundary(event, hasSummary)) compacted = true
+        if (compactionEvents.observe(event)) compacted = true
         break
       }
       case 'assistant/message': {

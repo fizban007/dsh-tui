@@ -13,7 +13,7 @@ import type {
 } from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
-import { COMPACTION_NOTICE, countTurnEnds, isCompactionBoundary, replayEvents, turnCountAuthority } from '../core/replay.js'
+import { COMPACTION_NOTICE, countTurnEnds, createCompactionBoundaryTracker, replayEvents, turnCountAuthority } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
 import {
   captureBaselineCheckpoint,
@@ -21,6 +21,7 @@ import {
   captureTurnCheckpoint,
   checkpointMissReason,
   checkpointPinRef,
+  checkpointRewindPinKey,
   clearPendingRewind,
   clearRewindState,
   ensureCheckpointTreeAvailable,
@@ -29,8 +30,12 @@ import {
   loadCheckpoints,
   loadPendingRewind,
   pinCheckpointTree,
+  pinRecoveryTree,
   pruneCheckpoints,
+  readCheckpointPinTree,
+  releaseRecoveryPinsForTree,
   restoreGitTree,
+  RESTORE_SNAPSHOT_PIN_KEY,
   RESTORE_TARGET_PIN_KEY,
   saveCheckpoint,
   savePendingRewind,
@@ -140,11 +145,16 @@ function turnBoundaryIn(log: SessionLogView | undefined, turn: number): number |
  * The position of the first compaction boundary strictly after `position`, when the log
  * has one: the model's history was summarized there, so what a fork would replay of the
  * target's turns is no longer the surface the checkpoint was captured on.
+ *
+ * The log is walked in order through one {@link createCompactionBoundaryTracker}, so each
+ * `compaction/summary` is credited to its own attempt: a prune-only standalone
+ * `compaction/end` after an earlier summary compaction is not a boundary, and a checkpoint
+ * captured after that compaction stays replayable (Round-3 R15).
  */
 function compactionBoundaryAfter(log: SessionLogView, position: number): number | undefined {
-  const hasSummary = log.entries.some(entry => entry.event?.type === 'compaction/summary')
+  const compactionEvents = createCompactionBoundaryTracker()
   for (const entry of log.entries) {
-    if (!isCompactionBoundary(entry.event, hasSummary)) continue
+    if (!compactionEvents.observe(entry.event)) continue
     const at = eventPosition(entry)
     if (at > position) return at
   }
@@ -308,6 +318,29 @@ export class SessionController {
    * brand-new turn for a prompt nobody is waiting for.
    */
   private admissionGen = 0
+  /**
+   * Optimistic `user` echoes written for prompts that have not reached dsh yet, by item id:
+   * the admission they were booked under (`admissionGen`), their session, and whether they
+   * were an ordinary prompt (`submit`) rather than a steer (Round-3 R21).
+   *
+   * `submit`/`steer` append the user item before they wait for the predecessor turn's
+   * checkpoint capture, so the composer looks instant while the prompt is parked. An
+   * admission invalidated in that window never reaches dsh — a `cancel()` bumps the
+   * generation in the same tick it sends `session/cancel`, a switch or a rewind bumps it in
+   * `withSwitch` — so the entry is dropped from the transcript instead of staying there as
+   * a message the assistant never saw.
+   */
+  private readonly pendingEchoes = new Map<number, { sessionId: string; admission: number; prompt: boolean }>()
+  /**
+   * Transcript ids of the local `!<command>` shells this session has actually launched
+   * (admitted and not yet settled), registered by the UI through {@link awaitShellAdmission}
+   * (Round-3 R06).
+   *
+   * A local shell writes straight into the working tree, and `/rewind` rewrites that tree
+   * from a checkpoint, so the two must never overlap: while any entry is here `rewindSession`
+   * refuses to start instead of restoring files under a command that is still writing.
+   */
+  private readonly activeShells = new Set<number>()
   private stepStartedAt: number | undefined
   /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
   private approvalQueue: PendingApproval[] = []
@@ -385,13 +418,14 @@ export class SessionController {
    */
   private checkpointSkipNotice: string | undefined
   /**
-   * Whether the compaction attempt now running has written its `compaction/summary`:
-   * a standalone (`turn: null`) `compaction/end` only replaced history when one did, so
-   * this is what tells a completed compaction from a prune-only or failed one before the
-   * live "Context compacted" notice is shown (review L01). Set by `compaction/summary`,
-   * cleared at every `compaction/start` and `compaction/end`.
+   * Classifies the live session's compaction events into attempts: a standalone
+   * (`turn: null`) `compaction/end` only replaced history when its OWN attempt wrote a
+   * `compaction/summary`, so this is what tells a completed compaction from a prune-only
+   * or failed one before the live "Context compacted" notice is shown (review L01,
+   * Round-3 R15). Fed every `compaction/start`, `compaction/summary` and
+   * `compaction/end`; replaced with a fresh tracker when the session is replaced.
    */
-  private liveCompactionSummary = false
+  private liveCompaction = createCompactionBoundaryTracker()
   /**
    * The session-state surface a profile's notification handler may use: the
    * profile never reaches into the controller's private state directly.
@@ -499,10 +533,13 @@ export class SessionController {
     this.captureAbort = new AbortController()
     this.captureWarned = undefined
     // A compaction attempt belongs to the session that started it.
-    this.liveCompactionSummary = false
+    this.liveCompaction = createCompactionBoundaryTracker()
     // The old session's captures are aborted and belong to a session that is gone: no
     // new session waits for them.
     this.capturesInFlight.clear()
+    // Echoes still waiting on those captures belong to the session being replaced; the
+    // transcript they were written into is gone with it (Round-3 R21).
+    this.pendingEchoes.clear()
   }
 
   /**
@@ -553,7 +590,39 @@ export class SessionController {
     const sessionId = this.state.sessionId
     const admission = this.admissionGen
     await this.settleCapture()
-    return !this.closing && this.state.sessionId === sessionId && admission === this.admissionGen
+    if (this.closing || this.state.sessionId !== sessionId || admission !== this.admissionGen) {
+      return false
+    }
+    // A session switch — a fork, a `/rewind`, `/new` — started while this work waited
+    // (`withSwitch` bumped the admission generation and still holds the switch lock): the
+    // work belongs to the session going away and must not touch the tree the switch is
+    // reading or restoring (Round-3 R06).
+    return !this.state.switching && this.switchDepth === 0
+  }
+
+  /**
+   * Book one local `!<command>` run: wait for the session's in-flight captures and admit
+   * the command only when nothing invalidated it while it waited, registering its card id
+   * as an active local shell for as long as it runs (Round-3 R06).
+   *
+   * Admission and registration are one synchronous step after the wait, so a `/rewind`
+   * that starts in between either bumps the admission generation (refusing the shell) or
+   * sees the shell in {@link activeShells} and refuses itself — the two can never run at
+   * the same time.
+   *
+   * @param id the shell card's transcript id (see {@link appendShell})
+   * @returns whether the command may start; `false` means nothing ran and the card must be
+   *   settled as cancelled
+   */
+  async awaitShellAdmission(id: number): Promise<boolean> {
+    if (!(await this.awaitCaptureAdmission())) return false
+    this.activeShells.add(id)
+    return true
+  }
+
+  /** Release one local shell's registration once its command has settled. */
+  releaseShell(id: number): void {
+    this.activeShells.delete(id)
   }
 
   /**
@@ -704,6 +773,39 @@ export class SessionController {
     this.set({ items: [...this.state.items, item] })
   }
 
+  /**
+   * Book the optimistic `user` echo of a prompt or steer that is about to wait for the
+   * predecessor turn's checkpoint capture, under the admission it was booked with
+   * (Round-3 R21).
+   */
+  private trackPendingEcho(id: number, sessionId: string, admission: number, prompt: boolean): void {
+    this.pendingEchoes.set(id, { sessionId, admission, prompt })
+  }
+
+  /** Drop one unsent echo item from the transcript, if it is still there. */
+  private removeEchoItem(id: number): void {
+    const items = this.state.items
+    if (!items.some(item => item.id === id && item.kind === 'user')) return
+    this.set({ items: items.filter(item => !(item.id === id && item.kind === 'user')) })
+  }
+
+  /**
+   * Invalidate every echo still waiting on a capture whose admission is no longer current:
+   * the prompt behind it never reached dsh, so its transcript entry goes away. Returns
+   * whether any of them was an ordinary prompt — no server turn is behind such a prompt, so
+   * a `stopping` flag `cancel()` set for it would never be cleared by a reply.
+   */
+  private invalidatePendingEchoes(): { prompt: boolean } {
+    let prompt = false
+    for (const [id, entry] of [...this.pendingEchoes]) {
+      if (entry.admission === this.admissionGen) continue
+      this.pendingEchoes.delete(id)
+      this.removeEchoItem(id)
+      if (entry.prompt) prompt = true
+    }
+    return { prompt }
+  }
+
   private clearWorkerProgress(callId: string): void {
     if (callId.length === 0 || this.state.workerProgress?.[callId] === undefined) return
     const next = { ...(this.state.workerProgress ?? {}) }
@@ -766,6 +868,11 @@ export class SessionController {
       // Until `enterSession` commits the new session, any prompt raised still belongs to the
       // session being left: it is cancelled rather than queued (see `onRequest`).
       this.switchingAway = true
+      // Work already parked on a checkpoint capture — a local `!<command>` waiting for the
+      // capture to settle, a prompt, a steer — is invalidated synchronously: the session it
+      // was booked for is being switched or its working tree restored, so it must not start
+      // afterwards (review S06, re-audit H03, Round-3 R06).
+      this.admissionGen += 1
     }
     this.switchDepth += 1
     try {
@@ -997,7 +1104,11 @@ export class SessionController {
       this.set({ hint: 'still running' })
       return
     }
-    if (echo) this.append({ id: this.nextId++, kind: 'user', text: clean })
+    // The optimistic echo is tracked by id: if this prompt is cancelled (or a switch or
+    // rewind starts) while it waits for the capture below, it never reaches dsh and the
+    // item leaves the transcript again (Round-3 R21).
+    const echoId = echo ? this.nextId++ : undefined
+    if (echoId !== undefined) this.append({ id: echoId, kind: 'user', text: clean })
     if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
     // The prompt that starts this turn is that turn's label in the rewind picker (review
     // B05). A native command submitted with `echo: false` appends no user message, so its
@@ -1019,17 +1130,28 @@ export class SessionController {
     // same tick it sends `session/cancel`, so a prompt parked on the capture sees that the
     // user cancelled it meanwhile (re-audit H03).
     const admission = this.admissionGen
+    if (echoId !== undefined) this.trackPendingEcho(echoId, requestSessionId, admission, true)
     await this.settleCapture()
     if (this.closing || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
       // The session went away (or was replaced), or the prompt was cancelled while it
       // waited: this prompt belongs to a session that is gone — or to a turn the user
       // stopped. Settle the busy state the admission set, drop the label it recorded, and
       // keep any queued follow-up parked instead of firing it onto the cancelled turn.
-      this.set({ inFlight: false })
+      const invalidated = admission !== this.admissionGen
+      if (echoId !== undefined) {
+        this.pendingEchoes.delete(echoId)
+        // An invalidated prompt never reached dsh, so its optimistic echo leaves the
+        // transcript — and with no server turn behind it, the `stopping` flag the cancel
+        // set would never be cleared by a reply (Round-3 R21).
+        if (invalidated) this.removeEchoItem(echoId)
+      }
+      this.set(invalidated ? { inFlight: false, stopping: false } : { inFlight: false })
       if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
-      if (admission !== this.admissionGen && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       return
     }
+    // The prompt is going out: its echo is the session's own message from here on.
+    if (echoId !== undefined) this.pendingEchoes.delete(echoId)
     // The receipt is counted before the request goes out, so a `session.query.completed`
     // that arrives before the promise resolves is still attributed to this query (review
     // B01). What it is worth is decided by the receipt itself, in `recordQueryReceipt`.
@@ -1165,7 +1287,8 @@ export class SessionController {
       await this.submit(clean)
       return
     }
-    this.append({ id: this.nextId++, kind: 'user', text: clean })
+    const echoId = this.nextId++
+    this.append({ id: echoId, kind: 'user', text: clean })
     // A steer belongs to the turn it steers: it only names that turn when nothing else
     // has (a turn started by a native command), so a follow-up never renames it (review B05).
     if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
@@ -1178,14 +1301,21 @@ export class SessionController {
     // synchronously, so a steer parked on the capture never reaches dsh after the cancel
     // (re-audit H03).
     const admission = this.admissionGen
+    this.trackPendingEcho(echoId, steerSessionId, admission, false)
     await this.settleCapture()
     if (this.closing || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
-      if (admission !== this.admissionGen) {
+      const invalidated = admission !== this.admissionGen
+      this.pendingEchoes.delete(echoId)
+      // A steer the cancel invalidated never reached dsh: its transcript echo goes too
+      // (Round-3 R21). `stopping` stays — the turn it was steering may still be running.
+      if (invalidated) {
+        this.removeEchoItem(echoId)
         if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       }
       return
     }
+    this.pendingEchoes.delete(echoId)
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
     // own completion (by kind, see `recordQueryReceipt`) still belongs to this turn. It has
@@ -1218,7 +1348,11 @@ export class SessionController {
     if ((this.state.inFlight || this.state.status === 'running') && (this.state.queuedPrompts?.length ?? 0) > 0) {
       this.queueParked = true
     }
-    this.set({ stopping: true })
+    // A prompt that was still waiting on the previous turn's capture never reached dsh:
+    // its optimistic echo leaves the transcript at once, and since no server turn is behind
+    // it the `stopping` flag below would never be cleared by a reply (Round-3 R21).
+    const invalidated = this.invalidatePendingEchoes()
+    this.set({ stopping: !invalidated.prompt })
     try {
       await this.connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId: this.state.sessionId })
     } catch (error) {
@@ -1735,6 +1869,13 @@ export class SessionController {
       this.set({ hint: 'still running' })
       throw new Error('session is still running')
     }
+    // A local `!<command>` writes straight into the working tree, and the restore rewrites
+    // that tree: a shell still running would race the checkout and lose its own edit (or
+    // land in the restored tree). Refuse until it settles (Round-3 R06).
+    if (this.activeShells.size > 0) {
+      this.set({ hint: 'local shell running' })
+      throw new Error('a local shell is still running — wait for it to finish before rewinding')
+    }
     this.refuseWhileSwitching()
     return await this.withSwitch(() => this.rewindSessionLocked(turnsBack, options))
   }
@@ -2098,20 +2239,39 @@ export class SessionController {
     // Both swap trees stay reachable through the restore (re-audit H01). Recording the
     // snapshot moves the entry's undo pin (`turn-<n>-rewind`) onto the snapshot, so the tree
     // being restored — the entry's `rewind` tree, or its own tree when there is no undo
-    // state — is pinned under its own key until the outcome is known.
+    // state — is pinned under the temporary `restore-target` key, and the snapshot under a
+    // temporary key of its own until the entry's own undo pin really names it. Both pins are
+    // written and verified BEFORE the swap record moves: a pin that silently failed to
+    // write would otherwise leave the state this attempt displaces reachable by nothing
+    // (Round-3 R05).
     const pinRoot = verdict.repoRoot
-    const pinRestoreTarget = (): void => {
-      if (pinRoot !== undefined) pinCheckpointTree(pinRoot, from, RESTORE_TARGET_PIN_KEY, tree)
+    const pinTemporary = (key: string, value: string): void => {
+      if (pinRoot !== undefined) pinCheckpointTree(pinRoot, from, key, value)
     }
-    const unpinRestoreTarget = (): void => {
-      if (pinRoot !== undefined) unpinCheckpointTree(pinRoot, from, RESTORE_TARGET_PIN_KEY)
+    const unpinTemporary = (key: string): void => {
+      if (pinRoot !== undefined) unpinCheckpointTree(pinRoot, from, key)
     }
-    pinRestoreTarget()
+    const pinHolds = (key: string, value: string): boolean =>
+      pinRoot === undefined || readCheckpointPinTree(pinRoot, from, key) === value
+    /** Whether the entry's own undo pin already names the snapshot this attempt saved. */
+    const entryUndoPinHoldsSnapshot = (): boolean =>
+      pinRoot !== undefined && readCheckpointPinTree(pinRoot, from, checkpointRewindPinKey(latest.turn)) === snapshot.tree
+    pinTemporary(RESTORE_TARGET_PIN_KEY, tree)
+    pinTemporary(RESTORE_SNAPSHOT_PIN_KEY, snapshot.tree)
+    if (!pinHolds(RESTORE_TARGET_PIN_KEY, tree) || !pinHolds(RESTORE_SNAPSHOT_PIN_KEY, snapshot.tree)) {
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      throw new Error('could not pin both trees this rewind swaps — refusing to restore with no way back')
+    }
     const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
     if (!recorded.ok) {
-      unpinRestoreTarget()
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
+    // The entry's undo pin now keeps the snapshot reachable; the temporary pin is only kept
+    // when the store's own pin could not be written.
+    if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
     const restored = await restoreGitTree(cwd, tree, {
       currentTree: snapshot.tree,
       expectedRepoRoot: verdict.repoRoot,
@@ -2121,17 +2281,33 @@ export class SessionController {
       ? `turn ${latest.turn}`
       : `the state before the rewind at turn ${latest.turn}`
     if (restored.ok) {
-      unpinRestoreTarget()
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
+      // The tree was restored: a partial-restore recovery reference that was only waiting
+      // for this restore is owed to nothing any more (Round-3 R05).
+      if (pinRoot !== undefined) releaseRecoveryPinsForTree(pinRoot, from, tree)
       this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
     } else if (restored.wroteFiles === true) {
       // The restore wrote some paths before it failed (`checkout-index` runs path by path,
       // and a failure after it has already changed the working tree): the tree it displaced
       // is only reachable through the undo record, so that record is kept and both trees
-      // stay pinned — the snapshot as the entry's undo state, the restore target under its
-      // own ref. Rolling the record back here would drop the only reference to the state
-      // this attempt displaced (re-audit H01).
+      // stay pinned — the snapshot as the entry's undo state, the restore target under a
+      // durable recovery ref of its own. Rolling the record back here would drop the only
+      // reference to the state this attempt displaced (re-audit H01).
+      //
+      // The target tree cannot keep the temporary `restore-target` pin: that name belongs
+      // to the next `/rewind 0`, which would overwrite this reference and then delete it on
+      // its own success — dropping the tree this attempt had only partly written. A unique
+      // `recovery-<unique>` ref keeps it reachable until a restore of that very tree
+      // finishes (Round-3 R05).
+      const recovery = pinRoot === undefined
+        ? undefined
+        : pinRecoveryTree(pinRoot, from, tree)
+      const recoveryKey = recovery?.ok === true && recovery.key !== undefined ? recovery.key : RESTORE_TARGET_PIN_KEY
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
       this.addNotice(
-        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${checkpointPinRef(from, RESTORE_TARGET_PIN_KEY)}`,
+        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${checkpointPinRef(from, recoveryKey)}`,
         'err',
       )
     } else {
@@ -2142,7 +2318,8 @@ export class SessionController {
       // what it should, and the transcript never claims a restore that did not happen
       // (review S05, re-audit M02).
       this.restoreUndoDestination(from, latest.turn, previousRewind)
-      unpinRestoreTarget()
+      unpinTemporary(RESTORE_TARGET_PIN_KEY)
+      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
     return {
@@ -2748,22 +2925,23 @@ export class SessionController {
         break
       }
       case 'compaction/start': {
-        // A new attempt: a summary seen for an earlier one says nothing about this one.
-        this.liveCompactionSummary = false
+        // A new attempt opens: a summary seen for an earlier one says nothing about this one.
+        this.liveCompaction.observe(event)
         break
       }
       case 'compaction/summary': {
-        // The completed summary itself: this attempt did replace history.
-        this.liveCompactionSummary = true
+        // The completed summary itself: it belongs to the attempt that wrote it.
+        this.liveCompaction.observe(event)
         break
       }
       case 'compaction/end': {
         // Only an attempt that actually replaced history is announced: a failed
         // compaction (`data.error`) or a prune-only standalone transaction between turns
         // left the model's history as it was, so the session must not claim a compaction
-        // that never happened (review L01). Same rule as the fork/replay guard.
-        const committed = isCompactionBoundary(event, this.liveCompactionSummary)
-        this.liveCompactionSummary = false
+        // that never happened (review L01). Same rule as the fork/replay guard, decided
+        // per attempt so an earlier summary cannot vouch for a later prune-only one
+        // (Round-3 R15).
+        const committed = this.liveCompaction.observe(event)
         if (committed) this.addNotice(COMPACTION_NOTICE, 'dim')
         break
       }
