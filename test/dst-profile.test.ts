@@ -11,7 +11,7 @@ import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
 import { FOOTER_SPINNER, activityLines, footerLine } from '../src/ui/chrome.js'
 import { buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine, type Span } from '../src/ui/lines.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
 import type { Connection } from '../src/dsh/connection.js'
 import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
 
@@ -898,6 +898,42 @@ const liveState = (subagents: Record<string, DstSubagentProgress>): DstState => 
 })
 
 describe('subagent lane rendering', () => {
+  it('draws the lane through the active rail and drops every spine glyph on SPINELESS_RAIL', () => {
+    const folds = {}
+    const spinelessCtx: LogContext = { ...logCtx(100, false, liveState({ kid: runningChild() })), rail: SPINELESS_RAIL }
+    const running = renderSubagentLane(
+      { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper' }) },
+      spinelessCtx,
+      folds,
+    )!
+    const rows = rowTexts(running)
+    expect(rows[0]!.startsWith('  ⠋ Explorer')).toBe(true)
+    for (const row of rows) expect(row).not.toMatch(/[│├╰─]/)
+    for (const row of rows.slice(1)) expect(row.startsWith('    ')).toBe(true)
+    expect(running[0]?.decor).toBe(SPINELESS_RAIL.branchWidth)
+    expect(running.slice(1).every(line => line.decor === SPINELESS_RAIL.subrowWidth)).toBe(true)
+    expectRowsFit(running, 100, 'spineless running lane')
+
+    // Finished (expanded) lanes hang the markdown body off the same spineless subrow.
+    const finished = renderSubagentLane(
+      subagentResult('sub-2', 'found the retry helper in src/a.ts'),
+      { ...logCtx(100, true, liveState({})), rail: SPINELESS_RAIL },
+      folds,
+    )!
+    expect(rowTexts(finished)).not.toContain(expect.stringMatching(/[│├╰─]/))
+    for (const row of rowTexts(finished).slice(1)) expect(row.startsWith('    ')).toBe(true)
+    expectRowsFit(finished, 100, 'spineless finished lane')
+    // Todo and plan cards follow the same rail.
+    const todos: DstTodo[] = [{ content: 'wire lanes', status: 'completed' }]
+    const card = renderTodoResult(
+      { call: { id: 1, kind: 'tool-call', callId: 't1', name: 'todo_write', args: '{}', startedAt: 0 }, result: { id: 2, kind: 'tool-result', callId: 't1', name: 'todo_write', status: 'ok', output: 'ok' } },
+      { ...logCtx(100, false, { ...liveState({}), todos }), rail: SPINELESS_RAIL },
+      false,
+      { kind: 'tool', key: 't1', expanded: true },
+    )!
+    for (const row of rowTexts(card)) { expect(row).not.toMatch(/[│├╰─]/); expect(row.startsWith('    ')).toBe(true) }
+  })
+
   it('draws a running lane with a glyph header and the child tool rows on one unbroken rail', () => {
     const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper' }) }
     const folds = {}

@@ -21,7 +21,7 @@ import {
   nextCodePoint, normalizePaste, prevCodePoint,
 } from '../core/input.js'
 import {
-  buildLogLinesSplit, cellWidth, createLogRenderCache, mutableTailStart, sanitizeRow, sanitizeRowCached, sliceViewport, streamingLines, wrapParagraphs,
+  buildLogLinesSplit, cellWidth, createLogRenderCache, mutableTailStart, sanitizeRow, sanitizeRowCached, sliceViewport, wrapParagraphs,
   type ClickTarget, type LogRenderCache, type RenderedLine, type Span,
 } from './lines.js'
 import type { Item, SessionState } from '../core/session.js'
@@ -2298,25 +2298,30 @@ export function App({
   // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
   // out one narrower so a rail cell can never push a row onto a second screen line.
   const contentWidth = fullscreen && width >= 60 ? width - RAIL_WIDTH : width
-  // Two halves on purpose: `committedLines` is the part of the transcript that can no
-  // longer change — inline mode feeds it to `<Static>`, which prints each row once and can
-  // never take it back — and `liveLines` + `streaming` are the rows that are still moving
-  // (a running tool call, a worker lane, a `/btw` card that has not settled, the reply
-  // text still being streamed), which belong in the live region.
+  // One transcript, one renderer: `buildLogLinesSplit` with `includeStreaming` projects the
+  // settled items AND the transient streaming tail (`state.live` / `state.draft`) through
+  // the same `TurnBlock` projection, the same block renderers and the same inter-block
+  // spacer composer, so a live block and its settled counterpart occupy the very same rows
+  // (no spacer pops in on settle, and no ` ├─ ` flashes to ` │  `). Its `liveStart` splits
+  // the rows that can no longer change — inline mode feeds those to `<Static>`, which
+  // prints each row once and can never take it back — from the rows still moving (a running
+  // tool call, a worker lane, a `/btw` card that has not settled, the streaming tail), which
+  // belong in the live region.
   // The wall clock reaches the transcript so a running worker or subagent lane animates its
   // spinner and elapsed time while it waits on a tool call; only the mutable tail is
   // re-rendered on a clock tick when such a lane is animating, and settled turns stay
   // memoized (`src/ui/lines.ts`).
   const clockNow = Date.now()
-  const transcript = buildLogLinesSplit(state, contentWidth, expanded, palette, folds, renderCache.current, profile, clockNow)
+  const transcript = buildLogLinesSplit(
+    state, contentWidth, expanded, palette, folds, renderCache.current, profile, clockNow,
+    { includeStreaming: true },
+  )
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
-  const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
-  const streaming = streamingLines(state, contentWidth, folds, clockNow)
-  const liveTail = liveLines.length === 0 ? streaming : streaming.length === 0 ? liveLines : [...liveLines, ...streaming]
+  const liveTail = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
   // No copy when nothing is live: the cached transcript array is used as-is, so a frame
   // that only moved the clock touches no transcript rows at all.
-  const logLines = liveLines.length === 0 && streaming.length === 0 ? transcript.lines : [...committedLines, ...liveTail]
+  const logLines = transcript.lines
   // Ctrl+F: matches across the whole transcript. The visible window is highlighted, and
   // the active one is scrolled to the middle by the jump helpers below.
   const searchMatches = searchOpen && searchQuery.length > 0 ? findMatches(logLines, searchQuery) : []
@@ -3814,9 +3819,19 @@ export function App({
         // A resize landed between commits: measure where the already-printed items end at the
         // new width (through a private cache, so the live render's cache is untouched) and
         // append only the rows of the items that settled since.
-        const prefixState: SessionState = { ...state, items: state.items.slice(0, current.items) }
+        // The prefix measurement stays `includeStreaming: false` — and clears the live/draft
+        // tail defensively — so it measures strictly `state.items.slice(0, current.items)` at
+        // the new width: no trailing spacer and no live rows, so the slice boundary where the
+        // rows that settled since begin is exact (re-audit M04).
+        const prefixState: SessionState = {
+          ...state,
+          items: state.items.slice(0, current.items),
+          live: { reasoning: '', text: '', tools: {} },
+          draft: undefined,
+        }
         printedRows = buildLogLinesSplit(
           prefixState, contentWidth, expanded, palette, folds, staticPrefixCache.current, profile,
+          undefined, { includeStreaming: false },
         ).lines.length
       }
       const fresh = committedLines.slice(Math.min(printedRows, committedLines.length))

@@ -1,7 +1,7 @@
 /** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
 import {
-  BRANCH, BRAND_NAME, CLOSE, INDENT, LOGO_WIDTH, PIPE, logoRows, type Palette,
+  BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRows, railOf, type Palette, type TurnRail,
 } from './theme.js'
 import type { Item, SessionState, ShellItem, WorkerProgress } from '../core/session.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
@@ -70,16 +70,6 @@ const SEARCH = new Set(['grep', 'rg', 'ag', 'ack', 'find', 'fd', 'git grep'])
 const READ = new Set(['cat', 'head', 'tail', 'less', 'more', 'nl', 'wc', 'bat'])
 const LIST = new Set(['ls', 'tree', 'du', 'exa', 'eza'])
 const WRITES = /(?<![0-9&])>>?\s*(?!\/dev\/null\b|&)\S|\btee\b|\bsed\s+(?:-\w+\s+)*-i|\s-(?:delete|exec)\b/
-/**
- * The column Thinking content hangs under: the cells the Thought header's ` ├─ ` branch and
- * its `▸ `/`▾ ` triangle occupy, so a thought line starts directly under `Thought`.
- *
- * Plain spaces, no leading `│`: a wrapped thought used to start each of its lines with a
- * rail glyph while its terminal-side continuations did not, which read as broken lines. The
- * indent is decoration, so a copy over the block yields the thought text alone.
- */
-const THOUGHT_INDENT = '      '
-
 export function commandKind(command: string): string {
   if (WRITES.test(command)) return 'run'
   for (const seg of command.trim().split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
@@ -215,14 +205,14 @@ export function headerSpans(name: string, argsJson: string, width: number, meta?
   return spans
 }
 
-export function diffViewLines(files: FileDiff[], width: number, expanded: boolean): RenderedLine[] {
+export function diffViewLines(files: FileDiff[], width: number, expanded: boolean, rail: TurnRail = FREEHAND_RAIL): RenderedLine[] {
   const out: RenderedLine[] = []
   for (const file of files) {
     const diff = diffLines(file.oldText, file.newText)
     const counts = diffCounts(diff)
-    out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: cellWidth(INDENT) })
+    out.push({ spans: [...rail.subrow(), { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: rail.subrowWidth })
     const cap = expanded ? 400 : 24
-    const diffRoom = Math.max(8, width - cellWidth(INDENT) - 2)
+    const diffRoom = Math.max(8, width - rail.subrowWidth - 2)
     const rows = diff.slice(0, cap)
     // Intra-line word emphasis: each contiguous run of removed lines followed by added lines
     // is paired, so a rename inside a line lights only the words that changed. Runs that do
@@ -262,41 +252,42 @@ export function diffViewLines(files: FileDiff[], width: number, expanded: boolea
         // neutralizes every control sequence, then the row pads with the plain line tint.
         const kind = line.type === 'add' ? 'add' : 'del'
         const body = renderDiffTextSpans(line.text, kind, kind === 'add' ? addSegments.get(at) : delSegments.get(at), diffRoom)
-        const used = cellWidth(INDENT) + 2 + body.width
+        const used = rail.subrowWidth + 2 + body.width
         const spans: Span[] = [
-          { text: INDENT, color: 'rule', bg },
+          ...rail.subrow({ bg }),
           { text: sign, color, bold: true, bg },
           { text: ' ', bg },
           ...body.spans,
         ]
         if (used < width) spans.push({ text: ' '.repeat(width - used), bg })
-        out.push({ spans, decor: cellWidth(INDENT) })
+        out.push({ spans, decor: rail.subrowWidth })
         continue
       }
       // One long source line would otherwise widen the row past the terminal: clamp it the
       // way `unifiedDiffLines` does, and neutralize any escape it carries.
       const shown = fitText(sanitizeTerminalText(line.text), diffRoom)
       const spans: Span[] = [
-        { text: INDENT, color: 'rule' },
+        ...rail.subrow(),
         { text: sign, color: 'dim', bold: true },
         { text: ' ' },
         { text: shown, dim: true },
       ]
-      out.push({ spans, decor: cellWidth(INDENT) })
+      out.push({ spans, decor: rail.subrowWidth })
     }
   }
   return out
 }
 
-export function unifiedDiffLines(diff: string, width: number, target?: ClickTarget): RenderedLine[] {
+export function unifiedDiffLines(diff: string, width: number, target?: ClickTarget, rail: TurnRail = FREEHAND_RAIL): RenderedLine[] {
   return renderUnifiedDiff(diff, width, {
-    indent: INDENT,
+    indent: rail.subrowText,
     ...(target === undefined ? {} : { target }),
   })
 }
 
 function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, key: string, shell: boolean): RenderedLine[] {
   const { width, profile } = ctx
+  const rail = railOf(ctx)
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const running = entries.some(entry => entry.result === undefined)
   const entryFailed = (entry: ToolEntry): boolean => {
@@ -311,7 +302,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
   const out: RenderedLine[] = []
   if (open) {
     entries.forEach((entry, index) => {
-      if (index > 0) out.push({ spans: [{ text: PIPE, color: 'rule' }], decor: cellWidth(PIPE) })
+      if (index > 0) out.push(rail.spacer(true))
       const result = entry.result
       const bad = entryFailed(entry)
       const meta: Span[] = result === undefined
@@ -319,15 +310,15 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         : [{ text: statusFor(result), ...(bad ? { color: 'err' } : { dim: true }) }]
       // `headerSpans` sizes itself to the width it is given, while the branch gutter the row
       // prepends is 4 more cells: the room it gets is what the gutter leaves behind.
-      const branchRoom = Math.max(8, width - cellWidth(BRANCH))
+      const branchRoom = Math.max(8, width - rail.branchWidth)
       out.push({
-        spans: clampRow([{ text: BRANCH, color: 'rule' }, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, branchRoom, meta, profile?.tools?.toolArgSummary)], width),
-        decor: cellWidth(BRANCH),
+        spans: clampRow([...rail.branch(), ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, branchRoom, meta, profile?.tools?.toolArgSummary)], width),
+        decor: rail.branchWidth,
       })
       if (shell) {
         const lines = bashArgs(entry.call).trim().split('\n')
         for (const extra of lines.slice(1)) {
-          out.push(...gutter([{ text: ' │  ', color: 'rule' }], [{ text: `  ${extra}` }], width))
+          out.push(...gutter(rail.bar(), [{ text: `  ${extra}` }], width))
         }
       }
       if (result === undefined) {
@@ -336,8 +327,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
             // `gutter` accounts for the mark on BOTH the first row and its continuations;
             // wrapping the already-marked spans and prepending the mark again overflowed the
             // terminal by the mark's width on every wrapped row.
-            const stepMark: Span[] = [{ text: ' │    ', color: 'rule' }]
-            out.push(...gutter(stepMark, [{ text: `↳ ${step}`, dim: true }], width))
+            out.push(...gutter(rail.subrow(), [{ text: `↳ ${step}`, dim: true }], width))
           }
         }
         return
@@ -349,7 +339,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
         if (rendered !== undefined) {
           out.push(...rendered)
           if (result.diffs !== undefined) {
-            for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+            for (const line of diffViewLines(result.diffs, width, open, rail)) out.push(line)
           }
           return
         }
@@ -358,14 +348,14 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       const bodyLines = body.length === 0 ? (shell ? ['(no output)'] : []) : body.split('\n')
       const shown = bodyLines.length > 500 ? [...bodyLines.slice(0, 500), `… +${bodyLines.length - 500} lines`] : bodyLines
       const color = result.status === 'error' && !shell ? { color: 'err' } : { dim: true }
-      const bodyMark: Span[] = [{ text: ' │    ', color: 'rule' }]
+      const bodyMark: Span[] = rail.subrow()
       for (const line of shown) {
         out.push(...gutter(bodyMark, [{ text: line, ...color }], width))
       }
       if (!shell && result.diffs !== undefined) {
-        for (const line of diffViewLines(result.diffs, width, open)) out.push(line)
+        for (const line of diffViewLines(result.diffs, width, open, rail)) out.push(line)
         const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > 400)
-        if (hiddenDiffs) out.push({ spans: [{ text: INDENT, color: 'rule' }, { text: '… more diff lines', dim: true }], decor: cellWidth(INDENT) })
+        if (hiddenDiffs) out.push({ spans: [...rail.subrow(), { text: '… more diff lines', dim: true }], decor: rail.subrowWidth })
       }
     })
     return out.map(line => ({ ...line, click: target }))
@@ -398,27 +388,27 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
     if (added > 0) summary.push({ text: ` +${added}`, color: 'ok' })
     if (removed > 0) summary.push({ text: ` −${removed}`, color: 'err' })
   }
-  out.push(...gutter([{ text: BRANCH, color: 'rule' }], summary, width, [{ text: ' │  ', color: 'rule' }]))
+  out.push(...gutter(rail.branch(), summary, width, rail.bar()))
   const FAILED_SHOWN = 3
   for (const entry of failed.slice(0, FAILED_SHOWN)) {
     const result = entry.result!
     const meta: Span[] = [{ text: statusFor(result), color: 'err' }]
     // The six-cell gutter is part of the row: give `headerSpans` only the room that is left,
     // then clamp as a belt so a long argument summary can never spill past the terminal.
-    const failureGutter: Span[] = [{ text: ' │    ', color: 'rule' }]
-    const failureRoom = Math.max(8, width - cellWidth(' │    '))
+    const failureGutter: Span[] = rail.subrow()
+    const failureRoom = Math.max(8, width - rail.subrowWidth)
     out.push({
       spans: clampRow([...failureGutter, ...headerSpans(shell ? 'bash' : entry.call.name, entry.call.args, failureRoom, meta, profile?.tools?.toolArgSummary)], width),
-      decor: cellWidth(' │    '),
+      decor: rail.subrowWidth,
     })
     const tail = result.output.replace(/\n+$/, '').split('\n')
     const shown = tail.length <= 8 ? tail : [`… +${tail.length - 7} earlier lines (ctrl+o for all of it)`, ...tail.slice(-7)]
-    const tailMark: Span[] = [{ text: ' │      ', color: 'rule' }]
+    const tailMark: Span[] = rail.deepSubrow()
     for (const line of shown) {
       out.push(...gutter(tailMark, [{ text: line, dim: true }], width))
     }
   }
-  if (failed.length > FAILED_SHOWN) out.push({ spans: [{ text: ' │    ', color: 'rule' }, { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }], decor: cellWidth(' │    ') })
+  if (failed.length > FAILED_SHOWN) out.push({ spans: [...rail.subrow(), { text: `… and ${failed.length - FAILED_SHOWN} more failed (click or ctrl+o to expand)`, dim: true }], decor: rail.subrowWidth })
   return out.map(line => ({ ...line, click: target }))
 }
 
@@ -437,6 +427,8 @@ interface RenderBoundary {
   lineCount: number | undefined
   printed: boolean
   consumed: Set<number>
+  /** The kind of the last block emitted before the boundary (composer resume state). */
+  lastBlockKind: TurnBlockKind | undefined
 }
 
 /** Line-offset bookkeeping for one render: where each item starts and where the live tail does. */
@@ -473,6 +465,15 @@ interface LogPrefixBlock {
   openCalls: string[]
   /** Where the prefix's user turns start, so a reused prefix still answers `turnOffsets`. */
   turnOffsets: TurnOffset[]
+  /**
+   * The kind of the last block the prefix emitted — the composer resumes its inter-block
+   * spacing from it (`composeBlocks`). Absent when the prefix produced no rows.
+   */
+  lastBlockKind?: TurnBlockKind
+  /** Whether a turn was still open at the prefix boundary (always false after a `turn-end`). */
+  inTurn: boolean
+  /** Whether the last emitted block was an assistant reply (continuation tracking). */
+  inReply: boolean
 }
 
 /**
@@ -527,6 +528,18 @@ export interface LogRenderCache {
    * still answers on a clock tick, and with one the settled prefix stays reusable.
    */
   now: number | undefined
+  /** The turn rail the cached rows were rendered with (a theme swap re-renders). */
+  rail: TurnRail | undefined
+  /** Whether the cached rows included the transient streaming tail. */
+  includeStreaming: boolean
+  /**
+   * The resolved live reasoning text of the last render (a string, never the `state.live`
+   * object: the 50 ms tick hands a fresh object with identical content, and a reference
+   * check would defeat the identity fast path).
+   */
+  liveReasoning: string
+  /** The resolved streaming reply/draft text of the last render (string, same reason). */
+  liveText: string
 }
 
 /** A fresh, cold cache for {@link buildLogLines}. */
@@ -550,6 +563,10 @@ export function createLogRenderCache(): LogRenderCache {
     turnOffsets: undefined,
     prefix: undefined,
     now: undefined,
+    rail: undefined,
+    includeStreaming: false,
+    liveReasoning: '',
+    liveText: '',
   }
 }
 
@@ -567,12 +584,16 @@ function renderKeyMatches(
   palette: Palette,
   folds: FoldOverrides,
   profile: ProfileExtension,
+  rail: TurnRail,
+  includeStreaming: boolean,
 ): boolean {
   return cache.width === width
     && cache.expanded === expanded
     && cache.thinking === state.thinking
     && cache.palette === palette
     && cache.profile === profile
+    && cache.rail === rail
+    && cache.includeStreaming === includeStreaming
     && cache.reasoning === folds.reasoning
     && cache.tools === folds.tools
     && cache.turns === folds.turns
@@ -672,9 +693,9 @@ function shellCardOpen(item: ShellItem, folds: FoldOverrides, expanded: boolean)
  * `decor` covers the lead and the pipe: a drag copies the command's output alone, and no
  * row can exceed the terminal width.
  */
-function shellLines(item: ShellItem, width: number, open: boolean, inTurn: boolean): RenderedLine[] {
+function shellLines(item: ShellItem, width: number, open: boolean, inTurn: boolean, rail: TurnRail = FREEHAND_RAIL): RenderedLine[] {
   const out: RenderedLine[] = []
-  const lead: Span[] = inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
+  const lead: Span[] = rail.lead(inTurn)
   const leadWidth = decorOf(lead)
   const target: ClickTarget = { kind: 'tool', key: `shell-${item.id}`, expanded: open }
   const elapsed = item.durationMs === undefined ? '' : ` · ${(item.durationMs / 1000).toFixed(1)}s`
@@ -715,9 +736,9 @@ function shellLines(item: ShellItem, width: number, open: boolean, inTurn: boole
   })
 
   // ---- body: the command's own output behind a rule-coloured pipe gutter ---- //
-  const bodyMark: Span[] = inTurn
-    ? [{ text: ' │  ', color: 'rule' }, { text: '│  ', color: 'rule' }]
-    : [{ text: '  ' }, { text: '│  ', color: 'rule' }]
+  // The outer lead is the turn rail's; the inner `│  ` is the shell card's own chrome, not
+  // the turn spine, so it stays in every theme.
+  const bodyMark: Span[] = [...rail.lead(inTurn), { text: '│  ', color: 'rule' }]
   const bodyPad: Span[] = [{ text: ' '.repeat(decorOf(bodyMark)) }]
   const pushBody = (body: Span[]): void => {
     out.push(...gutter(bodyMark, body, width, bodyPad))
@@ -809,336 +830,452 @@ export function mutableTailStart(state: SessionState, profile?: ProfileExtension
   return live
 }
 
+/** The kind of one unified transcript block — the unit the composer spaces and offsets. */
+export type TurnBlockKind =
+  | 'banner' | 'user' | 'command' | 'info' | 'reasoning' | 'assistant'
+  | 'tool-group' | 'lane-group' | 'shell' | 'notice' | 'turn-end' | 'custom'
+
 /**
- * Render `items[start..]` into `out`, continuing the cursor `st` and the consumed-id
- * set — the same grammar as before, split out so a cached prefix can stop and the
- * render resume at the next item.
+ * One block of the unified transcript projection: a settled item (or a contiguous group of
+ * tool items), or a transient live block projected from `state.live` / `state.draft`.
+ *
+ * Both paths go through the same renderer and the same inter-block spacing composer, so
+ * nothing moves when a streaming block settles into its item (the missing spacer after a
+ * finished worker lane is exactly the drift this removes).
  */
-function renderLogItems(
+export type TurnBlock =
+  | { kind: 'banner'; item: Extract<Item, { kind: 'banner' }>; sourceIndex: number; live: false }
+  | { kind: 'user'; item: Extract<Item, { kind: 'user' }>; sourceIndex: number; live: boolean; open: boolean }
+  | { kind: 'command'; item: Extract<Item, { kind: 'command' }>; sourceIndex: number; live: false }
+  | { kind: 'info'; item: Extract<Item, { kind: 'info' }>; sourceIndex: number; live: false; inTurn: boolean }
+  | { kind: 'reasoning'; text: string; id?: number; sourceIndex: number; live: boolean; inTurn: boolean }
+  | { kind: 'assistant'; text: string; sourceIndex: number; live: boolean; inTurn: boolean; continuation: boolean }
+  | { kind: 'tool-group'; entries: ToolEntry[]; shell: boolean; key: string; sourceIndex: number; consumedIndices: number[]; live: boolean; inTurn: boolean }
+  | { kind: 'lane-group'; entries: ToolEntry[]; sourceIndex: number; consumedIndices: number[]; live: boolean; inTurn: boolean }
+  | { kind: 'shell'; item: ShellItem; sourceIndex: number; live: boolean; inTurn: boolean }
+  | { kind: 'notice'; item: Extract<Item, { kind: 'notice' }>; sourceIndex: number; live: false; inTurn: boolean }
+  | { kind: 'turn-end'; item: Extract<Item, { kind: 'turn-end' }>; sourceIndex: number; live: false }
+  | { kind: 'custom'; item: Item; sourceIndex: number; live: boolean; inTurn: boolean }
+
+/** A projected block plus the item indices skipped just before it (a folded turn's body). */
+interface BlockPlacement {
+  block: TurnBlock
+  /** Item indices carrying no rows of their own (folded turn body, hidden reasoning, orphans). */
+  skipped: number[]
+  /**
+   * Whether the turn was open before this block: the spacer that separates it from the
+   * previous block belongs to THIS block, so it is drawn with this block's turn state.
+   */
+  spacerInTurn: boolean
+}
+
+/** The projection of one render: blocks in order plus the skipped tail. */
+interface BlockProjection {
+  placements: BlockPlacement[]
+  /** Items after the last projected block that carry no rows (a trailing folded turn). */
+  trailingSkipped: number[]
+}
+
+/** The resolved live reasoning text (`state.live`, else the trunk draft). */
+function resolveLiveReasoning(state: SessionState): string {
+  return state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
+}
+
+/** The resolved streaming reply text (`state.live`, else the trunk draft). */
+function resolveLiveText(state: SessionState): string {
+  return state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
+}
+
+/**
+ * Project `items[start..]` — plus the transient streaming tail when `includeStreaming` —
+ * into one ordered block sequence.
+ *
+ * The settled and transient paths share every rule: a folded turn hides its body until
+ * `turn-end` or the next `user`; hidden reasoning (thinking off or blank) projects nothing
+ * at all (no orphan spacer, no `inReply` reset); contiguous tool items group by the class
+ * `mutableTailStart` measures, so a group is exactly the item run the live-tail split sees.
+ */
+function projectBlocks(
   items: Item[],
+  start: number,
   results: Map<string, Extract<Item, { kind: 'tool-result' }>>,
+  resultIndexById: Map<number, number>,
   state: SessionState,
   ctx: LogContext,
   folds: FoldOverrides,
-  out: RenderedLine[],
-  turnOffsets: TurnOffset[],
-  st: RenderState,
-  consumed: Set<number>,
-  start: number,
-  boundary: RenderBoundary | undefined,
-  track?: RenderTrack,
-): void {
-  const w = ctx.width
-  const palette = ctx.palette
-  const turns = folds.turns
-  const markBoundary = (index: number): void => {
-    if (boundary === undefined || index !== boundary.index) return
-    boundary.lineCount = out.length
-    boundary.printed = st.printed
-    boundary.consumed = new Set(consumed)
+  liveItem: number,
+  includeStreaming: boolean,
+  initial: RenderState,
+): BlockProjection {
+  const st: RenderState = { ...initial }
+  const profile = ctx.profile
+  const placements: BlockPlacement[] = []
+  let skipped: number[] = []
+  const consumedIndices = new Set<number>()
+  let spacerInTurn = st.inTurn
+  const pushBlock = (block: TurnBlock): void => {
+    placements.push({ block, skipped, spacerInTurn })
+    skipped = []
   }
-  const gap = (kind: string): void => {
-    if (st.printed) {
-      out.push(st.inTurn ? { spans: [{ text: PIPE, color: 'rule' }], decor: cellWidth(PIPE) } : { spans: [] })
-    }
-    st.printed = true
-    if (kind !== 'reply') st.inReply = false
-  }
-  const lead = (): Span[] => st.inTurn ? [{ text: ' │  ', color: 'rule' }] : [{ text: '  ' }]
-  for (let i = start; i < items.length; i++) {
+  let i = start
+  while (i < items.length) {
     const item = items[i]
-    if (item === undefined) continue
-    if (consumed.has(item.id)) {
-      // A result its call's group already drew: its rows began where that group did, so a
-      // live-tail split naming this item points at the group's first row. Recording it
-      // keeps the tail honest when the split lands on an out-of-order result (interleaved
-      // parallel calls, where the results come after every call of the step).
-      const groupLine = track?.consumedLines?.get(item.id)
-      if (track !== undefined && groupLine !== undefined) {
-        if (track.itemLines !== undefined) track.itemLines[i] = groupLine
-        if (track.splitLine === undefined && i === track.splitItem) track.splitLine = groupLine
-      }
-      continue
-    }
-    // Recorded before anything is emitted for this item, so the gap row leading into the
-    // live tail belongs to the live tail too (it is what `<Static>` must not print yet).
-    if (track !== undefined) {
-      if (track.itemLines !== undefined) track.itemLines[i] = out.length
-      if (track.splitLine === undefined && i === track.splitItem) track.splitLine = out.length
-    }
+    if (item === undefined) { i += 1; continue }
+    if (consumedIndices.has(i)) { i += 1; continue }
     if (st.silentTurn) {
       if (item.kind === 'turn-end') {
         st.silentTurn = false
         st.inTurn = false
         st.inReply = false
-        markBoundary(i)
+        spacerInTurn = false
+        skipped.push(i)
+        i += 1
         continue
       }
-      if (item.kind !== 'user') continue
+      if (item.kind !== 'user') { skipped.push(i); i += 1; continue }
       st.silentTurn = false
     }
     switch (item.kind) {
       case 'banner':
-        out.push(...bannerLines(item, w, palette))
+        pushBlock({ kind: 'banner', item, sourceIndex: i, live: false })
         st.printed = true
         break
       case 'user': {
-        gap('user')
-        // Recorded before the prompt's own rows, so the offset is the row the rail tick
-        // and an `Alt+↑/↓` jump land on.
-        turnOffsets.push({ id: item.id, line: out.length, preview: turnPreview(item.text) })
-        const open = turns?.get(item.id) ?? true
-        const target: ClickTarget = { kind: 'turn', id: item.id, expanded: open }
-        const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
-        wrapped.forEach((line, index) => {
-          const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
-          const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
-          const used = cellWidth(plain(spans))
-          if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
-          const rendered: RenderedLine = {
-            spans: mergeSpans(spans),
-            decor: decorOf(mark),
-            ...(line.softWrap === true ? { softWrap: true } : {}),
-          }
-          if (index === 0) {
-            rendered.click = target
-            rendered.clickCols = [0, 3]
-          }
-          out.push(rendered)
-        })
+        const open = folds.turns?.get(item.id) ?? true
+        pushBlock({ kind: 'user', item, sourceIndex: i, live: i >= liveItem, open })
         st.inTurn = true
         st.inReply = false
+        st.printed = true
+        spacerInTurn = true
         if (!open) st.silentTurn = true
         break
       }
       case 'command':
-        gap('command')
-        out.push(...gutter([{ text: ' › ', color: 'accent', bold: true }], [{ text: item.text }], w))
-        break
-      case 'info': {
-        const mark = lead()
-        const markW = decorOf(mark)
-        const room = Math.max(10, w - markW)
-        for (const line of item.lines) {
-          for (const row of wrapSpans(line, room)) {
-            out.push({
-              spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]),
-              decor: markW,
-              ...(row.softWrap === true ? { softWrap: true } : {}),
-            })
-          }
-        }
+        pushBlock({ kind: 'command', item, sourceIndex: i, live: false })
+        st.inReply = false
         st.printed = true
         break
-      }
-      case 'assistant': {
-        gap('reply')
-        const mark = st.inReply ? [{ text: ' │  ', color: 'rule' }] : [{ text: BRANCH, color: 'rule' }]
-        const rest = [{ text: ' │  ', color: 'rule' }]
-        markdownLines(item.text, w - 4, { ...(ctx.cwd === undefined ? {} : { cwd: ctx.cwd }) }).forEach((line, index) => {
-          const markSpans = index === 0 ? mark : rest
-          out.push({
-            spans: mergeSpans([...markSpans.map(span => ({ ...span })), ...line.spans]),
-            // Markdown rows carry their own decoration (a code block's `│ ` rail, a frame
-            // header); it adds to the branch gutter so a copy skips both.
-            decor: decorOf(markSpans) + (line.decor ?? 0),
-            ...(line.softWrap === true ? { softWrap: true } : {}),
-          })
-        })
+      case 'info':
+        pushBlock({ kind: 'info', item, sourceIndex: i, live: false, inTurn: st.inTurn })
+        st.printed = true
+        break
+      case 'assistant':
+        pushBlock({ kind: 'assistant', text: item.text, sourceIndex: i, live: false, inTurn: st.inTurn, continuation: st.inReply })
         st.inReply = true
+        st.printed = true
         break
-      }
-      case 'reasoning': {
-        gap('reasoning')
+      case 'reasoning':
         if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
-          const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
-          const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
-          // The header hangs off the turn's own spine so the `│` at column 1 never breaks; the
-          // expanded thought lines below it are plain indented text under the `Thought` label
-          // (no leading `│` on the content rows, which used to make a wrapped thought read as
-          // broken lines). The triangle is upright (never italic) and the same width folded or
-          // open, so the header's decoration is fixed.
-          const lines = item.text.split('\n').filter(line => line.trim().length > 0)
-          const count = lines.length
-          const body: Span[] = [
-            { text: open ? '▾ ' : '▸ ', dim: true },
-            { text: `Thought (${count} ${count === 1 ? 'line' : 'lines'})`, dim: true },
-            { text: open ? ' · Ctrl-T to collapse' : ' · Ctrl-T to expand', dim: true },
-          ]
-          // Clamped like every other row: at a narrow width the header would otherwise run
-          // past the viewport. `clampRow` collapses the row to one plain span when it has to
-          // shorten, so the muted style is re-applied to whatever span comes back.
-          const headerSpans = clampRow([{ text: BRANCH, color: 'rule', dim: true }, ...body], w)
-            .map(span => ({ ...span, dim: true }))
-          out.push({
-            spans: headerSpans,
-            click: target,
-            decor: Math.min(cellWidth(BRANCH), w),
-          })
-          if (open) {
-            // Wrapped here, not left to the terminal: a long thought line breaks inside the
-            // viewport with the same plain indent on every row, so the fullscreen one-row
-            // invariant holds and no continuation hangs off a rail glyph.
-            const indentWidth = cellWidth(THOUGHT_INDENT)
-            const bodyWidth = Math.max(4, w - indentWidth)
-            for (const line of lines) {
-              for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
-                out.push({
-                  spans: clampRow(mergeSpans([{ text: THOUGHT_INDENT, color: 'rule' }, ...row.spans]), w),
-                  decor: Math.min(indentWidth, w),
-                  click: target,
-                  ...(row.softWrap === true ? { softWrap: true } : {}),
-                })
-              }
-            }
-          }
+          pushBlock({ kind: 'reasoning', text: item.text, id: item.id, sourceIndex: i, live: false, inTurn: st.inTurn })
+          st.inReply = false
+          st.printed = true
+        } else {
+          // Hidden reasoning emits nothing: no spacer, no `inReply` reset — and its index
+          // still counts as an offset point so a live-tail split naming it stays honest.
+          skipped.push(i)
         }
         break
-      }
       case 'tool-call': {
-        // Group by the class the live-tail split measures (`toolGroupClass`), so a rendered
-        // group is exactly the item run `mutableTailStart` sees. A lane call sitting among
-        // ordinary calls — `read`, `subagent`, then the `read` result — starts its own
-        // group instead of being swallowed into theirs, so its live rows are never
-        // committed early and a folded group can never hold a lane's running summary.
-        const cls = toolGroupClass(item, ctx.profile)
-        // The line a consumed result's group starts on (the row's own item offset, gap
-        // included), recorded so a live-tail split naming an out-of-order result lands on
-        // the group's first row.
-        const groupLine = out.length
-        if (cls === 'lane') {
-          // Profile lane tools (a provider's worker calls): consecutive calls of the
-          // same class render as their own lanes, one per call.
-          const entries: ToolEntry[] = []
-          let j = i
-          while (j < items.length) {
-            const next = items[j]
-            if (next?.kind === 'tool-call' && toolGroupClass(next, ctx.profile) === 'lane') {
-              const result = results.get(next.callId)
-              if (result !== undefined) {
-                consumed.add(result.id)
-                track?.consumedLines?.set(result.id, groupLine)
-              }
-              const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
-              entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
-              j++
-              continue
-            }
-            if (next?.kind === 'tool-result' && toolGroupClass(next, ctx.profile) === 'lane') {
-              consumed.add(next.id)
-              track?.consumedLines?.set(next.id, groupLine)
-              j++
-              continue
-            }
-            break
-          }
-          gap('tool')
-          for (const entry of entries) {
-            const rendered = ctx.profile?.tools?.renderToolLane?.(entry, ctx, folds)
-            if (rendered !== undefined) {
-              out.push(...rendered)
-              continue
-            }
-            // A profile that marks a tool as a lane but renders no lane of its own still
-            // gets its card: fall back to an ordinary tool block.
-            const key = entry.call.callId.length > 0 ? entry.call.callId : `lane-${entry.call.id}`
-            out.push(...toolGroupLines([entry], ctx, folds.tools?.get(key) ?? ctx.expanded, key, false))
-          }
-          i = j - 1
-          break
-        }
-        const shell = cls === 'bash'
+        const cls = toolGroupClass(item, profile)
         const entries: ToolEntry[] = []
+        const consumed: number[] = []
+        const markConsumed = (resultId: number): void => {
+          const index = resultIndexById.get(resultId)
+          if (index === undefined || consumedIndices.has(index)) return
+          consumedIndices.add(index)
+          consumed.push(index)
+        }
         let j = i
         while (j < items.length) {
           const next = items[j]
           if (next === undefined) break
-          // Same class run only: a lane call inside an ordinary run ends this group, so the
-          // lane keeps its own rows (and its own liveness) instead of being summarized into
-          // a folded group whose summary can then go stale.
-          if (toolGroupClass(next, ctx.profile) !== cls) break
+          if (toolGroupClass(next, profile) !== cls) break
           if (next.kind === 'tool-call') {
             const result = results.get(next.callId)
             const progress = result === undefined ? state.workerProgress?.[next.callId] : undefined
             entries.push({ call: next, ...(result === undefined ? {} : { result }), ...(progress === undefined ? {} : { progress }) })
-            if (result !== undefined) {
-              consumed.add(result.id)
-              track?.consumedLines?.set(result.id, groupLine)
-            }
-            j++
+            if (result !== undefined) markConsumed(result.id)
+            j += 1
             continue
           }
           if (next.kind === 'tool-result') {
-            consumed.add(next.id)
-            track?.consumedLines?.set(next.id, groupLine)
-            j++
+            if (!consumedIndices.has(j)) {
+              consumedIndices.add(j)
+              consumed.push(j)
+            }
+            j += 1
             continue
           }
           break
         }
-        gap('tool')
-        const first = entries[0]?.call
-        const key = first?.callId !== undefined && first.callId.length > 0 ? first.callId : `${shell ? 'bash' : 'tool'}-${first?.id ?? 0}`
-        const open = folds.tools?.get(key) ?? ctx.expanded
-        out.push(...toolGroupLines(entries, ctx, open, key, shell))
+        const live = i >= liveItem || entries.some(entry => entry.result === undefined)
+        if (cls === 'lane') {
+          pushBlock({ kind: 'lane-group', entries, sourceIndex: i, consumedIndices: consumed, live, inTurn: st.inTurn })
+        } else {
+          const shell = cls === 'bash'
+          const first = entries[0]?.call
+          const key = first?.callId !== undefined && first.callId.length > 0 ? first.callId : `${shell ? 'bash' : 'tool'}-${first?.id ?? 0}`
+          pushBlock({ kind: 'tool-group', entries, shell, key, sourceIndex: i, consumedIndices: consumed, live, inTurn: st.inTurn })
+        }
+        st.inReply = false
+        st.printed = true
         i = j - 1
         break
       }
       case 'tool-result':
-        // orphaned results (no call found) are not drawn
+        // Orphaned results (no call found) draw nothing, but keep their offset point.
+        skipped.push(i)
         break
-      case 'turn-end': {
-        gap('done')
-        let receipt: Span[]
-        if (item.outcome === 'completed') {
-          receipt = [{ text: '✓ ', color: 'ok' }, { text: `Worked for ${duration((item.durationMs ?? 0) / 1000)}`, dim: true }]
-        } else if (item.outcome === 'interrupted') {
-          receipt = [{ text: 'Interrupted', color: 'err' }, { text: ' · tell the model what to do instead', dim: true }]
-        } else {
-          // A failure reason can be a whole multi-line error: flatten it onto one line and
-          // sanitize it, then let `gutter` wrap it under the closing mark instead of letting
-          // a raw newline or an over-long line overflow the receipt row.
-          const detail = item.reason === undefined
-            ? ''
-            : sanitizeTerminalText(item.reason).replace(/\s+/g, ' ').trim()
-          receipt = [{ text: `${item.outcome}${detail.length === 0 ? '' : `: ${detail}`}`, color: 'err' }]
-        }
-        out.push(...gutter(
-          [{ text: CLOSE, color: 'rule' }],
-          receipt,
-          w,
-          [{ text: ' '.repeat(cellWidth(CLOSE)) }],
-        ))
+      case 'turn-end':
+        pushBlock({ kind: 'turn-end', item, sourceIndex: i, live: false })
         st.inTurn = false
         st.inReply = false
+        spacerInTurn = false
+        st.printed = true
         break
-      }
-      case 'notice': {
-        gap('notice')
-        const color = item.style === 'warn' ? 'warn' : item.style === 'err' ? 'err' : undefined
-        const text: Span = { text: item.text, ...(color === undefined ? { dim: true } : { color }) }
-        out.push(...gutter(lead(), [text], w, lead()))
+      case 'notice':
+        pushBlock({ kind: 'notice', item, sourceIndex: i, live: false, inTurn: st.inTurn })
+        st.inReply = false
+        st.printed = true
         break
-      }
-      case 'shell': {
-        gap('shell')
-        out.push(...shellLines(item, w, shellCardOpen(item, folds, ctx.expanded), st.inTurn))
+      case 'shell':
+        pushBlock({ kind: 'shell', item, sourceIndex: i, live: item.status === 'running', inTurn: st.inTurn })
+        st.inReply = false
+        st.printed = true
         break
-      }
       default: {
-        // Any other item kind is profile-owned: only the active profile knows how to
-        // draw it, and the core never names the kind itself.
-        const itemCtx = st.inTurn ? { ...ctx, inTurn: true } : ctx
-        const custom = ctx.profile?.items?.renderCustomItem?.(item, itemCtx, folds)
-        if (custom !== undefined) {
-          gap(item.kind)
-          out.push(...custom)
+        // Any other item kind is profile-owned: only the active profile knows how to draw it.
+        if (typeof profile?.items?.renderCustomItem === 'function') {
+          pushBlock({ kind: 'custom', item, sourceIndex: i, live: profile.items.isLiveItem?.(item) === true, inTurn: st.inTurn })
+          st.inReply = false
+          st.printed = true
+        } else {
+          skipped.push(i)
         }
         break
       }
     }
-    markBoundary(i)
+    i += 1
   }
+  if (includeStreaming && !st.silentTurn) {
+    const liveReasoning = resolveLiveReasoning(state)
+    const liveText = resolveLiveText(state)
+    if (ctx.thinking !== 'off' && liveReasoning.trim().length > 0) {
+      pushBlock({ kind: 'reasoning', text: liveReasoning, sourceIndex: items.length, live: true, inTurn: st.inTurn })
+      st.inReply = false
+      st.printed = true
+    }
+    if (liveText.length > 0) {
+      pushBlock({ kind: 'assistant', text: liveText, sourceIndex: items.length, live: true, inTurn: st.inTurn, continuation: st.inReply })
+      st.inReply = true
+      st.printed = true
+    }
+  }
+  return { placements, trailingSkipped: skipped }
+}
+
+/**
+ * One settled or live Thought block: the single renderer for both.
+ *
+ * The header opens on the turn rail's branch (`rail.branch()`, dim for a settled block) and
+ * the body lines wrap under `rail.bodyIndent()` — plain indentation, no leading `│` — so a
+ * thought line keeps its shape and its indentation while streaming and after it settles.
+ */
+function renderThoughtBlock(block: Extract<TurnBlock, { kind: 'reasoning' }>, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
+  const w = ctx.width
+  const rail = railOf(ctx)
+  const rawLines = block.text.split('\n').filter(line => line.trim().length > 0)
+  if (rawLines.length === 0) return []
+  const bodyWidth = Math.max(4, w - rail.bodyIndentWidth)
+  const wrapped: RenderedLine[] = []
+  for (const line of rawLines) {
+    for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
+      wrapped.push({
+        spans: clampRow(mergeSpans([...rail.bodyIndent({ dim: true }), ...row.spans]), w),
+        decor: Math.min(rail.bodyIndentWidth, w),
+        ...(row.softWrap === true ? { softWrap: true } : {}),
+      })
+    }
+  }
+  if (block.live) {
+    const header: RenderedLine = {
+      spans: clampRow([...rail.branch(), { text: `${spinnerFrameFor(ctx.now)} Thinking…`, color: 'accent', italic: true }], w),
+      decor: Math.min(rail.branchWidth, w),
+    }
+    const shown = ctx.thinking === 'full' ? wrapped : wrapped.slice(-STREAMING_THINKING_LINES)
+    return [header, ...shown]
+  }
+  const id = block.id ?? -1
+  const open = folds.reasoning?.get(id) ?? ctx.thinking === 'full'
+  const target: ClickTarget = { kind: 'reasoning', id, expanded: open }
+  const count = rawLines.length
+  const body: Span[] = [
+    { text: open ? '▾ ' : '▸ ', dim: true },
+    { text: `Thought (${count} ${count === 1 ? 'line' : 'lines'})`, dim: true },
+    { text: open ? ' · Ctrl-T to collapse' : ' · Ctrl-T to expand', dim: true },
+  ]
+  // Clamped like every other row: at a narrow width the header would otherwise run past the
+  // viewport. `clampRow` keeps each span's style, and the muted style is re-applied anyway.
+  const headerSpans = clampRow([...rail.branch({ dim: true }), ...body], w).map(span => ({ ...span, dim: true }))
+  const header: RenderedLine = {
+    spans: headerSpans,
+    click: target,
+    decor: Math.min(rail.branchWidth, w),
+  }
+  return open ? [header, ...wrapped.map(row => ({ ...row, click: target }))] : [header]
+}
+
+/**
+ * One settled or live assistant block: the single renderer for both.
+ *
+ * The first row opens with the rail's branch (or its continuation bar when this is a second
+ * consecutive reply — `block.continuation`, which the settled path used to honour and the
+ * streaming path ignored), and every wrapped row continues on `rail.bar()`.
+ */
+function renderAssistantBlock(block: Extract<TurnBlock, { kind: 'assistant' }>, ctx: LogContext): RenderedLine[] {
+  const w = ctx.width
+  const rail = railOf(ctx)
+  const first = block.continuation ? rail.bar() : rail.branch()
+  const rest = rail.bar()
+  const bodyW = Math.max(4, w - rail.barWidth)
+  const md = { ...(ctx.cwd === undefined ? {} : { cwd: ctx.cwd }) }
+  // The provisional tail is markdown, like the reply it will become — so a heading, bold run
+  // or unclosed code fence already looks the way it will when it commits.
+  const lines = block.live ? streamingMarkdownLines(block.text, bodyW, md) : markdownLines(block.text, bodyW, md)
+  return lines.map((line, index) => {
+    const lead = index === 0 ? first : rest
+    return {
+      spans: mergeSpans([...lead, ...line.spans]),
+      // Markdown rows carry their own decoration (a code block's `│ ` rail, a frame header);
+      // it adds to the branch gutter so a copy skips both.
+      decor: decorOf(lead) + (line.decor ?? 0),
+      ...(line.softWrap === true ? { softWrap: true } : {}),
+    }
+  })
+}
+
+/** One user prompt band: the ` › ` lead and the full-width banded rows. */
+function renderUserBlock(block: Extract<TurnBlock, { kind: 'user' }>, ctx: LogContext): RenderedLine[] {
+  const w = ctx.width
+  const item = block.item
+  const target: ClickTarget = { kind: 'turn', id: item.id, expanded: block.open }
+  const out: RenderedLine[] = []
+  const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
+  wrapped.forEach((line, index) => {
+    const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
+    const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
+    const used = cellWidth(plain(spans))
+    if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
+    const rendered: RenderedLine = {
+      spans: mergeSpans(spans),
+      decor: decorOf(mark),
+      ...(line.softWrap === true ? { softWrap: true } : {}),
+    }
+    if (index === 0) {
+      rendered.click = target
+      rendered.clickCols = [0, 3]
+    }
+    out.push(rendered)
+  })
+  return out
+}
+
+/** One block's content rows — strictly its own rows, never a leading or trailing spacer. */
+function renderTurnBlock(block: TurnBlock, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
+  const w = ctx.width
+  const palette = ctx.palette
+  const rail = railOf(ctx)
+  switch (block.kind) {
+    case 'banner':
+      return bannerLines(block.item, w, palette)
+    case 'user':
+      return renderUserBlock(block, ctx)
+    case 'command':
+      return gutter([{ text: ' › ', color: 'accent', bold: true }], [{ text: block.item.text }], w)
+    case 'info': {
+      const mark = rail.lead(block.inTurn)
+      const markW = decorOf(mark)
+      const room = Math.max(10, w - markW)
+      const rows: RenderedLine[] = []
+      for (const line of block.item.lines) {
+        for (const row of wrapSpans(line, room)) {
+          rows.push({
+            spans: mergeSpans([...mark.map(span => ({ ...span })), ...row.spans]),
+            decor: markW,
+            ...(row.softWrap === true ? { softWrap: true } : {}),
+          })
+        }
+      }
+      return rows
+    }
+    case 'reasoning':
+      return renderThoughtBlock(block, ctx, folds)
+    case 'assistant':
+      return renderAssistantBlock(block, ctx)
+    case 'tool-group': {
+      const open = folds.tools?.get(block.key) ?? ctx.expanded
+      return toolGroupLines(block.entries, ctx, open, block.key, block.shell)
+    }
+    case 'lane-group': {
+      // Profile lane tools (a provider's worker calls): each call of the run renders as its
+      // own lane, flush against its siblings (no spacer between consecutive lanes).
+      const rows: RenderedLine[] = []
+      for (const entry of block.entries) {
+        const rendered = ctx.profile?.tools?.renderToolLane?.(entry, ctx, folds)
+        if (rendered !== undefined) {
+          rows.push(...rendered)
+          continue
+        }
+        // A profile that marks a tool as a lane but renders no lane of its own still gets
+        // its card: fall back to an ordinary tool block.
+        const key = entry.call.callId.length > 0 ? entry.call.callId : `lane-${entry.call.id}`
+        rows.push(...toolGroupLines([entry], ctx, folds.tools?.get(key) ?? ctx.expanded, key, false))
+      }
+      return rows
+    }
+    case 'shell':
+      return shellLines(block.item, w, shellCardOpen(block.item, folds, ctx.expanded), block.inTurn, rail)
+    case 'notice': {
+      const color = block.item.style === 'warn' ? 'warn' : block.item.style === 'err' ? 'err' : undefined
+      const text: Span = { text: block.item.text, ...(color === undefined ? { dim: true } : { color }) }
+      return gutter(rail.lead(block.inTurn), [text], w, rail.lead(block.inTurn))
+    }
+    case 'turn-end': {
+      const item = block.item
+      let receipt: Span[]
+      if (item.outcome === 'completed') {
+        receipt = [{ text: '✓ ', color: 'ok' }, { text: `Worked for ${duration((item.durationMs ?? 0) / 1000)}`, dim: true }]
+      } else if (item.outcome === 'interrupted') {
+        receipt = [{ text: 'Interrupted', color: 'err' }, { text: ' · tell the model what to do instead', dim: true }]
+      } else {
+        // A failure reason can be a whole multi-line error: flatten it onto one line and
+        // sanitize it, then let `gutter` wrap it under the closing mark instead of letting
+        // a raw newline or an over-long line overflow the receipt row.
+        const detail = item.reason === undefined
+          ? ''
+          : sanitizeTerminalText(item.reason).replace(/\s+/g, ' ').trim()
+        receipt = [{ text: `${item.outcome}${detail.length === 0 ? '' : `: ${detail}`}`, color: 'err' }]
+      }
+      return gutter(rail.footer(), receipt, w, rail.footerRest())
+    }
+    case 'custom': {
+      // Any other item kind is profile-owned: only the active profile knows how to draw it.
+      const itemCtx = block.inTurn ? { ...ctx, inTurn: true } : ctx
+      return ctx.profile?.items?.renderCustomItem?.(block.item, itemCtx, folds) ?? []
+    }
+  }
+}
+
+/**
+ * Whether the inter-block spacer row is emitted between `prevKind` and `next`.
+ *
+ * Command output (`info`) attaches directly beneath its command echo (` › /status` →
+ * `  Model x`); every other block pair is separated by one spacer row owned by the block
+ * that follows it.
+ */
+function needsSpacerBetween(prevKind: TurnBlockKind, next: TurnBlock): boolean {
+  if (next.kind === 'info') return false
+  return true
 }
 
 /** The rendered transcript plus where its still-mutable tail begins. */
@@ -1154,10 +1291,27 @@ export interface LogRender {
   turnOffsets: TurnOffset[]
 }
 
+/** Options for {@link buildLogLinesSplit} / {@link buildLogLines}. */
+export interface LogRenderOptions {
+  /**
+   * Fold the transient streaming tail (`state.live` / `state.draft`) into the same block
+   * projection and spacing composer as the settled items. Default `false`: the committed
+   * transcript alone, as inline `<Static>` and every existing caller expect.
+   */
+  includeStreaming?: boolean
+  /** The turn rail every row's spine is drawn through (defaults to the FreeHand rail). */
+  rail?: TurnRail
+}
+
 /**
  * Render the transcript and report the split between final rows and the live tail.
  * Everything before `liveStart` cannot change any more, so it is safe to hand to a
  * once-only writer like Ink's `<Static>`.
+ *
+ * With `options.includeStreaming`, the streaming tail is rendered through the same
+ * `TurnBlock` projectors, the same block renderers and the same inter-block spacer composer
+ * as the settled transcript, so a live block and its settled counterpart occupy the very
+ * same rows (no spacer pops in on settle, and no ` ├─ ` flashes to ` │  `).
  */
 export function buildLogLinesSplit(
   state: SessionState,
@@ -1168,42 +1322,52 @@ export function buildLogLinesSplit(
   cache?: LogRenderCache,
   profile?: ProfileExtension,
   now?: number,
+  options: LogRenderOptions = {},
 ): LogRender {
   const activeProfile = activeProfileOf(state, profile)
+  const rail = options.rail ?? FREEHAND_RAIL
+  const includeStreaming = options.includeStreaming === true
   // The real terminal width decides the wrap: a 24-cell floor wrapped rows wider than a
   // narrow terminal, and the paint gate (clamp/sanitize) then silently dropped the tail of
   // every row (review S12). `wrapSpans`/`markdownLines` clamp to 4 cells themselves, so a
   // tiny width still renders one grapheme per row instead of losing text.
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
   const ctx: LogContext = {
-    width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,
+    width: w, thinking: state.thinking, expanded, palette, profile: activeProfile, rail,
     ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
     ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}),
     ...(now === undefined ? {} : { now }),
   }
   const items = state.items
   const liveItem = mutableTailStart(state, activeProfile)
-  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds, activeProfile)
+  const liveReasoning = resolveLiveReasoning(state)
+  const liveText = resolveLiveText(state)
+  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds, activeProfile, rail, includeStreaming)
   // Live worker progress is compared apart from the structural key: it only ever changes
   // a running lane, which lives in the open turn. The profile's own per-session state
   // (a live subagent lane's steps) rides with it for the same reason.
   const progressSame = cache !== undefined && cache.workerProgress === state.workerProgress
   const profileStateSame = cache !== undefined && cache.profileState === state.profileState
-  // A running worker or subagent lane animates its spinner and elapsed time from
-  // `ctx.now`, so a clock-only tick has to re-render that lane even though nothing else
-  // changed — a running tool call with no new progress events used to sit frozen on its
-  // first frame. Only a live, animating lane (its rows are in the mutable tail) counts:
-  // with no such lane the clock tick still answers on the identity fast path, and the
-  // settled prefix before the lane is never re-rendered either way.
+  // The streaming text is compared by VALUE: the 50 ms tick hands a fresh `state.live`
+  // object with identical content, and a reference check would defeat the identity fast path.
+  const streamingSame = cache !== undefined && cache.liveReasoning === liveReasoning && cache.liveText === liveText
+  // A running worker or subagent lane animates its spinner and elapsed time from `ctx.now`,
+  // and live streaming reasoning animates its own spinner — a clock-only tick has to
+  // re-render those rows even though nothing else changed. Only an actually animating lane
+  // or a visible streaming thinking block counts: with neither, the clock tick still
+  // answers on the identity fast path, and the settled prefix is never re-rendered either way.
   const clockMoved = cache !== undefined && cache.now !== now
-  const animatingClock = clockMoved && liveItem < items.length && activeProfile.isActivityAnimating?.(state) === true
+  const animatingClock = clockMoved && (
+    (liveItem < items.length && activeProfile.isActivityAnimating?.(state) === true)
+    || (includeStreaming && liveReasoning.trim().length > 0 && state.thinking !== 'off' && !activeTurnCollapsed(state, folds))
+  )
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
   // `liveItem` is part of the check because it can move without the item array changing: a
   // pending `user` echo leaves the live tail the moment its prompt is dispatched (the item
   // stays, only `pendingEchoIds` shrinks — Round-4 T17), and a cached render would keep it
   // in the tail, painting the sent prompt twice.
-  if (keyHit && progressSame && profileStateSame && !animatingClock && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
+  if (keyHit && progressSame && profileStateSame && streamingSame && !animatingClock && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
     return {
       lines: cache.lines,
       liveStart: cache.liveLine ?? cache.lines.length,
@@ -1212,12 +1376,16 @@ export function buildLogLinesSplit(
   }
 
   const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
-  for (const item of items) if (item.kind === 'tool-result') results.set(item.callId, item)
+  const resultIndexById = new Map<number, number>()
+  items.forEach((item, index) => {
+    if (item.kind === 'tool-result') {
+      results.set(item.callId, item)
+      resultIndexById.set(item.id, index)
+    }
+  })
 
   const out: RenderedLine[] = []
   const turnOffsets: TurnOffset[] = []
-  const consumed = new Set<number>()
-  const st: RenderState = { printed: false, inTurn: false, inReply: false, silentTurn: false }
 
   // Everything up to the last completed turn is final, so a render that already did
   // that work can start from there instead of re-wrapping the whole transcript.
@@ -1243,10 +1411,9 @@ export function buildLogLinesSplit(
     }
     if (reusable) {
       for (const line of candidate.lines) out.push(line)
-      // The prefix rows are copied verbatim, so its turns keep the offsets they had.
+      // The prefix rows are copied verbatim (same `RenderedLine` objects), so its turns keep
+      // the offsets they had and `sanitizeRowCached` keeps its WeakMap hits.
       for (const turn of candidate.turnOffsets) turnOffsets.push(turn)
-      st.printed = candidate.printed
-      for (const id of candidate.consumed) consumed.add(id)
       start = candidate.items.length
       prefix = candidate
       for (let index = 0; index < candidate.itemLines.length; index += 1) {
@@ -1257,7 +1424,7 @@ export function buildLogLinesSplit(
 
   const cut = lastTurnEndIndex(items)
   const boundary: RenderBoundary | undefined = cache !== undefined && cut >= 0
-    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>() }
+    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>(), lastBlockKind: undefined }
     : undefined
   const track: RenderTrack = {
     splitItem: liveItem,
@@ -1265,7 +1432,85 @@ export function buildLogLinesSplit(
     consumedLines: new Map<number, number>(),
     ...(itemLines === undefined ? {} : { itemLines }),
   }
-  renderLogItems(items, results, state, ctx, folds, out, turnOffsets, st, consumed, start, boundary, track)
+
+  const initial: RenderState = prefix !== undefined
+    ? { printed: prefix.printed, inTurn: prefix.inTurn, inReply: prefix.inReply, silentTurn: false }
+    : { printed: false, inTurn: false, inReply: false, silentTurn: false }
+  const projection = projectBlocks(items, start, results, resultIndexById, state, ctx, folds, liveItem, includeStreaming, initial)
+
+  // The composer: one loop owns ALL inter-block spacing for settled→settled, settled→live
+  // and live→live. Spacer Ownership Invariant: the spacer between two blocks belongs to the
+  // block that FOLLOWS it — offsets (and the `<Static>` split line) are recorded at
+  // `blockStart` BEFORE the spacer is pushed, so a transient block that vanishes on cancel
+  // or retry never leaves a dangling ` │` printed to `<Static>`.
+  let prevKind: TurnBlockKind | undefined = prefix?.lastBlockKind
+  let printed = prefix?.printed ?? false
+  const consumedAll = new Set<number>(prefix?.consumed ?? [])
+  const recordItem = (index: number, line: number): void => {
+    if (itemLines !== undefined) itemLines[index] = line
+    if (track.splitLine === undefined && index === track.splitItem) track.splitLine = line
+  }
+  const markBoundary = (line: number): void => {
+    if (boundary === undefined) return
+    boundary.lineCount = line
+    boundary.printed = printed
+    boundary.consumed = new Set(consumedAll)
+    boundary.lastBlockKind = prevKind
+  }
+  const recordSkipped = (skipped: number[]): void => {
+    for (const index of skipped) {
+      // A folded turn-end that closes the prefix carries no rows of its own; its boundary
+      // sits where the next block (and its leading spacer) would begin.
+      if (boundary !== undefined && index === boundary.index) markBoundary(out.length)
+      recordItem(index, out.length)
+    }
+  }
+  for (const placement of projection.placements) {
+    const { block } = placement
+    recordSkipped(placement.skipped)
+    const rows = renderTurnBlock(block, ctx, folds)
+    if (rows.length === 0) {
+      // A block that draws nothing emits no spacer and does not advance the composer: a
+      // profiled custom item that declines its item must not leave a blank row behind.
+      recordItem(block.sourceIndex, out.length)
+      if (block.kind === 'tool-group' || block.kind === 'lane-group') {
+        for (const index of block.consumedIndices) {
+          recordItem(index, out.length)
+          const item = items[index]
+          if (item !== undefined) {
+            track.consumedLines?.set(item.id, out.length)
+            consumedAll.add(item.id)
+          }
+        }
+      }
+      continue
+    }
+    const blockStart = out.length
+    recordItem(block.sourceIndex, blockStart)
+    if (block.kind === 'tool-group' || block.kind === 'lane-group') {
+      for (const index of block.consumedIndices) {
+        recordItem(index, blockStart)
+        const item = items[index]
+        if (item !== undefined) {
+          track.consumedLines?.set(item.id, blockStart)
+          consumedAll.add(item.id)
+        }
+      }
+    }
+    if (prevKind !== undefined && needsSpacerBetween(prevKind, block)) {
+      out.push(rail.spacer(placement.spacerInTurn))
+    }
+    if (block.kind === 'user') {
+      // Recorded after the spacer, so the offset is the row the rail tick and an
+      // `Alt+↑/↓` jump land on (` › ` prompt row).
+      turnOffsets.push({ id: block.item.id, line: out.length, preview: turnPreview(block.item.text) })
+    }
+    out.push(...rows)
+    printed = true
+    prevKind = block.kind
+    if (boundary !== undefined && block.sourceIndex === boundary.index) markBoundary(out.length)
+  }
+  recordSkipped(projection.trailingSkipped)
 
   // Where the live tail starts: the offset recorded for the live item in this render, or
   // one cached inside the reused prefix, else the end of the transcript (all final).
@@ -1281,6 +1526,10 @@ export function buildLogLinesSplit(
     cache.profileState = state.profileState
     cache.palette = palette
     cache.profile = activeProfile
+    cache.rail = rail
+    cache.includeStreaming = includeStreaming
+    cache.liveReasoning = liveReasoning
+    cache.liveText = liveText
     cache.reasoning = folds.reasoning
     cache.tools = folds.tools
     cache.turns = folds.turns
@@ -1300,6 +1549,9 @@ export function buildLogLinesSplit(
         printed: boundary.printed,
         itemLines: (itemLines ?? []).slice(0, cut + 1),
         turnOffsets: turnOffsets.filter(turn => turn.line < prefixLines),
+        lastBlockKind: boundary.lastBlockKind,
+        inTurn: false,
+        inReply: false,
         openCalls: items.slice(0, cut + 1)
           .filter((item): item is Extract<Item, { kind: 'tool-call' }> => item.kind === 'tool-call' && !results.has(item.callId))
           .map(item => item.callId),
@@ -1321,8 +1573,9 @@ export function buildLogLines(
   cache?: LogRenderCache,
   profile?: ProfileExtension,
   now?: number,
+  options: LogRenderOptions = {},
 ): RenderedLine[] {
-  return buildLogLinesSplit(state, width, expanded, palette, folds, cache, profile, now).lines
+  return buildLogLinesSplit(state, width, expanded, palette, folds, cache, profile, now, options).lines
 }
 
 /**
@@ -1358,67 +1611,58 @@ function spinnerFrameFor(now: number | undefined): string {
 
 /**
  * The provisional tail: the reply text streamed so far (`live.text`, or the trunk draft
- * before the official chunks arrive) as ` ├─ ` / ` │  ` rows. It is NOT part of the
- * committed transcript — `buildLogLines` never includes it — because inline mode feeds
- * `<Static>`, which prints an item once and never takes it back. Provisional rows have
- * to stay in the live region so they can grow, be replaced by retries, or vanish when
- * the real assistant message lands. Hidden while the active turn is folded.
+ * before the official chunks arrive) and live streaming reasoning, rendered through the
+ * very same block projectors and spacer composer as the committed transcript. It is NOT
+ * part of the committed log (`buildLogLines` never includes it) because inline mode feeds
+ * `<Static>`, which prints an item once and never takes it back. Provisional rows have to
+ * stay in the live region so they can grow, be replaced by retries, or vanish when the
+ * real assistant message lands. Hidden while the active turn is folded.
  */
-export function streamingLines(state: SessionState, width: number, folds: FoldOverrides = {}, now?: number): RenderedLine[] {
+export function streamingLines(
+  state: SessionState,
+  width: number,
+  folds: FoldOverrides = {},
+  now?: number,
+  rail: TurnRail = FREEHAND_RAIL,
+): RenderedLine[] {
   // Same rule as the committed transcript (review S12): wrap to the cells the terminal has.
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
-  if (activeTurnCollapsed(state, folds)) return []
-  const out: RenderedLine[] = []
-  // Streaming main-thread thinking: while the model reasons before writing, the live tail
-  // shows `⠋ Thinking…` on the turn's branch and the newest thought lines indented under the
-  // label (plain spaces, no leading `│`), so the wait is visible before any reply text
-  // arrives. Collapsed (`titles`, the default) previews the newest four wrapped lines;
-  // `full` shows every line; `off` hides the block. The spinner frame turns with the
-  // caller's clock (`now`), the same 100 ms cadence the footer uses.
-  const reasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
-  if (state.thinking !== 'off' && reasoning.trim().length > 0) {
-    out.push({
-      spans: clampRow([
-        { text: BRANCH, color: 'rule' },
-        { text: `${spinnerFrameFor(now)} Thinking…`, color: 'accent', italic: true },
-      ], w),
-      decor: Math.min(cellWidth(BRANCH), w),
-    })
-    const indentWidth = cellWidth(THOUGHT_INDENT)
-    const wrapped: RenderedLine[] = []
-    for (const line of reasoning.split('\n')) {
-      const trimmed = line.trim()
-      if (trimmed.length === 0) continue
-      for (const row of wrapParagraphs([{ text: trimmed, dim: true, italic: true }], Math.max(4, w - indentWidth))) {
-        wrapped.push(row)
-      }
-    }
-    const shown = state.thinking === 'full' ? wrapped : wrapped.slice(-STREAMING_THINKING_LINES)
-    for (const row of shown) {
-      out.push({
-        spans: clampRow(mergeSpans([{ text: THOUGHT_INDENT, color: 'rule' }, ...row.spans]), w),
-        decor: Math.min(indentWidth, w),
-        ...(row.softWrap === true ? { softWrap: true } : {}),
-      })
-    }
+  const profile = activeProfileOf(state)
+  const ctx: LogContext = {
+    width: w, thinking: state.thinking, expanded: false, palette: PALETTES.dark, profile, rail,
+    ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}),
+    ...(now === undefined ? {} : { now }),
   }
-  const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
-  if (liveText.length === 0) return out
-  const mark = [{ text: BRANCH, color: 'rule' }]
-  const rest = [{ text: ' │  ', color: 'rule' }]
-  // The provisional tail is markdown, like the reply it will become — so a heading, bold run
-  // or unclosed code fence already looks the way it will when it commits. `streamingMarkdownLines`
-  // renders the settled prefix from the lexer cache and only re-parses the growing tail.
-  streamingMarkdownLines(liveText, w - 4, { ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}) }).forEach((line, index) => {
-    const lead = index === 0 ? mark : rest
-    out.push({
-      spans: mergeSpans([...lead, ...line.spans]),
-      // Markdown rows carry their own decoration too (a code block's `│ ` rail, a frame
-      // header); it adds to the branch gutter so a copy skips both.
-      decor: decorOf(lead) + (line.decor ?? 0),
-      ...(line.softWrap === true ? { softWrap: true } : {}),
-    })
+  const items = state.items
+  const results = new Map<string, Extract<Item, { kind: 'tool-result' }>>()
+  const resultIndexById = new Map<number, number>()
+  items.forEach((item, index) => {
+    if (item.kind === 'tool-result') {
+      results.set(item.callId, item)
+      resultIndexById.set(item.id, index)
+    }
   })
+  // The same projection the transcript runs: settled items give the cursor (an open turn,
+  // a folded turn hiding its tail) and the transient blocks are the ones projected at
+  // `sourceIndex === items.length`.
+  const projection = projectBlocks(
+    items, 0, results, resultIndexById, state, ctx, folds, items.length, true,
+    { printed: false, inTurn: false, inReply: false, silentTurn: false },
+  )
+  const out: RenderedLine[] = []
+  let prevKind: TurnBlockKind | undefined
+  for (const placement of projection.placements) {
+    const { block } = placement
+    if (block.sourceIndex !== items.length) continue
+    const rows = renderTurnBlock(block, ctx, folds)
+    if (rows.length === 0) continue
+    // The provisional tail is composed like any transcript tail: no leading spacer before
+    // its first block, and the same `rail.spacer` between live thinking and live reply the
+    // settled pair will have.
+    if (prevKind !== undefined) out.push(rail.spacer(placement.spacerInTurn))
+    out.push(...rows)
+    prevKind = block.kind
+  }
   return out
 }
 
@@ -1439,7 +1683,9 @@ export function sliceViewport(lines: RenderedLine[], height: number, anchor: num
 export function plainTranscript(state: SessionState, width: number, palette: Palette, limit = 1000): string {
   // The scrollback dump is a snapshot, not a feed, so it carries the provisional tail too:
   // a still-streaming answer should not vanish from the transcript when the TUI exits.
-  const lines = [...buildLogLines(state, width, false, palette), ...streamingLines(state, width)]
+  // Composing it through the same projector gives it the same inter-block spacers the
+  // settled transcript uses.
+  const lines = buildLogLines(state, width, false, palette, {}, undefined, undefined, undefined, { includeStreaming: true })
   return lines.slice(-limit).map(line => plain(line.spans).trimEnd()).join('\n').trimEnd()
 }
 

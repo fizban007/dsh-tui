@@ -72,6 +72,7 @@ export const dstProfile: ProfileExtension = {
         ...(folds === undefined ? {} : { folds }),
         expanded: ctx.expanded,
         inTurn: ctx.inTurn === true,
+        ...(ctx.rail === undefined ? {} : { rail: ctx.rail }),
       })
     },
   },

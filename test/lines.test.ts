@@ -5,7 +5,7 @@ import {
   sanitizeTerminalText, sliceViewport, streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
 import type { Item, ShellItem } from '../src/ui/controller.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
@@ -1996,5 +1996,147 @@ describe('pending prompt echoes stay in the live tail (Round-4 T17)', () => {
     expect(mutableTailStart(dispatched)).toBe(2)
     // A pending id that names no item of the transcript changes nothing.
     expect(mutableTailStart(stateWith([notice], { pendingEchoIds: [2] }))).toBe(1)
+  })
+})
+
+describe('unified transcript blocks and composer (blueprint §3)', () => {
+  it('spaces a finished Flare worker, streaming thinking and streaming reply the same way before and after they settle', () => {
+    const worker: Item[] = [
+      { id: 1, kind: 'user', text: 'go' },
+      { id: 2, kind: 'tool-call', callId: 's1', name: 'scout', args: '{"question":"Find two files"}', startedAt: 0 },
+      { id: 3, kind: 'tool-result', callId: 's1', name: 'scout', status: 'ok', output: 'success: true\nSummary: Two files matched.' },
+    ]
+    const streaming = stateWith(worker, {
+      status: 'running', inFlight: true, live: { reasoning: 'pondering', text: 'partial answer', tools: {} },
+    })
+    const live = textOf(buildLogLinesSplit(streaming, 100, false, p, {}, undefined, undefined, 0, { includeStreaming: true }).lines)
+    // The finished lane is followed by the block separator — the same spacer the settled
+    // transcript gets, so nothing pops in when assistant/message lands.
+    const laneRow = live.findIndex(row => row.includes('✓ Scout'))
+    expect(laneRow).toBeGreaterThanOrEqual(0)
+    expect(live[laneRow + 1]).toBe(' │')
+    expect(live[laneRow + 2]).toBe(' ├─ ⠋ Thinking…')
+    expect(live[laneRow + 3]).toBe('      pondering')
+    // …and a spacer separates the streaming thinking block from the streaming reply.
+    expect(live[laneRow + 4]).toBe(' │')
+    expect(live[laneRow + 5]).toBe(' ├─ partial answer')
+    // Prompt → lane → thinking → reply: one separator between each pair of blocks.
+    expect(live.filter(row => row === ' │')).toHaveLength(3)
+
+    const settled = stateWith([
+      ...worker,
+      { id: 4, kind: 'reasoning', title: '', body: '', text: 'pondering' },
+      { id: 5, kind: 'assistant', text: 'partial answer' },
+    ])
+    const after = textOf(buildLogLinesSplit(settled, 100, false, p).lines)
+    const settledLane = after.findIndex(row => row.includes('✓ Scout'))
+    expect(after[settledLane + 1]).toBe(' │')
+    expect(after[settledLane + 2]).toBe(' ├─ ▸ Thought (1 line) · Ctrl-T to expand')
+    expect(after[settledLane + 3]).toBe(' │')
+    expect(after[settledLane + 4]).toBe(' ├─ partial answer')
+    // The same three separators sit in the same block positions before and after settling.
+    expect(after.filter(row => row === ' │')).toHaveLength(3)
+  })
+
+  it('emits one spacer between the prompt and the reply when hidden reasoning sits between them', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'hello' },
+      { id: 2, kind: 'reasoning', title: '', body: '', text: 'hidden thought' },
+      { id: 3, kind: 'assistant', text: 'hi' },
+    ]
+    // `/thinking off` hides the reasoning block completely: no orphan ` │` spacer and no
+    // duplicated separator — exactly one row between the prompt and the reply.
+    const trim = (lines: RenderedLine[]): string[] => textOf(lines).map(row => row.trimEnd())
+    expect(trim(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p)))
+      .toEqual([' › hello', ' │', ' ├─ hi'])
+    // Folded (`titles`), the header takes its own spacer and the reply keeps its own.
+    expect(trim(buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p)))
+      .toEqual([' › hello', ' │', ' ├─ ▸ Thought (1 line) · Ctrl-T to expand', ' │', ' ├─ hi'])
+    // Blank reasoning behaves like hidden reasoning.
+    const blank: Item[] = [
+      { id: 1, kind: 'user', text: 'hello' },
+      { id: 2, kind: 'reasoning', title: '', body: '', text: '   \n\n' },
+      { id: 3, kind: 'assistant', text: 'hi' },
+    ]
+    expect(trim(buildLogLines(stateWith(blank, { thinking: 'full' }), 60, false, p)))
+      .toEqual([' › hello', ' │', ' ├─ hi'])
+  })
+
+  it('opens a streaming continuation on the bar gutter and keeps thought indentation identical on settle', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'go' },
+      { id: 2, kind: 'assistant', text: 'first paragraph' },
+    ]
+    const streaming = stateWith(items, { status: 'running', inFlight: true, live: { reasoning: '', text: 'second paragraph', tools: {} } })
+    const live = textOf(buildLogLinesSplit(streaming, 80, false, p, {}, undefined, undefined, 0, { includeStreaming: true }).lines)
+    // A continuation never flashes ` ├─ `: the streaming reply opens on ` │  ` exactly like
+    // the settled second paragraph does.
+    expect(live.filter(row => row.startsWith(' ├─ '))).toHaveLength(1)
+    const liveCont = live.find(row => row.includes('second paragraph'))!
+    expect(liveCont.startsWith(' │  ')).toBe(true)
+    const settled = textOf(buildLogLines(stateWith([
+      ...items,
+      { id: 3, kind: 'assistant', text: 'second paragraph' },
+    ]), 80, false, p))
+    const settledCont = settled.find(row => row.includes('second paragraph'))!
+    expect(settledCont).toBe(liveCont)
+
+    // An indented reasoning line keeps its leading whitespace while streaming AND settled:
+    // the shared Thought renderer never trims the line, so nothing jumps on settle.
+    const indented = '  nested thought\nplain line'
+    const liveThought = textOf(streamingLines(stateWith(items, { status: 'running', inFlight: true, live: { reasoning: indented, text: '', tools: {} } }), 80, {}, 0))
+    const settledThought = textOf(buildLogLines(stateWith([
+      { id: 1, kind: 'user', text: 'go' },
+      { id: 2, kind: 'reasoning', title: '', body: '', text: indented },
+    ], { thinking: 'full' }), 80, false, p))
+    expect(liveThought).toHaveLength(3)
+    // Identical body rows: the streaming and settled Thought renderers wrap the very same
+    // lines with the very same indent (no `line.trim()` on settle).
+    expect(liveThought.slice(1)).toEqual(settledThought.slice(-2))
+    expect(liveThought[1]).toContain('nested thought')
+    expect(liveThought[1]).toContain('  nested thought')
+  })
+
+  it('renders a whole turn with SPINELESS_RAIL and zero spine glyphs at every width', () => {
+    const items: Item[] = [
+      { id: 1, kind: 'user', text: 'explain the retry helper' },
+      { id: 2, kind: 'reasoning', title: '', body: '', text: 'weighing the retry path' },
+      { id: 3, kind: 'tool-call', callId: 'b1', name: 'bash', args: '{"command":"grep -n retry src/a.ts"}', startedAt: 0 },
+      { id: 4, kind: 'tool-result', callId: 'b1', name: 'bash', status: 'ok', output: 'src/a.ts:12: retry()' },
+      { id: 5, kind: 'tool-call', callId: 's1', name: 'scout', args: '{"question":"Where is it?"}', startedAt: 0 },
+      { id: 6, kind: 'tool-result', callId: 's1', name: 'scout', status: 'ok', output: 'success: true\nSummary: In a.ts', durationMs: 1200 },
+      { id: 7, kind: 'assistant', text: 'It lives in src/a.ts.' },
+      { id: 8, kind: 'turn-end', outcome: 'completed', durationMs: 2000 },
+    ]
+    const state = stateWith(items, {
+      thinking: 'full', status: 'running', inFlight: true, live: { reasoning: 'pondering', text: 'still writing', tools: {} },
+    })
+    for (let width = 4; width <= 120; width += 1) {
+      const rows = buildLogLinesSplit(state, width, false, p, {}, undefined, undefined, 0, { includeStreaming: true, rail: SPINELESS_RAIL }).lines
+      expect(rows.length).toBeGreaterThan(0)
+      for (const line of rows) {
+        const text = textOf([line])[0] ?? ''
+        // `gutter` and the prompt band carry their own wrap floors (10 and 4 cells) plus
+        // their mark, so below 14 cells a marked row is wider than the terminal (pre-existing);
+        // from 14 up every row fits exactly.
+        if (width >= 14) expect(cellWidth(text), `w=${width}: ${text}`).toBeLessThanOrEqual(width)
+        expect(text, `w=${width}: ${text}`).not.toMatch(/[│├╰]/)
+      }
+    }
+    // Spot check at 100: the same turn on the spineless rail keeps its grammar with no spine.
+    const rows = textOf(buildLogLinesSplit(state, 100, false, p, {}, undefined, undefined, 0, { includeStreaming: true, rail: SPINELESS_RAIL }).lines)
+    expect(rows[0]?.trimEnd()).toBe(' › explain the retry helper')
+    expect(rows.join('\n')).not.toMatch(/[│├╰]/)
+    expect(rows.some(row => row.includes('Thought (1 line)'))).toBe(true)
+    expect(rows.some(row => row.includes('Scout Where is it?'))).toBe(true)
+    expect(rows.some(row => row.includes('still writing'))).toBe(true)
+
+    // A /btw card keeps its own inner frame while its outer margin follows the rail.
+    const withBtw = stateWith([
+      { id: 1, kind: 'btw', btwId: 'b1', question: 'where?', status: 'done', steps: [], output: 'success: true\nSummary: in a.ts', startedAt: 0 },
+    ])
+    const card = textOf(buildLogLinesSplit(withBtw, 80, false, p, {}, undefined, undefined, 0, { rail: SPINELESS_RAIL }).lines)
+    expect(card[0]?.startsWith('  ╭─ ')).toBe(true)
+    expect(card.join('\n')).toContain('│')
   })
 })

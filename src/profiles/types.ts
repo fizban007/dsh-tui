@@ -14,7 +14,7 @@ import type {
   ApprovalOutcome, Item, PendingApproval, SessionState, ToolCallItem, ToolResultItem, WorkerProgress,
 } from '../core/session.js'
 import type { ClickTarget, FoldOverrides, RenderedLine, Span } from '../ui/text.js'
-import type { Palette } from '../ui/theme.js'
+import type { Palette, TurnRail } from '../ui/theme.js'
 
 /** Notice styles the core accepts for transcript notices. */
 export type NoticeStyle = 'dim' | 'warn' | 'err'
@@ -52,6 +52,12 @@ export interface LogContext {
    * subagent waits on a tool call. Absent on renders that do not care about the clock.
    */
   now?: number
+  /**
+   * The turn rail every row's spine is drawn through (`railOf(ctx)` falls back to the
+   * FreeHand rail). A theme selects it alongside the palette, so no renderer hardcodes a
+   * spine string of its own.
+   */
+  readonly rail?: TurnRail
 }
 
 /**

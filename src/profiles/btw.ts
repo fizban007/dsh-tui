@@ -11,6 +11,7 @@ import {
   cellWidth, clampRow, duration, fitText, mergeSpans, plain, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../ui/text.js'
+import { railOf, type TurnRail } from '../ui/theme.js'
 import type { ActivityStatus, ProfileNotificationHost } from './types.js'
 
 export type BtwItem = Extract<Item, { kind: 'btw' }>
@@ -19,14 +20,12 @@ export type BtwItem = Extract<Item, { kind: 'btw' }>
 const ROUND_STEP = /^round \d+$/
 
 /**
- * The `/btw` card's frame: indented to column 4 so a side answer reads apart from
- * the main transcript. Inside an agent turn the leading four columns carry the
- * main thread's ` │  ` rail so the turn's vertical flow stays unbroken; when idle
- * they are four plain spaces (`    `). Every frame glyph and leading column is
- * decoration (`decor`), so drag-select copies the card's text alone.
+ * The `/btw` card's frame: indented so a side answer reads apart from the main transcript.
+ * Its leading margin comes from the active turn rail (`rail.cardLead(inTurn)`): the rail's
+ * ` │  ` inside an agent turn keeps the turn's vertical flow unbroken, and the rail's
+ * idle margin when no turn is open. Every frame glyph and leading column is decoration
+ * (`decor`), so drag-select copies the card's text alone.
  */
-const BTW_LEAD_IDLE = '    '
-const BTW_LEAD_TURN = ' │  '
 const BTW_TAG = '▾ ◇ btw · '
 const BTW_TAG_BARE = '▾ ◇ btw'
 
@@ -198,6 +197,8 @@ export interface BtwCardRenderOptions {
   }) => RenderedLine[] | undefined
   /** Whether plain settled output should be rendered as Markdown (default true). */
   markdownBody?: boolean
+  /** The turn rail whose outer margin frames the card (default: the FreeHand rail). */
+  rail?: TurnRail
 }
 
 /** One `/btw` card: framed question header, live steps or answer body, and a status footer. */
@@ -207,7 +208,9 @@ export function renderBtwCard(
   options: BtwCardRenderOptions = {},
 ): RenderedLine[] {
   const { folds, expanded = false, inTurn = false, renderSettledBody, markdownBody = true } = options
-  const lead = inTurn ? BTW_LEAD_TURN : BTW_LEAD_IDLE
+  // The card's outer margin is the active turn rail's: the same column every other row
+  // hangs off, so the card never drifts when a theme swaps the spine.
+  const lead = railOf(options).cardLead(inTurn)
   const btwGutter = `${lead}│  `
   const btwTop = `${lead}╭─ `
   const btwCont = `${lead}│    `

@@ -468,4 +468,45 @@ describe('live-tail split (audit B8)', () => {
     expect(after.liveStart).toBe(buildLogLinesSplit(stateWith(settled), 100, false, p).liveStart)
     expect(after.liveStart).toBe(after.lines.length)
   })
+
+  it('reuses the 2,000-turn prefix by identity across streaming deltas and live-reasoning clock ticks', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(2000)
+    const withOpen: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'stream it' },
+      { id: nextId + 1, kind: 'tool-call', callId: 's9', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+      { id: nextId + 2, kind: 'tool-result', callId: 's9', name: 'scout', status: 'ok', output: 'success: true\nSummary: done' },
+    ]
+    const opts = { includeStreaming: true }
+    const first = buildLogLinesSplit(stateWith(withOpen, { live: { reasoning: 'hmm', text: 'partial', tools: {} } }), 100, false, p, {}, cache, undefined, 1000, opts)
+    const prefixLines = cache.prefix?.lines.length ?? 0
+    expect(prefixLines).toBeGreaterThan(0)
+    expect(prefixLines).toBeLessThan(first.lines.length)
+
+    // A streaming delta re-renders only the tail; every settled row before it is the very
+    // same `RenderedLine` object (`sanitizeRowCached` keeps its WeakMap hits).
+    const grown = buildLogLinesSplit(stateWith(withOpen, { live: { reasoning: 'hmm', text: 'partial answer with more', tools: {} } }), 100, false, p, {}, cache, undefined, 1000, opts)
+    expect(grown.lines).not.toBe(first.lines)
+    for (let index = 0; index < prefixLines; index += 1) expect(grown.lines[index]).toBe(first.lines[index])
+
+    // A clock tick while live reasoning streams re-renders the tail (the spinner turns) and
+    // still keeps the whole settled prefix by identity.
+    const tick = buildLogLinesSplit(stateWith(withOpen, { live: { reasoning: 'hmm', text: 'partial', tools: {} } }), 100, false, p, {}, cache, undefined, 1200, opts)
+    expect(tick.lines).not.toBe(first.lines)
+    for (let index = 0; index < prefixLines; index += 1) expect(tick.lines[index]).toBe(first.lines[index])
+    expect(textOf(tick.lines.slice(prefixLines))).not.toEqual(textOf(first.lines.slice(prefixLines)))
+
+    // The trunk draft streams through the same tail and the same prefix reuse.
+    const draftState = stateWith(withOpen, { draft: { attemptId: 't1', text: 'draft text', reasoning: '', startedAt: 1000 } })
+    const draft = buildLogLinesSplit(draftState, 100, false, p, {}, cache, undefined, 1200, opts)
+    for (let index = 0; index < prefixLines; index += 1) expect(draft.lines[index]).toBe(first.lines[index])
+    expect(textOf(draft.lines)).toEqual(textOf(buildLogLinesSplit(draftState, 100, false, p, {}, undefined, undefined, 1200, opts).lines))
+
+    // Idle again: with no streaming text and no animating lane the clock tick answers on
+    // the identity fast path with the very same array.
+    const settled = buildLogLinesSplit(stateWith(withOpen), 100, false, p, {}, cache, undefined, 1300, opts)
+    const idleTick = buildLogLinesSplit(stateWith(withOpen), 100, false, p, {}, cache, undefined, 1360, opts)
+    expect(idleTick.lines).toBe(settled.lines)
+  })
 })

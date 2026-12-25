@@ -1,5 +1,7 @@
 /** Palette, colour math and sizes after Microsoft FreeHand (MIT), with a dsh wordmark in place of its braille f. */
 
+import { cellWidth, type RenderedLine, type Span } from './text.js'
+
 export type ThemeName = 'dark' | 'light'
 
 export interface Palette {
@@ -38,6 +40,192 @@ export const PIPE = ' │'
 export const BRANCH = ' ├─ '
 export const CLOSE = ' ╰─ '
 export const INDENT = ' │    '
+
+// ---- turn rail ---------------------------------------------------------------------------------- //
+
+/**
+ * Style overrides a rail span builder accepts.
+ */
+export interface RailSpanOptions {
+  /** Background palette color (hex) for a banded row, e.g. the user prompt bar. */
+  bg?: string
+  /** Dim the span (the settled Thought header's muted gutter). */
+  dim?: boolean
+}
+
+/**
+ * The geometry one turn rail is built from: every slot's raw text plus the palette color key
+ * its non-empty spine strings are painted with.
+ *
+ * A theme selects a rail alongside its palette: `FREEHAND_RAIL` draws the vertical `│` turn
+ * spine, `SPINELESS_RAIL` the same grammar drawn with spaces alone, so a renderer never
+ * hardcodes a spine string of its own.
+ */
+export interface TurnRailSpec {
+  readonly id: string
+  readonly hasSpine: boolean
+  /** Palette color key applied to non-empty spine strings (typically `'rule'`; omit for spineless). */
+  readonly color?: string
+  /** Turn branch arm (` ├─ ` FreeHand, `'  '` spineless); its width equals the bar's. */
+  readonly branch: string
+  /** Continuation / card margin (` │  ` FreeHand). */
+  readonly bar: string
+  /** Subrow gutter beneath a branch (` │    ` FreeHand). */
+  readonly subrow: string
+  /** Deeper subrow gutter (an expanded thinking tail beneath a subrow). */
+  readonly deepSubrow: string
+  /** Plain spaces indenting expanded thought body rows (no `│`, like the branch plus its marker). */
+  readonly bodyIndent: string
+  /** Margin for a row printed outside an open turn. */
+  readonly idleLead: string
+  /** The inter-block separator (` │` FreeHand, `''` spineless). */
+  readonly spacer: string
+  /** Turn-end footer arm (` ╰─ ` FreeHand). */
+  readonly footer: string
+}
+
+/**
+ * The resolved turn rail renderers and composers draw their spine through.
+ *
+ * Every slot exposes its raw text, its precomputed display width (the exact `decor` a row
+ * built from it carries) and a span builder. A builder for an empty slot returns `[]`, so a
+ * spineless rail never emits zero-width spans.
+ */
+export interface TurnRail {
+  readonly id: string
+  readonly hasSpine: boolean
+  /** Raw text values (for `renderUnifiedDiff`/`todoListLines`/btw lead and exact cell math). */
+  readonly branchText: string
+  readonly barText: string
+  readonly subrowText: string
+  readonly deepSubrowText: string
+  readonly bodyIndentText: string
+  readonly idleLeadText: string
+  readonly spacerText: string
+  readonly footerText: string
+  /** Precomputed display widths (exact `RenderedLine.decor` values). */
+  readonly branchWidth: number
+  readonly barWidth: number
+  readonly subrowWidth: number
+  readonly deepSubrowWidth: number
+  readonly bodyIndentWidth: number
+  readonly idleLeadWidth: number
+  readonly spacerWidth: number
+  readonly footerWidth: number
+  /** Span builders: return `[]` when the slot text is empty so no zero-width spans are emitted. */
+  branch(opts?: RailSpanOptions): Span[]
+  bar(opts?: RailSpanOptions): Span[]
+  subrow(opts?: RailSpanOptions): Span[]
+  deepSubrow(opts?: RailSpanOptions): Span[]
+  bodyIndent(opts?: RailSpanOptions): Span[]
+  /** Outside-turn vs inside-turn margin for `notice`, `info` and `shell` cards. */
+  lead(inTurn: boolean, opts?: RailSpanOptions): Span[]
+  /** Outer margin for `/btw` cards: `barText` in-turn, spaces of `barWidth` when idle. */
+  cardLead(inTurn: boolean): string
+  footer(opts?: RailSpanOptions): Span[]
+  /** Spaces matching `footerWidth`, for wrapped continuation lines of a turn-end receipt. */
+  footerRest(): Span[]
+  /** Centralized inter-block separator row (`inTurn ? rail spacer : blank row`). */
+  spacer(inTurn?: boolean): RenderedLine
+}
+
+/** Build one turn rail from its spec. Pure: no palette lookup, every color is a palette key. */
+export function createTurnRail(spec: TurnRailSpec): TurnRail {
+  const styled = (text: string, useColor: boolean, opts?: RailSpanOptions): Span[] => {
+    if (text.length === 0) return []
+    const span: Span = { text }
+    if (useColor && spec.color !== undefined) span.color = spec.color
+    if (opts?.bg !== undefined && opts.bg.length > 0) span.bg = opts.bg
+    if (opts?.dim === true) span.dim = true
+    return [span]
+  }
+  const branchText = spec.branch
+  const barText = spec.bar
+  const subrowText = spec.subrow
+  const deepSubrowText = spec.deepSubrow
+  const bodyIndentText = spec.bodyIndent
+  const idleLeadText = spec.idleLead
+  const spacerText = spec.spacer
+  const footerText = spec.footer
+  const branchWidth = cellWidth(branchText)
+  const barWidth = cellWidth(barText)
+  const subrowWidth = cellWidth(subrowText)
+  const deepSubrowWidth = cellWidth(deepSubrowText)
+  const bodyIndentWidth = cellWidth(bodyIndentText)
+  const idleLeadWidth = cellWidth(idleLeadText)
+  const spacerWidth = cellWidth(spacerText)
+  const footerWidth = cellWidth(footerText)
+  return {
+    id: spec.id,
+    hasSpine: spec.hasSpine,
+    branchText,
+    barText,
+    subrowText,
+    deepSubrowText,
+    bodyIndentText,
+    idleLeadText,
+    spacerText,
+    footerText,
+    branchWidth,
+    barWidth,
+    subrowWidth,
+    deepSubrowWidth,
+    bodyIndentWidth,
+    idleLeadWidth,
+    spacerWidth,
+    footerWidth,
+    branch: opts => styled(branchText, true, opts),
+    bar: opts => styled(barText, true, opts),
+    subrow: opts => styled(subrowText, true, opts),
+    deepSubrow: opts => styled(deepSubrowText, true, opts),
+    // Plain spaces need no colour: only a background band or dim flag is carried.
+    bodyIndent: opts => styled(bodyIndentText, false, opts),
+    lead: (inTurn, opts) => (inTurn ? styled(barText, true, opts) : styled(idleLeadText, false, opts)),
+    cardLead: inTurn => (inTurn ? barText : ' '.repeat(barWidth)),
+    footer: opts => styled(footerText, true, opts),
+    footerRest: () => (footerWidth === 0 ? [] : [{ text: ' '.repeat(footerWidth) }]),
+    spacer: (inTurn = true) => (inTurn && spacerWidth > 0
+      ? { spans: styled(spacerText, true), decor: spacerWidth }
+      : { spans: [] }),
+  }
+}
+
+/** The FreeHand turn rail: the vertical `│` spine every FreeHand row hangs off (the default). */
+export const FREEHAND_RAIL: TurnRail = createTurnRail({
+  id: 'freehand',
+  hasSpine: true,
+  color: 'rule',
+  branch: BRANCH,
+  bar: ' │  ',
+  subrow: INDENT,
+  deepSubrow: ' │      ',
+  bodyIndent: '      ',
+  idleLead: '  ',
+  spacer: PIPE,
+  footer: CLOSE,
+})
+
+/**
+ * The spineless rail: the same grammar drawn with spaces alone, for a future theme that
+ * drops the vertical spine (no `│`, `├─` or `╰─` glyph anywhere in a turn).
+ */
+export const SPINELESS_RAIL: TurnRail = createTurnRail({
+  id: 'spineless',
+  hasSpine: false,
+  branch: '  ',
+  bar: '  ',
+  subrow: '    ',
+  deepSubrow: '      ',
+  bodyIndent: '    ',
+  idleLead: '  ',
+  spacer: '',
+  footer: '  ',
+})
+
+/** The rail a render source names, or the FreeHand default when it names none. */
+export function railOf(source?: { rail?: TurnRail }): TurnRail {
+  return source?.rail ?? FREEHAND_RAIL
+}
 
 /** Dark unless the terminal's background (COLORFGBG) says light — FreeHand's fallback without an OSC 11 reply. */
 export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {

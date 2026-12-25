@@ -15,6 +15,7 @@ import {
   type Span,
 } from './text.js'
 import type { WorkingTreeDiffOk } from '../core/gitDiff.js'
+import { FREEHAND_RAIL } from './theme.js'
 
 /** One run of a diff line: `changed` marks the words worth emphasising. */
 export interface DiffSegment {
@@ -42,8 +43,12 @@ const MIN_CHAR_RATIO = 0.3
 const PAIR_BLOCK_LIMIT = 400
 /** Lines below this token-overlap score are not treated as the same modified line. */
 const PAIR_MIN_SCORE = 0.4
-/** Default gutter of {@link renderUnifiedDiff}: the core's `INDENT` (five cells). */
-const DEFAULT_INDENT = ' │    '
+/**
+ * Default gutter of {@link renderUnifiedDiff}: the FreeHand rail's subrow (` │    `, six
+ * cells). Callers that render inside a themed rail pass `rail.subrowText` through
+ * `opts.indent`, so the gutter always follows the active turn rail.
+ */
+const DEFAULT_INDENT = FREEHAND_RAIL.subrowText
 
 function leadingWhitespaceLength(line: string): number {
   let index = 0

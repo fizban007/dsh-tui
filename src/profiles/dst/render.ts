@@ -15,25 +15,17 @@ import {
   cellWidth, clampRow, fitText, mergeSpans, plain, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { BRANCH, INDENT } from '../../ui/theme.js'
+import { railOf, type TurnRail } from '../../ui/theme.js'
 import type { SessionState } from '../../core/session.js'
 import type { ActivityStatus, LogContext, ToolCallItem, ToolEntry } from '../types.js'
 import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
 
 /**
- * The turn's own branch connector a subagent lane header opens with: ` ├─ ` (the same
- * `BRANCH` every main-thread tool group uses), so the FreeHand vertical `│` spine at
- * column 1 runs unbroken through the lane — above the header, through it, and below it
- * (v0.5.4). Duplicated from the Flare lanes so the two profiles never import from each
- * other.
+ * Every row of a subagent lane takes its gutter from the active turn rail (`railOf(ctx)`):
+ * the header opens with `rail.branch()` on the turn's own spine and the child rows, elision
+ * and result body hang off `rail.subrow()`. Duplicated geometry rules from the Flare lanes
+ * so the two profiles never import from each other.
  */
-const DST_BRANCH = BRANCH
-/**
- * The single thin muted rail every row beneath a subagent header hangs off: the theme's
- * own body gutter ` │    `, whose `│` sits on the SAME column-1 spine as the header's
- * `├─` and the turn rail — no second, shifted vertical bar anywhere in the lane.
- */
-const DST_RAIL = INDENT
 /** Child tool calls a running lane shows by default: the newest five. */
 const RUNNING_TAIL_CALLS = 5
 /**
@@ -160,16 +152,17 @@ export function renderTodoResult(entry: ToolEntry, ctx: LogContext, open: boolea
   const fromCall = todosFromCall(entry.call.args)
   const todos = fromCall.length > 0 ? fromCall : dstState({ profileState: ctx.profileState }).todos
   if (todos.length === 0) return undefined
+  const rail = railOf(ctx)
   if (open) {
-    return todoListLines(todos, ctx.width, INDENT).map(line => ({ ...line, click: target }))
+    return todoListLines(todos, ctx.width, rail.subrowText).map(line => ({ ...line, click: target }))
   }
   const done = todos.filter(todo => todo.status === 'completed').length
   const active = todos.some(todo => todo.status === 'in_progress')
   const out: RenderedLine[] = []
   pushRow(out, [
-    { text: INDENT, color: 'rule' },
+    ...rail.subrow(),
     { text: `${done}/${todos.length} done`, ...(active ? { color: 'accent' } : { dim: true }) },
-  ], cellWidth(INDENT), ctx.width, target)
+  ], rail.subrowWidth, ctx.width, target)
   return out
 }
 
@@ -200,7 +193,8 @@ export function renderPlanExitResult(entry: ToolEntry, ctx: LogContext, open: bo
   const plan = planMarkdown(entry)
   if (plan === undefined) return undefined
   const failed = entry.result?.status === 'error'
-  const lines = markdownLines(plan, Math.max(10, ctx.width - cellWidth(INDENT)))
+  const rail = railOf(ctx)
+  const lines = markdownLines(plan, Math.max(10, ctx.width - rail.subrowWidth))
   const limit = open ? BODY_ROW_LIMIT : 4
   const shown: RenderedLine[] = lines.length > limit
     ? [...lines.slice(0, limit), { spans: [{ text: `… +${lines.length - limit} lines`, dim: true }] }]
@@ -208,7 +202,7 @@ export function renderPlanExitResult(entry: ToolEntry, ctx: LogContext, open: bo
   const out: RenderedLine[] = []
   for (const line of shown) {
     const body = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
-    pushRow(out, [{ text: INDENT, color: 'rule' }, ...body], cellWidth(INDENT), ctx.width, target, line.softWrap === true)
+    pushRow(out, [...rail.subrow(), ...body], rail.subrowWidth, ctx.width, target, line.softWrap === true)
   }
   return out
 }
@@ -340,11 +334,11 @@ function dstHeaderSpans(
   notes: Span[],
   missionColor: string | undefined,
   width: number,
+  rail: TurnRail,
 ): Span[] {
-  // ` ├─ ` puts the branch arm on the turn spine (and already ends in a space), then the
-  // bold glyph and the bold role.
+  // The rail's branch arm opens the header on the turn spine, then the bold glyph and role.
   const glyphText = `${glyph} `
-  const prefixWidth = cellWidth(DST_BRANCH) + cellWidth(glyphText) + cellWidth(role)
+  const prefixWidth = rail.branchWidth + cellWidth(glyphText) + cellWidth(role)
   // A mission is always separated from the notes by the full gap; a header with no mission
   // needs only one cell before its notes.
   const gap = notes.length === 0 ? 0 : mission.length === 0 ? 1 : HEADER_METADATA_GAP
@@ -353,7 +347,7 @@ function dstHeaderSpans(
   const room = width - prefixWidth - notesWidth - missionLead
   const shown = mission.length === 0 || room < 2 ? '' : fitText(mission, room)
   return clampRow([
-    { text: DST_BRANCH, color: 'rule' },
+    ...rail.branch(),
     { text: glyphText, color: glyphColor, bold: true },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(missionColor === undefined ? {} : { color: missionColor }) }]),
@@ -369,11 +363,11 @@ function dstHeaderSpans(
  * stays a quiet `↳ text` row on the same rail. Clamped to the terminal width, so it is
  * always one screen row.
  */
-function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string, width: number): Span[] {
-  const railWidth = cellWidth(DST_RAIL)
+function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string, width: number, rail: TurnRail): Span[] {
+  const railWidth = rail.subrowWidth
   if (step.tool === undefined) {
     return clampRow([
-      { text: DST_RAIL, color: 'rule' },
+      ...rail.subrow(),
       { text: `↳ ${fitText(step.text, Math.max(1, width - railWidth - 2))}`, dim: true },
     ], width)
   }
@@ -383,7 +377,7 @@ function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string
   const argsRoom = width - railWidth - cellWidth(glyphText) - cellWidth(verb) - 1
   const shown = args.length === 0 || argsRoom < 2 ? '' : fitText(args, argsRoom)
   return clampRow([
-    { text: DST_RAIL, color: 'rule' },
+    ...rail.subrow(),
     { text: glyphText, color: glyphColor, bold: true },
     { text: verb, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, color: 'accent' }]),
@@ -391,9 +385,9 @@ function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string
 }
 
 /** ` │    … N earlier tool call(s)` — the child calls the compact tail leaves out. */
-function laneElisionSpans(count: number, width: number): Span[] {
+function laneElisionSpans(count: number, width: number, rail: TurnRail): Span[] {
   return clampRow([
-    { text: DST_RAIL, color: 'rule' },
+    ...rail.subrow(),
     { text: `… ${count} earlier tool call${count === 1 ? '' : 's'}`, dim: true },
   ], width)
 }
@@ -418,8 +412,9 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
   const open = override ?? ctx.expanded
   const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
-  const railWidth = cellWidth(DST_RAIL)
-  const branchWidth = cellWidth(DST_BRANCH)
+  const rail = railOf(ctx)
+  const railWidth = rail.subrowWidth
+  const branchWidth = rail.branchWidth
   const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
   const active = running ? liveChildFor(call, dstState({ profileState: ctx.profileState })) : undefined
   const newest = active?.steps[active.steps.length - 1]
@@ -439,7 +434,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     const runStart = active?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
     const elapsed = elapsedMillis(ctx.now, runStart)
     if (elapsed !== undefined) meta.push({ text: `  ${formatCallDuration(elapsed)}`, dim: true })
-    push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width), branchWidth)
+    push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width, rail), branchWidth)
     // Clicking a running lane folds the child rows away entirely (override === false);
     // otherwise the newest five calls roll by default and ctrl+o or a click shows them all.
     if (override === false) return out
@@ -449,7 +444,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     const windowed = open
       ? { shown: steps, elided: 0 }
       : pinnedStepTail(steps, RUNNING_TAIL_CALLS)
-    if (windowed.elided > 0) push(laneElisionSpans(windowed.elided, width), railWidth)
+    if (windowed.elided > 0) push(laneElisionSpans(windowed.elided, width, rail), railWidth)
     for (let index = 0; index < windowed.shown.length; index += 1) {
       const step = windowed.shown[index]!
       // The child's newest step is the one it is on now (spinner); every earlier one has
@@ -459,13 +454,13 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
       const stepFailed = dstStepFailed(step)
       const glyph = stepFailed ? CALL_FAIL : inFlight ? frame : CALL_OK
       const glyphColor = stepFailed ? 'err' : inFlight ? 'accent' : 'ok'
-      push(childStepSpans(step, glyph, glyphColor, width), railWidth)
+      push(childStepSpans(step, glyph, glyphColor, width, rail), railWidth)
     }
     return out
   }
   const failed = result.status === 'error'
   const meta: Span[] = [{ text: statusText(result), ...(failed ? { color: 'err' } : { dim: true }) }]
-  push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width), branchWidth)
+  push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width, rail), branchWidth)
   if (open) {
     const body = result.output.replace(/\n+$/, '')
     if (body.trim().length > 0) {
@@ -475,11 +470,11 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
         : lines
       for (const line of shown) {
         const spans = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
-        pushRow(out, [{ text: DST_RAIL, color: 'rule' }, ...spans], railWidth, width, target, line.softWrap === true)
+        pushRow(out, [...rail.subrow(), ...spans], railWidth, width, target, line.softWrap === true)
       }
     }
     if (result.diffs !== undefined) {
-      for (const line of diffViewLines(result.diffs, width, open)) {
+      for (const line of diffViewLines(result.diffs, width, open, rail)) {
         push(line.spans, line.decor ?? 0)
       }
     }
@@ -487,7 +482,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     // A folded failure still says why, in two lines, rather than only in the header.
     const tail = result.output.replace(/\n+$/, '').split('\n').map(oneLine).filter(line => line.length > 0).slice(-2)
     for (const line of tail) {
-      push(clampRow([{ text: DST_RAIL, color: 'rule' }, { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
+      push(clampRow([...rail.subrow(), { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
     }
   }
   return out

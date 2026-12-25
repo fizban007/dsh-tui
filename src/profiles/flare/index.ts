@@ -460,14 +460,14 @@ export const flareProfile: ProfileExtension = {
       const flare = flareWorkerResult(entry.call.name, result.output)
       if (flare === undefined) return undefined
       const failed = result.status === 'error' || flare.success === false
-      return flareResultLines(flare, ctx.width, failed, target)
+      return flareResultLines(flare, ctx.width, failed, target, ctx.rail === undefined ? undefined : { rail: ctx.rail })
     },
   },
   items: {
     isLiveItem: item => isLiveBtwItem(item),
     renderCustomItem(item, ctx, folds) {
       if (item.kind !== 'btw') return undefined
-      return btwLines(item, ctx.width, folds, ctx.expanded, ctx.inTurn === true)
+      return btwLines(item, ctx.width, folds, ctx.expanded, ctx.inTurn === true, ctx.rail)
     },
   },
   exportToolDetails(call, _result, state): string | undefined {

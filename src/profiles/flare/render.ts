@@ -13,7 +13,7 @@ import {
   cellWidth, clampRow, fitText, gutter, mergeSpans, plain, sanitizeRow, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { BRANCH, INDENT } from '../../ui/theme.js'
+import { FREEHAND_RAIL, railOf, type TurnRail } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../core/session.js'
 import { renderBtwCard } from '../btw.js'
 import type { LogContext, ToolEntry, ToolResultItem } from '../types.js'
@@ -23,6 +23,8 @@ import { flareToolArgSummary, flareWorkerResult, type FlarePin, type FlareWorker
 interface FlareResultStyle {
   /** Gutter printed on every row (worker lanes hang off the worker rail, `/btw` cards by a pipe). */
   indent?: string
+  /** The turn rail the body hangs off: its subrow is the default gutter and its diffs follow it. */
+  rail?: TurnRail
   /** Dim the body (worker lanes) or print it in the terminal's normal color (`/btw` cards). */
   dim?: boolean
   /**
@@ -67,7 +69,8 @@ function pinCounts(flare: FlareWorkerResult): string[] {
  * row per screen row and a row that wraps in Ink garbles every row above it.
  */
 export function flareResultLines(flare: FlareWorkerResult, width: number, failed: boolean, target?: ClickTarget, style: FlareResultStyle = {}): RenderedLine[] {
-  const indent = style.indent ?? INDENT
+  const rail = style.rail ?? FREEHAND_RAIL
+  const indent = style.indent ?? rail.subrowText
   const dim = style.dim ?? true
   const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
@@ -166,7 +169,7 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
     }
   }
   if (flare.diff !== undefined) {
-    out.push(...unifiedDiffLines(flare.diff, width, target))
+    out.push(...unifiedDiffLines(flare.diff, width, target, rail))
   } else if (flare.noChanges) {
     pushWrapped([{ text: 'No repository changes', ...quiet }])
   }
@@ -188,23 +191,13 @@ const RUNNING_TAIL_CALLS = 5
 /** Tool-call rows a finished lane shows by default: the newest four calls, still scannable. */
 const FINISHED_TAIL_CALLS = 4
 /**
- * The turn's own branch connector a worker header opens with: ` ├─ ` (the same `BRANCH`
- * every main-thread tool group uses), so the FreeHand vertical `│` spine at column 1 runs
- * unbroken through the lane — above the header, through it, and below it.
+ * Every row of a worker lane — the header, the elision, the call rows, the thinking preview
+ * and expanded bodies — takes its gutter from the active turn rail (`railOf(ctx)`):
+ * `rail.branch()` opens the header on the turn's own spine, `rail.subrow()` is the single
+ * rail beneath it and `rail.deepSubrow()` the deeper indent of an expanded thinking tail.
+ * No lane draws a shifted spine column of its own, so the FreeHand and spineless rails
+ * both frame a lane identically.
  */
-const WORKER_BRANCH = BRANCH
-/**
- * The single rail every worker subrow hangs off (v0.5.4): the theme's own body gutter
- * ` │    `, whose `│` sits on the SAME column-1 spine as the header's `├─` and the turn
- * rail — no second, shifted vertical bar anywhere in the lane.
- */
-const WORKER_RAIL = INDENT
-/**
- * The deeper indent an expanded thinking tail hangs off: the same spine column, two cells
- * further in, so a thought wraps flush under the `Thinking…` header without drawing a
- * second `│` column.
- */
-const THINKING_RAIL = `${INDENT}  `
 /**
  * Cells reserved between a worker header's mission text and its metadata suffix, so a
  * truncated mission (`…`) always keeps visible breathing room before `(N pins) (overlayfs) r2`.
@@ -515,8 +508,8 @@ interface WorkerCallRowOptions {
  * the newest live shell output line inline (`· 3 tests failed`) — always on the same row, so
  * the lane's height never changes while output streams.
  */
-function workerCallRowSpans(call: WorkerCallFact, width: number, options: WorkerCallRowOptions = {}): Span[] {
-  const railWidth = cellWidth(WORKER_RAIL)
+function workerCallRowSpans(call: WorkerCallFact, width: number, rail: TurnRail, options: WorkerCallRowOptions = {}): Span[] {
+  const railWidth = rail.subrowWidth
   const failed = workerCallFailed(call)
   const pending = call.pending && !failed
   const glyph = pending ? (options.frame ?? WORKER_SPINNER) : failed ? CALL_FAIL : CALL_OK
@@ -552,7 +545,7 @@ function workerCallRowSpans(call: WorkerCallFact, width: number, options: Worker
   const argsRoom = width - railWidth - glyphWidth - cellWidth(verb) - noteWidth - (hint.length > 0 ? 1 : 0) - 1
   const args = call.args.length === 0 || argsRoom < 2 ? '' : fitText(call.args, argsRoom)
   return clampRow([
-    { text: WORKER_RAIL, color: 'rule' },
+    ...rail.subrow(),
     { text: `${glyph} `, color: glyphColor, bold: true },
     { text: verb, bold: true },
     // A space always separates the (possibly `…`-truncated) argument from the trailing
@@ -564,19 +557,19 @@ function workerCallRowSpans(call: WorkerCallFact, width: number, options: Worker
 }
 
 /** A loop-guard nudge from the worker's recorded steps, inside the rail. */
-function workerNudgeRowSpans(message: string, width: number): Span[] {
-  const room = Math.max(1, width - cellWidth(WORKER_RAIL) - 7)
+function workerNudgeRowSpans(message: string, width: number, rail: TurnRail): Span[] {
+  const room = Math.max(1, width - rail.subrowWidth - 7)
   return clampRow([
-    { text: WORKER_RAIL, color: 'rule' },
+    ...rail.subrow(),
     { text: 'nudge: ', color: 'warn' },
     { text: fitText(message, room), color: 'warn' },
   ], width)
 }
 
 /** `… 3 earlier row(s)` / `… 3 earlier tool call(s)` — the elided rows above the tail. */
-function workerElisionSpans(label: string, width: number): Span[] {
+function workerElisionSpans(label: string, width: number, rail: TurnRail): Span[] {
   return clampRow([
-    { text: WORKER_RAIL, color: 'rule' },
+    ...rail.subrow(),
     { text: `… ${label}`, dim: true },
   ], width)
 }
@@ -628,11 +621,11 @@ function workerHeaderSpans(
   suffix: Span[],
   snippetColor: string | undefined,
   width: number,
+  rail: TurnRail,
 ): Span[] {
-  // ` ├─ ` puts the branch arm on the turn spine (and already ends in a space), then the
-  // bold glyph and the role.
+  // The rail's branch arm opens the header on the turn spine, then the bold glyph and role.
   const glyphText = `${glyph} `
-  const prefixWidth = cellWidth(WORKER_BRANCH) + cellWidth(glyphText) + cellWidth(role)
+  const prefixWidth = rail.branchWidth + cellWidth(glyphText) + cellWidth(role)
   // A mission is always separated from the suffix by the full gap; a header with no mission
   // needs only one cell before its notes.
   const gap = suffix.length === 0 ? 0 : snippet.length === 0 ? 1 : HEADER_METADATA_GAP
@@ -641,7 +634,7 @@ function workerHeaderSpans(
   const room = width - prefixWidth - suffixWidth - snippetLead
   const shown = snippet.length === 0 || room < 2 ? '' : fitText(snippet, room)
   return clampRow([
-    { text: WORKER_BRANCH, color: 'rule' },
+    ...rail.branch(),
     { text: glyphText, color: glyphColor, bold: true },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(snippetColor === undefined ? {} : { color: snippetColor }) }]),
@@ -710,20 +703,21 @@ function pushWorkerSteps(
   record: FlareWorkerRecord,
   width: number,
   push: (spans: Span[], decor?: number) => void,
-  railWidth: number,
+  rail: TurnRail,
 ): void {
+  const railWidth = rail.subrowWidth
   const dropped = record.stepsDropped ?? 0
-  if (dropped > 0) push(workerElisionSpans(earlierCallsLabel(dropped), width), railWidth)
+  if (dropped > 0) push(workerElisionSpans(earlierCallsLabel(dropped), width, rail), railWidth)
   for (const step of record.steps) {
     if (step.kind === 'nudge') {
-      push(workerNudgeRowSpans(step.message, width), railWidth)
+      push(workerNudgeRowSpans(step.message, width, rail), railWidth)
       continue
     }
     const facts = workerCallFactsFromStep(step)
     // A `finish` that succeeded is already said by the header's green `✓` — only a failed
     // one earns a rail row (v0.5.4 polish).
     if (isRedundantFinish(facts)) continue
-    push(workerCallRowSpans(facts, width), railWidth)
+    push(workerCallRowSpans(facts, width, rail), railWidth)
   }
 }
 
@@ -737,8 +731,9 @@ function pushWorkerReason(
   width: number,
   emit: (line: RenderedLine) => void,
   target: ClickTarget,
-  railWidth: number,
+  rail: TurnRail,
 ): void {
+  const railWidth = rail.subrowWidth
   if (record.outcome === 'succeeded' || record.reason === undefined || record.reason.length === 0) return
   if ((flare?.summary ?? '').includes(record.reason)) return
   const color = record.outcome === 'cancelled' ? undefined : record.outcome === 'round-limit' ? 'warn' : 'err'
@@ -746,7 +741,7 @@ function pushWorkerReason(
     text: `reason: ${record.reason}`,
     ...(color === undefined ? { dim: true } : { color }),
   }
-  for (const row of gutter([{ text: WORKER_RAIL, color: 'rule' }], [reasonSpan], width)) {
+  for (const row of gutter(rail.subrow(), [reasonSpan], width)) {
     // `gutter` wraps to a minimum body width: the paint gate clamps the row at a very
     // narrow terminal so it never paints across two screen rows.
     emit(sanitizeRow({ spans: mergeSpans(row.spans), click: target, decor: row.decor ?? railWidth }, width))
@@ -794,8 +789,11 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const open = override ?? ctx.expanded
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const out: RenderedLine[] = []
-  const railWidth = cellWidth(WORKER_RAIL)
-  const branchWidth = cellWidth(WORKER_BRANCH)
+  // Every gutter of this lane comes from the active turn rail, so the lane's spine is the
+  // turn's own spine whatever rail the theme selects.
+  const rail = railOf(ctx)
+  const railWidth = rail.subrowWidth
+  const branchWidth = rail.branchWidth
   // A rail's decoration never exceeds the terminal: below the rail's own width (a 4-cell
   // terminal) the row is clamped to what fits and its `decor` is clamped with it.
   const decorFor = (decor: number): number => Math.max(0, Math.min(decor, width))
@@ -848,16 +846,16 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     // rail and the label leave BEFORE the row is assembled, so the label stays whole and the
     // row never overflows: an unbounded snippet used to trip `clampRow`, which flattened the
     // whole row to one unstyled white span whenever the newest thought line got long.
-    const snippetRoom = width - cellWidth(WORKER_RAIL) - cellWidth(label) - 1
+    const snippetRoom = width - rail.subrowWidth - cellWidth(label) - 1
     const rawSnippet = expanded ? '' : lastThoughtLine(tail)
     const snippet = rawSnippet.length === 0 || snippetRoom < 1 ? '' : fitText(rawSnippet, snippetRoom)
     pushSafe(clampRow([
-      { text: WORKER_RAIL, color: 'rule' },
+      ...rail.subrow(),
       labelSpan,
       ...(snippet.length === 0 ? [] : [{ text: ` ${snippet}`, dim: true, italic: true }]),
     ], width), railWidth)
     if (!expanded) return
-    const tailWidth = cellWidth(THINKING_RAIL)
+    const tailWidth = rail.deepSubrowWidth
     // Wrap inside the rail with four cells of slack; when the terminal is too narrow for
     // that slack (and the old twelve-cell floor) the wrap takes only the room actually left
     // after the rail, so a thought row still fits the viewport inside its muted style.
@@ -873,11 +871,11 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     for (let index = 0; index < MAX_WORKER_THINKING_TAIL_LINES; index += 1) {
       const line = index < lead ? undefined : shown[index - lead]
       if (line === undefined) {
-        pushSafe(clampRow([{ text: THINKING_RAIL, color: 'rule', dim: true }], width), tailWidth)
+        pushSafe(clampRow(rail.deepSubrow({ dim: true }), width), tailWidth)
         continue
       }
       pushSafe(clampRow([
-        { text: THINKING_RAIL, color: 'rule', dim: true },
+        ...rail.deepSubrow({ dim: true }),
         ...line.spans.map(span => ({ ...span, dim: true, italic: true })),
       ], width), tailWidth)
     }
@@ -894,7 +892,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const runStart = progress?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
     const runElapsed = elapsedMillis(ctx.now, runStart)
     const runSuffix: Span[] = runElapsed === undefined ? [] : [{ text: formatCallDuration(runElapsed), dim: true }]
-    push(workerHeaderSpans(frame, 'accent', role, mission, runSuffix, 'accent', width), branchWidth)
+    push(workerHeaderSpans(frame, 'accent', role, mission, runSuffix, 'accent', width, rail), branchWidth)
     const recorded = workerActivityRows(progress)
     // A `finish` that succeeded is already said by the header's green `✓`: its row is
     // omitted from the rail and from the elision count (v0.5.4 polish).
@@ -910,7 +908,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       : pinnedCallTail(calls, RUNNING_TAIL_CALLS, row => workerCallFailed(workerCallFactsFromActivity(row)))
     const shown = windowed.shown
     const earlier = Math.max(0, total - calls.length) + windowed.elided
-    if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width), railWidth)
+    if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width, rail), railWidth)
     // The newest non-empty line of a chatty shell call rides the active `Run` row inline
     // (never a new row, so the lane's height is unchanged while output streams).
     const liveOutput = lastOutputLine(progress?.output)
@@ -921,7 +919,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       // rolled row itself carries no stamp, so its elapsed counter still ticks.
       const facts = workerCallFactsFromActivity(row, newest ? progress?.toolStartedAt : undefined)
       const hint = newest && facts.pending && (row.tool === 'shell' || row.tool === 'bash') ? liveOutput : undefined
-      push(workerCallRowSpans(facts, width, { frame, ...(ctx.now === undefined ? {} : { now: ctx.now }), ...(hint === undefined ? {} : { hint }) }), railWidth)
+      push(workerCallRowSpans(facts, width, rail, { frame, ...(ctx.now === undefined ? {} : { now: ctx.now }), ...(hint === undefined ? {} : { hint }) }), railWidth)
     }
     // The live thinking preview follows the call tail, outside any elision: it is not a call.
     pushThinking()
@@ -952,7 +950,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const headerFailed = laneFailedForGlyph(failed, record)
   push(workerHeaderSpans(
     headerFailed ? CALL_FAIL : CALL_OK, headerFailed ? 'err' : 'ok',
-    role, mission, headerSuffix(noteParts, durationSpan), undefined, width,
+    role, mission, headerSuffix(noteParts, durationSpan), undefined, width, rail,
   ), branchWidth)
 
   // Only the tool calls that earn a rail row: a succeeded `finish` is already said by the
@@ -964,17 +962,17 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   if (open) {
     // Expanded: every recorded tool call, then the full result body (or the raw output).
     if (record !== undefined) {
-      pushWorkerSteps(record, width, push, railWidth)
-      pushWorkerReason(record, flare, width, line => { out.push(line) }, target, railWidth)
+      pushWorkerSteps(record, width, push, rail)
+      pushWorkerReason(record, flare, width, line => { out.push(line) }, target, rail)
     }
     if (flare !== undefined) {
       // The result body hangs off the same single rail; each row goes through the paint
       // gate so a wrapped continuation narrower than its rail still fits the terminal.
-      for (const line of flareResultLines(flare, width, failed, target, { indent: WORKER_RAIL })) {
+      for (const line of flareResultLines(flare, width, failed, target, { rail })) {
         out.push(sanitizeRow(line, width))
       }
       if (result.diffs !== undefined) {
-        for (const line of diffViewLines(result.diffs, width, open)) out.push(sanitizeRow({ ...line, click: target }, width))
+        for (const line of diffViewLines(result.diffs, width, open, rail)) out.push(sanitizeRow({ ...line, click: target }, width))
       }
     } else {
       const body = result.output.replace(/\n+$/, '')
@@ -984,7 +982,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
         // A raw (non-envelope) worker failure can be any line length: wrap it behind the
         // rail instead of emitting a row wider than the terminal.
         for (const row of gutter(
-          [{ text: WORKER_RAIL, color: 'rule' }],
+          rail.subrow(),
           [{ text: line, ...(failed ? { color: 'err' } : { dim: true }) }],
           width,
         )) {
@@ -1001,18 +999,18 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   if (toolSteps.length > 0) {
     const windowed = pinnedCallTail(toolSteps, FINISHED_TAIL_CALLS, step => workerCallFailed(workerCallFactsFromStep(step)))
     const earlier = (record?.stepsDropped ?? 0) + windowed.elided
-    if (earlier > 0) push(workerElisionSpans(earlierCallsLabel(earlier), width), railWidth)
-    for (const step of windowed.shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
+    if (earlier > 0) push(workerElisionSpans(earlierCallsLabel(earlier), width, rail), railWidth)
+    for (const step of windowed.shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width, rail), railWidth)
   }
   if (failed) {
     if (flare !== undefined) {
       for (const line of markdownLines(flare.summary, Math.max(10, width - railWidth)).slice(0, 2)) {
-        push(clampRow([{ text: WORKER_RAIL, color: 'rule' }, ...line.spans.map(span => ({ ...span, color: 'err' }))], width), railWidth)
+        push(clampRow([...rail.subrow(), ...line.spans.map(span => ({ ...span, color: 'err' }))], width), railWidth)
       }
     } else {
       const tail = result.output.replace(/\n+$/, '').split('\n').filter(line => line.trim().length > 0).slice(-2)
       for (const line of tail) {
-        push(clampRow([{ text: WORKER_RAIL, color: 'rule' }, { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
+        push(clampRow([...rail.subrow(), { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
       }
     }
   }
@@ -1026,12 +1024,14 @@ export function btwLines(
   folds?: FoldOverrides,
   expanded = false,
   inTurn = false,
+  rail?: TurnRail,
 ): RenderedLine[] {
   return renderBtwCard(item, width, {
     ...(folds === undefined ? {} : { folds }),
     expanded,
     inTurn,
     markdownBody: false,
+    ...(rail === undefined ? {} : { rail }),
     renderSettledBody({ output, width: cardWidth, gutter: btwGutter, failed, folds: cardFolds, expanded: cardExpanded }) {
       const flare = flareWorkerResult('scout', output)
       if (flare === undefined) return undefined

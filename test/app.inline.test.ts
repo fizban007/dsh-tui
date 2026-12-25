@@ -6901,3 +6901,165 @@ describe('flare hides the main activity row (hideActivityLine)', () => {
     }
   }, 20_000)
 })
+
+describe('inline Static spacer ownership and streaming settle (unified transcript)', () => {
+  /** Plain rows Ink printed: escapes stripped, blanks dropped. */
+  function printedLines(text: string): string[] {
+    return text
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+      .filter(row => row.length > 0)
+  }
+
+  /**
+   * The committed (`<Static>`) rows as of the last frame Ink wrote.
+   *
+   * Non-TTY Ink re-emits the whole committed row list with every frame it writes, and the
+   * final unmount frame appends the bottom chrome (rules, composer, footer). The last frame
+   * is therefore the suffix that starts at the transcript's first row, before the chrome.
+   */
+  function lastCommittedRows(text: string): string[] {
+    const rows = printedLines(text)
+    const chromeAt = rows.findIndex(row => /^─{8,}$/.test(row) || row.startsWith(' DSH '))
+    const content = chromeAt === -1 ? rows : rows.slice(0, chromeAt)
+    const first = content[0]
+    if (first === undefined) return content
+    let start = 0
+    for (let index = content.length - 1; index > 0; index -= 1) {
+      if (content[index] === first) { start = index; break }
+    }
+    return content.slice(start)
+  }
+
+  it('prints a streaming block spacer only together with the block it belongs to', async () => {
+    const { controller, set } = fakeController(baseState([{ id: 1, kind: 'user', text: 'greet me' }], {
+      status: 'running', inFlight: true, live: { reasoning: '', text: 'STREAMED TAIL', tools: {} },
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    await tick()
+    // While the reply streams, `<Static>` holds the prompt alone: the spacer above the reply
+    // belongs to the reply block and is not printed ahead of it.
+    expect(lastCommittedRows(stdout.text())).toEqual([' › greet me'])
+    expect(stdout.text()).not.toContain('STREAMED TAIL')
+
+    // A retry replaces the tail: still no spacer printed behind it.
+    set(baseState([{ id: 1, kind: 'user', text: 'greet me' }], {
+      status: 'running', inFlight: true, live: { reasoning: '', text: 'SECOND TAIL', tools: {} },
+    }))
+    await tick()
+    expect(lastCommittedRows(stdout.text())).toEqual([' › greet me'])
+    expect(stdout.text()).not.toContain('SECOND TAIL')
+
+    // The reply settles: its spacer and its row are committed together, in that order, and
+    // the committed rows end on content.
+    set(baseState([
+      { id: 1, kind: 'user', text: 'greet me' },
+      { id: 2, kind: 'assistant', text: 'SETTLED REPLY' },
+    ], { status: 'idle', inFlight: false }))
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const committed = lastCommittedRows(stdout.text())
+    expect(committed).toEqual([' › greet me', ' │', ' ├─ SETTLED REPLY'])
+    expect(committed.at(-1)).not.toBe(' │')
+    expect(stdout.text()).not.toContain('STREAMED TAIL')
+    expect(stdout.text()).not.toContain('SECOND TAIL')
+  }, 20_000)
+
+  it('leaves no dangling spacer in <Static> when a streaming reply is cancelled', async () => {
+    const { controller, set } = fakeController(baseState([{ id: 1, kind: 'user', text: 'greet me' }], {
+      status: 'running', inFlight: true, live: { reasoning: '', text: 'attempt one', tools: {} },
+    }))
+    const { app, stdout } = mountInline(controller)
+    await tick()
+    await tick()
+    expect(lastCommittedRows(stdout.text())).toEqual([' › greet me'])
+
+    // Cancelled before any reply settled: the live tail vanishes, and no spacer row was
+    // ever printed behind it.
+    set(baseState([{ id: 1, kind: 'user', text: 'greet me' }], { status: 'idle', inFlight: false }))
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const committed = lastCommittedRows(stdout.text())
+    expect(committed).toEqual([' › greet me'])
+    expect(printedLines(stdout.text()).filter(row => row === ' │')).toEqual([])
+    expect(stdout.text()).not.toContain('attempt one')
+  }, 20_000)
+
+  it('commits a turn that streams across a mid-turn resize exactly once', async () => {
+    const user4: SessionState['items'][number] = { id: 4, kind: 'user', text: 'turn 4' }
+    const first = baseState([
+      { id: 1, kind: 'user', text: 'greet me' },
+      { id: 2, kind: 'assistant', text: `${'HELLO '.repeat(32)}ENDMARK` },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false })
+    const { controller, set } = fakeController(first)
+    const { app, stdout } = mountInline(controller)
+    stdout.columns = 30
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    const firstTurnRows = lastCommittedRows(stdout.text())
+    expect(firstTurnRows.at(-1)).not.toBe(' │')
+    expect(firstTurnRows.filter(row => row.includes('ENDMARK'))).toHaveLength(1)
+
+    // The next turn opens and starts streaming at 30 columns; the terminal then widens
+    // mid-turn. The committed rows stay exactly as printed — no re-emit at the new width.
+    set({
+      ...first,
+      status: 'running',
+      inFlight: true,
+      live: { reasoning: '', text: `${'STREAMED '.repeat(40)}MIDMARK`, tools: {} },
+      items: [...first.items, user4],
+    })
+    await tick()
+    await tick()
+    const streamingRows = lastCommittedRows(stdout.text())
+    expect(streamingRows.slice(0, firstTurnRows.length)).toEqual(firstTurnRows)
+    expect(streamingRows.at(-1)).toBe(' › turn 4')
+    expect(stdout.text()).not.toContain('MIDMARK')
+
+    stdout.columns = 100
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    expect(lastCommittedRows(stdout.text())).toEqual(streamingRows)
+
+    // It settles at the new width: the new turn's block is appended once (spacer first,
+    // then content), the earlier turn's printed rows are untouched, and nothing dangles.
+    set({
+      ...first,
+      status: 'idle',
+      inFlight: false,
+      live: { reasoning: '', text: '', tools: {} },
+      items: [
+        ...first.items,
+        user4,
+        { id: 5, kind: 'assistant', text: `${'AFTER '.repeat(40)}AFTERMARK` },
+        { id: 6, kind: 'turn-end', outcome: 'completed' },
+      ],
+    })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const committed = lastCommittedRows(stdout.text())
+    expect(committed.slice(0, streamingRows.length)).toEqual(streamingRows)
+    const fresh = committed.slice(streamingRows.length)
+    expect(fresh[0]).toBe(' │')
+    expect(fresh.join('\n')).toContain('AFTERMARK')
+    expect(committed.at(-1)).not.toBe(' │')
+    expect(committed.filter(row => row.includes('ENDMARK'))).toHaveLength(1)
+    expect(committed.join('\n').split('AFTERMARK').length - 1).toBe(1)
+    expect(stdout.text()).not.toContain('MIDMARK')
+  }, 20_000)
+})

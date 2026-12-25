@@ -1,15 +1,24 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
+  BRANCH,
+  CLOSE,
+  FREEHAND_RAIL,
+  INDENT,
+  PIPE,
+  SPINELESS_RAIL,
   THEME_PREFERENCES,
+  createTurnRail,
   detectTheme,
   envThemeOverride,
   isLightRgb,
   parseOsc11Color,
   probeTerminalTheme,
+  railOf,
   resolveTheme,
   type ProbeSignalTarget,
 } from '../src/ui/theme.js'
+import { cellWidth, type RenderedLine, type Span } from '../src/ui/text.js'
 
 interface FakeStdin extends NodeJS.ReadStream { isRaw: boolean; rawCalls: boolean[] }
 
@@ -433,5 +442,151 @@ describe('resolveTheme', () => {
 
   it('lists the preferences in cycling order', () => {
     expect([...THEME_PREFERENCES]).toEqual(['auto', 'dark', 'light'])
+  })
+})
+
+/** Every text slot of a rail, in declaration order. */
+function railTexts(rail: typeof FREEHAND_RAIL): string[] {
+  return [
+    rail.branchText, rail.barText, rail.subrowText, rail.deepSubrowText,
+    rail.bodyIndentText, rail.idleLeadText, rail.spacerText, rail.footerText,
+  ]
+}
+
+describe('turn rail (TurnRail contract)', () => {
+  it('builds the FreeHand rail from the legacy spine constants', () => {
+    // The default rail is byte-for-byte the geometry the renderers hardcoded before: the
+    // legacy exports stay in place and the rail is built from them.
+    expect(FREEHAND_RAIL.id).toBe('freehand')
+    expect(FREEHAND_RAIL.hasSpine).toBe(true)
+    expect(FREEHAND_RAIL.branchText).toBe(BRANCH)
+    expect(FREEHAND_RAIL.barText).toBe(' │  ')
+    expect(FREEHAND_RAIL.subrowText).toBe(INDENT)
+    expect(FREEHAND_RAIL.deepSubrowText).toBe(' │      ')
+    expect(FREEHAND_RAIL.bodyIndentText).toBe('      ')
+    expect(FREEHAND_RAIL.idleLeadText).toBe('  ')
+    expect(FREEHAND_RAIL.spacerText).toBe(PIPE)
+    expect(FREEHAND_RAIL.footerText).toBe(CLOSE)
+    // Widths are the exact decor values a row built from each slot carries.
+    expect(FREEHAND_RAIL.branchWidth).toBe(4)
+    expect(FREEHAND_RAIL.barWidth).toBe(4)
+    expect(FREEHAND_RAIL.subrowWidth).toBe(6)
+    expect(FREEHAND_RAIL.deepSubrowWidth).toBe(8)
+    expect(FREEHAND_RAIL.bodyIndentWidth).toBe(6)
+    expect(FREEHAND_RAIL.idleLeadWidth).toBe(2)
+    expect(FREEHAND_RAIL.spacerWidth).toBe(2)
+    expect(FREEHAND_RAIL.footerWidth).toBe(4)
+    // The invariant first and continuation rows of a markdown block rely on.
+    expect(FREEHAND_RAIL.branchWidth).toBe(FREEHAND_RAIL.barWidth)
+  })
+
+  it('decorates every spine span with the rule color and keeps plain-space slots uncolored', () => {
+    for (const spans of [
+      FREEHAND_RAIL.branch(), FREEHAND_RAIL.bar(), FREEHAND_RAIL.subrow(),
+      FREEHAND_RAIL.deepSubrow(), FREEHAND_RAIL.footer(),
+    ]) {
+      expect(spans).toHaveLength(1)
+      expect(spans[0]?.color).toBe('rule')
+    }
+    // The thought body indent is plain spaces: no color, and a background band or dim flag
+    // still rides through.
+    expect(FREEHAND_RAIL.bodyIndent()).toEqual([{ text: '      ' }])
+    expect(FREEHAND_RAIL.bodyIndent({ dim: true })).toEqual([{ text: '      ', dim: true }])
+    expect(FREEHAND_RAIL.subrow({ dim: true, bg: '#26262B' }))
+      .toEqual([{ text: INDENT, color: 'rule', dim: true, bg: '#26262B' }])
+    expect(FREEHAND_RAIL.branch({ dim: true }))
+      .toEqual([{ text: BRANCH, color: 'rule', dim: true }])
+  })
+
+  it('switches the lead, card margin and spacer on whether a turn is open', () => {
+    // Inside a turn the lead is the colored bar; outside it is the idle margin, uncolored.
+    expect(FREEHAND_RAIL.lead(true)).toEqual([{ text: ' │  ', color: 'rule' }])
+    expect(FREEHAND_RAIL.lead(false)).toEqual([{ text: '  ' }])
+    expect(FREEHAND_RAIL.lead(true, { dim: true })).toEqual([{ text: ' │  ', color: 'rule', dim: true }])
+    // `/btw` cards take the same margin as raw text (their card frame draws its own box).
+    expect(FREEHAND_RAIL.cardLead(true)).toBe(' │  ')
+    expect(FREEHAND_RAIL.cardLead(false)).toBe('    ')
+    // The spacer row is the bare pipe inside a turn and a blank row outside it.
+    expect(FREEHAND_RAIL.spacer(true)).toEqual({ spans: [{ text: ' │', color: 'rule' }], decor: 2 })
+    expect(FREEHAND_RAIL.spacer()).toEqual({ spans: [{ text: ' │', color: 'rule' }], decor: 2 })
+    expect(FREEHAND_RAIL.spacer(false)).toEqual({ spans: [] })
+    // A wrapped turn-end receipt continues under the footer arm's own width.
+    expect(FREEHAND_RAIL.footerRest()).toEqual([{ text: '    ' }])
+  })
+
+  it('draws the spineless rail with spaces alone and no spine glyphs anywhere', () => {
+    expect(SPINELESS_RAIL.id).toBe('spineless')
+    expect(SPINELESS_RAIL.hasSpine).toBe(false)
+    for (const text of railTexts(SPINELESS_RAIL)) {
+      expect(text.includes('│'), text).toBe(false)
+      expect(text.includes('├'), text).toBe(false)
+      expect(text.includes('╰'), text).toBe(false)
+      expect(text.includes('─'), text).toBe(false)
+    }
+    expect(SPINELESS_RAIL.branchWidth).toBe(2)
+    expect(SPINELESS_RAIL.barWidth).toBe(2)
+    expect(SPINELESS_RAIL.subrowWidth).toBe(4)
+    expect(SPINELESS_RAIL.deepSubrowWidth).toBe(6)
+    expect(SPINELESS_RAIL.bodyIndentWidth).toBe(4)
+    expect(SPINELESS_RAIL.idleLeadWidth).toBe(2)
+    expect(SPINELESS_RAIL.spacerWidth).toBe(0)
+    expect(SPINELESS_RAIL.footerWidth).toBe(2)
+    expect(SPINELESS_RAIL.branchWidth).toBe(SPINELESS_RAIL.barWidth)
+    // No spine color, and a spineless spacer is always a blank row — inside a turn too.
+    for (const spans of [
+      SPINELESS_RAIL.branch(), SPINELESS_RAIL.bar(), SPINELESS_RAIL.subrow(),
+      SPINELESS_RAIL.deepSubrow(), SPINELESS_RAIL.footer(),
+    ]) {
+      expect(spans[0]?.color).toBeUndefined()
+    }
+    expect(SPINELESS_RAIL.spacer(true)).toEqual({ spans: [] })
+    expect(SPINELESS_RAIL.spacer(false)).toEqual({ spans: [] })
+    expect(SPINELESS_RAIL.cardLead(true)).toBe('  ')
+    expect(SPINELESS_RAIL.cardLead(false)).toBe('  ')
+    expect(SPINELESS_RAIL.footerRest()).toEqual([{ text: '  ' }])
+  })
+
+  it('never emits zero-width spans from a builder whose slot text is empty', () => {
+    const flush = createTurnRail({
+      id: 'flush', hasSpine: false, branch: '', bar: '', subrow: '', deepSubrow: '',
+      bodyIndent: '', idleLead: '', spacer: '', footer: '',
+    })
+    const builders: Array<Span[]> = [
+      flush.branch(), flush.bar(), flush.subrow(), flush.deepSubrow(),
+      flush.bodyIndent(), flush.lead(true), flush.lead(false), flush.footer(), flush.footerRest(),
+    ]
+    for (const spans of builders) expect(spans).toEqual([])
+    expect(flush.branchWidth).toBe(0)
+    expect(flush.barWidth).toBe(0)
+    expect(flush.spacerWidth).toBe(0)
+    expect(flush.branchWidth).toBe(flush.barWidth)
+    expect(flush.cardLead(true)).toBe('')
+    expect(flush.spacer(true)).toEqual({ spans: [] })
+    // A custom rail's bootstrapping keeps its own id and spine flag.
+    expect(flush.id).toBe('flush')
+    expect(flush.hasSpine).toBe(false)
+  })
+
+  it('resolves railOf to the FreeHand default unless a source names its own', () => {
+    expect(railOf()).toBe(FREEHAND_RAIL)
+    expect(railOf({})).toBe(FREEHAND_RAIL)
+    expect(railOf({ rail: undefined })).toBe(FREEHAND_RAIL)
+    expect(railOf({ rail: SPINELESS_RAIL })).toBe(SPINELESS_RAIL)
+  })
+
+  it('keeps every rail slot measurable by cellWidth', () => {
+    for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+      expect(rail.branchWidth).toBe(cellWidth(rail.branchText))
+      expect(rail.barWidth).toBe(cellWidth(rail.barText))
+      expect(rail.subrowWidth).toBe(cellWidth(rail.subrowText))
+      expect(rail.deepSubrowWidth).toBe(cellWidth(rail.deepSubrowText))
+      expect(rail.bodyIndentWidth).toBe(cellWidth(rail.bodyIndentText))
+      expect(rail.idleLeadWidth).toBe(cellWidth(rail.idleLeadText))
+      expect(rail.spacerWidth).toBe(cellWidth(rail.spacerText))
+      expect(rail.footerWidth).toBe(cellWidth(rail.footerText))
+      // The spacer row's decor matches its rendered width (or is absent on a blank row).
+      const row: RenderedLine = rail.spacer(true)
+      if (row.decor !== undefined) expect(row.decor).toBe(cellWidth(row.spans.map(span => span.text).join('')))
+    }
   })
 })

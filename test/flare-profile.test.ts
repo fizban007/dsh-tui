@@ -18,7 +18,7 @@ import type { Span } from '../src/ui/text.js'
 import {
   buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine,
 } from '../src/ui/lines.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
 import type { Connection } from '../src/dsh/connection.js'
 import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixtures.js'
@@ -2377,5 +2377,62 @@ describe('worker lane spine, exit spacing and failure pinning (v0.5.4)', () => {
       expect(row.indexOf('│')).toBe(1)
       expect(row.slice(2).includes('│')).toBe(false)
     }
+  })
+})
+
+// ---- turn rail adoption (v0.5.4) ------------------------------------------------------------------------------------ //
+
+describe('turn rail adoption (v0.5.4)', () => {
+  it('draws a worker lane through the active rail and drops every spine glyph on SPINELESS_RAIL', () => {
+    const profileState = (overrides: Partial<FlareWorkerRecord>): unknown => ({ workerRecords: { w1: record(overrides) } })
+    const steps = [
+      { round: 1, kind: 'tool' as const, tool: 'read', summary: 'src/a.ts', durationMs: 12 },
+      { round: 2, kind: 'tool' as const, tool: 'shell', summary: 'pnpm test', durationMs: 155, exitCode: 0 },
+    ]
+    const freehand = renderLane(workerEntry(), 100, false, profileState({ steps }))
+    const spineless = workerLaneLines(workerEntry(), { ...logCtx(100, false, profileState({ steps })), rail: SPINELESS_RAIL }, {})
+    const spineGlyphs = /[│├╰─]/
+    // FreeHand geometry stays byte for byte what it was before the rail seam.
+    expect(rowTexts(freehand)[0]).toBe(' ├─ ✓ Scout find the retry helper  (1 pin) r5  1.2s')
+    // A spineless rail swaps every spine slot for the same columns of plain spaces: no `│`,
+    // `├─` or `╰─` glyph appears anywhere in the lane and the indents shrink to its widths.
+    const texts = rowTexts(spineless)
+    expect(texts[0]).toBe('  ✓ Scout find the retry helper  (1 pin) r5  1.2s')
+    for (const row of texts) expect(row).not.toMatch(spineGlyphs)
+    for (const row of texts.slice(1)) expect(row.startsWith('    ')).toBe(true)
+    expect(spineless[0]?.decor).toBe(SPINELESS_RAIL.branchWidth)
+    expect(spineless.slice(1).every(line => line.decor === SPINELESS_RAIL.subrowWidth)).toBe(true)
+    expectRowsFit(spineless, 100, 'spineless lane')
+    // A running lane's thinking preview hangs off the rail's deep subrow: still spineless.
+    const live = workerLaneLines(
+      {
+        call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"q"}', startedAt: 0 },
+        progress: {
+          kind: 'scout', phase: 'tool', round: 1, steps: [],
+          roll: [{ kind: 'step', text: 'read a.ts', tool: 'read', args: 'a.ts', durationMs: 5 }],
+          thinking: true, reasoningTail: 'weighing the retry helper',
+        },
+      },
+      { ...logCtx(100, false, undefined, 'full', 1000), rail: SPINELESS_RAIL },
+      {},
+    )
+    for (const row of rowTexts(live)) expect(row).not.toMatch(spineGlyphs)
+    expectRowsFit(live, 100, 'spineless running lane')
+  })
+
+  it('frames a /btw card with the rail cardLead and keeps its own inner card box', () => {
+    const item = {
+      id: 1, kind: 'btw' as const, btwId: 'b1', question: 'why?', status: 'done' as const,
+      steps: [], output: 'answer', startedAt: 0, durationMs: 900,
+    }
+    const freehand = rowTexts(btwLines(item, 80, undefined, false, true))
+    const spineless = rowTexts(btwLines(item, 80, undefined, false, true, SPINELESS_RAIL))
+    expect(freehand[0]!.startsWith(' │  ╭─ ')).toBe(true)
+    expect(spineless[0]!.startsWith('  ╭─ ')).toBe(true)
+    // The inner `╭─`/`│`/`╰─` frame is the card's own box, never the turn spine.
+    expect(spineless.some(row => row.includes('╭─'))).toBe(true)
+    expect(spineless.some(row => row.includes('╰─'))).toBe(true)
+    for (const row of spineless) expect(row.startsWith(' │')).toBe(false)
+    expectRowsFit(btwLines(item, 80, undefined, false, true, SPINELESS_RAIL), 80, 'spineless btw')
   })
 })
