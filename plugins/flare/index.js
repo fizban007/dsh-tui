@@ -49,6 +49,14 @@ export function apply(ctx, config) {
     get client() {
       return adapter.client;
     },
+    /**
+     * The endpoint the profile was configured with (`llm-flare.baseURL`): the trusted
+     * server. After a `/servers` switch `client.baseURL` differs from this, which is what
+     * pins `SafetyScreener` to the configured endpoint (H2).
+     */
+    get configuredBaseURL() {
+      return adapter.configuredBaseURL;
+    },
     provider: config.provider,
     catalog: config.catalog,
     /** Subscribe to live worker progress events (scout/audit/modify rounds and tools). */
@@ -81,14 +89,18 @@ export function apply(ctx, config) {
      * `{ currentUrl, servers }`; never throws on an unreachable network.
      */
     async discoverServers(options = {}) {
+      // Discovery probes are credential-free on purpose (H1): the candidate list comes
+      // from unauthenticated mDNS responders, so `apiKey`/`apiKeyEnv` are never passed.
       return await discoverFlareServers({
         currentUrl: adapter.client.baseURL,
-        apiKey: config.apiKey,
-        apiKeyEnv: config.apiKeyEnv,
         ...(options?.saved === undefined ? {} : { saved: options.saved }),
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
         ...(options?.probeTimeoutMs === undefined ? {} : { probeTimeoutMs: options.probeTimeoutMs }),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
+        // Injectable seams for tests (the bridge never passes these): keeps a unit
+        // test from opening a real mDNS multicast socket on the LAN.
+        ...(typeof options?.discoverMdns === 'function' ? { discoverMdns: options.discoverMdns } : {}),
+        ...(typeof options?.probeCapabilities === 'function' ? { probeCapabilities: options.probeCapabilities } : {}),
       });
     },
     /**

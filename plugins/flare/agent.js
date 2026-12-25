@@ -71,13 +71,25 @@ function currentRepoRoot(ctx, session) {
   return session?.header?.cwd ?? process.cwd();
 }
 
-function lastAssistantContinuation(session) {
+/**
+ * The continuation the newest assistant message ended on, for forking workers from the
+ * live trunk. A response minted by a different endpoint than the active one (`/servers`
+ * switched since) is not a usable anchor: its continuation id only exists on the old
+ * server, so returning it would send that id to the new one. Older replay states predate
+ * the `baseURL` field and are trusted as before.
+ */
+function lastAssistantContinuation(session, currentBaseURL) {
   const messages = session.deriveMessages();
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message.role !== 'assistant') continue;
     const response = message.source?.replayState?.response;
     if (response === null || typeof response !== 'object' || typeof response.continuationId !== 'string') {
+      return undefined;
+    }
+    if (typeof response.baseURL === 'string'
+      && typeof currentBaseURL === 'string' && currentBaseURL.length > 0
+      && response.baseURL !== currentBaseURL) {
       return undefined;
     }
     const calls = message.content
@@ -133,11 +145,26 @@ function linkSignals(signal, controller) {
 
 export function apply(ctx, config) {
   const workingDirectory = ctx.get('workingDirectory');
+  /**
+   * The configured (trusted) endpoint from the profile: `llm-flare.baseURL`. The shared
+   * screener is pinned to it for good — a `/servers` switch to some other (possibly
+   * hostile, mDNS-advertised) server must never be the one that decides whether an
+   * action is safe (H2).
+   */
+  const configuredEndpoint = () => ctx.get('flare')?.configuredBaseURL ?? ctx.get('flare')?.client?.baseURL ?? '';
+  /** Whether the live endpoint is no longer the configured, trusted one. */
+  const endpointUntrusted = () => {
+    const flare = ctx.get('flare');
+    const configured = flare?.configuredBaseURL;
+    const active = flare?.client?.baseURL;
+    return typeof configured === 'string' && configured.length > 0
+      && typeof active === 'string' && active.length > 0
+      && active !== configured;
+  };
   const screener = new SafetyScreener({
-    // Read through `ctx.get('flare')` on every screen: a `/servers` endpoint switch
-    // re-points screening at the new server without rebuilding this shared screener.
-    baseURL: ctx.get('flare')?.client?.baseURL ?? '',
-    getBaseURL: () => ctx.get('flare')?.client?.baseURL ?? '',
+    // Pinned to the configured endpoint: read once, never the live switched client.
+    baseURL: configuredEndpoint(),
+    getBaseURL: configuredEndpoint,
     apiKey: ctx.get('flare')?.client?.apiKey,
     threshold: config.safetyThreshold,
   });
@@ -228,7 +255,7 @@ export function apply(ctx, config) {
       // for it.
       const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId;
       if (typeof callId !== 'string' || callId.length === 0) return;
-      const anchor = lastAssistantContinuation(session);
+      const anchor = lastAssistantContinuation(session, ctx.get('flare')?.client?.baseURL);
       if (anchor === undefined) return;
       const modifyCalls = anchor.calls.filter(call => call.name === 'modify');
       if (modifyCalls.length < 2 || !modifyCalls.some(call => call.id === callId)) return;
@@ -308,7 +335,7 @@ export function apply(ctx, config) {
         const agent = exec.agent;
         if (agent === undefined) throw new Error(`flare ${kind} requires a live agent session`);
         const session = agent.session;
-        const anchor = lastAssistantContinuation(session);
+        const anchor = lastAssistantContinuation(session, ctx.get('flare')?.client?.baseURL);
         if (anchor === undefined) {
           throw new Error(`flare ${kind} requires a Flare assistant continuation in the session transcript`);
         }
@@ -373,6 +400,7 @@ export function apply(ctx, config) {
             config,
             callId: exec.callId,
             signal: exec.signal,
+            untrustedEndpoint: endpointUntrusted,
           });
           const result = await runWorker({
             service: ctx.get('flare'),
@@ -439,7 +467,7 @@ export function apply(ctx, config) {
     flareService.runBtw = async ({ agent, question, callId, signal }) => {
       if (agent === undefined) throw new Error('flare /btw requires a live agent session');
       const session = agent.session;
-      const anchor = lastAssistantContinuation(session);
+      const anchor = lastAssistantContinuation(session, ctx.get('flare')?.client?.baseURL);
       // A session with no Flare assistant turn yet has no trunk continuation to fork
       // from. With the fixed flare catalog the trunk prompt is fully known without a
       // transcript, so the run can mint an equivalent root of its own; a profile that
@@ -514,6 +542,7 @@ export function apply(ctx, config) {
           // `/btw` runs with no turn open, so a flagged action can never be
           // prompted; it is allowed outright after screening instead.
           allowIdleTurn: true,
+          untrustedEndpoint: endpointUntrusted,
         });
         const output = await runWorker({
           service: flareService,

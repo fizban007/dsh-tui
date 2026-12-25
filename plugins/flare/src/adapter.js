@@ -13,6 +13,7 @@ import {
 import { LoopGuard } from './loop-guard.js';
 import { normalizeServerUrl } from './discovery.js';
 import {
+  hasActiveContinuationPins,
   recordPromptTokens,
   recordTrunkLeaf,
   retireContinuation as retireContinuationState,
@@ -155,6 +156,23 @@ export class FlareAdapter extends LlmAdapter {
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
     this.client = this.createClient(config);
+    /**
+     * The endpoint the profile was configured with (`llm-flare.baseURL`). It never
+     * changes: a `/servers` switch moves `this.client.baseURL` away from it, and that
+     * difference is what marks the active server as untrusted for safety screening (H2).
+     */
+    this.configuredBaseURL = this.client.baseURL;
+    /**
+     * Monotonic endpoint generation: bumped every time a `/servers` switch commits a new
+     * client. An in-flight `capabilities()` read captures it before awaiting, so a slow
+     * answer from the old server can never repopulate the cache or re-emit capabilities
+     * for the new one (cache poisoning / stale budget sync).
+     */
+    this.endpointGen = 0;
+    /** Turns currently streaming through `generate()`: a switch must not race one. */
+    this.activeTurns = 0;
+    /** Serializes `setBaseURL` calls so two concurrent switches run strictly in order. */
+    this.switchQueue = Promise.resolve();
   }
 
   /** Build the Flare client for a config; an overridable seam so tests can fake an endpoint. */
@@ -178,7 +196,20 @@ export class FlareAdapter extends LlmAdapter {
    * for the new server, then the superseded client is closed.
    */
   async setBaseURL(rawUrl, signal) {
+    // Serialize: two concurrent switches must run strictly in order, so the newer call
+    // always commits last and the loser's client is closed instead of leaking.
+    const run = this.switchQueue.then(() => this.commitBaseURL(rawUrl, signal));
+    this.switchQueue = run.then(() => undefined, () => undefined);
+    return await run;
+  }
+
+  async commitBaseURL(rawUrl, signal) {
     const baseURL = normalizeServerUrl(rawUrl);
+    // A turn or a worker fork still names a continuation on the current server: switching
+    // now would leave its parent id stranded on an endpoint that is about to be closed.
+    if (this.activeTurns > 0 || hasActiveContinuationPins()) {
+      throw new Error('cannot switch Flare endpoint while a turn or worker is active');
+    }
     const nextClient = this.createClient({ ...this.config, baseURL });
     let capabilities;
     try {
@@ -194,6 +225,9 @@ export class FlareAdapter extends LlmAdapter {
     const previous = this.client;
     this.client = nextClient;
     this.config = { ...this.config, baseURL };
+    // A new generation: any capability read still in flight against the old client is
+    // stale and must not repopulate the cache or re-emit for this server.
+    this.endpointGen += 1;
     // Replace the cache with the probe result: the old server's capabilities never apply.
     this.capabilitiesCache = { at: Date.now(), value: capabilities };
     this.emitCapabilities(capabilities);
@@ -250,9 +284,16 @@ export class FlareAdapter extends LlmAdapter {
     if (this.capabilitiesCache !== undefined && now - this.capabilitiesCache.at < 30_000) {
       return this.capabilitiesCache.value;
     }
-    const value = await this.client.getCapabilities(signal);
-    this.capabilitiesCache = { at: Date.now(), value };
-    this.emitCapabilities(value);
+    // Capture the generation (and client) before awaiting: a `/servers` switch can commit
+    // while this read is in flight, and an old server's answer must never poison the new
+    // server's cache or re-emit capabilities for it.
+    const gen = this.endpointGen;
+    const client = this.client;
+    const value = await client.getCapabilities(signal);
+    if (gen === this.endpointGen) {
+      this.capabilitiesCache = { at: Date.now(), value };
+      this.emitCapabilities(value);
+    }
     return value;
   }
 
@@ -297,6 +338,17 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   async *generate(options) {
+    // Count the streaming turn for the whole generator lifetime (including when the
+    // consumer closes early): `setBaseURL` refuses while a turn is active.
+    this.activeTurns += 1;
+    try {
+      yield* this.generateInner(options);
+    } finally {
+      this.activeTurns = Math.max(0, this.activeTurns - 1);
+    }
+  }
+
+  async *generateInner(options) {
     const input = requestInput(options);
     const capabilities = await this.capabilities(options.signal);
     const mappedTools = this.fixedCatalog
@@ -474,7 +526,14 @@ export class FlareAdapter extends LlmAdapter {
     return { index, message, state };
   }
 
-  /** The continuation id persisted on the newest assistant message, reusable or not. */
+  /**
+   * The continuation id persisted on the newest assistant message, reusable or not.
+   *
+   * A continuation id only exists on the server that minted it: when the state's
+   * `baseURL` names a different endpoint (a `/servers` switch happened since), the id
+   * belongs to the old server and must not be retired against the new one (older states
+   * predate the field and are trusted as before).
+   */
   lastAssistantContinuationId(input) {
     for (let at = input.length - 1; at >= 0; at -= 1) {
       const message = input[at];
@@ -482,7 +541,10 @@ export class FlareAdapter extends LlmAdapter {
       const envelope = message.source?.kind === 'model' ? message.source.replayState : undefined;
       const state = envelope !== null && typeof envelope === 'object' ? envelope.response : undefined;
       const id = state !== null && typeof state === 'object' ? state.continuationId : undefined;
-      return typeof id === 'string' && id.length > 0 ? id : undefined;
+      if (typeof id !== 'string' || id.length === 0) return undefined;
+      const baseURL = state !== null && typeof state === 'object' ? state.baseURL : undefined;
+      if (typeof baseURL === 'string' && baseURL !== this.client.baseURL) return undefined;
+      return id;
     }
     return undefined;
   }

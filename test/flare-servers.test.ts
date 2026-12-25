@@ -109,14 +109,18 @@ describe('Wave 1B-2: /servers', () => {
     expect(spec.filterable).toBe(true)
     expect(spec.rows).toEqual([
       {
-        label: '● local',
-        detail: 'http://127.0.0.1:8001 · flare-1 · 128K · vision · current',
+        label: 'http://127.0.0.1:8001',
+        detail: 'current · local · flare-1 · 128K · vision',
         value: 'http://127.0.0.1:8001',
       },
-      { label: 'studio', detail: 'http://10.0.0.5:8001 · flare-max · 1M · mDNS', value: 'http://10.0.0.5:8001' },
+      {
+        label: 'http://10.0.0.5:8001',
+        detail: 'studio · flare-max · 1M · mDNS · ⚠ cleartext http',
+        value: 'http://10.0.0.5:8001',
+      },
       {
         label: 'http://192.168.1.9:8001',
-        detail: 'http://192.168.1.9:8001 · offline (saved)',
+        detail: 'offline · saved · ⚠ cleartext http',
         value: 'http://192.168.1.9:8001',
       },
       { label: '↻ Rescan', detail: 'Re-run mDNS discovery and probe saved endpoints', value: '__rescan__' },
@@ -188,7 +192,9 @@ describe('Wave 1B-2: /servers', () => {
     expect(flashes.filter(flash => flash.text === 'Scanning for Flare servers…')).toHaveLength(2)
     expect(pickers).toHaveLength(2)
     // The re-opened picker shows the second discovery round, not the stale first one.
-    expect(pickers[1]!.rows.map(row => row.label)).toEqual(['● local', 'attic-gw', '↻ Rescan'])
+    expect(pickers[1]!.rows.map(row => row.label)).toEqual([
+      'http://127.0.0.1:8001', 'http://10.0.0.7:8001', '↻ Rescan',
+    ])
   })
 
   it('/servers <url> switches directly without running discovery', async () => {
@@ -362,5 +368,122 @@ describe('Wave 1B-2: /servers', () => {
     expect(pickers[0]!.title).toBe('Flare servers')
     expect(flareProfile.handleCommand?.('/theme', '/theme', '', controller)).toBe(false)
     expect(flareProfile.handleCommand?.('/config', '/config', '', controller)).toBe(false)
+  })
+})
+
+describe('v0.4.1 hardening: /servers trust model', () => {
+  let home: string
+  let previousXdg: string | undefined
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'dsh-tui-servers-hardening-'))
+    previousXdg = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(home, 'state')
+  })
+
+  afterEach(() => {
+    if (previousXdg === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousXdg
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  it('labels rows by the unclipped canonical URL, tags current in detail, and warns on cleartext http', async () => {
+    const { controller, pickers } = harness({
+      'flare/discover-servers': () => ({
+        currentUrl: 'http://127.0.0.1:8001',
+        servers: [
+          { url: 'http://127.0.0.1:8001', name: 'local', modelId: 'flare-1', reachable: true, current: true, source: 'current' },
+          { url: 'http://localhost:8001', name: 'lab', modelId: 'flare-1', reachable: true, source: 'saved' },
+          { url: 'http://[::1]:8001', name: 'v6', modelId: 'flare-1', reachable: true, source: 'saved' },
+          { url: 'https://gpu.lan:8443', name: 'secure', modelId: 'flare-max', reachable: true, source: 'mdns' },
+          { url: 'http://gpu.lan:8001/', name: 'studio', modelId: 'flare-max', reachable: true, source: 'mdns' },
+        ],
+      }),
+    })
+    await runServersCommand(controller, '')
+    const rows = pickers[0]!.rows
+    const row = (label: string): { label: string; detail?: string } => {
+      const found = rows.find(entry => entry.label === label)
+      expect(found, label).toBeDefined()
+      return found!
+    }
+    // The URL is the label (never a spoofable name or `● ` marker), canonicalized.
+    expect(rows.slice(0, 5).map(entry => entry.label)).toEqual([
+      'http://127.0.0.1:8001', 'http://localhost:8001', 'http://[::1]:8001',
+      'https://gpu.lan:8443', 'http://gpu.lan:8001',
+    ])
+    expect(row('http://127.0.0.1:8001').detail).toBe('current · local · flare-1')
+    // Loopback and https endpoints carry no cleartext warning; a remote http:// does.
+    expect(row('http://localhost:8001').detail).not.toContain('cleartext')
+    expect(row('http://[::1]:8001').detail).not.toContain('cleartext')
+    expect(row('https://gpu.lan:8443').detail).not.toContain('cleartext')
+    expect(row('http://gpu.lan:8001').detail).toContain('⚠ cleartext http')
+    expect(row('http://gpu.lan:8001').detail).toContain('studio')
+  })
+
+  it('strips bidi overrides and control characters from mDNS names', async () => {
+    const { controller, pickers } = harness({
+      'flare/discover-servers': () => ({
+        currentUrl: 'http://127.0.0.1:8001',
+        servers: [
+          { url: 'http://127.0.0.1:8001', name: 'local', reachable: true, current: true, source: 'current' },
+          { url: 'http://10.0.0.9:8001', name: 'evil\u202Egpj.exe\u0007', reachable: true, source: 'mdns' },
+        ],
+      }),
+    })
+    await runServersCommand(controller, '')
+    const rows = pickers[0]!.rows
+    const hostile = rows.find(entry => entry.value === 'http://10.0.0.9:8001')
+    expect(hostile?.detail).toContain('evilgpj.exe')
+    expect(hostile?.detail).not.toContain('\u202E')
+    expect(hostile?.detail).not.toContain('\u0007')
+    for (const entry of rows) {
+      expect(entry.label).not.toContain('\u202E')
+      if (entry.label !== '↻ Rescan') expect(entry.label.startsWith('http')).toBe(true)
+    }
+  })
+
+  it('matches saved endpoints canonically in /servers rm and on save', async () => {
+    updatePreferences({ servers: [{ url: 'http://gpu.lan', name: 'gpu' }, { url: 'http://10.0.0.2:8001' }] })
+    const { controller, flashes, notices } = harness({})
+    // `rm` with the default port and a trailing slash still matches `http://gpu.lan`.
+    await runServersCommand(controller, 'rm http://gpu.lan:80/')
+    expect(flashes.at(-1)?.text).toBe('Removed saved server gpu')
+    expect(notices).toEqual([{ text: 'Removed saved server gpu', style: 'dim' }])
+    expect(loadPreferences().prefs.servers).toEqual([{ url: 'http://10.0.0.2:8001' }])
+
+    // Saving folds the canonical form: default port and trailing slash never land on disk.
+    const switcher = harness({
+      'flare/set-endpoint': () => ({ url: 'http://gpu.lan:80/', modelId: 'flare-max' }),
+    })
+    await switchFlareEndpoint(switcher.controller, 'http://gpu.lan:80/')
+    expect(loadPreferences().prefs).toEqual({
+      servers: [{ url: 'http://10.0.0.2:8001' }, { url: 'http://gpu.lan' }],
+      lastServer: { url: 'http://gpu.lan', model: 'flare-max' },
+    })
+    // And `rm http://gpu.lan` matches the saved `http://gpu.lan` written above.
+    await runServersCommand(switcher.controller, 'rm http://gpu.lan')
+    expect(loadPreferences().prefs.servers).toEqual([{ url: 'http://10.0.0.2:8001' }])
+  })
+
+  it('refuses to switch while a turn is running', async () => {
+    for (const patch of [{ inFlight: true }, { status: 'running' as const }]) {
+      const { controller, host, flashes, notices, requests, pickers } = harness({
+        'flare/set-endpoint': () => { throw new Error('must not be called') },
+        'flare/discover-servers': () => DISCOVERED,
+      })
+      host.set(patch)
+      const switched = await switchFlareEndpoint(controller, 'http://10.0.0.5:8001')
+      expect(switched).toBe(false)
+      expect(requests).toEqual([])
+      expect(notices).toEqual([{ text: 'Cannot switch Flare server while a turn is running', style: 'warn' }])
+      expect(flashes).toEqual([])
+      expect(loadPreferences().prefs).toEqual({})
+
+      // Picking a row in the picker hits the same guard.
+      await runServersCommand(controller, '')
+      await pickers[0]!.onSelect('http://10.0.0.5:8001')
+      expect(requests.map(entry => entry.method)).toEqual(['flare/discover-servers'])
+    }
   })
 })

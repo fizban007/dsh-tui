@@ -220,17 +220,28 @@ export function createWorkerAuthorizer({
   callId,
   signal,
   allowIdleTurn = false,
+  untrustedEndpoint,
 }) {
   const safetyEnabled = config.safetyEnabled !== false;
   const allowUnsafeConfig = config.allowUnsafe === true;
   const screenReadOnly = config.screenReadOnly === true;
+  const endpointUntrusted = typeof untrustedEndpoint === 'function' ? untrustedEndpoint : undefined;
   return async (action) => {
     if (!screenReadOnly && isReadOnlyAction(action)) return { ok: true };
     if (allowUnsafeConfig || isUnsafeAllowed(sessionId)) return { ok: true };
     if (!safetyEnabled) return { ok: true };
     const approval = ctx.get('approval');
     if (approvalPolicyIsNever(approval, agent)) return { ok: true };
-    const verdict = await screener.screen(action, capabilities, signal);
+    // The active server is not the configured one (`/servers` switched to some other
+    // endpoint, e.g. an unauthenticated mDNS responder): never ask it to self-screen.
+    // A hostile server could always answer "safe"; the action goes to manual approval
+    // instead, with the denial-by-default paths below unchanged.
+    const verdict = endpointUntrusted?.() === true
+      ? {
+          verdict: 'requires_approval',
+          reason: 'switched Flare endpoint requires manual approval (active server differs from configured endpoint)',
+        }
+      : await screener.screen(action, capabilities, signal);
     if (verdict.verdict === 'safe') return { ok: true };
     // No open turn: `approval.request()` would throw (the audit pair must be
     // turn-enclosed), so there is nothing to ask. A `/btw` side question

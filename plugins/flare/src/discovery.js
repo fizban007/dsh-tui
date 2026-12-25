@@ -19,6 +19,27 @@ export const AI_GATEWAY_SERVICE_TYPE = '_ai-gateway._tcp.local.';
 /** Default mDNS browse window when discovering every advertised gateway. */
 export const DEFAULT_MDNS_DISCOVERY_TIMEOUT_MS = 1200;
 
+/**
+ * Cap on mDNS-advertised candidates kept from one browse: a hostile (or broken) LAN
+ * responder cannot flood the picker or the probe fan-out with thousands of instances.
+ */
+export const MAX_MDNS_CANDIDATES = 32;
+
+/** Concurrent capability probes: a bounded worker pool, never `Promise.all` over everything. */
+export const MAX_PROBE_CONCURRENCY = 6;
+
+/**
+ * Characters stripped from advertised names, products and server ids before they are
+ * shown or compared: ASCII controls and the Unicode bidi overrides that would let a
+ * responder visually reorder a row (e.g. `U+202E` flipping `http://evil` into a lie).
+ */
+const DISPLAY_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Remove control and bidi-override characters from an mDNS-sourced display string. */
+function sanitizeDisplay(value) {
+  return String(value ?? '').replace(DISPLAY_UNSAFE, '').trim();
+}
+
 /** Default IP multicast address and port for mDNS queries. */
 const MDNS_GROUP = '224.0.0.251';
 const MDNS_PORT = 5353;
@@ -269,17 +290,72 @@ function isLoopbackV4(address) {
 
 function isLoopbackV6(address) {
   const lowered = address.toLowerCase();
-  return lowered === '::1' || lowered === '0:0:0:0:0:0:0:1' || lowered === '::';
+  return lowered === '::1' || lowered === '0:0:0:0:0:0:0:1';
 }
 
 function isLinkLocalV6(address) {
   return /^fe[89ab]/.test(address.toLowerCase());
 }
 
+/** The four octets of an IPv4 literal, or `undefined` when it is not one. */
+function ipv4Octets(address) {
+  const parts = address.split('.');
+  if (parts.length !== 4) return undefined;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined;
+    const value = Number(part);
+    if (value > 255) return undefined;
+    octets.push(value);
+  }
+  return octets;
+}
+
+/** The numeric value of an IPv6 literal's first group (`::`-prefixed means a zero group). */
+function firstIpv6Group(address) {
+  const head = address.split(':')[0] ?? '';
+  if (head.length === 0) return 0;
+  const parsed = Number.parseInt(head, 16);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+/**
+ * Whether an address an mDNS responder advertised must never be dialled or listed.
+ *
+ * Discovery is unauthenticated: anyone on the LAN can publish an `_ai-gateway._tcp`
+ * instance. Link-local (`169.254.0.0/16`, `fe80::/10` — the cloud metadata range),
+ * multicast (`224.0.0.0/4`, `ff00::/8`), the unspecified addresses (`0.0.0.0`, `::`),
+ * broadcast (`255.255.255.255`) and the rest of the reserved IPv4 space are dropped so a
+ * crafted reply can never turn a `/servers` browse into an SSRF probe.
+ * @param {string} address candidate IP literal.
+ * @returns {boolean} true when the address must be ignored.
+ */
+function isUnsafeAddress(address) {
+  const text = String(address ?? '').trim();
+  if (text.length === 0) return true;
+  if (!text.includes(':')) {
+    const octets = ipv4Octets(text);
+    if (octets === undefined) return false;
+    const [first, second] = octets;
+    if (first === 0) return true; // 0.0.0.0 ("this network") and friends
+    if (first === 169 && second === 254) return true; // link-local, e.g. 169.254.169.254
+    if (first >= 224) return true; // multicast (224/4) through reserved and 255.255.255.255
+    return false;
+  }
+  const lowered = text.toLowerCase();
+  if (lowered === '::' || lowered === '0:0:0:0:0:0:0:0') return true; // unspecified
+  const group = firstIpv6Group(lowered);
+  if (group === undefined) return false;
+  if ((group & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((group & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
 /**
  * The address to reach a service on, mirroring flare-code: a non-loopback IPv4
  * address first, then a loopback IPv4 address, then a global (non-link-local)
- * IPv6 address, then any other IPv6 address.
+ * IPv6 address, then any other IPv6 address. Unsafe addresses (link-local,
+ * multicast, unspecified, broadcast) are never chosen.
  */
 export function preferredAddress(addresses = []) {
   let ipv4Fallback;
@@ -288,6 +364,7 @@ export function preferredAddress(addresses = []) {
   for (const address of addresses) {
     const text = String(address ?? '').trim();
     if (text.length === 0) continue;
+    if (isUnsafeAddress(text)) continue;
     if (!text.includes(':')) {
       if (!isLoopbackV4(text)) return text;
       if (ipv4Fallback === undefined) ipv4Fallback = text;
@@ -326,12 +403,16 @@ function parseTxt(entries) {
     const value = equals < 0 ? '' : text.slice(equals + 1);
     const key = rawKey.trim().toLowerCase();
     if (key === 'protocols') {
-      protocols = value.split(',').map(part => part.trim().toLowerCase()).filter(part => part.length > 0);
+      protocols = value.split(',')
+        .map(part => sanitizeDisplay(part).toLowerCase())
+        .filter(part => part.length > 0);
     } else if (key === 'product') {
-      product = value.trim().toLowerCase();
+      // TXT comes from an unauthenticated responder: scrub controls and bidi overrides.
+      product = sanitizeDisplay(value).toLowerCase();
     } else if (key === 'id' || key === 'server_id') {
       // flare-code advertises `id`; older gateways used `server_id`.
-      if (value.trim().length > 0) serverId = value.trim();
+      const cleaned = sanitizeDisplay(value);
+      if (cleaned.length > 0) serverId = cleaned;
     } else if (key === 'tls') {
       tls = value.trim() === '1';
     } else if (key === 'path') {
@@ -401,6 +482,9 @@ export function assembleDiscoveredServices(records = []) {
   const suffix = `.${serviceType}.`;
   const services = [];
   for (const instance of instances.values()) {
+    // A browse reply is unauthenticated: keep at most `MAX_MDNS_CANDIDATES` assembled
+    // instances so a flood of PTR/SRV records cannot grow the candidate list without bound.
+    if (services.length >= MAX_MDNS_CANDIDATES) break;
     const srv = srvByInstance.get(instance.key);
     if (srv === undefined) continue;
     const addresses = addressesByHost.get(nameKey(srv.target)) ?? [];
@@ -409,9 +493,11 @@ export function assembleDiscoveredServices(records = []) {
     // `ResolvedService::fullname` so instance labels strip predictably.
     const absolute = instance.fullname.endsWith('.') ? instance.fullname : `${instance.fullname}.`;
     const lowered = absolute.toLowerCase();
-    const instanceName = lowered.endsWith(suffix)
+    const rawInstanceName = lowered.endsWith(suffix)
       ? absolute.slice(0, absolute.length - suffix.length)
       : instance.fullname;
+    // The instance name is attacker-controlled: no control bytes or bidi overrides.
+    const instanceName = sanitizeDisplay(rawInstanceName);
     const service = {
       fullname: absolute,
       instanceName,
@@ -557,18 +643,21 @@ function tcpReachable(url, timeoutMs, signal) {
  * Probe one endpoint for its capabilities: a bounded TCP reachability check first
  * (so an offline or filtered host is ranked unreachable without a gRPC channel),
  * then a short-lived `FlareClient` that is always closed.
+ *
+ * Discovery probes are credential-free on purpose: the candidate list comes from
+ * unauthenticated mDNS responders, so `FLARE_API_KEY` / a literal `apiKey` must never
+ * travel as a bearer token to a host the user has not chosen (H1).
  * @param {string} url candidate endpoint.
- * @param {object} [options] client options.
- * @param {string} [options.apiKey] literal bearer token.
- * @param {string} [options.apiKeyEnv] environment variable holding the token.
+ * @param {object} [options] probe options.
  * @param {number} [options.timeoutMs] unary deadline.
  * @param {AbortSignal} [options.signal] cancel the probe.
  */
-async function defaultProbeCapabilities(url, { apiKey, apiKeyEnv, timeoutMs, signal } = {}) {
+async function defaultProbeCapabilities(url, { timeoutMs, signal } = {}) {
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
   const reachable = await tcpReachable(new URL(url), Math.min(budget, TCP_PRECHECK_MAX_MS), signal);
   if (!reachable) throw new Error(`endpoint did not accept a TCP connection: ${url}`);
-  const client = new FlareClient({ baseURL: url, apiKey, apiKeyEnv, timeoutMs: budget });
+  // No apiKey / apiKeyEnv: a discovery probe carries no credentials.
+  const client = new FlareClient({ baseURL: url, timeoutMs: budget });
   try {
     return await client.getCapabilities(signal);
   } finally {
@@ -576,41 +665,68 @@ async function defaultProbeCapabilities(url, { apiKey, apiKeyEnv, timeoutMs, sig
   }
 }
 
-/** Ranking: reachable, gRPC continuations, Flare product, current, then name and URL. */
+/**
+ * Ranking: the active endpoint is ALWAYS first (so an mDNS responder can never
+ * pre-select itself ahead of the server the user is on), then explicitly saved
+ * endpoints before mDNS-advertised ones, then reachable before unreachable, gRPC
+ * continuations, the flare product, then name and URL.
+ */
 function compareServers(left, right) {
-  return Number(right.reachable) - Number(left.reachable)
+  return Number(right.current) - Number(left.current)
+    || Number(right.saved) - Number(left.saved)
+    || Number(right.reachable) - Number(left.reachable)
     || Number(right.supportsContinuationsGrpc) - Number(left.supportsContinuationsGrpc)
     || Number(right.product === 'flare') - Number(left.product === 'flare')
-    || Number(right.current) - Number(left.current)
     || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
     || (left.url < right.url ? -1 : left.url > right.url ? 1 : 0);
 }
 
 /**
+ * Run `worker` over `items` with at most `limit` calls in flight: an unbounded
+ * `Promise.all` would open one probe per advertised record at once.
+ * @template T, R
+ * @param {T[]} items inputs.
+ * @param {number} limit maximum concurrent workers.
+ * @param {(item: T, index: number) => Promise<R>} worker one call.
+ * @returns {Promise<R[]>} results in input order.
+ */
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const run = async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  const workers = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workers }, run));
+  return results;
+}
+
+/**
  * Discover every Flare endpoint this machine can reach: mDNS-advertised
  * gateways, previously saved URLs and the current URL, deduplicated by
- * normalized URL and enriched by concurrent `GetCapabilities` probes.
+ * normalized URL and enriched by bounded, credential-free `GetCapabilities` probes.
  *
  * `discoverMdns` and `probeCapabilities` are injectable for tests; the defaults
  * browse real mDNS and open a short-lived `FlareClient` per candidate. Returns
- * `{ currentUrl, servers }` with servers ranked reachable-first.
+ * `{ currentUrl, servers }` with the active endpoint ranked first.
  * @param {object} [options] discovery inputs.
  * @param {string} [options.currentUrl] the endpoint the TUI is using now.
  * @param {Array<{ url?: string, name?: string }>} [options.saved] previously saved endpoints.
- * @param {string} [options.apiKey] literal bearer token for probes.
- * @param {string} [options.apiKeyEnv] environment variable holding the token.
  * @param {number} [options.timeoutMs] mDNS browse window.
  * @param {number} [options.probeTimeoutMs] per-candidate capability probe deadline.
  * @param {AbortSignal} [options.signal] cancel discovery.
  * @param {(options: { timeoutMs: number, signal?: AbortSignal }) => any} [options.discoverMdns] injectable mDNS browse.
- * @param {(url: string, options: { apiKey?: string, apiKeyEnv?: string, timeoutMs: number, signal?: AbortSignal }) => Promise<any>} [options.probeCapabilities] injectable capability probe.
+ * @param {(url: string, options: { timeoutMs: number, signal?: AbortSignal }) => Promise<any>} [options.probeCapabilities] injectable capability probe (never receives credentials).
  * @returns {Promise<{ currentUrl: string, servers: any[] }>} ranked candidates.
  */
 export async function discoverServers({
   currentUrl,
   saved = [],
-  apiKey,
-  apiKeyEnv,
   timeoutMs = DEFAULT_MDNS_DISCOVERY_TIMEOUT_MS,
   probeTimeoutMs = 1500,
   signal,
@@ -626,48 +742,66 @@ export async function discoverServers({
     mdnsServices = [];
   }
 
-  /** @type {Map<string, { url: string, name: string, current: boolean, source: string, serverId: string, product: string, supportsContinuationsGrpc: boolean }>} */
+  const normalizeOrUndefined = (rawUrl) => {
+    try {
+      return normalizeServerUrl(rawUrl);
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** @type {Map<string, { url: string, name: string, current: boolean, saved: boolean, source: string, serverId: string, product: string, supportsContinuationsGrpc: boolean }>} */
   const byUrl = new Map();
   const merge = (rawUrl, patch) => {
-    let url;
-    try {
-      url = normalizeServerUrl(rawUrl);
-    } catch {
-      return;
-    }
+    const url = normalizeOrUndefined(rawUrl);
+    if (url === undefined) return;
+    const name = sanitizeDisplay(patch.name ?? '');
+    const serverId = sanitizeDisplay(patch.serverId ?? '');
+    const product = sanitizeDisplay(patch.product ?? '');
     const existing = byUrl.get(url);
     if (existing === undefined) {
       byUrl.set(url, {
         url,
-        name: patch.name ?? '',
+        name,
         current: patch.current === true,
+        saved: patch.saved === true,
         source: patch.source,
-        serverId: patch.serverId ?? '',
-        product: patch.product ?? '',
+        serverId,
+        product,
         supportsContinuationsGrpc: patch.supportsContinuationsGrpc === true,
       });
       return;
     }
     // A saved name is a deliberate label, so it outranks an advertised instance name.
-    if ((patch.name ?? '').length > 0 && (existing.name.length === 0 || patch.nameSource === 'saved')) {
-      existing.name = patch.name;
+    if (name.length > 0 && (existing.name.length === 0 || patch.nameSource === 'saved')) {
+      existing.name = name;
     }
-    if (patch.serverId !== undefined && patch.serverId.length > 0 && existing.serverId.length === 0) {
-      existing.serverId = patch.serverId;
+    if (serverId.length > 0 && existing.serverId.length === 0) {
+      existing.serverId = serverId;
     }
-    if (patch.product !== undefined && patch.product.length > 0 && existing.product.length === 0) {
-      existing.product = patch.product;
+    if (product.length > 0 && existing.product.length === 0) {
+      existing.product = product;
     }
     if (patch.supportsContinuationsGrpc === true) existing.supportsContinuationsGrpc = true;
     if (patch.current === true) existing.current = true;
+    if (patch.saved === true) existing.saved = true;
     // Precedence for the primary source: current > mdns > saved.
     const rank = { current: 3, mdns: 2, saved: 1 };
     if ((rank[patch.source] ?? 0) > (rank[existing.source] ?? 0)) existing.source = patch.source;
   };
 
-  for (const service of mdnsServices) {
+  // mDNS is the untrusted channel: cap the distinct candidates kept from one browse.
+  const mdnsSeen = new Set();
+  for (const service of Array.isArray(mdnsServices) ? mdnsServices : []) {
     if (service === null || typeof service !== 'object') continue;
-    merge(service.toUrl ?? service.url, {
+    if (mdnsSeen.size >= MAX_MDNS_CANDIDATES) break;
+    const url = normalizeOrUndefined(service.toUrl ?? service.url);
+    if (url === undefined) continue;
+    if (!mdnsSeen.has(url)) {
+      if (mdnsSeen.size >= MAX_MDNS_CANDIDATES) break;
+      mdnsSeen.add(url);
+    }
+    merge(url, {
       name: typeof service.instanceName === 'string'
         ? service.instanceName
         : (typeof service.name === 'string' ? service.name : ''),
@@ -681,52 +815,55 @@ export async function discoverServers({
   for (const entry of Array.isArray(saved) ? saved : []) {
     if (entry === null || typeof entry !== 'object') continue;
     merge(entry.url, {
-      name: typeof entry.name === 'string' ? entry.name.trim() : '',
+      name: typeof entry.name === 'string' ? entry.name : '',
       nameSource: 'saved',
       source: 'saved',
+      saved: true,
     });
   }
   let normalizedCurrent = '';
   if (typeof currentUrl === 'string' && currentUrl.trim().length > 0) {
-    try {
-      normalizedCurrent = normalizeServerUrl(currentUrl);
-    } catch {
-      normalizedCurrent = '';
-    }
+    normalizedCurrent = normalizeOrUndefined(currentUrl) ?? '';
     if (normalizedCurrent.length > 0) merge(normalizedCurrent, { source: 'current', current: true });
   }
 
   const probe = typeof probeCapabilities === 'function' ? probeCapabilities : defaultProbeCapabilities;
   const candidates = [...byUrl.values()];
-  // One probe per candidate, all started before the first await settles.
-  const probed = await Promise.all(candidates.map(async (candidate) => {
+  // Bounded fan-out: at most `MAX_PROBE_CONCURRENCY` probes are in flight at once.
+  const ranked = await mapWithConcurrency(candidates, MAX_PROBE_CONCURRENCY, async (candidate) => {
     let capabilities;
     try {
-      capabilities = await probe(candidate.url, { apiKey, apiKeyEnv, timeoutMs: probeTimeoutMs, signal });
+      // Discovery probes never carry credentials (H1): the responder is unvetted.
+      capabilities = await probe(candidate.url, { timeoutMs: probeTimeoutMs, signal });
     } catch {
       capabilities = undefined;
     }
     const reachable = capabilities !== null && typeof capabilities === 'object';
     const caps = reachable ? capabilities : {};
+    const serverId = candidate.serverId.length > 0
+      ? candidate.serverId
+      : (typeof caps.server_id === 'string' ? sanitizeDisplay(caps.server_id) : '');
     return {
       url: candidate.url,
       name: candidate.name,
       modelId: typeof caps.model_id === 'string' ? caps.model_id : '',
       servedNames: servedNames(caps),
-      serverId: candidate.serverId.length > 0
-        ? candidate.serverId
-        : (typeof caps.server_id === 'string' ? caps.server_id : ''),
+      serverId,
       product: candidate.product,
       maxModelLen: integerField(caps.max_model_len),
       maxConcurrency: integerField(caps.max_concurrency),
       supportsVision: caps.supports_vision === true,
       strictTools: Boolean(caps.strict_tools && caps.speculative_grammar_delivery),
+      // gRPC continuations only when the responder advertised them in TXT or the
+      // endpoint actually answered `GetCapabilities` — never assumed for every candidate.
       supportsContinuationsGrpc: candidate.supportsContinuationsGrpc || reachable,
       reachable,
       current: candidate.current,
       source: candidate.source,
+      saved: candidate.saved,
     };
-  }));
-  probed.sort(compareServers);
-  return { currentUrl: normalizedCurrent, servers: probed };
+  });
+  ranked.sort(compareServers);
+  const servers = ranked.map(({ saved: _saved, ...server }) => server);
+  return { currentUrl: normalizedCurrent, servers };
 }

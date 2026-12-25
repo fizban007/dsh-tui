@@ -46,9 +46,50 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Matching key for a URL: surrounding whitespace and trailing slashes are not a difference. */
+/** Control and bidi characters that can hide text or reorder what a picker row shows. */
+const UNSAFE_DISPLAY = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+
+/** A display string safe for a picker row: control bytes and bidi overrides stripped. */
+function sanitizeDisplay(text: string): string {
+  return text.replace(UNSAFE_DISPLAY, '').trim()
+}
+
+/**
+ * Canonical form of a server URL: parsed with `new URL` so the default port (`:80`/`:443`),
+ * host casing and a trailing slash fold away — `http://gpu.lan:80/` and `http://gpu.lan`
+ * name the same endpoint. Unparseable input falls back to a plain trim.
+ */
+function canonicalUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return ''
+  try {
+    const url = new URL(trimmed)
+    const path = url.pathname.replace(/\/+$/, '')
+    return `${url.protocol}//${url.host}${path}`
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
+}
+
+/** Matching key for a URL: canonical form, so default ports and slashes are not a difference. */
 function matchKey(url: string): string {
-  return url.trim().replace(/\/+$/, '')
+  return canonicalUrl(url)
+}
+
+/** Loopback hosts: a cleartext `http://` URL is only acceptable when it stays on the machine. */
+function isLoopbackHost(hostname: string): boolean {
+  const lowered = hostname.toLowerCase()
+  return lowered === 'localhost' || lowered === '::1' || lowered === '[::1]' || lowered.startsWith('127.')
+}
+
+/** Whether the URL talks cleartext HTTP to a host other than loopback (never the API key's friend). */
+function isCleartextRemote(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)
+  } catch {
+    return false
+  }
 }
 
 /** Both `/servers` verbs must be advertised by the attached bridge. */
@@ -88,26 +129,33 @@ function sourceLabel(source: unknown): string {
 
 /** Validate one returned server and build its picker label/detail. */
 function toServerRow(raw: DiscoveredServer): ServerRow | undefined {
-  const url = typeof raw.url === 'string' ? raw.url.trim() : ''
+  const rawUrl = typeof raw.url === 'string' ? raw.url.trim() : ''
+  const url = canonicalUrl(rawUrl)
   if (url.length === 0) return undefined
-  const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+  // Names come from the LAN (or a preferences file a stranger could have edited): controls
+  // and bidi overrides are stripped before anything reaches the picker.
+  const name = sanitizeDisplay(typeof raw.name === 'string' ? raw.name : '')
   const reachable = raw.reachable === true
   const current = raw.current === true
   const source = sourceLabel(raw.source)
-  const label = `${current ? '● ' : ''}${name.length > 0 ? name : url}`
-  let detail: string
+  // The URL is the row's identity and therefore its label: a responder cannot spoof the
+  // active server by calling itself `localhost` or prefixing a marker into its name.
+  const label = url
+  const parts: string[] = []
+  if (current) parts.push('current')
+  if (name.length > 0) parts.push(name)
   if (reachable) {
     const modelId = typeof raw.modelId === 'string' && raw.modelId.length > 0 ? raw.modelId : 'flare'
-    const parts = [`${url} · ${modelId}`]
+    parts.push(modelId)
     const context = formatContext(typeof raw.maxModelLen === 'number' ? raw.maxModelLen : Number(raw.maxModelLen))
     if (context.length > 0) parts.push(context)
     if (raw.supportsVision === true) parts.push('vision')
-    if (source.length > 0) parts.push(source)
-    detail = parts.join(' · ')
   } else {
-    detail = `${url} · offline (${source.length > 0 ? source : 'unknown'})`
+    parts.push('offline')
   }
-  return { url, name, label, detail, current, reachable }
+  if (source.length > 0 && !(current && source === 'current')) parts.push(source)
+  if (isCleartextRemote(url)) parts.push('⚠ cleartext http')
+  return { url, name, label, detail: parts.join(' · '), current, reachable }
 }
 
 /** The validated rows plus the rescan row, as the picker consumes them. */
@@ -121,6 +169,7 @@ function pickerRows(servers: ServerRow[]): ApprovalChoice[] {
 /** Insert or update one saved endpoint, deduplicated by URL and keeping the file's order. */
 function upsertSavedServer(existing: readonly SavedServer[], entry: SavedServer): SavedServer[] {
   const key = matchKey(entry.url)
+  const storedUrl = key.length > 0 ? key : entry.url
   const next: SavedServer[] = []
   let replaced = false
   for (const server of existing) {
@@ -131,9 +180,9 @@ function upsertSavedServer(existing: readonly SavedServer[], entry: SavedServer)
     if (replaced) continue
     replaced = true
     const name = entry.name ?? server.name
-    next.push(name === undefined ? { url: server.url } : { url: server.url, name })
+    next.push(name === undefined ? { url: storedUrl } : { url: storedUrl, name })
   }
-  if (!replaced) next.push(entry)
+  if (!replaced) next.push(entry.name === undefined ? { url: storedUrl } : { url: storedUrl, name: entry.name })
   return next
 }
 
@@ -144,10 +193,13 @@ function upsertSavedServer(existing: readonly SavedServer[], entry: SavedServer)
  */
 function persistSelection(url: string, name: string | undefined, modelId: string): SavePreferencesResult {
   const saved = savedServers()
-  const entry: SavedServer = name !== undefined && name.length > 0 ? { url, name } : { url }
+  const canonical = canonicalUrl(url)
+  const stored = canonical.length > 0 ? canonical : url
+  const cleanName = name === undefined ? undefined : sanitizeDisplay(name)
+  const entry: SavedServer = cleanName !== undefined && cleanName.length > 0 ? { url: stored, name: cleanName } : { url: stored }
   const lastServer: LastServerSelection = {
-    url,
-    ...(name !== undefined && name.length > 0 ? { name } : {}),
+    url: stored,
+    ...(cleanName !== undefined && cleanName.length > 0 ? { name: cleanName } : {}),
     ...(modelId.length > 0 ? { model: modelId } : {}),
   }
   try {
@@ -164,7 +216,13 @@ function persistSelection(url: string, name: string | undefined, modelId: string
  */
 export async function switchFlareEndpoint(controller: ProfileController, url: string, name?: string): Promise<boolean> {
   const host = controller.profileHost
-  const cleanName = typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
+  // Switching endpoints mid-turn would strand an in-flight request on a server that is
+  // being closed: refuse cleanly and let the turn finish first.
+  if (host.state.inFlight || host.state.status === 'running') {
+    host.addNotice('Cannot switch Flare server while a turn is running', 'warn')
+    return false
+  }
+  const cleanName = typeof name === 'string' && sanitizeDisplay(name).length > 0 ? sanitizeDisplay(name) : undefined
   try {
     const result = await host.request('flare/set-endpoint', { url }) as { url?: unknown; modelId?: unknown }
     const activeUrl = typeof result?.url === 'string' && result.url.length > 0 ? result.url : url
@@ -196,7 +254,9 @@ function removeSavedServer(controller: ProfileController, rawUrl: string): void 
   }
   const result = updatePreferences({ servers: remaining })
   const label = existing.find(server => matchKey(server.url) === target)
-  const shown = label === undefined ? rawUrl : (label.name ?? label.url)
+  const shown = label === undefined
+    ? rawUrl
+    : (label.name !== undefined && sanitizeDisplay(label.name).length > 0 ? sanitizeDisplay(label.name) : canonicalUrl(label.url))
   if (result.ok !== true) {
     host.addNotice(`preferences not saved: ${result.error ?? 'unknown error'}`, 'warn')
     return
@@ -238,7 +298,7 @@ async function discoverAndOpen(controller: ProfileController): Promise<void> {
     const row = toServerRow(raw)
     if (row !== undefined) servers.push(row)
   }
-  const currentUrl = typeof result?.currentUrl === 'string' ? result.currentUrl : ''
+  const currentUrl = canonicalUrl(typeof result?.currentUrl === 'string' ? result.currentUrl : '')
   const byUrl = new Map(servers.map(server => [server.url, server]))
   const spec: ProfilePickerSpec = {
     title: 'Flare servers',
@@ -252,7 +312,7 @@ async function discoverAndOpen(controller: ProfileController): Promise<void> {
       }
       const server = byUrl.get(value)
       if (server?.current === true && server.reachable) {
-        controller.flash?.(`Already connected to ${server.label.replace(/^● /, '')}`, 3)
+        controller.flash?.(`Already connected to ${server.name.length > 0 ? server.name : server.label}`, 3)
         return
       }
       const name = server !== undefined && server.name.length > 0 ? server.name : undefined

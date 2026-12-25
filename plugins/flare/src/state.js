@@ -112,6 +112,16 @@ export function isContinuationPinned(continuationId) {
 }
 
 /**
+ * Whether any fork or worker still names a continuation id. A live pin means a turn or
+ * worker is mid-flight against the current server, so switching endpoints now would
+ * strand its `parent_continuation_id` on the old server (H2/race guard for `/servers`).
+ * @returns {boolean} true when at least one continuation pin is held.
+ */
+export function hasActiveContinuationPins() {
+  return continuationPins.size > 0;
+}
+
+/**
  * Retire a superseded continuation record: delete it now, or as soon as the last
  * pin on it releases. Nothing is deleted while a fork still names the id.
  */

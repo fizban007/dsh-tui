@@ -15,13 +15,24 @@ import {
 } from './src/catalog.js';
 import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
 
-function lastAssistantContinuation(session) {
+/**
+ * The continuation the newest assistant message ended on, for forking the compaction
+ * run from the trunk. A response minted by a different endpoint than the active one
+ * (`/servers` switched since) is not a usable parent: its id only exists on the old
+ * server. Older replay states predate the `baseURL` field and are trusted as before.
+ */
+function lastAssistantContinuation(session, currentBaseURL) {
   const messages = session.deriveMessages();
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message.role !== 'assistant') continue;
     const response = message.source?.replayState?.response;
     if (response !== null && typeof response === 'object' && typeof response.continuationId === 'string') {
+      if (typeof response.baseURL === 'string'
+        && typeof currentBaseURL === 'string' && currentBaseURL.length > 0
+        && response.baseURL !== currentBaseURL) {
+        return undefined;
+      }
       return response.continuationId;
     }
     return undefined;
@@ -125,7 +136,7 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     const flare = this.ctx.get('flare');
     if (flare === undefined) return super.summarize(input, agent, signal);
     const session = agent.session;
-    const parentContinuationId = lastAssistantContinuation(session);
+    const parentContinuationId = lastAssistantContinuation(session, flare.client?.baseURL);
     if (parentContinuationId === undefined) return super.summarize(input, agent, signal);
     let capabilities;
     try {
