@@ -118,7 +118,7 @@ Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (
 - `↑↓` history (navigates lines first in multi-line drafts) · `Ctrl+R` searchable prompt history
 - `@` ranked workspace file mentions · `!` local shell passthrough
 - `Ctrl+A`/`Home`, `Ctrl+E`/`End`, `Ctrl+K` line editing · `Ctrl+G` edit in `$EDITOR`
-- `Ctrl+O` expand/collapse tools & worker thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search
+- `Ctrl+O` expand/collapse tools & worker traces · `Ctrl+T` expand/collapse thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search
 - `Esc` cancel (`/btw` first, then active turn) · `Esc Esc` on empty idle prompt opens rewind picker
 - `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty
 
