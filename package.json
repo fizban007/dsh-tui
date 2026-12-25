@@ -1,6 +1,6 @@
 {
   "name": "dsh-tui",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "type": "module",
   "description": "A small, freehand-shaped terminal UI for the DeepSeek Harness (dsh)",
   "repository": {
