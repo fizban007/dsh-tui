@@ -63,6 +63,7 @@ function appendWorkerActivity(
   tool?: string,
   args?: string,
   toolId?: number,
+  startedAt?: number,
 ): { roll: WorkerActivity[]; appended: boolean } {
   const roll = previous === undefined ? [] : [...previous]
   let appended = false
@@ -75,6 +76,7 @@ function appendWorkerActivity(
         ...(tool === undefined ? {} : { tool }),
         ...(args === undefined ? {} : { args }),
         ...(toolId === undefined ? {} : { toolId }),
+        ...(startedAt === undefined ? {} : { startedAt }),
       })
       appended = true
     }
@@ -158,6 +160,12 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   let stepArgs: string | undefined
   /** The worker's own id for a tool call, so its `tool-done` event can update its row. */
   let stepToolId: number | undefined
+  /** When the call this event opens began, so a pending row can count elapsed time (v0.5.4). */
+  let stepStartedAt: number | undefined
+  // The wall-clock start the worker stamped on its `start`/`tool` events: the run's start
+  // and the current call's start, so a running lane animates its elapsed time while it
+  // waits on a tool call instead of sitting frozen until the `tool-done` duration lands.
+  const eventStartedAt = nonNegativeInt(p.startedAt)
   if (phase === 'tool') {
     const tool = typeof p.tool === 'string' && p.tool.length > 0 ? p.tool : 'tool'
     const summary = typeof p.summary === 'string' ? p.summary.replace(/\s+/g, ' ').trim() : ''
@@ -165,6 +173,7 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     stepTool = tool
     stepArgs = summary
     stepToolId = nonNegativeInt(p.toolId)
+    stepStartedAt = eventStartedAt
   } else if (phase === 'nudge') {
     const message = typeof p.message === 'string' ? p.message.replace(/\s+/g, ' ').trim() : ''
     // A nudge is only a step when it carries real text: a missing message — or an
@@ -228,7 +237,7 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     while (steps.length > 12) steps.shift()
   }
   const output = outputLines(previous?.output ?? [])
-  const appendedRoll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs, stepToolId)
+  const appendedRoll = appendWorkerActivity(previous?.roll, clipped, stepTool, stepArgs, stepToolId, stepStartedAt)
   // A `tool-done` event closes the row its `tool` event opened: the same row gains the
   // call's duration, shell exit status and failure flag, and no second row is pushed.
   const doneToolId = toolDone ? nonNegativeInt(p.toolId) : undefined
@@ -268,8 +277,17 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   const keptTail = typeof previous?.reasoningTail === 'string' ? previous.reasoningTail : ''
   const nextThinking = thinkingActive || keptThinking
   const nextTail = reasoningTail.length > 0 ? reasoningTail : keptTail
+  // Wall-clock starts for the live elapsed counter: the run's start sticks for the run,
+  // and the current call's start rides the `tool` event until that call is done (or a new
+  // round opens), so a lane draws a ticking `12s` while a call runs.
+  const nextStartedAt = previous?.startedAt ?? eventStartedAt
+  const nextToolStartedAt = phase === 'tool'
+    ? eventStartedAt ?? previous?.toolStartedAt
+    : (toolDone || phase === 'round' || phase === 'start' ? undefined : previous?.toolStartedAt)
   const next: WorkerProgress = {
     kind, phase, round, steps,
+    ...(nextStartedAt === undefined ? {} : { startedAt: nextStartedAt }),
+    ...(nextToolStartedAt === undefined ? {} : { toolStartedAt: nextToolStartedAt }),
     ...(typeof p.tool === 'string' && p.tool.length > 0 ? { tool: p.tool } : {}),
     ...(typeof p.summary === 'string' && p.summary.length > 0 ? { summary: p.summary } : {}),
     ...(typeof p.message === 'string' && p.message.length > 0 ? { message: p.message } : {}),

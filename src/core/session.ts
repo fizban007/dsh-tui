@@ -140,6 +140,8 @@ export interface WorkerActivity {
   exitCode?: number
   /** Whether the finished call reported an error (`isError` on the tool result). */
   isError?: boolean
+  /** Wall-clock start of the call (`phase: 'tool'`), so a pending row can show elapsed time. */
+  startedAt?: number
 }
 
 /** Live progress reported by a running flare scout/audit/modify worker. */
@@ -187,6 +189,13 @@ export interface WorkerProgress {
    * worker's first progress event and kept for the run.
    */
   overlayfs?: boolean
+  /** Wall-clock start of the worker run (`phase: 'start'`), kept for the run. */
+  startedAt?: number
+  /**
+   * Wall-clock start of the tool call now executing (`phase: 'tool'`), so a running lane
+   * shows live elapsed time while the call is in flight without waiting for its end.
+   */
+  toolStartedAt?: number
 }
 
 export interface TrunkDraft {

@@ -24,6 +24,21 @@ function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
 }
 
+/**
+ * Whether a DST `subagent` lane of this session is still running: a `subagent` tool call
+ * with no matching `tool-result` yet.
+ *
+ * A running lane animates its spinner from the wall clock, so the TUI keeps its 50 ms tick
+ * alive while one is in flight — a subagent waiting on a long tool call still moves on
+ * screen (v0.5.4).
+ */
+function hasRunningSubagentLane(state: SessionState): boolean {
+  const answered = new Set<string>()
+  for (const item of state.items) if (item.kind === 'tool-result') answered.add(item.callId)
+  return state.items.some(item =>
+    item.kind === 'tool-call' && item.name === 'subagent' && !answered.has(item.callId))
+}
+
 export const dstProfile: ProfileExtension = {
   id: 'dst',
   commands: [
@@ -99,7 +114,7 @@ export const dstProfile: ProfileExtension = {
     const cancelled = await cancelDstBtw(controller.profileHost)
     return cancelled ? { flash: 'btw cancelled' } : {}
   },
-  isActivityAnimating: state => runningBtw(state) !== undefined,
+  isActivityAnimating: state => runningBtw(state) !== undefined || hasRunningSubagentLane(state),
   handleCommand(name, _raw, args, controller) {
     if (name === '/btw') {
       void askDstBtw(controller.profileHost, args)

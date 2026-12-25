@@ -36,8 +36,38 @@ const RUNNING_TAIL_CALLS = 5
  * with `…` always keeps visible breathing room before `running · r2` / `4.2s`.
  */
 const HEADER_METADATA_GAP = 2
-/** Deterministic spinner frame: a repaint must not flicker. */
+/**
+ * The spinner's first braille frame: the fallback for a render with no wall clock (`ctx.now`),
+ * so a clock-less render stays deterministic and a repaint cannot flicker.
+ */
 const SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+/**
+ * The braille spinner frame for a wall-clock reading, at the footer's own 100 ms cadence
+ * (v0.5.4). A running subagent lane animates from `ctx.now` on every tick, so a child waiting
+ * on a long tool call keeps its spinner turning instead of freezing on the first frame.
+ */
+function spinnerFrame(now: number | undefined): string {
+  if (now === undefined || !Number.isFinite(now)) return SPINNER
+  const count = FOOTER_SPINNER.length
+  const index = ((Math.floor(now / 100) % count) + count) % count
+  return FOOTER_SPINNER[index] ?? SPINNER
+}
+/**
+ * Milliseconds between a run's start and the render clock, or `undefined` when either is
+ * unknown. A start of `0` is the "not stamped" placeholder, never a real epoch reading.
+ */
+function elapsedMillis(now: number | undefined, start: number | undefined): number | undefined {
+  if (now === undefined || start === undefined) return undefined
+  if (!Number.isFinite(now) || !Number.isFinite(start) || start <= 0) return undefined
+  const delta = now - start
+  return delta >= 0 ? delta : undefined
+}
+/** `155ms` under a second, `1.2s` / `22.7s` from there on — the crisp duration format. */
+function formatCallDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
 /** Per-call status glyphs: a call that finished cleanly, one that failed. */
 const CALL_OK = '✓'
 const CALL_FAIL = '✗'
@@ -359,12 +389,21 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
   const newest = active?.steps[active.steps.length - 1]
   const { agent, mission } = subagentArgs(call)
   const role = dstRoleTitle(agent)
+  // The braille frame for this render's clock reading: the header spinner and the in-flight
+  // child call's spinner turn together on the tick while a child waits on a tool call
+  // (v0.5.4), instead of freezing on the first frame.
+  const frame = spinnerFrame(ctx.now)
   if (running) {
     const meta: Span[] = [{
       text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
       color: 'accent',
     }]
-    push(dstHeaderSpans(SPINNER, 'accent', role, mission, meta, 'accent', width))
+    // Live elapsed time since the child started (its own `startedAt`, falling back to when
+    // the lane was dispatched), counting up on every tick while the call is in flight.
+    const runStart = active?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
+    const elapsed = elapsedMillis(ctx.now, runStart)
+    if (elapsed !== undefined) meta.push({ text: `  ${formatCallDuration(elapsed)}`, dim: true })
+    push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width))
     // Clicking a running lane folds the child rows away entirely (override === false);
     // otherwise the newest five calls roll by default and ctrl+o or a click shows them all.
     if (override === false) return out
@@ -377,7 +416,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
       // The child's newest step is the one it is on now (spinner); every earlier one has
       // already been left behind (green tick). A narration step has no tool glyph at all.
       const inFlight = index === shown.length - 1 && steps[steps.length - 1] === step
-      push(childStepSpans(step, inFlight ? SPINNER : CALL_OK, inFlight ? 'accent' : 'ok', width), railWidth)
+      push(childStepSpans(step, inFlight ? frame : CALL_OK, inFlight ? 'accent' : 'ok', width), railWidth)
     }
     return out
   }

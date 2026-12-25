@@ -2303,7 +2303,12 @@ export function App({
   // never take it back — and `liveLines` + `streaming` are the rows that are still moving
   // (a running tool call, a worker lane, a `/btw` card that has not settled, the reply
   // text still being streamed), which belong in the live region.
-  const transcript = buildLogLinesSplit(state, contentWidth, expanded, palette, folds, renderCache.current, profile)
+  // The wall clock reaches the transcript so a running worker or subagent lane animates its
+  // spinner and elapsed time while it waits on a tool call; only the mutable tail is
+  // re-rendered on a clock tick when such a lane is animating, and settled turns stay
+  // memoized (`src/ui/lines.ts`).
+  const clockNow = Date.now()
+  const transcript = buildLogLinesSplit(state, contentWidth, expanded, palette, folds, renderCache.current, profile, clockNow)
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
   const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
@@ -2318,7 +2323,7 @@ export function App({
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
-  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now(), profile) : []
+  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, clockNow, profile) : []
   // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
   // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
   const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)

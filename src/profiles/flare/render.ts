@@ -212,11 +212,44 @@ const HEADER_METADATA_GAP = 2
  * before the duration (` (exit 0)  155ms` / `  12ms`) so the suffix is scannable.
  */
 const CALL_DURATION_GAP = 2
-/** Deterministic spinner frame: a repaint must not flicker. */
+/**
+ * The spinner's first braille frame: the fallback for a render with no wall clock (`ctx.now`),
+ * so a clock-less render stays deterministic and a repaint cannot flicker.
+ */
 const WORKER_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+/**
+ * The braille spinner frame for a wall-clock reading, at the footer's own 100 ms cadence
+ * (v0.5.4).
+ *
+ * A running lane animates from `ctx.now` on every 50 ms tick: while a worker waits on a
+ * long tool call — no progress event arrives for tens of seconds — the header spinner, the
+ * pending call's spinner and the thinking preview keep turning instead of freezing on the
+ * first frame.
+ */
+function spinnerFrame(now: number | undefined): string {
+  if (now === undefined || !Number.isFinite(now)) return WORKER_SPINNER
+  const count = FOOTER_SPINNER.length
+  const index = ((Math.floor(now / 100) % count) + count) % count
+  return FOOTER_SPINNER[index] ?? WORKER_SPINNER
+}
+/**
+ * Milliseconds between a call's (or the run's) start and the render clock, or `undefined`
+ * when either is unknown. A start of `0` is the "not stamped" placeholder, never a real
+ * epoch reading that would print a half-century elapsed time.
+ */
+function elapsedMillis(now: number | undefined, start: number | undefined): number | undefined {
+  if (now === undefined || start === undefined) return undefined
+  if (!Number.isFinite(now) || !Number.isFinite(start) || start <= 0) return undefined
+  const delta = now - start
+  return delta >= 0 ? delta : undefined
+}
 /** Per-call status glyphs: a call that finished cleanly, one that failed, one still running. */
 const CALL_OK = '✓'
 const CALL_FAIL = '✗'
+/** Widest the live shell-output hint may grow on the active Run row, in cells. */
+const LIVE_OUTPUT_HINT_MAX = 24
+/** Narrowest terminal that still shows the live shell-output hint beside a call's arguments. */
+const LIVE_OUTPUT_MIN_WIDTH = 60
 /**
  * Reasoning rows an expanded running lane's thinking block always reserves under its
  * `Thinking…` header: the newest wrapped lines of the worker's trailing reasoning window,
@@ -345,6 +378,20 @@ function lastThoughtLine(tail: string | undefined): string {
 }
 
 /**
+ * The newest non-empty line of a running shell call's live output ring, collapsed to one
+ * line — what the active `Run` row shows inline while the command executes (v0.5.4). Empty
+ * when the ring holds nothing printable.
+ */
+function lastOutputLine(output: readonly string[] | undefined): string {
+  if (!Array.isArray(output)) return ''
+  for (let index = output.length - 1; index >= 0; index -= 1) {
+    const line = String(output[index] ?? '').replace(/\s+/g, ' ').trim()
+    if (line.length > 0) return line
+  }
+  return ''
+}
+
+/**
  * The worker's mission on one line: the profile's own argument summary (the `question`
  * of a scout/audit, the `task` of a modify) when the arguments are JSON, otherwise the
  * raw arguments as given. Clipped to a single row by {@link fitText} at paint time.
@@ -388,17 +435,21 @@ interface WorkerCallFact {
   isError?: boolean
   /** No completion fact has been reported: the call is still running. */
   pending: boolean
+  /** Wall-clock start of a call still in flight, so its row can count elapsed time. */
+  startedAt?: number
 }
 
-function workerCallFactsFromActivity(row: WorkerActivity): WorkerCallFact {
+function workerCallFactsFromActivity(row: WorkerActivity, fallbackStart?: number): WorkerCallFact {
   const tool = row.tool ?? ''
   const pending = row.durationMs === undefined && row.exitCode === undefined && row.isError === undefined
+  const startedAt = row.startedAt ?? fallbackStart
   return {
     tool,
     args: workerCallArgs(tool, row.args ?? ''),
     ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
     ...(row.exitCode === undefined ? {} : { exitCode: row.exitCode }),
     ...(row.isError === true ? { isError: true } : {}),
+    ...(pending && startedAt !== undefined ? { startedAt } : {}),
     pending,
   }
 }
@@ -426,6 +477,16 @@ function isRedundantFinish(call: WorkerCallFact): boolean {
   return call.exitCode === undefined || call.exitCode === 0
 }
 
+/** What a call row needs beyond its own facts to animate a call still in flight. */
+interface WorkerCallRowOptions {
+  /** The braille spinner frame for a pending call (the first frame when no clock is given). */
+  frame?: string
+  /** The render clock (`ctx.now`), for a pending call's live elapsed counter. */
+  now?: number
+  /** Newest non-empty line of the running shell call's live output, shown inline. */
+  hint?: string
+}
+
 /**
  * One tool-call row inside the worker rail:
  * `   │ ✓ Run pnpm test (exit 0)  155ms` — status glyph, bold Title-Case verb, accent
@@ -433,12 +494,17 @@ function isRedundantFinish(call: WorkerCallFact): boolean {
  * are reserved before the arguments are truncated, so a long Run command is shortened with
  * `…` while its exit status and duration always survive. Clamped to the terminal width, so
  * it is always one screen row.
+ *
+ * A call still in flight (v0.5.4) takes the animated spinner frame from `ctx.now` and shows
+ * a live elapsed counter where its duration will land; the active `Run` row can also carry
+ * the newest live shell output line inline (`· 3 tests failed`) — always on the same row, so
+ * the lane's height never changes while output streams.
  */
-function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
+function workerCallRowSpans(call: WorkerCallFact, width: number, options: WorkerCallRowOptions = {}): Span[] {
   const railWidth = cellWidth(WORKER_RAIL)
   const failed = call.isError === true || (call.exitCode !== undefined && call.exitCode !== 0)
   const pending = call.pending && !failed
-  const glyph = pending ? WORKER_SPINNER : failed ? CALL_FAIL : CALL_OK
+  const glyph = pending ? (options.frame ?? WORKER_SPINNER) : failed ? CALL_FAIL : CALL_OK
   const glyphColor = pending ? 'accent' : failed ? 'err' : 'ok'
   const verb = workerToolVerb(call.tool)
   const notes: Span[] = []
@@ -448,13 +514,27 @@ function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
   if (call.durationMs !== undefined) {
     const duration = formatCallDuration(call.durationMs)
     if (duration.length > 0) notes.push({ text: `${' '.repeat(CALL_DURATION_GAP)}${duration}`, dim: true })
+  } else if (pending) {
+    // A call with no completion fact yet counts up from its own start on every tick: the
+    // elapsed time takes the place the final duration will occupy.
+    const elapsed = elapsedMillis(options.now, call.startedAt)
+    if (elapsed !== undefined) {
+      notes.push({ text: `${' '.repeat(CALL_DURATION_GAP)}${formatCallDuration(elapsed)}`, dim: true })
+    }
   }
-  // The whole trailing suffix — `(exit N)` and the duration — is reserved before the
-  // arguments are truncated: a long `Run` command is shortened with `…` and the outcome
-  // facts always survive at the right edge (v0.5.4 polish).
-  const noteWidth = cellWidth(plain(notes))
+  // The newest live shell output line, inline on the active row only: reserved with the
+  // notes so the arguments give way first, and shown only where the terminal still has
+  // room for the verb and some arguments beside it.
+  const hintText = pending && width >= LIVE_OUTPUT_MIN_WIDTH && typeof options.hint === 'string' && options.hint.length > 0
+    ? fitText(options.hint, LIVE_OUTPUT_HINT_MAX)
+    : ''
+  const hint: Span[] = hintText.length === 0 ? [] : [{ text: ` · ${hintText}`, dim: true }]
+  // The whole trailing suffix — `(exit N)`, the duration (or live elapsed) and the output
+  // hint — is reserved before the arguments are truncated: a long `Run` command is shortened
+  // with `…` and the outcome facts always survive at the right edge (v0.5.4 polish).
+  const noteWidth = cellWidth(plain(notes)) + cellWidth(plain(hint))
   const glyphWidth = cellWidth(`${glyph} `)
-  const argsRoom = width - railWidth - glyphWidth - cellWidth(verb) - noteWidth - 1
+  const argsRoom = width - railWidth - glyphWidth - cellWidth(verb) - noteWidth - (hint.length > 0 ? 1 : 0) - 1
   const args = call.args.length === 0 || argsRoom < 2 ? '' : fitText(call.args, argsRoom)
   return clampRow([
     { text: WORKER_RAIL, color: 'rule' },
@@ -462,6 +542,7 @@ function workerCallRowSpans(call: WorkerCallFact, width: number): Span[] {
     { text: verb, bold: true },
     ...(args.length === 0 ? [] : [{ text: ` ${args}`, color: 'accent' }]),
     ...notes,
+    ...hint,
   ], width)
 }
 
@@ -724,6 +805,10 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
    * still reserves the same rows. `/thinking off` reserves nothing, and a finished lane
    * never reaches this function: its own summary replaces the live lane.
    */
+  // The braille frame for this render's clock reading: the header spinner, a pending call's
+  // spinner and the thinking preview all turn together on the 50 ms tick while a worker
+  // waits on a tool call, instead of freezing on the first frame (v0.5.4).
+  const frame = spinnerFrame(ctx.now)
   const pushThinking = (): void => {
     if (ctx.thinking === 'off') return
     const live = progress?.thinking === true
@@ -734,7 +819,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const snippet = expanded ? '' : lastThoughtLine(tail)
     pushSafe(clampRow([
       { text: WORKER_RAIL, color: 'rule' },
-      { text: `${WORKER_SPINNER} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
+      { text: `${frame} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
       ...(snippet.length === 0 ? [] : [{ text: ` ${snippet}`, dim: true, italic: true }]),
     ], width), railWidth)
     if (!expanded) return
@@ -766,8 +851,14 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const mission = (record?.task ?? workerTaskText(call.args, call.name)).replace(/\s+/g, ' ').trim()
 
   if (running) {
-    // ` ⠋ Scout find the parsers` — the newest activity lives in the rail rows themselves.
-    push(workerHeaderSpans(WORKER_SPINNER, 'accent', role, mission, [], 'accent', width))
+    // ` ⠋ Scout find the parsers  12.3s` — the spinner turns and the elapsed counter counts
+    // from the clock on every tick while the worker waits, so a long tool call with no
+    // progress events arriving still moves on screen (v0.5.4). The run's start is the
+    // worker's own `start` stamp, falling back to when the lane was dispatched.
+    const runStart = progress?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
+    const runElapsed = elapsedMillis(ctx.now, runStart)
+    const runSuffix: Span[] = runElapsed === undefined ? [] : [{ text: formatCallDuration(runElapsed), dim: true }]
+    push(workerHeaderSpans(frame, 'accent', role, mission, runSuffix, 'accent', width))
     const recorded = workerActivityRows(progress)
     // A `finish` that succeeded is already said by the header's green `✓`: its row is
     // omitted from the rail and from the elision count (v0.5.4 polish).
@@ -779,7 +870,18 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const shown = open ? calls : calls.slice(-RUNNING_TAIL_CALLS)
     const earlier = Math.max(0, total - shown.length)
     if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width), railWidth)
-    for (const row of shown) push(workerCallRowSpans(workerCallFactsFromActivity(row), width), railWidth)
+    // The newest non-empty line of a chatty shell call rides the active `Run` row inline
+    // (never a new row, so the lane's height is unchanged while output streams).
+    const liveOutput = lastOutputLine(progress?.output)
+    for (let index = 0; index < shown.length; index += 1) {
+      const row = shown[index]!
+      const newest = index === shown.length - 1
+      // The current call's start rides the progress entry (`toolStartedAt`) even when the
+      // rolled row itself carries no stamp, so its elapsed counter still ticks.
+      const facts = workerCallFactsFromActivity(row, newest ? progress?.toolStartedAt : undefined)
+      const hint = newest && facts.pending && (row.tool === 'shell' || row.tool === 'bash') ? liveOutput : undefined
+      push(workerCallRowSpans(facts, width, { frame, ...(ctx.now === undefined ? {} : { now: ctx.now }), ...(hint === undefined ? {} : { hint }) }), railWidth)
+    }
     // The live thinking preview follows the call tail, outside any elision: it is not a call.
     pushThinking()
     return out

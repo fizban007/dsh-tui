@@ -366,6 +366,21 @@ function flareFooterBadges(state: SessionState, width: number): Span[] {
   return [{ text: ` · perm ${preset}`, color }]
 }
 
+/**
+ * Whether any Flare worker lane of this session is still running: a `scout`/`audit`/
+ * `modify` tool call with no matching `tool-result` yet.
+ *
+ * A running lane animates its spinner and elapsed time from the wall clock, so the TUI
+ * keeps its 50 ms tick alive while one is in flight — a worker waiting on a long tool
+ * call with no progress events arriving still moves on screen (v0.5.4).
+ */
+function hasRunningWorkerLane(state: SessionState): boolean {
+  const answered = new Set<string>()
+  for (const item of state.items) if (item.kind === 'tool-result') answered.add(item.callId)
+  return state.items.some(item =>
+    item.kind === 'tool-call' && FLARE_WORKER_TOOLS.has(item.name) && !answered.has(item.callId))
+}
+
 export const flareProfile: ProfileExtension = {
   id: 'flare',
   commands: [
@@ -497,7 +512,7 @@ export const flareProfile: ProfileExtension = {
     const cancelled = await cancelBtw(controller.profileHost)
     return cancelled ? { flash: 'btw cancelled' } : {}
   },
-  isActivityAnimating: state => runningBtw(state) !== undefined,
+  isActivityAnimating: state => runningBtw(state) !== undefined || hasRunningWorkerLane(state),
   onNotification(method, params, host) {
     if (method === 'dsh-tui/worker-progress') {
       applyWorkerProgress(host, params)

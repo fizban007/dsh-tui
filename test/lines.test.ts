@@ -836,7 +836,7 @@ describe('flare worker live progress', () => {
     expect(full[12]).toBe('   │ ⠋ Run entry 11')
   })
 
-  it('renders no worker prose and no shell output: a lane rolls tool calls only', () => {
+  it('renders no worker prose rows: shell output rides the active Run row inline', () => {
     const items: Item[] = [{ id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where x"}', startedAt: 0 }]
     const failure = 'src/a.test.ts:12:1  expected 1 to be 2'
     const state = stateWith(items, {
@@ -849,7 +849,13 @@ describe('flare worker live progress', () => {
     })
     const rollingLines = buildLogLines(state, 110, false, p)
     const rolling = textOf(rollingLines)
-    expect(rolling).toEqual([' ⠋ Scout Where x', '   │ ⠋ Run pnpm test', '   │ ⠋ Thinking…'])
+    // The newest live shell output line rides the active Run row itself — never a row of its
+    // own — clipped to the hint's own budget (v0.5.4).
+    expect(rolling).toEqual([
+      ' ⠋ Scout Where x',
+      '   │ ⠋ Run pnpm test · src/a.test.ts:12:1 expe…',
+      '   │ ⠋ Thinking…',
+    ])
     const joined = rolling.join('\n')
     // no prose row of any kind, and the shell output never takes a row of its own
     expect(joined).not.toContain('~')
@@ -932,12 +938,13 @@ describe('flare worker lanes', () => {
         m1: { kind: 'modify', phase: 'tool', round: 2, tool: 'edit', summary: 'src/c.ts', steps: ['round 2', 'edit src/c.ts'] },
       },
     })
-    // Each lane is its header plus one thin rail of its own newest calls: shell output never
-    // takes a row, and no round counter appears in a header or as a row.
+    // Each lane is its header plus one thin rail of its own newest calls: the newest live
+    // shell output line rides the active Run row inline (never a row of its own), and no
+    // round counter appears in a header or as a row.
     const rolling = textOf(buildLogLines(state, 110, false, p))
     expect(rolling).toEqual([
       ' ⠋ Scout Locate x',
-      '   │ ⠋ Run rg x',
+      '   │ ⠋ Run rg x · src/b.ts:2:x',
       '   │ ⠋ Thinking…',
       ' ⠋ Modify Fix y',
       '   │ ⠋ Edit src/c.ts',

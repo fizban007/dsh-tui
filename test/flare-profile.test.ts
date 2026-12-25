@@ -88,10 +88,12 @@ function logCtx(
   expanded = false,
   profileState?: unknown,
   thinking: LogContext['thinking'] = 'titles',
+  now?: number,
 ): LogContext {
   return {
     width, thinking, expanded, palette: PALETTE, profile: flareProfile,
     ...(profileState === undefined ? {} : { profileState }),
+    ...(now === undefined ? {} : { now }),
   }
 }
 
@@ -101,8 +103,9 @@ function renderLane(
   expanded = false,
   profileState?: unknown,
   thinking: LogContext['thinking'] = 'titles',
+  now?: number,
 ): RenderedLine[] {
-  return workerLaneLines(entry, logCtx(width, expanded, profileState, thinking), {})
+  return workerLaneLines(entry, logCtx(width, expanded, profileState, thinking, now), {})
 }
 
 // ---- record parsing ------------------------------------------------------------------------------------------------ //
@@ -1982,3 +1985,159 @@ describe('worker lane polish (v0.5.4)', () => {
   })
 })
 
+
+// ---- worker lane clock plumbing (v0.5.4) --------------------------------------------------------------------------- //
+
+describe('worker lane clock plumbing (v0.5.4)', () => {
+  it('stamps the worker run and the running tool call so a lane can count elapsed time', () => {
+    const { host, snapshot } = fakeHost(stateWith())
+    applyWorkerProgress(host as never, { callId: 'w1', kind: 'scout', phase: 'start', round: 0, startedAt: 1_000 })
+    expect(snapshot().workerProgress?.['w1']?.startedAt).toBe(1_000)
+    expect(snapshot().workerProgress?.['w1']?.toolStartedAt).toBeUndefined()
+
+    applyWorkerProgress(host as never, {
+      callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'shell', summary: 'pnpm test', toolId: 1, startedAt: 2_000,
+    })
+    const running = snapshot().workerProgress?.['w1']
+    // The run's start sticks; the call carries its own start so the lane ticks from here.
+    expect(running?.startedAt).toBe(1_000)
+    expect(running?.toolStartedAt).toBe(2_000)
+    expect(running?.roll?.[0]).toMatchObject({ tool: 'shell', args: 'pnpm test', startedAt: 2_000 })
+
+    // Output chunks of the running call keep its start (the call is still in flight).
+    applyWorkerProgress(host as never, { callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell', text: 'running tests…' })
+    expect(snapshot().workerProgress?.['w1']?.toolStartedAt).toBe(2_000)
+
+    // Once the call is done the live counter stops and the row carries its outcome.
+    applyWorkerProgress(host as never, {
+      callId: 'w1', kind: 'scout', phase: 'tool-done', round: 1, tool: 'shell', toolId: 1, durationMs: 155, exitCode: 0,
+    })
+    const done = snapshot().workerProgress?.['w1']
+    expect(done?.toolStartedAt).toBeUndefined()
+    expect(done?.startedAt).toBe(1_000)
+    expect(done?.roll?.[0]).toMatchObject({ durationMs: 155, exitCode: 0 })
+  })
+})
+
+// ---- worker lane live clock (v0.5.4) ------------------------------------------------------------------------------- //
+
+describe('worker lane live clock (v0.5.4)', () => {
+  const RAIL = '   │ '
+  /** The braille frame the clock selects, at the footer's 100 ms cadence. */
+  const frameAt = (now: number): string => FOOTER_SPINNER[Math.floor(now / 100) % FOOTER_SPINNER.length]!
+
+  /**
+   * A running lane frozen on a long shell call: the worker reported the run's start and the
+   * call's own start, and then no further progress event arrives while the command executes.
+   */
+  function waitingOnShell(overrides: Partial<WorkerProgress> = {}): ToolEntry {
+    return {
+      call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"find the parsers"}', startedAt: 0 },
+      progress: {
+        kind: 'scout', phase: 'tool', round: 1, steps: [],
+        startedAt: 10_000, toolStartedAt: 12_000,
+        roll: [{ kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test', toolId: 1, startedAt: 12_000 }],
+        ...overrides,
+      },
+    }
+  }
+
+  it('animates the header and pending-call spinners and elapsed time as the clock advances with no progress events', () => {
+    const entry = waitingOnShell()
+    const first = renderLane(entry, 100, false, undefined, 'titles', 13_000)
+    const second = renderLane(entry, 100, false, undefined, 'titles', 13_300)
+    const firstRows = rowTexts(first)
+    const secondRows = rowTexts(second)
+    // The lane's own progress entry never changed — only `ctx.now` moved.
+    expect(firstRows).toHaveLength(3)
+
+    // Header: the spinner glyph follows the clock and the run's elapsed counter ticks.
+    expect(firstRows[0]).toBe(` ${frameAt(13_000)} Scout find the parsers  3.0s`)
+    expect(secondRows[0]).toBe(` ${frameAt(13_300)} Scout find the parsers  3.3s`)
+    expect(firstRows[0]).not.toBe(secondRows[0])
+    expect(first[0]!.spans.find(span => span.text === ` ${frameAt(13_000)} `)?.color).toBe('accent')
+
+    // The pending Run row turns its own spinner and counts from the call's start, in the
+    // slot its final duration will take.
+    expect(firstRows[1]).toBe(`${RAIL}${frameAt(13_000)} Run pnpm test  1.0s`)
+    expect(secondRows[1]).toBe(`${RAIL}${frameAt(13_300)} Run pnpm test  1.3s`)
+    expect(first[1]!.spans.find(span => span.text === `${frameAt(13_000)} `)?.color).toBe('accent')
+
+    // The thinking preview's spinner turns too.
+    expect(firstRows[2]).toBe(`${RAIL}${frameAt(13_000)} Thinking…`)
+    expect(secondRows[2]).toBe(`${RAIL}${frameAt(13_300)} Thinking…`)
+
+    // The clock-less render stays deterministic (the first braille frame, no elapsed text).
+    expect(rowTexts(renderLane(entry, 100, false))[0]).toBe(' ⠋ Scout find the parsers')
+    expect(rowTexts(renderLane(entry, 100, false))[1]).toBe(`${RAIL}⠋ Run pnpm test`)
+  })
+
+  it('keeps the running lane height fixed across ticks and thinking modes', () => {
+    const entry = waitingOnShell({ thinking: true, reasoningTail: 'weighing the parser layout' })
+    for (const mode of ['titles', 'full', 'off'] as const) {
+      const early = renderLane(entry, 100, false, undefined, mode, 13_000)
+      const late = renderLane(entry, 100, false, undefined, mode, 13_400)
+      // Zero vertical jitter: the same rows, animated in place.
+      expect(late).toHaveLength(early.length)
+      const thinkingRows = mode === 'titles' ? 1 : mode === 'full' ? WORKER_THINKING_EXPANDED_ROWS : 0
+      // Header + the one pending call + the fixed thinking block.
+      expect(early).toHaveLength(1 + 1 + thinkingRows)
+      expectRowsFit(early, 100, `early ${mode}`)
+      expectRowsFit(late, 100, `late ${mode}`)
+    }
+    // A worker that flips from thinking to a tool call keeps the very same height.
+    const thinking = waitingOnShell({ thinking: true, reasoningTail: 'planning' })
+    const calling = waitingOnShell({ thinking: false, reasoningTail: 'planning' })
+    expect(renderLane(calling, 100, false, undefined, 'full', 13_000)).toHaveLength(
+      renderLane(thinking, 100, false, undefined, 'full', 13_000).length,
+    )
+  })
+
+  it('shows the newest live shell output line inline on the active Run row without adding rows', () => {
+    const quiet = waitingOnShell()
+    const chatty = waitingOnShell({ output: ['collecting tests…', 'Tests  2 failed'] })
+    const rows = rowTexts(renderLane(chatty, 100, false, undefined, 'titles', 13_000))
+    const quietRows = rowTexts(renderLane(quiet, 100, false, undefined, 'titles', 13_000))
+    // The hint rides the active Run row itself: the lane's row count is unchanged.
+    expect(rows).toHaveLength(quietRows.length)
+    expect(rows[1]).toBe(`${RAIL}${frameAt(13_000)} Run pnpm test  1.0s · Tests 2 failed`)
+    expect(rows[0]).toBe(quietRows[0])
+    expectRowsFit(renderLane(chatty, 100, false, undefined, 'titles', 13_000), 100)
+
+    // A long command gives way to the suffix (elapsed + hint) instead of pushing it off, and
+    // an over-long output line is clipped to the hint's own budget.
+    const longCommand = `rg -n ${'--glob "src/**/*.ts" '.repeat(8)}retry src`
+    const longRun = waitingOnShell({
+      output: ['Tests  2 failed | 198 passed'],
+      roll: [{ kind: 'step', text: `shell ${longCommand}`, tool: 'shell', args: longCommand, toolId: 1, startedAt: 12_000 }],
+    })
+    const longRow = rowTexts(renderLane(longRun, 100, false, undefined, 'titles', 13_000))[1]!
+    expect(longRow).toContain('…')
+    expect(longRow).toMatch(/Run .*… {2}1\.0s · Tests 2 failed \| 198 pa…$/)
+    expect(cellWidth(longRow)).toBeLessThanOrEqual(100)
+    // Below the hint's own minimum width the row is just verb, args and the clock.
+    const narrow = rowTexts(renderLane(chatty, 40, false, undefined, 'titles', 13_000))[1]!
+    expect(narrow).toBe(`${RAIL}${frameAt(13_000)} Run pnpm test  1.0s`)
+    // A finished call's row never carries the live hint.
+    const finished = workerEntry()
+    expect(rowTexts(renderLane(finished, 100, false)).join('\n')).not.toContain(' · ')
+  })
+
+  it('clamps every animated row to the terminal width from 4 to 120 cells', () => {
+    const entry = waitingOnShell({
+      thinking: true,
+      reasoningTail: 'weighing the parser layout and the retry helper '.repeat(4),
+      output: ['Tests  2 failed | 198 passed'],
+      roll: [
+        { kind: 'step', text: 'read src/a.ts', tool: 'read', args: 'src/a.ts', durationMs: 12 },
+        { kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test --reporter=verbose', toolId: 1, startedAt: 12_000 },
+      ],
+    })
+    for (let width = 4; width <= 120; width += 1) {
+      for (const mode of ['titles', 'full', 'off'] as const) {
+        expectRowsFit(renderLane(entry, width, false, undefined, mode, 13_000), width, `w=${width} ${mode} t=13000`)
+        expectRowsFit(renderLane(entry, width, true, undefined, mode, 13_500), width, `w=${width} ${mode} t=13500`)
+      }
+    }
+  })
+})

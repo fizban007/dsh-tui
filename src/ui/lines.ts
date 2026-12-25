@@ -508,6 +508,15 @@ export interface LogRenderCache {
   turnOffsets: TurnOffset[] | undefined
   /** The finalized prefix: items up to the last `turn-end` and the rows they produced. */
   prefix: LogPrefixBlock | undefined
+  /**
+   * The clock (`LogContext.now`) the cached rows were rendered with.
+   *
+   * A running worker or subagent lane animates from the clock while it waits on a tool
+   * call, so a clock-only tick must re-render that lane even when nothing else changed —
+   * but only when a lane is actually animating: with no live lane the identity fast path
+   * still answers on a clock tick, and with one the settled prefix stays reusable.
+   */
+  now: number | undefined
 }
 
 /** A fresh, cold cache for {@link buildLogLines}. */
@@ -530,6 +539,7 @@ export function createLogRenderCache(): LogRenderCache {
     liveItem: undefined,
     turnOffsets: undefined,
     prefix: undefined,
+    now: undefined,
   }
 }
 
@@ -1132,6 +1142,7 @@ export function buildLogLinesSplit(
   folds: FoldOverrides = {},
   cache?: LogRenderCache,
   profile?: ProfileExtension,
+  now?: number,
 ): LogRender {
   const activeProfile = activeProfileOf(state, profile)
   // The real terminal width decides the wrap: a 24-cell floor wrapped rows wider than a
@@ -1143,6 +1154,7 @@ export function buildLogLinesSplit(
     width: w, thinking: state.thinking, expanded, palette, profile: activeProfile,
     ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
     ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}),
+    ...(now === undefined ? {} : { now }),
   }
   const items = state.items
   const liveItem = mutableTailStart(state, activeProfile)
@@ -1152,13 +1164,21 @@ export function buildLogLinesSplit(
   // (a live subagent lane's steps) rides with it for the same reason.
   const progressSame = cache !== undefined && cache.workerProgress === state.workerProgress
   const profileStateSame = cache !== undefined && cache.profileState === state.profileState
+  // A running worker or subagent lane animates its spinner and elapsed time from
+  // `ctx.now`, so a clock-only tick has to re-render that lane even though nothing else
+  // changed — a running tool call with no new progress events used to sit frozen on its
+  // first frame. Only a live, animating lane (its rows are in the mutable tail) counts:
+  // with no such lane the clock tick still answers on the identity fast path, and the
+  // settled prefix before the lane is never re-rendered either way.
+  const clockMoved = cache !== undefined && cache.now !== now
+  const animatingClock = clockMoved && liveItem < items.length && activeProfile.isActivityAnimating?.(state) === true
   // Nothing about the transcript or its presentation changed — only the clock moved
   // (the 50 ms activity tick). Hand back the same array so the frame costs nothing.
   // `liveItem` is part of the check because it can move without the item array changing: a
   // pending `user` echo leaves the live tail the moment its prompt is dispatched (the item
   // stays, only `pendingEchoIds` shrinks — Round-4 T17), and a cached render would keep it
   // in the tail, painting the sent prompt twice.
-  if (keyHit && progressSame && profileStateSame && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
+  if (keyHit && progressSame && profileStateSame && !animatingClock && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
     return {
       lines: cache.lines,
       liveStart: cache.liveLine ?? cache.lines.length,
@@ -1183,7 +1203,12 @@ export function buildLogLinesSplit(
   // its result, and only a result-less call reads progress), so the open turn is the
   // only thing re-rendered. A prefix holding a still-running call re-renders whole, as
   // does one where such a call has since been answered.
-  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, progressSame && profileStateSame)
+  // On an animating clock tick a prefix that holds a still-running lane (an open call
+  // closed off by a turn receipt) rendered its rows at the previous clock reading, so it
+  // re-renders with the tail. A prefix with no open call is unaffected by the clock and
+  // stays reusable, which keeps every settled turn before the active lane O(1).
+  const prefixProgressSame = progressSame && profileStateSame && !(animatingClock && (cache.prefix?.openCalls.length ?? 0) > 0)
+  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, prefixProgressSame)
     ? cache.prefix
     : undefined
   if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
@@ -1240,6 +1265,7 @@ export function buildLogLinesSplit(
     cache.liveLine = liveStart
     cache.liveItem = liveItem
     cache.turnOffsets = turnOffsets
+    cache.now = now
     if (boundary !== undefined && boundary.lineCount !== undefined) {
       const prefixLines = boundary.lineCount
       cache.prefix = {
@@ -1269,8 +1295,9 @@ export function buildLogLines(
   folds: FoldOverrides = {},
   cache?: LogRenderCache,
   profile?: ProfileExtension,
+  now?: number,
 ): RenderedLine[] {
-  return buildLogLinesSplit(state, width, expanded, palette, folds, cache, profile).lines
+  return buildLogLinesSplit(state, width, expanded, palette, folds, cache, profile, now).lines
 }
 
 /**

@@ -46,6 +46,12 @@ export interface LogContext {
    * `file://` hyperlinks against it (`src/ui/App.tsx:42`).
    */
   cwd?: string
+  /**
+   * Wall-clock milliseconds for this render (`Date.now()`), read by the active-lane
+   * renderers to animate a running spinner and show live elapsed time while a worker or
+   * subagent waits on a tool call. Absent on renders that do not care about the clock.
+   */
+  now?: number
 }
 
 /**

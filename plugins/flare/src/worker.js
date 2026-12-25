@@ -1337,7 +1337,9 @@ export async function runWorker({
    */
   const beginToolProgress = (round, tool, summary) => {
     toolSeq += 1;
-    emitProgress({ phase: 'tool', round, tool, summary, toolId: toolSeq });
+    // `startedAt` lets a running lane count elapsed time from the moment the call began,
+    // instead of waiting for the `tool-done` duration while the lane sits on a long call.
+    emitProgress({ phase: 'tool', round, tool, summary, toolId: toolSeq, startedAt: Date.now() });
     return toolSeq;
   };
   /**
@@ -1395,7 +1397,7 @@ export async function runWorker({
   try {
     // A `modify` worker runs inside an overlayfs edit workspace (its writes are applied
     // when it finishes): the flag rides the first event so a lane can label the run.
-    emitProgress({ phase: 'start', round: 0, overlayfs: kind === 'modify' });
+    emitProgress({ phase: 'start', round: 0, overlayfs: kind === 'modify', startedAt: Date.now() });
     // The loop runs at most `roundLimit` rounds; every exit below is a `break` (or a
     // `return` from the reporting tail) that sets `workerReturn`, so falling out of the
     // bottom means the worker never called `finish`.

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildLogLines, buildLogLinesSplit, createLogRenderCache, mutableTailStart, type RenderedLine } from '../src/ui/lines.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import { stateWith } from './support/fixtures.js'
@@ -303,6 +305,90 @@ describe('log render cache', () => {
     // 50 ms tick that drives the activity line.
     expect(update).toBeLessThan(Math.max(4, cold / 2))
     expect(update).toBeLessThan(ciBudget(40, 100))
+  })
+
+  it('re-renders only the animating worker lane on a clock tick, keeping settled turns memoized', () => {
+    const cache = createLogRenderCache()
+    const { items, nextId } = transcript(2000)
+    const withOpen: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'audit the parser' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where is the parser?"}', startedAt: 0 },
+    ]
+    // A worker waiting on a long tool call: the worker reported the call's start, and no
+    // further progress event arrives while it executes.
+    const progress = {
+      w1: {
+        kind: 'scout', phase: 'tool', round: 1, steps: [],
+        roll: [{ kind: 'step' as const, text: 'shell pnpm test', tool: 'shell', args: 'pnpm test', startedAt: 1000 }],
+        toolStartedAt: 1000,
+      },
+    }
+    const state = stateWith(withOpen, { workerProgress: progress })
+    const before = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, 1000)
+    const prefixLines = cache.prefix?.lines.length ?? 0
+    expect(prefixLines).toBeGreaterThan(0)
+    expect(prefixLines).toBeLessThan(before.lines.length)
+
+    // A clock-only tick with the lane still running re-renders — the cached array cannot
+    // answer, because the lane's rows animate from the clock.
+    const after = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, 1060)
+    expect(after.lines).not.toBe(before.lines)
+    // Every settled turn before the lane is reused by identity: only the tail re-renders.
+    for (let index = 0; index < prefixLines; index += 1) expect(after.lines[index]).toBe(before.lines[index])
+    // And the re-rendered transcript equals an uncached render at the same clock.
+    expect(textOf(after.lines)).toEqual(textOf(buildLogLinesSplit(state, 100, false, p, {}, undefined, undefined, 1060).lines))
+
+    // The lane itself visibly moves with the clock while NO progress event arrived: a tick a
+    // few frames later turns the header and pending-call spinner glyphs and advances the
+    // elapsed counter, so a worker waiting on a tool call never freezes (v0.5.4).
+    const braille = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    const glyphsOf = (lines: RenderedLine[]): Set<string> =>
+      new Set(textOf(lines).join('').split('').filter(glyph => braille.includes(glyph)))
+    const later = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, 1300)
+    const beforeGlyphs = glyphsOf(before.lines.slice(prefixLines))
+    const laterGlyphs = glyphsOf(later.lines.slice(prefixLines))
+    expect(beforeGlyphs.size).toBeGreaterThan(0)
+    expect([...beforeGlyphs].some(glyph => laterGlyphs.has(glyph))).toBe(false)
+    const tailBefore = textOf(before.lines.slice(prefixLines))
+    const tailLater = textOf(later.lines.slice(prefixLines))
+    const laneHeader = (rows: string[]): string => rows.find(row => row.includes('Scout Where is the parser?')) ?? ''
+    const pendingRun = (rows: string[]): string => rows.find(row => row.includes('Run pnpm test')) ?? ''
+    // The lane header's spinner glyph turns with the clock…
+    expect(laneHeader(tailLater)).not.toBe(laneHeader(tailBefore))
+    // …and the pending Run row counts up from the call's own start (1000 → 0ms / 300ms).
+    expect(pendingRun(tailBefore)).toContain('  0ms')
+    expect(pendingRun(tailLater)).toContain('  300ms')
+    // Still only the tail re-rendered: every settled row before the lane is the same object.
+    for (let index = 0; index < prefixLines; index += 1) expect(later.lines[index]).toBe(before.lines[index])
+  })
+
+  it('keeps the identity fast path on a clock tick when no lane is animating', () => {
+    const cache = createLogRenderCache()
+    const { items } = transcript(2000)
+    const first = buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, undefined, 1000)
+    // Settled transcript, no running lane: the 50 ms tick hands back the very same rows.
+    const tick = buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, undefined, 1060)
+    expect(tick.lines).toBe(first.lines)
+  })
+
+  it('treats a running worker or subagent lane as activity that animates', () => {
+    const open: Item[] = [
+      { id: 1, kind: 'user', text: 'audit the parser' },
+      { id: 2, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"Where?"}', startedAt: 0 },
+    ]
+    expect(flareProfile.isActivityAnimating?.(stateWith(open))).toBe(true)
+    // Once the worker's result lands the lane is settled: no animation, no tick.
+    const settled = stateWith([...open, { id: 3, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: 'ok' }])
+    expect(flareProfile.isActivityAnimating?.(settled)).toBe(false)
+    const subagent = stateWith(
+      [{ id: 1, kind: 'tool-call', callId: 's1', name: 'subagent', args: '{}', startedAt: 0 }],
+      { profileExtension: dstProfile, profile: 'dst' },
+    )
+    expect(dstProfile.isActivityAnimating?.(subagent)).toBe(true)
+    // Profile isolation: neither profile animates on the other's lane tool.
+    expect(flareProfile.isActivityAnimating?.(subagent)).toBe(false)
+    expect(dstProfile.isActivityAnimating?.(stateWith(open))).toBe(false)
   })
 })
 

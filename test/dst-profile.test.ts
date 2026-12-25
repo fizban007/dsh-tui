@@ -9,7 +9,7 @@ import { dstActivityStatus, dstFooterBadges, renderPlanExitResult, renderSubagen
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from '../src/profiles/dst/state.js'
 import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
-import { activityLines, footerLine } from '../src/ui/chrome.js'
+import { FOOTER_SPINNER, activityLines, footerLine } from '../src/ui/chrome.js'
 import { buildLogLines, cellWidth, createLogRenderCache, plain, type LogContext, type RenderedLine, type Span } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { Connection } from '../src/dsh/connection.js'
@@ -40,10 +40,11 @@ const stateWith = sessionStateFactory({
   profileExtension: undefined,
 })
 
-function logCtx(width: number, expanded = false, profileState?: DstState): LogContext {
+function logCtx(width: number, expanded = false, profileState?: DstState, now?: number): LogContext {
   return {
     width, thinking: 'titles', expanded, palette: PALETTE, profile: dstProfile,
     ...(profileState === undefined ? {} : { profileState }),
+    ...(now === undefined ? {} : { now }),
   }
 }
 
@@ -1068,6 +1069,50 @@ describe('subagent lane rendering', () => {
   it('declines every call that is not a subagent', () => {
     const entry: ToolEntry = { call: { id: 1, kind: 'tool-call', callId: 'b1', name: 'bash', args: '{}', startedAt: 0 } }
     expect(renderSubagentLane(entry, logCtx(100), {})).toBeUndefined()
+  })
+
+  it('animates the running lane spinner and elapsed time as the clock advances with no new child steps', () => {
+    const frameAt = (now: number): string => FOOTER_SPINNER[Math.floor(now / 100) % FOOTER_SPINNER.length]!
+    const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper' }) }
+    // A child sitting on a long tool call: the progress object never changes, only the clock.
+    const child = runningChild({ startedAt: 20_000 })
+    const state = liveState({ kid: child })
+    const first = renderSubagentLane(entry, logCtx(100, false, state, 21_000), {})!
+    const second = renderSubagentLane(entry, logCtx(100, false, state, 21_400), {})!
+    const firstRows = rowTexts(first)
+    const secondRows = rowTexts(second)
+
+    // Header: the spinner glyph and the elapsed counter move with the clock.
+    expect(firstRows[0]).toContain(` ${frameAt(21_000)} Explorer`)
+    expect(secondRows[0]).toContain(` ${frameAt(21_400)} Explorer`)
+    expect(firstRows[0]).not.toBe(secondRows[0])
+    expect(firstRows[0]).toMatch(/find the retry helper {2}running · r2 · .* {2}1\.0s$/)
+    expect(secondRows[0]).toMatch(/find the retry helper {2}running · r2 · .* {2}1\.4s$/)
+    // The newest (in-flight) child call row turns its own spinner too; finished calls stay ✓.
+    const last = firstRows.length - 1
+    expect(firstRows[last]).toContain(`   │ ${frameAt(21_000)} Run grep -n retry src`)
+    expect(secondRows[last]).toContain(`   │ ${frameAt(21_400)} Run grep -n retry src`)
+    expect(secondRows[1]).toContain('   │ ✓ Read src/a.ts')
+    // No vertical jitter: the same rows, animated in place.
+    expect(second).toHaveLength(first.length)
+
+    // A lane with no child progress yet still animates and counts from its dispatch time.
+    const dispatched: ToolEntry = {
+      call: { id: 1, kind: 'tool-call', callId: 'sub-2', name: 'subagent', args: JSON.stringify({ agent: 'explorer', task: 'find x' }), startedAt: 30_000 },
+    }
+    const bare = rowTexts(renderSubagentLane(dispatched, logCtx(100, false, liveState({}), 32_500), {})!)
+    expect(bare).toHaveLength(1)
+    expect(bare[0]).toMatch(/^ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Explorer find x {2}running {2}2\.5s$/)
+
+    // A clock-less render stays deterministic: first braille frame and no elapsed text.
+    expect(rowTexts(renderSubagentLane(entry, logCtx(100, false, state), {})!)[0]).toContain(' ⠋ Explorer')
+    expect(rowTexts(renderSubagentLane(entry, logCtx(100, false, state), {})!)[0]).not.toContain('1.0s')
+    // Clamped to the terminal width at every narrow and wide size while the clock is set.
+    for (let width = 4; width <= 120; width += 1) {
+      expectRowsFit(renderSubagentLane(entry, logCtx(width, false, state, 21_000), {})!, width, `running w=${width}`)
+      expectRowsFit(renderSubagentLane(entry, logCtx(width, true, state, 21_400), {})!, width, `expanded w=${width}`)
+      expectRowsFit(renderSubagentLane(dispatched, logCtx(width, false, liveState({}), 32_500), {})!, width, `bare w=${width}`)
+    }
   })
 })
 
