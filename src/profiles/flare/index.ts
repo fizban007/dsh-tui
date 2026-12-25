@@ -9,9 +9,9 @@
 import type { SessionState } from '../../core/session.js'
 import { APPROVAL_TRUNCATED_WARNING_TEXT, approvalWarningRow, escapePreviewControls } from '../../ui/chrome.js'
 import { duration, type Span } from '../../ui/text.js'
-import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, runningBtw } from '../btw.js'
-import type { ActivityStatus, ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
-import { btwLines, flareResultLines, statusTextFor, workerActivityRows, workerLaneLines, workerThinkingTitle } from './render.js'
+import { btwCardMarkdown, isLiveBtwItem, runningBtw } from '../btw.js'
+import type { ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
+import { btwLines, flareResultLines, statusTextFor, workerLaneLines } from './render.js'
 import { runServersCommand } from './servers.js'
 import {
   applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, flareWorkerRecordFor,
@@ -395,25 +395,12 @@ export const flareProfile: ProfileExtension = {
     // read-only side question — the three things a busy composer can do.
     busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
     footerBadges: (state, width) => flareFooterBadges(state, width),
-    activityStatus(state, runningTool, nowMs): ActivityStatus | undefined {
-      const mainBusy = busyState(state)
-      const worker = runningTool === undefined ? undefined : state.workerProgress?.[runningTool.callId]
-      if (mainBusy && worker !== undefined) {
-        const verb = worker.kind === 'scout'
-          ? 'Scouting'
-          : worker.kind === 'audit'
-            ? 'Auditing'
-            : worker.kind === 'modify' ? 'Modifying' : 'Working'
-        // The lane already lists the worker's tool calls, so the activity line shows
-        // what the worker is thinking instead: its `**Title**` line or the first line
-        // of its live reasoning, falling back to the newest rolled tool call.
-        const thinking = workerThinkingTitle(worker.reasoning)
-        const rows = workerActivityRows(worker)
-        const label = thinking.length > 0 ? thinking : rows[rows.length - 1]?.text
-        return { doing: label === undefined || label.length === 0 ? verb : `${verb} · ${label}` }
-      }
-      return btwActivityStatus(state, nowMs)
-    },
+    // The Flare transcript already carries the live activity itself — worker lanes animate
+    // their own spinner, elapsed time, tool tail and thinking preview — so the redundant
+    // ` ● …` activity row above the composer is omitted and the row goes back to the
+    // transcript. The footer's `Working… Ns · Esc abort` status still reports the turn, and
+    // `isActivityAnimating` still keeps the tick alive for the animated lanes.
+    hideActivityLine: true,
   },
   approval: {
     customizeApproval(approval, state): ApprovalCustomization | undefined {

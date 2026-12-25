@@ -10,7 +10,7 @@ import { diffViewLines, statusText, unifiedDiffLines } from '../../ui/lines.js'
 import { parseArgs } from '../../core/tools.js'
 import { markdownLines } from '../../ui/markdown.js'
 import {
-  cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, sanitizeRow, wrapParagraphs,
+  cellWidth, clampRow, fitText, gutter, mergeSpans, plain, sanitizeRow, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
@@ -351,17 +351,6 @@ export function workerActivityRows(progress: WorkerProgress | undefined): Worker
     .filter(row => row.kind === 'step' && !ROUND_STEP.test(row.text))
     .map(workerStepRow)
     .filter(row => row.tool !== undefined)
-}
-
-/**
- * The one-line label for a running worker's live reasoning, used by the activity
- * line: the model's own `**Title**` when it wrote one, otherwise the first line of
- * its thinking. Empty when the worker has reported no reasoning yet.
- */
-export function workerThinkingTitle(reasoning: string | undefined): string {
-  if (reasoning === undefined) return ''
-  const title = reasoningTitle(reasoning).title
-  return title.replace(/\s+/g, ' ').trim()
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   resetApprovalPreviewMemo, SHORTCUTS, statusInfoLines, type Picker, type PickerView,
 } from '../src/ui/chrome.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { FileCandidate } from '../src/core/files.js'
@@ -456,94 +457,74 @@ describe('picker (freehand picker_body)', () => {
 })
 
 describe('activity (freehand activity line)', () => {
+  // `stateWith` carries the Flare profile as the session's extension, and Flare hides the
+  // activity row (its transcript lanes carry the live activity themselves). A profile that
+  // keeps it — the core default, and what `dst` uses — is passed explicitly by name.
+  const showsActivity: ProfileExtension = { id: 'test' }
   it('shows the dot, what it is doing, the clock/tokens/esc tail and the ┆ rule', () => {
     const state = stateWith({ status: 'running', inFlight: true, runStartedAt: Date.now() - 2000, streamChars: 40 })
-    const out = text(activityLines(state, p, 100, Date.now()))
+    const out = text(activityLines(state, p, 100, Date.now(), showsActivity))
     expect(out[0]).toBe(' ┆')
     expect(out[1]).toMatch(/^ ● Thinking|^ ● \S+…/)
     expect(out[1]).toContain('esc to interrupt')
     expect(out[1]).toContain('↓ 10 tokens')
     expect(out[2]).toBe('')
   })
-  it('shows flare worker progress in the activity line', () => {
-    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
-    const state = stateWith({
-      status: 'running', inFlight: true, items,
+  it('lets a profile supply its own doing phrase through the chrome hook', () => {
+    const hookProfile: ProfileExtension = {
+      id: 'test',
+      chrome: { activityStatus: () => ({ doing: 'Scouting · read a.ts:1-2' }) },
+    }
+    const state = stateWith({ status: 'running', inFlight: true, runStartedAt: Date.now() - 2000 })
+    const out = text(activityLines(state, p, 100, Date.now(), hookProfile))
+    expect(out[0]).toBe(' ┆')
+    expect(out[1]).toContain(' ● Scouting · read a.ts:1-2')
+    expect(out[1]).toContain('esc to interrupt')
+  })
+  it('omits the whole activity row for a profile that hides it — worker progress, /btw and bash alike', () => {
+    expect(flareProfile.chrome?.hideActivityLine).toBe(true)
+    expect(flareProfile.chrome?.activityStatus).toBeUndefined()
+    const workerCall = { id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }
+    const worker = stateWith({
+      status: 'running', inFlight: true, items: [workerCall],
       workerProgress: { w: { kind: 'scout', phase: 'tool', round: 2, tool: 'read', summary: 'a.ts:1-2', steps: ['round 2', 'read a.ts:1-2'] } },
     })
-    const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · read a.ts:1-2')
-  })
-  it('labels the worker activity line from its newest rolled row', () => {
-    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
-    // a lane renders tool calls only: the label is the newest rolled row
-    const state = stateWith({
-      status: 'running', inFlight: true, items,
-      workerProgress: {
-        w: {
-          kind: 'scout', phase: 'tool', round: 2, steps: ['round 2', 'read a.ts:1-2'],
-          roll: [{ kind: 'step', text: 'round 2' }, { kind: 'step', text: 'read a.ts:1-2', tool: 'read', args: 'a.ts:1-2' }],
-        },
-      },
+    // `stateWith` carries the Flare profile as the session's extension.
+    expect(activityLines(worker, p, 100, Date.now())).toEqual([])
+    expect(activityLines(worker, p, 100, Date.now(), flareProfile)).toEqual([])
+    // A running bash command is hidden too (its `$ cmd` row went with the block).
+    const bash = stateWith({
+      status: 'running', inFlight: true,
+      items: [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }],
     })
-    const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · read a.ts:1-2')
-  })
-  it('labels the activity line from the newest tool call, never from shell output', () => {
-    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
-    const state = stateWith({
-      status: 'running', inFlight: true, items,
-      workerProgress: {
-        w: {
-          kind: 'scout', phase: 'output', round: 2, steps: ['round 2', 'shell pnpm test'],
-          roll: [{ kind: 'step', text: 'shell pnpm test' }, { kind: 'output', text: 'src/a.test.ts:12:1  expected 1 to be 2' }],
-        },
-      },
+    expect(activityLines(bash, p, 100, Date.now())).toEqual([])
+    // A running /btw side question is hidden as well — its card in the transcript animates.
+    const btw = stateWith({
+      items: [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }],
     })
-    const out = text(activityLines(state, p, 100, Date.now()))
-    expect(out[1]).toContain('Scouting · shell pnpm test')
-    expect(out[1]).not.toContain('src/a.test.ts')
-  })
-  it('labels the worker activity line from its live reasoning before the newest tool call', () => {
-    const items = [{ id: 1, kind: 'tool-call' as const, callId: 'w', name: 'scout', args: '{"question":"q"}', startedAt: Date.now() - 1000 }]
-    const progress = {
-      kind: 'scout', phase: 'reasoning', round: 2, steps: ['round 2', 'read a.ts:1-2'],
-      roll: [{ kind: 'step' as const, text: 'read a.ts:1-2', tool: 'read', args: 'a.ts:1-2' }],
-    }
-    // the model's own `**Title**` line wins
-    const titled = stateWith({
-      status: 'running', inFlight: true, items,
-      workerProgress: { w: { ...progress, reasoning: '**Tracing the retry helper**\nthe read showed nothing' } },
-    })
-    expect(text(activityLines(titled, p, 100, Date.now()))[1]).toContain('Scouting · Tracing the retry helper')
-    // otherwise the first line of its thinking
-    const untitled = stateWith({
-      status: 'running', inFlight: true, items,
-      workerProgress: { w: { ...progress, reasoning: 'Checking the failing test\nmore detail' } },
-    })
-    const line = text(activityLines(untitled, p, 100, Date.now()))[1]
-    expect(line).toContain('Scouting · Checking the failing test')
-    expect(line).not.toContain('more detail')
-    // no reasoning yet: the newest tool call, as before
-    const quiet = stateWith({ status: 'running', inFlight: true, items, workerProgress: { w: progress } })
-    expect(text(activityLines(quiet, p, 100, Date.now()))[1]).toContain('Scouting · read a.ts:1-2')
+    expect(activityLines(btw, p, 100, Date.now())).toEqual([])
+    // Control: the dst profile does not hide it, so the same running bash keeps its row.
+    const kept = text(activityLines(bash, p, 100, Date.now(), dstProfile))
+    expect(kept[0]).toBe(' ┆')
+    expect(kept[1]).toContain('Running…')
+    expect(kept.join('\n')).toContain('$ sleep 3')
   })
   it('shows a running /btw side question with its clock and cancel hint', () => {
     const items = [{ id: 1, kind: 'btw' as const, btwId: 'btw-1', question: 'where?', status: 'running' as const, steps: ['read a.ts:1-2'], startedAt: Date.now() - 2000 }]
-    const out = text(activityLines(stateWith({ items }), p, 100, Date.now()))
+    const out = text(activityLines(stateWith({ items }), p, 100, Date.now(), dstProfile))
     expect(out[1]).toContain('btw · read a.ts:1-2')
     expect(out[1]).toContain('esc to cancel')
-    const settled = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelled' as const }] }), p, 100, Date.now()))
+    const settled = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelled' as const }] }), p, 100, Date.now(), dstProfile))
     expect(settled).toEqual([])
     // While the bridge is being asked the line stays, with the hint that says so.
-    const cancelling = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelling' as const }] }), p, 100, Date.now()))
+    const cancelling = text(activityLines(stateWith({ items: [{ ...items[0], status: 'cancelling' as const }] }), p, 100, Date.now(), dstProfile))
     expect(cancelling[1]).toContain('btw · read a.ts:1-2')
     expect(cancelling[1]).toContain('cancelling')
     expect(cancelling[1]).not.toContain('esc to cancel')
   })
   it('shows the running bash command with its clock', () => {
     const items = [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }]
-    const out = text(activityLines(stateWith({ status: 'running', inFlight: true, items }), p, 100, Date.now()))
+    const out = text(activityLines(stateWith({ status: 'running', inFlight: true, items }), p, 100, Date.now(), showsActivity))
     expect(out[1]).toContain('Running…')
     expect(out.join('\n')).toContain('$ sleep 3')
   })

@@ -169,20 +169,26 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     expect(flareProfile.approval?.customizeApproval?.({ ...shell, toolName: 'bash' }, state)).toBeUndefined()
   })
 
-  it('animates and reports the activity line while a /btw card runs and is idle otherwise', () => {
+  it('animates while a /btw card runs, hides the main activity row, and is idle otherwise', () => {
     const btwItem: SessionState['items'][number] = {
       id: 1, kind: 'btw', btwId: 'b1', question: 'why?', status: 'running', steps: ['read src/a.ts'], startedAt: 0,
     }
     const running = stateWith({ items: [btwItem] })
     expect(flareProfile.isActivityAnimating?.(running)).toBe(true)
     expect(flareProfile.isActivityAnimating?.(stateWith())).toBe(false)
-    const status = flareProfile.chrome?.activityStatus?.(running, undefined, 5000)
-    expect(status?.doing).toBe('btw · read src/a.ts')
-    expect(status?.parts?.[status.parts.length - 1]).toBe('esc to cancel')
-    // A cancelling card still animates and says so.
+    // A cancelling card still animates (the live lane keeps the 50 ms tick alive).
     const cancelling = stateWith({ items: [{ ...btwItem, status: 'cancelling' }] })
     expect(flareProfile.isActivityAnimating?.(cancelling)).toBe(true)
-    const cancellingStatus = flareProfile.chrome?.activityStatus?.(cancelling, undefined, 5000)
+    // Flare's transcript already carries the live activity (worker lanes, /btw cards), so
+    // the redundant ` ● …` activity row is hidden and the profile needs no doing-phrase hook.
+    expect(flareProfile.chrome?.hideActivityLine).toBe(true)
+    expect(flareProfile.chrome?.activityStatus).toBeUndefined()
+    // `dst` keeps the row and still reports its /btw phrase through the hook.
+    expect(dstProfile.chrome?.hideActivityLine).toBeUndefined()
+    const status = dstProfile.chrome?.activityStatus?.(running, undefined, 5000)
+    expect(status?.doing).toBe('btw · read src/a.ts')
+    expect(status?.parts?.[status.parts.length - 1]).toBe('esc to cancel')
+    const cancellingStatus = dstProfile.chrome?.activityStatus?.(cancelling, undefined, 5000)
     expect(cancellingStatus?.parts?.[cancellingStatus.parts.length - 1]).toBe('cancelling')
   })
 

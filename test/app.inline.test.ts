@@ -18,6 +18,7 @@ import { writeSessionExport } from '../src/core/export.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
 import type { ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
 import { markTuiExiting, resetTuiExiting } from '../src/ui/shutdown.js'
 import { ALIASES } from '../src/core/commands.js'
 import type { ProfileExtension, ProfilePickerSpec } from '../src/profiles/types.js'
@@ -6732,5 +6733,171 @@ describe('Ctrl-T thinking toggle (v0.5.4)', () => {
     expect(plainFrame(stdout.frames().at(-1) ?? '')).toContain('type to search')
     app.unmount()
     await tick()
+  }, 20_000)
+})
+
+describe('flare hides the main activity row (hideActivityLine)', () => {
+  /** Every screen row of a fullscreen `debug` frame: blank rows kept, so index = screen row. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** Fullscreen mount with `debug` frames, a fixed terminal size and a chosen profile. */
+  function mountDebug(
+    controller: SessionController,
+    profile: ProfileExtension,
+    columns = 80,
+    rows = 24,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    (controller as unknown as { profile?: unknown }).profile = profile
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      // `debug` paints every frame from the top, blank rows included, so a frame's line
+      // index IS its screen row — the coordinate an SGR mouse report carries.
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** A busy turn with a running Flare worker lane (a shell call in flight, no new events). */
+  function busyWorkerState(profile: ProfileExtension): SessionState {
+    const now = Date.now()
+    return baseState([
+      { id: 1, kind: 'user', text: 'check the repo' },
+      { id: 2, kind: 'tool-call', callId: 'w1', name: 'scout', args: JSON.stringify({ question: 'Report current repo state' }), startedAt: now - 1000 },
+    ], {
+      status: 'running', inFlight: true, runStartedAt: now - 5000, profileExtension: profile,
+      workerProgress: {
+        w1: {
+          kind: 'scout', phase: 'tool', round: 1, steps: [], startedAt: now - 4000, toolStartedAt: now - 2000,
+          roll: [{ kind: 'step', text: 'shell pnpm test', tool: 'shell', args: 'pnpm test', toolId: 1, startedAt: now - 2000 }],
+        },
+      },
+    })
+  }
+
+  it('omits the ● row on flare while busy, paints exactly the frame height and keeps the footer status', async () => {
+    const { controller } = fakeController(busyWorkerState(flareProfile))
+    // 100 columns so the footer keeps its `Esc abort` segment: narrower footers shed it.
+    const { app, stdout } = mountDebug(controller, flareProfile, 100, 24)
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    // Fullscreen paints strictly the viewport height: the reclaimed activity rows went to
+    // the transcript, not to a short frame.
+    expect(frame).toHaveLength(24)
+    const text = frame.join('\n')
+    // No ` ● …` row, no ` ┆` rule, no `esc to interrupt` tail — the whole block is gone.
+    expect(text).not.toContain(' ● ')
+    expect(text).not.toContain('esc to interrupt')
+    expect(frame.some(row => row.startsWith(' ┆'))).toBe(false)
+    // The lane itself still paints on the turn spine…
+    expect(frame.some(row => row.includes('Scout'))).toBe(true)
+    // …and the footer still reports the working turn with its abort hint.
+    expect(text).toContain('Working…')
+    expect(text).toContain('Esc abort')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('keeps the ● activity row on dst while busy', async () => {
+    const { controller } = fakeController(busyWorkerState(dstProfile))
+    const { app, stdout } = mountDebug(controller, dstProfile, 80, 24)
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    const text = frame.join('\n')
+    expect(text).toContain(' ● ')
+    expect(text).toContain('esc to interrupt')
+    expect(frame.some(row => row.startsWith(' ┆'))).toBe(true)
+    expect(text).toContain('Working…')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('clicks the slash-menu row at the reclaimed position on flare while busy', async () => {
+    const { controller, notices } = fakeController(busyWorkerState(flareProfile))
+    const calls: string[] = []
+    const stub = controller as unknown as Record<string, unknown>
+    stub.forkSession = async () => {
+      calls.push('fork')
+      return { sessionId: 'child-fork', title: 'forked', from: 's', at: 4 }
+    }
+    stub.rewindSession = async (turnsBack: number) => {
+      calls.push(`rewind:${turnsBack}`)
+      return { sessionId: 'child-rewind', title: 'rewound', from: 's', turn: 1, turnsBack, at: 4, treeRestored: false }
+    }
+    const { app, stdin, stdout } = mountDebug(controller, flareProfile, 100, 30)
+    await tick()
+    stdin.write('/')
+    await tick()
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    const forkRow = open.findIndex(row => row.includes(' /fork '))
+    expect(forkRow, `menu: ${JSON.stringify(open)}`).toBeGreaterThan(-1)
+    // The hit map and the painted rows agree: the click lands on the command the row shows
+    // because `menuTop` is derived from the same (zero-length) activity block the frame
+    // painted — a stale offset would name another command or nothing.
+    stdin.write(`\x1b[<0;7;${forkRow + 1}M`)
+    await tick()
+    stdin.write(`\x1b[<0;7;${forkRow + 1}m`)
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['fork'])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('clicks an approval choice on flare while busy', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'run it' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command: 'ls' }), startedAt: 0 },
+    ], {
+      status: 'running', inFlight: true, runStartedAt: Date.now() - 3000, profileExtension: flareProfile,
+      pendingApproval: { id: 'a1', callId: 'c1', toolName: 'bash', reason: 'wants to run a command', resolve: () => {} },
+    })
+    const { controller, answers } = fakeController(state)
+    const { app, stdin, stdout } = mountDebug(controller, flareProfile, 80, 24)
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    const allowRow = frame.findIndex(row => row.includes('Allow once'))
+    expect(allowRow, `modal: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    expect(frame).toHaveLength(24)
+    stdin.write(`\x1b[<0;7;${allowRow + 1}M`)
+    await tick()
+    stdin.write(`\x1b[<0;7;${allowRow + 1}m`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+  }, 20_000)
+
+  it('omits the activity row in inline mode on flare and keeps it on dst', async () => {
+    for (const [profile, shown] of [[flareProfile, false], [dstProfile, true]] as const) {
+      const { controller } = fakeController(busyWorkerState(profile))
+      ;(controller as unknown as { profile?: unknown }).profile = profile
+      const { app, stdout } = mountInline(controller)
+      await tick()
+      await tick()
+      app.unmount()
+      await tick()
+      const out = stdout.text()
+      expect(out.includes(' ● '), `profile ${profile.id}`).toBe(shown)
+      expect(out.includes('esc to interrupt'), `profile ${profile.id}`).toBe(shown)
+      // The footer status reports the working turn in both profiles.
+      expect(out).toContain('Working…')
+    }
   }, 20_000)
 })

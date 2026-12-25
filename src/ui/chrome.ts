@@ -193,6 +193,11 @@ export function activityLines(
   profile?: ProfileExtension,
 ): RenderedLine[] {
   const activeProfile = profile ?? (state.profileExtension as ProfileExtension | undefined) ?? EMPTY_PROFILE
+  // A profile may hide the row completely when its transcript already carries live activity
+  // (the Flare worker lanes): returning nothing makes every caller's row accounting — the
+  // fullscreen viewport, the inline live region and the mouse hit-test offsets — reclaim
+  // the row in lockstep, because they all size the block from `activity.length`.
+  if (activeProfile.chrome?.hideActivityLine === true) return []
   const mainBusy = busyState(state)
   const tool = mainBusy ? runningTool(state) : undefined
   // A profile may have its own busy state (e.g. a side question running while the main

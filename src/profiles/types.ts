@@ -188,6 +188,16 @@ export interface ProfileExtension {
     activityStatus?(state: SessionState, runningTool: ToolCallItem | undefined, nowMs: number): ActivityStatus | undefined
     /** Extra footer spans (badges) drawn after the target badge. */
     footerBadges?(state: SessionState, width: number): Span[]
+    /**
+     * Omit the `● …` main activity row above the composer entirely (default `false`).
+     *
+     * A profile whose transcript already carries its own live activity (the Flare worker
+     * lanes draw their own spinner, elapsed time and thinking preview) does not need a
+     * second, redundant activity line: the one row it would occupy goes back to the
+     * transcript in both fullscreen and inline modes, and the footer's `Working… Ns ·
+     * Esc abort` status still reports the turn.
+     */
+    hideActivityLine?: boolean
   }
   readonly approval?: {
     /** Customize the approval modal for one pending request. */
