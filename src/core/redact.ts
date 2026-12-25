@@ -136,10 +136,14 @@ const SENSITIVE_QUERY_NAMES = [
  *
  * The lookbehind requires a URL or path character right before the `?`/`&`, so plain prose
  * like `what ?key=value` is left alone while every real URL/path query (`/x?token=…`,
- * `a=1&token=…`) still matches. Both constructs are fixed-width and the value run has no
- * nested quantifier, so the scan stays strictly linear in the input length.
+ * `a=1&token=…`) still matches. The class also carries `=` and `&`, so a query that follows
+ * another parameter — an empty one (`?a=&access_token=…`) or a doubled separator
+ * (`&&token=…`) — is anchored too. `]` is included for IPv6 hosts: `https://[::1]?token=…`
+ * has the bracketed authority, not a `/`, immediately before the `?`. Both constructs are
+ * fixed-width and the value run has no nested quantifier, so the scan stays strictly linear
+ * in the input length.
  */
-const SENSITIVE_QUERY_SOURCE = `(?<=[A-Za-z0-9._~/%+-])([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[A-Za-z0-9._~%+/=-]+`
+const SENSITIVE_QUERY_SOURCE = `(?<=[A-Za-z0-9._~/%+=&\\]-])([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[A-Za-z0-9._~%+/=-]+`
 
 /** Replace the value of every sensitive query parameter with `[redacted]`. */
 function redactSensitiveQueryParams(text: string): string {

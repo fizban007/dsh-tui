@@ -141,6 +141,27 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials('https://h/x?signal=1&ref=main')).toBe('https://h/x?signal=1&ref=main')
   })
 
+  it('redacts queries anchored on =, & or an IPv6 bracket (Round 3 M1)', () => {
+    // The lookbehind must accept every character that can legally sit right before a `?`/`&`
+    // in a real URL, not just an alphanumeric path character: an empty preceding parameter
+    // leaves `=`, a doubled separator leaves `&`, and a bracketed IPv6 authority ends in `]`.
+    expect(redactUrlCredentials('https://h/x?a=&access_token=SECRET')).toBe('https://h/x?a=&access_token=[redacted]')
+    expect(redactUrlCredentials('https://[::1]?token=SECRET')).toBe('https://[::1]?token=[redacted]')
+    expect(redactUrlCredentials('https://h/x&&token=SECRET')).toBe('https://h/x&&token=[redacted]')
+    expect(redactUrlCredentials('http://[2001:db8::1]:8001/r?a=1&sig=SECRET')).toBe('http://[2001:db8::1]:8001/r?a=1&sig=[redacted]')
+    // Plain prose is still not a URL query: a space (or any non-URL character) before the
+    // `?`/`&` keeps it untouched.
+    expect(redactUrlCredentials('what ?key=value and ?token=abc')).toBe('what ?key=value and ?token=abc')
+    expect(redactUrlCredentials('is &token=abc preceded by prose?')).toBe('is &token=abc preceded by prose?')
+    // Non-sensitive parameters after `=`/`&`/`]` stay readable.
+    expect(redactUrlCredentials('https://[::1]?signal=1&a=&ref=main')).toBe('https://[::1]?signal=1&a=&ref=main')
+    // Linear-time still holds with the wider lookbehind class.
+    const misses = 'a=&'.repeat(50_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(misses)).toBe(misses)
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('keeps the query redaction linear on 200k characters (Round 3 M2)', () => {
     // Near-misses (`?token=` with no value character) are the worst case for the anchored
     // alternation: every `?` must fail fast, never rescan the tail.

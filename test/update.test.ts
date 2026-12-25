@@ -3325,6 +3325,32 @@ describe('runUpdate: Round 3 hardening (M2 error redaction, URL whitespace, loca
     expect(displayRepoUrl('https://TOKEN@host/r.git?token=abc')).toBe('https://[redacted]@host/r.git?token=[redacted]')
   })
 
+  it('prints local filesystem repository paths verbatim instead of redacting them (R7-L1)', () => {
+    // A local path is not a URL: `hasEmbeddedUrlCredentials` skips it, so `displayRepoUrl`
+    // must skip it too. Otherwise `/tmp/…/https:foo@/repo` — an ordinary directory whose
+    // name happens to look like a loose-scheme credential — would be mangled into
+    // `https:[redacted]@` in warnings and JSON reports, hiding the repository it names.
+    const dir = temp('dsh-tui-display-path-')
+    try {
+      const absolute = join(dir, 'https:foo@', 'repo')
+      mkdirSync(absolute, { recursive: true })
+      // Existing absolute directory with a credential-shaped name, and the bare prefixes that
+      // are paths even when they do not exist yet.
+      expect(displayRepoUrl(absolute)).toBe(absolute)
+      expect(displayRepoUrl('/tmp/https:foo@/repo')).toBe('/tmp/https:foo@/repo')
+      expect(displayRepoUrl('./https:user:pass@/repo')).toBe('./https:user:pass@/repo')
+      expect(displayRepoUrl('../https:user:pass@/repo')).toBe('../https:user:pass@/repo')
+      expect(displayRepoUrl('~/https:user:pass@/repo')).toBe('~/https:user:pass@/repo')
+      expect(displayRepoUrl(`  ${absolute}  `)).toBe(`  ${absolute}  `)
+      // A real credentialed URL is still a URL and still redacted: an existing directory
+      // called `https:TOKEN@host` must not shield `https://TOKEN@host/r.git`.
+      expect(displayRepoUrl('https://TOKEN@host/r.git')).toBe('https://[redacted]@host/r.git')
+      expect(displayRepoUrl(`https://TOKEN@host/r.git?access_token=${SECRET}`)).toBe('https://[redacted]@host/r.git?access_token=[redacted]')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('redacts query tokens and userinfo in git error text in --check, checkout and global mode (M2)', async () => {
     const gitUrl = `https://h.invalid/r.git?access_token=${SECRET}&x=1/`
     const stderr = `fatal: unable to access '${gitUrl}': Could not resolve host: h.invalid\n`

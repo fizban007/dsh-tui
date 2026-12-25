@@ -687,8 +687,11 @@ export function App({
         // A folded paste is handed over verbatim: the editor edits the pasted text itself,
         // not the one-line pill that stands for it in the prompt. A caller that just applied
         // an edit to the draft in this same chunk (coalesced `ab\x07cd`) passes the resulting
-        // text directly: the render's `input` would still be the pre-edit draft.
-        const draft = draftOverride ?? expandPastePills(input, pasteStore.current)
+        // text directly — the render's `input` would still be the pre-edit draft — but that
+        // text still carries any pill it kept, so it is expanded here too: skipping the
+        // expansion would open the editor on the literal `[Pasted #N · M lines]` token and
+        // the paste would be lost the moment the editor saved.
+        const draft = expandPastePills(draftOverride ?? input, pasteStore.current)
         // `suspendTerminal`'s callback is typed `void | Promise<void>`: the result is carried
         // out through a local rather than the callback's return value.
         let result: Awaited<ReturnType<typeof editExternal>> | undefined

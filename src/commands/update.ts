@@ -164,6 +164,12 @@ function readPackageName(root: string): string | undefined {
  * non-HTTP(S) userinfo it would otherwise wipe out.
  */
 export function displayRepoUrl(url: string): string {
+  // A local filesystem path is not a URL: `/tmp/https:foo@/repo` or `./https:user:pass@/x`
+  // names a directory on this machine. Redacting it would mangle a perfectly ordinary path
+  // into `https:[redacted]@`, hiding a repository nobody could recognise while protecting
+  // nothing — and `hasEmbeddedUrlCredentials` already treats such a value as a path, not a
+  // credential. The same check decides both, so the two can never disagree.
+  if (looksLikeFilesystemPath(url.trim())) return url
   const kept: string[] = []
   // The userinfo run excludes whitespace and the authority delimiters and is greedy, so a
   // userinfo that itself contains an `@` (`ssh://user@foo:pass@evil.com`) is matched whole —

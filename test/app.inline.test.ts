@@ -3559,6 +3559,33 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(sent).toEqual(['rewritten draft'])
   }, 20_000)
 
+  it('expands the folded pill when Ctrl+G arrives coalesced with typed text (ab\\x07cd)', async () => {
+    // The terminal glued typeahead to Ctrl+G in one chunk while a folded pill sat in the
+    // draft. That path hands the editor the reconciled draft instead of the render's `input`
+    // (which is still the pre-edit value) — and the reconciled draft still carries the pill
+    // token, so it must be expanded too: otherwise the editor opens on the literal
+    // `[Pasted #N · M lines]` placeholder and the pasted text is lost the moment it saves.
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const seen: string[] = []
+    const editExternal: typeof editInExternalEditor = async (initialText) => {
+      seen.push(initialText)
+      return { ok: true, text: 'rewritten draft', changed: true, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountPaste(controller, editExternal)
+    await tick()
+    await paste(stdin, tenLines)
+    stdin.write('ab\x07cd')
+    await tick()
+    expect(seen).toEqual([`${tenLines}abcd`])
+    expect(seen.join('')).not.toContain('[Pasted')
+    expect(stdout.text()).not.toContain('\x07')
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['rewritten draft'])
+  }, 20_000)
+
   it('removes the whole pill on Backspace right after it', async () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const { app, stdin, stdout } = mountPaste(controller)
