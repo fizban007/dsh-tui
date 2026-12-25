@@ -150,10 +150,61 @@ function describeAction(action) {
   return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
 }
 
+/** The most UTF-8 bytes of approval payload stored or rendered (mirrors `chrome.ts`). */
+const APPROVAL_PAYLOAD_MAX_BYTES = 256 * 1024;
+/** The most lines of approval payload stored or rendered (mirrors `chrome.ts`). */
+const APPROVAL_PAYLOAD_MAX_LINES = 5000;
+/**
+ * Appended to a capped approval payload as its own line. It must match
+ * `APPROVAL_TRUNCATED_WARNING_TEXT` in the TUI's `src/ui/chrome.ts` (a shipped plugin cannot
+ * import from `src/`, so the wording is kept identical by hand): the modal hoists a row
+ * carrying exactly this text to the top and styles it as the truncation warning, so the user
+ * is told the command they are asked to approve is NOT shown in full.
+ */
+const APPROVAL_TRUNCATED_NOTICE = '⚠ command truncated (exceeds display cap — reject if unsure)';
+
+/**
+ * Cap a raw command/path payload before it reaches `approval/asked.reason`: at most
+ * {@link APPROVAL_PAYLOAD_MAX_BYTES} UTF-8 bytes and {@link APPROVAL_PAYLOAD_MAX_LINES}
+ * lines. Without this a 1 MB / 50k-line command is copied whole into the session log, sent
+ * over the bridge and split into preview rows again by the TUI, while the part that matters
+ * (the tail) still could not be shown. The cut is announced, never silent.
+ */
+function capApprovalPayload(text) {
+  const source = String(text ?? '');
+  let bytes = 0;
+  let lines = 1;
+  let index = 0;
+  while (index < source.length) {
+    const code = source.charCodeAt(index);
+    let width = 1;
+    let step = 1;
+    if (code < 0x80) {
+      width = 1;
+    } else if (code < 0x800) {
+      width = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < source.length) {
+      width = 4;
+      step = 2;
+    } else {
+      width = 3;
+    }
+    if (bytes + width > APPROVAL_PAYLOAD_MAX_BYTES) return { text: source.slice(0, index), truncated: true };
+    if (code === 0x0a) {
+      if (lines >= APPROVAL_PAYLOAD_MAX_LINES) return { text: source.slice(0, index), truncated: true };
+      lines += 1;
+    }
+    bytes += width;
+    index += step;
+  }
+  return { text: source, truncated: false };
+}
+
 /**
  * Exact description of the screened action for the approval modal's preview: the raw command
  * (or file target) verbatim — never clipped, never whitespace-collapsed, with `\r` and `\n`
- * intact.
+ * intact — up to the display cap, past which the payload is cut and stamped with
+ * {@link APPROVAL_TRUNCATED_NOTICE} on its own line.
  *
  * The TUI's Flare profile splits this payload into one preview row per line and the modal
  * renders control characters as visible glyphs plus a warning row. A clipped one-liner could
@@ -163,10 +214,14 @@ function describeAction(action) {
  */
 function describeActionDetail(action) {
   if (action.kind === 'shell_command') {
+    const capped = capApprovalPayload(action.command);
+    const command = capped.truncated ? `${capped.text}\n${APPROVAL_TRUNCATED_NOTICE}` : capped.text;
     const cwd = actionCwd(action);
-    return `command: ${String(action.command ?? '')}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
+    return `command: ${command}${cwd === undefined ? '' : ` (cwd ${cwd})`}`;
   }
-  return `${String(action.op ?? 'access')}: ${String(action.path ?? '')}`;
+  const capped = capApprovalPayload(action.path);
+  const path = capped.truncated ? `${capped.text}\n${APPROVAL_TRUNCATED_NOTICE}` : capped.text;
+  return `${String(action.op ?? 'access')}: ${path}`;
 }
 
 /**

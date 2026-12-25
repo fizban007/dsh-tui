@@ -102,9 +102,18 @@ function flareApprovalPreview(
   const op = file[1] ?? 'access'
   const path = file[2] ?? ''
   if (path.trim().length === 0) return {}
+  // One row per line, exactly like a shell command: a capped payload carries the
+  // `⚠ command truncated …` notice on its own line, and a dedicated row is what lets the
+  // modal hoist it to the top as the truncation warning instead of burying it in the path.
+  const pathLines = path.split('\n').filter(line => !/^[ \t]*$/.test(line))
+  if (pathLines.length === 0) return {}
   return {
     subtitle: verdict,
-    preview: [[{ text: `${op}: `, color: 'warn', bold: true }, { text: path, color: 'code' }]],
+    preview: pathLines.map((line, index) => (
+      index === 0
+        ? [{ text: `${op}: `, color: 'warn', bold: true }, { text: line, color: 'code' }]
+        : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
+    )),
   }
 }
 

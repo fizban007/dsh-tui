@@ -554,8 +554,9 @@ test('a file replacing a repository directory is a change and merges into a file
 test('changedFiles never runs a repository-configured core.fsmonitor command', async () => {
   // A repository's `.git/config` can name any command in `core.fsmonitor`, and git runs it
   // whenever it reads the index — including the `git check-ignore` that `changedFiles()`
-  // uses to filter ignored overlay files. Inspecting a cloned repository would therefore
-  // execute its code on the very first diff.
+  // uses to filter ignored overlay files. A `.git/config` written by an agent or an external
+  // tool would therefore execute its code on the very first diff, whether or not the
+  // repository was cloned whole.
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-fsmonitor-')));
   const bin = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-fsmonitor-bin-')));
   try {

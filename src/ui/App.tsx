@@ -26,19 +26,20 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, normalizeApprovalPreview, pickerInspectWindow, pickerLineBudget, pickerLines, pickerShown, PREVIEW_MAX_ROWS,
-  previewFullRowCount,
+  menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewRowCount,
+  pickerShown, PREVIEW_MAX_ROWS,
   profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
-import type { ProfileController, ProfileExtension } from '../profiles/types.js'
+import type { ApprovalCustomization, ProfileController, ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
 } from './selection.js'
 import { PALETTES, THEME_PREFERENCES, detectTheme, envThemeOverride, type Palette, type ThemeName } from './theme.js'
 import { formatOsc8, hyperlinksSupported, safeHref } from './text.js'
+import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 
@@ -445,6 +446,12 @@ export function App({
   const onThemeChangeRef = useRef(onThemeChange)
   onThemeChangeRef.current = onThemeChange
   useEffect(() => { onThemeChangeRef.current?.(resolvedTheme) }, [resolvedTheme])
+  // An open approval modal re-renders on every timer tick and keypress with the SAME request:
+  // the profile's customization is memoised by request identity (id, tool, reason, profile,
+  // bridge methods) so a 1 MB Flare reason is not re-split into preview rows every frame.
+  // `chrome.ts` memoises the cap + escape + wrap by `(approvalId, previewText, width, title,
+  // subtitle)` on top of that.
+  const approvalViewMemo = useRef<{ key: string; view: ApprovalCustomization | undefined } | undefined>(undefined)
 
   useEffect(() => {
     const stream = stdout as unknown as {
@@ -599,7 +606,9 @@ export function App({
    * deliberately left alone — `resume` needs it to turn mouse reporting back on.
    */
   const openExternalEditor = (draftOverride?: string): void => {
-    if (editorOpen.current) return
+    // The TUI is already tearing down (a fatal signal arrived): handing the terminal to an
+    // editor now would only fight the shutdown for it.
+    if (isTuiExiting() || editorOpen.current) return
     editorOpen.current = true
     let suspended = false
     /** Whether our `stdin` 'data' listener had the stream flowing before the editor took it. */
@@ -646,6 +655,13 @@ export function App({
     const resume = (): void => {
       if (!suspended) return
       suspended = false
+      // A fatal signal (`SIGTERM`/`SIGHUP`) can arrive while the editor owns the terminal:
+      // the TUI then writes its own `\x1b[?1049l`, closes and exits. Restoring the terminal
+      // now — re-entering the alternate screen (`1049h`), re-enabling mouse reporting or
+      // bracketed paste, repainting the frame — would UNDO that teardown and leave the user's
+      // terminal sitting on the alternate screen with no TUI left to leave it. The terminal
+      // is being handed back to the shell: restore nothing and write nothing.
+      if (isTuiExiting()) return
       if (fullscreen) process.stdout.write(EDITOR_ENTER_SCREEN)
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_ON)
       process.stdout.write(PASTE_MODE_ON)
@@ -684,6 +700,8 @@ export function App({
         // and steals a keystroke. Yield one turn first so the loop has exited before
         // `suspendTerminal` takes the terminal.
         await new Promise<void>(resolve => { setImmediate(resolve) })
+        // Shutdown began during that yield: do not touch the terminal at all.
+        if (isTuiExiting()) return
         // A folded paste is handed over verbatim: the editor edits the pasted text itself,
         // not the one-line pill that stands for it in the prompt. A caller that just applied
         // an edit to the draft in this same chunk (coalesced `ab\x07cd`) passes the resulting
@@ -699,6 +717,10 @@ export function App({
           result = await editExternal(draft, { cwd: state.cwd, suspend, resume })
         })
         if (result === undefined) return
+        // A fatal signal tore the TUI down while the editor was open (the editor child was
+        // terminated for it): the terminal is already back with the shell, so a notice, flash
+        // or restored draft would only paint over a screen that no longer exists.
+        if (isTuiExiting()) return
         if (!result.ok) {
           // The draft stays exactly as it was: a failed editor must never eat what was typed.
           controller.addNotice(`Editor failed (${result.editor ?? 'editor'}): ${result.error}`, 'err')
@@ -1655,21 +1677,31 @@ export function App({
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
   const approval = state.pendingApproval
   // The active profile may rename the request and offer its own choices (Flare's
-  // `Allow for session`); the core only knows the protocol's own outcomes.
-  const approvalView = approval === undefined ? undefined : profile?.approval?.customizeApproval?.(approval, state)
+  // `Allow for session`); the core only knows the protocol's own outcomes. The result is
+  // memoised per request identity: a 1 MB reason would otherwise be re-parsed and re-split
+  // into preview rows on every timer tick and keypress while the modal sits open.
+  const approvalViewKey = approval === undefined
+    ? ''
+    : `${approval.id}\u0000${approval.toolName}\u0000${approval.callId ?? ''}\u0000${profile?.id ?? ''}\u0000${state.bridgeMethods.join(',')}\u0000${approval.reason ?? ''}`
+  if (approvalViewMemo.current?.key !== approvalViewKey) {
+    approvalViewMemo.current = {
+      key: approvalViewKey,
+      view: approval === undefined ? undefined : profile?.approval?.customizeApproval?.(approval, state),
+    }
+  }
+  const approvalView = approvalViewMemo.current?.view
   const approvalName = approval === undefined ? '' : (approvalView?.title ?? approval.toolName)
   const approvalSubtitle = approvalView?.subtitle ?? approval?.reason
   // The profile may spell out what is being approved; otherwise the core reads the
-  // command or path off the tool call the request belongs to. Either way the preview is
-  // escaped + warned here too (idempotent), so the row count used for the `v` scroll math
-  // matches the normalised rows the picker paints — profile previews (Flare's shell/file
-  // safety previews) get the same control-character escaping as the core's own.
+  // command or path off the tool call the request belongs to. The RAW rows go to the picker:
+  // `chrome.ts` caps, escapes and warns them once per `(approvalId, previewText, width,
+  // title, subtitle)` — normalising here as well would escape a huge payload twice per frame.
   const approvalPreviewRows = approval === undefined
     ? undefined
-    : normalizeApprovalPreview(approvalView?.preview ?? approvalPreview(approval, state.items))
+    : (approvalView?.preview ?? approvalPreview(approval, state.items))
   const activePicker: Picker | undefined = approval !== undefined
     ? {
-        action: 'approval', title: `Allow ${approvalName}?`,
+        action: 'approval', approvalId: approval.id, title: `Allow ${approvalName}?`,
         ...(approvalSubtitle === undefined ? {} : { subtitle: approvalSubtitle }),
         ...(approvalPreviewRows === undefined ? {} : { preview: approvalPreviewRows }),
         rows: [
@@ -1695,7 +1727,11 @@ export function App({
   // kept when the modal's essentials still fit above it, so a 20x9 or 20x8 terminal shrinks
   // the preview (or shows "… hidden (v)") instead of overflowing the frame and overlapping
   // the transcript. `v` in the approval modal opens the full-command inspect view.
-  const approvalPreviewRowsTotal = approvalPreviewRows === undefined ? 0 : previewFullRowCount(approvalPreviewRows, width)
+  // The `v` inspect view scrolls EXACTLY the wrapped row list the modal paints at this width
+  // — its `⚠ contains control characters` warning row (raised by a title or reason with
+  // control characters) and any wrapping of it included. Counting the normalised preview
+  // alone was short by those painted rows, so `End` stopped one or two rows before the tail.
+  const approvalPreviewRowsTotal = activePicker === undefined ? 0 : pickerPreviewRowCount(activePicker, width)
   const approvalInspectActive = approval !== undefined && approvalInspect && approvalPreviewRowsTotal > 0
   const pickerMaxLines = activePicker === undefined ? undefined : pickerLineBudget(activePicker, width, rows)
   const pickerViewOptions: PickerView = {

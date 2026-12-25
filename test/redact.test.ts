@@ -162,6 +162,89 @@ describe('diagnostic redaction', () => {
     expect(performance.now() - started).toBeLessThan(50)
   })
 
+  it('redacts query values carrying internal punctuation and keeps trailing prose punctuation (Round 3 follow-up)', () => {
+    // A token value may contain `@`, `:`, `!`, `$`, `*`, `,` or `|` — the old URL-character
+    // class stopped at the first one, which leaked `@ssw0rd` after redacting only `p`.
+    expect(redactUrlCredentials('https://h/x?password=p@ssw0rd')).toBe('https://h/x?password=[redacted]')
+    expect(redactUrlCredentials('https://h/x?token=tok:abcSECRET')).toBe('https://h/x?token=[redacted]')
+    expect(redactUrlCredentials('https://h/x?token=a!b$c*d,e|f')).toBe('https://h/x?token=[redacted]')
+    // Closing punctuation that belongs to the surrounding prose is trimmed back out.
+    expect(redactUrlCredentials('See [docs](https://h/x?token=abc) for more.'))
+      .toBe('See [docs](https://h/x?token=[redacted]) for more.')
+    expect(redactUrlCredentials('`curl https://h/x?key=abc`')).toBe('`curl https://h/x?key=[redacted]`')
+    expect(redactUrlCredentials('(https://h/x?token=abc).')).toBe('(https://h/x?token=[redacted]).')
+    expect(redactUrlCredentials('https://h/x?token=abc,')).toBe('https://h/x?token=[redacted],')
+    expect(redactUrlCredentials('https://h/x?token=abc!')).toBe('https://h/x?token=[redacted]!')
+    expect(redactUrlCredentials('https://h/x?token=abc>')).toBe('https://h/x?token=[redacted]>')
+    expect(redactUrlCredentials('https://h/x?token=abc"quoted"')).toBe('https://h/x?token=[redacted]"quoted"')
+    expect(redactUrlCredentials('https://h/x?token=abc;other=1')).toBe('https://h/x?token=[redacted];other=1')
+    // A value made only of closing punctuation names no secret.
+    expect(redactUrlCredentials('https://h/x?token=)')).toBe('https://h/x?token=)')
+    // Redaction is idempotent: an already-redacted value (`[redacted]`) must not match again —
+    // running it twice must not produce `[redacted]]` (update.ts redacts at two layers).
+    for (const once of [
+      'https://h/x?access_token=[redacted]&x=1/',
+      redactUrlCredentials('https://h/x?password=p@ssw0rd'),
+      redactUrlCredentials('https://u:SE\tCRET@host'),
+    ]) {
+      expect(redactUrlCredentials(once), once).toBe(once)
+    }
+  })
+
+  it('redacts OAuth fragments, ;-separated params and percent-encoded names (Round 3 follow-up)', () => {
+    expect(redactUrlCredentials('https://h/cb#access_token=SECRET&token_type=bearer'))
+      .toBe('https://h/cb#access_token=[redacted]&token_type=bearer')
+    expect(redactUrlCredentials('https://h/cb#id_token=SECRET')).toBe('https://h/cb#id_token=[redacted]')
+    expect(redactUrlCredentials('https://h/x?code=abc123&state=xyz')).toBe('https://h/x?code=[redacted]&state=xyz')
+    expect(redactUrlCredentials('https://h/x?&token=SECRET')).toBe('https://h/x?&token=[redacted]')
+    expect(redactUrlCredentials('https://h/x?a=1;token=SECRET')).toBe('https://h/x?a=1;token=[redacted]')
+    expect(redactUrlCredentials('https://h/x;token=SECRET')).toBe('https://h/x;token=[redacted]')
+    expect(redactUrlCredentials('https://h/x?x-amz-signature=s1&x-amz-credential=s2&access_key=s3'))
+      .toBe('https://h/x?x-amz-signature=[redacted]&x-amz-credential=[redacted]&access_key=[redacted]')
+    // A percent-encoded name is decoded before the lookup, and the original spelling is kept.
+    expect(redactUrlCredentials('https://h/x?%61ccess_token=SECRET')).toBe('https://h/x?%61ccess_token=[redacted]')
+    // Prose and non-sensitive parameters stay readable.
+    expect(redactUrlCredentials('what ?key=value and ?token=abc')).toBe('what ?key=value and ?token=abc')
+    expect(redactUrlCredentials('https://h/x?monkey=1&state=1')).toBe('https://h/x?monkey=1&state=1')
+  })
+
+  it('detects and redacts whitespace inside URL userinfo (Round 3 follow-up)', () => {
+    // WHATWG `new URL` strips tabs/newlines and a terminal cannot show NBSP/U+2028 either, so
+    // a userinfo split by them is still a credential — and must be redacted, not leaked.
+    const forms: Array<[string, string]> = [
+      ['https://u:SE\tCRET@host', 'https://[redacted]@host'],
+      ['https://u:SE\nCRET@host', 'https://[redacted]@host'],
+      ['https://u:SE\rCRET@host', 'https://[redacted]@host'],
+      ['https://u:SE\u00a0CRET@host', 'https://[redacted]@host'],
+      ['https://u:SE\u2028CRET@host', 'https://[redacted]@host'],
+      ['git+https://u:SE\tCRET@host', 'git+https://[redacted]@host'],
+      ['https:/\\u:SE\tCRET@host', 'https:/\\[redacted]@host'],
+    ]
+    for (const [form, expected] of forms) {
+      expect(urlHasCredentials(form), JSON.stringify(form)).toBe(true)
+      expect(redactUrlCredentials(form), JSON.stringify(form)).toBe(expected)
+      const scanned = redactSecrets(`clone ${form} now`, [])
+      expect(scanned, JSON.stringify(form)).not.toContain('SE')
+      expect(scanned, JSON.stringify(form)).not.toContain('CRET')
+    }
+    // A plain space still separates prose: a URL and an unrelated address are not spliced.
+    expect(redactUrlCredentials('https://host and user@example.com')).toBe('https://host and user@example.com')
+    expect(urlHasCredentials('https://host and user@example.com')).toBe(false)
+  })
+
+  it('keeps the wide query value class linear on 200k characters (Round 3 follow-up)', () => {
+    const longValue = `https://h/x?token=${'a'.repeat(200_000)}`
+    // One token whose value is nearly all punctuation: the trailing-punctuation trim must stay
+    // linear rather than rescan the run.
+    const punctuation = `https://h/x?token=${'!'.repeat(199_999)}x`
+    const repeats = 'https://h/x?token=a|b&state=1 '.repeat(7_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(longValue)).toBe('https://h/x?token=[redacted]')
+    expect(redactUrlCredentials(punctuation)).toBe('https://h/x?token=[redacted]')
+    expect(redactUrlCredentials(repeats)).toBe(repeats.replaceAll('token=a|b', 'token=[redacted]'))
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('keeps the query redaction linear on 200k characters (Round 3 M2)', () => {
     // Near-misses (`?token=` with no value character) are the worst case for the anchored
     // alternation: every `?` must fail fast, never rescan the tail.

@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { applyTuiSignal } from '../src/tui.js'
+import { applyTuiSignal, createAltScreenSession } from '../src/tui.js'
 import { editInExternalEditor, type EditorRunResult } from '../src/core/editor.js'
 
 interface OpenEditor {
@@ -114,6 +114,38 @@ describe('TUI fatal signals around the external editor (M7)', () => {
         rmSync(dir, { recursive: true, force: true })
       }
     }
+  })
+
+  it('writes the final leave-alt-screen sequence on exit even after a raced re-enter (M1)', () => {
+    // The fullscreen alt-screen bookkeeping: `enter` runs once, `leave` is the ordinary
+    // teardown (the shutdown path), and `leaveOnExit` is the process `exit` hook, which
+    // writes the final `\x1b[?1049l` whenever the alt screen was ever entered. A `SIGTERM`
+    // during `Ctrl+G` writes its `1049l` and then a resumed editor handover used to re-enter
+    // the screen; the exit hook must still leave it (before the fix the "currently in alt
+    // screen" flag was already false, so the last `1049l` was skipped and the terminal was
+    // left on the alternate screen).
+    const written: string[] = []
+    const alt = createAltScreenSession(sequence => { written.push(sequence) })
+    alt.enter(true)
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain('\x1b[?1049h')
+    expect(written[0]).toContain('\x1b[?1000h')
+    alt.leave() // shutdown's teardown
+    alt.enter(true) // a spurious re-enter is refused (the screen was entered once)
+    alt.leaveOnExit() // the process exit hook
+    const joined = written.join('')
+    // Exactly one enter and the very last alt-screen sequence written is a leave.
+    expect(joined.split('\x1b[?1049h')).toHaveLength(2)
+    expect(written.at(-1)).toContain('\x1b[?1049l')
+    expect(joined.lastIndexOf('\x1b[?1049h')).toBeLessThan(joined.lastIndexOf('\x1b[?1049l'))
+  })
+
+  it('writes no alt-screen sequence when the alt screen was never entered', () => {
+    const written: string[] = []
+    const alt = createAltScreenSession(sequence => { written.push(sequence) })
+    alt.leave()
+    alt.leaveOnExit()
+    expect(written).toEqual([])
   })
 
   it('exits hard on a second signal once shutdown is in flight', () => {

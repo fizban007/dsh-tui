@@ -59,18 +59,85 @@ const activeEditorDirs = new Set<string>()
  */
 const activeEditorChildren = new Set<ChildProcess>()
 
+/**
+ * Editor children that were already signalled on shutdown but have not exited yet.
+ *
+ * An editor may ignore `SIGTERM`/`SIGHUP` (`trap '' TERM HUP`), and then a first signal is
+ * not enough: these are the children the escalation timer (and the synchronous `exit` sweep
+ * of a forced exit) still has to `SIGKILL`. A child leaves this set the moment it closes.
+ */
+const terminatingEditorChildren = new Set<ChildProcess>()
+
+/** Pending `SIGTERM` → `SIGKILL` escalation timers, one per terminating child. */
+const editorEscalationTimers = new Map<ChildProcess, NodeJS.Timeout>()
+
+/** How long a signalled editor child gets to exit before it is `SIGKILL`ed. */
+const EDITOR_KILL_GRACE_MS = 500
+
 /** How many external editors are running right now. */
 let openEditors = 0
 
 /** True once the one-time `exit` cleanup hook has been installed. */
 let exitCleanupInstalled = false
 
-/** Install the `exit` cleanup hook the first time an editor opens a draft directory. */
+/**
+ * Send `signal` to one editor child, best effort: a child that already exited is simply gone.
+ *
+ * Only the child's own PID is signalled, never its process group. The editor deliberately
+ * runs in this process's foreground process group (an ISIG editor such as `code --wait`
+ * relies on the terminal delivering it Ctrl+C), so a group kill would hit the TUI itself.
+ */
+function killEditorChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal)
+  } catch {
+    /* the child already exited: nothing left to signal */
+  }
+}
+
+/** Stop tracking a child that closed: no escalation timer or forced sweep may target it. */
+function forgetEditorChild(child: ChildProcess): void {
+  activeEditorChildren.delete(child)
+  terminatingEditorChildren.delete(child)
+  const timer = editorEscalationTimers.get(child)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    editorEscalationTimers.delete(child)
+  }
+}
+
+/**
+ * The `exit` hook's synchronous `SIGKILL` sweep.
+ *
+ * `process.exit()` runs `exit` listeners synchronously and then leaves: an unref'd or
+ * still-pending escalation timer never fires, so a child that ignored `SIGTERM` would be
+ * orphaned on the tty. Killing it here takes effect before the process is gone.
+ */
+function killExternalEditorsOnExit(): void {
+  for (const child of [...terminatingEditorChildren, ...activeEditorChildren]) {
+    if (child.pid === undefined) continue
+    try {
+      // `process.kill` is a plain synchronous syscall: `child.kill` would take the same
+      // path, but going straight to the PID keeps the forced sweep independent of the
+      // child handle's state.
+      process.kill(child.pid, 'SIGKILL')
+    } catch {
+      /* already gone */
+    }
+  }
+  terminatingEditorChildren.clear()
+  activeEditorChildren.clear()
+  for (const timer of editorEscalationTimers.values()) clearTimeout(timer)
+  editorEscalationTimers.clear()
+}
+
+/** Install the `exit` cleanup hooks the first time an editor opens a draft directory. */
 function ensureExitCleanupHook(): void {
   if (exitCleanupInstalled) return
   exitCleanupInstalled = true
   try {
     process.on('exit', cleanupExternalEditorTempDirs)
+    process.on('exit', killExternalEditorsOnExit)
   } catch {
     /* a platform without an exit event relies on the signal handlers instead */
   }
@@ -94,23 +161,68 @@ export function cleanupExternalEditorTempDirs(): void {
   }
 }
 
+/** How {@link terminateExternalEditors} signals editor children. */
+export interface TerminateExternalEditorsOptions {
+  /**
+   * Skip the grace period and `SIGKILL` immediately — the forced-exit path (a second fatal
+   * signal, `process.exit`) where no timer will ever get a chance to fire.
+   */
+  force?: boolean
+  /** Grace between the first signal and the `SIGKILL` escalation (default 500 ms). */
+  graceMs?: number
+}
+
 /**
- * Terminate every external editor child that is still running (`SIGTERM` by default).
+ * Terminate every external editor child that is still running, escalating to `SIGKILL`.
  *
  * Called from the TUI's shutdown path BEFORE {@link cleanupExternalEditorTempDirs}: an
  * editor still holding the terminal would otherwise outlive this process, keep the tty in
- * raw/alternate-screen mode and keep editing a draft that is about to be deleted. Each child
- * is dropped from the set as it is signalled, so a second call never re-signals a reused PID;
- * best effort and never throws (a child that already exited is simply gone).
+ * raw/alternate-screen mode and keep editing a draft that is about to be deleted.
+ *
+ * The first signal is `SIGTERM` by default, which a shell-like editor can trap and ignore
+ * (`trap '' TERM HUP`); a timeout then escalates that still-live child to `SIGKILL`, and the
+ * `exit` hook ({@link killExternalEditorsOnExit}) runs the same `SIGKILL` synchronously if
+ * the process leaves before the timer fires. `force: true` skips the grace entirely, for the
+ * hard-exit path where the process is about to vanish. Every child is moved out of the live
+ * set as it is signalled, so a second call never re-signals a reused PID; best effort, never
+ * throws (a child that already exited is simply gone).
  */
-export function terminateExternalEditors(signal: NodeJS.Signals = 'SIGTERM'): void {
-  for (const child of [...activeEditorChildren]) {
+export function terminateExternalEditors(
+  signal: NodeJS.Signals = 'SIGTERM',
+  options: TerminateExternalEditorsOptions = {},
+): void {
+  const graceMs = Math.max(0, Math.floor(options.graceMs ?? EDITOR_KILL_GRACE_MS))
+  const force = options.force === true || signal === 'SIGKILL'
+  const targets = new Set<ChildProcess>([...activeEditorChildren, ...terminatingEditorChildren])
+  for (const child of targets) {
     activeEditorChildren.delete(child)
-    try {
-      child.kill(signal)
-    } catch {
-      /* the child already exited: nothing left to terminate */
+    if (force) {
+      // Forced exit: no timer will fire after this, so sweep the child right now.
+      terminatingEditorChildren.delete(child)
+      const timer = editorEscalationTimers.get(child)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        editorEscalationTimers.delete(child)
+      }
+      killEditorChild(child, 'SIGKILL')
+      continue
     }
+    terminatingEditorChildren.add(child)
+    killEditorChild(child, signal)
+    if (editorEscalationTimers.has(child)) continue
+    const timer = setTimeout(() => {
+      editorEscalationTimers.delete(child)
+      // The child may have exited and been reaped while the timer was pending: only a child
+      // still tracked as terminating is escalated (a closed child is forgotten by then, so
+      // its PID can never be signalled after reuse).
+      if (!terminatingEditorChildren.has(child)) return
+      terminatingEditorChildren.delete(child)
+      killEditorChild(child, 'SIGKILL')
+    }, graceMs)
+    // The escalation never holds the process open on its own: a forced exit kills
+    // synchronously through the `exit` hook instead.
+    timer.unref?.()
+    editorEscalationTimers.set(child, timer)
   }
 }
 
@@ -276,11 +388,11 @@ function defaultRun(command: string, args: string[], opts: EditorRunOptions): Pr
       // signal later — its PID may be reused).
       activeEditorChildren.add(child)
       child.once('error', (error) => {
-        activeEditorChildren.delete(child)
+        forgetEditorChild(child)
         finish({ status: null, signal: null, error })
       })
       child.once('close', (code, signal) => {
-        activeEditorChildren.delete(child)
+        forgetEditorChild(child)
         finish({ status: code, signal: signal ?? null })
       })
     } catch (error) {

@@ -651,6 +651,12 @@ export interface PickerRow { label: string; detail?: string; value: string }
 
 export interface Picker {
   action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config' | 'profile'
+  /**
+   * Identity of the approval request this picker belongs to (`PendingApproval.id`). Part of
+   * the memo key for the wrapped preview rows (see {@link approvalPreviewMemoStats}), so two
+   * different requests that happen to carry the same text never share a cached frame.
+   */
+  approvalId?: string
   title: string
   subtitle?: string
   rows: PickerRow[]
@@ -764,8 +770,124 @@ function previewTextLines(text: string): string[] {
 /** The warning row shown whenever an approval preview contained control characters. */
 export const CONTROL_WARNING_TEXT = '⚠ contains control characters'
 
+/** The most UTF-8 bytes of approval preview payload that are stored and rendered (256 KiB). */
+export const APPROVAL_PREVIEW_MAX_BYTES = 256 * 1024
+
+/** The most logical preview lines a stored/rendered approval payload may carry (5,000). */
+export const APPROVAL_PREVIEW_MAX_LINES = 5_000
+
+/**
+ * The explicit warning row shown when an approval preview payload exceeded the display cap
+ * and was cut: what is on screen is NOT the whole command, and the choice is "reject if
+ * unsure" rather than "approve what is visible".
+ */
+export const APPROVAL_TRUNCATED_WARNING_TEXT = '⚠ command truncated (exceeds display cap — reject if unsure)'
+
+/** UTF-8 byte length of `text` (ASCII fast path; the slow path walks code points). */
+function utf8ByteLength(text: string): number {
+  if (text.length === 0) return 0
+  if (!/[^\x00-\x7f]/.test(text)) return text.length
+  let bytes = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+  }
+  return bytes
+}
+
+/** The longest prefix of `text` that fits in `budget` UTF-8 bytes, on a code-point boundary. */
+function sliceToUtf8Bytes(text: string, budget: number): string {
+  if (budget <= 0 || text.length === 0) return ''
+  if (!/[^\x00-\x7f]/.test(text)) return text.slice(0, budget)
+  let bytes = 0
+  let end = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    const need = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    if (bytes + need > budget) break
+    bytes += need
+    end += ch.length
+  }
+  return text.slice(0, end)
+}
+
+/** Whether a row is one of the canonical warning rows the modal paints above a preview. */
+function isPreviewWarningRow(row: readonly Span[]): boolean {
+  // Both warning rows start with `⚠`: a row with no `⚠` anywhere can never be one, and the
+  // common payload row is rejected without allocating the joined text at all.
+  let joined: string | undefined
+  for (const span of row) {
+    if (!span.text.includes('⚠')) continue
+    joined ??= row.map(part => part.text).join('')
+    const trimmed = joined.trim()
+    return trimmed === CONTROL_WARNING_TEXT || trimmed === APPROVAL_TRUNCATED_WARNING_TEXT
+  }
+  return false
+}
+
+/**
+ * Cut an approval preview payload down to what the modal will store and render: at most
+ * {@link APPROVAL_PREVIEW_MAX_LINES} payload rows and {@link APPROVAL_PREVIEW_MAX_BYTES} UTF-8
+ * bytes. A 1 MB / 50k-line command therefore costs a bounded pass (only the kept prefix is
+ * copied) instead of escaping and wrapping every line on every frame.
+ *
+ * A warning row that a producer already placed (or our own normaliser did) is kept verbatim
+ * and does NOT count against the budget, so normalising an already-capped payload is a fixed
+ * point: the same rows and the same single warning.
+ */
+function capApprovalPreview(preview: readonly Span[][]): { rows: Span[][]; truncated: boolean } {
+  const rows: Span[][] = []
+  let lines = 0
+  let bytes = 0
+  let truncated = false
+  for (const row of preview) {
+    // One pass over the row's spans: the joined text is what the warning test and the byte
+    // budget both need. Rows are kept BY REFERENCE (never cloned): `normalizeCappedPreview`
+    // builds fresh spans, and nothing outside it observes the capped rows.
+    let text = ''
+    for (const span of row) text += span.text
+    if (text.includes('⚠') && isPreviewWarningRow(row)) {
+      rows.push(row)
+      continue
+    }
+    if (lines >= APPROVAL_PREVIEW_MAX_LINES) {
+      truncated = true
+      break
+    }
+    const rowBytes = utf8ByteLength(text)
+    if (bytes + rowBytes > APPROVAL_PREVIEW_MAX_BYTES) {
+      truncated = true
+      let left = APPROVAL_PREVIEW_MAX_BYTES - bytes
+      if (left > 0) {
+        const spans: Span[] = []
+        for (const span of row) {
+          if (left <= 0) break
+          const spanBytes = utf8ByteLength(span.text)
+          if (spanBytes <= left) {
+            spans.push(span)
+            left -= spanBytes
+            continue
+          }
+          const cut = sliceToUtf8Bytes(span.text, left)
+          if (cut.length > 0) spans.push({ ...span, text: cut })
+          left = 0
+        }
+        if (spans.length > 0) rows.push(spans)
+      }
+      break
+    }
+    rows.push(row)
+    lines += 1
+    bytes += rowBytes
+  }
+  return { rows, truncated }
+}
+
 /** Unicode bidi override / isolate / direction-mark characters that reorder what is drawn. */
 const PREVIEW_BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/
+
+/** Everything {@link escapePreviewControls} must rewrite: C0/C1 controls and bidi controls. */
+const PREVIEW_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/
 
 /**
  * Render control and bidi characters VISIBLY instead of letting the terminal gate strip them.
@@ -782,9 +904,9 @@ const PREVIEW_BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/
  */
 export function escapePreviewControls(text: string): { text: string; hasControl: boolean } {
   const source = String(text ?? '')
-  if (!/[\u0000-\u001f\u007f-\u009f]/.test(source) && !PREVIEW_BIDI.test(source)) {
-    return { text: source, hasControl: false }
-  }
+  // One scan rejects the common clean span: a preview of thousands of rows pays for a single
+  // character-class test per span instead of a C0/C1 scan plus a bidi scan.
+  if (!PREVIEW_UNSAFE.test(source)) return { text: source, hasControl: false }
   let out = ''
   let hasControl = false
   for (const ch of source) {
@@ -818,15 +940,42 @@ export function escapePreviewControls(text: string): { text: string; hasControl:
  * view both render the result), so an OSC/APC/DCS-wrapped payload or a `\r` overwrite can
  * never hide behind a stripped escape, no matter who built the preview.
  *
+ * The payload is capped FIRST (see {@link APPROVAL_PREVIEW_MAX_BYTES} /
+ * {@link APPROVAL_PREVIEW_MAX_LINES}): only the kept prefix is escaped and rendered, and the
+ * cut is announced with an explicit `⚠ command truncated …` warning row that leads the
+ * preview (a payload that already carries that notice — Flare stamps it before it reaches the
+ * session log — gets exactly one canonical row, hoisted to the top).
+ *
  * Idempotent: escaping already-escaped text finds nothing to replace, and a preview that
- * already carries the warning row keeps exactly one warning.
+ * already carries a warning row keeps exactly one of each, so normalising an already-capped
+ * payload returns the same rows.
  */
 export function normalizeApprovalPreview(preview: readonly Span[][] | undefined): Span[][] | undefined {
   if (preview === undefined) return undefined
   if (preview.length === 0) return []
+  const { rows: capped, truncated } = capApprovalPreview(preview)
+  return normalizeCappedPreview(capped, truncated)
+}
+
+/**
+ * The escape + warning half of {@link normalizeApprovalPreview}, on rows that were already
+ * capped (so the memo in {@link resolveApprovalPreview} can cap once, key the cache on the
+ * capped rows, and only pay for escaping and warning on a cache miss).
+ */
+function normalizeCappedPreview(capped: readonly Span[][], truncated: boolean): Span[][] {
   const escapedRows: Span[][] = []
   let hasControl = false
-  for (const row of preview) {
+  let warnedControl = false
+  let noticedTruncated = false
+  for (const row of capped) {
+    if (isPreviewWarningRow(row)) {
+      // A warning row already present keeps ONE canonical copy at the top rather than being
+      // escaped as payload text (which would hide it among the command's own lines).
+      const trimmed = row.map(span => span.text).join('').trim()
+      if (trimmed === APPROVAL_TRUNCATED_WARNING_TEXT) noticedTruncated = true
+      else warnedControl = true
+      continue
+    }
     const spans: Span[] = []
     for (const span of row) {
       const result = escapePreviewControls(span.text)
@@ -839,11 +988,16 @@ export function normalizeApprovalPreview(preview: readonly Span[][] | undefined)
     }
     escapedRows.push(spans)
   }
-  // A preview that already states the warning keeps its own row(s); escape anything that
-  // slipped through but never add a second warning.
-  const warned = preview.some(row => plain(row).includes(CONTROL_WARNING_TEXT))
-  if (warned || !hasControl) return escapedRows
-  return [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...escapedRows]
+  const leading: Span[][] = []
+  if (truncated || noticedTruncated) {
+    leading.push([{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true }])
+  }
+  // The canonical warning row is re-emitted whenever anything was escaped OR a copy was
+  // already present: the old copy is dropped from the body (so it always leads the preview)
+  // and never duplicated, which keeps re-normalising a warned payload a fixed point.
+  if (hasControl || warnedControl) leading.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
+  if (leading.length === 0) return escapedRows
+  return [...leading, ...escapedRows]
 }
 
 /**
@@ -858,11 +1012,57 @@ function previewWrappedRows(preview: readonly Span[][], width: number): Span[][]
   const body = Math.max(1, width - 4)
   const rows: Span[][] = []
   for (const line of preview) {
+    // Fast path: a printable-ASCII line that already fits the body and carries no whitespace
+    // run or edge space comes out of compaction and wrapping unchanged, so a 5,000-row
+    // preview does not run the compactor and the sanitizer/wrapper over every row.
+    const quick = plainPreviewRow(line, body)
+    if (quick !== undefined) {
+      rows.push(quick)
+      continue
+    }
     const compacted = compactPreviewLine(line)
     if (compacted.length === 0 || plain(compacted).trim().length === 0) continue
     for (const wrapped of wrapParagraphs(compacted, body)) rows.push(wrapped.spans)
   }
   return rows
+}
+
+/**
+ * The wrapped form of a row that needs neither wrapping nor a sanitising pass: printable
+ * ASCII only (so `sanitizeTerminalText` is a no-op), no whitespace run inside a span (which
+ * `compactPreviewLine` would collapse) and short enough to fit `body`. Compaction's own two
+ * steps — one leading space off the first span, one trailing space off the last — are applied
+ * here, so the result is exactly what the slow path (`compactPreviewLine` → `wrapParagraphs`
+ * → `wrapSpans` → `mergeSpans`) produces, in a fraction of the allocations.
+ */
+function plainPreviewRow(line: readonly Span[], body: number): Span[] | undefined {
+  const out: Span[] = []
+  for (const span of line) {
+    if (span.text.length === 0) continue
+    if (!/^[\x20-\x7e]+$/.test(span.text) || span.text.includes('  ')) return undefined
+    out.push({ ...span })
+  }
+  if (out.length === 0) return undefined
+  const first = out[0]
+  if (first !== undefined && first.text.startsWith(' ')) {
+    first.text = first.text.slice(1)
+    if (first.text.length === 0) out.shift()
+  }
+  const last = out[out.length - 1]
+  if (last !== undefined && last.text.endsWith(' ')) {
+    last.text = last.text.slice(0, -1)
+    if (last.text.length === 0) out.pop()
+  }
+  if (out.length === 0) return undefined
+  let width = 0
+  let text = ''
+  for (const span of out) {
+    width += span.text.length
+    text += span.text
+  }
+  // A whitespace-only row takes the slow path, which drops it (`plain(compacted).trim()`).
+  if (width > body || /^ *$/.test(text)) return undefined
+  return mergeSpans(out)
 }
 
 /** How many rows the FULL (unclipped) preview occupies at `width`: the inspect view scrolls these. */
@@ -894,18 +1094,26 @@ function hiddenPreviewRow(width: number): RenderedLine {
   }
 }
 
-function previewRows(
-  preview: readonly Span[][],
+/** Rail `rows` (already wrapped) with the `…` cut marker on the last painted row when clipped. */
+function previewRowsFrom(
+  rows: readonly (readonly Span[])[],
   width: number,
   maxRows: number = PREVIEW_MAX_ROWS,
 ): RenderedLine[] {
-  const rows = previewWrappedRows(preview, width)
   // A caller may pass 0 to drop the preview entirely: on a very short terminal the choices
   // come first and the preview gets no rows at all rather than pushing them off screen.
   const cap = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : PREVIEW_MAX_ROWS))
   if (cap === 0) return []
   const shown = rows.slice(0, cap)
-  return shown.map((spans, index) => railedPreview(spans, width, rows.length > cap && index === shown.length - 1))
+  return shown.map((spans, index) => railedPreview([...spans], width, rows.length > cap && index === shown.length - 1))
+}
+
+function previewRows(
+  preview: readonly Span[][],
+  width: number,
+  maxRows: number = PREVIEW_MAX_ROWS,
+): RenderedLine[] {
+  return previewRowsFrom(previewWrappedRows(preview, width), width, maxRows)
 }
 
 /**
@@ -1041,6 +1249,9 @@ export function pickerInspectWindow(picker: Picker, width: number, maxLines: num
   return Math.max(1, left - optionRows)
 }
 
+/** Memo for {@link approvalPreview}, keyed by the `items` array identity and the lookup. */
+const approvalPreviewLookupMemo = new WeakMap<readonly Item[], Map<string, Span[][] | null>>()
+
 /**
  * A core, profile-agnostic preview for the approval modal: the command a shell call would
  * run, or the file path a file tool would touch. Read from the `tool-call` item carrying
@@ -1053,6 +1264,26 @@ export function approvalPreview(
 ): Span[][] | undefined {
   const callId = approval.callId
   if (callId === undefined || callId.length === 0) return undefined
+  // Look the preview up ONCE per (items array, tool, call id): the map parse of a 1 MB tool
+  // call plus its control-character escaping is not something to repeat on every timer tick
+  // of an open approval modal. `items` is replaced on any transcript change (a WeakMap entry
+  // then dies with it); the length in the key covers an in-place push.
+  const key = `${approval.toolName}\u0000${callId}\u0000${items.length}`
+  const byKey = approvalPreviewLookupMemo.get(items)
+  const hit = byKey?.get(key)
+  if (hit !== undefined) return hit === null ? undefined : hit
+  const computed = computeApprovalPreview(approval, items, callId) ?? null
+  if (byKey === undefined) approvalPreviewLookupMemo.set(items, new Map([[key, computed]]))
+  else byKey.set(key, computed)
+  return computed === null ? undefined : computed
+}
+
+/** The un-memoised preview build (see {@link approvalPreview}). */
+function computeApprovalPreview(
+  approval: Pick<PendingApproval, 'toolName' | 'callId'>,
+  items: readonly Item[],
+  callId: string,
+): Span[][] | undefined {
   const call = items.find(
     (item): item is Extract<Item, { kind: 'tool-call' }> =>
       item.kind === 'tool-call' && item.callId === callId && item.name === approval.toolName,
@@ -1102,6 +1333,216 @@ export function approvalPreview(
   return preview(rows, escapedPath.hasControl)
 }
 
+/** One approval preview as a frame paints it: the normalised rows and their wrap at a width. */
+interface ApprovalPreviewFrame {
+  /** Capped, escaped, warned rows (`pickerLines` paints these). */
+  source: Span[][]
+  /** Those rows wrapped to the picker body at the frame's width (`v` scrolls these). */
+  wrapped: Span[][]
+  /** Whether a command/path body sits behind the warning rows (`v` is only offered then). */
+  hasBody: boolean
+}
+
+const EMPTY_PREVIEW_FRAME: ApprovalPreviewFrame = { source: [], wrapped: [], hasBody: false }
+
+/** How many approval preview frames are memoised (the modal shows one at a time). */
+const APPROVAL_PREVIEW_MEMO_LIMIT = 4
+
+/** How many widths/headers one preview object keeps in the identity fast path. */
+const APPROVAL_PREVIEW_IDENTITY_LIMIT = 4
+
+/**
+ * Memoised approval preview frames, keyed by
+ * `(approvalId, previewText, width, title, subtitle)`.
+ *
+ * The approval modal re-renders on every timer tick and keypress with the SAME payload, and
+ * a 1 MB / 50k-line command would otherwise be re-escaped and re-wrapped twice per frame
+ * (`pickerPreviewRowCount` for the `v` scroll math and `pickerLines` for the painted rows).
+ * The key carries everything that changes the frame — the request id, the payload text (and
+ * a style fingerprint so a differently styled preview is never served from another one's
+ * entry), the width the rows were wrapped at, and the title/subtitle whose control characters
+ * decide the header warning row — so any change rebuilds and any repeat is a lookup.
+ *
+ * The payload text in the key is the CAPPED text (≤ 5,000 rows / 256 KiB), never the raw
+ * 1 MB command: capping is bounded work, while hashing a 1 MB string on every frame is not.
+ * A rebuild is also bound to the preview rows object itself (`identityMemo`): the app
+ * memoises the profile preview and the core tool-call lookup, so a re-render passes the very
+ * same array and resolves in one WeakMap lookup with no scan at all.
+ */
+const approvalPreviewMemo = new Map<string, ApprovalPreviewFrame>()
+/** Identity fast path: the same preview rows object → its frames, by `(id, width, title, subtitle)`. */
+const approvalPreviewIdentityMemo = new WeakMap<Span[][], Map<string, ApprovalPreviewFrame>>()
+let approvalPreviewMemoHits = 0
+let approvalPreviewMemoMisses = 0
+
+/** Memo counters for tests: frames served from the cache, frames rebuilt, entries kept. */
+export interface ApprovalPreviewMemoStats {
+  hits: number
+  misses: number
+  size: number
+}
+
+export function approvalPreviewMemoStats(): ApprovalPreviewMemoStats {
+  return { hits: approvalPreviewMemoHits, misses: approvalPreviewMemoMisses, size: approvalPreviewMemo.size }
+}
+
+/** Drop every memoised approval preview frame and reset its counters (tests, long sessions). */
+export function resetApprovalPreviewMemo(): void {
+  approvalPreviewMemo.clear()
+  approvalPreviewMemoHits = 0
+  approvalPreviewMemoMisses = 0
+}
+
+/**
+ * The `previewText` half of the memo key, plus a style fingerprint: the capped rows' text
+ * (rows separated by `\u0002`) behind an integer hash of their span styling, so two payloads
+ * with the same text but different styling (a `$ ` prompt, a warn-coloured notice) never
+ * share a frame.
+ */
+function approvalPreviewPayloadKey(rows: readonly Span[][]): string {
+  const parts: string[] = []
+  let style = 0
+  for (const row of rows) {
+    let text = ''
+    let rowStyle = 0
+    for (const span of row) {
+      text += span.text
+      let code = 0
+      if (span.bold === true) code += 1
+      if (span.dim === true) code += 2
+      if (span.italic === true) code += 4
+      if (span.underline === true) code += 8
+      if (span.inverse === true) code += 16
+      if (span.strikethrough === true) code += 32
+      if (span.href !== undefined) code += 64
+      const color = span.color ?? ''
+      for (let i = 0; i < color.length; i += 1) code = (Math.imul(code, 33) + color.charCodeAt(i)) | 0
+      const bg = span.bg ?? ''
+      for (let i = 0; i < bg.length; i += 1) code = (Math.imul(code, 33) + bg.charCodeAt(i)) | 0
+      rowStyle = (Math.imul(rowStyle, 31) + code) | 0
+    }
+    parts.push(text)
+    style = (Math.imul(style, 31) + rowStyle) | 0
+  }
+  return `${style}\u0000${parts.join('\u0002')}`
+}
+
+/** Store a frame under its content key, evicting the oldest entry past the limit. */
+function cacheApprovalPreviewFrame(key: string, frame: ApprovalPreviewFrame): void {
+  approvalPreviewMemo.set(key, frame)
+  while (approvalPreviewMemo.size > APPROVAL_PREVIEW_MEMO_LIMIT) {
+    const oldest = approvalPreviewMemo.keys().next()
+    if (oldest.done === true) break
+    approvalPreviewMemo.delete(oldest.value)
+  }
+}
+
+/** Bind `frame` to the preview rows object itself, so the next frame resolves in O(1). */
+function rememberApprovalPreviewIdentity(preview: Span[][], metaKey: string, frame: ApprovalPreviewFrame): void {
+  let byMeta = approvalPreviewIdentityMemo.get(preview)
+  if (byMeta === undefined) {
+    byMeta = new Map()
+    approvalPreviewIdentityMemo.set(preview, byMeta)
+  }
+  byMeta.set(metaKey, frame)
+  while (byMeta.size > APPROVAL_PREVIEW_IDENTITY_LIMIT) {
+    const oldest = byMeta.keys().next()
+    if (oldest.done === true) break
+    byMeta.delete(oldest.value)
+  }
+}
+
+/** Whether `source` already carries the canonical control-character warning row. */
+function hasControlWarningRow(source: readonly Span[][]): boolean {
+  return source.some(row => isPreviewWarningRow(row) && row.map(span => span.text).join('').trim() === CONTROL_WARNING_TEXT)
+}
+
+/**
+ * The approval preview frame for `picker` at `width`: normalised (capped, escaped, warned),
+ * wrapped, and whether it has a body to inspect.
+ *
+ * Two lookups, cheapest first:
+ * 1. the preview rows OBJECT (`approvalPreviewIdentityMemo`) — the app memoises the profile
+ *    preview and the core tool-call lookup, so a timer tick or keypress passes the identical
+ *    array and resolves without scanning anything;
+ * 2. the content key `(approvalId, previewText, width, title, subtitle)` built from the
+ *    CAPPED rows — a fresh array with the same payload (or a rebuilt picker) reuses the
+ *    escaped + wrapped frame instead of redoing the work.
+ *
+ * Only a genuine miss caps → escapes → wraps. Every non-approval picker is computed directly
+ * (the preview is an approval-modal feature).
+ */
+function resolveApprovalPreview(picker: Picker, width: number): ApprovalPreviewFrame {
+  if (picker.action !== 'approval') {
+    const source = picker.preview ?? []
+    if (source.length === 0) return EMPTY_PREVIEW_FRAME
+    return {
+      source: [...source],
+      wrapped: previewWrappedRows(source, width),
+      hasBody: source.some(row => !isPreviewWarningRow(row)),
+    }
+  }
+  // (approvalId, width, title, subtitle): everything besides the payload that changes the
+  // frame (the title/subtitle's control characters decide the header warning row).
+  const metaKey = `${picker.approvalId ?? ''}\u0000${width}\u0000${picker.title}\u0000${picker.subtitle ?? ''}`
+  const preview = picker.preview
+  if (preview !== undefined) {
+    const identityHit = approvalPreviewIdentityMemo.get(preview)?.get(metaKey)
+    if (identityHit !== undefined) {
+      approvalPreviewMemoHits += 1
+      return identityHit
+    }
+  }
+  // Cap FIRST: bounded work (≤ 5,000 rows / 256 KiB) whatever the payload size, and the
+  // content key below is built from the capped rows rather than the raw 1 MB command.
+  const { rows: capped, truncated } = capApprovalPreview(preview ?? [])
+  const contentKey = `${metaKey}\u0000${truncated ? 1 : 0}\u0000${approvalPreviewPayloadKey(capped)}`
+  const contentHit = approvalPreviewMemo.get(contentKey)
+  if (contentHit !== undefined) {
+    approvalPreviewMemoHits += 1
+    if (preview !== undefined) rememberApprovalPreviewIdentity(preview, metaKey, contentHit)
+    return contentHit
+  }
+  approvalPreviewMemoMisses += 1
+  let source = normalizeCappedPreview(capped, truncated)
+  // An approval's title and reason/subtitle are attacker-influenced text too (`safe
+  // \x1b]0;HIDDEN\x07 ok` would otherwise paint as `safe  ok`, hiding the payload from the
+  // user who is asked to approve): they raise the same single warning row as the preview,
+  // sharing a row the payload already carries rather than adding a second one.
+  const headerControl = escapePreviewControls(picker.title).hasControl
+    || (picker.subtitle !== undefined && escapePreviewControls(picker.subtitle).hasControl)
+  if (headerControl && !hasControlWarningRow(source)) {
+    source = [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...source]
+  }
+  const frame: ApprovalPreviewFrame = {
+    source,
+    wrapped: previewWrappedRows(source, width),
+    hasBody: source.some(row => !isPreviewWarningRow(row)),
+  }
+  cacheApprovalPreviewFrame(contentKey, frame)
+  if (preview !== undefined) rememberApprovalPreviewIdentity(preview, metaKey, frame)
+  return frame
+}
+
+/**
+ * How many wrapped preview rows the picker's `v` inspect view scrolls at `width`: exactly the
+ * row list {@link pickerLines} paints, including the `⚠ contains control characters` /
+ * `⚠ command truncated …` warning rows that the preview or an approval's title or subtitle
+ * contributes (wrapped at this width). 0 when the preview has no body to inspect — a lone
+ * warning row with no command behind it — so `v` is only offered when there is something to
+ * scroll.
+ *
+ * Deriving the inspect scroll math from this (instead of from the normalised preview alone)
+ * is what keeps `End`/`↓` reaching the very last line when the title or reason carried
+ * control characters: the warning row takes painted rows too. Both this and
+ * {@link pickerLines} read the same memoised frame, so the wrap is computed once per frame.
+ */
+export function pickerPreviewRowCount(picker: Picker, width: number): number {
+  const frame = resolveApprovalPreview(picker, width)
+  if (!frame.hasBody) return 0
+  return frame.wrapped.length
+}
+
 /**
  * The picker body: title, subtitle, an optional prominent preview, rows with the selected
  * one on the band, "N of M" and the key hint. `maxRows` is the vertical budget the rows may use (the caller takes it
@@ -1136,7 +1577,7 @@ export function pickerLines(
   const subtitleEscaped = isApproval && picker.subtitle !== undefined
     ? escapePreviewControls(picker.subtitle)
     : undefined
-  const headerControl = titleEscaped.hasControl || subtitleEscaped?.hasControl === true
+  // (`previewSourceFor` applies the same header-control check to raise the warning row.)
   const titleRow: RenderedLine = { spans: [{ text: ` ${fitText(titleEscaped.text, labelWidth)}`, bold: true }], decor: 1 }
   const subtitleText = subtitleEscaped?.text ?? picker.subtitle
   const subtitleLines: string[] = []
@@ -1149,20 +1590,16 @@ export function pickerLines(
   // Flare's shell/file safety previews included): the compact modal and the `v` inspect
   // view both render these rows, so neither can hide a control-character payload. A title
   // or subtitle that carried control characters shares the same single warning row.
-  let previewSource: readonly Span[][] | undefined = isApproval
-    ? normalizeApprovalPreview(picker.preview)
-    : picker.preview
-  if (headerControl) {
-    const rows = previewSource ?? []
-    if (!rows.some(row => plain(row).includes(CONTROL_WARNING_TEXT))) {
-      previewSource = [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...rows]
-    }
-  }
-  const hasPreview = previewSource !== undefined && previewSource.length > 0
-  const previewAll = hasPreview && previewSource !== undefined ? previewWrappedRows(previewSource, width) : []
+  // `resolveApprovalPreview` is shared with `pickerPreviewRowCount` (and memoised by
+  // `(approvalId, previewText, width, title, subtitle)`), so the inspect screen's scroll
+  // math counts exactly these rows and a huge payload is wrapped ONCE per frame, not twice.
+  const previewFrame = resolveApprovalPreview(picker, width)
+  const previewSource = previewFrame.source
+  const hasPreview = previewSource.length > 0
+  const previewAll = previewFrame.wrapped
   // A lone warning row is not something `v` can scroll: only rows with real content make
   // the modal advertise the full-command view.
-  const previewHasBody = previewSource?.some(row => !plain(row).includes(CONTROL_WARNING_TEXT)) === true
+  const previewHasBody = previewFrame.hasBody
   const inspect = view.inspect === true && isApproval && previewAll.length > 0
   let subtitleShown: string[] = subtitleLines
   let previewOut: RenderedLine[] = []
@@ -1293,8 +1730,8 @@ export function pickerLines(
       if (left >= 2) { spacer = true; blankBeforeHint = true; left -= 2 }
       else if (left === 1) { blankBeforeHint = true; left -= 1 }
     }
-  } else if (hasPreview && previewSource !== undefined) {
-    previewOut = previewRows(previewSource, width, previewMax)
+  } else if (hasPreview) {
+    previewOut = previewRowsFrom(previewAll, width, previewMax)
     if (previewHasBody) hint = '↑↓ move · v full command · enter · esc'
   }
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'

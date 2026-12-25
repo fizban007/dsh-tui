@@ -18,11 +18,13 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  closeSync,
   cpSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -30,6 +32,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -202,16 +205,35 @@ export function displayRepoUrl(url: string): string {
  */
 const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9.-]*\+)*https?:[\\/]*[^\s/?#]{1,512}@/i
 
+/** A URL-scheme prefix: `https:`, `file:`, `ssh:`, `codecommit::`, `fakehelper::…`. */
+const URL_SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i
+
+/**
+ * Whitespace or control characters that are refused EVERYWHERE in a repository value, even
+ * in a local path: C0 controls and DEL, plus every whitespace character except the plain
+ * ASCII space (`[^\S ]` = `\s` minus ` `: tab, newline, CR, VT, FF, NBSP, U+2028, …).
+ */
+const HARD_WHITESPACE = /[\x00-\x1f\x7f]|[^\S ]/
+
 /**
  * Whether a repository argument is a local filesystem path rather than a URL: absolute
  * (`/srv/repo`), explicitly relative (`./repo`, `../repo`, `~/repo`), a Windows drive path,
  * or a relative name that is an existing directory on disk. Such a value can contain an `@`
  * or a `scheme:` fragment (`/tmp/https:foo@/repo`) without embedding any credential — git
  * reads it as a path.
+ *
+ * A value carrying a URL scheme is NEVER a path, not even when a directory with exactly that
+ * name exists in the current directory: `mkdir -p 'https:/TOK@h.invalid/r.git'` followed by
+ * `--repo https://TOK@h.invalid/r.git` must not be able to skip the credential rejection, and
+ * a remote helper URL (`fakehelper::x`) names a transport, not a directory. `://` is refused
+ * outright; a `<scheme>:` prefix is refused too, except the single-letter Windows drive form
+ * (`C:\repo`, `C:/repo`), which is checked first.
  */
 function looksLikeFilesystemPath(token: string): boolean {
   if (token.length === 0) return false
-  if (/^(?:\/|~\/|\.{1,2}[\\/]|[A-Za-z]:[\\/])/.test(token)) return true
+  if (/^[A-Za-z]:[\\/]/.test(token)) return true
+  if (token.includes('://') || URL_SCHEME_PREFIX.test(token)) return false
+  if (/^(?:\/|~\/|\.{1,2}[\\/])/.test(token)) return true
   try {
     return existsSync(token) && statSync(token).isDirectory()
   } catch {
@@ -297,7 +319,13 @@ function validateRepoUrl(url: string): void {
   // `new URL` (and git) silently strip tabs and newlines: `https://u:SE\tCRET@host` or
   // `https:\t//u:SECRET@host` would otherwise slip past the credential check. Refused
   // outright, and never echoed (the value may carry a password).
-  if (/[\s\x00-\x1f\x7f]/.test(url)) {
+  //
+  // A plain ASCII space is the one exception, and only inside a real local filesystem path
+  // (`/tmp/My Repos/dsh-tui`), which is not a URL at all. `looksLikeFilesystemPath` refuses
+  // every scheme-prefixed / `://` value (L1), so `https://host/a b` is still rejected, and
+  // every other whitespace character (tab, newline, NBSP, U+2028 …) or control character is
+  // refused everywhere, path or not.
+  if (HARD_WHITESPACE.test(url) || (url.includes(' ') && !looksLikeFilesystemPath(url.trim()))) {
     throw new UpdateInputError('repository URL must not contain whitespace or control characters')
   }
   if (hasEmbeddedUrlCredentials(url)) {
@@ -489,6 +517,22 @@ export function gitSafetyArgs(cmd: string, args: readonly string[]): string[] {
 }
 
 /**
+ * An inherited `GIT_ALLOW_PROTOCOL` with the `ext` transport removed.
+ *
+ * Git's allow-list is a colon-separated set of transports, and `ext::` is the only one that
+ * hands its address to a local command. `-c protocol.ext.allow=never` on every network git
+ * command already refuses it, so the list only needs `ext` stripped — a hardcoded allow-list
+ * would break remote helpers a user's git install legitimately uses (`codecommit::`,
+ * `gcrypt::`, `persistent-https`, custom `helper::`). `undefined` means "leave unset": the
+ * variable was unset, or named nothing but `ext`.
+ */
+function withoutExtProtocol(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const parts = value.split(':').filter(part => part.length > 0 && part.toLowerCase() !== 'ext')
+  return parts.length === 0 ? undefined : parts.join(':')
+}
+
+/**
  * Direct child PIDs of `pid`, best effort: Linux exposes them in
  * `/proc/<pid>/task/<tid>/children` (one list per thread), other POSIX systems get
  * `pgrep -P`. Never throws — a missing `/proc`, a vanished task or an absent `pgrep` all
@@ -529,6 +573,27 @@ function directChildPids(pid: number): number[] {
 }
 
 /**
+ * A token identifying ONE process across PID reuse: its start time, from `/proc/<pid>/stat`
+ * field 22 (clock ticks since boot). A remembered descendant is only ever signalled while
+ * the PID still reports the same start time, so a helper that exited and whose PID was
+ * handed to an unrelated process is dropped from the sweep instead of being killed. Returns
+ * `undefined` where `/proc` is unavailable (the sweep then falls back to plain liveness).
+ */
+function processStartTime(pid: number): string | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    // Field 2 (`comm`) is the only one that may contain spaces or parentheses: resume after
+    // the LAST `)` so the remaining fields line up from field 3 (`state`).
+    const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    const start = after[19]
+    return start !== undefined && /^[0-9]+$/.test(start) ? start : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Default runner: an async `spawn` with a deadline and a non-interactive git environment.
  *
  * The child is tracked through the call's `AbortSignal`: aborting it kills the child with
@@ -543,11 +608,15 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
   const env: NodeJS.ProcessEnv = {
     ...(opts.env ?? process.env),
     GIT_TERMINAL_PROMPT: '0',
-    // Pinned after the inherited environment: a user's `GIT_ALLOW_PROTOCOL=ext:file` (or
-    // `core.protocol.allow`) would otherwise re-allow the `ext::` transport that the
-    // `-c protocol.ext.allow=never` flag on every network git command forbids.
-    GIT_ALLOW_PROTOCOL: 'file:git:ssh:http:https',
   }
+  // `ext::` is blocked by `-c protocol.ext.allow=never` on every network git command, so
+  // only the `ext` transport is stripped from an inherited allow-list instead of pinning a
+  // hardcoded list: `GIT_ALLOW_PROTOCOL=file:git:ssh:http:https` would break the legitimate
+  // remote helpers an install may rely on (`codecommit::`, `gcrypt::`, `persistent-https`,
+  // `fakehelper::…`). A list holding only `ext` (or none at all) leaves the variable unset.
+  const allowProtocol = withoutExtProtocol(env.GIT_ALLOW_PROTOCOL)
+  if (allowProtocol === undefined) delete env.GIT_ALLOW_PROTOCOL
+  else env.GIT_ALLOW_PROTOCOL = allowProtocol
   // Clone + full install + build on a slow network/laptop can take minutes; a shorter default
   // kills a healthy update halfway through its build.
   const timeoutMs = opts.timeoutMs ?? 300_000
@@ -566,22 +635,74 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
     let killing = false
     /**
      * Direct children of a killed non-detached child (a prompt-blocked `ssh` helper), by
-     * PID. A non-detached child shares our process group, so it is signalled by PID; its
-     * own children are remembered here so they can be signalled too — and killed off with
-     * SIGKILL even after the direct child exited and they were re-parented to init.
+     * PID, with the process start time recorded when it was first seen: a bare PID can be
+     * reused by an unrelated process once the helper exits, and this sweep must never kill
+     * a stranger. `undefined` (no `/proc`, e.g. macOS) falls back to plain liveness.
      */
-    const descendants = new Set<number>()
+    const descendants = new Map<number, string | undefined>()
+    /** Remember a direct child of the child we are about to signal (never overwrites). */
+    const trackDescendant = (pid: number): void => {
+      if (!descendants.has(pid)) descendants.set(pid, processStartTime(pid))
+    }
+    /** Whether a remembered PID is still the process we saw: alive AND the same start time. */
+    const descendantAlive = (pid: number): boolean => {
+      if (!processAlive(pid)) return false
+      const recorded = descendants.get(pid)
+      if (recorded === undefined) return true
+      const current = processStartTime(pid)
+      return current === undefined || current === recorded
+    }
+    /** Drop remembered PIDs that exited (or were reused), so the sweep never signals them. */
+    const pruneDescendants = (): void => {
+      for (const pid of [...descendants.keys()]) {
+        if (!descendantAlive(pid)) descendants.delete(pid)
+      }
+    }
+    /** Signal every remembered descendant of a non-detached child (best effort). */
+    const signalDescendants = (sig: NodeJS.Signals): void => {
+      pruneDescendants()
+      for (const pid of [...descendants.keys()]) {
+        try {
+          process.kill(pid, sig)
+        } catch {
+          // ESRCH: the descendant is already gone (EPERM is left for the next sweep).
+          if (sig !== 'SIGKILL') descendants.delete(pid)
+        }
+      }
+      if (sig === 'SIGKILL') descendants.clear()
+    }
+    /**
+     * Wait out the kill grace for a surviving helper (an `ssh` sitting on a passphrase
+     * prompt that traps SIGTERM), pruning PIDs that already exited, then SIGKILL whatever is
+     * left — synchronously before this call settles, so the caller returning (or exiting)
+     * can never orphan it.
+     */
+    const sweepDescendants = async (): Promise<void> => {
+      const deadline = Date.now() + RUNNER_KILL_GRACE_MS
+      pruneDescendants()
+      while (descendants.size > 0 && Date.now() < deadline) {
+        await new Promise<void>(done => { setTimeout(done, 10) })
+        pruneDescendants()
+      }
+      signalDescendants('SIGKILL')
+    }
     const finish = (result: UpdateRunnerResult): void => {
       if (settled) return
       settled = true
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
-      // Keep the SIGKILL escalation timer alive while a tracked descendant may still be
-      // running: settling this call must not leave a prompt-blocked `ssh` behind.
-      if (killTimer !== undefined && !(killing && descendants.size > 0)) {
+      if (killTimer !== undefined) {
         clearTimeout(killTimer)
         killTimer = undefined
       }
       signal?.removeEventListener('abort', onAbort)
+      // A killed non-detached child may have left a helper behind (the `ssh` that ignored
+      // SIGTERM and was re-parented to init). Finish it off BEFORE settling: settling first
+      // and relying on a timer would let a caller that exits (an aborted `update`, a test
+      // process) drop the pending SIGKILL and orphan it.
+      if (killing && descendants.size > 0) {
+        void sweepDescendants().then(() => { resolve(result) })
+        return
+      }
       resolve(result)
     }
     const resultFor = (code: number | null, exitSignal: NodeJS.Signals | null): UpdateRunnerResult => {
@@ -599,18 +720,6 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
         stderr,
         ...(reason === undefined ? {} : { error: reason }),
       }
-    }
-    /** Signal every remembered descendant of a non-detached child (best effort). */
-    const signalDescendants = (sig: NodeJS.Signals): void => {
-      for (const pid of [...descendants]) {
-        try {
-          process.kill(pid, sig)
-        } catch {
-          // ESRCH: the descendant is already gone (EPERM is left for the next sweep).
-          if (sig !== 'SIGKILL') descendants.delete(pid)
-        }
-      }
-      if (sig === 'SIGKILL') descendants.clear()
     }
     /**
      * Signal the child. A detached child leads its own process group, so the group kill
@@ -631,7 +740,7 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
           /* fall through to the child handle */
         }
       } else if (child.pid !== undefined) {
-        for (const pid of directChildPids(child.pid)) descendants.add(pid)
+        for (const pid of directChildPids(child.pid)) trackDescendant(pid)
         signalDescendants(sig)
       }
       try {
@@ -1232,14 +1341,24 @@ const UPDATE_LOCK_NAME = 'dsh-tui-update.lock'
 /** Suffix of the one-shot helper lock that serialises breaking a stale update lock. */
 const UPDATE_LOCK_BREAK_SUFFIX = '.break'
 
-/** How old a `.break` helper lock must be before another updater treats it as abandoned. */
-const UPDATE_LOCK_BREAK_STALE_MS = 3_000
+/** How long another updater waits for a live `.break` holder before reporting it. */
+const UPDATE_LOCK_BREAK_WAIT_MS = 1_000
 
 /** How long the loser of the `.break` helper waits before retrying the atomic install. */
 const UPDATE_LOCK_RETRY_MS = 15
 
+/** How many times the `.break` helper loop may spin while a helper comes and goes. */
+const UPDATE_LOCK_BREAK_ATTEMPTS = 2_000
+
 /** How many install attempts a run makes while other updaters keep breaking the same stale lock. */
 const UPDATE_LOCK_ATTEMPTS = 8
+
+/**
+ * `link(2)` failure codes that mean "this filesystem has no hard links": vfat, exFAT, SMB
+ * shares and some FUSE mounts answer `EPERM`/`ENOTSUP`/`EXDEV`/`ENOSYS` instead of linking.
+ * The lock then falls back to an exclusive `O_EXCL` create.
+ */
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS'])
 
 /**
  * The checkout's git directory without asking git: `<root>/.git` when it is a directory, or
@@ -1302,17 +1421,194 @@ function sleepSync(ms: number): void {
  * file (the old `writeFileSync(..., 'wx')` exposed an empty file between `open` and `write`,
  * which a second updater read as "corrupt = stale" and broke), and `link` fails with `EEXIST`
  * rather than truncating another run's lock. The temp file is always unlinked afterwards.
+ *
+ * Some filesystems have no hard links at all (vfat, exFAT, SMB shares, a few FUSE mounts)
+ * and answer `link(2)` with `EPERM`/`ENOTSUP`/`EXDEV`/`ENOSYS`. Only in that case — never
+ * for `EEXIST`, which means another run owns the path — the bytes are written through an
+ * exclusive `O_EXCL` create instead, which still refuses to overwrite a live holder.
  */
 function linkUpdateLock(path: string, content: string): void {
   const tmp = `${path}.tmp.${process.pid}.${randomUUID()}`
   try {
     writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
-    linkSync(tmp, path)
+    try {
+      linkSync(tmp, path)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'EEXIST' || code === undefined || !LINK_UNSUPPORTED_CODES.has(code)) throw error
+    }
+    const fd = openSync(path, 'wx', 0o600)
+    try {
+      writeSync(fd, content)
+    } catch (error) {
+      // A half-written fallback lock is worse than none: remove it before reporting.
+      try {
+        rmSync(path, { force: true })
+      } catch {
+        /* the write error is the one worth reporting */
+      }
+      throw error
+    } finally {
+      closeSync(fd)
+    }
   } finally {
     try {
       unlinkSync(tmp)
     } catch {
       /* never created, or already unlinked */
+    }
+  }
+}
+
+/**
+ * Why a lock path cannot be used, when it is not a regular file: `a directory`, `a symlink`
+ * or `not a regular file`. `undefined` means "usable" — either nothing is there yet or it is
+ * an ordinary file. lstat (not stat) so a symlink is reported as the link it is instead of
+ * as whatever it points at.
+ */
+function lockPathProblem(path: string): string | undefined {
+  let stats: ReturnType<typeof lstatSync>
+  try {
+    stats = lstatSync(path)
+  } catch {
+    return undefined
+  }
+  if (stats.isFile()) return undefined
+  if (stats.isSymbolicLink()) return 'a symlink'
+  if (stats.isDirectory()) return 'a directory'
+  return 'not a regular file'
+}
+
+/**
+ * Remove temp files a killed updater left behind (`<lock>.tmp.<pid>.<uuid>` and the same for
+ * the `.break` helper). Only files whose recorded PID is gone are removed: a live run may be
+ * between its write and its `link`, and deleting its temp would fail that install for no
+ * reason.
+ */
+function cleanupStaleLockTemps(gitDir: string): void {
+  let entries: string[]
+  try {
+    entries = readdirSync(gitDir)
+  } catch {
+    return
+  }
+  const prefixes = [`${UPDATE_LOCK_NAME}.tmp.`, `${UPDATE_LOCK_NAME}${UPDATE_LOCK_BREAK_SUFFIX}.tmp.`]
+  for (const entry of entries) {
+    const prefix = prefixes.find(candidate => entry.startsWith(candidate))
+    if (prefix === undefined) continue
+    const pidText = entry.slice(prefix.length).split('.', 1)[0] ?? ''
+    if (!/^[0-9]+$/.test(pidText)) continue
+    const pid = Number.parseInt(pidText, 10)
+    if (!Number.isSafeInteger(pid) || pid <= 0 || processAlive(pid)) continue
+    try {
+      rmSync(join(gitDir, entry), { force: true })
+    } catch {
+      /* another run's cleanup, or an unremovable file: harmless either way */
+    }
+  }
+}
+
+/**
+ * Break a stale lock, serialised through the `<lock>.break` helper lock.
+ *
+ * The helper lock carries the same `<pid>\n<token>\n` bytes as the lock itself and is judged
+ * stale by whether its recorded PID is alive — never by its age. A breaker that is merely
+ * slow (SIGSTOP, a laptop suspend, NFS clock skew) must keep the helper: judging by mtime
+ * let a second updater take the helper over, install its own fresh lock, and then have the
+ * first one unlink that live lock on resume.
+ *
+ * Only the holder of the helper lock unlinks the lock, and it re-reads the lock's exact
+ * bytes immediately before unlinking: if the bytes changed (a fresh lock was installed in
+ * the meantime) the lock is left alone and the next install attempt reports its live holder.
+ */
+function breakStaleUpdateLock(
+  lockPath: string,
+  breakPath: string,
+  content: string,
+): { ok: true } | { ok: false; error: string } {
+  const waitUntil = Date.now() + UPDATE_LOCK_BREAK_WAIT_MS
+  let holding = false
+  try {
+    for (let attempt = 0; attempt < UPDATE_LOCK_BREAK_ATTEMPTS && !holding; attempt += 1) {
+      const breakProblem = lockPathProblem(breakPath)
+      if (breakProblem !== undefined) {
+        return { ok: false, error: `Update lock helper path is ${breakProblem}: ${breakPath}` }
+      }
+      try {
+        linkUpdateLock(breakPath, content)
+        holding = true
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'EEXIST') {
+          return { ok: false, error: `could not break the stale update lock: ${messageOf(error)}` }
+        }
+      }
+      // Someone holds the helper: alive means "another updater is clearing the same stale
+      // lock right now" (wait briefly, then say so); dead or corrupt means it was abandoned.
+      let helperPid: number | undefined
+      try {
+        helperPid = updateLockPid(readFileSync(breakPath, 'utf8'))
+      } catch {
+        continue // vanished between the link and the read: try to take it again
+      }
+      if (helperPid !== undefined && processAlive(helperPid)) {
+        if (Date.now() >= waitUntil) {
+          return {
+            ok: false,
+            error: `Another update (PID ${helperPid}) is clearing the stale update lock ${lockPath}; if it is stuck, remove ${breakPath} and ${lockPath}`,
+          }
+        }
+        sleepSync(UPDATE_LOCK_RETRY_MS)
+        continue
+      }
+      // A dead breaker's helper (or corrupt content) is removed here — never the lock itself.
+      try {
+        rmSync(breakPath, { force: true })
+      } catch {
+        /* the next attempt reports whatever is left */
+      }
+    }
+    if (!holding) {
+      return { ok: false, error: `could not acquire the update lock helper ${breakPath} (another update keeps taking it)` }
+    }
+    // Under the helper: re-read the lock and unlink it only if it still holds the very bytes
+    // that were judged stale, and its holder is still dead.
+    let judged: string | undefined
+    try {
+      const problem = lockPathProblem(lockPath)
+      if (problem !== undefined) return { ok: false, error: `Update lock path is ${problem}: ${lockPath}` }
+      judged = readFileSync(lockPath, 'utf8')
+    } catch {
+      judged = undefined // vanished: nothing left to break
+    }
+    if (judged !== undefined) {
+      const pid = updateLockPid(judged)
+      if (pid === undefined || !processAlive(pid)) {
+        let current: string | undefined
+        try {
+          current = readFileSync(lockPath, 'utf8')
+        } catch {
+          current = undefined
+        }
+        if (current === judged) {
+          try {
+            rmSync(lockPath, { force: true })
+          } catch {
+            /* the retry after this reports the real failure */
+          }
+        }
+      }
+    }
+    return { ok: true }
+  } finally {
+    if (holding) {
+      try {
+        rmSync(breakPath, { force: true })
+      } catch {
+        /* best effort: an orphaned helper is judged stale by its dead pid */
+      }
     }
   }
 }
@@ -1337,15 +1633,16 @@ export function acquireUpdateLock(
   const token = randomUUID()
   const content = updateLockContent(token)
   const breakPath = `${path}${UPDATE_LOCK_BREAK_SUFFIX}`
+  // Temp files left by an updater killed between its write and its `link` are swept first,
+  // so a crashed run never accumulates `<lock>.tmp.*` debris in the git directory.
+  cleanupStaleLockTemps(gitDir)
   for (let attempt = 0; attempt < UPDATE_LOCK_ATTEMPTS; attempt += 1) {
-    // A directory (or anything else that is not a regular file) at the lock path is a broken
-    // installation, not a concurrent update: say exactly that instead of claiming another
-    // update holds it forever. Checked before the link so the error is the same either way.
-    try {
-      if (!lstatSync(path).isFile()) return { ok: false, path, error: `Update lock path is a directory: ${path}` }
-    } catch {
-      /* nothing at the lock path yet: the link below creates it */
-    }
+    // A directory, a symlink or anything else that is not a regular file at the lock path is
+    // a broken installation, not a concurrent update: say exactly that instead of claiming
+    // another update holds it forever. Checked before the link so the error is the same
+    // either way.
+    const problem = lockPathProblem(path)
+    if (problem !== undefined) return { ok: false, path, error: `Update lock path is ${problem}: ${path}` }
     try {
       linkUpdateLock(path, content)
       return { ok: true, path, token }
@@ -1358,7 +1655,8 @@ export function acquireUpdateLock(
     // Something appeared at the lock path: read it to see whether its holder is alive.
     let holderText: string
     try {
-      if (!lstatSync(path).isFile()) return { ok: false, path, error: `Update lock path is a directory: ${path}` }
+      const appeared = lockPathProblem(path)
+      if (appeared !== undefined) return { ok: false, path, error: `Update lock path is ${appeared}: ${path}` }
       holderText = readFileSync(path, 'utf8')
     } catch {
       // The lock vanished between the link and the read: try to install ours again.
@@ -1372,55 +1670,11 @@ export function acquireUpdateLock(
         error: `Another update (PID ${holder}) holds ${path}; if stale after PID reuse, remove ${path}`,
       }
     }
-    // Stale lock (the holder is gone, or the content is corrupt). Serialise the break: only
-    // the winner of the `O_EXCL` `.break` helper ever unlinks it.
-    let breakWinner = false
-    try {
-      writeFileSync(breakPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
-      breakWinner = true
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code
-      if (code !== 'EEXIST') {
-        return { ok: false, path, error: `could not break the stale update lock: ${messageOf(error)}` }
-      }
-      // Another updater is breaking the same stale lock. Clear a `.break` abandoned by a
-      // breaker killed hard, then wait briefly and retry the install — never unlink here.
-      try {
-        if (Date.now() - lstatSync(breakPath).mtimeMs > UPDATE_LOCK_BREAK_STALE_MS) rmSync(breakPath, { force: true })
-      } catch {
-        /* the helper lock is already gone */
-      }
-      sleepSync(UPDATE_LOCK_RETRY_MS)
-      continue
-    }
-    if (breakWinner) {
-      try {
-        // Re-read under the helper lock: the lock may have changed hands since the check
-        // above, and a live holder's lock is never removed.
-        let currentText: string | undefined
-        try {
-          currentText = readFileSync(path, 'utf8')
-        } catch {
-          currentText = undefined // vanished: nothing left to break
-        }
-        if (currentText !== undefined) {
-          const current = updateLockPid(currentText)
-          if (current === undefined || !processAlive(current)) {
-            try {
-              rmSync(path, { force: true })
-            } catch {
-              /* the retry below reports the real failure */
-            }
-          }
-        }
-      } finally {
-        try {
-          rmSync(breakPath, { force: true })
-        } catch {
-          /* best effort: an orphaned helper ages out via UPDATE_LOCK_BREAK_STALE_MS */
-        }
-      }
-    }
+    // Stale lock (the holder is gone, or the content is corrupt). Serialise the break through
+    // the `.break` helper lock: only its holder ever unlinks the lock, and only the exact
+    // bytes it judged stale (see breakStaleUpdateLock).
+    const broken = breakStaleUpdateLock(path, breakPath, content)
+    if (!broken.ok) return { ok: false, path, error: broken.error }
   }
   return { ok: false, path, error: `could not acquire the update lock ${path} (another update keeps taking it)` }
 }

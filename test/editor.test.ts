@@ -1,6 +1,9 @@
+import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   cleanupExternalEditorTempDirs,
@@ -468,6 +471,103 @@ describe('editInExternalEditor', () => {
     expect(() => terminateExternalEditors()).not.toThrow()
     expect(isExternalEditorOpen()).toBe(false)
   })
+
+  it('escalates to SIGKILL when an editor traps and ignores SIGTERM/SIGHUP', async () => {
+    // A shell-like editor can `trap '' TERM HUP`: the first signal is not enough, and an
+    // orphaned editor on the tty would keep the terminal in raw/alternate-screen mode with
+    // nobody left to restore it. The escalation kills that child after a short grace.
+    const dir = tempDir()
+    const pidFile = join(dir, 'editor.pid')
+    const script = join(dir, 'stubborn-editor.sh')
+    writeFileSync(script, ['#!/bin/sh', "trap '' TERM HUP", 'echo $$ > "$PID_FILE"', 'while :; do sleep 1; done', ''].join('\n'))
+    chmodSync(script, 0o755)
+    const pending = editInExternalEditor('draft', {
+      cwd: dir,
+      env: { ...process.env, EDITOR: script, PID_FILE: pidFile },
+    })
+    const pid = await waitForPid(pidFile)
+    expect(() => process.kill(pid, 0)).not.toThrow()
+    terminateExternalEditors('SIGTERM', { graceMs: 50 })
+    // It ignored SIGTERM, so it only dies once the grace expires and SIGKILL lands.
+    await waitForGone(pid)
+    const result = await pending
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('editor terminated by SIGKILL')
+    expect(isExternalEditorOpen()).toBe(false)
+  })
+
+  it('force: true SIGKILLs a stubborn editor immediately (the hard-exit path)', async () => {
+    // A second fatal signal exits the process at once: no timer can fire, so the forced path
+    // must send SIGKILL synchronously.
+    const dir = tempDir()
+    const pidFile = join(dir, 'editor.pid')
+    const script = join(dir, 'stubborn-editor.sh')
+    writeFileSync(script, ['#!/bin/sh', "trap '' TERM HUP", 'echo $$ > "$PID_FILE"', 'while :; do sleep 1; done', ''].join('\n'))
+    chmodSync(script, 0o755)
+    const pending = editInExternalEditor('draft', {
+      cwd: dir,
+      env: { ...process.env, EDITOR: script, PID_FILE: pidFile },
+    })
+    const pid = await waitForPid(pidFile)
+    terminateExternalEditors('SIGTERM', { force: true, graceMs: 600_000 })
+    const result = await pending
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('editor terminated by SIGKILL')
+    await waitForGone(pid)
+  })
+
+  it('sweeps a still-terminating editor on a later forced call (no PID reuse)', async () => {
+    // A child already signalled stays tracked until it closes: a later forced sweep (the exit
+    // hook / second signal) still kills it, and a child that already closed is never signalled.
+    const dir = tempDir()
+    const pidFile = join(dir, 'editor.pid')
+    const script = join(dir, 'stubborn-editor.sh')
+    writeFileSync(script, ['#!/bin/sh', "trap '' TERM HUP", 'echo $$ > "$PID_FILE"', 'while :; do sleep 1; done', ''].join('\n'))
+    chmodSync(script, 0o755)
+    const pending = editInExternalEditor('draft', {
+      cwd: dir,
+      env: { ...process.env, EDITOR: script, PID_FILE: pidFile },
+    })
+    const pid = await waitForPid(pidFile)
+    // A grace far beyond the test: the timer will never be what kills it.
+    terminateExternalEditors('SIGTERM', { graceMs: 600_000 })
+    expect(() => process.kill(pid, 0)).not.toThrow()
+    terminateExternalEditors('SIGKILL', { force: true })
+    await waitForGone(pid)
+    const result = await pending
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('editor terminated by SIGKILL')
+  })
+
+  it('SIGKILLs a stubborn editor synchronously when the TUI process exits', async () => {
+    // A real process exit (the TUI's hard exit, or the exit hook after the shutdown timeout)
+    // kills pending timers: only a synchronous sweep in the `exit` listener can still take an
+    // editor that ignored SIGTERM down, so it is never orphaned on the tty.
+    const dir = tempDir()
+    const pidFile = join(dir, 'editor.pid')
+    const script = join(dir, 'stubborn-editor.sh')
+    writeFileSync(script, ['#!/bin/sh', "trap '' TERM HUP", 'echo $$ > "$PID_FILE"', 'while :; do sleep 1; done', ''].join('\n'))
+    chmodSync(script, 0o755)
+    const editorModule = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'core', 'editor.ts')).href
+    const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href
+    const runner = join(dir, 'runner.mjs')
+    writeFileSync(runner, [
+      `import { readFileSync } from 'node:fs'`,
+      `import { editInExternalEditor, terminateExternalEditors } from ${JSON.stringify(editorModule)}`,
+      'const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))',
+      `void editInExternalEditor('draft', { cwd: ${JSON.stringify(dir)}, env: { ...process.env, EDITOR: ${JSON.stringify(script)}, PID_FILE: ${JSON.stringify(pidFile)} } })`,
+      `for (let i = 0; i < 500; i += 1) { await sleep(10); try { if (readFileSync(${JSON.stringify(pidFile)}, 'utf8').trim().length > 0) break } catch {} }`,
+      // A first signal whose grace will never expire, then leave at once: only the
+      // synchronous `exit` sweep can still kill the editor.
+      `terminateExternalEditors('SIGTERM', { graceMs: 600000 })`,
+      'process.exit(0)',
+      '',
+    ].join('\n'))
+    execFileSync(process.execPath, ['--import', tsxLoader, runner], { cwd: dir, timeout: 30_000 })
+    const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true)
+    await waitForGone(pid)
+  }, 40_000)
 })
 
 /** Wait for a pid file written by a spawned editor script to hold a usable pid. */

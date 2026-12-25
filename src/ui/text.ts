@@ -360,6 +360,14 @@ export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
     if (text.length === 0) continue
     // Printable ASCII wraps one character per cell, with no segmentation.
     if (PRINTABLE_ASCII.test(text)) {
+      // Fast path: the whole span fits on the current row, so no per-cell split is needed
+      // (merging one-cell spans would put exactly this span back). A 5,000-row preview of
+      // short ASCII lines therefore does not allocate a span object per character.
+      if (used + text.length <= w) {
+        lines[lines.length - 1]!.push({ ...span, text })
+        used += text.length
+        continue
+      }
       for (const ch of text) {
         if (used + 1 > w && used > 0) { lines.push([]); used = 0 }
         lines[lines.length - 1]!.push({ ...span, text: ch })

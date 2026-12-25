@@ -707,6 +707,31 @@ describe('Wave 1C: Flare approval previews (bold action, quiet safety verdict)',
     ])
   })
 
+  it('puts a capped payload\u2019s truncation notice on its own row for shell and file approvals', () => {
+    // `plugins/flare/src/safety.js` cuts a payload at the display cap and stamps
+    // `⚠ command truncated (exceeds display cap — reject if unsure)` on its own line. The
+    // profile keeps that line as its own row (never folded into the path or command), which
+    // is what lets `chrome.ts` hoist it to a top-level truncation warning row.
+    const notice = '⚠ command truncated (exceeds display cap — reject if unsure)'
+    const shell = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_shell', reason: `SystemOne safety score 0.38 is below automatic threshold 0.85 · command: echo ok\n${notice} (cwd /repo)` },
+      stateWith(),
+    )
+    expect(shell?.preview).toEqual([
+      [{ text: '$ ', color: 'shell', bold: true }, { text: 'echo ok', color: 'code' }],
+      [{ text: '  ', dim: true }, { text: notice, color: 'code' }],
+      [{ text: 'cwd /repo', dim: true }],
+    ])
+    const file = flareProfile.approval?.customizeApproval?.(
+      { ...base, toolName: 'flare_file_op', reason: `SystemOne safety score 0.12 is below automatic threshold 0.85 · write: src/ui/App.tsx\n${notice}` },
+      stateWith(),
+    )
+    expect(file?.preview).toEqual([
+      [{ text: 'write: ', color: 'warn', bold: true }, { text: 'src/ui/App.tsx', color: 'code' }],
+      [{ text: '  ', dim: true }, { text: notice, color: 'code' }],
+    ])
+  })
+
   it('does not split on a separator that belongs to the verdict', () => {
     // A ` · ` in the verdict text is only a separator when what follows looks like an action.
     const view = flareProfile.approval?.customizeApproval?.(

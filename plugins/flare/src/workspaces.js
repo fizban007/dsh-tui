@@ -145,9 +145,11 @@ function gitIgnoredRelPaths(repoRoot, relPaths) {
       child = spawn('git', [
         '-c', 'core.excludesFile=/dev/null',
         // `check-ignore` reads the index, and reading the index runs `core.fsmonitor`,
-        // which is a command taken from the repository's own config: a cloned repo could
-        // therefore execute arbitrary code on the first diff. `core.hooksPath=/dev/null`
-        // is belt-and-braces for the same class of repository-configured commands.
+        // which is a command taken from the repository's own config: a `.git/config`
+        // written by an agent or an external tool could therefore execute arbitrary code
+        // on the first diff, not just one that arrives fully formed from a clone.
+        // `core.hooksPath=/dev/null` is belt-and-braces for the same class of
+        // repository-configured commands (`core.fsmonitor` need not come from a hook).
         '-c', 'core.fsmonitor=false',
         '-c', 'core.hooksPath=/dev/null',
         'check-ignore', '-z', '--stdin',

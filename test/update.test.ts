@@ -1,10 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_UPDATE_REPO,
   UpdateInputError,
@@ -38,7 +38,23 @@ function temp(prefix: string): string {
   return dir
 }
 
+/**
+ * `DSH_TUI_UPDATE_REPO` in the host environment must never influence a test: the suite runs
+ * with it cleared, and restores whatever the caller had afterwards, so
+ * `DSH_TUI_UPDATE_REPO=https://example.invalid/r.git npx vitest run test/update.test.ts`
+ * passes exactly like a clean environment.
+ */
+let inheritedUpdateRepo: string | undefined
+
+beforeEach(() => {
+  inheritedUpdateRepo = process.env.DSH_TUI_UPDATE_REPO
+  delete process.env.DSH_TUI_UPDATE_REPO
+})
+
 afterEach(() => {
+  if (inheritedUpdateRepo === undefined) delete process.env.DSH_TUI_UPDATE_REPO
+  else process.env.DSH_TUI_UPDATE_REPO = inheritedUpdateRepo
+  inheritedUpdateRepo = undefined
   vi.restoreAllMocks()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -2893,6 +2909,109 @@ describe('runUpdate: --ref validation, checkout lock, ext:: block and describeFa
       expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
     })
 
+    it('reports a symlink at the lock path as a symlink, not as a directory', () => {
+      const gitDir = temp('dsh-tui-lock-link-')
+      const path = join(gitDir, LOCK_NAME)
+      const target = join(temp('dsh-tui-lock-link-target-'), 'elsewhere')
+      writeFileSync(target, 'not a lock\n')
+      symlinkSync(target, path)
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(false)
+      if (!lock.ok) expect(lock.error).toBe(`Update lock path is a symlink: ${path}`)
+      // Neither the link nor its target was touched.
+      expect(lstatSync(path).isSymbolicLink()).toBe(true)
+      expect(readFileSync(target, 'utf8')).toBe('not a lock\n')
+    })
+
+    it('clears a dead breaker\'s .break helper but never unlinks a live lock (L2)', () => {
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      // A stale lock plus a `.break` left by a breaker that died before unlinking it.
+      const gitDir = temp('dsh-tui-lock-dead-break-')
+      const path = join(gitDir, LOCK_NAME)
+      const breakPath = `${path}.break`
+      writeFileSync(path, `${dead}\nlegacy-stale\n`)
+      writeFileSync(breakPath, `${dead}\nbreaker-token\n`)
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(true)
+      expect(readFileSync(path, 'utf8')).toMatch(LOCK_CONTENT)
+      // The dead helper is gone; only the live lock remains.
+      expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
+
+      // A live lock next to a dead `.break` is refused before the helper is even considered:
+      // nothing is unlinked, and the lock's exact bytes are untouched.
+      const liveDir = temp('dsh-tui-lock-dead-break-live-')
+      const livePath = join(liveDir, LOCK_NAME)
+      const liveBreak = `${livePath}.break`
+      const held = `${process.pid}\nlive-holder-token\n`
+      writeFileSync(livePath, held)
+      writeFileSync(liveBreak, `${dead}\nbreaker-token\n`)
+      const refused = acquireUpdateLock(liveDir)
+      expect(refused.ok).toBe(false)
+      if (!refused.ok) {
+        expect(refused.error).toBe(`Another update (PID ${process.pid}) holds ${livePath}; if stale after PID reuse, remove ${livePath}`)
+      }
+      expect(readFileSync(livePath, 'utf8')).toBe(held)
+      expect(readFileSync(liveBreak, 'utf8')).toBe(`${dead}\nbreaker-token\n`)
+    })
+
+    it('refuses to steal a .break helper held by a live breaker, however old it is (L2)', () => {
+      // Staleness of `.break` is judged by its recorded PID, not by its mtime: a breaker that
+      // is suspended (or on an NFS share with skewed clocks) keeps the helper, and the second
+      // updater reports it instead of deleting a lock the first one is about to install.
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      const gitDir = temp('dsh-tui-lock-live-break-')
+      const path = join(gitDir, LOCK_NAME)
+      const breakPath = `${path}.break`
+      const stale = `${dead}\nlegacy-stale\n`
+      const helper = `${process.pid}\nlive-breaker\n`
+      writeFileSync(path, stale)
+      writeFileSync(breakPath, helper)
+      // An hour-old helper lock: the old mtime rule would have deleted it immediately.
+      const hourAgo = new Date(Date.now() - 3_600_000)
+      utimesSync(breakPath, hourAgo, hourAgo)
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(false)
+      if (!lock.ok) {
+        expect(lock.error).toBe(
+          `Another update (PID ${process.pid}) is clearing the stale update lock ${path}; if it is stuck, remove ${breakPath} and ${path}`,
+        )
+      }
+      // The live breaker's helper and the stale lock it is about to replace are both intact.
+      expect(readFileSync(breakPath, 'utf8')).toBe(helper)
+      expect(readFileSync(path, 'utf8')).toBe(stale)
+    }, 20_000)
+
+    it('fails clearly when the .break helper path is a directory (L2)', () => {
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      const gitDir = temp('dsh-tui-lock-break-dir-')
+      const path = join(gitDir, LOCK_NAME)
+      const breakPath = `${path}.break`
+      writeFileSync(path, `${dead}\nlegacy-stale\n`)
+      mkdirSync(breakPath)
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(false)
+      if (!lock.ok) expect(lock.error).toBe(`Update lock helper path is a directory: ${breakPath}`)
+      // No spin, and the directory is left exactly as it was.
+      expect(lstatSync(breakPath).isDirectory()).toBe(true)
+    })
+
+    it('sweeps temp files left by a dead updater but keeps a live run\'s (L2)', () => {
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      const gitDir = temp('dsh-tui-lock-tmp-sweep-')
+      const deadTmp = join(gitDir, `${LOCK_NAME}.tmp.${dead}.11111111-2222-3333-4444-555555555555`)
+      const deadBreakTmp = join(gitDir, `${LOCK_NAME}.break.tmp.${dead}.66666666-7777-8888-9999-000000000000`)
+      const liveTmp = join(gitDir, `${LOCK_NAME}.tmp.${process.pid}.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`)
+      writeFileSync(deadTmp, 'abandoned\n')
+      writeFileSync(deadBreakTmp, 'abandoned helper\n')
+      writeFileSync(liveTmp, 'a live run is between write and link\n')
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(true)
+      expect(existsSync(deadTmp)).toBe(false)
+      expect(existsSync(deadBreakTmp)).toBe(false)
+      // The live run's temp file is untouched: deleting it would fail its install.
+      expect(existsSync(liveTmp)).toBe(true)
+    })
+
     it('releases the lock only while it still holds this run\'s exact pid and token', () => {
       const gitDir = temp('dsh-tui-lock-release-')
       const path = join(gitDir, LOCK_NAME)
@@ -3455,30 +3574,132 @@ describe('runUpdate: Round 3 hardening (M2 error redaction, URL whitespace, loca
     ]) {
       expect(resolveRepoUrl({ repo, packageRoot: empty, env: {} }), repo).toBe(repo)
     }
-    // A relative name that is an existing directory with a credential-looking name is a path too.
-    const cwd = process.cwd()
-    try {
-      process.chdir(dir)
-      expect(resolveRepoUrl({ repo: 'https:foo@/repo', packageRoot: empty, env: {} })).toBe('https:foo@/repo')
-    } finally {
-      process.chdir(cwd)
-    }
     // A real credential URL is still refused after the path exception.
     expect(() => resolveRepoUrl({ repo: 'https://u:SECRET@host/repo.git', packageRoot: empty, env: {} }))
       .toThrow('must not embed credentials')
   })
 
-  it.skipIf(process.platform === 'win32')('pins GIT_ALLOW_PROTOCOL so a user env cannot re-enable ext::', async () => {
+  it('never treats a scheme-prefixed value as a local path, even when a directory of that name exists (L1)', async () => {
+    // `mkdir -p 'https:/TOKSECRET@h.invalid/r.git'` used to make the value "an existing
+    // directory", which skipped `hasEmbeddedUrlCredentials` — so `--repo
+    // https://TOKSECRET@h.invalid/r.git` (or even the relative `https:…` spelling) sailed
+    // past the credential rejection. A URL scheme is never a filesystem path.
+    const empty = globalRoot()
+    const dir = temp('dsh-tui-update-scheme-cwd-')
+    const cwd = process.cwd()
+    mkdirSync(join(dir, 'https:', 'TOKSECRET@h.invalid'), { recursive: true })
+    mkdirSync(join(dir, 'https:/TOKSECRET@h.invalid/r.git'), { recursive: true })
+    mkdirSync(join(dir, 'fakehelper::x'), { recursive: true })
+    try {
+      process.chdir(dir)
+      for (const repo of [
+        'https://TOKSECRET@h.invalid/r.git',
+        'https:/TOKSECRET@h.invalid/r.git',
+        'https:foo@/repo',
+        'https:user:TOKSECRET@h.invalid/r.git',
+      ]) {
+        let caught: unknown
+        try {
+          resolveRepoUrl({ repo, packageRoot: empty, env: {} })
+        } catch (error) {
+          caught = error
+        }
+        expect(caught, repo).toBeInstanceOf(UpdateInputError)
+        expect((caught as Error).message, repo).toContain('must not embed credentials')
+        expect((caught as Error).message, repo).not.toContain('TOKSECRET')
+      }
+      // And through `runUpdate`: exit 2, nothing run, nothing leaked.
+      const { runner, calls } = scripted()
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo: 'https://TOKSECRET@h.invalid/r.git', runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      expect(calls).toHaveLength(0)
+      expect([...io.lines, ...io.errors].join('\n')).not.toContain('TOKSECRET')
+      // A `helper::` transport is not a path either, but it is a legitimate remote helper —
+      // no credential, so it passes validation.
+      expect(resolveRepoUrl({ repo: 'fakehelper::x', packageRoot: empty, env: {} })).toBe('fakehelper::x')
+    } finally {
+      process.chdir(cwd)
+    }
+  })
+
+  it('allows plain ASCII spaces in a verified local filesystem path but nowhere else (L5)', async () => {
+    const empty = globalRoot()
+    const root = temp('dsh-tui-update-space-')
+    const spaced = join(root, 'My Repos', 'dsh-tui')
+    mkdirSync(spaced, { recursive: true })
+    // A real local directory with a space in its name is a path git can clone from.
+    expect(resolveRepoUrl({ repo: spaced, packageRoot: empty, env: {} })).toBe(spaced)
+    expect(displayRepoUrl(spaced)).toBe(spaced)
+    // A relative existing directory with a space is a path too.
+    const cwd = process.cwd()
+    try {
+      process.chdir(root)
+      expect(resolveRepoUrl({ repo: 'My Repos/dsh-tui', packageRoot: empty, env: {} })).toBe('My Repos/dsh-tui')
+      expect(resolveRepoUrl({ repo: './My Repos', packageRoot: empty, env: {} })).toBe('./My Repos')
+      // A space in a URL — or in anything that is not a verified path — is still refused.
+      for (const repo of [
+        'https://host/a b/repo.git',
+        'https://host/My Repos/dsh-tui',
+        'fakehelper::a b',
+        'not-a-path with space',
+        'file:///tmp/My Repos',
+        'https://My Repos.corp/r.git',
+      ]) {
+        expect(() => resolveRepoUrl({ repo, packageRoot: empty, env: {} }), repo).toThrow(UpdateInputError)
+        expect(() => resolveRepoUrl({ repo, packageRoot: empty, env: {} }), repo).toThrow('whitespace or control characters')
+      }
+      // Every other whitespace/control character is refused even inside a real path (leading
+      // and trailing whitespace is trimmed by `resolveRepoUrl` before validation, so the
+      // characters are injected into the middle of the path).
+      for (const ch of ['\t', '\n', '\r', '\u000b', '\u000c', '\u00a0', '\u2028', '\u0000', '\u007f']) {
+        const repo = spaced.replace(' ', ch)
+        expect(() => resolveRepoUrl({ repo, packageRoot: empty, env: {} }), JSON.stringify(repo)).toThrow('whitespace or control characters')
+      }
+    } finally {
+      process.chdir(cwd)
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('strips only ext from GIT_ALLOW_PROTOCOL and keeps custom remote helpers working (L4)', async () => {
+    // `GIT_ALLOW_PROTOCOL` is git's allow-list of transports. Pinning our own list
+    // (`file:git:ssh:http:https`) blocked legitimate remote helpers (`codecommit::`,
+    // `gcrypt::`, `persistent-https`, custom `helper::`), so the runner only strips `ext`
+    // — the one transport that runs a local command — and leaves the variable unset when
+    // nothing else remains. `-c protocol.ext.allow=never` still blocks `ext::` on its own.
     const bin = temp('dsh-tui-update-allow-bin-')
     const shim = join(bin, 'git')
-    writeFileSync(shim, '#!/bin/sh\nprintf "%s\\n" "$GIT_ALLOW_PROTOCOL"\nprintf "%s\\n" "$GIT_TERMINAL_PROMPT"\n')
+    writeFileSync(shim, '#!/bin/sh\nprintf "PROTO=<%s>\\n" "$GIT_ALLOW_PROTOCOL"\nprintf "PROMPT=<%s>\\n" "$GIT_TERMINAL_PROMPT"\nprintf "ARGS=<%s>\\n" "$*"\n')
     chmodSync(shim, 0o755)
-    const result = await defaultRunner('git', ['ls-remote', '--tags', '--refs', 'https://example.invalid/r.git'], {
-      cwd: bin,
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, GIT_ALLOW_PROTOCOL: 'ext:file' },
-    })
-    expect(result.ok, result.stderr).toBe(true)
-    expect(result.stdout.trim().split('\n')).toEqual(['file:git:ssh:http:https', '0'])
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.GIT_ALLOW_PROTOCOL
+    const runShim = async (allowProtocol: string | undefined, url = 'https://example.invalid/r.git'): Promise<string[]> => {
+      const env: NodeJS.ProcessEnv = { ...cleanEnv, PATH: `${bin}:${process.env.PATH ?? ''}` }
+      if (allowProtocol !== undefined) env.GIT_ALLOW_PROTOCOL = allowProtocol
+      const result = await defaultRunner('git', ['ls-remote', '--tags', '--refs', url], { cwd: bin, env })
+      expect(result.ok, result.stderr).toBe(true)
+      return result.stdout.trim().split('\n')
+    }
+    // `ext` is stripped, everything else the user allowed survives — `ext::` cannot be
+    // re-enabled through the environment, and the `-c protocol.ext.allow=never` flag is on
+    // the network command either way.
+    const stripped = await runShim('ext:file:fakehelper')
+    expect(stripped[0]).toBe('PROTO=<file:fakehelper>')
+    expect(stripped[1]).toBe('PROMPT=<0>')
+    expect(stripped[2]).toContain('protocol.ext.allow=never')
+    expect((await runShim('file:EXT:git'))[0]).toBe('PROTO=<file:git>')
+    // A list of nothing but `ext`, or no list at all, leaves the variable unset — so a
+    // custom helper transport (`fakehelper::x`, `codecommit::…`) is never blocked by a
+    // hardcoded allow-list.
+    expect((await runShim('ext'))[0]).toBe('PROTO=<>')
+    expect((await runShim(undefined))[0]).toBe('PROTO=<>')
+    expect((await runShim('ext', 'fakehelper::repo'))[0]).toBe('PROTO=<>')
+    expect((await runShim('ext:file', 'fakehelper::repo'))[0]).toBe('PROTO=<file>')
+    // And the validator accepts a helper URL without mistaking it for a local path.
+    expect(resolveRepoUrl({ repo: 'fakehelper::repo', packageRoot: globalRoot(), env: {} })).toBe('fakehelper::repo')
+    expect(resolveRepoUrl({ repo: 'codecommit::us-east-1://repo', packageRoot: globalRoot(), env: {} })).toBe('codecommit::us-east-1://repo')
+    expect(() => resolveRepoUrl({ repo: 'ext::sh -c id', packageRoot: globalRoot(), env: {} })).toThrow('ext:: transport')
   })
 })
 
@@ -3650,11 +3871,68 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
     const result = await pending
     expect(result.ok).toBe(false)
     expect(result.error).toBe('interrupted')
-    // The SIGTERM was ignored (the descendant traps it), so it is still there right after —
-    // and then the SIGKILL escalation, still pending after the git child exited, removes it.
-    expect(alive()).toBe(true)
-    const deadline = Date.now() + 10_000
-    while (alive() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+    // The helper ignored SIGTERM, so the kill grace runs its course and the synchronous
+    // SIGKILL sweep happens BEFORE this call settles: the SIGKILL is already delivered when
+    // the promise resolves, so the re-parented ssh can never outlive the aborted update.
+    // (`process.kill(pid, 0)` still succeeds while init has not reaped the killed zombie, so
+    // allow a short moment for it to disappear from the process table.)
+    const goneBy = Date.now() + 1_000
+    while (alive() && Date.now() < goneBy) await new Promise(resolve => setTimeout(resolve, 10))
     expect(alive()).toBe(false)
+  }, 30_000)
+
+  it.skipIf(process.platform === 'win32')('drops an already-exited descendant so an abort settles without waiting out the kill grace', async () => {
+    // The shim's child is a well-behaved helper: it exits on SIGTERM within a few tens of
+    // milliseconds. Once it is gone the remembered PID is dropped from the sweep (a dead PID
+    // may already belong to an unrelated process), so the abort settles as soon as it exits
+    // instead of waiting out RUNNER_KILL_GRACE_MS for a SIGKILL sweep.
+    const bin = temp('dsh-tui-update-pruned-descendant-bin-')
+    const shim = join(bin, 'git')
+    const pidFile = join(bin, 'descendant.pid')
+    const readyFile = join(bin, 'descendant.ready')
+    const helperScript = join(bin, 'helper.sh')
+    // The helper exists long enough to be tracked, then leaves on SIGTERM (no trap-and-ignore):
+    // its PID is dropped from the sweep the moment it is gone.
+    writeFileSync(helperScript, '#!/bin/sh\ntrap "exit 0" TERM\n: > "$1"\nwhile :; do sleep 0.05; done\n')
+    writeFileSync(shim, [
+      '#!/bin/sh',
+      `sh '${helperScript}' '${readyFile}' &`,
+      `echo $! > '${pidFile}'`,
+      'wait',
+      '',
+    ].join('\n'))
+    chmodSync(shim, 0o755)
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }
+    const controller = new AbortController()
+    const pending = defaultRunner('git', ['fetch', '--no-tags', '--', 'https://example.invalid/r.git', 'v0.5.0'], {
+      cwd: bin, env, signal: controller.signal, timeoutMs: 30_000,
+    })
+    const waitFor = async (path: string): Promise<boolean> => {
+      const deadline = Date.now() + 10_000
+      while (!existsSync(path) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+      return existsSync(path)
+    }
+    expect(await waitFor(pidFile)).toBe(true)
+    expect(await waitFor(readyFile)).toBe(true)
+    const descendant = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+    expect(Number.isSafeInteger(descendant) && descendant > 0).toBe(true)
+    const startedAbort = Date.now()
+    controller.abort()
+    const result = await pending
+    const elapsed = Date.now() - startedAbort
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('interrupted')
+    // The kill grace is 1.5 s: settling well inside it proves the exited helper was pruned
+    // rather than waited on for a full-grace SIGKILL sweep.
+    expect(elapsed).toBeLessThan(1_000)
+    // And it really is gone — no orphaned helper left behind.
+    let aliveDescendant = false
+    try {
+      process.kill(descendant, 0)
+      aliveDescendant = true
+    } catch {
+      aliveDescendant = false
+    }
+    expect(aliveDescendant).toBe(false)
   }, 30_000)
 })

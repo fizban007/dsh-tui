@@ -13,8 +13,14 @@ const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
  * still match, an `xhttps://` inside a longer run does not): without it every offset inside
  * a long non-URL blob (`'a'.repeat(100_000)`) began a `[a-z0-9+.-]*` scan that ran to the
  * end of the string, which made redaction quadratic — seconds for one 100 KB line.
+ *
+ * The userinfo run excludes only an ASCII space (plus the authority delimiters): WHATWG
+ * `new URL` silently strips tabs and newlines, and Unicode spaces (NBSP, U+2028, …) are
+ * invisible in a terminal, so `https://u:SE\tCRET@host` still parses as a credentialed URL
+ * and must be redacted like `https://u:SECRET@host`. Excluding the plain space keeps prose
+ * like `https://host and user@example.com` from being spliced into one "userinfo".
  */
-const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#]+)@'
+const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^ /?#]+)@'
 
 /**
  * The same userinfo for the spellings WHATWG `new URL` accepts without a literal `//`:
@@ -29,7 +35,7 @@ const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#
  * token backtrack exponentially. Keeping `+` out leaves one way to split each prefix.
  */
 const URL_USERINFO_LOOSE_SOURCE =
-  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)([^\\s/?#]{1,512})@'
+  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)([^ /?#]{1,512})@'
 
 /** Anchored single-match testers (no `g`: a shared global regex carries `lastIndex`). */
 const URL_USERINFO_TEST = new RegExp(URL_USERINFO_SOURCE, 'i')
@@ -106,49 +112,99 @@ export function urlHasCredentials(value: string): boolean {
 }
 
 /**
- * Sensitive query-string parameter names: a token in `?access_token=…` is as good as one in
- * the userinfo, and error/warning messages print repository URLs. Anchored on a `?` or `&`
- * so `?monkey=1` never matches `key`.
+ * Sensitive query/fragment parameter names: a token in `?access_token=…` (or an OAuth
+ * fragment `#id_token=…`) is as good as one in the userinfo, and error/warning messages
+ * print repository URLs. The name is matched exactly (after percent-decoding), so
+ * `?monkey=1` never matches `key`.
  */
 const SENSITIVE_QUERY_NAMES = [
   'access_token',
   'refresh_token',
   'private_token',
   'x-amz-security-token',
+  'x-amz-credential',
+  'x-amz-signature',
   'client_secret',
-  'token',
-  'secret',
-  'password',
+  'access_key',
   'api_key',
   'api-key',
   'apikey',
+  'password',
+  'secret',
+  'token',
+  'id_token',
   'auth',
+  'code',
   'key',
   'sig',
 ]
-/**
- * `?name=value` with the value restricted to URL-parameter characters
- * (`[A-Za-z0-9._~%+/=-]`), never "everything up to `&`/whitespace". The old value class
- * swallowed punctuation that belongs to the surrounding text — the closing `)` of a
- * Markdown link, the closing backtick of inline code, `>`, `,` or a `;`-separated tail —
- * so redacting a pasted URL mangled the prose around it. A value that carries any other
- * character simply stops there (a token worth redacting is base64url/percent-encoded).
- *
- * The lookbehind requires a URL or path character right before the `?`/`&`, so plain prose
- * like `what ?key=value` is left alone while every real URL/path query (`/x?token=…`,
- * `a=1&token=…`) still matches. The class also carries `=` and `&`, so a query that follows
- * another parameter — an empty one (`?a=&access_token=…`) or a doubled separator
- * (`&&token=…`) — is anchored too. `]` is included for IPv6 hosts: `https://[::1]?token=…`
- * has the bracketed authority, not a `/`, immediately before the `?`. Both constructs are
- * fixed-width and the value run has no nested quantifier, so the scan stays strictly linear
- * in the input length.
- */
-const SENSITIVE_QUERY_SOURCE = `(?<=[A-Za-z0-9._~/%+=&\\]-])([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[A-Za-z0-9._~%+/=-]+`
+const SENSITIVE_QUERY_SET = new Set(SENSITIVE_QUERY_NAMES)
 
-/** Replace the value of every sensitive query parameter with `[redacted]`. */
+/**
+ * Closing punctuation that belongs to the prose around a URL/path, never to a token value:
+ * the `)` of a Markdown link, the `]`/`}` of a citation, a trailing `.`/`,`/`!`/`?`. It is
+ * trimmed off the end of a matched value and put back verbatim.
+ *
+ * Trimming walks the string from the end rather than using a `[punct]+$` regex: on a
+ * 200k-character run of `!` a trailing-anchored `+$` retries at every offset (quadratic —
+ * ~17 s), while this loop is one linear pass.
+ */
+const CLOSING_VALUE_PUNCTUATION = new Set([')', '.', ',', ';', ':', '!', '?', ']', '}'])
+
+function trimTrailingValuePunctuation(value: string): string {
+  let end = value.length
+  while (end > 0 && CLOSING_VALUE_PUNCTUATION.has(value[end - 1] ?? '')) end -= 1
+  return value.slice(0, end)
+}
+
+/**
+ * One `?name=value` (or `&`, `#`, `;`-separated) query/fragment parameter.
+ *
+ * - **Separators** are `?`, `&`, `#` and `;`, so a fragment `#access_token=…`, an OAuth
+ *   callback `?code=…&state=…` and a `;`-separated query all match. A `#` ends the value, so
+ *   a fragment never swallows the next parameter.
+ * - **Names** are read generically (then looked up in `SENSITIVE_QUERY_SET`), with
+ *   percent-encoded bytes accepted (`%61ccess_token` decodes to `access_token`). Matching
+ *   the name in the callback rather than as a big alternation keeps the scan deterministic.
+ * - **Values** run to whitespace, `&`, `#`, `;`, `?`, a quote, `<`, `>` or a backtick. That
+ *   includes punctuation a real token may carry (`p@ssw0rd`, `tok:abc`, `!`, `$`, `*`, `,`,
+ *   `|`), and the closing punctuation of the surrounding prose is trimmed back out in the
+ *   callback — so `?password=p@ssw0rd` is redacted whole while `[docs](https://h/x?token=abc)`
+ *   keeps its `)`. `?` ends a value: a second `?` starts a new query, not part of the token.
+ *   Brackets are excluded too, which both preserves a citation's closing `]` and keeps the
+ *   pass idempotent — an already-redacted `?token=[redacted]` cannot match again (its value
+ *   starts with `[`), so redacting twice yields the same text rather than `[redacted]]`.
+ * - **Lookbehind** requires a URL/path character right before the separator, so plain prose
+ *   (`what ?key=value`) is left alone. `=`, `&`, `]`, `?`, `#` and `;` are in the class so an
+ *   empty preceding parameter (`?a=&access_token=…`), a doubled separator (`&&token=…`), an
+ *   IPv6 authority (`https://[::1]?token=…`) and `?&token=…` are all anchored.
+ *
+ * All three constructs are fixed-width or single-character-class runs with no nested
+ * quantifier, so the scan stays strictly linear in the input length.
+ */
+const SENSITIVE_QUERY_PARAM = /(?<=[A-Za-z0-9._~/%+=&\]?#;-])([?&#;])((?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+)=([^\s&#;"'<>?\[\]`]+)/gi
+
+/** The lower-cased parameter name, percent-decoded (`%61ccess_token` → `access_token`). */
+function queryParamName(raw: string): string {
+  if (!raw.includes('%')) return raw.toLowerCase()
+  return raw
+    .replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .toLowerCase()
+}
+
+/** Replace the value of every sensitive query/fragment parameter with `[redacted]`. */
 function redactSensitiveQueryParams(text: string): string {
   if (!text.includes('=')) return text
-  return text.replace(new RegExp(SENSITIVE_QUERY_SOURCE, 'gi'), '$1[redacted]')
+  return text.replace(
+    SENSITIVE_QUERY_PARAM,
+    (match, separator: string, name: string, value: string) => {
+      if (!SENSITIVE_QUERY_SET.has(queryParamName(name))) return match
+      const trimmed = trimTrailingValuePunctuation(value)
+      // A value made only of closing punctuation (`?token=)`) names no secret: leave it.
+      if (trimmed.length === 0) return match
+      return `${separator}${name}=[redacted]${value.slice(trimmed.length)}`
+    },
+  )
 }
 
 /** Replace URL credentials' userinfo with `[redacted]` and sensitive query values too. */

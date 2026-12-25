@@ -9,6 +9,7 @@ import { plainTranscript } from './ui/lines.js'
 import { PALETTES, envThemeOverride, probeTerminalTheme, resolveTheme } from './ui/theme.js'
 import type { ThemeName } from './ui/theme.js'
 import { cleanupExternalEditorTempDirs, isExternalEditorOpen, terminateExternalEditors } from './core/editor.js'
+import { markTuiExiting } from './ui/shutdown.js'
 import { loadPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
@@ -31,6 +32,47 @@ const ENTER_ALT_SCREEN = '\x1b[?1049h'
 const MOUSE_TRACKING_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 /** Leaving the screen always releases mouse reporting, whether or not it was ever on. */
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h'
+
+/**
+ * The fullscreen alt-screen bookkeeping: enter once, `leave` once for an ordinary teardown,
+ * and `leaveOnExit` for the process `exit` hook, which writes the final `\x1b[?1049l`
+ * UNCONDITIONALLY once the alt screen was ever entered.
+ *
+ * The distinction is what a fatal signal during `Ctrl+G` needs: shutdown writes its own
+ * `1049l`, but the resumed editor handover (`1049h`) can land after that. A "currently in alt
+ * screen" flag is already false by then, so a conditional exit hook would skip the last
+ * `1049l` and leave the terminal on the alternate screen. Exported as a small state machine
+ * so the guarantee is testable without a TTY.
+ */
+export function createAltScreenSession(write: (sequence: string) => void): {
+  /** Enter the alternate screen, with mouse reporting when `withMouse`. No-op once entered. */
+  enter: (withMouse: boolean) => void
+  /** Leave the alternate screen when it is still held; idempotent. */
+  leave: () => void
+  /** Unconditional final leave for the `exit` hook once `enter` ever ran. */
+  leaveOnExit: () => void
+} {
+  let entered = false
+  let holding = false
+  return {
+    enter: (withMouse) => {
+      if (entered) return
+      entered = true
+      holding = true
+      write(withMouse ? ENTER_ALT_SCREEN + MOUSE_TRACKING_ON : ENTER_ALT_SCREEN)
+    },
+    leave: () => {
+      if (!holding) return
+      holding = false
+      write(LEAVE_ALT_SCREEN)
+    },
+    leaveOnExit: () => {
+      if (!entered) return
+      holding = false
+      write(LEAVE_ALT_SCREEN)
+    },
+  }
+}
 
 /** What a fatal signal does to the running TUI: ignored, a clean shutdown, or a hard exit. */
 export type TuiSignalOutcome = 'ignored' | 'shutdown' | 'hard'
@@ -141,27 +183,31 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const fullscreen = options.fullscreen === true
   // The palette the app is showing right now, so the exiting transcript matches it.
   let activeTheme: ThemeName = resolveTheme(themePreference, detected).resolved
-  let inAltScreen = false
-  const leaveAltScreen = (): void => {
-    if (!inAltScreen) return
-    inAltScreen = false
-    process.stdout.write(LEAVE_ALT_SCREEN)
-  }
+  const altScreen = createAltScreenSession(sequence => { process.stdout.write(sequence) })
   if (fullscreen) {
     // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen
     // is entered either way, so leaving still restores the terminal.
-    process.stdout.write(prefs.mouse === false ? ENTER_ALT_SCREEN : ENTER_ALT_SCREEN + MOUSE_TRACKING_ON)
-    inAltScreen = true
-    process.once('exit', leaveAltScreen)
+    altScreen.enter(prefs.mouse !== false)
+    // The exit hook is unconditional: the final `\x1b[?1049l` is written whenever the alt
+    // screen was ever entered, even if shutdown's own leave was already spent and something
+    // (a resumed Ctrl+G editor handover) re-entered the screen afterwards.
+    process.once('exit', altScreen.leaveOnExit)
   }
   let exiting = false
   /** What a fatal signal does once it is not ignored: tear the screen down and close. */
   const shutdownActions = {
-    hardExit: (): void => { process.exit(1) },
+    hardExit: (): void => {
+      markTuiExiting()
+      process.exit(1)
+    },
     shutdown: (): void => {
       exiting = true
+      // The terminal is being handed back to the shell: from here on nothing may re-enter
+      // the alternate screen, re-enable mouse/paste reporting or repaint — a `Ctrl+G`
+      // editor handover still in flight reads this in its `resume()`.
+      markTuiExiting()
       programStatus.clear()
-      leaveAltScreen()
+      altScreen.leave()
       const timer = setTimeout(() => { process.exit(1) }, 5000)
       timer.unref?.()
       void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
@@ -192,6 +238,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
   try {
     await app.waitUntilExit()
   } finally {
+    // The TUI is over: a late editor `resume()` must not touch the terminal either.
+    markTuiExiting()
     stopProgramStatus()
     await controller.close()
     process.off('exit', clearOnExit)
@@ -200,8 +248,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
     process.off('SIGHUP', onSighup)
     process.off('SIGINT', onSigint)
     if (fullscreen) {
-      process.off('exit', leaveAltScreen)
-      leaveAltScreen()
+      process.off('exit', altScreen.leaveOnExit)
+      altScreen.leave()
       const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[activeTheme])
       if (dump.length > 0) process.stdout.write(dump + '\n')
     }
