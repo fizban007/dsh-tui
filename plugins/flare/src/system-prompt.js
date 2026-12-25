@@ -14,13 +14,10 @@ const MAX_ANCESTOR_DEPTH = 8;
  * scout/audit/modify loop, in the same crisp, imperative voice as
  * {@link DEFAULT_MAIN_SYSTEM_PROMPT}.
  */
-export const PROGRESS_UPDATES = `## Progress updates
-Before your first tool call, state in one sentence what you are about to do. In Flare's two-level loop a progress
-update is a brief (1-2 sentence) user-facing status message between \`scout\`, \`audit\`, and \`modify\` dispatches on
-a multi-step task: what the previous worker found or changed, and what the next dispatch will do. Keep every update
-factual and concise — the person's language, no internal deliberation, no narrating a single call, no invented
-progress, no repeating an update when nothing has changed. Skip updates for trivial single-dispatch replies.
-Finish with the result, not a promise to keep working.`;
+export const PROGRESS_UPDATES = `Progress updates:
+- Before your first tool call, state in one sentence what you are about to do.
+- Between \`scout\`, \`audit\`, and \`modify\` dispatches on a multi-step task, emit a brief 1-2 sentence status update stating what the previous worker found or changed and what the next dispatch will do.
+- Keep updates factual and concise in the user's language—no internal deliberation, no narrating a single call, no invented progress, and no repeating an update when nothing has changed; skip updates for trivial single-dispatch replies and finish with the result rather than a promise to keep working.`;
 
 function truncateUtf8(bytes, cap) {
   if (bytes.length <= cap) return bytes.subarray(0, bytes.length);

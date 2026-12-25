@@ -57,21 +57,26 @@ test('flare system prompt matches flare-code default and composes AGENTS.md', as
 });
 
 test('progress updates block is the Flare-native inter-dispatch wording inserted before Specialists', () => {
-  assert.match(PROGRESS_UPDATES, /^## Progress updates\nBefore your first tool call/);
+  const lines = PROGRESS_UPDATES.split('\n');
+  assert.equal(lines[0], 'Progress updates:');
+  assert.equal(lines.length, 4);
+  for (const bullet of lines.slice(1)) {
+    assert.ok(bullet.startsWith('- '), `expected unwrapped bullet line, got: ${bullet}`);
+  }
+  assert.doesNotMatch(PROGRESS_UPDATES, /^## /m);
+  assert.match(PROGRESS_UPDATES, /^Progress updates:\n- Before your first tool call, state in one sentence what you are about to do\.\n/);
   // Flare's two-level loop: an update is a brief status message BETWEEN dispatches, naming
   // what the previous worker found or changed and what the next dispatch will do.
-  assert.match(PROGRESS_UPDATES, /two-level loop/);
-  assert.match(PROGRESS_UPDATES, /brief \(1-2 sentence\) user-facing status message between `scout`, `audit`, and `modify` dispatches/);
-  assert.match(PROGRESS_UPDATES, /what the previous worker found or changed, and what the next dispatch will do/);
-  assert.match(PROGRESS_UPDATES, /Skip updates for trivial single-dispatch replies\./);
+  assert.match(PROGRESS_UPDATES, /Between `scout`, `audit`, and `modify` dispatches on a multi-step task, emit a brief 1-2 sentence status update stating what the previous worker found or changed and what the next dispatch will do\./);
+  assert.match(PROGRESS_UPDATES, /skip updates for trivial single-dispatch replies/);
   // The block still closes on the same note as the rest of the prompt.
-  assert.match(PROGRESS_UPDATES, /Finish with the result, not a promise\s+to keep working\.$/);
+  assert.match(PROGRESS_UPDATES, /finish with the result rather than a promise to keep working\.$/);
   // The old Freehand-specific "Before a lengthy operation" narration is gone.
   assert.doesNotMatch(PROGRESS_UPDATES, /Before a lengthy operation/);
   const prompt = withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT);
-  assert.ok(prompt.includes('\n\n## Progress updates\n'));
-  assert.ok(prompt.indexOf('## Progress updates') > prompt.indexOf('Core operating rules:'));
-  assert.ok(prompt.indexOf('## Progress updates') < prompt.indexOf('\n\nSpecialists:'));
+  assert.ok(prompt.includes('\n\nProgress updates:\n'));
+  assert.ok(prompt.indexOf('Progress updates:') > prompt.indexOf('Core operating rules:'));
+  assert.ok(prompt.indexOf('Progress updates:') < prompt.indexOf('\n\nSpecialists:'));
   assert.ok(prompt.endsWith('Call `finish(success, summary, pins)` alone to complete a workspace mission.'));
 });
 
@@ -1093,19 +1098,19 @@ test('flare-agent progressUpdates defaults to true and can be disabled via confi
 
   const defaultLoaded = loadAgentPlugin();
   const defaultText = defaultLoaded.promptSections[0].text({ session: undefined });
-  assert.ok(defaultText.includes('## Progress updates'));
-  assert.ok(defaultText.includes('between `scout`, `audit`, and `modify` dispatches'));
+  assert.ok(defaultText.includes('Progress updates:'));
+  assert.ok(defaultText.includes('Between `scout`, `audit`, and `modify` dispatches'));
   assert.equal(defaultText, withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT));
 
   const enabledLoaded = loadAgentPlugin({ progressUpdates: true });
   const enabledText = enabledLoaded.promptSections[0].text({ session: undefined });
-  assert.ok(enabledText.includes('## Progress updates'));
+  assert.ok(enabledText.includes('Progress updates:'));
   assert.equal(enabledText, withProgressUpdates(DEFAULT_MAIN_SYSTEM_PROMPT));
 
   // Explicitly off: the block is omitted and the prompt is flare-code's verbatim.
   const disabledLoaded = loadAgentPlugin({ progressUpdates: false });
   const disabledText = disabledLoaded.promptSections[0].text({ session: undefined });
-  assert.ok(!disabledText.includes('## Progress updates'));
+  assert.ok(!disabledText.includes('Progress updates:'));
   assert.equal(disabledText, DEFAULT_MAIN_SYSTEM_PROMPT);
 });
 
