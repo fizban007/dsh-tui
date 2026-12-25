@@ -3035,6 +3035,50 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     await tick()
   }, 20_000)
 
+  it('re-arms the stdin handle on resume only while a read is still pending (R3-H1)', async () => {
+    for (const pendingRead of [true, false]) {
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const stdin = fakeStdin()
+      const stdout = new Capture()
+      let readStops = 0
+      let readStarts = 0
+      ;(stdin as unknown as { _handle?: { readStop?: () => void; readStart?: () => void } })._handle = {
+        readStop: () => { readStops += 1 },
+        readStart: () => { readStarts += 1 },
+      }
+      const editExternal: typeof editInExternalEditor = async (_initialText, opts) => {
+        opts.suspend?.()
+        // `readStop()` leaves Node's `_readableState.reading === true`, so neither the 'data'
+        // listener nor Ink's reader re-arms the handle: whether resume must call
+        // `_handle.readStart()` itself depends on that flag still being true.
+        const state = (stdin as unknown as { _readableState?: { reading?: boolean } })._readableState
+        if (state !== undefined) state.reading = pendingRead
+        opts.resume?.()
+        return { ok: true, text: 'done', changed: true, editor: 'vim' }
+      }
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      await tick()
+      expect(readStarts, `no readStart before the editor (pending=${pendingRead})`).toBe(0)
+      stdin.write('\x07')
+      await tick()
+      expect(readStops, `readStop during suspend (pending=${pendingRead})`).toBe(1)
+      // While Node still thinks a read is pending, resume must re-arm libuv itself —
+      // otherwise post-Ctrl+G stdin stays frozen on a real PTY. When the flag is already
+      // false the stream (or Ink) arms reading again on its own, so a second readStart would
+      // race it.
+      expect(readStarts, `readStart on resume (pending=${pendingRead})`).toBe(pendingRead ? 1 : 0)
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
   it('awaits an asynchronous editor, applies the edit only once it resolves and ignores Ctrl+G meanwhile', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     let release: (() => void) | undefined

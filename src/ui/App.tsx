@@ -560,12 +560,18 @@ export function App({
     let suspended = false
     /** Whether our `stdin` 'data' listener had the stream flowing before the editor took it. */
     let stdinWasFlowing = false
+    /** True when suspend stopped the tty handle directly and resume must re-arm it. */
+    let stoppedHandle = false
     // Ink types `stdin` as a web-style `ReadableStream`; the tty stream underneath carries
     // the flow controls a real terminal handover needs.
     const flowStdin = stdin as unknown as {
       readableFlowing?: boolean | null
       pause?: () => void
       resume?: () => void
+    }
+    const handle = stdin as unknown as {
+      _handle?: { readStop?: () => void; readStart?: () => void }
+      _readableState?: { reading?: boolean }
     }
     const suspend = (): void => {
       if (suspended) return
@@ -584,7 +590,10 @@ export function App({
       // would keep `uv_read_start(0)` armed and the child editor would lose keystrokes to
       // the parent reading fd 0. Stop the handle directly as well.
       try {
-        (stdin as unknown as { _handle?: { readStop?: () => void } })._handle?.readStop?.()
+        if (handle._handle?.readStop !== undefined) {
+          handle._handle.readStop()
+          stoppedHandle = true
+        }
       } catch { /* stopping a closed handle is best effort */ }
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_OFF)
       process.stdout.write(PASTE_MODE_OFF)
@@ -601,6 +610,19 @@ export function App({
       // mode instead, Ink re-attaches that reader right after this returns, which resumes
       // reading fd 0 without forcing the stream into flowing mode behind its back.
       mouseInputRef.current?.attach()
+      // `readStop()` left Node's `_readableState.reading` true, so neither the 'data'
+      // listener nor Ink's reader calls `_handle.readStart()` on the way back: libuv would
+      // stay stopped and post-Ctrl+G stdin would be frozen. Re-arm the handle ourselves, but
+      // only while Node still thinks a read is pending — otherwise the socket is flowing
+      // again (its own resume re-arms it) and a second readStart would race it.
+      if (stoppedHandle) {
+        stoppedHandle = false
+        if (handle._readableState?.reading === true && handle._handle?.readStart !== undefined) {
+          try {
+            handle._handle.readStart()
+          } catch { /* re-arming a closed handle is best effort */ }
+        }
+      }
       if (stdinWasFlowing) {
         try {
           flowStdin.resume?.()
