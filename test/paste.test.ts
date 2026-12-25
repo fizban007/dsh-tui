@@ -77,15 +77,49 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(findPastePills('', store)).toEqual([])
   })
 
+  it('matches only the exact issued token, never a typed lookalike for a tracked id', () => {
+    const store = new Map<number, string>([
+      [1, lines(10)],
+      [7, 'single line'],
+    ])
+    // The issued token for #1 says 10 lines; a typed `2 lines` lookalike is ordinary text.
+    const lookalike = 'typed [Pasted #1 · 2 lines] by hand'
+    expect(findPastePills(lookalike, store)).toEqual([])
+    expect(expandPastePills(lookalike, store)).toBe(lookalike)
+    // Same for a singular/plural mismatch on a tracked id.
+    expect(findPastePills('[Pasted #7 · 1 lines]', store)).toEqual([])
+    expect(findPastePills(formatPastePill(7, 1), store).map(match => match.id)).toEqual([7])
+    // The lookalike is not atomic either: Backspace inside it deletes one character.
+    const literal = '[Pasted #1 · 2 lines]'
+    expect(deleteBackwardWithPills(literal, literal.length, store)).toEqual({
+      value: literal.slice(0, literal.length - 1),
+      position: literal.length - 1,
+    })
+    expect(segmentTextWithPills(`x ${literal} y`, store)).toEqual([{ text: `x ${literal} y`, isPill: false }])
+    // An exact pill beside the lookalike still matches, expands and styles as itself.
+    const mixed = `${formatPastePill(1, 10)} and ${literal}`
+    expect(findPastePills(mixed, store).map(match => match.token)).toEqual(['[Pasted #1 · 10 lines]'])
+    expect(expandPastePills(mixed, store)).toBe(`${lines(10)} and ${literal}`)
+    expect(segmentTextWithPills(mixed, store)).toEqual([
+      { text: '[Pasted #1 · 10 lines]', isPill: true },
+      { text: ` and ${literal}`, isPill: false },
+    ])
+    // Only the lookalike in the draft leaves the store entry unused: pruning drops it.
+    const pruned = new Map<number, string>([[1, lines(10)]])
+    pruneUnusedPills(lookalike, pruned)
+    expect(pruned.size).toBe(0)
+  })
+
   it('expands tracked pills verbatim, leaving untracked literals and $ patterns alone', () => {
     // `$&`, `$$`, `$1` and `$'` are replacement-string metacharacters: they must survive
     // byte for byte, which a `String.replace` implementation would mangle.
     const tricky = "cost is $& and $$ plus $1 and $' and $`"
     const store = new Map<number, string>([
+      // `tricky` is one line, so its issued token is the singular `1 line` form.
       [1, tricky],
       [2, 'git status\ngit diff'],
     ])
-    const draft = `before ${formatPastePill(1, 10)} mid ${formatPastePill(2, 2)} after`
+    const draft = `before ${formatPastePill(1, 1)} mid ${formatPastePill(2, 2)} after`
     expect(expandPastePills(draft, store)).toBe(`before ${tricky} mid git status\ngit diff after`)
     // An untracked token stays exactly as typed.
     const literal = `keep [Pasted #99 · 10 lines] and ${formatPastePill(2, 2)}`

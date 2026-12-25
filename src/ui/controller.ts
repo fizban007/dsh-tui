@@ -136,6 +136,22 @@ export class SessionController {
    */
   private lastTurnOutcome: string | undefined
   /**
+   * How many `session/query` requests are still unacknowledged in this session.
+   *
+   * A `session.query.completed` for an earlier turn can arrive AFTER the queue already
+   * submitted the next turn (the completion travels independently of `turn/end` and
+   * `session.status`). Clearing `inFlight` on that late notification would make the TUI
+   * believe the new turn is finished and let a `steer` fire a duplicate `session/query`,
+   * so only the completion of the LAST outstanding query settles the turn.
+   */
+  private pendingQueryCompletions = 0
+  /**
+   * True while the queue was parked by an interrupted or failed turn. A parked queue is
+   * only released when the user re-queues, pops it back or clears it — never by a later
+   * completed turn of some other prompt.
+   */
+  private queueParked = false
+  /**
    * Nesting depth of the session-switch lock: `/fork` and `/rewind` finish by entering
    * their child through the same resume path, and that inner call belongs to the switch
    * already in flight — it must not refuse itself, and only the outermost finish clears
@@ -273,6 +289,8 @@ export class SessionController {
     this.switchDepth = 0
     this.switchingAway = false
     this.lastTurnOutcome = undefined
+    this.pendingQueryCompletions = 0
+    this.queueParked = false
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
@@ -661,6 +679,8 @@ export class SessionController {
       this.set({ hint: 'switching session' })
       return false
     }
+    // An explicit re-queue releases a parked queue: the user is asking for the drain again.
+    this.queueParked = false
     this.set({ queuedPrompts: [...(this.state.queuedPrompts ?? []), clean] })
     return true
   }
@@ -673,6 +693,8 @@ export class SessionController {
     const queued = this.state.queuedPrompts ?? []
     if (queued.length === 0) return undefined
     const next = queued[queued.length - 1]
+    // Popping the last parked entry leaves nothing to keep parked.
+    if (queued.length <= 1) this.queueParked = false
     this.set({ queuedPrompts: queued.slice(0, -1) })
     return next
   }
@@ -681,6 +703,7 @@ export class SessionController {
   clearQueuedPrompts(): number {
     const queued = this.state.queuedPrompts ?? []
     if (queued.length === 0) return 0
+    this.queueParked = false
     this.set({ queuedPrompts: [] })
     return queued.length
   }
@@ -697,6 +720,9 @@ export class SessionController {
   private maybeDrainQueue(): void {
     if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
     if (this.lastTurnOutcome !== 'completed') return
+    // A queue parked by an interrupted or failed turn stays parked: a later completed
+    // turn of some other prompt must not suddenly fire it.
+    if (this.queueParked) return
     const queued = this.state.queuedPrompts ?? []
     if (queued.length === 0) return
     const [next, ...rest] = queued
@@ -705,6 +731,7 @@ export class SessionController {
     const targetSessionId = this.state.sessionId
     this.set({ queuedPrompts: rest })
     queueMicrotask(() => {
+      if (this.queueParked) return
       if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
       if (this.state.sessionId !== targetSessionId) return
       void this.submit(next)
@@ -733,6 +760,9 @@ export class SessionController {
     // drain a follow-up onto the turn that is starting now.
     this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
+    // Counted before the request goes out so a `session.query.completed` that arrives
+    // before the promise resolves still sees the right number of outstanding queries.
+    this.pendingQueryCompletions += 1
     try {
       await this.connection.client.request('session/query', {
         sessionId: this.state.sessionId,
@@ -740,6 +770,8 @@ export class SessionController {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      // The query never landed: its completion will never arrive, so stop waiting for it.
+      this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
       this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
       this.addNotice(`send failed: ${message}`, 'err')
     }
@@ -815,6 +847,8 @@ export class SessionController {
         queuedPrompts: [],
       })
       this.lastTurnOutcome = undefined
+      this.pendingQueryCompletions = 0
+      this.queueParked = false
       // The profile's own per-session state belonged to the session that just closed.
       this.profile.onSessionReset?.(this.profileHost)
       await this.reapplyRoute(sessionId, selection)
@@ -1095,6 +1129,8 @@ export class SessionController {
       queuedPrompts: [],
     })
     this.lastTurnOutcome = undefined
+    this.pendingQueryCompletions = 0
+    this.queueParked = false
     // The new session is the one on screen from here on: a prompt addressed to it is a
     // genuine prompt and must be shown (the baseline capture below can take a while), while
     // one naming the session we just left is still cancelled by its session id.
@@ -1775,8 +1811,14 @@ export class SessionController {
     }
     if (method === 'session.query.completed') {
       if (p.sessionId === this.state.sessionId) {
-        this.set({ inFlight: false })
-        this.maybeDrainQueue()
+        this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
+        // A late completion for an earlier turn must not clear `inFlight` on the turn the
+        // queue already submitted, nor trigger another drain: only the last outstanding
+        // query settles the turn.
+        if (this.pendingQueryCompletions === 0) {
+          this.set({ inFlight: false })
+          this.maybeDrainQueue()
+        }
       }
     }
   }
@@ -1963,6 +2005,9 @@ export class SessionController {
         const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
         // Remembered for the queue: only a completed turn drains the queued follow-ups.
         this.lastTurnOutcome = outcome
+        // A turn that died with prompts queued parks the queue for good: the user has to
+        // re-queue, pop or clear it before another completed turn may drain anything.
+        if (outcome !== 'completed' && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
         const durationMs = this.state.runStartedAt === undefined ? undefined : Math.max(0, time - this.state.runStartedAt)
         this.set({
           items: [...this.state.items, {
@@ -1993,6 +2038,8 @@ export class SessionController {
     this.switchingAway = false
     // Pending follow-ups have no turn left to follow: drop them with the session.
     this.lastTurnOutcome = undefined
+    this.pendingQueryCompletions = 0
+    this.queueParked = false
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
     // No modal survives the controller: settle what is queued before the pipe closes.

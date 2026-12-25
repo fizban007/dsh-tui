@@ -280,6 +280,48 @@ describe('editInExternalEditor', () => {
     expect(resumed).toBe(0)
   })
 
+  it('swallows SIGINT/SIGQUIT while the editor runs, even when it fails, and detaches them afterwards', () => {
+    const counts = (): { int: number; quit: number } => ({
+      int: process.listenerCount('SIGINT'),
+      quit: process.listenerCount('SIGQUIT'),
+    })
+    for (const outcome of [{ status: 0, signal: null }, { status: 1, signal: null }] as EditorRunResult[]) {
+      const baseline = counts()
+      let during = { int: 0, quit: 0 }
+      const fake = fakeEditor(
+        file => { writeFileSync(file, 'edited', 'utf8') },
+        outcome,
+        () => { during = counts() },
+      )
+      const result = editInExternalEditor('draft', { env: { EDITOR: 'vi' }, run: fake.run })
+      expect(result.ok).toBe(outcome.status === 0)
+      // Ctrl+C inside a non-raw editor reaches this process too: with a listener attached
+      // Node keeps running instead of dying (and leaking the temp dir) mid-edit.
+      expect(during.int).toBe(baseline.int + 1)
+      expect(during.quit).toBe(baseline.quit + 1)
+      // The guard is detached again once the editor has returned.
+      expect(counts()).toEqual(baseline)
+    }
+    // A runner that throws must not leave the listeners (or the temp dir) behind either.
+    const baseline = counts()
+    let during = { int: 0, quit: 0 }
+    let file = ''
+    const result = editInExternalEditor('draft', {
+      env: { EDITOR: 'vi' },
+      run: (_command, args) => {
+        file = args[args.length - 1] ?? ''
+        during = counts()
+        throw new Error('editor crashed')
+      },
+    })
+    expect(result).toEqual({ ok: false, error: 'editor crashed', editor: 'vi' })
+    expect(during.int).toBe(baseline.int + 1)
+    expect(during.quit).toBe(baseline.quit + 1)
+    expect(counts()).toEqual(baseline)
+    expect(file.length).toBeGreaterThan(0)
+    expect(existsSync(dirname(file))).toBe(false)
+  })
+
   it('resolves $VISUAL first when no run seam is injected', () => {
     // A missing binary exercises the real spawn path: no throw, a clean failure report.
     const result = editInExternalEditor('draft', {

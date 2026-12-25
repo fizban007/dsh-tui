@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,6 +6,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES, runLocalShell } from '../src/core/shell.js'
 
 const temps: string[] = []
+
+/** Whether the host has a `setsid` binary (util-linux); the escape tests skip without it. */
+function setsidAvailable(): boolean {
+  return spawnSync('sh', ['-c', 'command -v setsid'], { stdio: 'ignore' }).status === 0
+}
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-shell-'))
@@ -129,6 +135,35 @@ describe('local shell passthrough', () => {
     // Wait past the sleep the command had started: if the group survived, the file lands.
     await new Promise(resolve => { setTimeout(resolve, 1300) })
     expect(existsSync(marker)).toBe(false)
+  })
+
+  it('settles promptly when an escaped setsid grandchild still holds the pipes open', async () => {
+    if (!setsidAvailable()) return
+    const controller = new AbortController()
+    const startedAt = Date.now()
+    // The backgrounded `setsid sleep` inherits stdout/stderr and leaves the process group:
+    // it is not killed by the abort and keeps the pipes open for its whole sleep, so
+    // `'close'` cannot fire until it dies. The cancelled run must settle on the child's
+    // exit instead of hanging for the grandchild's sleep.
+    const pending = runLocalShell("sh -c '(setsid sleep 4 &) ; sleep 4'", { cwd: tempDir(), signal: controller.signal })
+    setTimeout(() => { controller.abort() }, 100)
+    const result = await pending
+    expect(result.cancelled).toBe(true)
+    expect(Date.now() - startedAt).toBeLessThan(2500)
+  })
+
+  it('settles on the SIGKILL escalation when the command escaped the process group', async () => {
+    if (!setsidAvailable()) return
+    const controller = new AbortController()
+    const startedAt = Date.now()
+    // `setsid` forks into a new session, so neither SIGTERM nor SIGKILL to the original
+    // process group reaches the sleeper holding the pipes. The escalation timer is what
+    // ends the wait: the run must settle cancelled instead of hanging.
+    const pending = runLocalShell("sh -c 'setsid sleep 4'", { cwd: tempDir(), signal: controller.signal })
+    setTimeout(() => { controller.abort() }, 100)
+    const result = await pending
+    expect(result.cancelled).toBe(true)
+    expect(Date.now() - startedAt).toBeLessThan(3500)
   })
 
   it('never spawns anything when the signal is already aborted', async () => {

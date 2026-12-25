@@ -2481,6 +2481,38 @@ describe('local shell passthrough ! (Wave 2A)', () => {
     await tick()
     expect(stdout.text()).toContain('Shell command cancelled')
   })
+
+  it('aborts a running local shell on a session switch so Esc in the new session cancels the turn', async () => {
+    let cancels = 0
+    const { controller, set } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    let aborted = false
+    const runShell: typeof runLocalShell = (_command, opts) => new Promise<LocalShellResult>((resolve) => {
+      const finish = (): void => {
+        aborted = true
+        resolve(result({ cancelled: true, exitCode: null, signal: 'SIGTERM', durationMs: 80 }))
+      }
+      if (opts.signal?.aborted === true) finish()
+      else opts.signal?.addEventListener('abort', finish, { once: true })
+    })
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!sleep 30')
+    expect(shellItems(controller)).toMatchObject([{ status: 'running' }])
+    expect(aborted).toBe(false)
+    // `/new` or a resume commits a new session id: the background shell belonged to the old one.
+    const items = controller.getSnapshot().items
+    set(baseState(items, { sessionId: 's2', status: 'running', inFlight: true }))
+    await tick()
+    expect(aborted).toBe(true)
+    expect(shellItems(controller)).toMatchObject([{ status: 'cancelled' }])
+    // Esc now belongs to the new session's turn: the dead shell no longer steals the key.
+    stdin.write('\x1b')
+    await keySettle()
+    expect(cancels).toBe(1)
+    app.unmount()
+    await tick()
+  }, 20_000)
 })
 
 describe('Ctrl+G external editor composer (Wave 2B)', () => {
@@ -2802,6 +2834,23 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(sent).toEqual([tenLines])
     // The refused Enter flashed the reason and left the pill in the prompt.
     expect(stdout.text()).toContain('Switching session…')
+  }, 20_000)
+
+  it('keeps a drafted pill expandable across a session switch', async () => {
+    const { controller, set, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountPaste(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    // `/new` or a resume commits a new session id while the pill is still in the composer:
+    // the switch must prune only unused store entries, never the one the draft still needs.
+    set(baseState([], { sessionId: 's2', status: 'idle', inFlight: false }))
+    await tick()
+    stdin.write('\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([tenLines])
+    expect(sent[0]).not.toContain('[Pasted')
   }, 20_000)
 })
 

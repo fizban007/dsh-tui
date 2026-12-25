@@ -212,14 +212,43 @@ export function runLocalShell(
       }
     }
 
+    /**
+     * Stop listening for output and let go of the child's pipes. An escaped grandchild
+     * (`setsid sleep 30`, or a backgrounded job that inherited the pipes) can hold
+     * stdout/stderr open long after the direct child is dead, which would keep `'close'`
+     * from ever firing; destroying the streams and unreffing the child lets a cancelled
+     * run settle at once instead of hanging the card, Esc, Ctrl+C or `/quit`.
+     */
+    const releaseStreams = (): void => {
+      try {
+        child.stdout?.destroy()
+      } catch {
+        /* destroying a closed pipe is harmless */
+      }
+      try {
+        child.stderr?.destroy()
+      } catch {
+        /* destroying a closed pipe is harmless */
+      }
+      try {
+        child.unref?.()
+      } catch {
+        /* unreffing a dead child is harmless */
+      }
+    }
+
     const onAbort = (): void => {
       if (settled || cancelled) return
       cancelled = true
       killGroup('SIGTERM')
-      // A command that traps or ignores SIGTERM is killed outright after the grace period.
+      // A command that traps or ignores SIGTERM is killed outright after the grace period;
+      // if something escaped the process group and still holds the pipes, settle here too.
       killTimer = setTimeout(() => {
         killTimer = undefined
-        if (!settled) killGroup('SIGKILL')
+        if (settled) return
+        killGroup('SIGKILL')
+        releaseStreams()
+        finish(result({ output: decode(), truncated, cancelled: true }))
       }, KILL_ESCALATION_MS)
       killTimer.unref?.()
     }
@@ -228,6 +257,19 @@ export function runLocalShell(
     child.stderr?.on('data', onData)
     child.once('error', (error) => {
       finish(result({ output: decode(), truncated, cancelled, error: messageOf(error) }))
+    })
+    // Once cancelled, the child's exit is enough to settle: whatever it left behind in a
+    // new session may still hold the pipes open, so `'close'` cannot be waited for.
+    child.once('exit', (code, sig) => {
+      if (settled || !cancelled) return
+      releaseStreams()
+      finish(result({
+        output: decode(),
+        exitCode: code ?? null,
+        signal: sig ?? null,
+        cancelled: true,
+        truncated,
+      }))
     })
     child.once('close', (code, sig) => {
       finish(result({

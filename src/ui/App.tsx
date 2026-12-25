@@ -287,6 +287,13 @@ export function App({
   const [dims, setDims] = useState({ cols: 100, rows: 30 })
   const [input, setInput] = useState('')
   const [cursor, setCursor] = useState(0)
+  /**
+   * The latest draft, readable from callbacks and effects that must not re-subscribe on
+   * every keystroke: the session-switch effect keeps the folded pastes whose pill token
+   * is still sitting in the composer.
+   */
+  const inputRef = useRef(input)
+  inputRef.current = input
   const [menuIndex, setMenuIndex] = useState(0)
   const [menuDismissed, setMenuDismissed] = useState(false)
   const [mentionIndex, setMentionIndex] = useState(0)
@@ -398,8 +405,12 @@ export function App({
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
     setDiffOverlay(undefined)
-    // Folded pastes belong to the session they were typed in.
-    clearPasteStore()
+    // A background `!<command>` from the session being left must not outlive it — and must
+    // not steal Esc/Ctrl+C from the new session: abort every shell still in flight.
+    abortRunningShells()
+    // A folded paste still sitting in the composer keeps its stored text across the switch:
+    // prune only the entries no live pill token refers to instead of clearing the whole store.
+    pruneUnusedPills(inputRef.current, pasteStore.current)
   }, [state.sessionId])
   useEffect(() => { setApprovalIndex(0) }, [state.pendingApproval])
   useEffect(() => { setMenuIndex(0); setMentionIndex(0) }, [input])

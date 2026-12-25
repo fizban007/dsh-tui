@@ -3037,4 +3037,125 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
       { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
     ])
   })
+
+  it('ignores a late session.query.completed for an earlier turn after the queue drained', async () => {
+    const { connection, notify, calls } = fakeConnection({ 'session/steer': () => ({ steered: true }) })
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('second')).toBe(true)
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    // The queue already submitted `second`: two queries are outstanding now.
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
+    ])
+    expect(controller.getSnapshot().inFlight).toBe(true)
+
+    // The completion of `first` arrives late (it travels apart from turn/end and
+    // session.status): one query is still running, so `inFlight` must stay true.
+    notify('session.query.completed', { sessionId })
+    expect(controller.getSnapshot().inFlight).toBe(true)
+
+    // A steer therefore steers the running turn rather than firing a duplicate query.
+    await controller.steer('focus on the tests')
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
+    ])
+    expect(calls).toContainEqual(['session/steer', { sessionId, contentBlocks: [{ type: 'text', text: 'focus on the tests' }] }])
+
+    // Only the completion of the last outstanding query settles the turn.
+    notify('session.query.completed', { sessionId })
+    expect(controller.getSnapshot().inFlight).toBe(false)
+    // A duplicate completion for nothing outstanding is harmless.
+    notify('session.query.completed', { sessionId })
+    expect(controller.getSnapshot().inFlight).toBe(false)
+  })
+
+  it('keeps a queue parked by a failed turn parked across a later manual completed turn', async () => {
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('parked-a')).toBe(true)
+    expect(controller.enqueuePrompt('parked-b')).toBe(true)
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'aborted' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['parked-a', 'parked-b'])
+
+    // Popping one entry (the queue is not emptied) leaves the park in place.
+    expect(controller.popQueuedPrompt()).toBe('parked-b')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['parked-a'])
+
+    // A later completed turn of some other prompt is NOT the user re-queuing: the parked
+    // prompt must not fire by surprise after the failure.
+    await controller.submit('manual')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['parked-a'])
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'manual' }] },
+    ])
+
+    // Clearing the parked queue releases the flag: a fresh queue drains on the next
+    // completed turn like any other.
+    expect(controller.clearQueuedPrompts()).toBe(1)
+    expect(controller.enqueuePrompt('fresh')).toBe(true)
+    await controller.submit('manual-two')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'manual' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'manual-two' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'fresh' }] },
+    ])
+  })
+
+  it('releases a parked queue when its last entry is popped back for editing', async () => {
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('only')).toBe(true)
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'error' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await flush()
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['only'])
+
+    // Popping the only entry empties the queue, which releases the park; editing and
+    // re-queuing it lets the next completed turn drain it.
+    expect(controller.popQueuedPrompt()).toBe('only')
+    expect(controller.enqueuePrompt('only edited')).toBe(true)
+    await controller.submit('manual')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    expect(queries().at(-1)).toEqual({ sessionId, contentBlocks: [{ type: 'text', text: 'only edited' }] })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
 })

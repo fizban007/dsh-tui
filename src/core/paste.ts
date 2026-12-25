@@ -44,10 +44,14 @@ export interface PastePillMatch {
 const PILL_SOURCE = '\\[Pasted #(\\d+) · \\d+ lines?\\]'
 
 /**
- * Every pill token in `value` whose id is tracked in `store`, in order.
+ * Every pill token in `value` that is the exact token issued for its stored paste, in order.
  *
- * A literal `[Pasted #99 · 10 lines]` with no store entry is not a pill: it is ordinary
- * typed text and must behave like any other characters.
+ * Two guards keep typed text ordinary:
+ *
+ * - a literal `[Pasted #99 · 10 lines]` with no store entry is not a pill at all;
+ * - a lookalike for a TRACKED id (`[Pasted #1 · 2 lines]` typed by hand while `#1` holds ten
+ *   lines) is not the token that was issued for `#1`, so it is never expanded or deleted
+ *   atomically either — only the byte-exact `formatPastePill(id, countPasteLines(text))` is.
  */
 export function findPastePills(value: string, store: ReadonlyMap<number, string>): PastePillMatch[] {
   if (value.length === 0 || store.size === 0) return []
@@ -56,7 +60,12 @@ export function findPastePills(value: string, store: ReadonlyMap<number, string>
   const pattern = new RegExp(PILL_SOURCE, 'g')
   for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
     const id = Number.parseInt(match[1] ?? '', 10)
-    if (!Number.isFinite(id) || !store.has(id)) continue
+    if (!Number.isFinite(id)) continue
+    const text = store.get(id)
+    if (text === undefined) continue
+    // Exact issued-token match: a hand-typed token with the same id but another line count
+    // is ordinary text, not the pill that stands for the stored paste.
+    if (match[0] !== formatPastePill(id, countPasteLines(text))) continue
     matches.push({ id, start: match.index, end: match.index + match[0].length, token: match[0] })
   }
   return matches

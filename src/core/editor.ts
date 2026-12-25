@@ -21,6 +21,21 @@ import { normalizePaste } from './input.js'
 const DOUBLE_QUOTE_ESCAPES = new Set(['"', '\\', '$', '`'])
 
 /**
+ * Signals a non-raw editor relays when the user presses Ctrl+C / Ctrl+\.
+ *
+ * The editor shares this process's foreground process group, so the terminal sends the
+ * signal to both. Without a listener Node's default action (terminate) would kill the TUI
+ * mid-edit and strand the private temp directory; with one it survives while the editor
+ * handles the key. Detached again in `finally`, so the TUI's own Ctrl+C handling is intact.
+ */
+const EDITOR_SWALLOW_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGQUIT']
+
+/** The no-op listener installed for {@link EDITOR_SWALLOW_SIGNALS} while the editor runs. */
+function swallowEditorSignal(): void {
+  /* the editor owning the terminal decides what Ctrl+C does */
+}
+
+/**
  * Split a shell-style command line into argv (`$EDITOR="code --wait"`).
  *
  * Honours single quotes (fully literal, backslashes included), double quotes (backslash
@@ -184,6 +199,8 @@ export function editInExternalEditor(initialText: string, opts: EditInEditorOpti
   let dir: string | undefined
   let suspended = false
   let edited: string | undefined
+  /** Signals whose no-op listener is currently attached (detached in `finally`). */
+  const swallowed: NodeJS.Signals[] = []
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-edit-'))
     try {
@@ -196,6 +213,16 @@ export function editInExternalEditor(initialText: string, opts: EditInEditorOpti
     opts.suspend?.()
     suspended = true
     const run = opts.run ?? defaultRun
+    // Swallow SIGINT/SIGQUIT while the editor owns the terminal: a Ctrl+C inside vim or
+    // nano must not kill this process (and leak `dir`) before the editor exits.
+    for (const signal of EDITOR_SWALLOW_SIGNALS) {
+      try {
+        process.on(signal, swallowEditorSignal)
+        swallowed.push(signal)
+      } catch {
+        /* a platform without this signal just skips it */
+      }
+    }
     const outcome = run(command ?? 'vi', [...args, file], {
       ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
       ...(opts.env === undefined ? {} : { env: opts.env }),
@@ -219,6 +246,14 @@ export function editInExternalEditor(initialText: string, opts: EditInEditorOpti
   } catch (error) {
     return { ok: false, error: messageOf(error), editor }
   } finally {
+    // Detach the signal guard first: the TUI's own Ctrl+C handling resumes with `resume`.
+    for (const signal of swallowed) {
+      try {
+        process.off(signal, swallowEditorSignal)
+      } catch {
+        /* listener removal is best effort; never fail an edit over it */
+      }
+    }
     if (dir !== undefined) {
       try {
         rmSync(dir, { recursive: true, force: true })
