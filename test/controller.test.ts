@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { checkpointMetaPath, checkpointMissReason, checkpointsPath, ensureCheckpointTreeAvailable, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState, unpinSessionCheckpointTrees } from '../src/state/checkpoints.js'
+import { checkpointMetaPath, checkpointMissReason, checkpointPinRef, checkpointsPath, ensureCheckpointTreeAvailable, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState, unpinSessionCheckpointTrees } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
@@ -202,6 +202,42 @@ describe('SessionController', () => {
     notify('session.event', { sessionId, event: { type: 'compaction/end', data: { compactionId: 'c1', turn: 2 } } })
     const notice = controller.getSnapshot().items.find(item => item.kind === 'notice')
     expect(notice).toMatchObject({ kind: 'notice', style: 'dim', text: 'Context compacted · earlier turns summarized for the model' })
+  })
+
+  it('announces a compaction only when the attempt really replaced history (L01)', async () => {
+    const noticesOf = (controller: SessionController) => controller.getSnapshot().items
+      .filter(item => item.kind === 'notice' && item.text === 'Context compacted · earlier turns summarized for the model')
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const event = (type: string, data: Record<string, unknown>) =>
+      notify('session.event', { sessionId, event: { type, data } })
+
+    // A failed attempt (`data.error`) replaced nothing: no notice.
+    event('compaction/start', { compactionId: 'c1' })
+    event('compaction/end', { compactionId: 'c1', turn: 2, error: 'model timeout' })
+    expect(noticesOf(controller)).toHaveLength(0)
+
+    // A standalone (`turn: null`) transaction that wrote no summary is prune-only: no notice.
+    event('compaction/start', { compactionId: 'c2' })
+    event('compaction/end', { compactionId: 'c2', turn: null })
+    expect(noticesOf(controller)).toHaveLength(0)
+
+    // The same standalone end after a completed `compaction/summary` did replace history.
+    event('compaction/start', { compactionId: 'c3' })
+    event('compaction/summary', { compactionId: 'c3' })
+    event('compaction/end', { compactionId: 'c3', turn: null })
+    expect(noticesOf(controller)).toHaveLength(1)
+
+    // A summary from the completed attempt does not carry over to the next one.
+    event('compaction/start', { compactionId: 'c4' })
+    event('compaction/end', { compactionId: 'c4', turn: null })
+    expect(noticesOf(controller)).toHaveLength(1)
+
+    // A mid-turn compaction (`turn` set) that did not fail is announced without a summary.
+    event('compaction/start', { compactionId: 'c5' })
+    event('compaction/end', { compactionId: 'c5', turn: 3 })
+    expect(noticesOf(controller)).toHaveLength(2)
   })
 
   it('marks flare worker results with success:false as failed while keeping their text', async () => {
@@ -890,7 +926,15 @@ describe('SessionController', () => {
     expect(info).toMatchObject({ sessionId: 'old-session', turns: 1, hiddenTurns: 0 })
     expect(calls.filter(call => call[0] === 'session/history')).toEqual([['session/history', { sessionId: 'old-session', limit: 5000 }]])
     const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
-    expect(notices).toMatchObject([{ text: '… 4997 earlier events not replayed', style: 'dim' }])
+    // The slice leaves the turn count a guess, so the resume baseline is skipped as well —
+    // and says why (re-audit H02).
+    expect(notices).toMatchObject([
+      { text: '… 4997 earlier events not replayed', style: 'dim' },
+      {
+        text: 'checkpoint baseline for turn 1 not recorded: only 3 of 5000 history events were replayed — no numbered checkpoint is written until the session\'s turns can be numbered',
+        style: 'warn',
+      },
+    ])
   })
 
   it('walks every history page so a 20 001-event session resumes whole, preset and title included', async () => {
@@ -4112,6 +4156,12 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
     .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
     .map(item => item.text)
 
+  /** Every checkpoint pin ref in `repo`: `refname objectname` lines. */
+  const pinsOf = (repo: string): string[] => {
+    const listed = execFileSync('git', ['-C', repo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/dsh-tui/checkpoints/'], { encoding: 'utf8' }).trim()
+    return listed.length === 0 ? [] : listed.split('\n')
+  }
+
   /** Poll until `ready` holds, so a background capture's outcome can be observed. */
   const until = async (ready: () => boolean, label: string): Promise<void> => {
     const deadline = Date.now() + 10_000
@@ -4156,6 +4206,92 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       expect(entry?.rewind).toMatchObject({ tree: undoTree, createdAt: 4242 })
       expect(entry?.tree).toBe(checkpointTree)
     } finally {
+      fx.restore()
+    }
+  })
+
+  it('leaves no undo record behind when the first /rewind 0 is refused, so a retry restores the checkpoint (M02)', async () => {
+    const fx = fixture('dsh-tui-m02-')
+    try {
+      // The checkpoint holds `a.txt` as an untracked-but-visible file (its content at
+      // turn 1), which is what a capture of a state holding `a.txt` records.
+      execFileSync('git', ['-C', fx.repo, 'rm', '-q', '--cached', 'a.txt'])
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      // A later hand edit, hidden from captures by `.git/info/exclude`: the snapshot a
+      // refusal records therefore does not contain `a.txt` at all.
+      writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'a.txt\n', 'utf8')
+      writeFileSync(join(fx.repo, 'a.txt'), 'edited by hand\n', 'utf8')
+
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+
+      // First attempt: refused, because the ignored hand edit is in no checkpoint.
+      const first = await controller.rewindSession(0)
+      expect(first).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: false })
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('edited by hand\n')
+      // The refusal changed nothing, so it left no swap record behind either: had the
+      // snapshot stayed in the `rewind` field, the retry below would restore *that* (an
+      // empty tree, since `a.txt` was ignored) instead of the checkpoint.
+      const refused = loadCheckpoints(sessionId).find(item => item.turn === 1)
+      expect(refused?.rewind).toBeUndefined()
+      expect(refused?.tree).toBe(checkpointTree)
+
+      // Move the obstruction aside and retry: the checkpoint's own tree comes back.
+      writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), '', 'utf8')
+      const retry = await controller.rewindSession(0)
+      expect(retry).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: true, restoredFiles: 1 })
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('one\n')
+      // A restore that finished releases the pin it held for its target tree.
+      const pins = pinsOf(fx.repo)
+      expect(pins.some(line => line.startsWith(`${checkpointPinRef(sessionId, 'restore-target')} `))).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('keeps the swap record and both pins when a /rewind 0 stops after writing (H01)', async () => {
+    const fx = fixture('dsh-tui-h01-')
+    try {
+      const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
+      writeFileSync(join(fx.repo, 'a.txt'), 'edited\n', 'utf8')
+
+      const { connection } = fakeConnection()
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 1
+      saveCheckpoint({ sessionId, turn: 1, tree: checkpointTree, createdAt: 1, repoRoot: fx.repo })
+
+      // A restore that stopped after writing one file: it already changed the working
+      // tree, so rolling the swap record back would drop the only reference to the state
+      // it displaced (re-audit H01).
+      vi.spyOn(checkpointState, 'restoreGitTree').mockResolvedValueOnce({
+        ok: false, restored: 1, removed: 0, error: 'git checkout-index failed', wroteFiles: true,
+      })
+      const info = await controller.rewindSession(0)
+      expect(info).toMatchObject({ turnsBack: 0, turn: 1, treeRestored: false })
+      const entry = loadCheckpoints(sessionId).find(item => item.turn === 1)
+      // The pre-restore snapshot stays recorded as the undo state …
+      const snapshotTree = entry?.rewind?.tree
+      expect(typeof snapshotTree).toBe('string')
+      expect(snapshotTree).not.toBe(checkpointTree)
+      expect(entry?.rewind?.createdAt).toBeGreaterThan(1)
+      // … and both swap trees are pinned: the snapshot as the entry's undo tree, the
+      // restore target under its own ref.
+      const pins = pinsOf(fx.repo)
+      expect(pins).toContain(`${checkpointPinRef(sessionId, 'turn-1-rewind')} ${snapshotTree as string}`)
+      expect(pins).toContain(`${checkpointPinRef(sessionId, 'restore-target')} ${checkpointTree}`)
+      // The transcript names the partial restore and where the displaced state went.
+      const notices = noticesOf(controller)
+      expect(notices.some(text => text.startsWith('rewind: the working tree was only partly restored'))).toBe(true)
+      expect(notices.some(text => text.includes(checkpointPinRef(sessionId, 'restore-target')))).toBe(true)
+      expect(notices.some(text => text.startsWith('Restored '))).toBe(false)
+    } finally {
+      vi.restoreAllMocks()
       fx.restore()
     }
   })
@@ -4209,6 +4345,171 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         .toBe('third\n')
       // The admission did mutate the file — after the capture had settled.
       expect(readFileSync(join(fx.repo, 'f.txt'), 'utf8')).toBe('fourth\n')
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('never dispatches a prompt that was cancelled while it waited for the capture (H03)', async () => {
+    const fx = fixture('dsh-tui-h03-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started: number[] = []
+    const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      started.push(input.turn)
+      await gate
+      return await realCapture(input)
+    })
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const { connection, notify, calls } = fakeConnection({
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+
+      // Turn 3 ends with `f=third`; two follow-ups are queued behind it.
+      expect(controller.enqueuePrompt('make fourth')).toBe(true)
+      expect(controller.enqueuePrompt('make fifth')).toBe(true)
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      notify('session.status', { sessionId, status: 'idle' })
+      // The drain admits `make fourth` and parks there: busy, no query out, waiting for
+      // turn 4's capture.
+      await until(() => controller.getSnapshot().inFlight, 'the drained prompt to park on the capture')
+      expect(started).toEqual([4])
+      expect(calls.filter(call => call[0] === 'session/query')).toEqual([])
+
+      // The user cancels while the prompt is parked: the cancel goes out on its own.
+      const dispatched = (): string[] => calls
+        .map(call => call[0])
+        .filter(method => method === 'session/query' || method === 'session/steer')
+      await controller.cancel()
+      expect(calls.some(call => call[0] === 'session/cancel')).toBe(true)
+
+      release()
+      await until(
+        () => started.length === 1 && !controller.getSnapshot().inFlight,
+        'the cancelled admission to settle busy state',
+      )
+      await flushAll()
+
+      // The cancelled prompt never reached dsh, and the tree still holds turn 3's state.
+      expect(dispatched()).toEqual([])
+      expect(readFileSync(join(fx.repo, 'f.txt'), 'utf8')).toBe('third\n')
+      // Busy state is settled and the follow-up behind it is parked, not fired onto the
+      // cancelled turn.
+      expect(controller.getSnapshot().inFlight).toBe(false)
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['make fifth'])
+      notify('session.status', { sessionId, status: 'idle' })
+      await flushAll()
+      expect(dispatched()).toEqual([])
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['make fifth'])
+      // Its label was dropped with the admission: the next turn is labelled by its own prompt.
+      expect((controller as unknown as { pendingTurnPrompt: string | undefined }).pendingTurnPrompt).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('never dispatches a steer that was cancelled while it waited for the capture (H03)', async () => {
+    const fx = fixture('dsh-tui-h03-steer-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started: number[] = []
+    const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      started.push(input.turn)
+      await gate
+      return await realCapture(input)
+    })
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const { connection, notify, calls } = fakeConnection({
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+
+      // Turn 3 ends (its capture is gated) and the next turn starts running: a steer typed
+      // now is parked on the capture before it reaches dsh.
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      notify('session.status', { sessionId, status: 'running' })
+      await until(() => started.length === 1, 'turn 4\'s capture to start')
+      const steering = controller.steer('late steer')
+      await flushAll()
+      expect(calls.filter(call => call[0] === 'session/query' || call[0] === 'session/steer')).toEqual([])
+
+      // Cancelled before the capture settles: the steer never goes out.
+      await controller.cancel()
+      release()
+      await steering
+      await flushAll()
+      expect(calls.filter(call => call[0] === 'session/query' || call[0] === 'session/steer')).toEqual([])
+      expect(calls.some(call => call[0] === 'session/cancel')).toBe(true)
+      expect((controller as unknown as { pendingTurnPrompt: string | undefined }).pendingTurnPrompt).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('holds local work until the capture settles and refuses it after a cancel (M03)', async () => {
+    const fx = fixture('dsh-tui-m03-')
+    const realCapture = checkpointState.captureTurnCheckpoint
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const spy = vi.spyOn(checkpointState, 'captureTurnCheckpoint').mockImplementation(async (input) => {
+      await gate
+      return await realCapture(input)
+    })
+    const flushAll = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve) })
+    }
+    try {
+      writeFileSync(join(fx.repo, 'f.txt'), 'third\n', 'utf8')
+      const { connection, notify } = fakeConnection({
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      ;(controller as unknown as { turnCount: number }).turnCount = 3
+
+      // A turn ends and its capture is still snapshotting the tree: the local-shell
+      // admission the composer books waits for it (re-audit M03).
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } } })
+      const booked = controller.awaitCaptureAdmission()
+      let outcome: boolean | undefined
+      void booked.then(value => { outcome = value })
+      await flushAll()
+      expect(outcome).toBeUndefined()
+      // Cancelled while it waited: the work is refused once the capture settles.
+      await controller.cancel()
+      release()
+      expect(await booked).toBe(false)
+      // The capture recorded the tree as the turn left it, with nothing local written.
+      const checkpoint = loadCheckpoints(sessionId).find(entry => entry.turn === 4)
+      expect(execFileSync('git', ['-C', fx.repo, 'show', `${checkpoint?.tree ?? ''}:f.txt`], { encoding: 'utf8' }))
+        .toBe('third\n')
+
+      // An admission no cancel landed on is granted once the captures settled.
+      expect(await controller.awaitCaptureAdmission()).toBe(true)
     } finally {
       spy.mockRestore()
       fx.restore()
@@ -4311,6 +4612,157 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       fx.restore()
     }
   })
+
+  /** A stock bridge (no `session/history`): the resume replays nothing, so the turn count is a guess. */
+  const stockBridge = (repo: string): ReturnType<typeof fakeConnection> => {
+    const fake = fakeConnection({
+      'session/resume': () => ({}),
+      'session/working-directory/get': () => ({ cwd: repo }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
+    }, { methods: ['session/close', 'session/set-config', 'session/fork'] })
+    ;(fake.connection.target as unknown as { cwd: string }).cwd = repo
+    return fake
+  }
+
+  it('writes no numbered checkpoint while the turn count is unknown (H02)', async () => {
+    const fx = fixture('dsh-tui-h02-skip-')
+    try {
+      // The store holds the real turn 2 at sequence 29 and no turn 1 at all: a replay that
+      // numbers the next turn 1 with a free number must not mint a false entry ahead of it.
+      writeFileSync(join(fx.repo, 'a.txt'), 'second\n', 'utf8')
+      const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'h02-skip', turn: 2, seq: 29, tree: tree2, createdAt: 2, repoRoot: fx.repo })
+
+      const { connection, notify } = stockBridge(fx.repo)
+      const controller = new SessionController(connection)
+      await controller.resumeSession('h02-skip')
+
+      writeFileSync(join(fx.repo, 'a.txt'), 'third\n', 'utf8')
+      notify('session.event', { sessionId: 'h02-skip', event: { type: 'turn/end', seq: 43, data: { reason: { kind: 'completed' } } } })
+      await until(
+        () => noticesOf(controller).some(text => text.includes('checkpoint for turn 1 not recorded')),
+        'the turn-1 checkpoint skip notice',
+      )
+      // Nothing was written: no false entry 1 at sequence 43 ahead of the real turn 2.
+      const stored = loadCheckpoints('h02-skip')
+      expect(stored.map(entry => entry.turn)).toEqual([2])
+      expect(stored[0]).toMatchObject({ tree: tree2, seq: 29 })
+      expect(noticesOf(controller).some(text => text.includes('stock bridge'))).toBe(true)
+
+      // A further turn is skipped too, and the same cause is not warned about twice.
+      notify('session.event', { sessionId: 'h02-skip', event: { type: 'turn/end', seq: 50, data: { reason: { kind: 'completed' } } } })
+      await new Promise(resolve => { setTimeout(resolve, 100) })
+      expect(loadCheckpoints('h02-skip').map(entry => entry.turn)).toEqual([2])
+      expect(noticesOf(controller).filter(text => text.includes('not recorded')).length).toBe(1)
+      // The numbered rewind still refuses rather than cutting at a guess.
+      await expect(controller.rewindSession(1)).rejects.toThrow(/rewind cannot number the session's turns/)
+    } finally {
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('skips the resume baseline while the turn count is unknown (H02)', async () => {
+    const fx = fixture('dsh-tui-h02-baseline-')
+    try {
+      // The newest page arrives (one `turn/end`, really turn 4); the older page fails, so
+      // the replay is a suffix and `countTurnEnds` numbers that turn 1. The store is empty,
+      // so the old collision-only guard would have written the guess as a baseline entry.
+      const newest = [
+        { type: 'turn/start', seq: 20, time: 3000, data: { turn: 4 } },
+        { type: 'user/message', seq: 21, time: 3001, data: { content: [{ type: 'text', text: 'fourth' }], source: { kind: 'user' } } },
+        { type: 'turn/end', seq: 22, time: 3500, data: { reason: { kind: 'completed' } } },
+      ]
+      const { connection } = fakeConnection({
+        'session/resume': () => ({}),
+        'session/history': (params: any) => {
+          if (typeof params?.before === 'number') throw new Error('history page failed')
+          return { sessionId: 'h02-baseline', header: { cwd: fx.repo }, total: 12, events: newest, nextCursor: 5 }
+        },
+        'session/working-directory/get': () => ({ cwd: fx.repo }),
+        'session/close': () => ({ closed: true }),
+        'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+      })
+      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection as { capabilities: unknown }).capabilities = {
+        dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+      }
+      writeFileSync(join(fx.repo, 'a.txt'), 'baseline at resume\n', 'utf8')
+      const controller = new SessionController(connection)
+      await controller.resumeSession('h02-baseline')
+
+      expect(loadCheckpoints('h02-baseline')).toEqual([])
+      expect(noticesOf(controller).some(text => text.includes('checkpoint baseline for turn 1 not recorded'))).toBe(true)
+      expect(noticesOf(controller).some(text => text.includes('history page failed'))).toBe(true)
+    } finally {
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('/rewind 0 restores the newest stored checkpoint when the turn count is unknown (H02)', async () => {
+    const fx = fixture('dsh-tui-h02-rewind0-')
+    try {
+      writeFileSync(join(fx.repo, 'a.txt'), 'first\n', 'utf8')
+      const tree1 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'h02-zero', turn: 1, seq: 12, tree: tree1, createdAt: 1, repoRoot: fx.repo })
+      writeFileSync(join(fx.repo, 'a.txt'), 'second\n', 'utf8')
+      const tree2 = (await gitTreeSnapshot(fx.repo)) ?? ''
+      saveCheckpoint({ sessionId: 'h02-zero', turn: 2, seq: 29, tree: tree2, createdAt: 2, repoRoot: fx.repo })
+
+      const { connection, notify } = stockBridge(fx.repo)
+      const controller = new SessionController(connection)
+      await controller.resumeSession('h02-zero')
+
+      // Turn three, numbered 1 by the empty stock replay: the guessed count that used to
+      // decide which stored entry `/rewind 0` restored.
+      writeFileSync(join(fx.repo, 'a.txt'), 'third\n', 'utf8')
+      notify('session.event', { sessionId: 'h02-zero', event: { type: 'turn/end', seq: 43, data: { reason: { kind: 'completed' } } } })
+      await until(
+        () => noticesOf(controller).some(text => text.includes('checkpoint for turn 1 not recorded')),
+        'the turn-1 checkpoint skip notice',
+      )
+
+      // Filtering by the guessed count chose turn 1 (`first`); the newest stored checkpoint
+      // — turn 2, `second` — is what the working tree goes back to.
+      const info = await controller.rewindSession(0)
+      expect(info).toMatchObject({ turnsBack: 0, turn: 2, treeRestored: true })
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('second\n')
+      expect(noticesOf(controller).some(text => text.startsWith('Restored turn 2'))).toBe(true)
+      // The state this attempt displaced (`third`) is kept as turn 2's undo state...
+      const entry = loadCheckpoints('h02-zero').find(item => item.turn === 2)
+      expect(entry?.tree).toBe(tree2)
+      expect(entry?.rewind?.tree).toBeDefined()
+      expect(execFileSync('git', ['-C', fx.repo, 'show', `${entry?.rewind?.tree}:a.txt`], { encoding: 'utf8' })).toBe('third\n')
+      // ...so a second `/rewind 0` swaps back to it.
+      const back = await controller.rewindSession(0)
+      expect(back).toMatchObject({ turnsBack: 0, turn: 2, treeRestored: true })
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('third\n')
+    } finally {
+      fx.restore()
+    }
+  }, 30_000)
+
+  it('refuses /rewind 0 with the unknown-count reason when the store names no checkpoint (H02)', async () => {
+    const fx = fixture('dsh-tui-h02-empty-')
+    try {
+      const { connection, notify } = stockBridge(fx.repo)
+      const controller = new SessionController(connection)
+      await controller.resumeSession('h02-empty')
+      writeFileSync(join(fx.repo, 'a.txt'), 'third\n', 'utf8')
+      notify('session.event', { sessionId: 'h02-empty', event: { type: 'turn/end', seq: 43, data: { reason: { kind: 'completed' } } } })
+      await until(
+        () => noticesOf(controller).some(text => text.includes('checkpoint for turn 1 not recorded')),
+        'the turn-1 checkpoint skip notice',
+      )
+      // No stored checkpoint to select and no turn number to search by: the refusal names
+      // the unknown count instead of blaming a capture for a guessed turn.
+      await expect(controller.rewindSession(0))
+        .rejects.toThrow(/nothing to restore: this session has no checkpoint \(the session history is unavailable in this profile \(stock bridge\)/)
+      expect(readFileSync(join(fx.repo, 'a.txt'), 'utf8')).toBe('third\n')
+    } finally {
+      fx.restore()
+    }
+  }, 30_000)
 })
 
 describe('rewind refuses a pruned checkpoint tree before forking (review B11)', () => {

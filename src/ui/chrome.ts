@@ -470,7 +470,50 @@ export function footerLine(
   return { spans: cellWidth(flattenSpans(spans)) <= width ? spans : clipSpans(spans, width) }
 }
 
-/** The `/` menu: " ❯ " + label + description, eight rows, the rest counted under it. */
+/**
+ * The slice of a popup — the `/` menu or the `@` file menu — that one frame paints.
+ *
+ * A popup paints its choices and, when it cannot show every match, one pagination footer
+ * (`3 of 24 · ↑↓ for more`). Both are rows of the same budget: on a short terminal the
+ * frame has less room than {@link MENU_ROWS} plus a footer, and rows painted past the
+ * frame are scrolled off the screen — so the painted rows no longer sit where the click
+ * hit map expects them, and a click on the visible footer ran a hidden command
+ * (re-audit H04).
+ *
+ * The window is bounded by `maxRows`, the rows the frame can actually give the popup
+ * (choices plus footer). The footer keeps its row whenever the window has to hide
+ * matches, so a truncated list is still counted; a frame with room for one row only shows
+ * the selected choice. The selection always stays inside the slice.
+ *
+ * @param total number of matches
+ * @param index the selected match
+ * @param maxRows rows available to the popup, choices and footer together
+ */
+export function popupWindow(
+  total: number,
+  index: number,
+  maxRows: number = MENU_ROWS + 1,
+): { start: number; end: number; footer: boolean } {
+  if (total <= 0) return { start: 0, end: 0, footer: false }
+  const budget = Math.max(1, Math.floor(maxRows))
+  let size = Math.min(MENU_ROWS, total, budget)
+  let footer = total > size
+  // A window that hides matches spends a row on the footer that counts them.
+  if (footer && size + 1 > budget) size -= 1
+  if (size < 1) {
+    // One row of budget: the selected choice alone is worth more than the footer alone.
+    size = 1
+    footer = false
+  }
+  const start = Math.max(0, Math.min(index - Math.floor(size / 2), total - size))
+  return { start, end: start + size, footer }
+}
+
+/**
+ * The `/` menu: " ❯ " + label + description, up to eight rows, the rest counted under it.
+ * `maxRows` bounds the painted block (choices and footer together) to what the frame has
+ * left — see {@link popupWindow}.
+ */
 export function menuLines(
   input: string,
   p: Palette,
@@ -479,15 +522,16 @@ export function menuLines(
   available?: ReadonlySet<string>,
   extraCommands?: readonly CommandSpec[],
   capabilities?: readonly string[],
+  maxRows?: number,
 ): RenderedLine[] {
   const matches = menuMatches(input, available, extraCommands, capabilities)
   if (matches.length === 0) return []
-  const start = Math.max(0, Math.min(index - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
-  const rows = matches.slice(start, start + MENU_ROWS)
+  const window = popupWindow(matches.length, index, maxRows ?? MENU_ROWS + 1)
+  const rows = matches.slice(window.start, window.end)
   const labelW = Math.min(Math.max(...matches.map(command => cellWidth(command.name))) + 3, 40, Math.max(width - 4, 10))
   const out: RenderedLine[] = []
   rows.forEach((command, offset) => {
-    const at = start + offset
+    const at = window.start + offset
     const selected = at === index
     const spans: Span[] = selected
       ? [{ text: ' ❯ ', color: 'accent' }, { text: padText(fitText(command.name, labelW - 1), labelW), color: 'accent', bold: true }]
@@ -500,7 +544,7 @@ export function menuLines(
     // pagination footer below carries none and is not a command.
     out.push({ spans, decor: 3, selectable: at })
   })
-  if (matches.length > MENU_ROWS) {
+  if (window.footer) {
     out.push({ spans: [{ text: fitText(`   ${index + 1} of ${matches.length} · ↑↓ for more`, width), dim: true }], decor: Math.min(3, width) })
   }
   return out
@@ -509,7 +553,9 @@ export function menuLines(
 /**
  * The `@` file menu: the same grammar as the `/` menu — ` ❯ ` on the selected row, a
  * `▸ ` / `+ ` kind mark, the path and a dim `dir` / `file` label — with the rest counted
- * under it. Every row is one screen row no wider than `width`.
+ * under it. Every row is one screen row no wider than `width`. `maxRows` bounds the
+ * painted block (choices and footer together) to what the frame has left, as for
+ * {@link menuLines}.
  */
 export function fileMenuLines(
   matches: readonly FileCandidate[],
@@ -517,12 +563,14 @@ export function fileMenuLines(
   p: Palette,
   width: number,
   index: number,
+  maxRows?: number,
 ): RenderedLine[] {
   if (matches.length === 0) return []
   const out: RenderedLine[] = []
   const selectedRow = Math.max(0, Math.min(matches.length - 1, index))
-  const start = Math.max(0, Math.min(selectedRow - Math.floor(MENU_ROWS / 2), matches.length - MENU_ROWS))
-  const end = Math.min(matches.length, start + MENU_ROWS)
+  const window = popupWindow(matches.length, selectedRow, maxRows ?? MENU_ROWS + 1)
+  const start = window.start
+  const end = window.end
   for (let at = start; at < end; at += 1) {
     const candidate = matches[at]
     if (candidate === undefined) continue
@@ -544,7 +592,7 @@ export function fileMenuLines(
     // ` ❯ ` and the kind mark are chrome: a drag copies the path and its label.
     out.push({ spans: merged, decor: Math.min(5, width), selectable: at })
   }
-  if (matches.length > MENU_ROWS) {
+  if (window.footer) {
     out.push({
       spans: [{ text: fitText(`   ${selectedRow + 1} of ${matches.length} · ↑↓ for more`, width), dim: true }],
       decor: Math.min(3, width),

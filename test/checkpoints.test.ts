@@ -17,6 +17,7 @@ import {
   checkpointsPath,
   cleanGitEnv,
   clearPendingRewind,
+  clearRewindState,
   ensureCheckpointTreeAvailable,
   loadPendingRewind,
   pendingRewindPath,
@@ -1485,29 +1486,36 @@ describe('the ignore check during a restore (audit S17, B19)', () => {
 
   it('refuses the restore when git check-ignore cannot answer (audit S17)', async () => {
     const repo = gitRepo()
-    // Turn 1: `d` is a symlink.
-    symlinkSync('elsewhere', join(repo, 'd'))
+    // Turn 1: a file and a directory, both gone from the working tree by now, so the
+    // hazard check has no candidate on disk to ask about and the removal pass is what
+    // reaches git.
+    mkdirSync(join(repo, 'd'))
+    writeFileSync(join(repo, 'd', 'keep.txt'), 'restored by the rewind\n', 'utf8')
     const turn1 = await snapshotWorkingTree(repo)
     expect(turn1.ok).toBe(true)
-    // Turn 2: `d` is a real directory holding a file a later turn created.
-    rmSync(join(repo, 'd'), { force: true })
-    mkdirSync(join(repo, 'd'))
-    writeFileSync(join(repo, 'd', 'inner.txt'), 'made in turn 2\n', 'utf8')
+    // Turn 2: the later turn's own file, which the restore would remove.
+    rmSync(join(repo, 'a.txt'))
+    rmSync(join(repo, 'd'), { recursive: true, force: true })
+    writeFileSync(join(repo, 'later.txt'), 'made in turn 2\n', 'utf8')
     const turn2 = await snapshotWorkingTree(repo)
     expect(turn2.ok).toBe(true)
-    expect(await gitTreePaths(repo, turn2.tree as string)).toContain('d/inner.txt')
 
-    // Restoring turn 1 puts the symlink back, so `d/inner.txt` now walks through it:
-    // `git check-ignore` refuses with "is beyond a symbolic link" (exit 128). The
-    // restore deletes nothing — it cannot know what to keep — and has to say so
-    // instead of reporting success (audit S17).
+    // `core.excludesFile` points at `d`, which is a *directory* once the checkout has
+    // restored the tree, and `git check-ignore` fails outright on it ("cannot use … as an
+    // exclude file"): git cannot say what the target tree ignores. The restore deletes
+    // nothing — it cannot know what to keep — and has to say so instead of reporting
+    // success (audit S17).
+    git(repo, 'config', 'core.excludesFile', join(repo, 'd'))
     const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
     expect(restored.ok).toBe(false)
     expect(restored.error).toMatch(/could not ask git which paths the target tree ignores/)
-    expect(restored.error).toMatch(/beyond a symbolic link/)
     expect(restored.removed).toBe(0)
-    // The checkout itself did happen before the ignore check: `d` is the symlink again.
-    expect(lstatSync(join(repo, 'd')).isSymbolicLink()).toBe(true)
+    // The checkout itself did happen before the ignore check, so this is a partial
+    // restore: the caller must keep what the attempt displaced reachable (re-audit H01).
+    expect(restored.restored).toBe(2)
+    expect(restored.wroteFiles).toBe(true)
+    expect(readFileSync(join(repo, 'd', 'keep.txt'), 'utf8')).toBe('restored by the rewind\n')
+    expect(existsSync(join(repo, 'later.txt'))).toBe(true)
   })
 })
 
@@ -2498,6 +2506,48 @@ describe('checkpoint tree pins survive git gc (v0.5.3 B11)', () => {
     expect(restored.error).toContain('not in this repository')
   }, 30_000)
 
+  it('clears the undo state a refused /rewind 0 recorded, field and pin (M02)', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-clear'
+    writeFileSync(join(repo, 'a.txt'), 'turn one\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    writeFileSync(join(repo, 'a.txt'), 'snapshot the refusal recorded\n', 'utf8')
+    const snapshot = await snapshotWorkingTree(repo)
+    expect(saveCheckpoint({ sessionId: session, turn: 1, tree: turn1.tree, createdAt: 1, repoRoot: turn1.repoRoot }, env).ok).toBe(true)
+    expect(saveRewindState(session, 1, snapshot.tree as string, env, () => 42, snapshot.repoRoot).ok).toBe(true)
+    // The save set the field and moved the undo pin onto the snapshot.
+    expect(loadCheckpoints(session, env)[0]?.rewind?.tree).toBe(snapshot.tree)
+    expect(pinRefs(repo)).toContain(`${checkpointPinRef(session, 'turn-1-rewind')} ${snapshot.tree}`)
+
+    expect(clearRewindState(session, 1, env).ok).toBe(true)
+    const entry = loadCheckpoints(session, env)[0]
+    // The entry keeps its own tree and loses only the `rewind` field …
+    expect(entry?.tree).toBe(turn1.tree)
+    expect(entry?.rewind).toBeUndefined()
+    // … and the pin the save put on the snapshot is released, while the checkpoint's stays.
+    expect(pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`)))
+      .toEqual([`${checkpointPinRef(session, 'turn-1')} ${turn1.tree}`])
+    // Clearing twice is a no-op, and a turn with no undo state at all is not an error.
+    expect(clearRewindState(session, 1, env).ok).toBe(true)
+    expect(clearRewindState(session, 7, env).ok).toBe(true)
+    expect(clearRewindState(session, 0, env).ok).toBe(false)
+  })
+
+  it('drops an entry that only the undo save created (M02)', async () => {
+    const repo = gitRepo()
+    const { env } = stateEnv()
+    const session = 'sess-clear-new'
+    writeFileSync(join(repo, 'a.txt'), 'snapshot\n', 'utf8')
+    const snapshot = await snapshotWorkingTree(repo)
+    // A session with no checkpoint for this turn: saveRewindState creates the entry.
+    expect(saveRewindState(session, 3, snapshot.tree as string, env, () => 9, snapshot.repoRoot).ok).toBe(true)
+    expect(loadCheckpoints(session, env).map(entry => entry.turn)).toEqual([3])
+    expect(clearRewindState(session, 3, env).ok).toBe(true)
+    expect(loadCheckpoints(session, env)).toEqual([])
+    expect(pinRefs(repo).filter(line => line.includes(`/checkpoints/${session}/`))).toEqual([])
+  })
+
   it('pins a pre-rewind undo tree and releases every pin when the store is pruned away', async () => {
     const repo = gitRepo()
     const { env } = stateEnv()
@@ -2814,7 +2864,98 @@ describe('restore writes only files that changed and prunes what it removes (v0.
     expect(restored.error).toContain('could not remove')
     expect(restored.error).toContain('blocked')
     expect(restored.removed).toBe(0)
+    // Nothing had been written when it failed, so the caller may roll the swap back whole.
+    expect(restored.wroteFiles).toBeUndefined()
     // The directory standing in the file's place holds work no snapshot describes.
     expect(readFileSync(join(repo, 'blocked', 'kept.txt'), 'utf8')).toBe('untracked work\n')
+  })
+
+  it('reports a removal that already deleted a file as a partial restore (H01)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(turn1).toBeDefined()
+
+    // A later turn: one file that can be removed, and one that turns into a directory.
+    writeFileSync(join(repo, 'gone.txt'), 'later turn\n', 'utf8')
+    writeFileSync(join(repo, 'blocked'), 'was a file\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(turn2).toBeDefined()
+    rmSync(join(repo, 'blocked'))
+    mkdirSync(join(repo, 'blocked'))
+    writeFileSync(join(repo, 'blocked', 'kept.txt'), 'untracked work\n', 'utf8')
+
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored.ok).toBe(false)
+    expect(restored.removed).toBe(1)
+    // The removal pass had already changed the working tree, so this is not a refusal the
+    // caller can pretend wrote nothing (re-audit H01).
+    expect(restored.wroteFiles).toBe(true)
+    expect(existsSync(join(repo, 'gone.txt'))).toBe(false)
+  })
+
+  it('restoring a changed executable changes only the owner execute bit (M01)', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'tool.sh'), '#!/bin/sh\necho v1\n', 'utf8')
+    chmodSync(join(repo, 'tool.sh'), 0o755)
+    git(repo, 'add', 'tool.sh')
+    git(repo, 'commit', '-qm', 'add tool')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    // A group-readable executable (0750) and a group-readable non-executable (0640) are
+    // both restored with the tree's owner execute bit and nothing else: git tracks the
+    // owner's bit only, so the group and other classes stay as the file had them.
+    writeFileSync(join(repo, 'tool.sh'), '#!/bin/sh\necho v2\n', 'utf8')
+    chmodSync(join(repo, 'tool.sh'), 0o750)
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    const restoredMode = statSync(join(repo, 'tool.sh')).mode & 0o777
+    // 0750, not the 0751 that copied the owner's bit onto every class.
+    expect(restoredMode).toBe(0o750)
+
+    // The same file restored while it was 0640 gains the owner's execute bit only: group
+    // keeps read alone and other still has no access at all (0740, never 0751).
+    chmodSync(join(repo, 'tool.sh'), 0o640)
+    const current2 = await snapshotWorkingTree(repo)
+    expect(current2.ok).toBe(true)
+    const again = await restoreGitTree(repo, turn1.tree as string, { currentTree: current2.tree as string })
+    expect(again.ok).toBe(true)
+    expect(again.restored).toBe(1)
+    const gradedMode = statSync(join(repo, 'tool.sh')).mode & 0o777
+    expect(gradedMode).toBe(0o740)
+    expect(gradedMode & 0o011).toBe(0)
+  })
+
+  it('leaves a snapshot path beyond a restored symlink out of the removal check (H01)', async () => {
+    const repo = gitRepo()
+    // Turn 1: a plain file `a.txt` and a symlink `f -> a.txt`.
+    symlinkSync('a.txt', join(repo, 'f'))
+    const turn1 = await gitTreeSnapshot(repo)
+    expect(turn1).toBeDefined()
+
+    // A later turn replaces the link with a directory holding the user's data.
+    rmSync(join(repo, 'f'))
+    mkdirSync(join(repo, 'f'))
+    writeFileSync(join(repo, 'f', 'item'), 'user data\n', 'utf8')
+    const turn2 = await gitTreeSnapshot(repo)
+    expect(turn2).toBeDefined()
+
+    // Restoring the symlink leaves `f/item` beyond the link. Handing that path to
+    // `git check-ignore` fails ("… is beyond a symbolic link"), which used to turn this
+    // restore — one that had already installed the link — into a report of a preflight
+    // refusal, dropping the snapshot that held `user data` (re-audit H01).
+    const restored = await restoreGitTree(repo, turn1 as string, { currentTree: turn2 as string })
+    expect(restored.ok).toBe(true)
+    expect(restored.restored).toBe(1)
+    expect(restored.wroteFiles).toBeUndefined()
+    expect(lstatSync(join(repo, 'f')).isSymbolicLink()).toBe(true)
+    expect(readFileSync(join(repo, 'f'), 'utf8')).toBe('one\n')
+    // Nothing deleted through the link: the symlink's target is intact and no removal ran.
+    expect(restored.removed).toBe(0)
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true)
   })
 })

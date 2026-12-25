@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { replayEvents } from '../src/core/replay.js'
+import { countTurnEnds, replayEvents, turnCountAuthority } from '../src/core/replay.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 
 function counter(): () => number {
@@ -81,6 +81,45 @@ describe('session replay', () => {
     expect(replayed.items[4]).toMatchObject({ kind: 'notice', style: 'dim', text: 'Context compacted · earlier turns summarized for the model' })
   })
 
+  it('replays the compaction notice only for an attempt that replaced history (L01)', () => {
+    const turn = (n: number, text: string) => [
+      { type: 'turn/start', time: n * 1000, data: { turn: n } },
+      { type: 'user/message', time: n * 1000 + 1, data: { content: [{ type: 'text', text }], source: { kind: 'user' } } },
+      { type: 'assistant/message', time: n * 1000 + 2, data: { message: { content: [{ type: 'text', text: `answer ${n}` }] } } },
+      { type: 'turn/end', time: n * 1000 + 3, data: { reason: { kind: 'completed' } } },
+    ]
+    const noticeKinds = (events: unknown[]) => replayEvents(events, counter()).items
+      .filter(item => item.kind === 'notice')
+      .map(item => (item as { text: string }).text)
+
+    // A failed attempt (`data.error`) replaced nothing: no notice is replayed.
+    const failed = replayEvents([
+      ...turn(1, 'q1'),
+      { type: 'compaction/start', time: 2500, data: { compactionId: 'c1' } },
+      { type: 'compaction/end', time: 2600, data: { compactionId: 'c1', turn: null, error: 'model timeout' } },
+      ...turn(2, 'q2'),
+    ], counter())
+    expect(failed.items.filter(item => item.kind === 'notice')).toEqual([])
+
+    // A standalone (`turn: null`) end with no `compaction/summary` in the log is
+    // prune-only: it replaced no history, so it is not announced either.
+    expect(noticeKinds([
+      ...turn(1, 'q1'),
+      { type: 'compaction/end', time: 2600, data: { compactionId: 'c1', turn: null } },
+      ...turn(2, 'q2'),
+    ])).toEqual([])
+
+    // Control: the same standalone end after a completed `compaction/summary` did
+    // replace history and is replayed as a notice.
+    expect(noticeKinds([
+      ...turn(1, 'q1'),
+      { type: 'compaction/start', time: 2500, data: { compactionId: 'c1' } },
+      { type: 'compaction/summary', time: 2550, data: { compactionId: 'c1' } },
+      { type: 'compaction/end', time: 2600, data: { compactionId: 'c1', turn: null } },
+      ...turn(2, 'q2'),
+    ])).toEqual(['Context compacted · earlier turns summarized for the model'])
+  })
+
   it('falls back to the first prompt for the title and keeps only the last maxTurns turns', () => {
     const events: unknown[] = []
     for (let turn = 1; turn <= 3; turn++) {
@@ -142,5 +181,53 @@ describe('session replay', () => {
     ], counter())
     expect(replayed.items.find(item => item.kind === 'tool-result')).toMatchObject({ status: 'error', errorText: 'ENOENT', output: 'boom' })
     expect(replayed.items.find(item => item.kind === 'turn-end')).toMatchObject({ outcome: 'error', reason: 'provider' })
+  })
+})
+
+describe('absolute turn-count authority (review S07, re-audit H02)', () => {
+  it('trusts the count only when the whole log was replayed', () => {
+    expect(turnCountAuthority({ historyAvailable: true, pagesComplete: true, replayedEvents: 12 })).toEqual({ authoritative: true })
+    // A bridge that reports `total` in agreement with what arrived is still authoritative.
+    expect(turnCountAuthority({ historyAvailable: true, pagesComplete: true, replayedEvents: 12, totalEvents: 12 }))
+      .toEqual({ authoritative: true })
+  })
+
+  it('names each way a replay can leave the count a guess', () => {
+    expect(turnCountAuthority({ historyAvailable: false, pagesComplete: true, replayedEvents: 0 })).toEqual({
+      authoritative: false,
+      reason: 'the session history is unavailable in this profile (stock bridge)',
+    })
+    expect(turnCountAuthority({
+      historyAvailable: true, pagesComplete: true, replayedEvents: 3, replayError: 'page failed',
+    })).toEqual({
+      authoritative: false,
+      reason: 'the session history could not be replayed (page failed)',
+    })
+    expect(turnCountAuthority({ historyAvailable: true, pagesComplete: false, replayedEvents: 50 })).toEqual({
+      authoritative: false,
+      reason: 'the session history is longer than the replay limit',
+    })
+    expect(turnCountAuthority({
+      historyAvailable: true, pagesComplete: true, replayedEvents: 5, totalEvents: 12,
+    })).toEqual({
+      authoritative: false,
+      reason: 'only 5 of 12 history events were replayed',
+    })
+  })
+
+  it('counts only the replayed turn/end events, which is why a suffix is a guess', () => {
+    // The last page of a twelve-event log: two `turn/end` events replayed out of the four
+    // the log really holds. `countTurnEnds` answers 2, the session's real count is 4 — the
+    // evidence below is what says the 2 may not be used to number a checkpoint.
+    const suffix = [
+      { type: 'turn/start', seq: 20, time: 1000, data: { turn: 3 } },
+      { type: 'turn/end', seq: 21, time: 1500, data: { reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 22, time: 2000, data: { turn: 4 } },
+      { type: 'turn/end', seq: 23, time: 2500, data: { reason: { kind: 'completed' } } },
+    ]
+    expect(countTurnEnds(suffix)).toBe(2)
+    expect(turnCountAuthority({
+      historyAvailable: true, pagesComplete: false, replayedEvents: suffix.length,
+    }).authoritative).toBe(false)
   })
 })

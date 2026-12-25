@@ -70,7 +70,10 @@ function fakeController(initial: SessionState): {
   thinking: SessionState['thinking'][]
   notices: Array<[string, string | undefined]>
   answers: string[]
+  /** Gate for the local-shell capture admission: absent means "admitted at once". */
+  captureAdmission: { pending?: Promise<boolean> }
 } {
+  const captureAdmission: { pending?: Promise<boolean> } = {}
   let snapshot = initial
   const listeners = new Set<() => void>()
   const noop = (): void => {}
@@ -113,6 +116,11 @@ function fakeController(initial: SessionState): {
       snapshot = { ...snapshot, thinking: mode }
       notify()
     },
+    // A `!<command>` waits for the predecessor turn's checkpoint capture before it runs
+    // (re-audit M03): the fake has none in flight unless a test parks the admission.
+    awaitCaptureAdmission: async (): Promise<boolean> => (
+      captureAdmission.pending === undefined ? true : await captureAdmission.pending
+    ),
     // A local `!<command>` card: `appendShell` returns its id and `updateShell` patches
     // it in place, exactly like the real controller's item mutations.
     appendShell: (command: string, startedAt: number = Date.now()): number => {
@@ -166,6 +174,7 @@ function fakeController(initial: SessionState): {
     thinking,
     notices,
     answers,
+    captureAdmission,
   }
 }
 
@@ -3018,6 +3027,65 @@ describe('local shell passthrough ! (Wave 2A)', () => {
     expect(out).toContain('hi')
   })
 
+  it('waits for the pending checkpoint capture before a !<command> touches the tree (M03)', async () => {
+    const { controller, sent, captureAdmission } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => { commands.push(command); return result({ output: 'ran\n' }) }
+    let admit: (ok: boolean) => void = () => {}
+    captureAdmission.pending = new Promise<boolean>((resolve) => { admit = resolve })
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!printf shell > f.txt')
+    // The card is already on screen, but the command has not started: the predecessor
+    // turn's checkpoint capture is still snapshotting the working tree.
+    expect(shellItems(controller)).toMatchObject([{ command: 'printf shell > f.txt', status: 'running' }])
+    expect(commands).toEqual([])
+    admit(true)
+    await tick()
+    expect(commands).toEqual(['printf shell > f.txt'])
+    expect(shellItems(controller)).toMatchObject([{ status: 'done', output: 'ran\n' }])
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+  })
+
+  it('settles a !<command> as cancelled when its capture admission is refused or aborted (M03)', async () => {
+    const { controller, captureAdmission } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let calls = 0
+    const runShell: typeof runLocalShell = async () => { calls += 1; return result() }
+    let admit: (ok: boolean) => void = () => {}
+    captureAdmission.pending = new Promise<boolean>((resolve) => { admit = resolve })
+    const { app, stdin } = mountShell(controller, runShell)
+    await tick()
+    await runShellCommand(stdin, '!rm -rf build')
+    expect(shellItems(controller)).toMatchObject([{ status: 'running' }])
+    // The session was replaced, the app closed or the user cancelled while it waited.
+    admit(false)
+    await tick()
+    expect(calls).toBe(0)
+    expect(shellItems(controller)).toMatchObject([{ status: 'cancelled', output: '', exitCode: null }])
+    app.unmount()
+    await tick()
+
+    // Esc while the command waits on the capture aborts the card before it ever starts.
+    const second = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const secondCalls: string[] = []
+    const secondShell: typeof runLocalShell = async (command) => { secondCalls.push(command); return result() }
+    let release: (ok: boolean) => void = () => {}
+    second.captureAdmission.pending = new Promise<boolean>((resolve) => { release = resolve })
+    const mounted = mountShell(second.controller, secondShell)
+    await tick()
+    await runShellCommand(mounted.stdin, '!sleep 30')
+    mounted.stdin.write('\x1b')
+    await keySettle()
+    release(true)
+    await tick()
+    expect(secondCalls).toEqual([])
+    expect(shellItems(second.controller)).toMatchObject([{ command: 'sleep 30', status: 'cancelled' }])
+    mounted.app.unmount()
+    await tick()
+  })
+
   it('shows a usage notice for a bare ! and runs nothing', async () => {
     const { controller, sent, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     let calls = 0
@@ -5063,6 +5131,95 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
     expect(notices).toEqual([])
   }, 20_000)
 
+  it('budgets the popup and its footer into a short frame, and a click on the footer dispatches nothing (H04)', async () => {
+    /** A controller whose fork, rewind and quit are recorded instead of run. */
+    const recording = (): { controller: SessionController; notices: Array<[string, string | undefined]>; sent: string[]; calls: string[] } => {
+      const { controller, notices, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const calls: string[] = []
+      const stub = controller as unknown as Record<string, unknown>
+      stub.forkSession = async () => {
+        calls.push('fork')
+        return { sessionId: 'child-fork', title: 'forked', from: 's', at: 4 }
+      }
+      stub.rewindSession = async (turnsBack: number) => {
+        calls.push(`rewind:${turnsBack}`)
+        return { sessionId: 'child-rewind', title: 'rewound', from: 's', turn: 1, turnsBack, at: 4, treeRestored: false }
+      }
+      stub.close = async () => { calls.push('quit') }
+      return { controller, notices, sent, calls }
+    }
+
+    /** Five ↓ presses: the menu selection reaches `/fork`. */
+    const downToFork = async (stdin: PassThrough): Promise<void> => {
+      for (let step = 0; step < 5; step += 1) {
+        stdin.write('\x1b[B')
+        await tick()
+      }
+    }
+
+    // Frames with room for a footer: the choice rows and the pagination footer share one
+    // budget, the footer is the last painted row, and clicking it dispatches nothing (an
+    // unpainted row used to be read through it: `rewind 1` at 60x10, fork at 60x9).
+    for (const rows of [10, 9]) {
+      const { controller, notices, sent, calls } = recording()
+      const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows })
+      await tick()
+      stdin.write('/')
+      await tick()
+      const frame = screenRows(stdout.frames().at(-1) ?? '')
+      const at = `60x${rows}: ${JSON.stringify(frame)}`
+      expect(frame.length, at).toBeLessThanOrEqual(rows)
+      const footer = frame.findIndex(row => row.includes(' of ') && row.includes('↑↓ for more'))
+      expect(footer, at).toBeGreaterThan(-1)
+      expect(footer, at).toBe(frame.length - 1)
+      await click(stdin, 6, footer)
+      expect(calls, at).toEqual([])
+      expect(sent, at).toEqual([])
+      expect(notices, at).toEqual([])
+
+      // A painted choice row still names its own command: the window scrolls with the
+      // selection and the row showing `/fork` forks.
+      await downToFork(stdin)
+      const scrolled = screenRows(stdout.frames().at(-1) ?? '')
+      const forkRow = scrolled.findIndex(row => row.includes(' /fork '))
+      expect(forkRow, `60x${rows}: ${JSON.stringify(scrolled)}`).toBeGreaterThan(-1)
+      expect(scrolled.length, `60x${rows}: ${JSON.stringify(scrolled)}`).toBeLessThanOrEqual(rows)
+      const movedFooter = scrolled.findIndex(row => row.includes(' of ') && row.includes('↑↓ for more'))
+      expect(movedFooter, `60x${rows}: ${JSON.stringify(scrolled)}`).toBeGreaterThan(forkRow)
+      await click(stdin, 6, movedFooter)
+      expect(calls, `footer after scrolling at 60x${rows}`).toEqual([])
+      await click(stdin, 6, forkRow)
+      expect(calls, `60x${rows}: ${JSON.stringify(scrolled)}`).toEqual(['fork'])
+      app.unmount()
+      await tick()
+    }
+
+    // Frames with room for a single popup row: the selected command alone, no footer, and
+    // still at the row the hit map reads.
+    for (const rows of [5, 4]) {
+      const { controller, notices, sent, calls } = recording()
+      const { app, stdin, stdout } = mountFullscreen(controller, { columns: 60, rows })
+      await tick()
+      stdin.write('/')
+      await tick()
+      const frame = screenRows(stdout.frames().at(-1) ?? '')
+      const at = `60x${rows}: ${JSON.stringify(frame)}`
+      expect(frame.length, at).toBeLessThanOrEqual(rows)
+      expect(frame.some(row => row.includes('↑↓ for more')), at).toBe(false)
+      await downToFork(stdin)
+      const selected = screenRows(stdout.frames().at(-1) ?? '')
+      const forkRow = selected.findIndex(row => row.includes(' ❯ /fork '))
+      expect(forkRow, `60x${rows}: ${JSON.stringify(selected)}`).toBeGreaterThan(-1)
+      expect(selected.length, `60x${rows}: ${JSON.stringify(selected)}`).toBeLessThanOrEqual(rows)
+      await click(stdin, 6, forkRow)
+      expect(calls, `60x${rows}: ${JSON.stringify(selected)}`).toEqual(['fork'])
+      expect(sent, at).toEqual([])
+      expect(notices, at).toEqual([])
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
   it('submits the pasted text when a bracketed paste and Enter arrive in one stdin write (B04)', async () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const { app, stdin } = mountFullscreen(controller)
@@ -5091,6 +5248,97 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
     await tick()
     expect(sent).toEqual(['onetwo'])
   }, 20_000)
+
+  /** A controller whose `/rewind` and `/fork` record their arguments instead of running. */
+  function recordingCommands(): {
+    controller: SessionController
+    notices: Array<[string, string | undefined]>
+    sent: string[]
+    calls: string[]
+  } {
+    const { controller, notices, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const calls: string[] = []
+    const stub = controller as unknown as Record<string, unknown>
+    stub.forkSession = async (name?: string) => {
+      calls.push(`fork:${name ?? ''}`)
+      return { sessionId: 'child-fork', title: 'forked', from: 's', at: 4 }
+    }
+    stub.rewindSession = async (turnsBack: number) => {
+      calls.push(`rewind:${turnsBack}`)
+      return { sessionId: 'child-rewind', title: 'rewound', from: 's', turn: 1, turnsBack, at: 4, treeRestored: false }
+    }
+    return { controller, notices, sent, calls }
+  }
+
+  it('runs the slash command the pasted text names, not the stale menu row (H05)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin, stdout } = mountFullscreen(controller)
+    await tick()
+    stdin.write('/rewind')
+    await tick()
+    const open = screenRows(stdout.frames().at(-1) ?? '')
+    expect(open.some(row => row.includes(' /rewind ')), `menu: ${JSON.stringify(open)}`).toBe(true)
+    // One write: the bracketed paste ` 0` reaches `usePaste` and the CR reaches `useInput`
+    // in the same tick, before React re-renders. The closure's menu still matched the
+    // pre-paste `/rewind`, so Enter dispatched that row — `rewindSession(1)` — instead of
+    // the `/rewind 0` now sitting in the composer.
+    stdin.write('\x1b[200~ 0\x1b[201~\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['rewind:0'])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('resolves a coalesced paste against the live menu selection, not the painted one (H05)', async () => {
+    const { controller, notices, sent, calls } = recordingCommands()
+    const { app, stdin } = mountFullscreen(controller)
+    await tick()
+    stdin.write('/')
+    await tick()
+    // Five ↓ presses: the menu selection sits on `/fork`.
+    for (let step = 0; step < 5; step += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
+    // The paste rewrites the composer to `/rewind`; the row `/fork` was highlighted for
+    // text that is gone, so Enter must run the command the live draft matches.
+    stdin.write('\x1b[200~rewind\x1b[201~\r')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(calls).toEqual(['rewind:1'])
+    expect(sent).toEqual([])
+    expect(notices).toEqual([])
+  }, 20_000)
+
+  it('accepts the file the pasted @ query names, not the pre-paste match (H05)', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-mention-paste-'))
+    try {
+      writeFileSync(join(cwd, 'alpha.txt'), 'a\n')
+      writeFileSync(join(cwd, 'beta.txt'), 'b\n')
+      const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false, cwd }))
+      const { app, stdin, stdout } = mountFullscreen(controller)
+      await tick()
+      // `@` alone lists both files. The paste and CR that follow land in one stdin write,
+      // so Enter still holds the pre-paste popup (empty query → `alpha.txt` first) and the
+      // pre-paste token span (`@` at 0..1): accepting used to splice `@alpha.txt ` in front
+      // of the pasted query instead of completing it.
+      stdin.write('@')
+      await tick()
+      stdin.write('\x1b[200~beta\x1b[201~\r')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      app.unmount()
+      await tick()
+      expect(sent).toEqual(['@beta.txt'])
+      expect(stdout.text()).toContain('@beta.txt')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  }, 20_000)
 })
 
 describe('inline Static freeze and bounded composer (S11, S13)', () => {
@@ -5117,16 +5365,34 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
     ], { status: 'idle', inFlight: false })
   }
 
+  /** The same transcript plus one more settled turn whose long answer ends in `marker`. */
+  function withTurn(state: SessionState, base: number, marker: string): SessionState {
+    return {
+      ...state,
+      status: 'idle',
+      inFlight: false,
+      items: [
+        ...state.items,
+        { id: base, kind: 'user', text: `turn ${base}` },
+        { id: base + 1, kind: 'assistant', text: `${'HELLO '.repeat(32)}${marker}` },
+        { id: base + 2, kind: 'turn-end', outcome: 'completed' },
+      ],
+    }
+  }
+
   function mountInline(
     controller: SessionController,
     columns: number,
     rows = 30,
+    loadGitDiff?: typeof readWorkingTreeDiff,
   ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
     stdout.columns = columns
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false, ...(loadGitDiff === undefined ? {} : { loadGitDiff }),
+    }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5213,6 +5479,118 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
     // The frame that was painted after the resize is the 30-column one.
     expect(stdout.lastFrame()).toContain('─'.repeat(30))
     expect(stdout.lastFrame()).not.toContain('─'.repeat(31))
+  }, 20_000)
+
+  it('keeps re-emitting a printed turn once after a widen, and prints the turns after it (M04)', async () => {
+    // The first turn is committed at 30 columns, where its answer wraps into many rows. The
+    // terminal then widens: those rows keep their wrap, so their count is larger than the
+    // room the same items take in a 100-column layout — the feed used that count as a
+    // position in the new layout and skipped the rows of every turn settling after it.
+    const first = settledState()
+    const { controller, set } = fakeController(first)
+    const { app, stdout } = mountInline(controller, 30)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    stdout.columns = 100
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    const second = withTurn(first, 4, 'SECONDEND')
+    set(second)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'SECONDEND')).toBe(1)
+
+    const third = withTurn(second, 7, 'THIRDEND')
+    set(third)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const out = stdout.text()
+    // The whole of the last turn reached the scrollback, its first row included — the wrong
+    // count started the slice in the middle of the new turn and dropped the rows before it.
+    expect(occurrences(out, ' › turn 7')).toBe(1)
+    expect(occurrences(out, 'ENDMARK')).toBe(1)
+    expect(occurrences(out, 'SECONDEND')).toBe(1)
+    expect(occurrences(out, 'THIRDEND')).toBe(1)
+  }, 20_000)
+
+  it('does not re-emit printed rows for turns settling after a narrowing frame (M04)', async () => {
+    // The mirror case: the printed rows were wrapped at 100 columns, the terminal narrows,
+    // and the next turns settle at 30 — where the printed items take MORE rows than the rows
+    // that were emitted. Counting the emitted rows made the feed start inside the printed
+    // items again and print their tail a second time.
+    const first = settledState()
+    const { controller, set } = fakeController(first)
+    const { app, stdout } = mountInline(controller, 100)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    stdout.columns = 30
+    stdout.emit('resize')
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    const second = withTurn(first, 4, 'SECONDEND')
+    set(second)
+    await tick()
+    await tick()
+    const third = withTurn(second, 7, 'THIRDEND')
+    set(third)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const out = stdout.text()
+    expect(occurrences(out, ' › turn 4')).toBe(1)
+    expect(occurrences(out, ' › turn 7')).toBe(1)
+    expect(occurrences(out, 'ENDMARK')).toBe(1)
+    expect(occurrences(out, 'SECONDEND')).toBe(1)
+    expect(occurrences(out, 'THIRDEND')).toBe(1)
+  }, 20_000)
+
+  it('does not reprint settled output when the inline /diff overlay closes (M05)', async () => {
+    // The overlay used to be painted behind an early return, which unmounted the inline
+    // <Static> host; closing it remounted the feed and Ink printed every settled row again.
+    const { controller } = fakeController(settledState())
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => ({
+      ok: true,
+      repoRoot: '/tmp',
+      branch: 'main',
+      files: [{ path: 'src/a.ts', added: 1, removed: 1, staged: false, unstaged: true }],
+      stagedDiff: '',
+      unstagedDiff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const sum = 1\n+const add = 1\n',
+      untrackedFiles: [],
+      truncated: false,
+    })
+    const { app, stdin, stdout } = mountInline(controller, 100, 30, loadGitDiff)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'ENDMARK')).toBe(1)
+
+    // `/diff` opens the overlay and `q` closes it again.
+    stdin.write('/diff')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    stdin.write('q')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+
+    const out = stdout.text()
+    expect(occurrences(out, 'ENDMARK')).toBe(1)
   }, 20_000)
 
   it('bounds the composer and keeps the caret and tail on screen at 40x10 (S13)', async () => {

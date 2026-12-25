@@ -1713,6 +1713,25 @@ export function loadCheckpoints(sessionId: string, env: NodeJS.ProcessEnv = proc
   return readStore(sessionId, env).entries
 }
 
+/**
+ * The newest checkpoint in a store a restore can actually be made from: entries are read
+ * oldest first, so this is the last entry whose restorable tree — the undo swap
+ * (`rewind.tree`) when the entry records one, its own `tree` otherwise — is a git tree id.
+ *
+ * For a caller with no trustworthy turn number to filter by: when the absolute turn count
+ * is only a guess (an incomplete replay, re-audit H02) the count may not decide which entry
+ * is the latest, because a guessed count can be smaller than a stored turn's and so hide
+ * the newest checkpoint. `undefined` means the store names no restorable checkpoint at all,
+ * which a caller reading the store this way has to refuse rather than guess around.
+ */
+export function latestStoredCheckpoint(checkpoints: readonly TurnCheckpoint[]): TurnCheckpoint | undefined {
+  for (let index = checkpoints.length - 1; index >= 0; index -= 1) {
+    const entry = checkpoints[index]
+    if (entry !== undefined && isTreeId(entry.rewind?.tree ?? entry.tree)) return entry
+  }
+  return undefined
+}
+
 export interface SaveResult {
   ok: boolean
   error?: string
@@ -2100,6 +2119,17 @@ function checkpointRewindPinKey(turn: number): string {
 
 /** Ref key of the tree a staged `/rewind` marker still owes a restore to. */
 const PENDING_TREE_PIN_KEY = 'pending-tree'
+/**
+ * Ref key of the tree a `/rewind 0` is restoring at this moment (re-audit H01).
+ *
+ * The restore target is the entry's `rewind` tree only until `saveRewindState` replaces it
+ * with the pre-restore snapshot, so its long-term pin (`turn-<n>-rewind`) moves to the
+ * snapshot before the checkout runs. Pinning the target under its own key for the duration
+ * keeps both swap trees alive through the checkout and its cleanup — and keeps the target
+ * reachable for recovery when the restore ends partially applied, where no store field names
+ * it any more.
+ */
+export const RESTORE_TARGET_PIN_KEY = 'restore-target'
 /** Ref key of the recovery point a staged `/rewind` marker records. */
 const PENDING_CURRENT_PIN_KEY = 'pending-current'
 
@@ -2496,6 +2526,65 @@ export function saveRewindState(
       const keptTurns = new Set(trimmed.map(entry => entry.turn))
       const evicted = all.filter(entry => !keptTurns.has(entry.turn))
       if (evicted.length > 0) unpinEntryTrees(sessionId, evicted, root ?? prior?.repoRoot, env)
+      if (droppedThrough !== undefined) {
+        const meta = readMeta(sessionId, env)
+        const next: StoreMeta = { ...meta, droppedThrough: Math.max(meta.droppedThrough ?? 0, droppedThrough) }
+        if (!sameMeta(meta, next)) writeMeta(sessionId, env, next)
+      }
+      return { ok: true }
+    })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Take back the undo state {@link saveRewindState} recorded on `turn`'s checkpoint
+ * (re-audit M02).
+ *
+ * `/rewind 0` records its pre-restore snapshot before a single file is written, so a refused
+ * restore has to restore the record it displaced (review S05). With no earlier undo state
+ * there is nothing to put back, and leaving the snapshot in place is not neutral either: the
+ * snapshot the refusal recorded is *not* the state the retry would then restore — an ignored
+ * file is absent from the snapshot a capture built, so the retry restored an empty tree and
+ * reported success. This is the exact inverse of the field `saveRewindState` set: the
+ * `rewind` field is dropped, the `turn` entry goes with it when the save was what created it,
+ * and its pin is released in both cases.
+ */
+export function clearRewindState(
+  sessionId: string,
+  turn: number,
+  env: NodeJS.ProcessEnv = process.env,
+): SaveResult {
+  try {
+    const at = turn
+    if (!Number.isSafeInteger(at) || at < 1) return { ok: false, error: 'a rewind state needs a turn' }
+    return withStoreLock(sessionId, env, (file) => {
+      const { entries: all, corrupt, unsupportedVersion, pendingRewind } = readStore(sessionId, env)
+      if (unsupportedVersion !== undefined) return { ok: false, error: unsupportedStoreError(unsupportedVersion) }
+      if (corrupt) preserveCorruptStore(file)
+      const prior = all.find(entry => entry.turn === at)
+      if (prior === undefined || prior.rewind === undefined) return { ok: true }
+      // A turn with no checkpoint of its own gets one from `saveRewindState`, whose `tree`
+      // *is* the snapshot: that entry is the undo record, so it goes too. An entry with a
+      // tree of its own keeps it and only loses the `rewind` field.
+      const createdBySave = prior.tree === prior.rewind.tree && prior.createdAt === prior.rewind.createdAt
+      const kept = all.filter(entry => entry.turn !== at)
+      if (!createdBySave) {
+        const { rewind: _dropped, ...rest } = prior
+        kept.push(rest as TurnCheckpoint)
+      }
+      kept.sort((left, right) => left.turn - right.turn)
+      const { kept: trimmed, droppedThrough } = applyCap(kept)
+      const result = writeStore(file, trimmed, pendingRewind)
+      if (!result.ok) return result
+      if (createdBySave) unpinEntryTrees(sessionId, [prior], prior.repoRoot, env)
+      else {
+        const root = prior.repoRoot
+        if (typeof root === 'string' && root.length > 0) {
+          unpinCheckpointTree(root, sessionId, checkpointRewindPinKey(at), env)
+        }
+      }
       if (droppedThrough !== undefined) {
         const meta = readMeta(sessionId, env)
         const next: StoreMeta = { ...meta, droppedThrough: Math.max(meta.droppedThrough ?? 0, droppedThrough) }
@@ -3269,6 +3358,61 @@ export interface RestoreResult {
   /** Files removed because the pre-restore snapshot had them and the target does not. */
   removed: number
   error?: string
+  /**
+   * Whether the restore had already written or removed at least one path before it
+   * reported a failure. Absent (or false) means the restore refused *before* touching the
+   * working tree, so a caller can tell a pre-write refusal — which changed nothing and may
+   * be rolled back wholesale — from a partial restore whose displaced state must stay
+   * reachable (re-audit H01).
+   */
+  wroteFiles?: boolean
+}
+
+/**
+ * Whether some strict ancestor of `rel` is a leaf of the target tree (re-audit H01).
+ *
+ * A git tree cannot hold both `f` and `f/item`: when the target has a leaf at `f`, a path
+ * `f/item` the pre-restore snapshot still names belongs to the directory the checkout just
+ * replaced with that leaf (a symlink `f -> a` in the reported case). After the checkout such
+ * a path runs *through* the leaf, so `git check-ignore` refuses it ("… is beyond a symbolic
+ * link") and a removal pass driven by the snapshot would traverse it.
+ */
+function hasTargetLeafAncestor(rel: string, leaves: ReadonlySet<string>): boolean {
+  let index = rel.indexOf('/')
+  while (index !== -1) {
+    if (leaves.has(rel.slice(0, index))) return true
+    index = rel.indexOf('/', index + 1)
+  }
+  return false
+}
+
+/**
+ * Whether `rel` still names a plain path in the work tree: every ancestor component is a
+ * real directory (re-audit H01).
+ *
+ * A path beyond a symlink — the leaf the checkout just installed, or a link the worktree
+ * already had — is not a repository path git will accept from `check-ignore --stdin`, and
+ * `rmSync` on it would delete through the link, outside the repository. A component that is
+ * gone (already removed) or a plain file where a directory was needed is not removable
+ * either. Only the last component may be anything at all, so a dangling symlink the later
+ * turn created is still a candidate (v0.5.3 S04).
+ */
+function removalPathIsPlain(root: string, rel: string): boolean {
+  const parts = rel.split('/')
+  let prefix = root
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    const part = parts[index]
+    if (part === undefined || part.length === 0) return false
+    prefix = join(prefix, part)
+    let stat
+    try {
+      stat = lstatSync(prefix)
+    } catch {
+      return false
+    }
+    if (!stat.isDirectory()) return false
+  }
+  return true
 }
 
 /** Collect every file a directory holds, as paths relative to the repository root. */
@@ -3335,12 +3479,17 @@ async function changedFromTree(
  * The mode a restored file should end up with: the target tree's executable bit on the
  * permission bits the file had before the checkout, so a restrictive mode (`0600`) is not
  * widened to the umask default when git has to recreate the file (v0.5.3 S03).
+ *
+ * Git records one bit of permission — whether the owner may execute — and the group and
+ * other execute bits belong to the worktree, not to the tree. So restoring an executable
+ * changes the owner's execute bit alone and leaves the other classes exactly as they
+ * were: `0750` stays `0750`, `0640` becomes `0740` and `0600` becomes `0700`. Copying the
+ * owner's bit onto every class is what used to widen `0750` to `0751` and `0640` to
+ * `0751`, granting execute to classes that had no access to the file at all (re-audit M01).
  */
 function restoredFileMode(previousMode: number, treeMode: string | undefined): number {
   if (treeMode !== '100755') return previousMode & ~0o111
-  // Group/other readable already (0644, 0664): the executable bits mirror them; a
-  // restrictive owner-only file (0600) only gains the owner's execute bit (0700).
-  return (previousMode & 0o044) !== 0 ? previousMode | 0o111 : previousMode | 0o100
+  return previousMode | 0o100
 }
 
 /**
@@ -3546,6 +3695,13 @@ function restoreObstructions(
  * (`options.currentTree`) cannot bring it back — the restore then refuses with the
  * paths named, and nothing is written.
  *
+ * The removal pass only considers snapshot paths that are still plain worktree paths
+ * (re-audit H01): a path below a target leaf — `f/item` once the target's symlink `f -> a`
+ * is back — or below any other symlinked ancestor runs through that link, which
+ * `git check-ignore` rejects and `rm` would follow out of the repository, so it is left out
+ * of the ignore query and out of the removals. A failure that therefore happens after files
+ * were already written reports `wroteFiles`, so the caller knows the restore is partial.
+ *
  * A forced checkout never resolves a type conflict destructively either (v0.5.3 S01, S02):
  * a file or symlink standing where a target path needs a directory, a directory (or an
  * embedded git repository) where a target path is a file, and any target path overlapping
@@ -3718,7 +3874,12 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
         env,
         `${toCheckout.join('\0')}\0`,
       )
-      if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout))
+      // `checkout-index` writes path by path, so a failure can leave the work tree with
+      // some of the target's files: the caller must not treat this as a pre-write refusal
+      // (re-audit H01).
+      if (!checkout.ok) {
+        return { ok: false, restored: 0, removed: 0, error: gitStepError('git checkout-index', checkout), wroteFiles: true }
+      }
       restoredCount = toCheckout.length
       for (const rel of toCheckout) {
         const previous = previousModes.get(rel)
@@ -3741,7 +3902,15 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     // sparse-checkout path: neither is a file a later turn created in the work tree
     // (audit B21/B22).
     const keep = new Set([...target, ...targetGitlinks, ...currentGitlinks, ...skipped])
-    const candidates = current.filter(rel => !keep.has(rel))
+    // The checkout has just replaced whatever stood at a target leaf, so a snapshot path
+    // *below* a target leaf is no longer a repository path: `f/item` where the target holds
+    // a symlink `f -> a` runs through that link, and `git check-ignore` fails on it — which
+    // used to turn a restore that had already written files into a report of a preflight
+    // refusal, dropping the snapshot that held the displaced data (re-audit H01). A path
+    // whose ancestor is now a symlink, a file, or gone is left out for the same reason, and
+    // it is excluded from the removals below so `rmSync` cannot delete through a link.
+    const candidates = current.filter(rel =>
+      !keep.has(rel) && !hasTargetLeafAncestor(rel, targetSet) && removalPathIsPlain(root, rel))
     // The target's `.gitignore` files are on disk now (just checked out), so git can
     // say which of these paths the target itself would ignore: a file a later turn
     // stopped ignoring was never part of the target's change set and must survive.
@@ -3759,6 +3928,10 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
         restored: restoredCount,
         removed: 0,
         error: `could not ask git which paths the target tree ignores, so the files a later turn created were left in place: ${checked.error ?? 'git check-ignore failed'}`,
+        // The checkout has already run: whatever it wrote stays written, so a caller has to
+        // keep the pre-restore state reachable rather than roll the swap record back
+        // (re-audit H01).
+        ...(restoredCount > 0 ? { wroteFiles: true } : {}),
       }
     }
     const failedRemovals: string[] = []
@@ -3813,6 +3986,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
         restored: restoredCount,
         removed,
         error: `removed ${removed} file${removed === 1 ? '' : 's'} a later turn created, but could not remove ${failedRemovals.length}: ${failedRemovals.join(', ')} — the working tree is not fully restored`,
+        ...(restoredCount > 0 || removed > 0 ? { wroteFiles: true } : {}),
       }
     }
   }

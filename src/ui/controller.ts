@@ -13,24 +13,30 @@ import type {
 } from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
-import { COMPACTION_NOTICE, countTurnEnds, replayEvents } from '../core/replay.js'
+import { COMPACTION_NOTICE, countTurnEnds, isCompactionBoundary, replayEvents, turnCountAuthority } from '../core/replay.js'
 import { availableNativeCommands } from '../dsh/profile.js'
 import {
   captureBaselineCheckpoint,
   captureFailureFor,
   captureTurnCheckpoint,
   checkpointMissReason,
+  checkpointPinRef,
   clearPendingRewind,
+  clearRewindState,
   ensureCheckpointTreeAvailable,
   isGitWorkTree,
+  latestStoredCheckpoint,
   loadCheckpoints,
   loadPendingRewind,
+  pinCheckpointTree,
   pruneCheckpoints,
   restoreGitTree,
+  RESTORE_TARGET_PIN_KEY,
   saveCheckpoint,
   savePendingRewind,
   saveRewindState,
   snapshotWorkingTree,
+  unpinCheckpointTree,
   verifyCheckpointRepoRoot,
   type CheckpointResult,
   type PendingRewindRecord,
@@ -128,29 +134,6 @@ function turnBoundaryIn(log: SessionLogView | undefined, turn: number): number |
     return entry.index
   }
   return undefined
-}
-
-/**
- * Whether a session event is a compaction boundary: the model's history was replaced
- * there, so what a fork would replay of the target's turns is no longer the surface the
- * checkpoint was captured on.
- *
- * `compaction/summary` is the completed summary itself. `compaction/end` closes one
- * attempt and is only a boundary when that attempt actually replaced history:
- * - `data.error` set marks an unsuccessful attempt — nothing was replaced, and a failed
- *   compaction leaves every turn's surface exactly as the checkpoint saw it.
- * - `data.turn === null` marks a standalone transaction between turns; without a
- *   `compaction/summary` in the log (a prune-only or failed standalone compaction) no
- *   turn range was rewritten, so nothing a fork replays has changed.
- */
-function isCompactionBoundary(event: Record<string, any> | undefined, hasSummary: boolean): boolean {
-  const type = event?.type
-  if (type === 'compaction/summary') return true
-  if (type !== 'compaction/end') return false
-  const data = (event?.data ?? {}) as { error?: unknown; turn?: unknown }
-  if (Boolean(data.error)) return false
-  if (data.turn === null && !hasSummary) return false
-  return true
 }
 
 /**
@@ -314,6 +297,17 @@ export class SessionController {
    * session id.
    */
   private switchingAway = false
+  /**
+   * Monotonic admission generation: bumped synchronously by `cancel()` (review S06,
+   * re-audit H03).
+   *
+   * `submit` and `steer` echo the prompt and then wait for the predecessor turn's checkpoint
+   * capture (`settleCapture`) before they dispatch. `cancel()` bumps this generation in the
+   * same tick it sends `session/cancel`, so a prompt still parked on a capture sees that the
+   * user cancelled it while it waited: it must not reach dsh after the cancel and start a
+   * brand-new turn for a prompt nobody is waiting for.
+   */
+  private admissionGen = 0
   private stepStartedAt: number | undefined
   /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
   private approvalQueue: PendingApproval[] = []
@@ -338,9 +332,11 @@ export class SessionController {
    * not read the whole log — a stock bridge with no `session/history`, a page that failed,
    * or a log longer than the replay limit — because the next `turn/end` would then be
    * numbered from a count that does not name the same boundaries dsh does, and its
-   * checkpoint would displace the one already stored for that number (review S07). While
-   * the count is unknown a numbered checkpoint write never overwrites an existing entry
-   * and a numbered `/rewind` refuses with {@link turnCountUnknownReason}.
+   * checkpoint would displace the one already stored for that number, or mint a false entry
+   * ahead of a real one (review S07, re-audit H02). While the count is unknown no numbered
+   * checkpoint is written at all — the `turn/end` capture and the baseline included — a
+   * numbered `/rewind` refuses with {@link turnCountUnknownReason}, and `/rewind 0` restores
+   * the newest restorable stored checkpoint instead of filtering by the guessed count.
    */
   private turnCountAuthoritative = true
   /** Why {@link turnCountAuthoritative} is false; undefined while the count is known. */
@@ -381,6 +377,21 @@ export class SessionController {
    * (a directory that is not a git work tree fails on every turn) warns once.
    */
   private captureWarned: string | undefined
+  /**
+   * The last "numbered checkpoint skipped" notice shown while the absolute turn count is
+   * unknown: a session that cannot be numbered writes no checkpoint at all, and the same
+   * skip text repeating on every turn is warned about once (re-audit H02). Cleared when
+   * the count becomes authoritative again.
+   */
+  private checkpointSkipNotice: string | undefined
+  /**
+   * Whether the compaction attempt now running has written its `compaction/summary`:
+   * a standalone (`turn: null`) `compaction/end` only replaced history when one did, so
+   * this is what tells a completed compaction from a prune-only or failed one before the
+   * live "Context compacted" notice is shown (review L01). Set by `compaction/summary`,
+   * cleared at every `compaction/start` and `compaction/end`.
+   */
+  private liveCompactionSummary = false
   /**
    * The session-state surface a profile's notification handler may use: the
    * profile never reaches into the controller's private state directly.
@@ -487,6 +498,8 @@ export class SessionController {
     this.captureAbort.abort()
     this.captureAbort = new AbortController()
     this.captureWarned = undefined
+    // A compaction attempt belongs to the session that started it.
+    this.liveCompactionSummary = false
     // The old session's captures are aborted and belong to a session that is gone: no
     // new session waits for them.
     this.capturesInFlight.clear()
@@ -526,6 +539,37 @@ export class SessionController {
   }
 
   /**
+   * Wait for this session's in-flight checkpoint captures and say whether work booked for
+   * the session just now may still run (review S06, re-audit M03).
+   *
+   * A local `!<command>` writes to the working tree directly, so running it while a turn's
+   * capture is still snapshotting would record the shell's changes as that turn's
+   * checkpoint. The caller books its admission before waiting and gets `false` when the
+   * wait ended with the session replaced, the controller closing or the user cancelling
+   * (`cancel()` bumps the same generation the prompt paths check) — the work must then not
+   * start at all.
+   */
+  async awaitCaptureAdmission(): Promise<boolean> {
+    const sessionId = this.state.sessionId
+    const admission = this.admissionGen
+    await this.settleCapture()
+    return !this.closing && this.state.sessionId === sessionId && admission === this.admissionGen
+  }
+
+  /**
+   * Surface a numbered checkpoint that was skipped because the absolute turn count is
+   * unknown, once per skip cause: every turn of an unnumbered session is skipped for the
+   * same reason, so the user is told once rather than on each turn (re-audit H02). `key`
+   * names the kind of save and the cause; `text` is the notice, which names the guessed
+   * turn number for the transcript.
+   */
+  private warnNumberedCheckpointSkip(key: string, text: string): void {
+    if (this.checkpointSkipNotice === key) return
+    this.checkpointSkipNotice = key
+    this.addNotice(text, 'warn')
+  }
+
+  /**
    * Record one completed turn's checkpoint in the background.
    *
    * Never throws and never blocks the UI. A capture that fails is surfaced once in the
@@ -543,12 +587,17 @@ export class SessionController {
     const sessionId = this.state.sessionId
     const cwd = this.state.cwd
     // A turn number derived from an incomplete replay does not name the boundary dsh gave
-    // that turn: writing it would displace the checkpoint stored under it (review S07).
-    // The stored entry — its tree, its fork point — is kept, and the skip is surfaced.
-    if (!this.turnCountAuthoritative && loadCheckpoints(sessionId).some(entry => entry.turn === turn)) {
-      this.addNotice(
-        `checkpoint for turn ${turn} not recorded: ${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — the existing checkpoint was kept`,
-        'warn',
+    // that turn: the count is only the suffix's `turn/end` count, so the save would be
+    // stored under a number that is not this turn's — displacing whatever entry already
+    // holds it, or (when that number is still free) minting a false entry ahead of a real
+    // checkpoint. No numbered save happens at all until the absolute count is known
+    // (review S07, re-audit H02); the stored entries keep their trees and fork points, and
+    // the skip is surfaced.
+    if (!this.turnCountAuthoritative) {
+      const reason = this.turnCountUnknownReason ?? 'the session history was not completely replayed'
+      this.warnNumberedCheckpointSkip(
+        `turn:${reason}`,
+        `checkpoint for turn ${turn} not recorded: ${reason} — no numbered checkpoint is written until the session's turns can be numbered`,
       )
       return
     }
@@ -966,11 +1015,19 @@ export class SessionController {
     // be captured as that turn's own state (review S06). Wait for the capture here — the
     // composer stays responsive, because typing never waits on `submit`.
     const requestSessionId = this.state.sessionId
+    // The admission this prompt was booked under: `cancel()` bumps the generation in the
+    // same tick it sends `session/cancel`, so a prompt parked on the capture sees that the
+    // user cancelled it meanwhile (re-audit H03).
+    const admission = this.admissionGen
     await this.settleCapture()
-    if (this.closing || this.state.sessionId !== requestSessionId) {
-      // The session went away (or was replaced) while waiting: this prompt belongs to a
-      // session that is gone.
+    if (this.closing || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
+      // The session went away (or was replaced), or the prompt was cancelled while it
+      // waited: this prompt belongs to a session that is gone — or to a turn the user
+      // stopped. Settle the busy state the admission set, drop the label it recorded, and
+      // keep any queued follow-up parked instead of firing it onto the cancelled turn.
       this.set({ inFlight: false })
+      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+      if (admission !== this.admissionGen && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       return
     }
     // The receipt is counted before the request goes out, so a `session.query.completed`
@@ -1117,8 +1174,18 @@ export class SessionController {
     // steered prompt cannot mutate the tree the capture is snapshotting (review S06). The
     // transcript already shows what was typed, so typing stays responsive while this waits.
     const steerSessionId = this.state.sessionId
+    // A steer is admitted under the same generation as a prompt: `cancel()` bumps it
+    // synchronously, so a steer parked on the capture never reaches dsh after the cancel
+    // (re-audit H03).
+    const admission = this.admissionGen
     await this.settleCapture()
-    if (this.closing || this.state.sessionId !== steerSessionId) return
+    if (this.closing || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
+      if (admission !== this.admissionGen) {
+        if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      }
+      return
+    }
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
     // own completion (by kind, see `recordQueryReceipt`) still belongs to this turn. It has
@@ -1142,6 +1209,15 @@ export class SessionController {
   }
 
   async cancel(): Promise<void> {
+    // Invalidate every admission still parked on a checkpoint capture, synchronously and
+    // before the cancel request leaves: such a prompt was cancelled while it waited, so it
+    // must never reach dsh after the `session/cancel` below — a query sent after a cancel
+    // starts a fresh turn for a prompt the user just stopped (review S06, re-audit H03).
+    // A queue waiting behind the cancelled turn is parked too, so no follow-up fires onto it.
+    this.admissionGen += 1
+    if ((this.state.inFlight || this.state.status === 'running') && (this.state.queuedPrompts?.length ?? 0) > 0) {
+      this.queueParked = true
+    }
     this.set({ stopping: true })
     try {
       await this.connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId: this.state.sessionId })
@@ -1461,22 +1537,16 @@ export class SessionController {
     // suffix, and a log past the replay limit leaves its oldest pages behind. Numbering a
     // new turn from a suffix would store its checkpoint under a turn that already holds a
     // different tree, displacing the earlier turn's boundary.
-    if (!historyAvailable) {
-      this.turnCountAuthoritative = false
-      this.turnCountUnknownReason = 'the session history is unavailable in this profile (stock bridge)'
-    } else if (replayError !== undefined) {
-      this.turnCountAuthoritative = false
-      this.turnCountUnknownReason = `the session history could not be replayed (${replayError})`
-    } else if (!pagesComplete) {
-      this.turnCountAuthoritative = false
-      this.turnCountUnknownReason = 'the session history is longer than the replay limit'
-    } else if (eventTotal !== undefined && events.length < eventTotal) {
-      this.turnCountAuthoritative = false
-      this.turnCountUnknownReason = `only ${events.length} of ${eventTotal} history events were replayed`
-    } else {
-      this.turnCountAuthoritative = true
-      this.turnCountUnknownReason = undefined
-    }
+    const authority = turnCountAuthority({
+      historyAvailable,
+      pagesComplete,
+      replayedEvents: events.length,
+      ...(replayError === undefined ? {} : { replayError }),
+      ...(eventTotal === undefined ? {} : { totalEvents: eventTotal }),
+    })
+    this.turnCountAuthoritative = authority.authoritative
+    this.turnCountUnknownReason = authority.reason
+    if (authority.authoritative) this.checkpointSkipNotice = undefined
     this.stepStartedAt = undefined
     // Requests from the session we are leaving can no longer be answered.
     this.cancelApprovals()
@@ -1558,14 +1628,15 @@ export class SessionController {
     // checkpoints) lands on top of it.
     if (this.turnCount >= 1) {
       // With an unknown absolute count the baseline's turn number is a guess: writing it
-      // over an existing checkpoint for that turn would replace the earlier turn's real
-      // tree with the current working tree (review S07), so the stored entry is kept.
-      const displaces = !this.turnCountAuthoritative
-        && loadCheckpoints(sessionId).some(entry => entry.turn === this.turnCount)
-      if (displaces) {
-        this.addNotice(
-          `checkpoint baseline for turn ${this.turnCount} not recorded: ${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — the existing checkpoint was kept`,
-          'warn',
+      // would replace the earlier turn's real tree with the current working tree when that
+      // number is taken, and mint a false entry ahead of a real checkpoint when it is not
+      // (review S07, re-audit H02), so the baseline is skipped like every other numbered
+      // save until the absolute count is known.
+      if (!this.turnCountAuthoritative) {
+        const reason = this.turnCountUnknownReason ?? 'the session history was not completely replayed'
+        this.warnNumberedCheckpointSkip(
+          `baseline:${reason}`,
+          `checkpoint baseline for turn ${this.turnCount} not recorded: ${reason} — no numbered checkpoint is written until the session's turns can be numbered`,
         )
       } else {
         await captureBaselineCheckpoint({
@@ -1939,6 +2010,10 @@ export class SessionController {
    * so the state this restore displaces survives and a second `/rewind 0` swaps back
    * to it. A failed snapshot — or a snapshot that cannot be recorded — refuses the
    * restore rather than overwriting anything with no way back.
+   *
+   * "Latest" is the newest entry at or below the session's turn count while that count is
+   * authoritative, and the newest restorable stored entry when it is a guess (an incomplete
+   * replay, re-audit H02); a store that names none is refused.
    */
   /**
    * Whether a checkpoint's tree is still in the repository's object store (review B11).
@@ -1958,10 +2033,26 @@ export class SessionController {
   }
 
   private async restoreLatestCheckpoint(from: string, cwd: string, checkpoints: readonly TurnCheckpoint[]): Promise<RewindInfo> {
-    const latest = [...checkpoints].reverse().find(entry => entry.turn <= this.turnCount) ?? checkpoints[checkpoints.length - 1]
+    // The tree restored is the newest checkpoint the store holds. The turn-count filter is
+    // what "newest" means while the count is the session's real one: the entry the session
+    // actually reached. When the absolute count is unknown (an incomplete replay) it is a
+    // guess and may sit below a real checkpoint's turn — filtering by it would hide the
+    // newest entry and restore an older tree (re-audit H02) — so the newest restorable
+    // stored checkpoint is used instead, and no checkpoint at all is a refusal, not a guess.
+    const latest = this.turnCountAuthoritative
+      ? [...checkpoints].reverse().find(entry => entry.turn <= this.turnCount) ?? latestStoredCheckpoint(checkpoints)
+      : latestStoredCheckpoint(checkpoints)
     if (latest === undefined) {
       if (!(await isGitWorkTree(cwd))) {
         throw new Error(`rewind needs the working directory to be a git work tree: ${cwd} is not one`)
+      }
+      if (!this.turnCountAuthoritative) {
+        // No turn number to search by and no restorable entry in the store: the refusal
+        // names the unknown count, which is why no stored checkpoint could be selected
+        // (re-audit H02), rather than blaming a capture for a guessed turn.
+        throw new Error(
+          `nothing to restore: this session has no checkpoint (${this.turnCountUnknownReason ?? 'the session history was not completely replayed'} — no stored checkpoint could be selected)`,
+        )
       }
       const failure = captureFailureFor(from, this.turnCount)
       throw new Error(failure === undefined
@@ -2004,8 +2095,21 @@ export class SessionController {
     // displaced (audit B18). A failed save refuses the restore — nothing is
     // overwritten with no way back (audit S9).
     const previousRewind = latest.rewind
+    // Both swap trees stay reachable through the restore (re-audit H01). Recording the
+    // snapshot moves the entry's undo pin (`turn-<n>-rewind`) onto the snapshot, so the tree
+    // being restored — the entry's `rewind` tree, or its own tree when there is no undo
+    // state — is pinned under its own key until the outcome is known.
+    const pinRoot = verdict.repoRoot
+    const pinRestoreTarget = (): void => {
+      if (pinRoot !== undefined) pinCheckpointTree(pinRoot, from, RESTORE_TARGET_PIN_KEY, tree)
+    }
+    const unpinRestoreTarget = (): void => {
+      if (pinRoot !== undefined) unpinCheckpointTree(pinRoot, from, RESTORE_TARGET_PIN_KEY)
+    }
+    pinRestoreTarget()
     const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
     if (!recorded.ok) {
+      unpinRestoreTarget()
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
     const restored = await restoreGitTree(cwd, tree, {
@@ -2017,13 +2121,28 @@ export class SessionController {
       ? `turn ${latest.turn}`
       : `the state before the rewind at turn ${latest.turn}`
     if (restored.ok) {
+      unpinRestoreTarget()
       this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
+    } else if (restored.wroteFiles === true) {
+      // The restore wrote some paths before it failed (`checkout-index` runs path by path,
+      // and a failure after it has already changed the working tree): the tree it displaced
+      // is only reachable through the undo record, so that record is kept and both trees
+      // stay pinned — the snapshot as the entry's undo state, the restore target under its
+      // own ref. Rolling the record back here would drop the only reference to the state
+      // this attempt displaced (re-audit H01).
+      this.addNotice(
+        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${checkpointPinRef(from, RESTORE_TARGET_PIN_KEY)}`,
+        'err',
+      )
     } else {
-      // The restore never ran (a preflight refusal, a worktree mismatch, a tree the
-      // repository does not hold): the swap destination the entry held before this attempt
-      // is put back, so a refused `/rewind 0` cannot consume the only saved undo state, and
-      // the transcript never claims a restore that did not happen (review S05).
+      // The restore refused before touching the working tree (a preflight refusal, a
+      // worktree mismatch, a tree the repository does not hold): the swap record the entry
+      // held before this attempt is put back — including clearing the field entirely when
+      // there was none — so a refused `/rewind 0` leaves nothing behind, a retry restores
+      // what it should, and the transcript never claims a restore that did not happen
+      // (review S05, re-audit M02).
       this.restoreUndoDestination(from, latest.turn, previousRewind)
+      unpinRestoreTarget()
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
     return {
@@ -2044,12 +2163,23 @@ export class SessionController {
    * refuses the restore (audit S9). When the restore is then refused, the new snapshot has
    * already replaced the entry's `rewind` tree — the only place the previous swap
    * destination lived — so the displaced tree, its capture time and its worktree/exclude
-   * metadata are written back here. With no previous rewind there is nothing to restore:
-   * the snapshot then names the tree that is still on disk, so a later `/rewind 0` is a
-   * no-op rather than a loss.
+   * metadata are written back here. With no previous rewind the record the save created is
+   * cleared instead (re-audit M02): left in place, the snapshot — which a capture of a tree
+   * holding an ignored file does not even include — would become what the retry restores,
+   * and a retry after the obstruction is moved aside would report success while restoring
+   * the wrong state.
    */
   private restoreUndoDestination(sessionId: string, turn: number, previous: RewindState | undefined): void {
-    if (previous === undefined) return
+    if (previous === undefined) {
+      const cleared = clearRewindState(sessionId, turn)
+      if (!cleared.ok) {
+        this.addNotice(
+          `rewind: the undo state recorded for turn ${turn} was not cleared (${cleared.error ?? 'unknown error'})`,
+          'warn',
+        )
+      }
+      return
+    }
     const put = saveRewindState(
       sessionId, turn, previous.tree, undefined, () => previous.createdAt, previous.repoRoot, previous.infoExclude,
     )
@@ -2617,8 +2747,24 @@ export class SessionController {
         }
         break
       }
+      case 'compaction/start': {
+        // A new attempt: a summary seen for an earlier one says nothing about this one.
+        this.liveCompactionSummary = false
+        break
+      }
+      case 'compaction/summary': {
+        // The completed summary itself: this attempt did replace history.
+        this.liveCompactionSummary = true
+        break
+      }
       case 'compaction/end': {
-        this.addNotice(COMPACTION_NOTICE, 'dim')
+        // Only an attempt that actually replaced history is announced: a failed
+        // compaction (`data.error`) or a prune-only standalone transaction between turns
+        // left the model's history as it was, so the session must not claim a compaction
+        // that never happened (review L01). Same rule as the fork/replay guard.
+        const committed = isCompactionBoundary(event, this.liveCompactionSummary)
+        this.liveCompactionSummary = false
+        if (committed) this.addNotice(COMPACTION_NOTICE, 'dim')
         break
       }
       case 'session/title': {

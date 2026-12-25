@@ -172,7 +172,7 @@ function touchDist(root: string): void {
  * - `symbolic-ref --quiet --short HEAD` reports the branch HEAD is on (detached → fails);
  * - `rev-parse HEAD` reports the current commit;
  * - a merge or detached checkout moves HEAD (a no-op merge leaves it where it was), and the
- *   rollback commands (`git checkout --quiet <branch>`, `git reset --hard <sha>`,
+ *   rollback commands (`git checkout --quiet <branch>`, `git reset --keep <sha>`,
  *   `git checkout --detach --quiet <sha>`) move it back exactly as git would — so the
  *   rollback's own verification reads see real state;
  * - everything else comes from the `rules` (first matching prefix wins) or succeeds.
@@ -238,8 +238,8 @@ function scriptedCheckout(
       } else if (key.startsWith('git checkout --detach --quiet ')) {
         currentHead = key.slice('git checkout --detach --quiet '.length).trim()
         onBranch = null
-      } else if (key.startsWith('git reset --hard ')) {
-        const target = key.slice('git reset --hard '.length).trim()
+      } else if (key.startsWith('git reset --keep ')) {
+        const target = key.slice('git reset --keep '.length).trim()
         currentHead = target
         if (onBranch !== null) branchHead = target
       }
@@ -262,6 +262,13 @@ function collect(): { lines: string[]; errors: string[]; stdout: (line: string) 
 function callKey(call: Call): string {
   return `${call.cmd} ${call.args.join(' ')}`
 }
+
+/**
+ * The rollback probe for the paths it would add from the previous commit (re-audit H06):
+ * the rollback checks them against the working tree for untracked or ignored collisions
+ * that `git status --untracked-files=no` cannot see.
+ */
+const ROLLBACK_INCOMING_PATHS = `git diff-tree -r --no-renames --name-only --diff-filter=A -z ${MOVED_COMMIT} ${HEAD_COMMIT}`
 
 describe('semver and remote helpers', () => {
   it('parses stable v?X.Y.Z only', () => {
@@ -915,11 +922,12 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
-      `git reset --hard ${HEAD}`,
+      `git reset --keep ${HEAD}`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       // …and rebuilds `dist/` from it.
@@ -935,7 +943,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
         ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
         ['git diff --name-only', { stdout: '' }],
         ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
-        ['git reset --hard', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['git reset --keep', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
       ],
     )
     const io = collect()
@@ -943,11 +951,11 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (git reset --hard ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (git reset --keep ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
     ])
     // No rebuild was attempted once the reset failed, and no rollback was claimed.
     expect(calls.filter(call => callKey(call) === 'npm run build')).toHaveLength(1)
-    expect(calls.map(callKey).at(-1)).toBe(`git reset --hard ${HEAD}`)
+    expect(calls.map(callKey).at(-1)).toBe(`git reset --keep ${HEAD}`)
   })
 
   it('rolls back when installing dependencies fails after the merge', async () => {
@@ -968,16 +976,17 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
-    expect(calls.map(callKey).slice(-12)).toEqual([
+    expect(calls.map(callKey).slice(-13)).toEqual([
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
-      `git reset --hard ${HEAD}`,
+      `git reset --keep ${HEAD}`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1111,6 +1120,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
@@ -1119,7 +1129,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
     ])
     expect(keys).not.toContain('git checkout dev')
     expect(keys.some(key => key.startsWith('git merge'))).toBe(false)
-    expect(keys.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(keys.some(key => key.startsWith('git reset --keep'))).toBe(false)
     expect(io.errors).toEqual([`update failed: npm run build failed: tsc failed; rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
   })
 
@@ -1162,13 +1172,14 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
     ])
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
   })
 
   it('reinstalls dependencies during rollback when package.json or a lockfile changed', async () => {
@@ -1216,11 +1227,12 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
       'git checkout --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
-      `git reset --hard ${HEAD}`,
+      `git reset --keep ${HEAD}`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'pnpm --version',
@@ -1304,7 +1316,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
     })).toBe(1)
     const keys = calls.map(callKey)
     // HEAD never moved: no hard reset and no manifest comparison were needed.
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
     expect(keys.some(key => key.startsWith('git diff --name-only'))).toBe(false)
     // `main` is checked out again (a no-op), and the backed-up dist/ comes back.
     expect(keys).toContain('git checkout --quiet main')
@@ -1338,7 +1350,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
     const keys = calls.map(callKey)
     expect(keys).toContain(`git checkout --detach --quiet ${HEAD}`)
     expect(keys.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
   })
 
   it('refuses a default update from a detached HEAD', async () => {
@@ -1582,11 +1594,12 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
+      ROLLBACK_INCOMING_PATHS,
       `git diff --name-only ${HEAD} ${MOVED_COMMIT} -- package.json pnpm-lock.yaml package-lock.json`,
       'git checkout --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
-      `git reset --hard ${HEAD}`,
+      `git reset --keep ${HEAD}`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1616,9 +1629,17 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
  * (ls-remote → fetch → fast-forward → install → rollback) runs against real git.
  *
  * The checkout starts on `main` at the v0.5.2 commit; the source gains a v0.6.0 commit
- * (package.json + `notes.txt` = `two`) that the update fast-forwards onto.
+ * (package.json + `notes.txt` = `two`) that the update fast-forwards onto. `beforeOld` and
+ * `beforeIncoming` adjust the two commits' contents — the re-audit H06 cases drop
+ * `notes.txt` (or replace a directory with a file) in the incoming release so the rollback
+ * has to create it again.
  */
-function realRollbackFixture(): {
+function realRollbackFixture(hooks: {
+  /** Adjust the v0.5.2 (rolled-back-to) commit before it is committed. */
+  beforeOld?: (dir: string) => void
+  /** Adjust the v0.6.0 (incoming) commit before it is committed. */
+  beforeIncoming?: (dir: string) => void
+} = {}): {
   source: string
   checkout: string
   previous: string
@@ -1648,6 +1669,7 @@ function realRollbackFixture(): {
   writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.5.2' }))
   writeFileSync(join(source, '.gitignore'), 'dist/\nnode_modules/\n')
   writeFileSync(join(source, 'notes.txt'), 'one\n')
+  hooks.beforeOld?.(source)
   git(['add', '-A'], source)
   git(['commit', '-qm', 'v0.5.2'], source)
   git(['tag', 'v0.5.2'], source)
@@ -1662,6 +1684,7 @@ function realRollbackFixture(): {
   // The newer release the update moves the checkout onto.
   writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-tui', version: '0.6.0' }))
   writeFileSync(join(source, 'notes.txt'), 'two\n')
+  hooks.beforeIncoming?.(source)
   git(['add', '-A'], source)
   git(['commit', '-qm', 'v0.6.0'], source)
   git(['tag', 'v0.6.0'], source)
@@ -1708,14 +1731,14 @@ describe('runUpdate: rollback keeps edits made during the install (B07)', () => 
       stderr: io.stderr,
     })).toBe(1)
 
-    // The edit survived: the rollback stopped before `git checkout` / `git reset --hard`.
+    // The edit survived: the rollback stopped before `git checkout` / `git reset --keep`.
     expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('edited during install\n')
     const moved = git(['rev-parse', 'HEAD'], checkout)
     expect(moved).not.toBe(previous)
     // The fast-forwarded branch was left where it was too: the edit sits on the commit it
     // was made against, rather than being reverted onto the old bytes.
     expect(git(['rev-parse', 'main'], checkout)).toBe(moved)
-    expect(calls.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(calls.some(key => key.startsWith('git reset --keep'))).toBe(false)
     expect(calls.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
 
     const message = io.errors.join('\n')
@@ -1756,9 +1779,136 @@ describe('runUpdate: rollback keeps edits made during the install (B07)', () => 
     expect(git(['rev-parse', 'main'], checkout)).toBe(previous)
     expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
     expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('one\n')
-    expect(calls).toContain(`git reset --hard ${previous}`)
+    expect(calls).toContain(`git reset --keep ${previous}`)
     expect(io.errors.join('\n'))
       .toContain(`update failed: npm install failed: ENOSPC; rolled back to ${previous.slice(0, 12)} and rebuilt`)
+  }, 30_000)
+
+  /**
+   * A failing install that recreates, in the working tree, a file the incoming release
+   * dropped — the rollback has to create that path again (re-audit H06). `recreate` decides
+   * what shape the recreated entry takes and the ignore rule the incoming release adds.
+   */
+  async function recreateDuringInstall(
+    recreate: (checkout: string) => void,
+    hooks: { beforeIncoming?: (dir: string) => void; beforeOld?: (dir: string) => void } = {},
+  ): Promise<{ source: string; checkout: string; previous: string; env: NodeJS.ProcessEnv; git: (args: string[], cwd?: string) => string; calls: string[]; errors: string }> {
+    const fixture = realRollbackFixture({
+      beforeOld: hooks.beforeOld,
+      beforeIncoming: dir => {
+        // The incoming release drops the file the old one tracked.
+        rmSync(join(dir, 'notes.txt'), { force: true })
+        hooks.beforeIncoming?.(dir)
+      },
+    })
+    const { source, checkout, previous, env, git } = fixture
+    const scriptedRun = realGitRunner(env, (args) => {
+      if (args[0] === 'install') {
+        recreate(checkout)
+        return { ok: false, status: 1, stdout: '', stderr: 'ENOSPC' }
+      }
+      if (args[0] === 'run' && args[1] === 'build') {
+        touchDist(checkout)
+        return { ...OK }
+      }
+      return { ...OK }
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout,
+      currentVersion: '0.5.2',
+      repo: source,
+      env,
+      runner: scriptedRun.runner,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    })).toBe(1)
+    return { source, checkout, previous, env, git, calls: scriptedRun.calls, errors: io.errors.join('\n') }
+  }
+
+  it('keeps a file recreated during the install instead of restoring the old release over it (H06)', async () => {
+    const run = await recreateDuringInstall(checkout => {
+      writeFileSync(join(checkout, 'notes.txt'), 'during install\n')
+    })
+
+    // The recreated file is still there, and nothing moved: the rollback stopped first.
+    expect(readFileSync(join(run.checkout, 'notes.txt'), 'utf8')).toBe('during install\n')
+    const moved = run.git(['rev-parse', 'HEAD'], run.checkout)
+    expect(moved).not.toBe(run.previous)
+    expect(run.git(['rev-parse', 'main'], run.checkout)).toBe(moved)
+    expect(run.calls.some(key => key.startsWith('git reset'))).toBe(false)
+    expect(run.calls.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
+
+    expect(run.errors).toContain('rollback stopped before touching git: untracked or ignored notes.txt would be overwritten by the rollback')
+    expect(run.errors).toContain('your changes were kept')
+  }, 30_000)
+
+  it('keeps a recreated file that a new ignore rule hides from git status (H06)', async () => {
+    const run = await recreateDuringInstall(
+      checkout => {
+        writeFileSync(join(checkout, 'notes.txt'), 'during install\n')
+      },
+      {
+        // The incoming release drops notes.txt and stops tracking it with an ignore rule:
+        // `git status` reports nothing at all for the recreated file.
+        beforeIncoming: dir => {
+          writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\nnotes.txt\n')
+        },
+      },
+    )
+
+    expect(run.git(['status', '--porcelain'], run.checkout)).toBe('')
+    expect(readFileSync(join(run.checkout, 'notes.txt'), 'utf8')).toBe('during install\n')
+    expect(run.git(['rev-parse', 'HEAD'], run.checkout)).not.toBe(run.previous)
+    expect(run.calls.some(key => key.startsWith('git reset'))).toBe(false)
+    expect(run.errors).toContain('rollback stopped before touching git: untracked or ignored notes.txt would be overwritten by the rollback')
+  }, 30_000)
+
+  it('keeps an untracked file standing where the rollback would restore a directory (H06)', async () => {
+    const run = await recreateDuringInstall(
+      checkout => {
+        // A plain file where the older release had `docs/guide.txt`.
+        writeFileSync(join(checkout, 'docs'), 'during install\n')
+      },
+      {
+        beforeOld: dir => {
+          mkdirSync(join(dir, 'docs'), { recursive: true })
+          writeFileSync(join(dir, 'docs', 'guide.txt'), 'guide\n')
+        },
+        // The incoming release drops the old `docs/` tree, so the rollback has to create
+        // `docs/guide.txt` again.
+        beforeIncoming: dir => {
+          rmSync(join(dir, 'docs'), { recursive: true, force: true })
+        },
+      },
+    )
+
+    expect(readFileSync(join(run.checkout, 'docs'), 'utf8')).toBe('during install\n')
+    expect(run.calls.some(key => key.startsWith('git reset'))).toBe(false)
+    expect(run.errors).toContain('rollback stopped before touching git: untracked or ignored docs stands where the rollback would create docs/guide.txt')
+  }, 30_000)
+
+  it('keeps an untracked directory the rollback would replace with a file (H06)', async () => {
+    const run = await recreateDuringInstall(checkout => {
+      mkdirSync(join(checkout, 'notes.txt'), { recursive: true })
+      writeFileSync(join(checkout, 'notes.txt', 'child'), 'during install\n')
+    })
+
+    expect(readFileSync(join(run.checkout, 'notes.txt', 'child'), 'utf8')).toBe('during install\n')
+    expect(run.calls.some(key => key.startsWith('git reset'))).toBe(false)
+    expect(run.errors).toContain('rollback stopped before touching git: untracked or ignored notes.txt/child would be lost when the rollback replaces notes.txt')
+  }, 30_000)
+
+  it('still rolls back past an untracked file no rollback path lands on (H06 control)', async () => {
+    const run = await recreateDuringInstall(checkout => {
+      writeFileSync(join(checkout, 'scratch.txt'), 'kept\n')
+    })
+
+    // The rollback completed and the unrelated untracked file survived it.
+    expect(run.git(['rev-parse', 'HEAD'], run.checkout)).toBe(run.previous)
+    expect(readFileSync(join(run.checkout, 'notes.txt'), 'utf8')).toBe('one\n')
+    expect(readFileSync(join(run.checkout, 'scratch.txt'), 'utf8')).toBe('kept\n')
+    expect(run.calls).toContain(`git reset --keep ${run.previous}`)
   }, 30_000)
 })
 
@@ -1858,7 +2008,7 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
         movedYet = true
         return { ...OK }
       }
-      if (key === `git reset --hard ${HEAD}`) {
+      if (key === `git reset --keep ${HEAD}`) {
         movedYet = false
         return { ...OK }
       }
@@ -1889,7 +2039,7 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
     // The rollback ran with the plain runner: branch restored, branch reset to previousHead,
     // verified back at previousHead, then rebuilt.
     expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     expect(keys.at(-1)).toBe('npm run build')
   })
 
@@ -2369,7 +2519,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
    * `onMerge` runs inside the merge command (so a test can deliver a signal at that exact
    * moment); `onAfterMove` runs inside the post-merge `rev-parse HEAD` read (the `afterMove`
    * probe); `mergeMoves: false` models an interrupted merge that never moved HEAD;
-   * `stubbornReset` makes `git reset --hard` claim success without moving HEAD back.
+   * `stubbornReset` makes `git reset --keep` claim success without moving HEAD back.
    */
   function statefulCheckout(options: {
     root: string
@@ -2416,7 +2566,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
         return { ...OK }
       }
       if (key === 'git checkout --quiet main') return { ...OK }
-      if (key === `git reset --hard ${HEAD}`) {
+      if (key === `git reset --keep ${HEAD}`) {
         if (options.stubbornReset !== true) moved = false
         return { ...OK }
       }
@@ -2466,7 +2616,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     // No reinstall and no rebuild: nothing in the working tree was touched by this run.
     expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toHaveLength(0)
@@ -2490,7 +2640,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     expect(io.lines).toEqual([])
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     // Neither the forward install/build nor a rollback rebuild ran: `dist/` was never
     // touched and already belongs to the commit that was restored.
     expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
@@ -2515,7 +2665,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     })).toBe(130)
     expect(io.errors).toEqual(['update interrupted (SIGINT)'])
     const keys = calls.map(callKey)
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
     expect(keys).not.toContain('npm run build')
     expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
   })
@@ -2545,7 +2695,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     // No git reset and no rollback rebuild ran: only the pre-update backup was put back, so
     // the install is still runnable instead of losing `dist/` with the temp backup.
     const keys = calls.map(callKey)
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
     expect(keys.filter(key => key === 'npm run build')).toHaveLength(1)
     expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
   })
@@ -2561,7 +2711,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
       `update failed: npm run build failed: tsc failed; rollback failed (HEAD is at ${MOVED.slice(0, 12)} instead of ${HEAD.slice(0, 12)}) — recover with: cd ${root} && git checkout main && git reset --hard ${HEAD} && npm run build`,
     ])
     expect(io.errors.join('\n')).not.toContain('rolled back to')
-    expect(calls.map(callKey)).toContain(`git reset --hard ${HEAD}`)
+    expect(calls.map(callKey)).toContain(`git reset --keep ${HEAD}`)
   })
 
   it('restores the backed-up dist/ when the rollback reinstall fails', async () => {
@@ -2717,7 +2867,7 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     expect(io.errors).toEqual([`update interrupted (SIGHUP); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
   })
 
@@ -2870,7 +3020,7 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
           }, 20)
         })
       }
-      if (key === `git reset --hard ${HEAD}`) {
+      if (key === `git reset --keep ${HEAD}`) {
         moved = false
         return { ...OK }
       }
@@ -2894,10 +3044,10 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     expect(signalOn.get(`git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`)).toBe(true)
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     // The interrupt landed before the install/build: only git is restored, no rebuild runs.
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
   })
 
   it('stops before the move when a signal lands during the fetch (M6)', async () => {
@@ -2928,7 +3078,7 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     const keys = calls.map(callKey)
     expect(keys.some(key => key.startsWith('git merge'))).toBe(false)
     expect(keys.some(key => key.startsWith('git checkout --detach'))).toBe(false)
-    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys).not.toContain(`git reset --keep ${HEAD}`)
     expect(keys).not.toContain('npm run build')
     expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
   })
@@ -3536,7 +3686,7 @@ describe('runUpdate: no-op move rollback, timeout and quoted recovery (zero-bug 
     // The fast-forward was refused before anything moved: HEAD and branch are unchanged and
     // `dist/` is still the pre-update build, so there is nothing to reset and no reason to
     // run `npm run clean && npm run build` during rollback.
-    expect(keys.some(key => key.startsWith('git reset --hard'))).toBe(false)
+    expect(keys.some(key => key.startsWith('git reset --keep'))).toBe(false)
     expect(keys.filter(key => key === 'npm run build')).toEqual([])
     expect(io.errors).toEqual([
       `update failed: cannot fast-forward main to v0.5.0: fatal: Not possible to fast-forward, aborting.; the checkout was already at ${HEAD_COMMIT.slice(0, 12)}`,
@@ -3899,7 +4049,7 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
           }, 20)
         })
       }
-      if (key === `git reset --hard ${HEAD}`) {
+      if (key === `git reset --keep ${HEAD}`) {
         moved = false
         return { ...OK }
       }
@@ -3918,7 +4068,7 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
     ])
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    expect(keys).toContain(`git reset --keep ${HEAD}`)
     // Not a single package-manager command ran, and not even the manifest diff that would
     // have decided whether to reinstall: git was the only thing the run changed.
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
@@ -3974,7 +4124,7 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
     const { runner } = scriptedCheckout(
       [
         ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-        ['git reset --hard', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['git reset --keep', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
         ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
       ],
       { branch },
@@ -3984,7 +4134,7 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
       packageRoot: root, currentVersion: '0.4.0', ref: branch, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (git reset --hard ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout '${branch}' && git reset --hard ${HEAD} && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (git reset --keep ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout '${branch}' && git reset --hard ${HEAD} && npm run build`,
     ])
     // The unquoted form is not what was printed: the recovery command can be pasted verbatim.
     expect(io.errors.join('\n')).not.toContain(`git checkout ${branch} &&`)

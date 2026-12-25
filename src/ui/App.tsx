@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
-import { menuMatches, parseSlash, resolveCommand, isNativeCommand } from '../core/commands.js'
+import { menuMatches, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
 import { assistantReplyText } from '../core/copy.js'
-import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate } from '../core/files.js'
+import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate, type MentionToken } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
@@ -26,8 +26,8 @@ import {
 } from './lines.js'
 import type { Item, SessionState } from '../core/session.js'
 import {
-  activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewRowCount,
+  activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines,
+  menuLines, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewRowCount, popupWindow,
   pickerShown, PREVIEW_MAX_ROWS,
   profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
@@ -156,10 +156,24 @@ function streamDims(stream: unknown): { cols: number; rows: number } {
  */
 interface StaticFeed {
   sessionId: string
-  /** The content width the emitted rows were wrapped at. */
+  /**
+   * The content width {@link prefixRows} was measured at. {@link rows} itself holds rows
+   * wrapped at whatever width each commit happened at — a resize between commits leaves the
+   * printed rows at their old wrap, so their count is not a position in a row list laid out
+   * at the current width.
+   */
   width: number
   /** How many leading transcript items have been printed. */
   items: number
+  /**
+   * How many rows the printed items occupy when wrapped at {@link width}: the index into a
+   * committed row list built at that width where the items not yet printed start.
+   *
+   * Kept separately from `rows.length` because the two differ the moment the terminal
+   * resizes between commits: narrowing adds rows to the layout of the printed items while
+   * the already-emitted rows keep their old count, widening removes them (re-audit M04).
+   */
+  prefixRows: number
   /** Those items, so a replaced or replayed transcript starts a fresh feed. */
   refs: Item[]
   /** The append-only row list `<Static>` is given. */
@@ -516,7 +530,7 @@ export function App({
    * The append-only rows Ink's `<Static>` has been given this session (S11): rows already
    * printed stay byte-for-byte as printed and only newly settled items' rows are appended.
    */
-  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, items: 0, refs: [], rows: [], generation: 0 })
+  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, items: 0, prefixRows: 0, refs: [], rows: [], generation: 0 })
   /**
    * A private render cache for the one question a resize asks: how many rows the items
    * already printed occupy at the new width. Keeping it apart from `renderCache` means the
@@ -1614,25 +1628,41 @@ export function App({
         ...(result.error === undefined ? {} : { error: result.error }),
       })
     }
-    void runShell(command, {
-      cwd,
-      signal: abort.signal,
-      onChunk: (output, truncated) => {
-        // A chunk that lands after the card settled (or after the app left) is ignored.
-        if (!runningShells.current.has(id)) return
-        controller.updateShell(id, { output, ...(truncated ? { truncated: true } : {}) })
-      },
-    })
-      .catch((error: unknown): LocalShellResult => ({
-        output: '',
-        exitCode: null,
-        signal: null,
-        cancelled: abort.signal.aborted,
-        truncated: false,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        error: typeError(error),
-      }))
-      .then(settle)
+    // The card is on screen at once, but the command itself waits for the predecessor
+    // turn's checkpoint capture: a `!<command>` that wrote to the working tree while a
+    // capture was still snapshotting would be recorded as that turn's checkpoint (review
+    // S06, re-audit M03). The wait also re-checks the session, an Esc that aborted the card
+    // while it waited, and shutdown.
+    void (async () => {
+      const admitted = await controller.awaitCaptureAdmission()
+      if (!admitted || abort.signal.aborted) {
+        // Nothing ran: settle the card as cancelled rather than leaving it "running".
+        if (runningShells.current.get(id) === abort) runningShells.current.delete(id)
+        controller.updateShell(id, {
+          status: 'cancelled', output: '', exitCode: null, signal: null, durationMs: Date.now() - startedAt,
+        })
+        return
+      }
+      await runShell(command, {
+        cwd,
+        signal: abort.signal,
+        onChunk: (output, truncated) => {
+          // A chunk that lands after the card settled (or after the app left) is ignored.
+          if (!runningShells.current.has(id)) return
+          controller.updateShell(id, { output, ...(truncated ? { truncated: true } : {}) })
+        },
+      })
+        .catch((error: unknown): LocalShellResult => ({
+          output: '',
+          exitCode: null,
+          signal: null,
+          cancelled: abort.signal.aborted,
+          truncated: false,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          error: typeError(error),
+        }))
+        .then(settle)
+    })()
   }
 
   const submitText = (text: string): void => {
@@ -1885,27 +1915,86 @@ export function App({
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
   const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, Date.now(), profile) : []
-  const menu = menuDismissed ? [] : menuMatches(input, nativeCommands, extraCommands, capabilities)
-  const menuSelection = Math.min(menuIndex, Math.max(0, menu.length - 1))
+  // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
+  // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
+  const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
+  /**
+   * The rows the frame can give a popup — the `/` menu or the `@` file menu — spending what
+   * the rest of the frame needs first: the activity block, the queue strip, the two rules,
+   * a one-row composer and the transcript floor (re-audit H04).
+   *
+   * A popup's choice rows and its pagination footer are one block at the bottom of the
+   * frame. Painting a full eight-row menu plus its footer on a short terminal
+   * overflowed the frame, so Ink scrolled the rows above it off the screen while the click
+   * hit map still read the popup from where it would have been — and a click on the visible
+   * `1 of 23 · ↑↓ for more` footer ran a hidden command. The budget is handed to the
+   * renderers, so the painted rows and the hit map come from the same bounded slice.
+   */
+  const popupRows = Math.max(1, rows - (activity.length + queueView.length + 2 + 1 + MIN_TRANSCRIPT_ROWS))
+  /**
+   * The composer popups for one (draft, caret) pair: the `/` command menu and the `@` file
+   * menu, each with the row its index selects.
+   *
+   * Paint and key dispatch have to agree on which rows exist. The render body derives the
+   * popups from its React state; a key handler has to derive them from `liveDraft`, because
+   * one stdin chunk can deliver a bracketed paste and the Enter that ends it before React
+   * re-renders (review B04, re-audit H05). Both come through here, so Enter dispatches the
+   * row the popup would paint for the text that is really in the composer — `/rewind` plus
+   * a pasted ` 0` plus Enter used to run `/rewind` (`rewindSession(1)`), not `/rewind 0`.
+   *
+   * `dismissed` is the Esc state: a slash menu wins over a mention, and either popup stays
+   * dismissed until the composer is edited.
+   */
+  const composerPopups = (
+    text: string,
+    position: number,
+    slashIndex: number,
+    fileIndex: number,
+    dismissed: { menu: boolean; mention: boolean },
+  ): {
+    menu: CommandSpec[]
+    menuSelection: number
+    mentionToken: MentionToken | undefined
+    mentionMatches: FileCandidate[]
+    mentionSelection: number
+  } => {
+    const matches = dismissed.menu ? [] : menuMatches(text, nativeCommands, extraCommands, capabilities)
+    const slashSelection = Math.min(slashIndex, Math.max(0, matches.length - 1))
+    // `@<query>` at the cursor (and no slash menu): the workspace's files, ranked.
+    const token = matches.length > 0 || dismissed.mention ? undefined : activeMention(text, position)
+    const files = token === undefined ? [] : rankFileCandidates(listWorkspaceFiles(state.cwd), token.query)
+    const fileSelection = Math.min(fileIndex, Math.max(0, files.length - 1))
+    return {
+      menu: matches,
+      menuSelection: slashSelection,
+      mentionToken: token,
+      mentionMatches: files,
+      mentionSelection: fileSelection,
+    }
+  }
+  const popups = composerPopups(input, cursor, menuIndex, mentionIndex, { menu: menuDismissed, mention: mentionDismissed })
+  const menu = popups.menu
+  const menuSelection = popups.menuSelection
   const menuView = menu.length > 0
-    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities)
+    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities, popupRows)
     : []
-  // `@<query>` at the cursor (and no slash menu): the workspace's files, ranked. Esc
-  // dismisses the popup until the input changes again.
-  const mentionToken = menu.length > 0 || mentionDismissed ? undefined : activeMention(input, cursor)
-  const mentionMatches = mentionToken === undefined ? [] : rankFileCandidates(listWorkspaceFiles(state.cwd), mentionToken.query)
-  const mentionSelection = Math.min(mentionIndex, Math.max(0, mentionMatches.length - 1))
+  const mentionToken = popups.mentionToken
+  const mentionMatches = popups.mentionMatches
+  const mentionSelection = popups.mentionSelection
   const mentionView = mentionToken === undefined || mentionMatches.length === 0
     ? []
-    : fileMenuLines(mentionMatches, mentionToken.query, palette, width, mentionSelection)
+    : fileMenuLines(mentionMatches, mentionToken.query, palette, width, mentionSelection, popupRows)
   /** Accept the highlighted file: `@path ` for a file, `@dir/` to keep drilling down. */
   const acceptMention = (candidate: FileCandidate): void => {
-    if (mentionToken === undefined) return
-    const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
-    // The live draft, not the render's: a click that lands in the same chunk as a paste
-    // must complete that paste's text, not the text from before it.
+    // The live draft, not the render's — and the live token with it: a click or an Enter
+    // that lands in the same stdin chunk as a paste must complete that paste's text at its
+    // own `@`, not at the offsets the last render saw (review B04, re-audit H05: accepting
+    // a file after `@` + pasted `beta` spliced the pre-paste match into the draft).
     const composer = liveDraft.current.value
-    setDraft(`${composer.slice(0, mentionToken.start)}${fragment}${composer.slice(mentionToken.end)}`, mentionToken.start + fragment.length)
+    const token = activeMention(composer, liveDraft.current.position)
+    if (token === undefined) return
+    const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
+    setDraft(`${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`, token.start + fragment.length)
     setHistoryIndex(null)
     draftPills.current = undefined
     setMenuDismissed(false)
@@ -1923,9 +2012,6 @@ export function App({
   const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
 
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
-  // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
-  // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
-  const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
   const bottomLines: RenderedLine[] = activePicker !== undefined
     ? []
     : searchOpen
@@ -2091,10 +2177,17 @@ export function App({
   // hit-test up by that many rows and made a click run a different command than the one
   // under the pointer (review S09).
   const menuTop = viewportHeight + activity.length + queueView.length + 1 + inputView.length + 1
-  const menuStart = Math.max(0, Math.min(menuSelection - Math.floor(MENU_ROWS / 2), menu.length - MENU_ROWS))
+  // The window each popup paints, from the same budget its rows were rendered with: the
+  // debug layout reports what is actually on screen, footer included (re-audit H04).
+  const menuWindow = menu.length > 0 ? popupWindow(menu.length, menuSelection, popupRows) : undefined
+  const menuStart = menuWindow?.start ?? 0
+  const menuRowCount = menuWindow === undefined ? 0 : menuWindow.end - menuWindow.start + (menuWindow.footer ? 1 : 0)
   // The `@` popup shares the slash menu's slot, so a click picks a file the same way.
   const mentionTop = menuTop
-  const mentionStart = Math.max(0, Math.min(mentionSelection - Math.floor(MENU_ROWS / 2), mentionMatches.length - MENU_ROWS))
+  const mentionWindow = mentionView.length > 0
+    ? popupWindow(mentionMatches.length, mentionSelection, popupRows)
+    : undefined
+  const mentionStart = mentionWindow?.start ?? 0
   /**
    * The choice a screen row names in one of the popups, read off the rows actually drawn:
    * `selectable` is set by the renderer on the rows that stand for a match, and absent on
@@ -2126,7 +2219,7 @@ export function App({
       picker: activePicker !== undefined && pickerView !== undefined
         ? { top: pickerTop, lineRows: pickerView.lineRows, lines: pickerView.lines.map(line => line.spans.map(span => span.text).join('').trimEnd()) }
         : null,
-      menu: menu.length > 0 ? { top: menuTop, start: menuStart, rows: Math.min(MENU_ROWS, menu.length) } : null,
+      menu: menu.length > 0 ? { top: menuTop, start: menuStart, rows: menuRowCount } : null,
       mention: mentionView.length > 0
         ? { top: mentionTop, start: mentionStart, rows: mentionView.length, query: mentionToken?.query ?? '' }
         : null,
@@ -2421,6 +2514,17 @@ export function App({
     // (review B04). Every read of the draft in a key handler comes from here.
     const draftText = liveDraft.current.value
     const caret = liveDraft.current.position
+    // The popups this render painted describe the render's draft and caret. A coalesced
+    // stdin chunk — a bracketed paste plus the CR that ends it — has already rewritten
+    // `liveDraft` while React has not re-rendered, so the closure's menu still names the
+    // commands of the text from before the paste: `/rewind` + pasted ` 0` + Enter ran
+    // `/rewind` (`rewindSession(1)`) instead of the `/rewind 0` now in the composer (review
+    // B04, re-audit H05). A moved draft or caret is a new query, so its popup starts at the
+    // top row again — exactly what the re-render resets the index to — and an edit reopens
+    // a popup Esc had dismissed.
+    const livePopups = draftText === input && caret === cursor
+      ? popups
+      : composerPopups(draftText, caret, 0, 0, { menu: false, mention: false })
     if (diffOverlay !== undefined) {
       // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
       // all sit behind it, so nothing typed here can leak into the prompt or steer a turn.
@@ -2566,7 +2670,7 @@ export function App({
       clearHint()
       // Esc over the `@` popup only closes the popup: the prompt being written (and any
       // running turn) is left alone. Typing anything reopens it.
-      if (mentionToken !== undefined) { setMentionDismissed(true); return }
+      if (livePopups.mentionToken !== undefined) { setMentionDismissed(true); return }
       // A local `!<command>` claims Esc first: the shell is ours, the main turn is not
       // stopped and the profile never sees the key.
       if (abortRunningShells()) { showFlash('Shell command cancelled', 2); return }
@@ -2662,27 +2766,29 @@ export function App({
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
     if (chunk === '?' && draftText.length === 0 && !key.ctrl && !key.meta) { setHelpOpen(true); setHelpPage(0); return }
 
-    if (mentionToken !== undefined && mentionMatches.length > 0) {
-      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMentionIndex((mentionSelection - 1 + mentionMatches.length) % mentionMatches.length); return }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMentionIndex((mentionSelection + 1) % mentionMatches.length); return }
+    if (livePopups.mentionToken !== undefined && livePopups.mentionMatches.length > 0) {
+      const count = livePopups.mentionMatches.length
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMentionIndex((livePopups.mentionSelection - 1 + count) % count); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMentionIndex((livePopups.mentionSelection + 1) % count); return }
       if (key.tab || (key.return && !key.ctrl && !key.meta)) {
-        const candidate = mentionMatches[mentionSelection]
+        const candidate = livePopups.mentionMatches[livePopups.mentionSelection]
         if (candidate !== undefined) acceptMention(candidate)
         return
       }
     }
 
-    if (menu.length > 0) {
-      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMenuIndex((menuSelection - 1 + menu.length) % menu.length); return }
-      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMenuIndex((menuSelection + 1) % menu.length); return }
+    if (livePopups.menu.length > 0) {
+      const count = livePopups.menu.length
+      if (key.upArrow || (key.ctrl && chunk === 'p')) { setMenuIndex((livePopups.menuSelection - 1 + count) % count); return }
+      if (key.downArrow || (key.ctrl && chunk === 'n')) { setMenuIndex((livePopups.menuSelection + 1) % count); return }
       if (key.tab) {
-        const match = menu[menuSelection]
+        const match = livePopups.menu[livePopups.menuSelection]
         if (match !== undefined) { setDraft(match.name); setMenuDismissed(true) }
         return
       }
       if (key.escape) { setMenuDismissed(true); return }
       if (key.return && !key.ctrl && !key.meta) {
-        const match = menu[menuSelection]
+        const match = livePopups.menu[livePopups.menuSelection]
         if (match !== undefined) submitText(match.name)
         return
       }
@@ -2731,7 +2837,7 @@ export function App({
       if (anchor !== null && key.home) { setAnchor(0); return }
     }
 
-    if ((key.upArrow || key.downArrow) && menu.length === 0) {
+    if ((key.upArrow || key.downArrow) && livePopups.menu.length === 0) {
       // A multi-line draft moves between its own lines first: prompt history is reached
       // only from the first line (↑) or the last (↓), the way an editor's history works.
       const moved = key.upArrow ? moveCursorUp(draftText, caret) : moveCursorDown(draftText, caret)
@@ -2744,7 +2850,7 @@ export function App({
       // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
       // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
       // prompt history as before.
-      if (key.upArrow && draftText.length === 0 && historyIndex === null && mentionToken === undefined
+      if (key.upArrow && draftText.length === 0 && historyIndex === null && livePopups.mentionToken === undefined
         && (state.queuedPrompts?.length ?? 0) > 0) {
         const queued = controller.popQueuedPrompt()
         if (queued !== undefined) {
@@ -2908,28 +3014,26 @@ export function App({
     insertPastedText(pasted)
   })
 
+  // ---- `/diff` overlay rows (review 3C, re-audit M05) ----------------------------------------
+  // The overlay replaces the whole screen in fullscreen — exactly `rows` lines (one header,
+  // `rows - 2` diff rows padded with blanks when the diff is shorter, one footer), so the
+  // 1-row invariant and the exact-height contract both hold — and paints a bounded slice of
+  // the same three parts in the inline live region. Its rows are painted inside the single
+  // tree below rather than behind an early return: returning a different tree unmounted the
+  // inline `<Static>` host, and closing the overlay then remounted it, so Ink printed every
+  // settled row again.
+  let overlayRender: RenderedLine[] | undefined
   if (diffOverlay !== undefined) {
-    // The `/diff` overlay replaces the whole screen: fullscreen paints exactly `rows` lines
-    // (one header, `rows - 2` diff rows padded with blanks when the diff is shorter, one
-    // footer) so the 1-row invariant and the exact-height contract both hold; inline paints
-    // a bounded slice of the same three parts in the live region.
     const body = overlayLines.slice(overlayScroll, overlayScroll + overlayViewport)
     const padding: RenderedLine[] = fullscreen
       ? Array.from({ length: Math.max(0, overlayViewport - body.length) }, () => ({ spans: [] }))
       : []
-    const overlayRender = safeRows([
+    overlayRender = safeRows([
       diffOverlayHeader(diffOverlay.data, diffOverlay.tab, width),
       ...body,
       ...padding,
       diffOverlayFooter(overlayScroll, overlayLines.length, overlayViewport, width),
     ], width)
-    return (
-      <Box flexDirection="column" height={fullscreen ? rows : undefined}>
-        {overlayRender.map((line, index) => (
-          <SpanLine key={`d${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />
-        ))}
-      </Box>
-    )
   }
 
   // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
@@ -2961,7 +3065,7 @@ export function App({
       // A different session, a replayed transcript or a replaced item: start a fresh feed and
       // let `<Static>` remount with a new key, so its printed-row index starts at zero again.
       staticFeed.current = {
-        sessionId: state.sessionId, width: contentWidth, items: 0, refs: [],
+        sessionId: state.sessionId, width: contentWidth, items: 0, prefixRows: 0, refs: [],
         rows: [], generation: feed.generation + 1,
       }
     }
@@ -2969,8 +3073,13 @@ export function App({
     if (liveItem > current.items) {
       let printedRows: number
       if (current.width === contentWidth) {
-        // Same width: the printed rows are a prefix of the committed rows.
-        printedRows = current.rows.length
+        // Same width: the items already printed occupy exactly `prefixRows` rows of the
+        // committed rows laid out at this width. `rows.length` is not that number — after a
+        // resize between commits the printed rows are wrapped at an older width, so a shrink
+        // makes it larger than the printed items' share of the new layout (item rows that
+        // settle next were skipped) and a widen makes it smaller (rows already printed were
+        // emitted a second time) (re-audit M04).
+        printedRows = current.prefixRows
       } else if (current.items === 0) {
         printedRows = 0
       } else {
@@ -2986,6 +3095,9 @@ export function App({
       if (fresh.length > 0) {
         current.rows = [...current.rows, ...inlineView(false, fresh, width)]
         current.width = contentWidth
+        // The committed rows at this width cover every printed item, so they are the index the
+        // next commit starts from — whatever widths the printed rows themselves carry.
+        current.prefixRows = committedLines.length
         current.items = liveItem
         current.refs = state.items.slice(0, liveItem)
       }
@@ -3003,46 +3115,62 @@ export function App({
   return (
     <Box flexDirection="column" height={fullscreen ? rows : undefined}>
       {fullscreen
-        ? (
-          <Box flexDirection="column" height={viewportHeight}>
-            {/* A zero-height viewport (a 20x8 terminal with the approval modal open) paints no
-                transcript rows at all: Ink would still lay out the first child of a zero-height
-                box and collide it with the modal. */}
-            {(viewportHeight === 0 ? [] : displayedLines).map((line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-          </Box>
-        )
+        ? (overlayRender !== undefined
+          // The overlay owns the whole fullscreen frame: its own header, body and footer rows
+          // are exactly `rows` of them.
+          ? overlayRender.map((line, index) => <SpanLine key={`d${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)
+          : (
+            <Box flexDirection="column" height={viewportHeight}>
+              {/* A zero-height viewport (a 20x8 terminal with the approval modal open) paints no
+                  transcript rows at all: Ink would still lay out the first child of a zero-height
+                  box and collide it with the modal. */}
+              {(viewportHeight === 0 ? [] : displayedLines).map((line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            </Box>
+          ))
         : (
+          // Always mounted in inline mode — an overlay swaps the live region below, never this
+          // host, so its printed-row index survives the overlay being opened and closed.
           <Static key={`${state.sessionId}:${staticFeed.current.generation}`} items={staticRows}>
             {(line, index) => <SpanLine key={index} line={line} palette={palette} linksEnabled={linksEnabled} />}
           </Static>
         )}
-      {!fullscreen && liveTailView.length > 0
-        ? (
-          // Inline mode only: the fullscreen viewport already paints `logLines`, which is
-          // committed + live. Here `<Static>` owns the final rows only, so everything that
-          // can still change — a running tool call, a worker lane, a `/btw` card that has
-          // not settled, the streaming reply text — is its own live block above the
-          // activity line, re-painted every frame instead of printed once.
-          <Box flexDirection="column">
-            {liveTailView.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-          </Box>
-        )
-        : null}
-      {activePicker !== undefined && pickerView !== undefined
-        ? (
-          <>
-            <Text> </Text>
-            {pickerRender.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-          </>
-        )
+      {overlayRender !== undefined
+        // Inline: the overlay is the live region while it is open (bounded slice of header,
+        // diff rows and footer; the printed rows above stay where they are).
+        ? (!fullscreen
+          ? overlayRender.map((line, index) => <SpanLine key={`d${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)
+          : null)
         : (
           <>
-            {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-            {queueRender.map((line, index) => <SpanLine key={`q${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-            <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
-            {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
-            <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
-            {bottomRender.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+            {!fullscreen && liveTailView.length > 0
+              ? (
+                // Inline mode only: the fullscreen viewport already paints `logLines`, which is
+                // committed + live. Here `<Static>` owns the final rows only, so everything that
+                // can still change — a running tool call, a worker lane, a `/btw` card that has
+                // not settled, the streaming reply text — is its own live block above the
+                // activity line, re-painted every frame instead of printed once.
+                <Box flexDirection="column">
+                  {liveTailView.map((line, index) => <SpanLine key={`s${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                </Box>
+              )
+              : null}
+            {activePicker !== undefined && pickerView !== undefined
+              ? (
+                <>
+                  <Text> </Text>
+                  {pickerRender.map((line, index) => <SpanLine key={`p${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                </>
+              )
+              : (
+                <>
+                  {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                  {queueRender.map((line, index) => <SpanLine key={`q${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                  <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
+                  {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                  <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
+                  {bottomRender.map((line, index) => <SpanLine key={`b${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                </>
+              )}
           </>
         )}
     </Box>

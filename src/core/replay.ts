@@ -47,6 +47,102 @@ function record(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
 }
 
+/**
+ * Whether a session event is a compaction boundary: the model's history was replaced
+ * there, so what a fork would replay of the target's turns is no longer the surface the
+ * checkpoint was captured on — and the only event that may announce a completed
+ * compaction (review L01: the notice and the replayed notice are gated on this).
+ *
+ * `compaction/summary` is the completed summary itself. `compaction/end` closes one
+ * attempt and is only a boundary when that attempt actually replaced history:
+ * - `data.error` set marks an unsuccessful attempt — nothing was replaced, and a failed
+ *   compaction leaves every turn's surface exactly as the checkpoint saw it.
+ * - `data.turn === null` marks a standalone transaction between turns; without a
+ *   `compaction/summary` in the log (a prune-only or failed standalone compaction) no
+ *   turn range was rewritten, so nothing a fork replays has changed.
+ *
+ * @param event the session event to classify
+ * @param hasSummary whether the log holds a `compaction/summary` event
+ */
+export function isCompactionBoundary(event: Record<string, any> | undefined, hasSummary: boolean): boolean {
+  const type = event?.type
+  if (type === 'compaction/summary') return true
+  if (type !== 'compaction/end') return false
+  const data = (event?.data ?? {}) as { error?: unknown; turn?: unknown }
+  if (Boolean(data.error)) return false
+  if (data.turn === null && !hasSummary) return false
+  return true
+}
+
+/** Whether a log holds a completed compaction summary, anywhere in its events. */
+export function logHasCompactionSummary(events: readonly unknown[]): boolean {
+  for (const event of events) {
+    if (record(event)?.type === 'compaction/summary') return true
+  }
+  return false
+}
+
+/** What a resume's replay says about the session's absolute turn count. */
+export interface TurnCountAuthority {
+  /**
+   * Whether `countTurnEnds(events)` is the session's real absolute turn count: the whole
+   * log was read, so turn N names the same boundary dsh does.
+   */
+  authoritative: boolean
+  /** Why the count is only a guess; absent when `authoritative` is true. */
+  reason?: string
+}
+
+/** What a resume learned about the session log it replayed (or failed to). */
+export interface TurnCountEvidence {
+  /** The bridge served `session/history` at all (a stock bridge has no such method). */
+  historyAvailable: boolean
+  /** Why the history could not be replayed at all, when it could not. */
+  replayError?: string
+  /** Every history page arrived, so `events` reaches back to the session's first turn. */
+  pagesComplete: boolean
+  /** How many history events were actually replayed. */
+  replayedEvents: number
+  /** How many the bridge says the log holds, when it says so. */
+  totalEvents?: number
+}
+
+/**
+ * Whether a replayed suffix may be trusted as the session's absolute turn count
+ * (review S07, re-audit H02).
+ *
+ * `countTurnEnds(events)` counts the `turn/end` events that were *replayed*. A stock
+ * bridge replays nothing, a failed page leaves a suffix, and a log past the replay limit
+ * leaves its oldest pages behind — in each case the count starts at whatever the suffix
+ * happens to hold, so the next turn's checkpoint would be stored under a number that
+ * already belongs to a different turn. Numbered checkpoint writes are skipped and a
+ * numbered `/rewind` refuses until the count is authoritative.
+ */
+export function turnCountAuthority(evidence: TurnCountEvidence): TurnCountAuthority {
+  if (!evidence.historyAvailable) {
+    return {
+      authoritative: false,
+      reason: 'the session history is unavailable in this profile (stock bridge)',
+    }
+  }
+  if (evidence.replayError !== undefined) {
+    return {
+      authoritative: false,
+      reason: `the session history could not be replayed (${evidence.replayError})`,
+    }
+  }
+  if (!evidence.pagesComplete) {
+    return { authoritative: false, reason: 'the session history is longer than the replay limit' }
+  }
+  if (evidence.totalEvents !== undefined && evidence.replayedEvents < evidence.totalEvents) {
+    return {
+      authoritative: false,
+      reason: `only ${evidence.replayedEvents} of ${evidence.totalEvents} history events were replayed`,
+    }
+  }
+  return { authoritative: true }
+}
+
 interface TurnDraft { items: Item[]; startTime?: number }
 
 /**
@@ -69,6 +165,9 @@ export function replayEvents(
   let explicitTitle: string | undefined
   let firstPrompt: string | undefined
   let compacted = false
+  // Whether the log holds a completed summary anywhere: a standalone (`turn: null`)
+  // `compaction/end` only replaced history when one did (review L01).
+  const hasSummary = logHasCompactionSummary(events)
   let sessionUsage: SessionUsage | undefined
   /** The prompt that started the turn now being replayed (its first user message). */
   let pendingTurnPrompt: string | undefined
@@ -164,7 +263,11 @@ export function replayEvents(
         break
       }
       case 'compaction/end': {
-        compacted = true
+        // Only an attempt that actually replaced history is announced: a failed
+        // compaction (`data.error`) or a prune-only standalone transaction left every
+        // turn exactly as it was, so the transcript must not claim a compaction
+        // (review L01).
+        if (isCompactionBoundary(event, hasSummary)) compacted = true
         break
       }
       case 'assistant/message': {

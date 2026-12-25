@@ -5,6 +5,7 @@ import {
   fileMenuLines,
   footerLine, helpCommandLines, helpGridLines, listWindow, menuLines, normalizeApprovalPreview,
   pickerFixedRows, pickerInspectWindow, pickerLineBudget, pickerLines, pickerPreviewCap, pickerPreviewRowCount,
+  popupWindow,
   PREVIEW_MAX_ROWS,
   previewFullRowCount, previewRowCount, profileShortcuts, QUEUED_PROMPT_ROWS, queuedPromptLines,
   resetApprovalPreviewMemo, SHORTCUTS, statusInfoLines, type Picker, type PickerView,
@@ -723,6 +724,58 @@ describe('fileMenuLines (the @ mention menu, Wave 1)', () => {
     // a narrow width clamps the long path rather than letting the row wrap
     expect(text(fileMenuLines(candidates, 's', p, 14, 0)).join('\n')).toContain('…')
     expect(fileMenuLines([], '', p, 100, 0)).toEqual([])
+  })
+})
+
+describe('popup height budget: choices and footer share the frame (H04)', () => {
+  it('counts the pagination footer inside the budget instead of adding it on top', () => {
+    // The default is the full window: eight choices plus the footer row.
+    expect(popupWindow(23, 0)).toEqual({ start: 0, end: 8, footer: true })
+    // A four-row budget paints three choices and the footer, never four choices plus footer.
+    expect(popupWindow(23, 0, 4)).toEqual({ start: 0, end: 3, footer: true })
+    expect(popupWindow(23, 0, 2)).toEqual({ start: 0, end: 1, footer: true })
+    // With room for a single row the selected choice wins over the footer.
+    expect(popupWindow(23, 5, 1)).toEqual({ start: 5, end: 6, footer: false })
+    // A list that fits needs no footer and keeps every row inside the budget.
+    expect(popupWindow(3, 0, 4)).toEqual({ start: 0, end: 3, footer: false })
+    expect(popupWindow(0, 0, 4)).toEqual({ start: 0, end: 0, footer: false })
+    // The window follows the selection, and the selection stays inside it.
+    const scrolled = popupWindow(23, 20, 4)
+    expect(scrolled).toEqual({ start: 19, end: 22, footer: true })
+    expect(scrolled.start).toBeLessThanOrEqual(20)
+    expect(scrolled.end).toBeGreaterThan(20)
+    // Whatever the budget, the painted rows never exceed it.
+    for (const budget of [1, 2, 3, 4, 5, 9, 40]) {
+      for (const total of [1, 2, 3, 8, 9, 24]) {
+        const window = popupWindow(total, 0, budget)
+        const painted = Math.min(total, window.end - window.start) + (window.footer ? 1 : 0)
+        expect(painted, `total ${total} budget ${budget}`).toBeLessThanOrEqual(Math.max(1, budget))
+      }
+    }
+  })
+
+  it('paints a bounded slash menu with the footer inside the budget and no target on it', () => {
+    const bounded = menuLines('/', p, 60, 0, undefined, undefined, undefined, 4)
+    expect(bounded.length).toBe(4)
+    expect(text(bounded).at(-1)).toContain('↑↓ for more')
+    // `selectable` names the match each row carries: the footer carries none, so a click
+    // on it cannot dispatch, and the painted choices name only what is really on screen.
+    expect(bounded.filter(row => row.selectable !== undefined).map(row => row.selectable)).toEqual([0, 1, 2])
+    expect(bounded.at(-1)?.selectable).toBeUndefined()
+    // Unbounded, the same list keeps its eight choices plus the footer.
+    expect(menuLines('/', p, 60, 0).length).toBe(9)
+  })
+
+  it('paints a bounded @ file menu the same way', () => {
+    const lots: FileCandidate[] = Array.from({ length: 12 }, (_, index) => ({
+      path: `src/file-${index}.ts`, name: `file-${index}.ts`, kind: 'file',
+    }))
+    const bounded = fileMenuLines(lots, '', p, 60, 11, 3)
+    expect(bounded.length).toBe(3)
+    expect(text(bounded).at(-1)).toBe('   12 of 12 · ↑↓ for more')
+    expect(bounded.filter(row => row.selectable !== undefined).map(row => row.selectable)).toEqual([10, 11])
+    expect(bounded.at(-1)?.selectable).toBeUndefined()
+    for (const row of bounded) expect(cellWidth(text([row])[0] ?? '')).toBeLessThanOrEqual(60)
   })
 })
 
