@@ -57,6 +57,16 @@ export function apply(ctx, config) {
     get configuredBaseURL() {
       return adapter.configuredBaseURL;
     },
+    /**
+     * The last known capabilities of the live endpoint, read synchronously from the
+     * adapter's cache (`undefined` until the first capability probe answers): the trunk
+     * system prompt uses it to decide whether the core accepts images. A `/servers`
+     * switch replaces the cache on commit (`commitBaseURL`), so a vision/non-vision
+     * switch is visible to the next read without any extra invalidation.
+     */
+    get cachedCapabilities() {
+      return adapter.capabilitiesCache?.value;
+    },
     provider: config.provider,
     catalog: config.catalog,
     /** Subscribe to live worker progress events (scout/audit/modify rounds and tools). */

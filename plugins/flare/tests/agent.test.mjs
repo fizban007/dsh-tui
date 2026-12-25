@@ -23,6 +23,7 @@ import {
   DEFAULT_MAIN_SYSTEM_PROMPT,
   PROGRESS_UPDATES,
   composeSystemPrompt,
+  defaultMainSystemPrompt,
   withProgressUpdates,
 } from '../src/system-prompt.js';
 import { makeWorkspace, releasing } from './support/workspaces.mjs';
@@ -83,6 +84,128 @@ test('progress updates block is the Flare-native inter-dispatch wording inserted
   assert.ok(prompt.indexOf('Progress updates:') > prompt.indexOf('Core operating rules:'));
   assert.ok(prompt.indexOf('Progress updates:') < prompt.indexOf('\n\nSpecialists:'));
   assert.ok(prompt.endsWith('Call `finish(success, summary, pins)` alone to complete a workspace mission.'));
+});
+
+/** The `- …` bullets directly under a prompt header, in order. */
+function sectionBullets(prompt, header) {
+  const lines = prompt.split('\n');
+  const start = lines.indexOf(header);
+  assert.ok(start >= 0, `expected the prompt to carry the header: ${header}`);
+  const bullets = [];
+  for (let index = start + 1; index < lines.length && lines[index].startsWith('- '); index += 1) {
+    bullets.push(lines[index]);
+  }
+  return bullets;
+}
+
+const WORKING_AGREEMENTS_BULLETS = [
+  '- If a requested action fails, report the exact failure first, then diagnose within the stated scope. Ask before a workaround that replaces the inputs or outputs, changes what the result would mean, or exceeds that scope.',
+  '- Never substitute a proxy run, reduced case, or nearby artifact for the evidence the request names; if a proxy would be useful, label it as a proxy and ask before treating it as the answer.',
+  '- Ground causal claims in the source, runtime state, or logs you inspected rather than a plausible narrative, and check the surface that was named rather than a nearby clone, a stale document, or a similarly named script.',
+  '- When a conclusion is challenged, re-check the evidence and separate what is observed, inferred, uncertain, and still worth testing.',
+  '- A failed or cancelled `modify` leaves the workspace unchanged, so recover by re-dispatching it with a narrower objective or by reporting the blocker; do not go looking for partial edits in the tree.',
+  '- Ask the user only when a decision changes the result and neither the request nor the repository settles it; otherwise take the reversible reading, say which assumption you took, and proceed.',
+  '- Report what changed, where, and what was verified, including skipped or failed checks, rather than a summary of the activity. When asked for status or progress, show concrete state—files, commands, outputs, counts, blockers—not reassurance.',
+  '- When blocked, state the requested action, the exact blocker, the evidence gathered, any state already changed, and the lowest-risk next option.',
+];
+
+const USER_FACING_PROSE_BULLETS = [
+  "- Write every sentence so it stands without the conversation: give an object's semantic role and durable identifier (path, schema, revision) on first reference, explain a concept before the identifier, and describe the system as it exists rather than how it got there.",
+  '- Never use lifecycle labels (`new`, `old`, `current`, `phase 2`) or false definite references (`the capture`, `this approach`) as identities unless that exact object was introduced locally.',
+  '- State evidence as conditions, measurement, result, and conclusion. Documentation is a present-state specification, not a changelog; chronology belongs only in documents that are explicitly historical.',
+  '- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts.',
+  "- These rules govern every sentence written for the user: chat answers, status and blocked reports, generated artifacts, documentation, comments, commit messages, and PR text. A specialist's brief or report back to the parent agent is not user-facing, inherits the parent's context, and follows the shared-context rule instead.",
+];
+
+const IMAGES_BULLET = '- Images: this core accepts images, so give `scout`, `audit`, or `modify` the path of a screenshot, rendered artifact, or other image when the question or the result is visual. `scout` and `audit` inspect images and may return image pins; `modify` may finish with `image_pins` for images you must see directly.';
+
+test('defaultMainSystemPrompt advertises view_image and images only on a vision core', () => {
+  // The non-vision prompt is the historical default, byte for byte.
+  assert.equal(DEFAULT_MAIN_SYSTEM_PROMPT, defaultMainSystemPrompt(false));
+  assert.equal(defaultMainSystemPrompt(), DEFAULT_MAIN_SYSTEM_PROMPT);
+
+  const nonVision = defaultMainSystemPrompt(false);
+  const vision = defaultMainSystemPrompt(true);
+
+  // `grep` is callable in every worker kind on both cores.
+  for (const [label, prompt] of [['non-vision', nonVision], ['vision', vision]]) {
+    assert.ok(
+      vision === prompt
+        ? prompt.includes('(`read`, `grep`, `view_image`, `shell`, `finish`)')
+        : prompt.includes('(`read`, `grep`, `shell`, `finish`)'),
+      `${label}: scout/audit list names grep`,
+    );
+    assert.ok(
+      prompt.includes('(`read`, `grep`, `edit`, `write`, `shell`, `finish`)')
+        || prompt.includes('(`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)'),
+      `${label}: modify list names grep`,
+    );
+    assert.match(prompt, /On the main thread, ONLY `scout`, `audit`, and `modify` are callable \(`read`, `grep`, `edit`, `write`, `shell`, and `finish` are NOT available/);
+  }
+
+  // Text-only core: no view_image, no image pins, no Images bullet.
+  assert.ok(!nonVision.includes('view_image'));
+  assert.ok(!nonVision.includes('image_pins'));
+  assert.ok(!nonVision.includes('- Images:'));
+  // A vision core names view_image in all three specialist lists plus the Images bullet.
+  assert.equal(
+    vision.split('\n').filter(line => line.includes('(`read`, `grep`, `view_image`, `shell`, `finish`)')).length,
+    2,
+    'scout and audit both advertise view_image on a vision core',
+  );
+  assert.equal(
+    vision.split('\n').filter(line => line.includes('(`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)')).length,
+    1,
+    'modify advertises view_image on a vision core',
+  );
+  assert.deepEqual(sectionBullets(vision, 'Specialists:').filter(bullet => bullet.startsWith('- Images:')), [IMAGES_BULLET]);
+
+  // The two prompts differ only by the three tool lists and the Images bullet.
+  const visionWithoutImages = vision.split('\n').filter(line => line !== IMAGES_BULLET);
+  const nonVisionLines = nonVision.split('\n');
+  assert.equal(visionWithoutImages.length, nonVisionLines.length);
+  const changed = visionWithoutImages
+    .map((line, index) => (line === nonVisionLines[index] ? undefined : index))
+    .filter(index => index !== undefined);
+  assert.equal(changed.length, 3, 'exactly the scout/audit/modify lines differ');
+  for (const index of changed) {
+    assert.match(nonVisionLines[index], /^- `(scout|audit|modify)\(/);
+    assert.ok(!nonVisionLines[index].includes('view_image'));
+    assert.ok(visionWithoutImages[index].includes('`view_image`'));
+  }
+});
+
+test('the prompt carries all 8 Working agreements and all 5 User-facing prose rules verbatim', () => {
+  for (const supportsVision of [false, true]) {
+    const prompt = defaultMainSystemPrompt(supportsVision);
+    const label = supportsVision ? 'vision' : 'non-vision';
+    assert.deepEqual(sectionBullets(prompt, 'Working agreements with the user:'), WORKING_AGREEMENTS_BULLETS, `${label}: working agreements`);
+    assert.equal(WORKING_AGREEMENTS_BULLETS.length, 8);
+    assert.deepEqual(sectionBullets(prompt, 'User-facing prose:'), USER_FACING_PROSE_BULLETS, `${label}: user-facing prose`);
+    assert.equal(USER_FACING_PROSE_BULLETS.length, 5);
+    // Ordering: specialists (and the optional Images bullet) → working agreements → prose → finish.
+    const specialists = prompt.indexOf('\n\nSpecialists:');
+    const prose = prompt.indexOf('\n\nWorking agreements with the user:');
+    const finish = prompt.indexOf('Call `finish(success, summary, pins)` alone to complete a workspace mission.');
+    assert.ok(specialists > 0 && specialists < prose, `${label}: Specialists precedes the working agreements`);
+    assert.ok(prompt.indexOf('User-facing prose:') > prose, `${label}: prose follows the working agreements`);
+    assert.ok(prompt.indexOf('User-facing prose:') < finish, `${label}: prose precedes the closing finish line`);
+    if (supportsVision) assert.ok(prompt.indexOf('- Images:') < prose, 'the Images bullet closes Specialists');
+  }
+});
+
+test('withProgressUpdates keeps its placement on both prompt variants', () => {
+  for (const supportsVision of [false, true]) {
+    const prompt = withProgressUpdates(defaultMainSystemPrompt(supportsVision));
+    const label = supportsVision ? 'vision' : 'non-vision';
+    assert.ok(prompt.includes('\n\nProgress updates:\n'), `${label}: progress block inserted`);
+    assert.ok(prompt.indexOf('Progress updates:') > prompt.indexOf('Core operating rules:'), `${label}: after the core rules`);
+    assert.ok(prompt.indexOf('Progress updates:') < prompt.indexOf('\n\nSpecialists:'), `${label}: before Specialists`);
+    assert.match(prompt, /a reply without a tool call ends your turn\.\n\nSpecialists:/, `${label}: caveat ends the block`);
+    assert.deepEqual(sectionBullets(prompt, 'Working agreements with the user:'), WORKING_AGREEMENTS_BULLETS, `${label}: agreements intact`);
+    assert.deepEqual(sectionBullets(prompt, 'User-facing prose:'), USER_FACING_PROSE_BULLETS, `${label}: prose intact`);
+    assert.ok(prompt.endsWith('Call `finish(success, summary, pins)` alone to complete a workspace mission.'), `${label}: finish line last`);
+  }
 });
 
 test('flare catalog declares the fixed flare-code worker catalog', () => {
@@ -974,13 +1097,19 @@ test('applying a workspace leaves existing git objects alone and tolerates read-
   await fs.rm(repo, { recursive: true, force: true });
 });
 
-/** Run agent.js against a fake ctx and capture what it registers. */
-function loadAgentPlugin(configOverrides = {}) {
+/**
+ * Run agent.js against a fake ctx and capture what it registers.
+ *
+ * `services` stands in for `ctx.get(name)`: a name → service map, or a raw getter function
+ * (to exercise a service lookup that throws while the endpoint is still connecting).
+ */
+function loadAgentPlugin(configOverrides = {}, services = {}) {
   const tools = new Map();
   const handlers = new Map();
   const promptSections = [];
+  const get = typeof services === 'function' ? services : name => services[name];
   const ctx = {
-    get: () => undefined,
+    get,
     on: (event, handler, options) => {
       handlers.set(event, [...(handlers.get(event) ?? []), { handler, options }]);
     },
@@ -1117,6 +1246,70 @@ test('flare-agent progressUpdates defaults to true and can be disabled via confi
   const disabledText = disabledLoaded.promptSections[0].text({ session: undefined });
   assert.ok(!disabledText.includes('Progress updates:'));
   assert.equal(disabledText, DEFAULT_MAIN_SYSTEM_PROMPT);
+});
+
+test('trunk system prompt follows the cached Flare capabilities, text-only by default', () => {
+  const nonVision = withProgressUpdates(defaultMainSystemPrompt(false));
+  const vision = withProgressUpdates(defaultMainSystemPrompt(true));
+
+  // No flare service at all (tests, an unconnected profile) reads as a text-only core, and
+  // a service lookup that starts throwing after the plugin applied must not take the
+  // prompt down with it.
+  assert.equal(loadAgentPlugin().promptSections[0].text({ session: undefined }), nonVision);
+  let connected = true;
+  const { promptSections: throwingSections } = loadAgentPlugin({}, (name) => {
+    if (name === 'flare' && !connected) throw new Error('flare not connected');
+    return undefined;
+  });
+  connected = false;
+  assert.equal(throwingSections[0].text({ session: undefined }), nonVision);
+  // An empty cache (before the first capability probe answers) is text-only too.
+  assert.equal(loadAgentPlugin({}, { flare: { cachedCapabilities: undefined } }).promptSections[0].text({ session: undefined }), nonVision);
+  assert.equal(loadAgentPlugin({}, { flare: { cachedCapabilities: { supports_vision: false } } }).promptSections[0].text({ session: undefined }), nonVision);
+
+  const visionText = loadAgentPlugin({}, { flare: { cachedCapabilities: { supports_vision: true } } })
+    .promptSections[0].text({ session: undefined });
+  assert.equal(visionText, vision);
+  assert.ok(visionText.includes('`view_image`'));
+  assert.ok(visionText.includes(IMAGES_BULLET));
+  // The adapter cache is the same seam when the service getter is absent (older bridge).
+  assert.equal(
+    loadAgentPlugin({}, { flare: { adapter: { capabilitiesCache: { at: 1, value: { supports_vision: true } } } } })
+      .promptSections[0].text({ session: undefined }),
+    vision,
+  );
+  // An explicit config.systemPrompt override still wins on a vision core.
+  const overridden = loadAgentPlugin({ systemPrompt: 'custom prompt' }, { flare: { cachedCapabilities: { supports_vision: true } } })
+    .promptSections[0].text({ session: undefined });
+  assert.ok(overridden.startsWith('custom prompt'));
+  assert.ok(!overridden.includes('view_image'));
+  assert.ok(overridden.includes('Progress updates:'));
+});
+
+test('a /servers endpoint switch updates the trunk prompt on the next step', () => {
+  // `commitBaseURL` replaces the adapter's capability cache when a switch commits, so the
+  // section's lazy text callback must re-read it instead of freezing the first answer.
+  const adapter = { capabilitiesCache: { at: 1, value: { supports_vision: true } } };
+  const { promptSections } = loadAgentPlugin({}, { flare: { adapter } });
+  const section = promptSections[0];
+  assert.ok(section.text({ session: undefined }).includes(IMAGES_BULLET));
+
+  // Switch to a text-only server: the cache is replaced, the prompt drops view_image.
+  adapter.capabilitiesCache = { at: 2, value: { supports_vision: false } };
+  const textOnly = section.text({ session: undefined });
+  assert.equal(textOnly, withProgressUpdates(defaultMainSystemPrompt(false)));
+  assert.ok(!textOnly.includes('view_image'));
+
+  // …and back to a vision server.
+  adapter.capabilitiesCache = { at: 3, value: { supports_vision: true } };
+  assert.ok(section.text({ session: undefined }).includes(IMAGES_BULLET));
+
+  // Same behaviour through the service getter the profile exposes.
+  const flare = { cachedCapabilities: { supports_vision: false } };
+  const viaService = loadAgentPlugin({}, { flare }).promptSections[0];
+  assert.ok(!viaService.text({ session: undefined }).includes('view_image'));
+  flare.cachedCapabilities = { supports_vision: true };
+  assert.ok(viaService.text({ session: undefined }).includes(IMAGES_BULLET));
 });
 
 test('scout/audit/modify task descriptions target <=400 chars under a 600-char hard cap', () => {

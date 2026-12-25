@@ -1,8 +1,8 @@
 /** Flare Code agent profile plugin: system prompt and scout/audit/modify workers. */
 import { importHostDsh } from './src/host-dsh.js';
 import {
-  DEFAULT_MAIN_SYSTEM_PROMPT,
   composeSystemPrompt,
+  defaultMainSystemPrompt,
   withProgressUpdates,
 } from './src/system-prompt.js';
 
@@ -323,11 +323,28 @@ export function apply(ctx, config) {
     if (reason !== undefined) return { kind: 'deny', reason };
     return next();
   }, { global: true });
+  /**
+   * Whether the live Flare endpoint accepts images, read synchronously from the adapter's
+   * capability cache: `setEndpoint` replaces that cache on commit, so a `/servers` switch
+   * between a vision and a text-only server lands on the next step. An absent service, an
+   * empty cache (before the first probe answers) or a malformed payload is text-only —
+   * building a prompt must never throw or block on the network.
+   */
+  const trunkSupportsVision = () => {
+    try {
+      const flare = ctx.get('flare');
+      const cached = flare?.cachedCapabilities
+        ?? flare?.adapter?.capabilitiesCache?.value;
+      return cached?.supports_vision === true;
+    } catch {
+      return false;
+    }
+  };
   /** The trunk system prompt: the section text, and what a fork-less `/btw` root embeds. */
   const trunkSystemPrompt = (session) => {
     const base = config.systemPrompt.trim().length > 0
       ? config.systemPrompt
-      : DEFAULT_MAIN_SYSTEM_PROMPT;
+      : defaultMainSystemPrompt(trunkSupportsVision());
     const prompt = config.progressUpdates === true ? withProgressUpdates(base) : base;
     const repoRoot = session !== undefined && workingDirectory !== undefined
       ? workingDirectory.get(session)
