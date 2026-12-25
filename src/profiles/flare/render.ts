@@ -849,22 +849,34 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const live = progress?.thinking === true
     const tail = (progress?.reasoningTail ?? '').trim()
     const expanded = ctx.thinking === 'full'
+    // The `Thinking…` label is purple/accent italic in every phase — brighter while the
+    // worker reasons (`live`), dimmed while it sits on a tool call — and the reasoning text
+    // behind it is always muted grey italic. Neither ever falls back to plain white.
+    const label = `${frame} Thinking…`
+    const labelSpan: Span = { text: label, color: 'accent', italic: true, ...(live ? {} : { dim: true }) }
     // Collapsed, the single row carries the newest thought; expanded, the thought moves
-    // behind the deeper rails below a bare header.
-    const snippet = expanded ? '' : lastThoughtLine(tail)
+    // behind the deeper rails below a bare header. The snippet is clipped to the room the
+    // rail and the label leave BEFORE the row is assembled, so the label stays whole and the
+    // row never overflows: an unbounded snippet used to trip `clampRow`, which flattened the
+    // whole row to one unstyled white span whenever the newest thought line got long.
+    const snippetRoom = width - cellWidth(WORKER_RAIL) - cellWidth(label) - 1
+    const rawSnippet = expanded ? '' : lastThoughtLine(tail)
+    const snippet = rawSnippet.length === 0 || snippetRoom < 1 ? '' : fitText(rawSnippet, snippetRoom)
     pushSafe(clampRow([
       { text: WORKER_RAIL, color: 'rule' },
-      { text: `${frame} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
+      labelSpan,
       ...(snippet.length === 0 ? [] : [{ text: ` ${snippet}`, dim: true, italic: true }]),
     ], width), railWidth)
     if (!expanded) return
     const tailWidth = cellWidth(THINKING_RAIL)
-    // Wrap inside the rail with four cells of slack, then clamp: at a very narrow width
-    // the wrap minimum (`12`) can exceed the room left, and the clamp is what keeps the
-    // row one screen row wide.
+    // Wrap inside the rail with four cells of slack; when the terminal is too narrow for
+    // that slack (and the old twelve-cell floor) the wrap takes only the room actually left
+    // after the rail, so a thought row still fits the viewport inside its muted style.
+    const room = Math.max(0, width - tailWidth)
+    const wrapWidth = room >= 12 ? Math.max(12, room - 4) : Math.max(1, room)
     const wrapped = tail.length === 0
       ? []
-      : wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - tailWidth) - 4))
+      : wrapParagraphs([{ text: tail }], wrapWidth)
     const shown = wrapped.slice(-MAX_WORKER_THINKING_TAIL_LINES)
     // The newest lines sit at the bottom of the block; the rails above them stay reserved
     // (empty) until the tail fills the window, so the block's height never changes.

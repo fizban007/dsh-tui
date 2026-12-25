@@ -977,6 +977,105 @@ describe('worker lane thinking preview', () => {
       }
     }
   })
+
+  it('keeps the thinking label purple and every reasoning span muted italic in every phase and width', () => {
+    /**
+     * Assert the span styles of one lane's thinking block: the rail is decoration, the
+     * `Thinking…` label is purple/accent italic in every phase, and every reasoning span
+     * behind it is muted grey italic. No span of the block may fall back to the default
+     * (white) style — the flicker this pins down was an over-wide thinking row flattened by
+     * `clampRow` into one unstyled span as its newest thought line grew and shrank.
+     */
+    const assertThinkingStyles = (lines: RenderedLine[], label: string, live: boolean): void => {
+      const headerIndex = lines.findIndex(line => plain(line.spans).includes('Thinking…'))
+      expect(headerIndex, `${label}: Thinking… header`).toBeGreaterThanOrEqual(0)
+      for (let index = headerIndex; index < lines.length; index += 1) {
+        for (const span of lines[index]!.spans) {
+          expect(span.color !== undefined || span.dim === true, `${label}: unstyled span ${JSON.stringify(span.text)}`).toBe(true)
+          if (span.text.trimStart().startsWith('│')) continue
+          if (span.text.includes('Thinking…')) {
+            expect(span.color, `${label}: label colour`).toBe('accent')
+            expect(span.italic, `${label}: label italic`).toBe(true)
+            // Live reasoning is bright purple; the reserved slot on a tool call is dimmed
+            // purple — the label never turns unstyled white in either phase.
+            expect(span.dim === true, `${label}: label dim`).toBe(!live)
+            continue
+          }
+          if (span.text.trim().length === 0) continue
+          // The thought text behind the label stays muted grey italic.
+          expect(span.dim, `${label}: thought dim ${JSON.stringify(span.text)}`).toBe(true)
+          expect(span.italic, `${label}: thought italic ${JSON.stringify(span.text)}`).toBe(true)
+        }
+      }
+    }
+    /** The reasoning-text span of a collapsed thinking row, if it carries one. */
+    const thoughtSpan = (lines: RenderedLine[]): Span | undefined => {
+      const header = lines.find(line => plain(line.spans).includes('Thinking…'))
+      return header?.spans.find(span =>
+        !span.text.trimStart().startsWith('│') && !span.text.includes('Thinking…') && span.text.trim().length > 0)
+    }
+
+    // A thought line longer than the room left beside the label: the exact case that used
+    // to flip the row to white. It is clipped with `…` INSIDE the muted italic span.
+    const longThought = `weighing the parser layout and the retry helper ${'in considerable detail '.repeat(6)}`.trim()
+    const phases: Array<{ name: string; progress: Partial<WorkerProgress>; live: boolean }> = [
+      { name: 'thinking with text', progress: { thinking: true, reasoningTail: longThought }, live: true },
+      { name: 'thinking with a short thought', progress: { thinking: true, reasoningTail: 'weighing the parser layout' }, live: true },
+      { name: 'tool call with retained text', progress: { phase: 'tool', thinking: undefined, reasoningTail: longThought }, live: false },
+      { name: 'tool call with a short retained thought', progress: { phase: 'tool', thinking: undefined, reasoningTail: 'weighing the parser layout' }, live: false },
+      { name: 'start with empty tail', progress: { phase: 'start', thinking: undefined, reasoningTail: '   ' }, live: false },
+      { name: 'start with no tail', progress: { phase: 'start', thinking: undefined, reasoningTail: undefined }, live: false },
+    ]
+    for (const phase of phases) {
+      for (const mode of ['titles', 'full'] as const) {
+        for (const width of [40, 60, 80, 100, 120]) {
+          const label = `${phase.name} ${mode} w=${width}`
+          const lines = renderLane(runningEntry(phase.progress), width, false, undefined, mode)
+          assertThinkingStyles(lines, label, phase.live)
+          expectRowsFit(lines, width, label)
+          const blockHeight = mode === 'full' ? WORKER_THINKING_EXPANDED_ROWS : 1
+          const block = rowTexts(lines).slice(-blockHeight)
+          expect(block, label).toHaveLength(blockHeight)
+          if (mode === 'full') {
+            expect(block[0], label).toBe(`${BODY_GUTTER}${SPINNER} Thinking…`)
+            continue
+          }
+          expect(block[0], label).toContain('Thinking…')
+          const snippet = thoughtSpan(lines)
+          if (phase.progress.reasoningTail === undefined || phase.progress.reasoningTail.trim().length === 0) {
+            expect(snippet, label).toBeUndefined()
+            continue
+          }
+          // The thought rides the same row: dim italic, and a thought longer than the room
+          // beside the label is cut with the single-character ellipsis inside that same
+          // muted span (never by flattening the row to one unstyled span).
+          const thought = (phase.progress.reasoningTail ?? '').trim()
+          const room = width - cellWidth(BODY_GUTTER) - cellWidth(`${SPINNER} Thinking…`) - 1
+          const expectClipped = cellWidth(thought) > room
+          expect(snippet, label).toBeDefined()
+          expect(snippet?.dim, label).toBe(true)
+          expect(snippet?.italic, label).toBe(true)
+          expect(snippet?.text.trim(), label).toContain(thought.slice(0, 12))
+          expect(snippet?.text.trimEnd().endsWith('…'), label).toBe(expectClipped)
+        }
+      }
+    }
+
+    // Width sweep: from 4 to 120 cells every thinking row fits and keeps its styles (below
+    // the label's own width the row is clipped to the rail plus `…`, never left white).
+    for (let width = 4; width <= 120; width += 1) {
+      for (const mode of ['titles', 'full'] as const) {
+        const lines = renderLane(runningEntry({ thinking: true, reasoningTail: longThought }), width, false, undefined, mode)
+        expectRowsFit(lines, width, `sweep w=${width} ${mode}`)
+        const blockHeight = mode === 'full' ? WORKER_THINKING_EXPANDED_ROWS : 1
+        for (const line of lines.slice(-blockHeight)) {
+          for (const span of line.spans) {
+            expect(span.color !== undefined || span.dim === true, `sweep w=${width} ${mode}: ${JSON.stringify(span)}`).toBe(true)
+          }
+        }
+      }
+    }
+  })
 })
 
 // ---- /btw cards ---------------------------------------------------------------------------------------------------- //

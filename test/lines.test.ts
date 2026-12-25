@@ -495,10 +495,17 @@ describe('log grammar', () => {
     expect(both.some(row => row.startsWith(' ├─ ') && row.includes('partial answer'))).toBe(true)
     // Hidden while the active turn is folded, like the rest of the live tail.
     expect(streamingLines(running, 80, { turns: new Map([[1, false]]) }, 0)).toEqual([])
-    // Every row stays inside the viewport from 4 to 120 cells wide.
+    // Every row stays inside the viewport from 4 to 120 cells wide, and no streaming
+    // thinking span ever drops its accent/dim style: an over-wide row is truncated span by
+    // span (the ellipsis keeps the style of the span it cuts) instead of flattening to one
+    // unstyled white span.
     for (let width = 4; width <= 120; width += 1) {
       for (const line of streamingLines(running, width, {}, 0)) {
         expect(cellWidth(line.spans.map(span => span.text).join(''))).toBeLessThanOrEqual(width)
+        for (const span of line.spans) {
+          if (span.text.trim().length === 0) continue
+          expect(span.color !== undefined || span.dim === true, `w=${width}: ${JSON.stringify(span)}`).toBe(true)
+        }
       }
     }
   })

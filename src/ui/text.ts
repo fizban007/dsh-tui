@@ -453,11 +453,56 @@ export function decorOf(spans: readonly Span[]): number {
   return cellWidth(spans.map(span => span.text).join(''))
 }
 
-/** Fit a rendered row to the terminal width, so it can never wrap into a second line. */
+/**
+ * Fit a rendered row to the terminal width, so it can never wrap into a second line.
+ *
+ * A row that has to give way is truncated in place, span by span, and the single `…` that
+ * stands for the cut tail keeps the style of the span the cut landed in. Rebuilding the row
+ * as one plain span dropped every `color`, `dim` and `italic`, so an over-wide row painted in
+ * the terminal's default (white) style — a running worker's thinking row flipped between
+ * purple label plus grey snippet and unstyled white as its newest thought line grew and
+ * shrank. A row that already fits is returned untouched.
+ */
 export function clampRow(spans: Span[], width: number): Span[] {
+  if (spans.length === 0) return spans
   const text = plain(spans)
   if (cellWidth(text) <= width) return spans
-  return [{ text: fitText(text, Math.max(4, width)) }]
+  // Four cells is the floor the row is clamped to: below it even the ellipsis would not fit.
+  const limit = Math.max(4, width)
+  const budget = limit - 1
+  const kept: Span[] = []
+  let used = 0
+  let cutSpan: Span | undefined
+  for (const span of spans) {
+    const clean = sanitizeTerminalText(span.text).replace(/\n/g, ' ')
+    if (clean.length === 0) continue
+    let piece = ''
+    let cut = false
+    // Printable ASCII is one cell per character: sliced directly, as `fitText` does.
+    if (PRINTABLE_ASCII.test(clean)) {
+      const room = budget - used
+      if (clean.length <= room) {
+        piece = clean
+        used += clean.length
+      } else {
+        piece = room > 0 ? clean.slice(0, room) : ''
+        used = budget
+        cut = true
+      }
+    } else {
+      for (const { segment } of graphemeSegmenter.segment(clean)) {
+        const w = graphemeWidth(segment)
+        if (w > 0 && used + w > budget) { cut = true; break }
+        piece += segment
+        used += w
+      }
+    }
+    if (piece.length > 0) kept.push({ ...span, text: piece })
+    if (cut) { cutSpan = span; break }
+  }
+  const style = cutSpan ?? kept[kept.length - 1] ?? spans[spans.length - 1]
+  const tail: Span = style === undefined ? { text: '…' } : { ...style, text: '…' }
+  return mergeSpans([...kept, tail])
 }
 
 /**
