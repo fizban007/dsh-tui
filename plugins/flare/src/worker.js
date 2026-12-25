@@ -34,6 +34,29 @@ const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
 const MAX_INLINE_DIFF_BYTES = 12 * 1024;
 
+/** Code points kept of a running worker's trailing reasoning preview. */
+export const WORKER_REASONING_TAIL_CHARS = 512;
+/**
+ * Minimum spacing between `reasoningTail` snapshots while a worker's reasoning streams.
+ * A snapshot replaces the previous one (a trailing window, not a delta), so one event
+ * every 100 ms keeps a live preview without one notification per token.
+ */
+export const WORKER_REASONING_FLUSH_INTERVAL_MS = 100;
+
+/**
+ * The last `maxChars` Unicode code points of `text` — the trailing window the expanded
+ * thinking preview renders. Counted in code points (not UTF-16 units), so an astral
+ * character (a surrogate pair) is never split in half.
+ */
+export function tailChars(text, maxChars = WORKER_REASONING_TAIL_CHARS) {
+  if (typeof text !== 'string' || text.length === 0) return '';
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : 0;
+  if (limit === 0) return '';
+  const points = Array.from(text);
+  if (points.length <= limit) return text;
+  return points.slice(points.length - limit).join('');
+}
+
 class WorkerLoopDetected extends Error {
   constructor(detection) {
     super(detection.reason);
@@ -717,12 +740,75 @@ export async function runWorker({
     reasoningBuffer = '';
     rawEmitProgress({ phase: 'reasoning', round: currentRound, text });
   };
+  // The host's expanded thinking preview renders a 512-code-point trailing window of what
+  // the worker is reasoning about right now. It is a separate channel from the coalesced
+  // `reasoning` deltas above (which feed the activity line's title): thinking starts with
+  // the first reasoning delta, refreshes at most once every
+  // WORKER_REASONING_FLUSH_INTERVAL_MS while reasoning streams, and is cleared the moment
+  // a tool call starts, a tool result lands, or the worker finishes/cancels. Every event
+  // reads `{ phase: 'thinking', round, thinking, reasoningTail }`; a snapshot replaces the
+  // previous tail (it is never appended to), and the clear carries
+  // `thinking: false, reasoningTail: ''`.
+  let thinking = false;
+  let reasoningTailSource = '';
+  let thinkingLastEmitAt = 0;
+  /** True when a reasoning delta arrived after the last snapshot: the phase end flushes it. */
+  let thinkingDirty = false;
+  let thinkingTimer;
+  const clearThinkingTimer = () => {
+    if (thinkingTimer !== undefined) {
+      clearTimeout(thinkingTimer);
+      thinkingTimer = undefined;
+    }
+  };
+  const emitThinkingTail = () => {
+    thinkingLastEmitAt = Date.now();
+    thinkingDirty = false;
+    rawEmitProgress({
+      phase: 'thinking',
+      round: currentRound,
+      thinking: true,
+      reasoningTail: tailChars(reasoningTailSource, WORKER_REASONING_TAIL_CHARS),
+    });
+  };
+  const scheduleThinkingTail = () => {
+    const now = Date.now();
+    const elapsed = now - thinkingLastEmitAt;
+    if (!thinking || elapsed >= WORKER_REASONING_FLUSH_INTERVAL_MS) {
+      thinking = true;
+      clearThinkingTimer();
+      emitThinkingTail();
+      return;
+    }
+    if (thinkingTimer !== undefined) return;
+    thinkingTimer = setTimeout(() => {
+      thinkingTimer = undefined;
+      if (!thinking) return;
+      emitThinkingTail();
+    }, WORKER_REASONING_FLUSH_INTERVAL_MS - elapsed);
+  };
+  const emitThinkingClear = () => {
+    clearThinkingTimer();
+    if (!thinking) return;
+    // Flush the final window before clearing: the throttled snapshot can trail the last
+    // reasoning delta, and the phase end is the one moment the whole window is known.
+    if (thinkingDirty) emitThinkingTail();
+    thinking = false;
+    thinkingDirty = false;
+    reasoningTailSource = '';
+    thinkingLastEmitAt = 0;
+    rawEmitProgress({ phase: 'thinking', round: currentRound, thinking: false, reasoningTail: '' });
+  };
   const emitProgress = (event) => {
     if (event?.phase !== 'reasoning') flushReasoning();
+    if (event?.phase !== 'thinking') emitThinkingClear();
     rawEmitProgress(event);
   };
   const emitReasoning = (text) => {
     if (typeof text !== 'string' || text.length === 0) return;
+    reasoningTailSource += text;
+    thinkingDirty = true;
+    scheduleThinkingTail();
     reasoningBuffer += text;
     if (reasoningBuffer.length >= REASONING_FLUSH_CHARS) {
       flushReasoning();
@@ -1013,6 +1099,9 @@ export async function runWorker({
         } finally {
           flushLiveOutput();
         }
+        // The tool result is in: whatever thinking was on screen describes the step that
+        // just ended, so the preview clears before the result is recorded.
+        emitThinkingClear();
         let outcomeIsError = outcome.isError === true;
         if (!outcomeIsError) {
           roundHadFreshProgress = true;
@@ -1261,6 +1350,10 @@ export async function runWorker({
     }
     return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
   } finally {
+    // Every exit — success, failure, cancellation, an unexpected throw — clears the live
+    // thinking preview and its throttle timer: nothing may keep a thinking row (or a
+    // pending timer) alive after the worker is gone.
+    emitThinkingClear();
     flushReasoning();
     // Report before the cleanup: the run's outcome is known now, and the returned string
     // (and every exit above) is untouched by it.

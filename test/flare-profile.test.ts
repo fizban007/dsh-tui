@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { btwLines, workerActivityRows, workerLaneLines } from '../src/profiles/flare/render.js'
 import {
-  FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, emptyFlareState, flareState, flareWorkerRecordFor,
-  parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
+  MAX_WORKER_THINKING_TAIL_LINES, btwLines, workerActivityRows, workerLaneLines,
+} from '../src/profiles/flare/render.js'
+import {
+  FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, applyWorkerProgress, emptyFlareState, flareState,
+  flareWorkerRecordFor, parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
 } from '../src/profiles/flare/state.js'
+import type { WorkerProgress } from '../src/core/session.js'
 import type { ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item } from '../src/ui/controller.js'
 import {
-  CONTROL_WARNING_TEXT, PREVIEW_MAX_ROWS, normalizeApprovalPreview, pickerLines, previewFullRowCount,
-  type Picker,
+  CONTROL_WARNING_TEXT, FOOTER_SPINNER, PREVIEW_MAX_ROWS, normalizeApprovalPreview, pickerLines,
+  previewFullRowCount, type Picker,
 } from '../src/ui/chrome.js'
 import type { Span } from '../src/ui/text.js'
 import {
@@ -80,15 +83,26 @@ function workerEntry(
   }
 }
 
-function logCtx(width: number, expanded = false, profileState?: unknown): LogContext {
+function logCtx(
+  width: number,
+  expanded = false,
+  profileState?: unknown,
+  thinking: LogContext['thinking'] = 'titles',
+): LogContext {
   return {
-    width, thinking: 'titles', expanded, palette: PALETTE, profile: flareProfile,
+    width, thinking, expanded, palette: PALETTE, profile: flareProfile,
     ...(profileState === undefined ? {} : { profileState }),
   }
 }
 
-function renderLane(entry: ToolEntry, width: number, expanded = false, profileState?: unknown): RenderedLine[] {
-  return workerLaneLines(entry, logCtx(width, expanded, profileState), {})
+function renderLane(
+  entry: ToolEntry,
+  width: number,
+  expanded = false,
+  profileState?: unknown,
+  thinking: LogContext['thinking'] = 'titles',
+): RenderedLine[] {
+  return workerLaneLines(entry, logCtx(width, expanded, profileState, thinking), {})
 }
 
 // ---- record parsing ------------------------------------------------------------------------------------------------ //
@@ -526,6 +540,208 @@ describe('worker lanes from persisted records', () => {
     expect(rowTexts(plainLane)[0]).not.toContain('Trace')
     const expandedPlain = renderLane(workerEntry(), 100, true)
     expect(rowTexts(expandedPlain).some(row => row.includes('Trace'))).toBe(false)
+  })
+})
+
+// ---- worker lane thinking preview ---------------------------------------------------------------------------------- //
+
+describe('worker lane thinking preview', () => {
+  /** The lane body gutter every thinking row sits behind. */
+  const BODY_GUTTER = ' │    '
+  /** The dim rail the expanded reasoning tail hangs off. */
+  const TAIL_RAIL = '  │ '
+  /** The head of the lane spinner: the thinking rows carry a deterministic frame. */
+  const SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+
+  /** A running lane carrying a live thinking snapshot. */
+  const runningEntry = (overrides: Partial<WorkerProgress> = {}): ToolEntry => ({
+    call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"find the parsers"}', startedAt: 0 },
+    progress: {
+      kind: 'scout', phase: 'thinking', round: 2, steps: [],
+      thinking: true, reasoningTail: 'weighing the parser layout',
+      ...overrides,
+    },
+  })
+
+  /**
+   * Feed `dsh-tui/worker-progress` events through the profile's real folding path and
+   * return the live progress entry the lane would render.
+   */
+  function foldedProgress(events: Array<Record<string, unknown>>): WorkerProgress {
+    let state: any = { items: [], workerProgress: {} }
+    const host = {
+      get state() { return state },
+      set(patch: any) { state = { ...state, ...patch } },
+      addNotice() { /* no batch notices in these events */ },
+      append() {},
+      nextItemId: () => 1,
+      request: async () => ({}),
+    }
+    for (const event of events) applyWorkerProgress(host as never, event)
+    return state.workerProgress.w1 as WorkerProgress
+  }
+
+  it('renders one muted spinner row for collapsed thinking and none when thinking is off', () => {
+    const entry = runningEntry()
+    const collapsed = renderLane(entry, 100, false, undefined, 'titles')
+    const thinkingRows = collapsed.filter(line => plain(line.spans).includes('Thinking…'))
+    expect(thinkingRows).toHaveLength(1)
+    const row = thinkingRows[0]!
+    // Inside the lane gutter, accent + italic, one screen row.
+    expect(plain(row.spans)).toBe(`${BODY_GUTTER}${SPINNER} Thinking…`)
+    expect(row.spans.find(span => span.text.includes('Thinking…'))?.color).toBe('accent')
+    expect(row.spans.find(span => span.text.includes('Thinking…'))?.italic).toBe(true)
+    expect(row.decor).toBe(cellWidth(BODY_GUTTER))
+    // Collapsed thinking never spends a row on the reasoning tail itself.
+    expect(rowTexts(collapsed).join('\n')).not.toContain('weighing the parser layout')
+    expectRowsFit(collapsed, 100)
+
+    // `/thinking off` keeps the lane free of thinking rows entirely.
+    const off = renderLane(entry, 100, false, undefined, 'off')
+    expect(rowTexts(off).some(text => text.includes('Thinking…'))).toBe(false)
+    // A worker that is not in its thinking phase contributes no thinking row either.
+    const idle = renderLane(runningEntry({ phase: 'tool', thinking: undefined, reasoningTail: undefined }), 100)
+    expect(rowTexts(idle).some(text => text.includes('Thinking…'))).toBe(false)
+  })
+
+  it('renders the header plus the three newest wrapped tail lines behind the dim rail when expanded', () => {
+    // Eight distinct phrases at a narrow width wrap into far more than three rows.
+    const tail = Array.from({ length: 8 }, (_value, index) => `step ${index + 1} parity check`).join(' ')
+    const expanded = renderLane(runningEntry({ reasoningTail: tail }), 40, false, undefined, 'full')
+    const rows = rowTexts(expanded)
+    const header = rows.findIndex(text => text.includes('Thinking…'))
+    expect(header).toBeGreaterThanOrEqual(0)
+    expect(rows[header]).toBe(`${BODY_GUTTER}${SPINNER} Thinking…`)
+    // Every row after the header is one of the tail rails, capped at the constant.
+    const railRows = rows.slice(header + 1)
+    expect(railRows.length).toBe(MAX_WORKER_THINKING_TAIL_LINES)
+    for (const text of railRows) expect(text.startsWith(`${BODY_GUTTER}${TAIL_RAIL}`)).toBe(true)
+    // The newest reasoning shows (its final phrase wraps across the last rail rows); the
+    // oldest wrapped rows fell off the window.
+    const railPrefix = `${BODY_GUTTER}${TAIL_RAIL}`
+    const tailText = railRows.map(text => text.slice(railPrefix.length)).join('')
+    expect(tailText).toContain('step 8')
+    // The window ends on the tail's last characters: nothing newer was dropped.
+    expect(tailText.endsWith('parity check')).toBe(true)
+    expect(rows.join('\n')).not.toContain('step 1')
+    // The rail is dim decoration and the reasoning text behind it is muted italic.
+    const tailLine = expanded[header + 1]!
+    expect(tailLine.spans.find(span => span.text === TAIL_RAIL)?.dim).toBe(true)
+    const bodySpan = tailLine.spans.find(span => span.text.includes('step'))
+    expect(bodySpan?.dim).toBe(true)
+    expect(bodySpan?.italic).toBe(true)
+    expect(tailLine.decor).toBe(cellWidth(BODY_GUTTER) + cellWidth(TAIL_RAIL))
+    expectRowsFit(expanded, 40)
+
+    // An empty tail still shows the header, and nothing more.
+    const bare = renderLane(runningEntry({ reasoningTail: '   ' }), 40, false, undefined, 'full')
+    expect(rowTexts(bare).filter(text => text.includes('Thinking…'))).toHaveLength(1)
+    expect(rowTexts(bare).filter(text => text.includes(TAIL_RAIL))).toHaveLength(0)
+  })
+
+  it('emits thinking rows outside the tool-row clamp, even with the roll folded away', () => {
+    const roll = Array.from({ length: 16 }, (_value, index) => ({
+      kind: 'step' as const, text: `read src/f${index}.ts:1-20`,
+    }))
+    const entry = runningEntry({ roll })
+
+    // Collapsed lane: the roll window shows three tool rows and the thinking row follows,
+    // outside the window's clamp.
+    const collapsed = rowTexts(renderLane(entry, 100, false))
+    const collapsedHeader = collapsed.findIndex(text => text.includes('Thinking…'))
+    expect(collapsedHeader).toBe(collapsed.length - 1)
+    expect(collapsed.slice(0, collapsedHeader).filter(text => text.includes('read('))).toHaveLength(3)
+
+    // Expanded roll window (ten rows) still leaves the thinking row last.
+    const wide = rowTexts(renderLane(entry, 100, true))
+    expect(wide.filter(text => text.includes('read('))).toHaveLength(10)
+    expect(wide[wide.length - 1]).toContain('Thinking…')
+
+    // Folding the roll away hides the tool rows and keeps the live thinking preview.
+    const folded = rowTexts(workerLaneLines(entry, logCtx(100, false), { tools: new Map([['w1', false]]) }))
+    expect(folded.some(text => text.includes('read('))).toBe(false)
+    expect(folded[folded.length - 1]).toContain('Thinking…')
+  })
+
+  it('clears thinking on a tool call and never renders it on a finished lane', () => {
+    const base = { callId: 'w1', kind: 'scout', round: 1 }
+    const thinking = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'checking the retry helper' },
+    ])
+    expect(thinking.thinking).toBe(true)
+    expect(thinking.reasoningTail).toBe('checking the retry helper')
+    expect(rowTexts(renderLane({ ...runningEntry(), progress: thinking }, 100))
+      .some(text => text.includes('Thinking…'))).toBe(true)
+
+    // A tool call ends the phase: the profile's folding clears both fields.
+    const tooled = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'checking the retry helper' },
+      { ...base, phase: 'tool', tool: 'read', summary: 'src/retry.ts:1-40' },
+    ])
+    expect(tooled.thinking).toBeUndefined()
+    expect(tooled.reasoningTail).toBeUndefined()
+    const toolLane = renderLane({ ...runningEntry(), progress: tooled }, 100)
+    expect(rowTexts(toolLane).some(text => text.includes('Thinking…'))).toBe(false)
+
+    // An explicit clear event (worker finish/cancel) clears them too.
+    const cleared = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'checking the retry helper' },
+      { ...base, phase: 'thinking', thinking: false, reasoningTail: '' },
+    ])
+    expect(cleared.thinking).toBeUndefined()
+    expect(cleared.reasoningTail).toBeUndefined()
+
+    // Snapshots replace each other rather than appending, and an oversized tail is capped
+    // to 512 code points (surrogate pairs intact).
+    const replaced = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'first window' },
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: 'second window' },
+    ])
+    expect(replaced.reasoningTail).toBe('second window')
+    const capped = foldedProgress([
+      { ...base, phase: 'thinking', thinking: true, reasoningTail: '😀'.repeat(600) },
+    ])
+    expect([...capped.reasoningTail ?? ''].length).toBe(512)
+    expect(capped.reasoningTail).toBe('😀'.repeat(512))
+
+    // A finished lane never shows thinking, even if a stale snapshot is still on the entry.
+    const staleEntry: ToolEntry = {
+      call: { id: 1, kind: 'tool-call', callId: 'w1', name: 'scout', args: '{"question":"find the parsers"}', startedAt: 0 },
+      result: { id: 2, kind: 'tool-result', callId: 'w1', name: 'scout', status: 'ok', output: SCOUT_OUTPUT, durationMs: 1200 },
+      progress: thinking,
+    }
+    for (const expanded of [false, true]) {
+      const finished = renderLane(staleEntry, 100, expanded, undefined, 'full')
+      expect(rowTexts(finished).some(text => text.includes('Thinking…'))).toBe(false)
+      expect(rowTexts(finished).some(text => text.includes('checking the retry helper'))).toBe(false)
+      expectRowsFit(finished, 100)
+    }
+  })
+
+  it('keeps every thinking row one sanitized screen row at narrow and wide widths', () => {
+    // Multi-line, emoji (astral + ZWJ + flag), ANSI/OSC sequences and control bytes.
+    const pathological = [
+      'plain prose that wraps across many rows ',
+      'emoji 😀😀 with ZWJ 👩‍👩‍👦 and flag 🇺🇸 ',
+      'ansi \u001b[31mred\u001b[0m and osc \u001b]8;;http://x\u0007link\u001b]8;;\u0007 ',
+      'embedded\nnewlines\rand\ttabs ',
+    ].join('').repeat(4)
+    for (const width of [20, 32, 40, 63, 80, 120]) {
+      for (const thinking of ['titles', 'full'] as const) {
+        const lines = renderLane(runningEntry({ reasoningTail: pathological }), width, false, undefined, thinking)
+        expectRowsFit(lines, width, `thinking w=${width} mode=${thinking}`)
+        const text = rowTexts(lines).join('\n')
+        expect(text).toContain('Thinking…')
+        // No raw escape, BEL, CR or tab byte reaches a row.
+        expect(text).not.toContain('\u001b')
+        expect(text).not.toContain('\u0007')
+        expect(text).not.toContain('\r')
+        expect(text).not.toContain('\t')
+        // The header row itself stays inside the width at every size.
+        const headerRow = rowTexts(lines).find(row => row.includes('Thinking…'))
+        expect(cellWidth(headerRow ?? '')).toBeLessThanOrEqual(width)
+      }
+    }
   })
 })
 

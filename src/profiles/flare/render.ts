@@ -5,10 +5,11 @@
  * Moved out of `src/ui/lines.ts`; the shared drawing primitives (spans, wrapping,
  * gutters, headers, diffs) stay in `src/ui/lines.ts` and are composed here.
  */
+import { FOOTER_SPINNER } from '../../ui/chrome.js'
 import { diffViewLines, headerSpans, statusText, unifiedDiffLines } from '../../ui/lines.js'
 import { markdownLines } from '../../ui/markdown.js'
 import {
-  cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, wrapParagraphs,
+  cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, sanitizeRow, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
 import { BRANCH, INDENT } from '../../ui/theme.js'
@@ -182,6 +183,12 @@ export function statusTextFor(result: ToolResultItem, flare: FlareWorkerResult |
 const LANE_ROLL_ROWS = 3
 /** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
 const LANE_ROLL_ROWS_EXPANDED = 10
+/**
+ * Reasoning rows shown under an expanded running lane's `Thinking…` header: the newest
+ * wrapped lines of the worker's trailing reasoning window, so the preview stays a short
+ * tail instead of pushing the transcript around as the model thinks.
+ */
+export const MAX_WORKER_THINKING_TAIL_LINES = 3
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
 const ROUND_STEP = /^round \d+$/
 /** The flare worker catalog's tool names: a step starting with one is a tool call. */
@@ -259,6 +266,13 @@ function workerActivitySpans(entry: WorkerActivity, width: number): Span[] {
 const LANE_GUTTER = ' │'
 /** The lane's body gutter (` │    `): decoration, not text. */
 const BODY_GUTTER = ' │    '
+/**
+ * The lane's Thinking row: a fixed spinner frame (the lane renderer has no clock, and a
+ * deterministic frame keeps a repaint from flickering) and the rail a wrapped reasoning
+ * line hangs behind — indented to where a tool call's text starts.
+ */
+const THINKING_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
+const THINKING_RAIL = '  │ '
 
 /**
  * The status label of a finished lane. A persisted record knows how the run really
@@ -406,6 +420,46 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const push = (spans: Span[], decor = 0): void => {
     out.push({ spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) })
   }
+  /**
+   * A row that already went through `sanitizeRow` (the paint gate): the model's own
+   * reasoning text can carry control sequences or a cluster too wide for the row, and a
+   * row that skipped the gate could paint across two screen rows.
+   */
+  const pushSafe = (spans: Span[], decor = 0): void => {
+    const line: RenderedLine = { spans: mergeSpans(spans), click: target, ...(decor > 0 ? { decor } : {}) }
+    out.push(sanitizeRow(line, width))
+  }
+  /**
+   * The live thinking preview of a running worker, emitted after the rolling tool-row
+   * window so the window's clamp can never elide it. Collapsed thinking is one muted
+   * spinner row inside the lane gutter; expanded thinking (ctrl+o or `/thinking full`)
+   * adds the newest wrapped lines of the worker's trailing 512-code-point reasoning tail
+   * behind a dim rail. A worker that is not thinking right now — the phase ends on a tool
+   * call, a tool result, a finish or a cancel — contributes no rows at all.
+   */
+  const pushThinking = (): void => {
+    if (ctx.thinking === 'off') return
+    if (progress === undefined || progress.thinking !== true) return
+    pushSafe(clampRow([
+      { text: BODY_GUTTER, color: 'rule' },
+      { text: `${THINKING_SPINNER} Thinking…`, color: 'accent', italic: true },
+    ], width), cellWidth(BODY_GUTTER))
+    if (ctx.thinking !== 'full') return
+    const tail = (progress.reasoningTail ?? '').trim()
+    if (tail.length === 0) return
+    const railWidth = cellWidth(BODY_GUTTER) + cellWidth(THINKING_RAIL)
+    // Wrap inside the rail with four cells of slack, then clamp: at a very narrow width
+    // the wrap minimum (`12`) can exceed the room left, and the clamp is what keeps the
+    // row one screen row wide.
+    const wrapped = wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - railWidth) - 4))
+    for (const line of wrapped.slice(-MAX_WORKER_THINKING_TAIL_LINES)) {
+      pushSafe(clampRow([
+        { text: BODY_GUTTER, color: 'rule' },
+        { text: THINKING_RAIL, color: 'rule', dim: true },
+        ...line.spans.map(span => ({ ...span, dim: true, italic: true })),
+      ], width), railWidth)
+    }
+  }
   // The header names the round and the newest activity, never a `round N` counter.
   const newestActivity = running ? workerActivityRows(progress).at(-1)?.text : undefined
   const meta: Span[] = running
@@ -424,7 +478,11 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   if (running) {
     // Clicking a running lane folds the rolling view away entirely (override === false);
     // otherwise it rolls by default and shows more rows once expanded.
-    if (override === false) return out
+    if (override === false) {
+      // Folding the roll window away never hides live thinking: it is not a tool row.
+      pushThinking()
+      return out
+    }
     // Fixed-height window of one row per tool call: the window always occupies its full
     // row count, padded with empty gutter rows, so a running lane keeps the same height
     // as calls arrive (the viewport never jumps).
@@ -436,6 +494,8 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
       const decor = cellWidth(INDENT) + (row.tool !== undefined ? cellWidth(BRANCH) : 2)
       push(workerActivitySpans(row, width), decor)
     }
+    // The live thinking preview follows the roll window, outside its row clamp.
+    pushThinking()
     return out
   }
   if (open) {

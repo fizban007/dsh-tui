@@ -19,6 +19,21 @@ const WORKER_ROLL_LIMIT = 24
  * head, so the tail can be dropped.
  */
 const WORKER_REASONING_LIMIT = 400
+/**
+ * Code points kept of a running worker's trailing reasoning preview. The tail is a
+ * window that replaces the previous one on every snapshot (never appended to), so the
+ * expanded thinking preview always shows the newest reasoning and never splits a
+ * surrogate pair.
+ */
+const WORKER_REASONING_TAIL_LIMIT = 512
+
+/** The last `maxChars` code points of `text` — never a lone surrogate. */
+function tailCodePoints(text: string, maxChars: number): string {
+  if (text.length === 0) return ''
+  const points = Array.from(text)
+  if (points.length <= maxChars) return text
+  return points.slice(points.length - maxChars).join('')
+}
 
 /** Split a raw shell output chunk into trimmed, clipped, non-empty lines. */
 function outputLinesFrom(text: string): string[] {
@@ -106,6 +121,17 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   // shows its title/first line. Answer text is not relayed by the worker at all.
   const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
   const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
+  // The thinking phase is explicit: the worker opens it with the first reasoning delta,
+  // refreshes a trailing window while that reasoning streams (each snapshot replaces the
+  // previous one), and clears it the moment a tool call starts, a tool result lands, or
+  // the run finishes or is cancelled. Any phase other than `thinking` therefore also ends
+  // the phase here, so a worker that died mid-thought can never leave a live preview.
+  const thinkingEvent = phase === 'thinking'
+  const thinkingActive = thinkingEvent && p.thinking === true
+  const tailSource = thinkingEvent && typeof p.reasoningTail === 'string' ? p.reasoningTail : ''
+  const reasoningTail = thinkingActive && tailSource.length > 0
+    ? tailCodePoints(tailSource, WORKER_REASONING_TAIL_LIMIT)
+    : ''
   const freshOutput = phase === 'output' ? outputLinesFrom(typeof p.text === 'string' ? p.text : '') : []
   const outputLines = (previous: string[]): string[] => {
     if (phase === 'tool' || phase === 'round') return []
@@ -154,6 +180,10 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     ...(output.length > 0 ? { output } : {}),
     ...(roll.length > 0 ? { roll } : {}),
     ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
+    // Both fields are rebuilt from scratch on every event, so a phase that is not a live
+    // `thinking` snapshot clears them without an extra branch.
+    ...(thinkingActive ? { thinking: true } : {}),
+    ...(reasoningTail.length === 0 ? {} : { reasoningTail }),
   }
   host.set({ workerProgress: { ...(host.state.workerProgress ?? {}), [callId]: next } })
 }

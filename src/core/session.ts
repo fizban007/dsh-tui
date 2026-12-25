@@ -134,6 +134,18 @@ export interface WorkerProgress {
    * ever describes the step the worker is on right now.
    */
   reasoning?: string
+  /**
+   * Whether the worker is reasoning right now. A worker starts and ends its thinking
+   * phase explicitly (first reasoning delta, then a tool call, a tool result, a worker
+   * exit or a cancellation), so a lane renders a live preview only while this is true.
+   */
+  thinking?: boolean
+  /**
+   * The trailing window of the worker's reasoning (bounded to a fixed number of code
+   * points, replaced on each snapshot rather than appended) for an expanded thinking
+   * preview. Absent or empty whenever {@link thinking} is not true.
+   */
+  reasoningTail?: string
 }
 
 export interface TrunkDraft {
