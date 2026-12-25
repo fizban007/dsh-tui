@@ -28,7 +28,7 @@ export const MODIFY_BATCH_DEADLINE_MS = 30_000;
  * and permission bits, plus the entry kind of every ancestor of a changed path (re-audit
  * H07). Captured before the batch's first sibling lands and reused by every later flush of
  * the same key.
- * @typedef {{ bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined>, ancestors: Map<string, string> }} BaseSnapshot
+ * @typedef {{ bytes: Map<string, Buffer|undefined>, modes: Map<string, number|undefined>, ancestors: Map<string, string>, kinds?: Map<string, string> }} BaseSnapshot
  */
 
 /**
@@ -177,6 +177,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     /** This batch's own apply/merge, with its worktrees released once it is over. */
     const settleThisBatch = async () => {
       const { workspaces, context } = batch;
+      /** Whether the settlement could not preserve a conflict's content: the workspace stays. */
+      let keepWorkspaces = false;
       try {
         const applied = await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot, landed);
         // Record what this settlement landed before the next settlement for the key
@@ -184,13 +186,19 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
         // late sibling merges against it (re-audit H08).
         const fallbackOwner = batch.owners.size === 1 ? [...batch.owners.values()][0] : undefined;
         recordLanded(landed, applied, lastJoiner ?? fallbackOwner);
+        // A settlement that could not preserve some conflict's content has its overlay
+        // upper layer as the only remaining copy of it: keep the workspace for recovery
+        // instead of disposing it (Round-4 T16/T20).
+        keepWorkspaces = applied?.unpreserved === true;
         return applied;
       } finally {
         // The batch owns every worktree handed to it (a worker that returned early
         // must not dispose its upper layer before the merge reads it): release them
         // once the apply/merge is over, whatever its outcome.
-        await Promise.all(workspaces.map(workspace =>
-          typeof workspace?.dispose === 'function' ? workspace.dispose().catch(() => {}) : undefined));
+        if (!keepWorkspaces) {
+          await Promise.all(workspaces.map(workspace =>
+            typeof workspace?.dispose === 'function' ? workspace.dispose().catch(() => {}) : undefined));
+        }
       }
     };
     // Settlements for one key run one after another, never side by side. A late sibling

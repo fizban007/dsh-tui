@@ -20,8 +20,11 @@ import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js
  * (`rm f`) must still be writable, with a recreated directory hiding the deleted lower tree
  * again; a file the editor saved under a re-created directory after the removal must survive
  * the apply; a recreation that fails after `mkdir -p` must leave no empty parent directory
- * behind (R18); and the merged read view must keep an opaque ancestor opaque at every depth
- * beneath it.
+ * behind (R18); the merged read view must keep an opaque ancestor opaque at every depth
+ * beneath it; and an overlay shell command's base, deletion scopes and ancestor kinds must
+ * come from a snapshot of the repository taken BEFORE the command runs, so an editor save
+ * made while the command ran — or between a `rm` and the worker's recreation — is a conflict
+ * rather than the base (Round-4 T09, T15).
  */
 
 /** A canonical repository directory, removed by the caller. */
@@ -386,6 +389,118 @@ test('apply keeps a repository file saved above a shell-created directory (R11)'
   }
 });
 
+/** Wait until `target` exists (a shell command's upper-layer output), with a bounded poll. */
+async function waitForPath(target, attempts = 400) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (await exists(target)) return true;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
+test('an editor save made while a shell command runs is a conflict, not the base (T09)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'g.txt': 'an unrelated repository file\n', x: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    // The command creates `f/child` and rewrites `x`, then lingers so an editor can save to
+    // the live repository while it runs. The pre-command snapshot is the only base the
+    // worker may be compared against afterwards (Round-4 T09).
+    const shelling = workspace.shell(
+      'mkdir f && echo A > f/child && echo worker > x && echo staged > ready && sleep 0.4',
+      '.', 30,
+    );
+    assert.equal(await waitForPath(path.join(workspace.upper, 'ready')), true, 'the command reached its pause');
+    const userBytes = 'saved by the user\n';
+    await fs.writeFile(path.join(repo, 'f'), userBytes);
+    await fs.writeFile(path.join(repo, 'x'), 'user\n');
+    const ran = await shelling;
+    assert.equal(ran.isError, false, ran.content);
+
+    // The base is the repository as the command found it, not the editor's later save.
+    assert.deepEqual([...workspace.ancestorSnapshots], [['f', 'absent']]);
+    assert.equal(workspace.baseSnapshots.get('x')?.bytes?.toString('utf8'), 'old\n');
+    assert.equal(workspace.baseSnapshots.get('f/child')?.kind, 'absent');
+
+    const applied = await workspace.applyToRepo();
+    // The editor's `f` survived and the shell's `f/child` is a structural conflict.
+    const stat = await fs.lstat(path.join(repo, 'f'));
+    assert.equal(stat.isFile(), true, 'f must still be a regular file');
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), userBytes);
+    const structural = applied.conflicts.find(conflict => conflict.rel === 'f/child');
+    assert.ok(structural !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(structural.kind, 'structural');
+    assert.deepEqual(structural.candidates, ['f~child.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f~child.conflict'), 'utf8'), 'A\n');
+    // The same-path edit conflicts against the pre-command base instead of overwriting the
+    // editor's save.
+    const textConflict = applied.conflicts.find(conflict => conflict.rel === 'x');
+    assert.ok(textConflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(textConflict.kind, 'text');
+    assert.match(await fs.readFile(path.join(repo, 'x'), 'utf8'), /<<<<<<< ours\nuser\n=======\nworker\n>>>>>>> theirs/s);
+    assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'an unrelated repository file\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a file added under a directory re-created by a shell command survives (T09)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'd/old.txt': 'old\n', 'g.txt': 'an unrelated repository file\n' });
+    const workspace = makeWorkspace(repo);
+    const shelling = workspace.shell(
+      'rm -rf d && mkdir d && touch d/fresh && echo staged > ready && sleep 0.4',
+      '.', 30,
+    );
+    assert.equal(await waitForPath(path.join(workspace.upper, 'ready')), true, 'the command reached its pause');
+    // The editor adds a file under `d` while the command is still running: it was not there
+    // when the deletion happened, so it is not part of the deletion scope.
+    await fs.writeFile(path.join(repo, 'd', 'new.txt'), 'added by the editor\n');
+    const ran = await shelling;
+    assert.equal(ran.isError, false, ran.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'new.txt'), 'utf8'), 'added by the editor\n');
+    assert.equal(await exists(path.join(repo, 'd', 'old.txt')), false, 'the deletion still applied');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'fresh'), 'utf8'), '');
+    const preserved = applied.conflicts.find(conflict => conflict.rel === 'd/new.txt');
+    assert.ok(preserved !== undefined, JSON.stringify(applied.conflicts));
+    assert.match(preserved.reason, /was added after this worker removed d; kept it/);
+    assert.equal(await fs.readFile(path.join(repo, 'g.txt'), 'utf8'), 'an unrelated repository file\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('recreating a file a shell command removed keeps the pre-removal base (T15)', async () => {
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { f: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    // `rm f` records the pre-command snapshot of `f` (Round-4 T15).
+    const ran = await workspace.shell('rm f', '.', 30);
+    assert.equal(ran.isError, false, ran.content);
+    assert.equal(workspace.baseSnapshots.get('f')?.kind, 'file');
+    assert.equal(workspace.baseSnapshots.get('f')?.bytes?.toString('utf8'), 'old\n');
+
+    // The editor saves `f` before the worker recreates it: the worker's `A` was written over
+    // the `old` it saw at the removal, so the save is a conflict, not a silent overwrite.
+    await fs.writeFile(path.join(repo, 'f'), 'user\n');
+    const wrote = await workspace.write('f', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f')?.bytes?.toString('utf8'), 'old\n', 'the base is not re-sampled');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'text');
+    assert.match(await fs.readFile(path.join(repo, 'f'), 'utf8'), /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/s);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a file removed in the overlay can be written again (M07)', async () => {
   const repo = await makeRepo();
   try {
@@ -642,7 +757,9 @@ test('apply marks up a conflicting edit the editor made on the same line (R12)',
     const conflict = applied.conflicts.find(entry => entry.rel === 'notes.txt');
     assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
     assert.equal(conflict.kind, 'text');
-    assert.match(conflict.reason, /external edit — 1 merge conflict\(s\) with the repository's copy; conflict markers written/);
+    // The single apply runs the shared merge engine's three-way text merge (Round-4
+    // structural unification), so the conflict record carries the engine's wording.
+    assert.match(conflict.reason, /^1 merge conflict\(s\) — conflict markers written$/);
     const merged = await fs.readFile(path.join(repo, 'notes.txt'), 'utf8');
     assert.match(merged, /<<<<<<< ours\ntwo editor\n=======\ntwo worker\n>>>>>>> theirs/);
     assert.ok(applied.modified_paths.includes('notes.txt'));

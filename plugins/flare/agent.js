@@ -593,6 +593,7 @@ export function apply(ctx, config) {
             baseBytes: meta.baseSnapshot.bytes,
             baseModes: meta.baseSnapshot.modes,
             ...(meta.baseSnapshot.ancestors instanceof Map ? { baseAncestors: meta.baseSnapshot.ancestors } : {}),
+            ...(meta.baseSnapshot.kinds instanceof Map ? { baseKinds: meta.baseSnapshot.kinds } : {}),
           }),
       });
       // Conflicts are attributed to the sibling whose change could not be applied.

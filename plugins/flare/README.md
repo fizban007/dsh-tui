@@ -130,6 +130,19 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- **One apply engine for single and parallel modify:** `OverlayWorkspace.applyToRepo()`
+  runs the change set through the same `mergeModifyWorkspaces` core the parallel merge
+  uses (with the workspace as its single sibling) and walks the raw upper layer only for
+  what the change set leaves out — gitignored outputs, build caches, `.git/` internals
+  and always-ignored trees (Round-4 structural unification). The destination is
+  therefore revalidated the same way in both paths before anything is replaced or
+  removed: a live symlink is never written through and an unexpected one is kept with the
+  staged bytes preserved (`f.conflict`), symlink targets are compared with the recorded
+  base so identical links converge while divergent ones keep the first target and
+  preserve the other, an editor's deletion of a file the worker edited is reported as a
+  delete-vs-edit conflict instead of being resurrected, a binary file (a NUL anywhere in
+  base, live or worker) is never given text markers, and a content-only edit applies its
+  mode as a delta from the recorded base so a live `chmod` survives.
 - A path a worker removed with `shell` (`rm f`) stays writable: the deletion
   marker the overlay left in the upper layer — an overlayfs `0/0` whiteout or a
   `.wh.<name>` marker — is cleared before the write, and put back when the write
@@ -170,13 +183,19 @@ thread registers only `scout`, `audit`, and `modify`:
   of `modified_paths`, and its incoming bytes are preserved at a flattened
   root-level candidate (`<path with / as ~>.conflict`) that needs no directory
   under the kept entry (re-audit H07). Ancestor entry kinds are recorded on the
-  first write and, after every overlay shell command, for the whole upper layer
-  the command left behind — the repository is mounted read-only beneath the
-  overlay, so its entry kinds are still the pre-mutation state then
-  (`OverlayWorkspace.ancestorSnapshots`) — plus in the batch's pre-batch snapshot
-  (`captureBaseSnapshot`), and revalidated before every apply and merge, so a
-  directory a shell command created (`mkdir f && echo A > f/child`) keeps a
-  regular file the user later saved at `f` (Round-3 R11).
+  first write and, for the whole upper layer an overlay shell command left
+  behind, plus in the batch's pre-batch snapshot (`captureBaseSnapshot`), and
+  revalidated before every apply and merge, so a directory a shell command
+  created (`mkdir f && echo A > f/child`) keeps a regular file the user later
+  saved at `f` (Round-3 R11). Every shell record comes from a snapshot of the
+  repository taken BEFORE the command runs — never re-sampled after it exits
+  (Round-4 T09) — so an editor save made while the command was still running
+  (`mkdir f && echo A > f/child && sleep`, with a regular `f` saved in the repo
+  meanwhile) is a change to conflict with rather than the base the worker wrote
+  from; the same pre-deletion snapshot is kept when a whiteout or `.wh.` marker
+  records a removal, so a worker that removes `f` and later recreates it edited
+  from the file that stood there at the removal, not from an editor save made in
+  between (Round-4 T15).
   A sibling that reports after its batch flushed merges alone, so the paths the
   earlier settlement already landed take part in the same rule: a landed `f` and a
   late `f/child` (or the reverse) is a structural conflict with the directory form
@@ -220,7 +239,17 @@ thread registers only `scout`, `audit`, and `modify`:
   (`OverlayWorkspace.deletionScopes`): what stood there then and is unchanged since
   is deleted, while a file the editor added or changed under it afterwards is kept
   and reported as a structural conflict of the sibling whose removal it survived,
-  in the single apply and the merge alike (Round-3 R14).
+  in the single apply and the merge alike (Round-3 R14). The same scope governs a
+  directory replaced by a leaf (`rm -rf f && echo A > f`, `rm -rf f && ln -s t f`):
+  the subtree is captured when the overlay stages the leaf (`OverlayWorkspace.
+  replacedDirectoryState`), so the replacement lands only while the live subtree is
+  exactly what the worker removed — an entry the editor added or changed under it
+  keeps the directory and the incoming leaf (or link target) is preserved beside it
+  (Round-4 T12). An obstruction a worker writes beneath is validated by content as
+  well as kind: `rm f && mkdir f && echo A > f/child` over a file the editor has
+  since changed to different bytes keeps the edited file and preserves the child as
+  a flattened candidate, and an empty staged directory never deletes a file the
+  editor saved at its path (Round-4 T13).
   A candidate name is reserved against the siblings' own proposals: every path a
   sibling proposes and every directory prefix a proposal needs is claimed before
   any candidate is allocated, so a third sibling writing `f.conflict/nested` (or

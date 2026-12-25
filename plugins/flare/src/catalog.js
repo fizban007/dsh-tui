@@ -435,6 +435,48 @@ function nonBlankString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/**
+ * A leading Markdown code fence: three or more backticks or tildes, an optional language tag
+ * in any case (```` ```JSON ````, ```` ```json ````, ```` ``` ````), then the body on the same
+ * or the next line (Round-4 T08).
+ */
+const CODE_FENCE_OPEN = /^(?:`{3,}|~{3,})[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\r?\n?/;
+
+/** A closing Markdown code fence at the end of the text. */
+const CODE_FENCE_CLOSE = /(?:`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * The language tag of a leading Markdown code fence, lowercased (`json` for ```` ```JSON ````),
+ * or `''` when the text does not open with a fence.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function codeFenceLanguage(raw) {
+  const open = CODE_FENCE_OPEN.exec(String(raw ?? '').trim());
+  return open === null ? '' : String(open[1] ?? '').toLowerCase();
+}
+
+/**
+ * The text with one surrounding Markdown code fence removed.
+ *
+ * The fence language is matched in any case (Round-4 T08: a ```` ```JSON ```` fence used to
+ * survive stripping and made a structured handoff — or a blank one — read as prose), and a
+ * lone opening fence with no closing one (a truncated answer) loses its prefix as well.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function stripCodeFence(raw) {
+  let candidate = String(raw ?? '').trim();
+  const open = CODE_FENCE_OPEN.exec(candidate);
+  if (open === null) return candidate;
+  candidate = candidate.slice(open[0].length);
+  const close = CODE_FENCE_CLOSE.exec(candidate);
+  if (close !== null) candidate = candidate.slice(0, close.index);
+  return candidate.trim();
+}
+
 /** The exact top-level keys {@link buildCompactionSchema} declares (`additionalProperties: false`). */
 const HANDOFF_KEYS = new Set(['goal', 'completed_edits', 'open_issues', 'touched_files']);
 
@@ -466,12 +508,7 @@ const TOUCHED_FILE_KEYS = new Set(['path', 'note']);
  * @returns {{ goal: string, completed_edits: string[], open_issues: string[], touched_files: Array<{ path: string, note: string }> } | undefined}
  */
 export function parseCompactionPayload(raw, allowedPaths = undefined) {
-  const trimmed = String(raw ?? '').trim();
-  let candidate = trimmed;
-  if (candidate.startsWith('```json')) candidate = candidate.slice(7);
-  else if (candidate.startsWith('```')) candidate = candidate.slice(3);
-  if (candidate.endsWith('```')) candidate = candidate.slice(0, -3);
-  candidate = candidate.trim();
+  const candidate = stripCodeFence(raw);
   let parsed;
   try {
     parsed = JSON.parse(candidate);

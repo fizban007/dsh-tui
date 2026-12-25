@@ -49,6 +49,68 @@ const ENTRY_KIND_LABEL = {
 };
 
 /**
+ * What the live repository currently holds at `rel`, read with `lstat` so a symlink is
+ * reported as the link it is rather than as whatever it points at (Round-4 T10/T11).
+ *
+ * Every side of the unified apply compares this against the recorded base the worker wrote
+ * from, so an entry the editor created, replaced or deleted after the worker staged its
+ * change is a conflict instead of something the apply silently overwrites.
+ *
+ * @param {string} canonicalRoot
+ * @param {string} rel repository-relative path
+ * @returns {Promise<{ kind: 'absent' | 'file' | 'symlink' | 'dir' | 'other', stat?: any, bytes?: Buffer, mode?: number, link?: string }>}
+ */
+async function liveEntryInfo(canonicalRoot, rel) {
+  const dest = path.join(canonicalRoot, rel);
+  const stat = await lstatOrUndefined(dest);
+  if (stat === undefined) return { kind: 'absent' };
+  if (stat.isSymbolicLink()) {
+    return { kind: 'symlink', stat, link: await fs.readlink(dest).catch(() => undefined) };
+  }
+  if (stat.isDirectory()) return { kind: 'dir', stat };
+  if (stat.isFile()) {
+    return {
+      kind: 'file',
+      stat,
+      bytes: await fs.readFile(dest).catch(() => undefined),
+      mode: permissionBits(stat.mode),
+    };
+  }
+  return { kind: 'other', stat };
+}
+
+/**
+ * Whether the live repository entry differs from the recorded base a worker wrote from
+ * (Round-4 T13).
+ *
+ * The recorded base of a path is what the workspace saw at its first mutation: its entry
+ * kind, and — for a regular file or a symlink — its bytes or target text. A worker that
+ * wrote beneath `f` (`rm f && mkdir f && echo A > f/child`) started from the file `f` held
+ * then; if the editor has since saved different bytes there, `f` is a change to conflict
+ * with, not an obstruction the apply may remove because its *kind* still matches.
+ *
+ * A record with no content for its kind (a kind-only record) cannot be compared and counts
+ * as unchanged, so the kind rule alone decides those.
+ *
+ * @param {{ kind?: string, bytes?: Buffer, linkTarget?: string } | undefined} record recorded base
+ * @param {{ kind: string, bytes?: Buffer, link?: string }} live current repository entry
+ * @returns {boolean}
+ */
+export function liveEntryChangedFromBase(record, live) {
+  if (record === undefined || record === null) return false;
+  const kind = record.kind;
+  if (kind === undefined) return false;
+  if (live.kind !== kind) return true;
+  if (kind === 'file' && record.bytes !== undefined && live.bytes !== undefined) {
+    return !record.bytes.equals(live.bytes);
+  }
+  if (kind === 'symlink' && record.linkTarget !== undefined && live.link !== undefined) {
+    return record.linkTarget !== live.link;
+  }
+  return false;
+}
+
+/**
  * Record the entry kind of every proper ancestor of `rel` into `ancestors`.
  *
  * First record wins: it is the earliest state seen, i.e. the pre-batch one for a running
@@ -71,28 +133,48 @@ async function recordAncestorKinds(canonicalRoot, ancestors, rel) {
 /**
  * The first proper ancestor of `rel` whose live repository entry would be destroyed by
  * applying this change: an ancestor that is not a directory on disk any more — a regular
- * file, a symlink or a special file — and whose type is not what this workspace saw when it
+ * file, a symlink or a special file — and that is not what this workspace saw when it
  * wrote beneath it (re-audit H07).
  *
  * `apply` replaces such an ancestor with the directory it needs (`ensureRepoDir`), so a
  * user file saved between the write and the merge would simply disappear. A directory the
- * repository now holds, or a kind that has not changed (the worker removed a file itself,
- * `rm f && mkdir f`), is replaced by design and is not a conflict.
+ * repository now holds, or an entry untouched since the write, is replaced by design and is
+ * not a conflict.
+ *
+ * "Untouched" covers the entry's own content, not only its kind (Round-4 T13): the worker
+ * that staged `rm f && mkdir f && echo A > f/child` saw the regular file `f` and replaced
+ * it, so the directory shape is its own doing — but if the editor saved different bytes at
+ * `f` meanwhile (`f=old` → `f=user`), the live file is a change to conflict with. The
+ * recorded base's bytes (or link target) decide that; a record that carries no content can
+ * only compare kinds.
  *
  * @param {string} canonicalRoot
  * @param {string} rel repository-relative path of the change
  * @param {Map<string, string> | undefined} recorded the workspace's own first-write record
  * @param {Map<string, string>} fallback batch-wide pre-batch record
- * @returns {Promise<{ prefix: string, recorded: string, current: string } | undefined>}
+ * @param {((prefix: string) => { kind?: string, bytes?: Buffer, linkTarget?: string } | undefined)} [baseRecordFor]
+ *   the recorded base content of an ancestor, when the workspace recorded one
+ * @returns {Promise<{ prefix: string, recorded: string, current: string, contentChanged?: boolean } | undefined>}
  */
-async function ancestorTypeChange(canonicalRoot, rel, recorded, fallback) {
+async function ancestorTypeChange(canonicalRoot, rel, recorded, fallback, baseRecordFor = undefined) {
   const parts = String(rel ?? '').split('/').filter(part => part.length > 0);
   for (let length = 1; length < parts.length; length += 1) {
     const prefix = parts.slice(0, length).join('/');
     const before = recorded?.get?.(prefix) ?? fallback.get(prefix);
     if (before === undefined) continue;
-    const current = await entryKindAt(path.join(canonicalRoot, prefix));
-    if (current === 'dir' || current === 'absent' || current === before) continue;
+    const live = await liveEntryInfo(canonicalRoot, prefix);
+    const current = live.kind;
+    if (current === 'dir' || current === 'absent') continue;
+    if (current === before) {
+      // Same kind: the entry's own content may still be a change the worker never saw
+      // (Round-4 T13) — a regular file whose bytes differ from the recorded base, or a
+      // symlink retargeted since.
+      const record = baseRecordFor?.(prefix);
+      if (liveEntryChangedFromBase(record === undefined ? { kind: before } : record, live)) {
+        return { prefix, recorded: before, current, contentChanged: true };
+      }
+      continue;
+    }
     return { prefix, recorded: before, current };
   }
   return undefined;
@@ -205,6 +287,10 @@ export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
   if (snapshot === undefined || snapshot === null) return snapshot;
   const bytes = snapshot.bytes instanceof Map ? snapshot.bytes : (snapshot.bytes = new Map());
   const modes = snapshot.modes instanceof Map ? snapshot.modes : (snapshot.modes = new Map());
+  // The entry kind of each changed path before the batch's first sibling lands (Round-4
+  // T10/T11/T12/T13): a straggler that merges after an earlier sibling applied has to know
+  // whether the repository held a file, a symlink, a directory or nothing there.
+  const kinds = snapshot.kinds instanceof Map ? snapshot.kinds : (snapshot.kinds = new Map());
   // The entry kind of every ancestor of a changed path, before the batch's first sibling
   // lands: a straggler that merges after it has to know whether the repository entry above
   // its path is the one it wrote beneath or one the user changed meantime (re-audit H07).
@@ -228,6 +314,7 @@ export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
       const file = stat !== undefined && stat.isFile();
       bytes.set(change.rel, file ? await fs.readFile(dest) : undefined);
       modes.set(change.rel, file ? permissionBits(stat.mode) : undefined);
+      if (!kinds.has(change.rel)) kinds.set(change.rel, await entryKindAt(dest));
     }
   }
   return snapshot;
@@ -516,7 +603,7 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
  * branch writes *through* the sibling's link into its target.
  *
  * @param {Array<Array<{ rel: string, kind?: string, after?: string }>>} changedByWorkspace
- * @returns {Promise<{ ancestors: Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>, typeClashes: Map<string, { files: number[], symlinks: number[] }> }>}
+ * @returns {Promise<{ ancestors: Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>, typeClashes: Map<string, { files: number[], symlinks: number[] }>, symlinkTargets: Map<string, Array<{ index: number, target: string }>> }>}
  */
 async function structuralConflicts(changedByWorkspace) {
   /** Proposed leaf (regular file or symlink) path → workspace index → proposed kind. */
@@ -563,7 +650,27 @@ async function structuralConflicts(changedByWorkspace) {
     if (files.length === 0 || symlinks.length === 0) continue;
     typeClashes.set(rel, { files, symlinks });
   }
-  return { ancestors, typeClashes };
+  /**
+   * Symlink proposals by path, in workspace order: `rel → [{ index, target }]`.
+   *
+   * Two siblings proposing the same path as symlinks are only compatible when their
+   * targets are identical (Round-4 T11): divergent links cannot both land, and letting the
+   * last one win silently dropped the first sibling's target.
+   */
+  const symlinkTargets = new Map();
+  for (let index = 0; index < changedByWorkspace.length; index += 1) {
+    for (const change of changedByWorkspace[index]) {
+      if (change.kind === 'deleted') continue;
+      const stat = await lstatOrUndefined(change.after);
+      if (stat?.isSymbolicLink() !== true) continue;
+      const target = await fs.readlink(change.after).catch(() => undefined);
+      if (target === undefined) continue;
+      const list = symlinkTargets.get(change.rel) ?? [];
+      list.push({ index, target });
+      symlinkTargets.set(change.rel, list);
+    }
+  }
+  return { ancestors, typeClashes, symlinkTargets };
 }
 
 /**
@@ -680,6 +787,18 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // were when this batch's workers wrote beneath them (re-audit H07).
   const providedAncestors = options?.baseAncestors instanceof Map ? options.baseAncestors : undefined;
   const baseAncestors = providedAncestors ?? new Map();
+  // Pre-batch destination entry kinds (`rel → absent|file|symlink|dir|other`), for the
+  // destination-kind revalidation every side of the apply runs (Round-4 T10/T11/T12/T13).
+  const providedKinds = options?.baseKinds instanceof Map ? options.baseKinds : undefined;
+  // `options.changes` lets the single-workspace apply (`OverlayWorkspace.applyToRepo`) hand
+  // over the change list it already walked, so both apply paths run on one engine without
+  // walking the overlay twice.
+  const providedChanges = Array.isArray(options?.changes) ? options.changes : undefined;
+  /**
+   * Entry kinds read from the live repository when this merge took its base — the fallback
+   * for a change whose workspace recorded no base of its own (Round-4 T10/T11).
+   */
+  const inferredKinds = new Map();
   const changedByWorkspace = [];
   const ownerAt = (index) => {
     const owners = options?.owners;
@@ -697,7 +816,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   const preservedDeletions = [];
   for (let index = 0; index < workspaces.length; index += 1) {
     const workspace = workspaces[index];
-    const changes = await workspace.changedFiles();
+    const changes = index === 0 && providedChanges !== undefined
+      ? providedChanges
+      : await workspace.changedFiles();
     changedByWorkspace.push(changes);
     const preserved = Array.isArray(workspace?.deletionPreserved) ? workspace.deletionPreserved : [];
     for (const entry of preserved) preservedDeletions.push({ ...entry, index });
@@ -719,6 +840,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         continue;
       }
       const stat = await lstatOrUndefined(dest);
+      // The entry kind the repository held when this merge took its base reading, for a
+      // change whose workspace recorded none (a hand-written upper file, a sibling test):
+      // it is what a destination-kind comparison falls back to (Round-4 T10/T11).
+      if (!inferredKinds.has(change.rel)) inferredKinds.set(change.rel, await entryKindAt(dest));
       const file = stat !== undefined && stat.isFile();
       const bytes = file ? await fs.readFile(dest) : undefined;
       const mode = file ? permissionBits(stat.mode) : undefined;
@@ -871,7 +996,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // and `f/child` one after the other silently converts (and destroys) the first result.
   // The ancestor entry's bytes (or link target) — and the pre-batch bytes — are kept as
   // candidates beside it, the directory form owns the path, and both sides are reported.
-  const { ancestors: structural, typeClashes } = await structuralConflicts(changedByWorkspace);
+  const { ancestors: structural, typeClashes, symlinkTargets } = await structuralConflicts(changedByWorkspace);
   /** The ancestor paths whose entries were preserved as candidates, by candidate name. */
   const ancestorCandidates = new Map();
   /** Each structural ancestor path → what kind of entry it proposed: `file` or `symlink`. */
@@ -936,18 +1061,26 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     // reported, and its proposal preserved, by the ancestor rule above; nothing lands there.
     if (structural.has(rel)) continue;
     const candidates = [];
-    const preserve = async (bytes) => {
+    /**
+     * Preserve one proposal's bytes (or link target) at a candidate and register that
+     * candidate under the owner of the sibling whose proposal it holds (Round-4 T21): with
+     * two proposals the `.conflict` copy and `.conflict.1` copy belong to different
+     * siblings, so attributing both to the file's owner lost the link's attribution.
+     */
+    const preserve = async (bytes, sourceOwner) => {
       const written = await allocateCandidate(`${rel}.conflict`, bytes);
-      if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+      if (written === undefined) return;
+      if (!candidates.includes(written)) candidates.push(written);
+      if (sourceOwner !== undefined && sourceOwner !== null) addModified(written, sourceOwner);
     };
     const fileChanges = clash.files.map(index => ({ index, change: changedByWorkspace[index].find(entry => entry.rel === rel) }));
     const symlinkChanges = clash.symlinks.map(index => ({ index, change: changedByWorkspace[index].find(entry => entry.rel === rel) }));
-    for (const entry of fileChanges) await preserve(await incomingCandidateBytes(entry.change));
+    for (const entry of fileChanges) await preserve(await incomingCandidateBytes(entry.change), ownerAt(entry.index));
     const targetTexts = [];
     for (const entry of symlinkChanges) {
       const bytes = await incomingCandidateBytes(entry.change);
       if (bytes !== undefined) targetTexts.push(bytes.toString('utf8'));
-      await preserve(bytes);
+      await preserve(bytes, ownerAt(entry.index));
     }
     const targetLabel = targetTexts.map(text => `-> ${text}`).join(', ');
     for (const entry of symlinkChanges) {
@@ -971,10 +1104,55 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         ...(owner === undefined || owner === null ? {} : { owner }),
       });
     }
-    // The candidates preserve the losing proposal (the regular file owns the path), so they
-    // are attributed to the file's sibling, else to the link's (Round-3 R16).
+    // Each candidate was attributed to the sibling whose proposal it holds above; one that
+    // nobody claimed (no owners supplied) falls back to the file's sibling, else the link's.
     const clashOwner = clash.files.length > 0 ? ownerAt(clash.files[0]) : ownerAt(clash.symlinks[0]);
-    for (const candidate of candidates) addModified(candidate, clashOwner);
+    for (const candidate of candidates) {
+      if (!modifiedOwners.has(candidate)) addModified(candidate, clashOwner);
+    }
+  }
+  /**
+   * Sibling symlinks proposed at the SAME path with different targets (Round-4 T11).
+   *
+   * Two links cannot both land at one path: the second `rm`s the first and the last link
+   * silently wins. The first link keeps the path, every other proposal's target is preserved
+   * as a candidate, and both siblings are told what happened. Identical targets converge and
+   * land normally.
+   */
+  /** `${index}\u0000${rel}` of a symlink proposal a sibling's link already claimed. */
+  for (const [rel, entries] of symlinkTargets) {
+    if (entries.length < 2) continue;
+    const distinct = [...new Set(entries.map(entry => entry.target))];
+    if (distinct.length < 2) continue;
+    // A path already decided by the ancestor or file-vs-link rule was reported there.
+    if (structural.has(rel) || typeClashes.has(rel)) continue;
+    const winner = entries[0];
+    const candidates = [];
+    for (const loser of entries.slice(1)) {
+      const owner = ownerAt(loser.index);
+      const owned = owner === undefined || owner === null ? {} : { owner };
+      const written = await allocateCandidate(`${rel}.conflict`, Buffer.from(loser.target, 'utf8'));
+      if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+      blockedTypeClashes.add(`${loser.index}\u0000${rel}`);
+      conflicts.push({
+        rel,
+        kind: 'structural',
+        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} already claims this path; kept that symlink and ${preservedLabel(candidates, `this symlink (-> ${loser.target})`)}`,
+        candidates: [...candidates],
+        ...owned,
+      });
+      if (written !== undefined) addModified(written, owner);
+    }
+    if (candidates.length > 0) {
+      const winnerOwner = ownerAt(winner.index);
+      conflicts.push({
+        rel,
+        kind: 'structural',
+        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} and another symlink target cannot share this path; kept this symlink and ${preservedLabel(candidates, 'the other target')}`,
+        candidates: [...candidates],
+        ...(winnerOwner === undefined || winnerOwner === null ? {} : { owner: winnerOwner }),
+      });
+    }
   }
   /** A landed leaf already converted into a directory → the candidates that preserved it. */
   const preservedLanded = new Map();
@@ -1032,7 +1210,46 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // The SAME path proposed here as one kind while an earlier settlement landed it as
         // the other kind (Round-3 R13): the regular file owns the path in both directions.
         const landedHere = landedLeaves.get(change.rel);
-        if (isLeaf && landedHere !== undefined && landedHere.kind !== leafLabel) {
+        // Two siblings, one landed symlink: when the landed link and this proposal are both
+        // symlinks the targets decide (Round-4 T11). Identical targets converge; a different
+        // target cannot share the path, so the landed link keeps it and the late target is
+        // preserved and reported for both owners.
+        if (isLeaf && leafLabel === 'symlink' && landedHere?.kind === 'symlink') {
+          const landedTarget = await landedLeafBytes(canonicalRoot, change.rel, 'symlink');
+          const lateTarget = await incomingCandidateBytes(change);
+          if (landedTarget !== undefined && lateTarget !== undefined && landedTarget.equals(lateTarget)) continue;
+          const candidates = [];
+          const written = await allocateCandidate(`${change.rel}.conflict`, lateTarget);
+          if (written !== undefined) candidates.push(written);
+          const landedOwner = landedHere.owner;
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — sibling symlink ${change.rel} -> ${landedTarget?.toString('utf8') ?? '?'} already landed at this path; kept it and ${preservedLabel(candidates, 'this symlink')}`,
+            candidates: [...candidates],
+            ...owned,
+          });
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — sibling symlink ${change.rel} -> ${lateTarget?.toString('utf8') ?? '?'} cannot share this path with the landed symlink; kept the landed symlink and ${preservedLabel(candidates, 'the late symlink target')}`,
+            candidates: [...candidates],
+            ...(landedOwner === undefined || landedOwner === null ? {} : { owner: landedOwner }),
+          });
+          for (const candidate of candidates) addModified(candidate, owner);
+          blockedByLanded.add(`${index}\u0000${change.rel}`);
+          continue;
+        }
+        // A landed symlink already converted into a regular file (Round-4 T11 / seanettle):
+        // a second late regular-file sibling over the SAME landed symlink must not convert
+        // it again — `convertLandedLeaf` re-read the landed entry (now the earlier sibling's
+        // file) and let the later sibling overwrite it. The converted path belongs to the
+        // earlier late sibling's file, so this one merges against it as a normal same-path
+        // edit, which preserves both proposals (markers or conflict candidates).
+        if (isLeaf && leafLabel === 'file' && landedHere?.kind === 'symlink'
+          && preservedLanded.has(change.rel)) {
+          // Fall through to the normal apply loop: `rel` is no longer the landed leaf.
+        } else if (isLeaf && landedHere !== undefined && landedHere.kind !== leafLabel) {
           if (leafLabel === 'file') {
             // A landed symlink where this sibling proposes a regular file: preserve the
             // link target, free the path, and write the file — never write *through* it.
@@ -1279,6 +1496,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         change.rel,
         workspace.ancestorSnapshots,
         baseAncestors,
+        // The recorded base content of an ancestor (Round-4 T13): a file saved at `f` after
+        // the worker replaced it is a change to conflict with even though its kind matches.
+        (prefix) => workspace.baseSnapshots?.get?.(prefix),
       );
       if (ancestorChange !== undefined) {
         const candidates = [];
@@ -1291,63 +1511,286 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         conflicts.push({
           rel: change.rel,
           kind: 'structural',
-          reason: `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`,
+          reason: ancestorChange.contentChanged === true
+            ? `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} whose content changed after this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`
+            : `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`,
           candidates,
           ...owned,
         });
         for (const candidate of candidates) addModified(candidate, owner);
         continue;
       }
-      // The destination itself changed type since this workspace wrote it (Round-3 R12): a
-      // directory the editor created at a path the worker staged a file at (`f` vs `f/saved`)
-      // is not the directory the worker replaced (`rm -r d && touch d`, recorded as `dir`), so
-      // the apply would `rm -rf` the editor's files. Keep the directory and preserve the
-      // incoming change as a candidate beside it instead.
-      const destinationRecord = workspace.baseSnapshots?.get?.(change.rel);
-      const recordedKind = destinationRecord?.kind;
-      if (recordedKind !== undefined && recordedKind !== 'dir' && change.kind !== 'deleted') {
-        const liveDestination = await lstatOrUndefined(dest);
-        if (liveDestination?.isDirectory() === true) {
-          const candidates = [];
-          const written = await allocateCandidate(`${change.rel}.conflict`, await incomingCandidateBytes(change));
-          if (written !== undefined) candidates.push(written);
-          conflicts.push({
-            rel: change.rel,
-            kind: 'structural',
-            reason: `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker staged the change; kept the directory and ${preservedLabel(candidates, 'this change')}`,
-            candidates,
-            ...owned,
-          });
-          for (const candidate of candidates) addModified(candidate, owner);
-          continue;
-        }
-      }
+      // Unified destination semantics (Round-4 T10/T11/T14/T18/T19): what the repository
+      // holds at this path right now is compared against the base the worker wrote from —
+      // entry kind, symlink target and content — before anything replaces or removes it.
+      //
       // A workspace that copied this path up recorded what the repository held at that
       // moment — the base its own edit was made against. That wins over the batch-wide
       // pre-batch base: siblings of one batch all recorded the same pre-batch bytes, while
       // a straggler started after an earlier sibling landed recorded the post-batch file it
       // actually edited, so merging against the older base would invent a conflict.
-      const recorded = destinationRecord;
-      const baseBytes = recorded === undefined ? base.get(change.rel) : recorded.bytes;
-      const baseMode = recorded === undefined ? baseModes.get(change.rel) : recorded.mode;
-      const oursStat = await lstatOrUndefined(dest);
-      const ours = oursStat !== undefined && oursStat.isFile() ? await fs.readFile(dest) : undefined;
-      // What the repository holds right now, permissions included: a `chmod` an earlier
-      // sibling already made stays unless this sibling changed the mode from the base.
-      const oursMode = oursStat !== undefined && oursStat.isFile() ? permissionBits(oursStat.mode) : undefined;
-      let theirs;
-      if (change.kind !== 'deleted') {
-        if (theirsStat?.isSymbolicLink()) {
-          const link = await fs.readlink(change.after);
+      const destinationRecord = workspace.baseSnapshots?.get?.(change.rel);
+      const recordedKind = destinationRecord?.kind ?? providedKinds?.get(change.rel)
+        ?? inferredKinds.get(change.rel);
+      const baseBytes = destinationRecord === undefined ? base.get(change.rel) : destinationRecord.bytes;
+      const baseMode = destinationRecord === undefined ? baseModes.get(change.rel) : destinationRecord.mode;
+      const live = await liveEntryInfo(canonicalRoot, change.rel);
+      // The link target text of the recorded base: the workspace's own first-write record
+      // when it has one, else — for a kind inferred from the live repository at the moment
+      // the base was read — the live link itself, which nothing has changed since.
+      const recordedLink = destinationRecord?.linkTarget
+        ?? (destinationRecord === undefined && providedKinds?.get(change.rel) === undefined
+          && inferredKinds.get(change.rel) === 'symlink' ? live.link : undefined);
+      const theirsLink = !deleting && theirsStat?.isSymbolicLink() === true
+        ? await fs.readlink(change.after).catch(() => undefined)
+        : undefined;
+      const theirs = !deleting && theirsStat?.isFile() === true ? await fs.readFile(change.after) : undefined;
+      const theirsBytes = theirsLink !== undefined ? Buffer.from(theirsLink, 'utf8') : theirs;
+      /**
+       * Keep the live entry, preserve the incoming proposal (its bytes or its link target)
+       * as a candidate beside it, and report the conflict for this sibling.
+       * @param {(candidates: string[]) => string} describe builds the conflict reason
+       * @param {'structural' | 'text' | 'binary'} [kind]
+       */
+      const keepLive = async (describe, kind = 'structural') => {
+        const candidates = [];
+        const written = await allocateCandidate(`${change.rel}.conflict`, theirsBytes);
+        if (written !== undefined) candidates.push(written);
+        // A symlink the editor changed, on top of which the worker proposed something else:
+        // keep the base's target text beside the candidates too, as binary conflicts do.
+        if (recordedLink !== undefined && live.kind === 'symlink' && live.link !== recordedLink) {
+          const writtenBase = await allocateCandidate(`${change.rel}.base`, Buffer.from(recordedLink, 'utf8'));
+          if (writtenBase !== undefined && !candidates.includes(writtenBase)) candidates.push(writtenBase);
+        }
+        conflicts.push({ rel: change.rel, kind, reason: describe(candidates), candidates, ...owned });
+        for (const candidate of candidates) addModified(candidate, owner);
+      };
+      /**
+       * How the live directory at `change.rel` stands against the deletion scope the
+       * workspace captured when its overlay removed or replaced that tree (Round-3 R14,
+       * Round-4 T12): `preserved` names every entry the editor added or changed since —
+       * those are not this worker's deletion.
+       */
+      const liveDirectoryScope = async () => {
+        if (typeof workspace?.replacedDirectoryState !== 'function') return undefined;
+        return await workspace.replacedDirectoryState(change.rel);
+      };
+      /**
+       * Keep a live directory the editor changed under, preserve the incoming leaf (bytes
+       * or link target) beside it, and report every entry that survived the deletion
+       * (Round-4 T12).
+       * @param {any} state the deletion-scope classification of the live directory
+       * @param {(candidates: string[]) => string} describe builds the conflict reason
+       */
+      const keepLiveDirectory = async (state, describe, kind = /** @type {'structural' | 'text' | 'binary'} */ ('structural')) => {
+        await keepLive(describe, kind);
+        for (const entry of state?.preserved ?? []) {
+          conflicts.push({
+            rel: entry.rel,
+            kind: 'structural',
+            reason: `structural conflict — the repository entry ${entry.rel} was ${entry.reason === 'added' ? 'added' : 'changed'} after this worker replaced ${change.rel}; kept it`,
+            candidates: [],
+            ...owned,
+          });
+        }
+      };
+      /**
+       * Whether a leaf change may replace the live directory at its path: the workspace
+       * itself replaced that directory (its recorded base kind is `dir`) and nothing the
+       * editor added or changed since sits under it.
+       * @param {any} state deletion-scope classification, when a scope was captured
+       */
+      const mayReplaceLiveDirectory = (state) => {
+        if (recordedKind !== 'dir') return false;
+        if (state === undefined) return true;
+        return (state.preserved ?? []).length === 0;
+      };
+
+      // (a) A directory the editor created at a path the worker staged a leaf at (`f` vs
+      // `f/saved`) is not the directory the worker replaced (`rm -r d && touch d`, recorded
+      // as `dir`), so the apply would `rm -rf` the editor's files (Round-3 R12).
+      if (live.kind === 'dir' && recordedKind !== undefined && recordedKind !== 'dir') {
+        const state = await liveDirectoryScope();
+        await keepLiveDirectory(state, candidates => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker staged the change; kept the directory and ${preservedLabel(candidates, 'this change')}`);
+        continue;
+      }
+
+      // (b) An incoming symlink (Round-4 T11): compare the link's target text with the live
+      // entry and the recorded base, so an identical target converges, a replacement of an
+      // untouched entry lands, and anything else is a conflict that preserves both.
+      if (theirsLink !== undefined) {
+        if (live.kind === 'symlink') {
+          if (live.link === theirsLink) {
+            addModified(change.rel, owner);
+            continue;
+          }
+          if (recordedKind === 'symlink' && recordedLink === live.link) {
+            // The editor has not touched the link the worker started from: the worker's
+            // target replaces it, removing the link itself (never its target).
+            await fs.rm(dest, { force: true }).catch(() => {});
+            await ensureRepoDir(canonicalRoot, path.dirname(dest));
+            await fs.symlink(theirsLink, dest).catch(() => {});
+            addModified(change.rel, owner);
+            continue;
+          }
+          if (recordedKind === 'symlink' && recordedLink === theirsLink) {
+            // The worker kept the base target; the editor's link wins.
+            continue;
+          }
+          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that a sibling symlink (-> ${theirsLink}) cannot replace; kept the repository's symlink and ${preservedLabel(candidates, 'this symlink')}`);
+          continue;
+        }
+        if (live.kind === 'dir') {
+          // A directory replaced by this link (`rm -rf f && ln -s target f`, Round-4 T12):
+          // the worker's own replacement lands only when the live subtree is exactly what it
+          // removed. Anything the editor added or changed under it keeps the directory and
+          // preserves this link's target beside it.
+          const state = await liveDirectoryScope();
+          if (mayReplaceLiveDirectory(state)) {
+            await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+            await ensureRepoDir(canonicalRoot, path.dirname(dest));
+            await fs.symlink(theirsLink, dest).catch(() => {});
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLiveDirectory(state, candidates => recordedKind === 'dir'
+            ? `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a symlink (-> ${theirsLink}); kept the directory and ${preservedLabel(candidates, 'this symlink')}`
+            : `structural conflict — the repository entry ${change.rel} changed to a directory after this worker staged this symlink; kept it and ${preservedLabel(candidates, 'this symlink')}`);
+          continue;
+        }
+        if (live.kind === 'file') {
+          const recordedFileBytes = destinationRecord !== undefined ? destinationRecord.bytes : base.get(change.rel);
+          const liveUnchanged = recordedFileBytes !== undefined && live.bytes !== undefined
+            && live.bytes.equals(recordedFileBytes);
+          if (liveUnchanged && recordedKind === 'file') {
+            // The worker replaced an unchanged file with a link: unlink, never write through.
+            await fs.rm(dest, { force: true }).catch(() => {});
+            await ensureRepoDir(canonicalRoot, path.dirname(dest));
+            await fs.symlink(theirsLink, dest).catch(() => {});
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLive(candidates => `structural conflict — the repository holds a regular file at ${change.rel} that this symlink (-> ${theirsLink}) cannot replace; kept the file and ${preservedLabel(candidates, 'this symlink')}`);
+          continue;
+        }
+        if (live.kind === 'absent' && recordedKind === 'symlink' && recordedLink === theirsLink) {
+          // The worker kept the base target and the editor deleted the link.
+          continue;
+        }
+        if (live.kind !== 'absent') {
+          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} changed to ${ENTRY_KIND_LABEL[live.kind] ?? live.kind} after this worker staged this symlink; kept it and ${preservedLabel(candidates, 'this symlink')}`);
+          continue;
+        }
+        if (recordedKind === 'file' || recordedKind === 'symlink') {
+          // The editor deleted a path the worker re-staged as a link (Round-4 T19).
+          await keepLive(candidates => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker staged this symlink); kept it deleted and ${preservedLabel(candidates, 'this symlink')}`);
+          continue;
+        }
+        await ensureRepoDir(canonicalRoot, path.dirname(dest));
+        await fs.symlink(theirsLink, dest).catch(() => {});
+        addModified(change.rel, owner);
+        continue;
+      }
+
+      // (c) A deleted change: removing an entry the editor changed or replaced since the
+      // worker removed it is a conflict, not a silent deletion (Round-4 T10/T11).
+      if (deleting) {
+        if (live.kind === 'absent') continue;
+        if (live.kind === 'dir') {
+          if (recordedKind !== undefined && recordedKind !== 'dir') {
+            await keepLive(candidates => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker removed it; kept the directory`, 'text');
+            continue;
+          }
+          // The directory the worker removed: remove it only when its live subtree is what
+          // the captured deletion scope holds — an entry the editor added or changed since
+          // keeps the directory and is reported (Round-4 T12).
+          const state = await liveDirectoryScope();
+          if ((state?.preserved ?? []).length > 0) {
+            await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker removed it; kept the directory`, 'text');
+            continue;
+          }
           await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-          await ensureRepoDir(canonicalRoot, path.dirname(dest));
-          await fs.symlink(link, dest).catch(() => {});
           addModified(change.rel, owner);
           continue;
         }
-        theirs = theirsStat?.isFile() ? await fs.readFile(change.after) : undefined;
+        if (live.kind === 'symlink') {
+          if (recordedKind === undefined
+            || (recordedKind === 'symlink' && recordedLink === live.link)) {
+            await fs.rm(dest, { force: true }).catch(() => {});
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that changed after this worker removed it; kept the symlink`, 'text');
+          continue;
+        }
+        if (live.kind === 'file') {
+          const unchanged = recordedKind === 'file' && (
+            (baseBytes !== undefined && live.bytes !== undefined && live.bytes.equals(baseBytes)
+              && !modeChanged(live.mode, baseMode)));
+          if (recordedKind === undefined || unchanged) {
+            await fs.rm(dest, { force: true }).catch(() => {});
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLive(candidates => `delete-vs-edit conflict — the repository changed ${change.rel} after this worker removed it; kept the repository's file`, 'text');
+          continue;
+        }
+        await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+        addModified(change.rel, owner);
+        continue;
       }
-      if (theirs === undefined && change.kind !== 'deleted') {
+
+      // (d) An incoming regular file: the destination kind decides first, then the content
+      // merge (binary check, three-way merge, mode delta).
+      if (theirs !== undefined) {
+        if (live.kind === 'dir') {
+          // A directory this worker replaced with a regular file (`rm -rf f && echo A > f`,
+          // Round-4 T12): the replacement lands only when the live subtree is exactly what
+          // the captured deletion scope holds. Anything the editor added or changed under it
+          // keeps the directory and preserves this file beside it.
+          const state = await liveDirectoryScope();
+          if (mayReplaceLiveDirectory(state)) {
+            await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+            await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a file; kept the directory and ${preservedLabel(candidates, 'this file')}`);
+          continue;
+        }
+        if (live.kind === 'symlink') {
+          if (recordedKind === 'symlink' && recordedLink === live.link) {
+            // The worker replaced an unchanged link with a regular file: `writeRepoFile`
+            // unlinks the link first, so the file never lands in the link's target.
+            await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
+            addModified(change.rel, owner);
+            continue;
+          }
+          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that this regular file cannot replace; kept the symlink and ${preservedLabel(candidates, 'this file')}`);
+          continue;
+        }
+        if (live.kind === 'absent' && (recordedKind === 'file' || recordedKind === 'symlink')) {
+          // Round-4 T19: the editor deleted or renamed a file the worker edited.
+          // Resurrecting it silently would undo the delete; keep it deleted and save the
+          // worker's proposal as its own candidate.
+          const unchanged = recordedKind === 'file' && baseBytes !== undefined && theirs.equals(baseBytes)
+            && !modeChanged(theirsStat?.mode, baseMode);
+          if (unchanged) continue;
+          await keepLive(candidates => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker edited it); kept it deleted and ${preservedLabel(candidates, 'this file')}`, 'text');
+          continue;
+        }
+        if (live.kind === 'other') {
+          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedLabel(candidates, 'this file')}`);
+          continue;
+        }
+      }
+
+      const oursStat = live.stat;
+      const ours = live.kind === 'file' ? live.bytes : undefined;
+      // What the repository holds right now, permissions included: a `chmod` an earlier
+      // sibling already made stays unless this sibling changed the mode from the base.
+      const oursMode = live.kind === 'file' ? live.mode : undefined;
+      if (theirs === undefined) {
         // Non-file entry with no supported merge semantics: copy it directly.
         await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
         await ensureRepoDir(canonicalRoot, path.dirname(dest));
@@ -1492,9 +1935,16 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     ownerMap[rel] = owner;
     hasOwner = true;
   }
+  // A conflict that could not preserve its content at all leaves the workspace's overlay
+  // upper layer as the only copy of it: the settlement is flagged so the batch keeps that
+  // workspace alive for recovery instead of disposing it (Round-4 T16/T20).
+  const unpreserved = conflicts.some(conflict =>
+    Array.isArray(conflict.candidates) && conflict.candidates.length === 0
+    && typeof conflict.reason === 'string' && conflict.reason.includes('could not preserve'));
   return {
     modified_paths: landedPaths,
     conflicts,
     ...(hasOwner ? { modified_path_owners: ownerMap } : {}),
+    ...(unpreserved ? { unpreserved: true } : {}),
   };
 }

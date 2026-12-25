@@ -634,3 +634,96 @@ test('a handoff with keys outside the schema is rejected, not silently dropped (
   assert.match(formatted, /Goal: ship feature/);
   assert.match(formatted, /Touched files:\n- src\/a\.ts: n/);
 });
+
+test('basicSummaryRejectionReason normalises fences, labels and heading skeletons (T08)', () => {
+  const result = text => ({ summary: [{ type: 'text', text }], provider: 'basic', model: 'basic-model' });
+  const blank = '{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}';
+  // Round-4 T08: the blank handoff wrapped in an UPPERCASE ```JSON fence, or behind the
+  // formatter's own label, was read as prose and persisted over the live history.
+  for (const [label, text] of [
+    ['uppercase JSON fence', '```JSON\n' + blank + '\n```'],
+    ['tilde fence with a JSON tag', '~~~JSON\n' + blank + '\n~~~'],
+    ['Compacted session context label', 'Compacted session context:\n' + blank],
+    ['labelled fenced answer', 'Compacted session context:\n```JSON\n' + blank + '\n```'],
+    ['a JSON array', '[]'],
+    ['a truncated object', '{"goal":"'],
+    ['fenced json with a truncated body', '```JSON\n{"goal":"'],
+    ['a json-tagged fence holding prose', '```JSON\nThe parser was fixed.\n```'],
+  ]) {
+    assert.match(basicSummaryRejectionReason(result(text)) ?? '', /not a valid handoff payload/, label);
+  }
+  // A heading-only Markdown skeleton says nothing even though every line carries text.
+  const headingSkeleton = ['## Goal:', '## Completed edits:', '## Open issues:', '## Touched files:'].join('\n');
+  assert.match(basicSummaryRejectionReason(result(headingSkeleton)) ?? '', /only handoff boilerplate/);
+  assert.match(
+    basicSummaryRejectionReason(result(['**Goal:**', '- **Completed edits:**', '_Open issues:_', '### Touched files:'].join('\n'))) ?? '',
+    /only handoff boilerplate/,
+  );
+  assert.match(
+    basicSummaryRejectionReason(result('Compacted session context:\n# Goal:\n# Open issues:')) ?? '',
+    /only handoff boilerplate/,
+  );
+  // Wrapped but valid answers still pass: a fenced handoff, a labelled handoff, and real prose.
+  assert.equal(basicSummaryRejectionReason(result('```JSON\n' + VALID_HANDOFF + '\n```')), undefined);
+  assert.equal(basicSummaryRejectionReason(result('Compacted session context:\n' + VALID_HANDOFF)), undefined);
+  assert.equal(basicSummaryRejectionReason(result('```\nThe parser was fixed and the tests pass.\n```')), undefined);
+  assert.equal(basicSummaryRejectionReason(result('## Goal:\nThe parser was fixed and the tests pass.')), undefined);
+  assert.equal(basicSummaryRejectionReason(result('- fixed the parser\n- suite is green')), undefined);
+  // The shared fence stripping recognises the language tag in any case.
+  assert.notEqual(parseCompactionPayload('```JSON\n' + VALID_HANDOFF + '\n```'), undefined);
+  assert.equal(parseCompactionPayload('```JSON\n' + blank + '\n```'), undefined);
+});
+
+test('a wrapped blank answer fails both summarizers and keeps the active history (T08)', async () => {
+  const original = BasicCompactionEngine.prototype.summarize;
+  const blank = '{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}';
+  const wrapped = '```JSON\n' + blank + '\n```';
+  const basicResult = text => ({ summary: [{ type: 'text', text }], provider: 'basic', model: 'basic-model' });
+  let fallback = basicResult('Compacted session context:\n' + wrapped);
+  BasicCompactionEngine.prototype.summarize = async function fallbackSummarize() { return fallback; };
+  try {
+    // Both summarizers answer the blank handoff inside wrappers: an uppercase fence from the
+    // Flare stream, the formatter's label from the basic model. Neither is a summary.
+    const starts = [];
+    await assert.rejects(
+      () => engineWithEvents(starts, [
+        { text_delta: { text: wrapped } },
+        { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+      ]).summarize({}, AGENT, undefined),
+      (error) => {
+        assert.match(String(error?.message), /basic summary rejected/);
+        assert.match(String(error?.message), /not a valid handoff payload/);
+        return true;
+      },
+    );
+    assert.equal(starts.length, 1, 'the Flare continuation was asked first');
+
+    // A heading-only Markdown skeleton from the fallback is boilerplate too.
+    fallback = basicResult('## Goal:\n## Completed edits:\n## Open issues:\n## Touched files:');
+    await assert.rejects(
+      () => engineWithEvents([], [
+        { text_delta: { text: wrapped } },
+        { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+      ]).summarize({}, AGENT, undefined),
+      /basic summary rejected .*only handoff boilerplate/,
+    );
+
+    // The primary gate strips the same wrappers: a fence in any case around a valid handoff
+    // passes, the fenced blank payload does not.
+    assert.equal(compactionRejectionReason({ finish_reason: 'stop' }, '```JSON\n' + VALID_HANDOFF + '\n```'), undefined);
+    assert.match(
+      compactionRejectionReason({ finish_reason: 'stop' }, wrapped) ?? '',
+      /does not match the required handoff schema/,
+    );
+
+    // Control: real prose from the fallback is kept verbatim.
+    fallback = basicResult('The parser was fixed; the suite is green.');
+    const prose = await engineWithEvents([], [
+      { text_delta: { text: wrapped } },
+      { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+    ]).summarize({}, AGENT, undefined);
+    assert.equal(prose.summary[0].text, 'The parser was fixed; the suite is green.');
+  } finally {
+    BasicCompactionEngine.prototype.summarize = original;
+  }
+});

@@ -1140,3 +1140,560 @@ test('a re-created directory keeps the files the editor saved under it in the me
     }
   }
 });
+
+/**
+ * Run one scenario through BOTH apply paths — the single-workspace `applyToRepo()` and the
+ * parallel `mergeModifyWorkspaces([workspace])` — each on its own fresh repository, so a
+ * finding that only reproduced in one of them is asserted in both (Round-4 structural
+ * unification: one engine serves both).
+ *
+ * @param {string} prefix scratch-repo prefix
+ * @param {(repo: string, workspace: any, mode: 'single' | 'parallel') => Promise<void>} arrange
+ * @param {(repo: string, applied: any, mode: 'single' | 'parallel') => Promise<void>} assertApplied
+ */
+async function onBothApplyPaths(prefix, arrange, assertApplied) {
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo(prefix);
+    try {
+      const workspace = makeWorkspace(repo);
+      await arrange(repo, workspace, mode);
+      const applied = mode === 'single'
+        ? await workspace.applyToRepo()
+        : await mergeModifyWorkspaces(repo, [workspace]);
+      await assertApplied(repo, applied, mode);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+}
+
+test('a staged file never replaces a live symlink or writes through it (T10)', async () => {
+  // The worker stages `f` at a path the repository does not hold; the editor creates
+  // `target` and a link `f -> target` before the apply. `writeFile` followed the link and
+  // landed the worker's bytes in `target`, destroying the editor's file with no conflict.
+  await onBothApplyPaths(
+    'flare-t10-',
+    async (repo, workspace) => {
+      const wrote = await workspace.write('f', 'worker bytes\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      await fs.writeFile(path.join(repo, 'target'), 'user data\n');
+      await fs.symlink('target', path.join(repo, 'f'));
+    },
+    async (repo, applied, mode) => {
+      // The link is intact and its target still holds the editor's bytes.
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isSymbolicLink(), true, mode);
+      assert.equal(await fs.readlink(path.join(repo, 'f')), 'target', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'target'), 'utf8'), 'user data\n', mode);
+      // The conflict is structural and the worker's bytes are preserved as a candidate.
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository holds the symlink f -> target/, mode);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker bytes\n', mode);
+      assert.equal(applied.modified_paths.includes('f'), false, `${mode}: ${JSON.stringify(applied.modified_paths)}`);
+      assert.equal(applied.modified_paths.includes('f.conflict'), true, mode);
+    },
+  );
+});
+
+test('a staged symlink keeps a regular file the editor saved at its path (T11)', async () => {
+  // The worker stages `f -> target.txt` where the repository holds nothing; the editor
+  // saves a regular file `f` before the apply. The link used to `rm` the file silently.
+  await onBothApplyPaths(
+    'flare-t11-link-over-file-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'target.txt'), 'target sentinel\n');
+      await fs.symlink('target.txt', path.join(workspace.upper, 'f'));
+      await workspace.recordBaseSnapshot('f');
+      assert.equal(workspace.baseSnapshots.get('f')?.kind, 'absent');
+      await fs.writeFile(path.join(repo, 'f'), 'user file\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user file\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'target.txt'), 'utf8'), 'target sentinel\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'target.txt', mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+      assert.equal(applied.modified_paths.includes('f.conflict'), true, mode);
+    },
+  );
+});
+
+test('a staged symlink does not displace a link the editor retargeted (T11)', async () => {
+  // The repository held `f -> old.txt`; the worker staged `f -> new.txt`; the editor moved
+  // the link to `user.txt` meanwhile. The editor's link stays and both targets survive.
+  await onBothApplyPaths(
+    'flare-t11-link-retarget-',
+    async (repo, workspace) => {
+      for (const name of ['old.txt', 'new.txt', 'user.txt']) {
+        await fs.writeFile(path.join(repo, name), `${name}\n`);
+      }
+      await fs.symlink('old.txt', path.join(repo, 'f'));
+      await fs.symlink('new.txt', path.join(workspace.upper, 'f'));
+      await workspace.recordBaseSnapshot('f');
+      assert.equal(workspace.baseSnapshots.get('f')?.linkTarget, 'old.txt');
+      await fs.rm(path.join(repo, 'f'));
+      await fs.symlink('user.txt', path.join(repo, 'f'));
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readlink(path.join(repo, 'f')), 'user.txt', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      // The worker's target and the editor's old base target are both preserved.
+      assert.equal(conflict.candidates.includes('f.conflict'), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'new.txt', mode);
+      assert.equal(conflict.candidates.includes('f.base'), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.base'), 'utf8'), 'old.txt', mode);
+    },
+  );
+});
+
+test('divergent sibling symlinks are a conflict and every target survives (T11)', async () => {
+  // Two siblings stage `f -> a.txt` and `f -> b.txt`: the second link used to win silently.
+  for (const order of [{ label: 'a first', indexes: [0, 1] }, { label: 'b first', indexes: [1, 0] }]) {
+    const repo = await makeRepo('flare-t11-two-links-');
+    try {
+      for (const name of ['a.txt', 'b.txt']) await fs.writeFile(path.join(repo, name), `${name}\n`);
+      const workspaces = [];
+      const targets = ['a.txt', 'b.txt'];
+      for (const target of targets) {
+        const workspace = makeWorkspace(repo);
+        await fs.symlink(target, path.join(workspace.upper, 'f'));
+        await workspace.recordBaseSnapshot('f');
+        workspaces.push(workspace);
+      }
+      const owners = [
+        { callId: 'call-a', task: 'Link to a.txt' },
+        { callId: 'call-b', task: 'Link to b.txt' },
+      ];
+      const merged = await mergeModifyWorkspaces(
+        repo,
+        order.indexes.map(index => workspaces[index]),
+        { owners: order.indexes.map(index => owners[index]) },
+      );
+      const winnerTarget = order.indexes[0] === 0 ? 'a.txt' : 'b.txt';
+      const loserTarget = order.indexes[0] === 0 ? 'b.txt' : 'a.txt';
+      assert.equal(await fs.readlink(path.join(repo, 'f')), winnerTarget, order.label);
+      const conflict = merged.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${order.label}: ${JSON.stringify(merged.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', order.label);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], order.label);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), loserTarget, order.label);
+      assert.equal(conflict.owner.callId, order.indexes[0] === 0 ? 'call-b' : 'call-a', order.label);
+      // Twice: the loser's report and the winner's, so both siblings are told.
+      assert.equal(merged.conflicts.filter(entry => entry.rel === 'f').length, 2, order.label);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+
+  // Identical targets converge: one link lands and no conflict is raised.
+  const repo = await makeRepo('flare-t11-same-link-');
+  try {
+    await fs.writeFile(path.join(repo, 'a.txt'), 'a\n');
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
+    for (const workspace of [first, second]) {
+      await fs.symlink('a.txt', path.join(workspace.upper, 'f'));
+      await workspace.recordBaseSnapshot('f');
+    }
+    const merged = await mergeModifyWorkspaces(repo, [first, second]);
+    assert.deepEqual(merged.conflicts, []);
+    assert.equal(await fs.readlink(path.join(repo, 'f')), 'a.txt');
+    assert.equal(merged.modified_paths.includes('f'), true);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('two late regular-file siblings over a landed symlink both report and keep their bytes (T11)', async () => {
+  // An earlier settlement landed `f -> target.txt`. Two late siblings each propose a regular
+  // file `f`: the second used to convert the landed entry again and overwrite the first.
+  const repo = await makeRepo('flare-t11-landed-link-two-files-');
+  try {
+    await fs.writeFile(path.join(repo, 'target.txt'), 'landed target\n');
+    await fs.symlink('target.txt', path.join(repo, 'f'));
+    const landedOwner = { callId: 'call-landed', task: 'Land the symlink' };
+    const ownerA = { callId: 'call-a', task: 'Write file A' };
+    const ownerB = { callId: 'call-b', task: 'Write file B' };
+    const lateA = makeWorkspace(repo);
+    const lateB = makeWorkspace(repo);
+    await fs.writeFile(path.join(lateA.upper, 'f'), 'file A\n');
+    await lateA.recordBaseSnapshot('f');
+    await fs.writeFile(path.join(lateB.upper, 'f'), 'file B\n');
+    await lateB.recordBaseSnapshot('f');
+
+    const merged = await mergeModifyWorkspaces(repo, [lateA, lateB], {
+      owners: [ownerA, ownerB],
+      landed: new Map([['f', landedOwner]]),
+    });
+
+    // The landed symlink's target was preserved when the path became a regular file.
+    const conversion = merged.conflicts.find(entry => entry.owner?.callId === 'call-a');
+    assert.ok(conversion !== undefined, JSON.stringify(merged.conflicts));
+    assert.equal(conversion.kind, 'structural');
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'target.txt');
+    assert.equal(await fs.readFile(path.join(repo, 'target.txt'), 'utf8'), 'landed target\n');
+
+    // The second late sibling's proposal was not dropped either: it met the first file and
+    // both proposals survive in the merged result.
+    const second = merged.conflicts.find(entry => entry.owner?.callId === 'call-b');
+    assert.ok(second !== undefined, JSON.stringify(merged.conflicts));
+    assert.equal(second.kind, 'text');
+    const content = await fs.readFile(path.join(repo, 'f'), 'utf8');
+    assert.match(content, /file A\n/);
+    assert.match(content, /file B\n/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('single and parallel apply both keep a binary conflict binary past 8 KiB (T14)', async () => {
+  // Base, live and worker all carry a NUL past the 8 KiB mark: the single apply ran the text
+  // merge and wrote conflict markers into the binary, while the merge reported it binary.
+  const filler = Buffer.from('a'.repeat(8200), 'ascii');
+  const nul = Buffer.from([0]);
+  const base = Buffer.concat([filler, nul, Buffer.from('base\n', 'ascii')]);
+  const worker = Buffer.concat([filler, nul, Buffer.from('worker\n', 'ascii')]);
+  const live = Buffer.concat([filler, nul, Buffer.from('live\n', 'ascii')]);
+  await onBothApplyPaths(
+    'flare-t14-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'late.bin'), base);
+      await fs.writeFile(path.join(workspace.upper, 'late.bin'), worker);
+      await workspace.recordBaseSnapshot('late.bin');
+      await fs.writeFile(path.join(repo, 'late.bin'), live);
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'late.bin');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'binary', mode);
+      assert.deepEqual(conflict.candidates, ['late.bin.base', 'late.bin.theirs'], mode);
+      const stayed = await fs.readFile(path.join(repo, 'late.bin'));
+      assert.equal(stayed.equals(live), true, mode);
+      assert.equal(stayed.includes(Buffer.from('<<<<<<<', 'ascii')), false, mode);
+      assert.equal((await fs.readFile(path.join(repo, 'late.bin.base'))).equals(base), true, mode);
+      assert.equal((await fs.readFile(path.join(repo, 'late.bin.theirs'))).equals(worker), true, mode);
+    },
+  );
+});
+
+test('a content-only edit keeps a permission change the editor made (T18)', async () => {
+  await onBothApplyPaths(
+    'flare-t18-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'one\ntwo\n');
+      const edited = await workspace.edit('f', 'one', 'ONE');
+      assert.equal(edited.isError, false, edited.content);
+      await fs.chmod(path.join(repo, 'f'), 0o600);
+    },
+    async (repo, _applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'ONE\ntwo\n', mode);
+      assert.equal((await fs.stat(path.join(repo, 'f'))).mode & 0o777, 0o600, mode);
+    },
+  );
+});
+
+test('an edit over a file the editor deleted is a conflict, not a resurrection (T19)', async () => {
+  await onBothApplyPaths(
+    'flare-t19-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const edited = await workspace.edit('f', 'old', 'worker');
+      assert.equal(edited.isError, false, edited.content);
+      await fs.rm(path.join(repo, 'f'));
+    },
+    async (repo, applied, mode) => {
+      // The editor's delete stands: `f` is not recreated.
+      assert.equal(await fs.lstat(path.join(repo, 'f')).then(() => true, () => false), false, mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'text', mode);
+      assert.match(conflict.reason, /delete-vs-edit conflict — the repository no longer holds f/, mode);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n', mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+    },
+  );
+});
+
+test('a saved symlink candidate is attributed to the worker whose target it holds (T21)', async () => {
+  // Sibling A writes the regular file `f`; sibling B proposes the symlink `f -> target.txt`.
+  // Both proposals are preserved as candidates, and each candidate belongs to the worker
+  // whose bytes (or link target) it holds — not all of them to the file's sibling.
+  const repo = await makeRepo('flare-t21-');
+  try {
+    await fs.writeFile(path.join(repo, 'target.txt'), 'target\n');
+    const fileWorkspace = makeWorkspace(repo);
+    const linkWorkspace = makeWorkspace(repo);
+    const fileOwner = { callId: 'call-a', task: 'Write file f' };
+    const linkOwner = { callId: 'call-b', task: 'Link f to target.txt' };
+    const wrote = await fileWorkspace.write('f', 'file bytes\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    await fs.symlink('target.txt', path.join(linkWorkspace.upper, 'f'));
+    await linkWorkspace.recordBaseSnapshot('f');
+
+    const merged = await mergeModifyWorkspaces(repo, [fileWorkspace, linkWorkspace], {
+      owners: [fileOwner, linkOwner],
+    });
+
+    const fileCandidate = merged.conflicts
+      .flatMap(conflict => conflict.candidates)
+      .find(candidate => candidate.startsWith('f.conflict'));
+    assert.ok(fileCandidate !== undefined, JSON.stringify(merged.conflicts));
+    const owners = merged.modified_path_owners;
+    assert.equal(owners.f, fileOwner, JSON.stringify(owners));
+    assert.equal(owners['f.conflict'], fileOwner, JSON.stringify(owners));
+    assert.equal(owners['f.conflict.1'], linkOwner, JSON.stringify(owners));
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'file bytes\n');
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict.1'), 'utf8'), 'target.txt');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('replacing a directory with a file keeps entries the editor added or changed under it (T12)', async () => {
+  // Seed `f/old`; the worker runs `rm -rf f && echo A > f`; the editor adds `f/new` (or edits
+  // `f/old`) before the apply. The recursive removal used to delete it with no conflict.
+  for (const change of ['added', 'modified']) {
+    await onBothApplyPaths(
+      `flare-t12-${change}-`,
+      async (repo, workspace) => {
+        await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+        await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+        const shelled = await workspace.shell('rm -rf f && echo A > f');
+        assert.equal(shelled.isError, false, shelled.content);
+        assert.equal(workspace.deletionScopes.has('f'), true, 'the replaced subtree was captured');
+        if (change === 'added') await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+        else await fs.writeFile(path.join(repo, 'f', 'old'), 'editor edited\n');
+      },
+      async (repo, applied, mode) => {
+        const label = `${change}/${mode}`;
+        // The directory stays, with both the worker's removed entry and the editor's work.
+        assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, label);
+        const kept = change === 'added'
+          ? await fs.readFile(path.join(repo, 'f', 'new'), 'utf8')
+          : await fs.readFile(path.join(repo, 'f', 'old'), 'utf8');
+        assert.equal(kept, change === 'added' ? 'editor new\n' : 'editor edited\n', label);
+        // The incoming file is preserved beside the directory and reported.
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, `${label}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', label);
+        assert.match(conflict.reason, /the repository directory f gained entries after this worker replaced it with a file/, label);
+        assert.deepEqual(conflict.candidates, ['f.conflict'], label);
+        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', label);
+        const survivor = applied.conflicts.find(entry => entry.rel === `f/${change === 'added' ? 'new' : 'old'}`);
+        assert.ok(survivor !== undefined, `${label}: ${JSON.stringify(applied.conflicts)}`);
+        assert.match(survivor.reason, change === 'added'
+          ? /the repository entry f\/new was added after this worker replaced f; kept it/
+          : /the repository entry f\/old was changed after this worker replaced f; kept it/, label);
+        assert.equal(applied.modified_paths.includes('f'), false, label);
+        assert.deepEqual(applied.modified_paths, ['f.conflict'], label);
+      },
+    );
+  }
+
+  // Control: a directory the worker itself replaced with nothing changed under it still lands.
+  await onBothApplyPaths(
+    'flare-t12-control-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, shelled.content);
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'A\n', mode);
+      assert.deepEqual(applied.conflicts, [], mode);
+    },
+  );
+});
+
+test('replacing a directory with a symlink keeps entries the editor added under it (T12)', async () => {
+  await onBothApplyPaths(
+    'flare-t12-link-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'target.txt'), 'target\n');
+      await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'd', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf d && ln -s target.txt d');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.writeFile(path.join(repo, 'd', 'new'), 'editor new\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'd'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'd', 'new'), 'utf8'), 'editor new\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'd');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.match(conflict.reason, /the repository directory d gained entries after this worker replaced it with a symlink \(-> target\.txt\)/, mode);
+      assert.deepEqual(conflict.candidates, ['d.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'd.conflict'), 'utf8'), 'target.txt', mode);
+      assert.ok(applied.conflicts.some(entry => entry.rel === 'd/new'), `${mode}: ${JSON.stringify(applied.conflicts)}`);
+    },
+  );
+
+  // Control: the worker's own `rm -rf d && ln -s target d` with nothing added since lands.
+  await onBothApplyPaths(
+    'flare-t12-link-control-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'target.txt'), 'target\n');
+      await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'd', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf d && ln -s target.txt d');
+      assert.equal(shelled.isError, false, shelled.content);
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'd'))).isSymbolicLink(), true, mode);
+      assert.equal(await fs.readlink(path.join(repo, 'd')), 'target.txt', mode);
+      assert.deepEqual(applied.conflicts, [], mode);
+    },
+  );
+});
+
+test('a directory staged over a file the editor saved keeps the file (T13)', async () => {
+  // Repro A: the worker stages `mkdir f` while the repository has no `f`; the editor saves
+  // a regular file `f` before the apply. The single apply used to delete it for an empty dir.
+  await onBothApplyPaths(
+    'flare-t13-mkdir-over-file-',
+    async (repo, workspace, mode) => {
+      const shelled = await workspace.shell('mkdir f');
+      assert.equal(shelled.isError, false, `${mode}: ${shelled.content}`);
+      await fs.writeFile(path.join(repo, 'f'), 'editor file\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'editor file\n', mode);
+      if (mode === 'single') {
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /the repository entry f is a regular file now but was absent when this worker staged a directory there; kept the repository's entry/, mode);
+        assert.deepEqual(applied.modified_paths, [], mode);
+      }
+    },
+  );
+});
+
+test('a directory staged over an edited file keeps the edit and preserves the child (T13)', async () => {
+  // Repro B: the repository held `f=old`; the worker staged `rm f && mkdir f && echo A > f/child`;
+  // the editor saved `f=user` meanwhile. Comparing kinds alone saw file-vs-file and removed
+  // the edit for the directory.
+  await onBothApplyPaths(
+    'flare-t13-edited-obstruction-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const shelled = await workspace.shell('rm f && mkdir f && echo A > f/child');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.writeFile(path.join(repo, 'f'), 'user\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/child');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository entry f is a regular file whose content changed after this worker wrote f\/child; kept the repository's entry and preserved this change as f~child\.conflict/, mode);
+      assert.deepEqual(conflict.candidates, ['f~child.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f~child.conflict'), 'utf8'), 'A\n', mode);
+      assert.deepEqual(applied.modified_paths, ['f~child.conflict'], mode);
+    },
+  );
+
+  // Control: the same command with `f` untouched still converts the directory.
+  await onBothApplyPaths(
+    'flare-t13-edited-control-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const shelled = await workspace.shell('rm f && mkdir f && echo A > f/child');
+      assert.equal(shelled.isError, false, shelled.content);
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'child'), 'utf8'), 'A\n', mode);
+      assert.deepEqual(applied.conflicts, [], mode);
+    },
+  );
+});
+
+test('a single apply never destroys the conflict copy it reports (T16)', async () => {
+  // One worker stages `f=A` and `f.conflict/child=B`; the editor creates a directory `f`
+  // holding `f/new`. The conflict for `f` reported `f.conflict` as the saved copy of A, and
+  // the worker's own `f.conflict/child` then turned that name into a directory — A gone.
+  await onBothApplyPaths(
+    'flare-t16-',
+    async (repo, workspace) => {
+      const first = await workspace.write('f', 'A\n');
+      assert.equal(first.isError, false, first.content);
+      const second = await workspace.write('f.conflict/child', 'B\n');
+      assert.equal(second.isError, false, second.content);
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      // The reserved name is skipped: A is preserved at `f.conflict.1`, and the staged
+      // `f.conflict/child` becomes the directory `f.conflict` it needs.
+      assert.deepEqual(conflict.candidates, ['f.conflict.1'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict.1'), 'utf8'), 'A\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict', 'child'), 'utf8'), 'B\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'editor new\n', mode);
+    },
+  );
+});
+
+test('a long or occupied candidate name still preserves the bytes in both apply paths (T20)', async () => {
+  // 250-char leaf: the single apply used to throw ENAMETOOLONG writing the candidate.
+  const long = `${'n'.repeat(250)}.txt`;
+  await onBothApplyPaths(
+    'flare-t20-long-',
+    async (repo, workspace) => {
+      const wrote = await workspace.write(long, 'worker\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      await fs.mkdir(path.join(repo, long), { recursive: true });
+      await fs.writeFile(path.join(repo, long, 'inside'), 'editor\n');
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === long);
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.candidates.length, 1, mode);
+      const candidate = conflict.candidates[0];
+      assert.ok(Buffer.byteLength(candidate.split('/').pop()) <= 255, `${mode}: ${candidate.length}`);
+      assert.equal(await fs.readFile(path.join(repo, candidate), 'utf8'), 'worker\n', mode);
+      assert.equal((await fs.lstat(path.join(repo, long))).isDirectory(), true, mode);
+    },
+  );
+
+  // Short name with every `.conflict` suffix occupied: a bounded unique name is allocated.
+  await onBothApplyPaths(
+    'flare-t20-occupied-',
+    async (repo, workspace) => {
+      const wrote = await workspace.write('f', 'worker\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+      for (let index = 0; index <= 100; index += 1) {
+        const name = index === 0 ? 'f.conflict' : `f.conflict.${index}`;
+        await fs.writeFile(path.join(repo, name), `pre-existing ${index}\n`);
+      }
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.candidates.length, 1, mode);
+      const candidate = conflict.candidates[0];
+      assert.match(candidate, /^f\.conflict\.u[0-9a-f]{6}$/, mode);
+      assert.equal(await fs.readFile(path.join(repo, candidate), 'utf8'), 'worker\n', mode);
+      // Nothing that was already there was overwritten.
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'pre-existing 0\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict.100'), 'utf8'), 'pre-existing 100\n', mode);
+    },
+  );
+});

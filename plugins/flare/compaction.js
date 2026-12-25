@@ -10,9 +10,11 @@ import {
   allowedToolChoice,
   buildCompactionPrompt,
   buildCompactionSchema,
+  codeFenceLanguage,
   formatCompactionHandoff,
   parseCompactionPayload,
   strictToolsEnabled,
+  stripCodeFence,
 } from './src/catalog.js';
 import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
 
@@ -177,7 +179,9 @@ export function compactionRejectionReason(completed, raw, touchedFiles = undefin
   }
   const text = String(raw ?? '').trim();
   if (text.length === 0) return 'the compaction answer was empty';
-  if (parseCompactionPayload(text, touchedFiles) === undefined) {
+  // The same wrapper stripping the basic-fallback check applies (Round-4 T08): a fenced or
+  // labelled answer is still a structured handoff attempt and is parsed as one.
+  if (parseCompactionPayload(unwrapSummary(text), touchedFiles) === undefined) {
     return 'the compaction answer does not match the required handoff schema';
   }
   return undefined;
@@ -198,53 +202,102 @@ function summaryText(result) {
   return parts.join('\n');
 }
 
+/** The `Compacted session context:` wrapper the handoff formatter prints, in any case. */
+const SUMMARY_WRAPPER_LABEL = /^Compacted\s+session\s+context:\s*/i;
+
 /**
- * Whether `text` is (optionally fenced) JSON that parses to a plain object — i.e. the answer
- * is an attempt at the structured handoff rather than prose.
+ * Strip the wrapper layers a compaction answer may carry — a Markdown fence in any language
+ * tag and any case (```` ```JSON ````, ```` ```json ````, ```` ``` ````), and the
+ * `Compacted session context:` label line — until nothing is left to strip (Round-4 T08).
+ *
+ * The answer is classified after this, so a blank structured answer wrapped in ```` ```JSON ````
+ * or prefixed with the formatter's label is still recognised as an attempt at the handoff
+ * rather than read as prose.
  */
-function parsesAsJsonObject(text) {
-  let candidate = text.trim();
-  if (candidate.startsWith('```json')) candidate = candidate.slice(7);
-  else if (candidate.startsWith('```')) candidate = candidate.slice(3);
-  if (candidate.endsWith('```')) candidate = candidate.slice(0, -3);
-  candidate = candidate.trim();
-  if (!candidate.startsWith('{')) return false;
-  try {
-    const parsed = JSON.parse(candidate);
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
-  } catch {
-    return false;
+function unwrapSummary(text) {
+  let candidate = String(text ?? '').trim();
+  for (let pass = 0; pass < 4; pass += 1) {
+    const before = candidate;
+    candidate = stripCodeFence(candidate).trim();
+    candidate = candidate.replace(SUMMARY_WRAPPER_LABEL, '').trim();
+    if (candidate === before) break;
   }
+  return candidate;
+}
+
+/** Fence languages that claim the fenced body is JSON. */
+const JSON_FENCE_LANGUAGES = new Set(['json', 'jsonc', 'json5', 'ndjson', 'jsonl']);
+
+/**
+ * Whether a compaction answer is shaped like JSON rather than prose (Round-4 T08): it opens as
+ * an object or an array (a truncated `{"goal":"` included), or it arrived inside a fence whose
+ * language tag names JSON. Such an answer is a structured handoff attempt, so it must parse
+ * and satisfy the strict schema — never pass as a prose summary.
+ */
+function looksLikeJson(core, raw) {
+  const trimmed = core.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
+  return JSON_FENCE_LANGUAGES.has(codeFenceLanguage(raw));
 }
 
 /** The handoff labels a summary may print; a summary carrying only these says nothing. */
-const HANDOFF_LABEL_PREFIX = /^(?:Compacted session context:|Goal:|Completed edits:|Open issues:|Touched files:)/;
+const HANDOFF_LABEL_PREFIX = /^(?:Compacted\s+session\s+context:|Goal:|Completed\s+edits:|Open\s+issues:|Touched\s+files:)\s*/i;
 
-/** The content lines of a summary once the handoff labels and bullet markers are stripped. */
+/** Bold / italic / inline-code emphasis around a label (`**Goal:**`, `_Open issues:_`). */
+const EMPHASIS_WRAPPER = /^[*_`]+|[*_`]+$/g;
+
+/** A generic heading that names the document rather than saying anything in it. */
+const GENERIC_HEADING = /^(?:compacted\s+session\s+context|(?:session\s+|compaction\s+|conversation\s+)?summary|handoff)$/i;
+
+/** A Markdown heading marker, a bullet / numbered-list marker. */
+const HEADING_MARKUP = /^#{1,6}\s*/;
+const BULLET_MARKUP = /^(?:[-*+](?:\s+|$)|\d+[.)](?:\s+|$))/;
+
+/**
+ * The content lines of a summary once handoff labels, heading markup, emphasis wrappers and
+ * bullet markers are stripped (Round-3 R09, Round-4 T08).
+ *
+ * A heading-only Markdown skeleton — `## Goal:` / `## Completed edits:` / `## Open issues:` /
+ * `## Touched files:`, bold or plain — leaves nothing here, so it is boilerplate rather than a
+ * summary, while real prose (in bullets, under headings, or bare) keeps its text.
+ */
 function summaryResidue(text) {
-  return text
-    .split('\n')
-    .map(line => line.trim())
-    .map(line => line.replace(HANDOFF_LABEL_PREFIX, '').trim())
-    .map(line => line.replace(/^-\s*/, '').trim())
-    .filter(line => line.length > 0);
+  const lines = [];
+  for (const raw of text.split('\n')) {
+    let line = raw.trim();
+    for (let pass = 0; pass < 3; pass += 1) {
+      const before = line;
+      line = line.replace(HEADING_MARKUP, '').trim();
+      line = line.replace(BULLET_MARKUP, '').trim();
+      line = line.replace(EMPHASIS_WRAPPER, '').trim();
+      line = line.replace(HANDOFF_LABEL_PREFIX, '').trim();
+      if (line === before) break;
+    }
+    if (line.length === 0) continue;
+    if (GENERIC_HEADING.test(line)) continue;
+    lines.push(line);
+  }
+  return lines;
 }
 
 /**
  * Why a basic-compaction result is not a usable summary, or `undefined` when it is
- * (Round-3 R09).
+ * (Round-3 R09, Round-4 T08).
  *
  * The Flare answer was already gated by {@link compactionRejectionReason}; the basic
  * fallback's own output was returned unchecked, so a basic model that echoed the rejected
  * handoff JSON (`{"goal":" ","completed_edits":[],"open_issues":[],"touched_files":[]}`),
  * answered with whitespace, or printed only the handoff boilerplate
  * (`Compacted session context:\nGoal: \n`) still replaced thousands of tokens of live
- * history. The same rule applies to whatever the fallback produced:
+ * history. The same rule applies to whatever the fallback produced, after the wrapper the
+ * answer arrived in — a Markdown fence in any case (```` ```JSON ````), the
+ * `Compacted session context:` label — is stripped:
  * - no text at all, or only whitespace: nothing was summarized;
- * - text that parses as a JSON object: it is a structured handoff attempt, so it is usable
- *   only when `parseCompactionPayload` accepts it;
- * - text whose content is nothing but the handoff labels (`Compacted session context:`,
- *   `Goal:`, the list headers and empty bullets): the formatter's empty shell, not a summary.
+ * - JSON-shaped text (`{…}`, `[…]`, a truncated `{"goal":"`, anything in a json-tagged fence):
+ *   a structured handoff attempt, usable only when `parseCompactionPayload` accepts it — an
+ *   array, a fragment, an extra key or a blank goal is a schema violation;
+ * - text whose content is nothing but handoff labels, generic headings and their markup — the
+ *   formatter's empty shell, or a heading-only Markdown skeleton: no summary at all.
  *
  * Valid basic prose is kept as-is.
  *
@@ -253,15 +306,18 @@ function summaryResidue(text) {
  * @returns {string | undefined}
  */
 export function basicSummaryRejectionReason(result, touchedFiles = undefined) {
-  const trimmed = summaryText(result).trim();
+  const raw = summaryText(result);
+  const trimmed = raw.trim();
   if (trimmed.length === 0) return 'the summary was empty';
-  if (parsesAsJsonObject(trimmed)) {
-    if (parseCompactionPayload(trimmed, touchedFiles) === undefined) {
+  const core = unwrapSummary(trimmed);
+  if (looksLikeJson(core, trimmed)) {
+    if (parseCompactionPayload(core, touchedFiles) === undefined) {
       return 'the summary is not a valid handoff payload';
     }
     return undefined;
   }
-  if (summaryResidue(trimmed).length === 0) return 'the summary carried only handoff boilerplate';
+  if (core.length === 0) return 'the summary carried only handoff boilerplate';
+  if (summaryResidue(core).length === 0) return 'the summary carried only handoff boilerplate';
   return undefined;
 }
 
