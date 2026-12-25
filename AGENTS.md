@@ -2,16 +2,16 @@
 
 ## What this repo is & goal
 
-`dsh-tui` (CLI binaries `dsh-tui` and `dst`) is a fast, terminal-native Ink/React TUI, JSON-RPC bridge, and profile wrapper around the DeepSeek Harness (`dsh`). It exists to provide:
+`dsh-tui` (primary CLI binary `dst`; `dsh-tui` alias also installed) is a fast, terminal-native Ink/React TUI, JSON-RPC bridge, and profile wrapper around the DeepSeek Harness (`dsh`). It exists to provide:
 
 1. A personalized, security-hardened terminal UI for any `dsh` profile (`dsh-tui` default profile: slight customization based on `@deepseek-ai/dsh-base`).
 2. A customizable, `flare-code`-compatible harness (`flare` profile in `plugins/flare/`) decoupled from the Flare monorepo, taking advantage of `dsh`'s Cordis plugin architecture as a modular substrate.
 
-The target experience is a responsive coding workflow—fullscreen and inline modes, git-backed `/rewind` checkpoints with crash recovery, `/diff`, `/export`, `/config`, `/theme`, `/servers`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing (`Enter` steers, `Tab` queues), Flare `scout`/`audit`/`modify` workers (with `grep` and live reasoning tails), and `dsh-tui update` self-upgrades—while keeping core `src/` strictly profile-agnostic.
+The target experience is a responsive coding workflow—fullscreen and inline modes, git-backed `/rewind` checkpoints with crash recovery, `/btw` read-only side questions on both profiles, `/diff`, `/export`, `/config`, `/theme`, `/servers`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing (`Enter` steers, `Tab` queues), Flare `scout`/`audit`/`modify` workers (with `grep`, visual `image_pins`, and fixed-height live thinking previews), and `dst update` self-upgrades—while keeping core `src/` strictly profile-agnostic.
 
 ## Architecture seams & invariants
 
-- **Strict core/profile isolation.** `src/core/` and `src/ui/` never import `src/profiles/*` or `plugins/flare/`, and never hardcode profile tool names, slash commands, or RPC verbs. Profile behavior plugs in through `ProfileExtension` seams (`src/profiles/flare/`, `src/profiles/dst/`), enforced by `test/profile-isolation.test.ts` and `test/import-cycles.test.ts`. `plugins/flare/` ships standalone and never imports from `src/`.
+- **Strict core/profile isolation.** `src/core/` and `src/ui/` never import `src/profiles/*` or `plugins/flare/`, and never hardcode profile tool names, slash commands, or RPC verbs. Profile behavior plugs in through `ProfileExtension` seams (`src/profiles/flare/`, `src/profiles/dst/`, with shared `/btw` helpers in `src/profiles/btw.ts`), enforced by `test/profile-isolation.test.ts` and `test/import-cycles.test.ts`. `plugins/flare/` ships standalone and never imports from `src/`.
 - **Capability-gated bridge.** Register and advertise bridge RPC methods and notifications only for Cordis services actually mounted in the active profile (`src/bridge/capabilities.ts`, `src/bridge/flare.ts`, `src/bridge/dst.ts`).
 - **Fullscreen 1-row invariant & safe rendering.** Fullscreen paints exactly `viewportHeight` rows with zero embedded `\n` inside `RenderedLine` spans (`wrapParagraphs`, not `wrapSpans`), width-clamped and passed through `sanitizeRow` (`src/ui/text.ts`). Every `action: 'approval'` preview (core and profile) passes through `normalizeApprovalPreview` (`src/ui/chrome.ts`) to cap size and visibly escape control/bidi characters before sanitization so hidden escape payloads cannot slip past `v` full-command inspection.
 - **Fail-closed git neutralisation.** Snapshots, restores, `/diff`, and Flare's `git check-ignore` / git-tree helpers must never run repository-controlled hooks, `core.fsmonitor`, `diff.external`, pagers, replace refs (`GIT_NO_REPLACE_OBJECTS=1`), or `filter.*`/`diff.*` drivers. `src/state/checkpoints.ts` and `src/core/gitDiff.ts` share the `GIT_CONFIG_COUNT` neutraliser (scrubbing `GIT_CONFIG*`/`GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`/`GIT_EXTERNAL_DIFF`, listing with `LC_ALL=C` + `--null` + raw UTF-8 buffer checks, failing closed on error); `plugins/flare/src/` mirrors the neutraliser inline.
@@ -55,7 +55,7 @@ This repo is also developed and audited with Orca multi-agent orchestration (inv
 
 ## Deeper documentation (load on demand)
 
-- `README.md` — CLI flags, install/setup flows, keybindings, slash commands, config, and `dsh-tui update`.
+- `README.md` — CLI flags, install/setup flows, keybindings, slash commands, config, and `dst update`.
 - `docs/architecture.md` — attachment overlay, bridge verbs, profile isolation seam, rendering invariants, and security/checkpoint model.
 - `plugins/flare/README.md` — installing and configuring `llm-flare`, `flare-agent`, and `flare-compaction`.
-- `profiles/README.md` — the `dsh-tui` and `flare` profile templates installed by `dsh-tui setup`.
+- `profiles/README.md` — the `dsh-tui` and `flare` profile templates installed by `dst setup`.

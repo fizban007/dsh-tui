@@ -30,21 +30,21 @@ npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.
 pnpm install && pnpm build && npm link
 ```
 
-Both `dsh-tui` and `dst` are installed as CLI binaries.
+The primary CLI command is `dst` (`dsh-tui` is also installed as a collision-free alias matching the package name).
 
 ### Set up profiles
 
 ```sh
 # Vanilla dsh only (no Flare server needed):
-dsh-tui setup --only dsh-tui
-dsh-tui
+dst setup --only dsh-tui
+dst
 
 # Vanilla dsh + Flare profile:
-dsh-tui setup --flare-url http://<flare-host>:8001
-dsh-tui -p flare
+dst setup --flare-url http://<flare-host>:8001
+dst -p flare
 ```
 
-`dsh-tui setup` writes portable profiles under `$DSH_HOME/profiles` (leaving existing profiles untouched unless `--force` is passed):
+`dst setup` writes portable profiles under `$DSH_HOME/profiles` (leaving existing profiles untouched unless `--force` is passed):
 
 - **`dsh-tui`** (default) — `@deepseek-ai/dsh-base` plus the bundled progress-updates plugin.
 - **`flare`** — `@deepseek-ai/dsh-base` + headless core with the packaged `plugins/flare` plugins (`llm-flare`, `flare-agent`, `flare-compaction`).
@@ -54,11 +54,11 @@ Options: `--flare-url <url>`, `--only <dsh-tui|flare>`, `--force`, `--dsh-home <
 ### Upgrade in place
 
 ```sh
-dsh-tui update --check            # check whether a newer vX.Y.Z tag is available
-dsh-tui update                    # upgrade global install or linked git checkout in place
+dst update --check                # check whether a newer vX.Y.Z tag is available
+dst update                        # upgrade global install or linked git checkout in place
 ```
 
-`dsh-tui update` defaults to `https://github.com/fizban007/dsh-tui.git` (override with `--repo <url>` or `DSH_TUI_UPDATE_REPO`, pin with `--ref <tag|branch>`, or force with `--force`). Global npm installs build and pack in an isolated temp directory; linked git checkouts fast-forward cleanly with automatic `dist/` backup and rollback on failure or signal.
+`dst update` defaults to `https://github.com/fizban007/dsh-tui.git` (override with `--repo <url>` or `DSH_TUI_UPDATE_REPO`, pin with `--ref <tag|branch>`, or force with `--force`). Global npm installs build and pack in an isolated temp directory; linked git checkouts fast-forward cleanly with automatic `dist/` backup and rollback on failure or signal.
 
 ### Release tarball
 
@@ -72,14 +72,14 @@ npm install -g --ignore-scripts ./release/dsh-tui-<version>.tgz
 ## Usage
 
 ```sh
-dsh-tui                           # start TUI on default target (dsh-tui)
-dsh-tui -p flare                  # start TUI on the Flare profile
-dsh-tui -p <any-dsh-profile>      # attach ad-hoc to any profile in $DSH_HOME/profiles
-dsh-tui -c                        # continue the most recent session in this directory
-dsh-tui --resume [session-id]     # resume a specific session or open the picker
-dsh-tui probe [-p <name>]         # inspect route, capabilities, overlay, and diagnostics
-dsh-tui raw [--yes] "prompt"      # send one prompt and print raw JSON-RPC notifications
-dsh-tui --version                 # print version
+dst                               # start TUI on default target (dsh-tui)
+dst -p flare                      # start TUI on the Flare profile
+dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
+dst -c                            # continue the most recent session in this directory
+dst --resume [session-id]         # resume a specific session or open the picker
+dst probe [-p <name>]             # inspect route, capabilities, overlay, and diagnostics
+dst raw [--yes] "prompt"          # send one prompt and print raw JSON-RPC notifications
+dst --version                     # print version
 ```
 
 CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>`, `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
@@ -94,14 +94,15 @@ Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (
   - `Ctrl+G` external `$VISUAL`/`$EDITOR` composer with clean TTY suspend/restore
   - Smart paste folding (`[Pasted #N · M lines]` pills that expand verbatim on send and `Ctrl+G`)
   - Prompt queueing while busy (`Enter` steers at the next step boundary, `Tab` queues for auto-drain on turn completion, `↑` pops to edit)
+  - `/btw <question>` read-only side questions (available mid-turn or idle on both `dsh-tui` and `flare`)
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
   - `/export [path]` redacted Markdown export and `/status` KV-cache/token breakdown
 - **Sessions, `/fork`, and `/rewind`:**
   - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, searchable `/resume` picker, and `/fork [name]` branching.
   - Automatic per-turn git working-tree checkpoints (last 50 turns, temporary index so staged changes stay untouched, worktree-isolated, fail-closed git neutralisers) with staged crash-recovery markers (`PendingRewind`) and `/rewind 0` undo/swap.
 - **Flare profile (`-p flare`):**
-  - Two-level coordinator with isolated copy-on-write `scout`, `audit`, and `modify` workers (`read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image` on vision-capable servers).
-  - Live worker lanes with rolling tool activity, 512-char trailing reasoning preview (`Ctrl+O` / `/thinking full`), `/btw` read-only side questions off the live trunk continuation, and `/servers` mDNS discovery + live endpoint switching with credential confirmation.
+  - Two-level coordinator with isolated copy-on-write `scout`, `audit`, and `modify` workers (`read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image` and visual `image_pins` on vision-capable servers).
+  - Live worker lanes with rolling tool activity, fixed-height worker thinking preview (1 reserved row by default, 5 reserved rows in `/thinking full` for jitter-free parallel lanes), `/btw` side questions off the live trunk continuation, and `/servers` mDNS discovery + live endpoint switching with credential confirmation.
   - Structured approval modals with visible control-character escaping and `v` full-command inspection.
 
 ## Commands, Keys & Mouse
@@ -110,7 +111,7 @@ Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
 - **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rewind [n]`, `/status`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
 - **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|dark|light]`, `/mouse`, `/diag`, `/help`
-- **Profile-specific:** `/todos` (`dsh-tui` profile); `/btw <question>` and `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
+- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos` (`dsh-tui` profile); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
 - `Enter` send / steer while busy · `Tab` complete / queue while busy · `Alt+Enter` / `Ctrl+J` newline
@@ -148,14 +149,14 @@ Environment variables:
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the `dsh` installation the bridge resolves from
 - `DSH_TUI_THEME` — override theme (`auto`, `dark`, `light`)
-- `DSH_TUI_UPDATE_REPO` — override default repository URL for `dsh-tui update`
+- `DSH_TUI_UPDATE_REPO` — override default repository URL for `dst update`
 - `DSH_TUI_PROGRAM_STATUS` — set to `0` to disable OSC 7501 status reports
 - `DSH_TUI_DEBUG_LAYOUT` / `DSH_TUI_WORKER_TRACE` — opt-in dev/test layout and worker-progress trace files
 
 ## Bundled Profiles & Plugins
 
 - [plugins/flare/README.md](plugins/flare/README.md) — configuring and using the bundled Flare plugins (`llm-flare`, `flare-agent`, `flare-compaction`).
-- [profiles/README.md](profiles/README.md) — the `dsh-tui` and `flare` profile templates installed by `dsh-tui setup`.
+- [profiles/README.md](profiles/README.md) — the `dsh-tui` and `flare` profile templates installed by `dst setup`.
 
 ## Development & Contributing
 
