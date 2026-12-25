@@ -61,12 +61,8 @@ const CONTENT_RULES: readonly HygieneRule[] = [
 /** A manifest (`package.json` or `cordis*.yml`) must not point at an absolute local path. */
 const ABSOLUTE_MANIFEST_PATH = /\b(?:link|file):\//i
 
-/**
- * Directories not scanned yet: the internal design notes under `docs/` are rewritten
- * separately, and they are excluded from the npm tarball, so the packaging guard still
- * covers everything that ships.
- */
-const EXCLUDED_PREFIXES: readonly string[] = ['docs/']
+/** No directories are excluded — every tracked text file in the repo is scanned. */
+const EXCLUDED_PREFIXES: readonly string[] = []
 
 /** Files whose fixtures are deliberate synthetic literals of a guarded shape. */
 const SANCTIONED_FIXTURES: ReadonlySet<string> = new Set([

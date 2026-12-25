@@ -25,18 +25,16 @@ dsh-tui setup --flare-url http://<host>:8001
   `web-fetch-http`), the DeepSeek routes and auth providers (`llm-deepseek`,
   `llm-deepseek-account`, `deepseek-auth`, `cli-account`) and the empty
   `agent-preset-registry` — so `/model` lists only Flare models there.
-- `dsh-tui/` — `plugins/progress-updates.mjs` provides Freehand's
+- `dsh-tui/` — `plugins/progress-updates.mjs` provides a concise
   `## Progress updates` block (`dsh-tui:progress`, order 3200), mounted by path
-  the same way. The packaged profile is `@deepseek-ai/dsh-base` only — no
-  Firecrawl bundle.
+  the same way over `@deepseek-ai/dsh-base`.
 
-In a dev checkout the profiles directory can still be linked directly so
-edits take effect without copying:
+In a dev checkout the profiles directory can also be linked directly so edits
+take effect without copying:
 
 ```sh
 ln -s "$PWD/profiles/flare" ~/.dsh/profiles/flare
 ln -s "$PWD/profiles/dsh-tui" ~/.dsh/profiles/dsh-tui
-(cd profiles/dsh-tui && pnpm install)
 ```
 
 `node_modules/` and `.plugin-manager/` are runtime state and ignored by git.
