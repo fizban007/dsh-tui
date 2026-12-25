@@ -501,10 +501,40 @@ export class SessionController {
     }
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.llmModel)) void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
+    if (this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) void this.seedDefaultPermission()
   }
 
   private async refreshPreset(): Promise<void> {
     try { await this.listPresets() } catch { /* presets are optional */ }
+  }
+
+  /**
+   * Seed the session's permission preset from the bridge's own default.
+   *
+   * `state.permissionPreset` is only ever learned from a `permission/preset` session event,
+   * and dsh appends that event when it creates the session for the first prompt, `/new` or a
+   * resume. A fresh session has no server-side log yet, so the preset stayed `undefined`
+   * (no `perm` badge in the footer, no `workspace-write` in `/status`) until the first
+   * prompt — while a resumed one carried the replayed value and looked initialised. The
+   * permission catalog names dsh's own default (`defaultPreset`, `workspace-write` from
+   * `dsh-base`), so the seed reads it once when the bridge advertises the method.
+   *
+   * The seed never overwrites a preset that is already set: an explicit `/permission
+   * <preset>` (its `permission/preset` event) and a replayed preset both win, and an answer
+   * landing after the session moved on, the controller closed, the child exited or a switch
+   * began is dropped.
+   */
+  private async seedDefaultPermission(sessionId: string = this.state.sessionId): Promise<void> {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) return
+    try {
+      const catalog = await this.permissionCatalog()
+      const preset = catalog.defaultPreset
+      if (typeof preset !== 'string' || preset.length === 0) return
+      if (this.closing || this.childTerminated || this.state.switching || this.switchDepth > 0) return
+      if (this.state.sessionId !== sessionId) return
+      if (this.state.permissionPreset !== undefined) return
+      this.set({ permissionPreset: preset })
+    } catch { /* permission presets are optional */ }
   }
 
   private bridgeVersion(): number | undefined {
@@ -1514,6 +1544,9 @@ export class SessionController {
       this.addInfo([[{ text: `New session ${shortSessionId(this.state.sessionId)}`, dim: true }]])
       void this.refreshContextWindow()
       if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
+      // A brand-new session starts on dsh's default permission preset, not on whatever the
+      // session it replaced ran under (v0.5.4).
+      void this.seedDefaultPermission(sessionId)
     })
   }
 
@@ -1893,6 +1926,10 @@ export class SessionController {
     }
     void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
+    // A log whose replay carried no `permission/preset` event (an empty or older session)
+    // still reports dsh's default preset instead of leaving the state without one; a
+    // replayed preset stays authoritative (the seed never overwrites it).
+    if (permissionPreset === undefined) void this.seedDefaultPermission(sessionId)
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
   }
 

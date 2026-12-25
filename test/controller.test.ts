@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { SessionController } from '../src/ui/controller.js'
 import { askBtw, cancelBtw } from '../src/profiles/flare/state.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
 import { checkpointMetaPath, checkpointMissReason, checkpointPinRef, checkpointsPath, ensureCheckpointTreeAvailable, gitTreeSnapshot, loadCheckpoints, loadPendingRewind, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, savePendingRewind, saveRewindState, unpinSessionCheckpointTrees } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
 import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
@@ -1160,6 +1161,68 @@ describe('SessionController', () => {
     const catalog = await controller.permissionCatalog()
     expect(catalog.options.map(option => option.value)).toEqual(['workspace-write', 'read-only'])
     expect(catalog.options[0]?.description).toBe('writes allowed in the workspace')
+  })
+
+  it('seeds the default permission preset on a fresh session so both profiles show it (v0.5.4)', async () => {
+    const catalog = {
+      options: [
+        { value: 'read-only', name: 'read-only' },
+        { value: 'workspace-write', name: 'workspace-write' },
+        { value: 'danger-full-access', name: 'danger-full-access' },
+      ],
+      defaultPreset: 'workspace-write',
+    }
+    const { connection, notify, calls } = fakeConnection({ 'permission/catalog': () => catalog })
+    const controller = new SessionController(connection)
+    // A fresh session has no dsh session yet, so no `permission/preset` event has
+    // arrived — the controller asks the catalog for dsh's own default instead.
+    expect(calls.some(([method]) => method === 'permission/catalog')).toBe(true)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    expect(Object.fromEntries(controller.statusRows()).Permission).toBe('workspace-write')
+    // Both profiles now render the same footer badge from the same state.
+    const state = controller.getSnapshot()
+    expect(flareProfile.chrome?.footerBadges?.(state, 115)).toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+    expect(dstProfile.chrome?.footerBadges?.(state, 115)).toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+    expect(flareProfile.chrome?.footerBadges?.(state, 100)).toEqual([])
+    expect(dstProfile.chrome?.footerBadges?.(state, 100)).toEqual([])
+
+    // An explicit `/permission <preset>` event still wins over the seeded default.
+    const sessionId = state.sessionId
+    notify('session.event', { sessionId, event: { type: 'permission/preset', data: { preset: 'read-only' } } })
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    await Promise.resolve()
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+
+    // `/new` drops the old session's preset and seeds the default again.
+    await controller.newSession()
+    expect(controller.getSnapshot().sessionId).not.toBe(sessionId)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+  })
+
+  it('never overwrites a permission preset that arrived before the catalog answered (v0.5.4)', async () => {
+    let answer: (value: unknown) => void = () => {}
+    const gated = new Promise((resolve) => { answer = resolve })
+    const { connection, notify } = fakeConnection({
+      'permission/catalog': () => gated.then(() => ({
+        options: [{ value: 'workspace-write', name: 'workspace-write' }], defaultPreset: 'workspace-write',
+      })),
+    })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    // The explicit event lands first; the slow catalog answer must not clobber it.
+    notify('session.event', { sessionId, event: { type: 'permission/preset', data: { preset: 'danger-full-access' } } })
+    answer(undefined)
+    await gated
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
+
+    // A bridge without the catalog verb gets no seed (and no catalog request).
+    const bare = fakeConnection({}, { methods: ['session/cancel', 'llm/catalog', 'llm/model'] })
+    const unseeded = new SessionController(bare.connection)
+    await Promise.resolve()
+    expect(unseeded.getSnapshot().permissionPreset).toBeUndefined()
+    expect(bare.calls.some(([method]) => method === 'permission/catalog')).toBe(false)
   })
 
   it('reports version, overlay, and redacted stderr diagnostics', () => {
