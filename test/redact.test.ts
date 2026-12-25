@@ -43,6 +43,21 @@ describe('diagnostic redaction', () => {
     expect(urlHasCredentials('http://host:8001')).toBe(false)
     expect(urlHasCredentials('http://user:pass@host:8001')).toBe(true)
   })
+  it('redacts a userinfo that itself contains an @ (multi-@ authority)', () => {
+    // `user@foo:SECRET_PASS@evil.com` is one userinfo ending at the LAST `@` of the authority:
+    // stopping at the first `@` left `SECRET_PASS@evil.com` sitting in the output.
+    const leaked = 'ssh://user@foo:SECRET_PASS@evil.com/r.git'
+    expect(urlHasCredentials(leaked)).toBe(true)
+    expect(redactUrlCredentials(leaked)).toBe('ssh://[redacted]@evil.com/r.git')
+    expect(redactSecrets(`clone ${leaked} now`, [])).toBe('clone ssh://[redacted]@evil.com/r.git now')
+    expect(redactSecrets(`clone ${leaked} now`, [])).not.toContain('SECRET_PASS')
+    // The git+ shorthand carries the same userinfo.
+    expect(redactUrlCredentials('git+ssh://user@foo:SECRET_PASS@evil.com/r.git'))
+      .toBe('git+ssh://[redacted]@evil.com/r.git')
+    // An `@` inside the path/query is not userinfo and is left alone.
+    expect(urlHasCredentials('https://host/a@b')).toBe(false)
+    expect(redactUrlCredentials('https://host/a@b?x=c@d')).toBe('https://host/a@b?x=c@d')
+  })
 })
 
 describe('effective secret values', () => {

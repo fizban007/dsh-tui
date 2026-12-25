@@ -2976,6 +2976,65 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(stdout.text()).toContain('editedZ')
   }, 20_000)
 
+  it('yields one event-loop turn before suspending and stops the stdin handle directly (R2-M1)', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    // A real tty stream exposes its libuv handle; the App must stop that handle directly
+    // because `Socket#pause()` is a no-op while Ink keeps stdin in paused 'readable' mode.
+    let readStops = 0
+    ;(stdin as unknown as { _handle?: { readStop?: () => void } })._handle = {
+      readStop: () => { readStops += 1 },
+    }
+    let started = 0
+    const editExternal: typeof editInExternalEditor = async (_initialText, opts) => {
+      started += 1
+      opts.suspend?.()
+      return { ok: true, text: 'done', changed: true, editor: 'vim' }
+    }
+    // Record, for every `stdin.read()` Ink's `handleReadable` loop makes, whether the editor
+    // had already started. The loop's final (null) read must happen BEFORE the editor starts:
+    // that is what proves Ctrl+G yielded a turn instead of suspending inside the loop.
+    type ReadState = { started: number; chunk: string | null }
+    const reads: ReadState[] = []
+    const realRead = stdin.read.bind(stdin)
+    ;(stdin as unknown as { read: (size?: number) => string | Buffer | null }).read = (size?: number) => {
+      const chunk = realRead(size) as string | Buffer | null
+      reads.push({ started, chunk: chunk === null ? null : String(chunk) })
+      return chunk
+    }
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    await tick()
+    expect(readStops).toBe(0)
+    // Ctrl+G is dispatched from Ink's `handleReadable` loop. Suspending synchronously from
+    // inside that loop let Ink run one more `stdin.read()` (→ `Socket._read()` →
+    // `tryReadStart()`), re-arming `uv_read_start(0)` behind the editor's back.
+    reads.length = 0
+    stdin.write('\x07')
+    await tick()
+    const handled = reads.find(state => state.chunk !== null)
+    expect(handled, `no read delivered the Ctrl+G byte: ${JSON.stringify(reads)}`).toBeDefined()
+    expect(handled?.started).toBe(0)
+    // The loop re-reads stdin after dispatching the key; with the yield that final read is
+    // still before the editor starts, so Ink has already left the loop when suspend runs.
+    const afterKey = reads.slice(reads.indexOf(handled as ReadState) + 1)
+    expect(afterKey.length, `no follow-up read after the key: ${JSON.stringify(reads)}`).toBeGreaterThan(0)
+    expect(afterKey.every(state => state.started === 0), `editor started inside the loop: ${JSON.stringify(reads)}`).toBe(true)
+    // Once the yielded turn runs, the editor starts, and its `suspend` stops the stdin handle
+    // directly (readStop), even though the stream is paused rather than flowing.
+    expect(started).toBe(1)
+    expect(readStops).toBe(1)
+    app.unmount()
+    await tick()
+  }, 20_000)
+
   it('awaits an asynchronous editor, applies the edit only once it resolves and ignores Ctrl+G meanwhile', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     let release: (() => void) | undefined

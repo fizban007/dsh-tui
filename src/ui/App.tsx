@@ -579,6 +579,13 @@ export function App({
       try {
         flowStdin.pause?.()
       } catch { /* pausing a closed stdin is best effort */ }
+      // `Socket.prototype.pause()` is a no-op when the stream is not flowing (Ink keeps
+      // stdin in paused 'readable' mode) and never calls `_handle.readStop()`, so libuv
+      // would keep `uv_read_start(0)` armed and the child editor would lose keystrokes to
+      // the parent reading fd 0. Stop the handle directly as well.
+      try {
+        (stdin as unknown as { _handle?: { readStop?: () => void } })._handle?.readStop?.()
+      } catch { /* stopping a closed handle is best effort */ }
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_OFF)
       process.stdout.write(PASTE_MODE_OFF)
       if (fullscreen) process.stdout.write(EDITOR_LEAVE_SCREEN)
@@ -604,6 +611,13 @@ export function App({
     }
     void (async () => {
       try {
+        // Ctrl+G arrives inside Ink's `handleReadable` loop (`while ((chunk = stdin.read())
+        // !== null)`). Suspending the terminal synchronously from that loop still lets Ink
+        // run its next iteration — one more `stdin.read()` → `Socket._read()` →
+        // `tryReadStart()`, which re-arms `uv_read_start(0)` behind the editor child's back
+        // and steals a keystroke. Yield one turn first so the loop has exited before
+        // `suspendTerminal` takes the terminal.
+        await new Promise<void>(resolve => { setImmediate(resolve) })
         // A folded paste is handed over verbatim: the editor edits the pasted text itself,
         // not the one-line pill that stands for it in the prompt.
         const draft = expandPastePills(input, pasteStore.current)

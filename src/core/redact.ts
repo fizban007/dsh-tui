@@ -1,8 +1,15 @@
 const SECRET_KEY = /(key|token|secret|password|passwd|auth|credential)/i
 /** A value that is plainly a filesystem path, not a credential (an inherited `SSH_AUTH_SOCK`, say). */
 const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
-/** `scheme://userinfo@host` — the userinfo part can carry a password. */
-const URL_USERINFO_SOURCE = '([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/@]+)@'
+/**
+ * `scheme://userinfo@host` — the userinfo part can carry a password.
+ *
+ * The userinfo run stops only at whitespace or a path/query/fragment delimiter — never at
+ * `@` — so a userinfo that itself contains an `@` (`ssh://user@foo:SECRET@evil.com/r.git`)
+ * is matched whole up to the LAST `@` of the authority instead of leaking the password
+ * after the first one.
+ */
+const URL_USERINFO_SOURCE = '([a-z][a-z0-9+.-]*:\\/\\/)([^\\s/?#]+)@'
 
 export interface SecretScanOptions {
   /** Ignore values that are filesystem paths (used when scanning an inherited environment). */

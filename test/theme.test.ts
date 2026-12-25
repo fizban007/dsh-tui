@@ -165,6 +165,36 @@ describe('probeTerminalTheme', () => {
     expect(String(stdin.read() ?? '')).toBe('k')
   })
 
+  it('strips a truncated OSC 11 reply whose split ST terminator never arrived', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    // The terminal started replying right at the timeout: the colour payload arrived but the
+    // ST terminator (`\x1b\\`) was cut after its ESC. None of it may reach the composer.
+    stdin.emit('data', Buffer.from('ok\x1b]11;rgb:ffff/ffff/ffff\x1b'))
+    expect(await pending).toBeUndefined()
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.listenerCount('data')).toBe(0)
+    expect(String(stdin.read() ?? '')).toBe('ok')
+  })
+
+  it('strips a truncated OSC 11 introducer tail but keeps a real Esc keystroke', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    stdin.emit('data', Buffer.from('ok\x1b]1'))
+    expect(await pending).toBeUndefined()
+    expect(String(stdin.read() ?? '')).toBe('ok')
+
+    // A lone ESC at the end is a real Esc keypress, not half a reply: it is kept.
+    const escStdin = fakeStdin()
+    const { stream: escStdout } = fakeStdout()
+    const escPending = probeTerminalTheme({ stdin: escStdin, stdout: escStdout, timeoutMs: 30, env })
+    escStdin.emit('data', Buffer.from('ok\x1b'))
+    expect(await escPending).toBeUndefined()
+    expect(String(escStdin.read() ?? '')).toBe('ok\x1b')
+  })
+
   it('settles fast when a terminal answers DA1 but ignores OSC 11', async () => {
     const stdin = fakeStdin()
     const { stream: stdout } = fakeStdout()

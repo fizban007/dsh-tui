@@ -74,9 +74,12 @@ const DA1_REPLY = new RegExp(DA1_REPLY_SOURCE)
 const TERMINAL_REPLY = new RegExp(`${OSC11_REPLY_SOURCE}|${DA1_REPLY_SOURCE}`, 'g')
 /**
  * A trailing, still-incomplete reply: never unshift half an escape sequence back into
- * stdin. A lone ESC is left alone — it may be a real Esc keystroke.
+ * stdin. Covers the exact-timeout tails too — a split ST terminator (`\x1b]11;rgb:…\x1b`),
+ * a truncated OSC 11 introducer (`\x1b]11`, `\x1b]1`, `\x1b]`) and a partial DA1 reply
+ * (`\x1b[?1;2`) — so none of those bytes leak into the composer. A lone ESC is left alone:
+ * it may be a real Esc keystroke.
  */
-const PARTIAL_REPLY_TAIL = /\x1b(?:\]11(?:;[^\x07\x1b]*)?|\[[?0-9;]+)$/
+const PARTIAL_REPLY_TAIL = /\x1b(?:\](?:1(?:1(?:;[^\x07\x1b]*\x1b?)?)?)?|\[[?0-9;]*)$/
 
 /** Signals that can land while the probe owns the terminal in raw mode. */
 const PROBE_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']

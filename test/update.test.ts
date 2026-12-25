@@ -1998,6 +1998,51 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       .toBe('git+git+https://github.com/org/repo.git')
   })
 
+  it('rejects a multi-@ userinfo (ssh and git+ shorthands) without echoing the password', async () => {
+    const empty = globalRoot()
+    for (const repo of [
+      // `user@foo:SECRET_PASS@evil.com` is one userinfo ending at the LAST `@` of the authority:
+      // stopping at the first `@` saw no `:` in `user` and accepted the URL.
+      'ssh://user@foo:SECRET_PASS@evil.com/r.git',
+      'git+ssh://user@foo:SECRET_PASS@evil.com/r.git',
+      'GIT+SSH://user@foo:SECRET_PASS@evil.com/r.git',
+    ]) {
+      let caught: unknown
+      try {
+        resolveRepoUrl({ repo, packageRoot: empty, env: {} })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, repo).toBeInstanceOf(UpdateInputError)
+      const message = (caught as Error).message
+      expect(message).toContain('must not embed credentials')
+      expect(message).not.toContain('SECRET_PASS')
+      expect(message).not.toContain(repo)
+
+      const { runner, calls } = scripted()
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(2)
+      expect(calls).toHaveLength(0)
+      expect(io.errors.join('\n')).toContain('must not embed credentials')
+      expect(io.errors.join('\n')).not.toContain('SECRET_PASS')
+
+      const jsonIo = collect()
+      expect(await runUpdate({
+        packageRoot: empty, repo, json: true, runner, stdout: jsonIo.stdout, stderr: jsonIo.stderr,
+      })).toBe(2)
+      const printed = jsonIo.lines.join('\n')
+      expect(printed).not.toContain('SECRET_PASS')
+      expect(JSON.parse(printed).ok).toBe(false)
+    }
+    // The ordinary single-`@` ssh user (and a `user@host` in a path) stay allowed.
+    expect(resolveRepoUrl({ repo: 'ssh://git@github.com/fizban007/dsh-tui.git', packageRoot: empty, env: {} }))
+      .toBe('ssh://git@github.com/fizban007/dsh-tui.git')
+    expect(resolveRepoUrl({ repo: 'https://example.com/~user@host/repo.git', packageRoot: empty, env: {} }))
+      .toBe('https://example.com/~user@host/repo.git')
+  })
+
   it('redacts embedded userinfo before printing a repository URL in warnings and JSON reports', async () => {
     const root = globalRoot()
     // `ssh://git@host` is a legitimate repository URL (a user name, no password), so it is
@@ -2038,6 +2083,8 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     onAfterMove?: () => Promise<void> | void
     mergeMoves?: boolean
     buildFails?: boolean
+    /** Replaces the `npm run build` response (e.g. a build interrupted mid-clean). */
+    onBuild?: () => Promise<UpdateRunnerResult> | UpdateRunnerResult
     stubbornReset?: boolean
     lockfile?: boolean
     reinstallFails?: boolean
@@ -2091,6 +2138,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
         return { ...OK }
       }
       if (key === 'npm run build') {
+        if (options.onBuild !== undefined) return options.onBuild()
         if (options.buildFails === true) {
           // The broken target's build wiped the old output on its way to failing.
           rmSync(join(options.root, 'dist'), { recursive: true, force: true })
@@ -2168,6 +2216,36 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     expect(keys).not.toContain(`git reset --hard ${HEAD}`)
     expect(keys).not.toContain('npm run build')
     expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+  })
+
+  it('restores the backed-up dist/ when an up-to-date checkout is interrupted mid-build', async () => {
+    // Already at the target: the fast-forward is a no-op, so git never moves. The build still
+    // runs, `npm run clean` removes `dist/` before compiling, and Ctrl-C lands in that window:
+    // the checkout has nothing to reset, but its working `dist/` must come back all the same.
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
+    const { runner, calls } = statefulCheckout({
+      root,
+      mergeMoves: false,
+      onBuild: () => new Promise<UpdateRunnerResult>(resolve => {
+        rmSync(join(root, 'dist'), { recursive: true, force: true })
+        process.kill(process.pid, 'SIGINT')
+        setTimeout(() => resolve({ ok: false, status: null, stdout: '', stderr: '', error: 'interrupted' }), 20)
+      }),
+    })
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual(['update interrupted (SIGINT)'])
+    // No git reset and no rollback rebuild ran: only the pre-update backup was put back, so
+    // the install is still runnable instead of losing `dist/` with the temp backup.
+    const keys = calls.map(callKey)
+    expect(keys).not.toContain(`git reset --hard ${HEAD}`)
+    expect(keys.filter(key => key === 'npm run build')).toHaveLength(1)
+    expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
   })
 
   it('never claims a rollback when the reset did not actually restore previousHead', async () => {

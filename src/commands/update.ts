@@ -158,6 +158,10 @@ function displayRepoUrl(url: string): string {
  * every other scheme a `user:pass@` password is rejected while the normal `ssh://git@host`
  * user name stays allowed. A scp-like `git@host:path` has no `://` and is the ordinary ssh
  * form, never a credential.
+ *
+ * Only the authority — the text before the first `/`, `?` or `#` — can hold userinfo, and a
+ * userinfo can itself contain an `@` (`ssh://user@foo:SECRET@evil.com/r.git`), so the
+ * credential separator is the LAST `@` of the authority rather than the first.
  */
 function hasEmbeddedUrlCredentials(url: string): boolean {
   for (const token of url.split(/\s+/)) {
@@ -173,12 +177,14 @@ function hasEmbeddedUrlCredentials(url: string): boolean {
       let baseScheme = scheme
       while (baseScheme.startsWith('git+')) baseScheme = baseScheme.slice('git+'.length)
       const rest = token.slice(schemeEnd + 3)
-      const userinfoEnd = rest.indexOf('@')
-      if (userinfoEnd <= 0) continue
-      // An `@` inside the path/query (`https://host/a@b`) is not userinfo.
+      // An `@` inside the path/query (`https://host/a@b`) is not userinfo: only the authority
+      // (up to the first `/`, `?` or `#`) is inspected, and within it the LAST `@` ends the
+      // userinfo — `user@foo:pass@host` puts the password before the final `@`.
       const authorityEnd = rest.search(/[/?#]/)
-      if (authorityEnd >= 0 && userinfoEnd > authorityEnd) continue
-      const userinfo = rest.slice(0, userinfoEnd)
+      const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd)
+      const userinfoEnd = authority.lastIndexOf('@')
+      if (userinfoEnd <= 0) continue
+      const userinfo = authority.slice(0, userinfoEnd)
       if (baseScheme === 'http' || baseScheme === 'https') return true
       if (userinfo.includes(':')) return true
     }
@@ -958,6 +964,12 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
   // Keep a working `dist/` from before the update so a rollback whose rebuild fails can put
   // it back; whichever way the run ends, the backup directory is removed.
   const backupDir = backupDist(packageRoot)
+  /**
+   * Whether the forward `npm run build` has begun. `npm run clean` inside it removes `dist/`
+   * before compiling, so an interrupt that lands while the build runs can leave no `dist/`
+   * at all — even on an up-to-date checkout whose git state never moved.
+   */
+  let buildStarted = false
 
   /**
    * Put the checkout back where it was before the move and leave a working `dist/` behind.
@@ -975,9 +987,14 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     const movedHead = state.head.length > 0 && state.head !== previousHead
     const branchChanged = state.branch !== previousBranch
     // Nothing moved (the failed step was the move itself, or the merge was a no-op). Under a
-    // signal there is nothing to undo and no forward step ran, so report and stop; without
-    // one a failed forward build may still have damaged `dist/`, which the tail restores.
+    // signal there is nothing to undo in git and no forward step ran, so report and stop —
+    // but an up-to-date checkout's build may have started (`npm run clean` removes `dist/`)
+    // and been interrupted, leaving no output at all: put the pre-update backup back before
+    // the `finally` discards it.
     if (!movedHead && !branchChanged && signal !== undefined) {
+      if (backupDir !== undefined && (buildStarted || !existsSync(join(packageRoot, 'dist')))) {
+        restoreDistBackup(packageRoot, backupDir)
+      }
       err(label)
       return code
     }
@@ -1112,6 +1129,9 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // signal interrupted the run.
     const installError = await installDependencies(runner, packageRoot, buildEnv, 'checkout')
     if (installError !== undefined) return await rollback(installError)
+    // The build may remove `dist/` (`npm run clean`) before it compiles: an interrupt from
+    // here on must restore the backup even when the checkout itself never moved.
+    buildStarted = true
     const built = await runner('npm', ['run', 'build'], { cwd: packageRoot, env: buildEnv })
     if (!built.ok) return await rollback(`npm run build failed: ${describeFailure(built)}`)
     // A signal that lands after the build succeeded still interrupts: roll back rather than
