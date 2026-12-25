@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,6 +10,7 @@ import {
   summarizeUnifiedDiff,
   type WorkingTreeDiffOk,
 } from '../src/core/gitDiff.js'
+import { cleanGitEnv, listNeutralisableConfig, neutralConfigEntries } from '../src/state/checkpoints.js'
 
 const scratch: string[] = []
 
@@ -266,3 +267,101 @@ describe('readWorkingTreeDiff', () => {
     expect(res.files.some(file => file.path === 'a.txt' && file.unstaged)).toBe(true)
   })
 }, 30_000)
+
+/**
+ * An environment isolated from the developer's own system/global git config, so the
+ * driver listing a test asserts on depends only on the throwaway repository.
+ */
+function isolatedGitEnv(): NodeJS.ProcessEnv {
+  const home = tempDir('dsh-tui-gitdiff-home-')
+  return cleanGitEnv({
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' },
+  })
+}
+
+/** A repo whose `.gitattributes` wires `*.fx` to a `filter.fx.clean` marker script. */
+function filterRepo(markers: string, scripts: string): string {
+  const repo = gitRepo()
+  const clean = join(scripts, 'fx.sh')
+  writeFileSync(clean, `#!/bin/sh\ntouch '${join(markers, 'clean')}'\ncat\n`, 'utf8')
+  chmodSync(clean, 0o700)
+  writeFileSync(join(repo, '.gitattributes'), '*.fx filter=fx\n', 'utf8')
+  writeFileSync(join(repo, 'a.fx'), 'one\n', 'utf8')
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'attributes')
+  git(repo, 'config', 'filter.fx.clean', clean)
+  git(repo, 'config', 'filter.fx.smudge', clean)
+  writeFileSync(join(repo, 'a.fx'), 'two\n', 'utf8')
+  return repo
+}
+
+describe('git config neutraliser listing (B2)', () => {
+  it('treats git config exit 1 (no matching keys) as an empty listing, not a failure', async () => {
+    const repo = gitRepo()
+    const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
+    expect(listed).toEqual({ ok: true, stdout: '' })
+    // Nothing to neutralise beyond the base entries: the call still succeeds.
+    const entries = await neutralConfigEntries(repo, isolatedGitEnv())
+    expect(entries.map(entry => entry.key)).toEqual(['core.fsmonitor', 'diff.external', 'core.pager'])
+  })
+
+  it('lists only executable driver keys, so 100k inert diff.algorithm keys cannot hide them', async () => {
+    const markers = tempDir('dsh-tui-gitdiff-b2-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-b2-scripts-')
+    const repo = filterRepo(markers, scripts)
+    // Pad the repository config with a huge number of inert keys: the old `^(filter|diff)\.`
+    // pattern would list every one of them (and overflow a large enough padding), while
+    // the narrowed pattern never even asks for them.
+    const padding = `[diff]\n${'\talgorithm = myers\n'.repeat(120_000)}`
+    const configPath = join(repo, '.git', 'config')
+    writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}${padding}`, 'utf8')
+
+    const listed = await listNeutralisableConfig(repo, isolatedGitEnv())
+    expect(listed.ok).toBe(true)
+    const keys = listed.stdout.split('\n').map(line => line.trim()).filter(line => line.length > 0).sort()
+    expect(keys).toEqual(['filter.fx.clean', 'filter.fx.smudge'])
+    expect(listed.stdout).not.toContain('diff.algorithm')
+
+    // The clean filter is still neutralised for the real diff despite the padding.
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(readdirSync(markers)).toEqual([])
+    expect(res.unstagedDiff).toContain('a.fx')
+    expect(res.unstagedDiff).toContain('+two')
+  }, 30_000)
+
+  it('fails closed when the driver listing overflows or git errors instead of running un-neutralised git', async () => {
+    const markers = tempDir('dsh-tui-gitdiff-b2-fail-markers-')
+    const scripts = tempDir('dsh-tui-gitdiff-b2-fail-scripts-')
+    const repo = filterRepo(markers, scripts)
+
+    // Overflow: a tiny output cap cannot hold the one matching key, so the listing is
+    // untrusted and neutralisation throws rather than returning base entries only.
+    await expect(neutralConfigEntries(repo, isolatedGitEnv(), { maxBuffer: 4 }))
+      .rejects.toThrow(/cannot neutralise git configuration/)
+
+    // A failing config listing (any exit code other than 0/1) must fail the whole read:
+    // put a `git` shim first on PATH that fails only `config --get-regexp`.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    const shimDir = tempDir('dsh-tui-gitdiff-b2-shim-')
+    const shim = join(shimDir, 'git')
+    writeFileSync(
+      shim,
+      `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "--get-regexp" ]; then\n    echo "fatal: simulated config listing failure" >&2\n    exit 128\n  fi\ndone\nexec '${realGit}' "$@"\n`,
+      'utf8',
+    )
+    chmodSync(shim, 0o700)
+    const originalPath = process.env.PATH
+    let res: Awaited<ReturnType<typeof readWorkingTreeDiff>>
+    try {
+      process.env.PATH = `${shimDir}:${originalPath ?? ''}`
+      res = await readWorkingTreeDiff(repo)
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.error).toMatch(/could not neutralise git configuration/)
+    // The clean filter never ran: git itself was never asked to diff.
+    expect(readdirSync(markers)).toEqual([])
+  })
+})

@@ -25,8 +25,8 @@ import {
 } from './lines.js'
 import {
   activityLines, approvalPreview, effectiveRows, fileMenuLines, footerLine, helpCommandLines, helpGridLines, MENU_ROWS,
-  menuLines, pickerLines, pickerShown, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, queuedPromptLines,
-  statusInfoLines, type Picker, type PickerRow,
+  menuLines, pickerLines, pickerPreviewCap, pickerShown, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts,
+  queuedPromptLines, statusInfoLines, type Picker, type PickerRow,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine } from './search.js'
@@ -125,9 +125,23 @@ const LATE_TERMINAL_REPLY = new RegExp(
   'g',
 )
 
-/** Remove stray late OSC 11 / DA1 reply fragments from terminal input text. */
-export function stripLateTerminalReplies(text: string): string {
+/**
+ * How long after mount a stray OSC 11 / DA1 reply is still treated as the terminal's
+ * answer to the startup probe. Later text that merely looks like a reply (`grep "[?1c" f;
+ * echo 11;rgb:ab/cd/ef`) is ordinary typing and must pass through untouched.
+ */
+const LATE_REPLY_WINDOW_MS = 2000
+
+/**
+ * Remove stray late OSC 11 / DA1 reply fragments from terminal input text.
+ *
+ * With `withinWindow` false (typing long after the probe) only a chunk that is unmistakably
+ * a terminal reply — starting with the OSC introducer `ESC ]11;` — is stripped; anything
+ * else is returned verbatim so ordinary input can never be rewritten.
+ */
+export function stripLateTerminalReplies(text: string, withinWindow = true): string {
   if (text.length === 0) return text
+  if (!withinWindow && !text.startsWith('\x1b]11;')) return text
   let out = text.replace(LATE_TERMINAL_REPLY, '')
   if (out === text) return text
   return out
@@ -294,6 +308,15 @@ export function App({
    */
   const inputRef = useRef(input)
   inputRef.current = input
+  /**
+   * When this screen mounted. A terminal that answered the startup OSC 11 / DA1 probe only
+   * very late has a short grace window where reply-shaped input is dropped; after it, only
+   * an unmistakable reply (starting with ESC `]11;`) is stripped, so ordinary typing that
+   * happens to contain `[?1c` or `11;rgb:` passes through untouched.
+   */
+  const mountedAt = useRef(Date.now())
+  const stripLateReply = (chunk: string): string =>
+    stripLateTerminalReplies(chunk, Date.now() - mountedAt.current <= LATE_REPLY_WINDOW_MS)
   const [menuIndex, setMenuIndex] = useState(0)
   const [menuDismissed, setMenuDismissed] = useState(false)
   const [mentionIndex, setMentionIndex] = useState(0)
@@ -1442,11 +1465,14 @@ export function App({
   // a short terminal gets a shorter list rather than a list that pushes its own selection
   // off the screen. A prominent preview (an approval's command or path) takes its rows out
   // of that same budget, so the choices stay on screen beside it.
-  // The preview may take as much room as its command needs — up to PREVIEW_MAX_ROWS — but a
-  // short terminal scales it down from its own height first (rows - title/subtitle/list/
-  // hint/rule budget), so a 180-char command keeps its tail visible without ever pushing
-  // the choices off the screen.
-  const previewCap = Math.min(PREVIEW_MAX_ROWS, Math.max(2, rows - 10))
+  // The preview may take as much room as its command needs — up to PREVIEW_MAX_ROWS — but
+  // the picker's own chrome (wrapped title + subtitle, EVERY option row, the key hint) and
+  // the fullscreen transcript floor are reserved from the terminal height first, so a
+  // 180-char command keeps its tail visible on a tall screen while a 24x15 screen shrinks
+  // the preview instead of ever pushing the selected "Allow once" row off the screen.
+  const previewCap = activePicker === undefined
+    ? PREVIEW_MAX_ROWS
+    : pickerPreviewCap(activePicker, width, rows)
   const previewHeight = activePicker?.preview === undefined ? 0 : previewRowCount(activePicker.preview, width, previewCap)
   const pickerBudget = Math.max(2, Math.min(12, rows - 8 - previewHeight))
   const pickerView = activePicker === undefined ? undefined : pickerLines(activePicker, palette, width, pickerBudget, previewCap)
@@ -1721,7 +1747,9 @@ export function App({
         const step = 3 * ((event.button & 8) !== 0 ? 5 : 1)
         setDiffOverlay(current => {
           if (current === undefined) return current
-          const max = Math.max(0, buildDiffOverlayLines(current.data, current.tab, width).length - overlayViewport)
+          // Reuse the memoised rows (`overlayLines` above): rebuilding a 512 KiB overlay on
+          // every wheel tick would burn a frame for a scroll whose data did not change.
+          const max = Math.max(0, overlayLines.length - overlayViewport)
           return { ...current, scroll: Math.max(0, Math.min(max, current.scroll + direction * step)) }
         })
       }
@@ -2299,14 +2327,15 @@ export function App({
       // Text containing CR/LF without a leading Enter is a paste (e.g. a terminal without bracketed paste):
       // insert it whole rather than treating its first newline as submit — and fold it the
       // same way a bracketed paste is folded.
-      insertPastedText(stripLateTerminalReplies(normalizePaste(chunk)))
+      insertPastedText(stripLateReply(normalizePaste(chunk)))
       return
     }
     if (!key.ctrl && !key.meta && !key.escape && !key.tab && !key.return && !key.backspace && !key.delete
       && !key.upArrow && !key.downArrow && !key.leftArrow && !key.rightArrow && chunk.length > 0) {
       // A slow terminal answering the startup OSC 11/DA1 probe can deliver its reply after
-      // the probe window closed: that is not typing, so drop it instead of the draft.
-      const typed = stripLateTerminalReplies(chunk)
+      // the probe window closed: that is not typing, so drop it instead of the draft. The
+      // grace window keeps real typing that merely looks like a reply (grep "[?1c" …).
+      const typed = stripLateReply(chunk)
       if (typed.length === 0) return
       edit((value, position) => ({ value: value.slice(0, position) + typed + value.slice(position), position: position + typed.length }))
     }

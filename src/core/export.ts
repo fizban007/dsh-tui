@@ -358,7 +358,15 @@ export function writeSessionExport(
   try {
     const target = resolveExportPath(rawPath, cwd, fallbackName, env)
     const dir = dirname(target)
-    mkdirSync(dir, { recursive: true })
+    // Exported transcripts can quote tool output and env-backed config: the directory is
+    // private (0700) like the file is 0600. `mode` only applies to directories this call
+    // creates, so an existing one is tightened best effort below.
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      /* best effort: tightening a directory we cannot chmod is not a failed export */
+    }
     const temp = join(dir, `.dsh-export.${process.pid}.${Date.now()}.${++writeSequence}.tmp`)
     try {
       writeFileSync(temp, markdown, { encoding: 'utf8', flag: 'wx', mode: 0o600 })

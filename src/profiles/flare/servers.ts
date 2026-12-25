@@ -57,13 +57,16 @@ function sanitizeDisplay(text: string): string {
 /**
  * Canonical form of a server URL: parsed with `new URL` so the default port (`:80`/`:443`),
  * host casing and a trailing slash fold away — `http://gpu.lan:80/` and `http://gpu.lan`
- * name the same endpoint. Unparseable input falls back to a plain trim.
+ * name the same endpoint. A URL without a scheme (`10.0.0.5:8001`, `gpu.lan`) gets `http://`
+ * first, exactly how discovery and switching parse it, so `rm 10.0.0.5:8001` matches the
+ * saved `http://10.0.0.5:8001`. Unparseable input falls back to a plain trim.
  */
 function canonicalUrl(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return ''
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
   try {
-    const url = new URL(trimmed)
+    const url = new URL(withScheme)
     const path = url.pathname.replace(/\/+$/, '')
     return `${url.protocol}//${url.host}${path}`
   } catch {
@@ -143,6 +146,9 @@ function toServerRow(raw: DiscoveredServer): ServerRow | undefined {
   const label = url
   const parts: string[] = []
   if (current) parts.push('current')
+  // The cleartext warning leads the detail (right after `current`): a long server name can
+  // never push it off the end of the row where the picker's width clamp would hide it.
+  if (isCleartextRemote(url)) parts.push('⚠ cleartext http')
   if (name.length > 0) parts.push(name)
   if (reachable) {
     const modelId = typeof raw.modelId === 'string' && raw.modelId.length > 0 ? raw.modelId : 'flare'
@@ -154,7 +160,6 @@ function toServerRow(raw: DiscoveredServer): ServerRow | undefined {
     parts.push('offline')
   }
   if (source.length > 0 && !(current && source === 'current')) parts.push(source)
-  if (isCleartextRemote(url)) parts.push('⚠ cleartext http')
   return { url, name, label, detail: parts.join(' · '), current, reachable }
 }
 

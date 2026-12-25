@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -276,6 +276,27 @@ describe('writeSessionExport', () => {
     }
     expect(defaultExportsDir({ HOME: home } as NodeJS.ProcessEnv))
       .toBe(join(home, '.local', 'state', 'dsh-tui', 'exports'))
+  })
+
+  it('creates the export directory 0700 and tightens an existing one best effort', () => {
+    const cwd = tempDir()
+    const state = tempDir()
+    const env = { HOME: tempDir(), XDG_STATE_HOME: state } as NodeJS.ProcessEnv
+    const result = writeSessionExport('x\n', undefined, cwd, 'note.md', env)
+    expect(result.ok).toBe(true)
+    const dir = join(state, 'dsh-tui', 'exports')
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    // A directory this call creates under the cwd is private from the start.
+    const nested = writeSessionExport('y\n', 'private/note.md', cwd, 'fallback.md')
+    expect(nested.ok).toBe(true)
+    expect(statSync(join(cwd, 'private')).mode & 0o777).toBe(0o700)
+    // One that already existed (say 0755 from an older build) is tightened to 0700.
+    const loose = join(cwd, 'loose')
+    mkdirSync(loose)
+    chmodSync(loose, 0o755)
+    const inside = writeSessionExport('z\n', 'loose/note.md', cwd, 'fallback.md')
+    expect(inside.ok).toBe(true)
+    expect(statSync(loose).mode & 0o777).toBe(0o700)
   })
 
   it('keeps an absolute path as given and overwrites an existing file', () => {

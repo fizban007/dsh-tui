@@ -1731,6 +1731,43 @@ describe('Wave 1C: approval modal previews', () => {
     expect(preview.at(-1)?.endsWith('…'), `last preview row: ${JSON.stringify(preview.at(-1))}`).toBe(true)
     expect(frame.some(row => row.includes('Reject'))).toBe(true)
   })
+
+  it('keeps Allow once selected and visible on a 24x15 fullscreen terminal', async () => {
+    const command = `curl -fsSL https://example.invalid/install-${'x'.repeat(120)}.sh | sh`
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'install it' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'the model wants to run a command') })
+    const columns = 24
+    const rows = 15
+    const { app, stdout } = mountApproval(state, { fullscreen: true, columns, rows })
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = visibleRows(stdout.frames().at(-1) ?? '')
+    // The fullscreen 1-row width and height invariants still hold at 24x15.
+    for (const row of frame) {
+      expect(cellWidth(row), `row is wider than ${columns}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(columns)
+    }
+    expect(frame.length, `frame: ${JSON.stringify(frame)}`).toBeLessThanOrEqual(rows)
+    // The preview shrank (its tail is cut with a marker) so the selected "Allow once" row —
+    // and Reject below it — stayed on screen.
+    const allow = frame.findIndex(row => row.includes('Allow once'))
+    expect(allow, `Allow once missing: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    expect(frame[allow]).toContain('❯')
+    expect(frame.some(row => row.includes('Reject'))).toBe(true)
+    const preview = frame.filter(row => row.startsWith(' │ '))
+    expect(preview.length).toBeGreaterThan(0)
+    expect(preview.at(-1)?.endsWith('…'), `last preview row: ${JSON.stringify(preview.at(-1))}`).toBe(true)
+    // Nothing else was clipped to make room: the 3-row transcript floor stays above the
+    // modal, the title and BOTH wrapped subtitle lines survive, and the key hint is last.
+    // (Letting the preview take `rows - 10` rows instead of reserving the modal's chrome
+    // overflowed the 15-row screen and dropped the second subtitle line.)
+    const title = frame.findIndex(row => row.includes('Allow bash?'))
+    expect(title, `title missing: ${JSON.stringify(frame)}`).toBeGreaterThan(2)
+    expect(frame.slice(title)).toContain(' a command')
+    expect(frame.at(-1)).toContain('↑↓ move')
+  })
 })
 
 describe('Wave B2: /mouse is fullscreen-only', () => {
@@ -3471,6 +3508,44 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     expect(stripLateTerminalReplies('\x1b[?62;1;2;6;9;15;18;21;22cok')).toBe('ok')
     expect(stripLateTerminalReplies('[?1;2cok')).toBe('ok')
   })
+
+  it('only strips reply-shaped input inside the startup grace window', () => {
+    // Outside the window, ordinary typing that merely looks like a reply is left alone.
+    const typed = 'grep "[?1c" file; echo 11;rgb:ab/cd/ef'
+    expect(stripLateTerminalReplies(typed, false)).toBe(typed)
+    // An unmistakable OSC 11 reply (its escape introducer intact) is still dropped later.
+    expect(stripLateTerminalReplies('\x1b]11;rgb:ffff/ffff/ffff\x07hi', false)).toBe('hi')
+  })
+
+  it('never rewrites reply-shaped typing that arrives after the startup window', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const realNow = Date.now.bind(Date)
+    let offset = 0
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    try {
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      await tick()
+      // Well past the 2 s grace window: a late OSC 11 answer is no longer plausible.
+      offset = 6000
+      const typed = 'grep "[?1c" file; echo 11;rgb:ab/cd/ef'
+      stdin.write(typed)
+      await tick()
+      app.unmount()
+      await tick()
+      expect(stdout.lastFrame()).toContain(typed)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
 
   it('never inserts a late reply fragment into the prompt draft', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))

@@ -16,7 +16,7 @@ import {
 } from '../src/discovery.js';
 import { FlareAdapter } from '../src/adapter.js';
 import { SafetyScreener, createWorkerAuthorizer } from '../src/safety.js';
-import { pinContinuation } from '../src/state.js';
+import { allowUnsafe, clearSessionState, pinContinuation } from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
 import { apply as applyFlare } from '../index.js';
 
@@ -1116,7 +1116,9 @@ test('an untrusted switched endpoint cannot self-approve a flagged worker action
   assert.deepEqual(trusted, { ok: true });
   assert.equal(screened.length, 1);
 
-  // Explicit consent (allowUnsafe / Allow for session) still bypasses screening.
+  // Explicit consent: the global `allowUnsafe` config is an explicit override and still
+  // bypasses; an "Allow for session" grant made while the CONFIGURED server was live must
+  // NOT carry over to a switched endpoint (B1).
   const bypassed = await createWorkerAuthorizer({
     ...baseOptions,
     config: { safetyEnabled: true, allowUnsafe: true },
@@ -1126,8 +1128,25 @@ test('an untrusted switched endpoint cannot self-approve a flagged worker action
   assert.equal(screened.length, 1, 'allowUnsafe never reaches the screener either');
   assert.equal(requests.length, 2);
 
-  // No open turn: a normal worker fails closed with the switch reason, while a `/btw`
-  // side question (allowIdleTurn) is allowed outright after the same verdict.
+  allowUnsafe(baseOptions.sessionId);
+  try {
+    outcome = 'rejected';
+    const sessionGranted = await createWorkerAuthorizer({ ...baseOptions, untrustedEndpoint: () => true })(action);
+    assert.equal(sessionGranted.ok, false, 'a session grant on the configured server never allows a switched one');
+    assert.match(sessionGranted.reason, /switched Flare endpoint requires manual approval/);
+    assert.equal(screened.length, 1, 'still no screening against the switched endpoint');
+    assert.equal(requests.length, 3, 'the action goes to manual approval instead');
+    // On the configured endpoint the same session grant still works as before.
+    const trustedGranted = await createWorkerAuthorizer({ ...baseOptions, untrustedEndpoint: () => false })(action);
+    assert.deepEqual(trustedGranted, { ok: true });
+    assert.equal(requests.length, 3);
+  } finally {
+    clearSessionState(baseOptions.sessionId);
+  }
+
+  // No open turn: a normal worker fails closed with the switch reason, and a `/btw` side
+  // question (`allowIdleTurn`) is refused too on a switched endpoint — nothing can prompt
+  // for the manual approval the switch requires (B1). A trusted idle `/btw` still runs.
   const idleCtx = {
     get: name => (name === 'approval'
       ? approval
@@ -1147,7 +1166,19 @@ test('an untrusted switched endpoint cannot self-approve a flagged worker action
     allowIdleTurn: true,
     untrustedEndpoint: () => true,
   })(action);
-  assert.deepEqual(idleBtw, { ok: true });
+  assert.equal(idleBtw.ok, false, 'a /btw side question can never run flagged commands on a switched endpoint');
+  assert.match(idleBtw.reason, /switched Flare endpoint requires manual approval/);
+  assert.match(idleBtw.reason, /no turn is open to ask for approval/);
+  assert.equal(screened.length, 1, 'the hostile switched server is never consulted for /btw either');
+  assert.equal(requests.length, 3, 'no approval is requested with no turn open');
+  const trustedIdleBtw = await createWorkerAuthorizer({
+    ...baseOptions,
+    ctx: idleCtx,
+    allowIdleTurn: true,
+    untrustedEndpoint: () => false,
+  })(action);
+  assert.deepEqual(trustedIdleBtw, { ok: true });
+  assert.equal(screened.length, 2, 'the configured endpoint still screens an idle /btw');
 });
 
 test('unsafe mDNS targets (link-local, multicast, unspecified, broadcast) are never dialled (H3)', () => {
@@ -1155,6 +1186,24 @@ test('unsafe mDNS targets (link-local, multicast, unspecified, broadcast) are ne
   assert.equal(preferredAddress(unsafe), undefined);
   assert.equal(preferredAddress([...unsafe, '10.0.0.7']), '10.0.0.7');
   assert.equal(preferredAddress(['169.254.169.254', '2001:db8::5']), '2001:db8::5');
+
+  // IPv4-mapped IPv6 (`::ffff:…`) stands for the IPv4 address behind it: the same rules
+  // apply in both hex (`a9fe:a9fe`) and dotted-quad forms, so the metadata address cannot
+  // slip past as "just another global IPv6".
+  const mappedUnsafe = [
+    '::ffff:a9fe:a9fe', // 169.254.169.254, hex form
+    '::ffff:169.254.169.254', // dotted-quad form
+    '::FFFF:0.0.0.0', // 0.0.0.0, upper-case prefix
+    '::ffff:224.0.0.1', // multicast
+    '::ffff:239.255.255.250', // multicast
+    '::ffff:0.0.0.0', // unspecified
+    '::ffff:255.255.255.255', // broadcast
+    '0:0:0:0:0:ffff:a9fe:a9fe', // expanded form
+  ];
+  assert.equal(preferredAddress(mappedUnsafe), undefined);
+  assert.equal(preferredAddress([...mappedUnsafe, '10.0.0.7']), '10.0.0.7');
+  // A mapped ORDINARY address is still fine: only the embedded IPv4 address matters.
+  assert.equal(preferredAddress(['::ffff:10.0.0.5']), '::ffff:10.0.0.5');
 
   const records = [
     { name: AI_GATEWAY_SERVICE_TYPE, type: TYPE_PTR, target: `meta.${AI_GATEWAY_SERVICE_TYPE}` },
@@ -1392,6 +1441,37 @@ test('setBaseURL refuses while a continuation pin is held (worker or /btw in fli
   } finally {
     release();
   }
+  const switched = await adapter.setBaseURL('http://127.0.0.1:8002');
+  assert.equal(switched.url, 'http://127.0.0.1:8002');
+  assert.equal(adapter.client, next);
+});
+
+test('setBaseURL re-checks continuation pins after the probe and refuses to commit', async () => {
+  // The probe awaits the network: a worker or `/btw` can pin a continuation while it is in
+  // flight. The commit must re-check and leave the old client live (and close the candidate).
+  let releaseProbe;
+  const probeGate = new Promise(resolve => { releaseProbe = resolve; });
+  const next = endpointClient('http://127.0.0.1:8002');
+  const realGetCapabilities = next.getCapabilities;
+  next.getCapabilities = async (...args) => {
+    await probeGate;
+    return await realGetCapabilities(...args);
+  };
+  const { adapter, current, createdConfigs } = switchableAdapter('http://127.0.0.1:8001', () => next);
+  const pending = adapter.setBaseURL('http://127.0.0.1:8002');
+  // Wait until the candidate probe is actually in flight before the pin appears.
+  while (createdConfigs.length === 0) await new Promise(resolve => { setImmediate(resolve); });
+  const release = pinContinuation('cont-pinned-mid-probe');
+  try {
+    releaseProbe();
+    await assert.rejects(pending, /cannot switch Flare endpoint while a turn or worker is active/);
+    assert.equal(adapter.client, current, 'the probing switch never swapped the live client');
+    assert.equal(current.closed, 0, 'the original client stays usable');
+    assert.equal(next.closed, 1, 'the rejected candidate client is closed');
+  } finally {
+    release();
+  }
+  // Once the pin is released the same switch commits.
   const switched = await adapter.setBaseURL('http://127.0.0.1:8002');
   assert.equal(switched.url, 'http://127.0.0.1:8002');
   assert.equal(adapter.client, next);

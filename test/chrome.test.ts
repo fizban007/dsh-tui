@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   activityLines, approvalPreview, fileMenuLines, footerLine, helpCommandLines, helpGridLines, listWindow, menuLines,
-  pickerLines, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts, QUEUED_PROMPT_ROWS, queuedPromptLines, SHORTCUTS,
-  statusInfoLines, type Picker,
+  pickerFixedRows, pickerLines, pickerPreviewCap, PREVIEW_MAX_ROWS, previewRowCount, profileShortcuts,
+  QUEUED_PROMPT_ROWS, queuedPromptLines, SHORTCUTS, statusInfoLines, type Picker,
 } from '../src/ui/chrome.js'
 import { cellWidth } from '../src/ui/lines.js'
 import { PALETTES } from '../src/ui/theme.js'
@@ -854,6 +854,30 @@ describe('approval preview (Wave 1C)', () => {
     const preview = lines.filter(line => line.spans[0]?.text === ' │ ')
     expect(preview).toHaveLength(4)
     expect(text(preview).at(-1)?.endsWith('…')).toBe(true)
+  })
+
+  it('reserves every option row before handing the preview any rows on a short screen', () => {
+    const width = 24
+    const fixed = pickerFixedRows(approvalPicker, width)
+    // Title + wrapped subtitle + blank spacer + BOTH option rows + blank line + key hint.
+    expect(fixed).toBe(7)
+    // A 24x15 terminal: four rows go to the 3-row transcript floor plus the picker's own
+    // gap, the rest is chrome, and only what is left over may be preview.
+    expect(pickerPreviewCap(approvalPicker, width, 15)).toBe(15 - 4 - fixed)
+    expect(pickerPreviewCap(approvalPicker, width, 15)).toBe(4)
+    // Too short for the chrome itself: no preview rows at all rather than pushing a choice off.
+    for (const rows of [fixed + 3, fixed + 4]) {
+      expect(pickerPreviewCap(approvalPicker, width, rows)).toBe(0)
+    }
+    // One extra row buys one preview row, two buy two: the option rows are already reserved.
+    expect(pickerPreviewCap(approvalPicker, width, fixed + 4 + 2)).toBe(2)
+    // The cap is still bounded by PREVIEW_MAX_ROWS on a tall terminal.
+    expect(pickerPreviewCap(approvalPicker, width, 200)).toBe(PREVIEW_MAX_ROWS)
+    // A 0 cap drops the preview completely (previewRowCount agrees), never one lone row.
+    expect(previewRowCount(approvalPicker.preview, width, 0)).toBe(0)
+    const { lines } = pickerLines(approvalPicker, p, width, 4, 0)
+    expect(lines.some(line => line.spans[0]?.text === ' │ ')).toBe(false)
+    expect(text(lines).some(row => row.includes('Allow once'))).toBe(true)
   })
 
   it('collapses blank lines inside a multi-line preview so the tail stays visible', () => {

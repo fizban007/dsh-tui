@@ -131,9 +131,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // `on` rather than `once`: a `once` listener removes itself before it runs, which makes
   // Ink's `signal-exit` see itself as the only remaining listener and re-raise the signal —
   // killing the process before `onSignal` can close the controller and remove the overlay.
-  // Both are detached again with `process.off` in the `finally` below.
+  // `SIGINT` joins them so an external `kill -INT` tears the alt screen and the overlay temp
+  // dir down the same way a Ctrl+C at the prompt does. All three are detached again with
+  // `process.off` in the `finally` below.
   process.on('SIGTERM', onSignal)
   process.on('SIGHUP', onSignal)
+  process.on('SIGINT', onSignal)
   const app = render(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
@@ -151,6 +154,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     programStatus.clear()
     process.off('SIGTERM', onSignal)
     process.off('SIGHUP', onSignal)
+    process.off('SIGINT', onSignal)
     if (fullscreen) {
       process.off('exit', leaveAltScreen)
       leaveAltScreen()

@@ -222,6 +222,16 @@ export class FlareAdapter extends LlmAdapter {
       }
       throw error;
     }
+    // The probe awaited the network: a turn or a worker fork can have started meanwhile.
+    // Re-check before committing, so its continuation is never stranded on the old server.
+    if (this.activeTurns > 0 || hasActiveContinuationPins()) {
+      try {
+        nextClient.close();
+      } catch {
+        /* closing a rejected candidate is best effort */
+      }
+      throw new Error('cannot switch Flare endpoint while a turn or worker is active');
+    }
     const previous = this.client;
     this.client = nextClient;
     this.config = { ...this.config, baseURL };

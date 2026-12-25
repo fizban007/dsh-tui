@@ -3079,6 +3079,43 @@ describe('prompt queue (Wave 3A: Tab queues a follow-up while busy)', () => {
     expect(controller.getSnapshot().inFlight).toBe(false)
   })
 
+  it('counts a steer fallback to session/query so its completion cannot settle a drained turn early', async () => {
+    // This bridge advertises no `session/steer`: steer() falls back to `session/query`, whose
+    // own `session.query.completed` will arrive and has to be counted like submit's query.
+    const { connection, notify, calls } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('second')).toBe(true)
+    await controller.steer('nudge')
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'nudge' }] },
+    ])
+
+    // The turn completes and the queue drains `second` as a third outstanding query.
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    await flush()
+    expect(queries()).toEqual([
+      { sessionId, contentBlocks: [{ type: 'text', text: 'first' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'nudge' }] },
+      { sessionId, contentBlocks: [{ type: 'text', text: 'second' }] },
+    ])
+    expect(controller.getSnapshot().inFlight).toBe(true)
+
+    // The completions of `first` and of the steer's fallback query arrive late: the drained
+    // turn's own query is still outstanding, so `inFlight` must stay true.
+    notify('session.query.completed', { sessionId })
+    notify('session.query.completed', { sessionId })
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    notify('session.query.completed', { sessionId })
+    expect(controller.getSnapshot().inFlight).toBe(false)
+  })
+
   it('keeps a queue parked by a failed turn parked across a later manual completed turn', async () => {
     const { connection, notify, calls } = fakeConnection()
     const controller = new SessionController(connection)

@@ -552,8 +552,23 @@ export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
   { key: 'core.pager', value: 'cat' },
 ]
 
-/** Cap on the config listing output: a pathologically large config is still read in part. */
+/**
+ * Cap on the config listing output. The listing only ever names executable drivers (see
+ * {@link NEUTRALISABLE_CONFIG_PATTERN}), so hitting this cap means the repository config
+ * is hostile or broken — callers fail closed rather than proceed un-neutralised.
+ */
 const GIT_CONFIG_LIST_MAX_BYTES = 4 * 1024 * 1024
+
+/**
+ * The `git config` pattern matching only keys that make git EXECUTE a command: the
+ * `filter.<driver>.(clean|smudge|process)` hooks and the
+ * `diff.<driver>.(textconv|command)` helpers. Everything else (`diff.algorithm`,
+ * `diff.colorMoved`, `filter.<driver>.required`, …) is inert and is never even listed,
+ * so a repository padded with hundreds of thousands of harmless keys cannot overflow the
+ * listing or slow every git call down.
+ */
+export const NEUTRALISABLE_CONFIG_PATTERN =
+  '^(filter\\.[^.]+\\.(clean|smudge|process)|diff\\.[^.]+\\.(textconv|command))$'
 
 export interface CleanGitEnvOptions {
   /** The environment to start from (default `process.env`). */
@@ -597,6 +612,10 @@ export interface NeutralConfigOptions {
 export interface GitConfigListResult {
   ok: boolean
   stdout: string
+  /** Why the listing could not be trusted (overflow, timeout, git error); only when `!ok`. */
+  error?: string
+  /** No `git` binary on PATH: a host without git, not a hostile configuration. */
+  enoent?: boolean
 }
 
 /** The environment for the config listing itself: inherited command-scope config scrubbed. */
@@ -609,10 +628,14 @@ function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * List the configured `filter.<driver>.*` and `diff.<driver>.*` keys of the repository
- * containing `cwd`. `git config --get-regexp` exits 1 when nothing matches, which is the
- * common case; a failure, timeout or overflow yields `{ ok: false }` (on an overflow the
- * partial stdout is still returned, so every driver named so far is neutralised).
+ * List the configured executable-driver keys (`filter.<driver>.(clean|smudge|process)`,
+ * `diff.<driver>.(textconv|command)`) of the repository containing `cwd`.
+ *
+ * `git config --get-regexp` exits 1 when nothing matches, which is the common case and
+ * is reported as `{ ok: true, stdout: '' }`. Every other failure — an overflowed output
+ * buffer, a timeout, an abort, a missing `git`, any other exit code — reports
+ * `{ ok: false, error }` so callers can fail closed instead of running git with a
+ * configuration they could not neutralise.
  */
 export function listNeutralisableConfig(
   cwd: string,
@@ -630,7 +653,7 @@ export function listNeutralisableConfig(
       execFile('git', [
         '-C', cwd,
         '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
-        'config', '--get-regexp', '--name-only', '^(filter|diff)\\.',
+        'config', '--get-regexp', '--name-only', NEUTRALISABLE_CONFIG_PATTERN,
       ], {
         cwd,
         env: gitConfigListingEnv(env),
@@ -643,16 +666,36 @@ export function listNeutralisableConfig(
           resolve({ ok: true, stdout: out })
           return
         }
-        const code = (error as { code?: unknown }).code
-        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          // The listing did not fit: neutralise every driver named in the part we got.
-          resolve({ ok: false, stdout: out })
+        if (isAbortError(error) || options.signal?.aborted === true) {
+          resolve({ ok: false, stdout: '', error: 'git config listing was aborted' })
           return
         }
-        resolve({ ok: false, stdout: '' })
+        if (isMaxBufferError(error)) {
+          // The listing did not fit: we cannot know which drivers exist, so refuse.
+          resolve({ ok: false, stdout: '', error: `git config listing exceeded ${maxBuffer} bytes` })
+          return
+        }
+        const code = (error as { code?: unknown }).code
+        if (code === 'ENOENT') {
+          // No `git` binary at all: nothing can run a driver either, and callers treat a
+          // host without git as "no work tree here" rather than a failure to warn about.
+          resolve({ ok: false, stdout: '', error: 'git is not installed on PATH', enoent: true })
+          return
+        }
+        // `--get-regexp` exits 1 when no key matches: that is an empty listing, not a failure.
+        if (code === 1) {
+          resolve({ ok: true, stdout: '' })
+          return
+        }
+        if (code === 'ETIMEDOUT' || (error as { killed?: boolean }).killed === true) {
+          resolve({ ok: false, stdout: '', error: 'git config listing timed out' })
+          return
+        }
+        const detail = error.message.length > 0 ? error.message : 'git config listing failed'
+        resolve({ ok: false, stdout: '', error: detail })
       })
-    } catch {
-      resolve({ ok: false, stdout: '' })
+    } catch (error) {
+      resolve({ ok: false, stdout: '', error: error instanceof Error ? error.message : String(error) })
     }
   })
 }
@@ -662,6 +705,10 @@ export function listNeutralisableConfig(
  * (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`) plus every configured
  * `filter.<driver>.(clean|smudge|process|required=false)` and
  * `diff.<driver>.(textconv|command)` nulled out.
+ *
+ * Throws when the driver listing could not be trusted (overflow, timeout, abort, git
+ * error): a caller must never run git with a configuration it failed to neutralise, so
+ * there is no best-effort fallback — the whole operation fails closed.
  */
 export async function neutralConfigEntries(
   cwd: string,
@@ -670,6 +717,15 @@ export async function neutralConfigEntries(
 ): Promise<GitConfigEntry[]> {
   const entries: GitConfigEntry[] = BASE_NEUTRAL_CONFIG.map(entry => ({ ...entry }))
   const listed = await listNeutralisableConfig(cwd, env, options)
+  if (!listed.ok) {
+    const failure = new Error(
+      `cannot neutralise git configuration: ${listed.error ?? 'git config listing failed'}`,
+    ) as Error & { enoent?: boolean }
+    // A host without git is not a hostile configuration: carry the flag so callers can
+    // keep treating it as "no work tree here" instead of warning on every turn.
+    if (listed.enoent === true) failure.enoent = true
+    throw failure
+  }
   const filterDrivers = new Set<string>()
   const diffDrivers = new Set<string>()
   for (const line of listed.stdout.split('\n')) {
@@ -718,7 +774,10 @@ export function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitC
   return out
 }
 
-/** The environment a neutralised git call runs with (see {@link neutralConfigEntries}). */
+/**
+ * The environment a neutralised git call runs with (see {@link neutralConfigEntries}).
+ * Throws when the configuration could not be neutralised — callers must not run git then.
+ */
 export async function neutralGitEnv(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -735,18 +794,48 @@ interface GitRunOptions {
   signal?: AbortSignal
 }
 
-/** Run a git command in the neutralised environment ({@link neutralGitEnv}). */
+/**
+ * Run a git command in the neutralised environment ({@link neutralGitEnv}). Fails closed:
+ * when the configuration could not be neutralised the command is never started and the
+ * result says why, so repository config can never run a command through a fallback.
+ */
 async function gitChecked(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: GitRunOptions = {}): Promise<GitRunCode> {
-  const neutral = await neutralGitEnv(cwd, env, {
-    timeoutMs: GIT_TIMEOUT_MS,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  })
+  let neutral: NodeJS.ProcessEnv
+  try {
+    neutral = await neutralGitEnv(cwd, env, {
+      timeoutMs: GIT_TIMEOUT_MS,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+  } catch (error) {
+    if (options.signal?.aborted === true) {
+      return { ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true }
+    }
+    const enoent = (error as { enoent?: boolean } | undefined)?.enoent === true
+    return {
+      ok: false, code: null, stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      ...(enoent ? { enoent: true } : {}),
+    }
+  }
   return await rawGitChecked(args, cwd, neutral, options)
 }
 
-/** Run a git command with stdin in the neutralised environment. */
+/** Run a git command with stdin in the neutralised environment; fails closed like {@link gitChecked}. */
 async function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string, signal?: AbortSignal): Promise<GitRunCode> {
-  const neutral = await neutralGitEnv(cwd, env, { timeoutMs: GIT_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) })
+  let neutral: NodeJS.ProcessEnv
+  try {
+    neutral = await neutralGitEnv(cwd, env, { timeoutMs: GIT_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) })
+  } catch (error) {
+    if (signal?.aborted === true) {
+      return { ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true }
+    }
+    const enoent = (error as { enoent?: boolean } | undefined)?.enoent === true
+    return {
+      ok: false, code: null, stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      ...(enoent ? { enoent: true } : {}),
+    }
+  }
   return await runGitWithInput(args, cwd, neutral, input, signal)
 }
 

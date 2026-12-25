@@ -776,7 +776,10 @@ function previewRows(
     if (compacted.length === 0 || plain(compacted).trim().length === 0) continue
     for (const wrapped of wrapParagraphs(compacted, body)) rows.push(wrapped.spans)
   }
-  const cap = Math.max(1, Math.floor(Number.isFinite(maxRows) ? maxRows : PREVIEW_MAX_ROWS))
+  // A caller may pass 0 to drop the preview entirely: on a very short terminal the choices
+  // come first and the preview gets no rows at all rather than pushing them off screen.
+  const cap = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : PREVIEW_MAX_ROWS))
+  if (cap === 0) return []
   const capped = rows.length > cap
   const shown = rows.slice(0, cap)
   if (capped) {
@@ -803,6 +806,38 @@ export function previewRowCount(
 ): number {
   if (preview === undefined || preview.length === 0) return 0
   return previewRows(preview, width, maxRows).length
+}
+
+/**
+ * The rows a picker needs besides its preview: the title (one row — `fitText` clamps it),
+ * the wrapped subtitle, the blank spacer above the list, one row for EVERY option, and the
+ * blank line plus key hint under the list.
+ */
+export function pickerFixedRows(picker: Picker, width: number): number {
+  const labelWidth = Math.max(width - 2, 8)
+  let rows = 1
+  if (picker.subtitle !== undefined) {
+    for (const line of picker.subtitle.split('\n')) rows += wrapWords(line.trim(), labelWidth).length
+  }
+  rows += 1 // blank spacer between the header and the list
+  rows += effectiveRows(picker).length // every option row, none hidden behind the preview
+  rows += 2 // blank line and key hint
+  return rows
+}
+
+/**
+ * How many preview rows a picker (an approval modal above all) may take on a terminal
+ * `terminalRows` tall.
+ *
+ * The picker's own chrome — title, wrapped subtitle, every option row and the key hint —
+ * and the three-row transcript floor the fullscreen layout keeps above the picker are
+ * reserved BEFORE any preview rows are handed out, so the preview shrinks (down to none)
+ * rather than ever pushing the selected "Allow once" row off a short screen (24x15).
+ */
+export function pickerPreviewCap(picker: Picker, width: number, terminalRows: number): number {
+  const budget = Math.max(0, Math.floor(Number.isFinite(terminalRows) ? terminalRows : 0) - 4)
+  const room = budget - pickerFixedRows(picker, width)
+  return Math.max(0, Math.min(PREVIEW_MAX_ROWS, room))
 }
 
 /**

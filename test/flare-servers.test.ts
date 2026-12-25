@@ -115,12 +115,12 @@ describe('Wave 1B-2: /servers', () => {
       },
       {
         label: 'http://10.0.0.5:8001',
-        detail: 'studio · flare-max · 1M · mDNS · ⚠ cleartext http',
+        detail: '⚠ cleartext http · studio · flare-max · 1M · mDNS',
         value: 'http://10.0.0.5:8001',
       },
       {
         label: 'http://192.168.1.9:8001',
-        detail: 'offline · saved · ⚠ cleartext http',
+        detail: '⚠ cleartext http · offline · saved',
         value: 'http://192.168.1.9:8001',
       },
       { label: '↻ Rescan', detail: 'Re-run mDNS discovery and probe saved endpoints', value: '__rescan__' },
@@ -419,6 +419,27 @@ describe('v0.4.1 hardening: /servers trust model', () => {
     expect(row('https://gpu.lan:8443').detail).not.toContain('cleartext')
     expect(row('http://gpu.lan:8001').detail).toContain('⚠ cleartext http')
     expect(row('http://gpu.lan:8001').detail).toContain('studio')
+    // The warning leads the detail (right after `current`) so a long server name can never
+    // push it past the width clamp and hide it.
+    expect(row('http://gpu.lan:8001').detail?.startsWith('⚠ cleartext http')).toBe(true)
+  })
+
+  it('keeps the cleartext warning visible in front of a very long mDNS name', async () => {
+    const longName = `studio-${'x'.repeat(120)}`
+    const { controller, pickers } = harness({
+      'flare/discover-servers': () => ({
+        currentUrl: 'http://127.0.0.1:8001',
+        servers: [
+          { url: 'http://127.0.0.1:8001', name: 'local', modelId: 'flare-1', reachable: true, current: true, source: 'current' },
+          { url: 'http://10.0.0.5:8001', name: longName, modelId: 'flare-max', reachable: true, source: 'mdns' },
+        ],
+      }),
+    })
+    await runServersCommand(controller, '')
+    const row = pickers[0]!.rows.find(entry => entry.value === 'http://10.0.0.5:8001')
+    expect(row?.detail?.startsWith('⚠ cleartext http · ')).toBe(true)
+    // The warning sits inside the first 18 cells, well before the name starts.
+    expect(row?.detail?.indexOf('⚠ cleartext http')).toBeLessThan(row?.detail?.indexOf('studio-') ?? -1)
   })
 
   it('strips bidi overrides and control characters from mDNS names', async () => {
@@ -464,6 +485,31 @@ describe('v0.4.1 hardening: /servers trust model', () => {
     // And `rm http://gpu.lan` matches the saved `http://gpu.lan` written above.
     await runServersCommand(switcher.controller, 'rm http://gpu.lan')
     expect(loadPreferences().prefs.servers).toEqual([{ url: 'http://10.0.0.2:8001' }])
+  })
+
+  it('/servers rm matches schemeless URLs the way switching parses them', async () => {
+    updatePreferences({
+      servers: [
+        { url: 'http://10.0.0.5:8001', name: 'gpu' },
+        { url: 'http://gpu.lan', name: 'lan' },
+        { url: 'http://192.168.1.9:8001' },
+      ],
+    })
+    const { controller, flashes, notices } = harness({})
+    // A bare host:port and a bare host both name the saved http:// endpoint.
+    await runServersCommand(controller, 'rm 10.0.0.5:8001')
+    expect(flashes.at(-1)?.text).toBe('Removed saved server gpu')
+    expect(loadPreferences().prefs.servers).toEqual([
+      { url: 'http://gpu.lan', name: 'lan' },
+      { url: 'http://192.168.1.9:8001' },
+    ])
+    await runServersCommand(controller, 'rm gpu.lan')
+    expect(flashes.at(-1)?.text).toBe('Removed saved server lan')
+    expect(notices.at(-1)).toEqual({ text: 'Removed saved server lan', style: 'dim' })
+    expect(loadPreferences().prefs.servers).toEqual([{ url: 'http://192.168.1.9:8001' }])
+    // A schemeless rm that matches nothing still warns with the URL as typed.
+    await runServersCommand(controller, 'rm 10.9.9.9:8001')
+    expect(notices.at(-1)).toEqual({ text: 'no saved server matches 10.9.9.9:8001', style: 'warn' })
   })
 
   it('refuses to switch while a turn is running', async () => {

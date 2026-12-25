@@ -792,12 +792,19 @@ export class SessionController {
     this.append({ id: this.nextId++, kind: 'user', text: clean })
     this.set({ hint: '' })
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
+    // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
+    // own `session.query.completed` will arrive. It must be counted like `submit`'s query —
+    // an uncounted completion would decrement someone else's outstanding query to zero and
+    // clear `inFlight` on a turn the queue drain just submitted.
+    const asQuery = method === 'session/query'
+    if (asQuery) this.pendingQueryCompletions += 1
     try {
       await this.connection.client.request(method, {
         sessionId: this.state.sessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
     } catch (error) {
+      if (asQuery) this.pendingQueryCompletions = Math.max(0, this.pendingQueryCompletions - 1)
       const message = error instanceof Error ? error.message : String(error)
       this.addNotice(`steer failed: ${message}`, 'err')
     }

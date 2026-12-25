@@ -269,10 +269,20 @@ function firstLine(text: string): string {
  */
 export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff> {
   // One neutralised environment for the whole read: inherited repository pointers and
-  // command-scope config are scrubbed, and every `filter.<driver>.*` plus
-  // `diff.<driver>.(textconv|command)` this repository configures is nulled through
+  // command-scope config are scrubbed, and every `filter.<driver>.(clean|smudge|process)`
+  // plus `diff.<driver>.(textconv|command)` this repository configures is nulled through
   // `GIT_CONFIG_COUNT` (so `.gitattributes` drivers can never run during the diff).
-  const env = await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS })
+  // Fail closed: if the driver listing itself overflowed or failed, git might still run a
+  // configured driver, so no diff is produced at all.
+  let env: NodeJS.ProcessEnv
+  try {
+    env = await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS })
+  } catch (error) {
+    return {
+      ok: false,
+      error: `could not neutralise git configuration: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
   const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES, env)
   if (!root.ok) {
     if (/not a git repository/i.test(root.stderr)) {

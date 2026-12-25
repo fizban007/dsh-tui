@@ -319,6 +319,55 @@ function firstIpv6Group(address) {
   return Number.isNaN(parsed) ? undefined : parsed;
 }
 
+/** Expand an IPv6 literal into its eight 16-bit groups, or `undefined` when malformed. */
+function ipv6Groups(address) {
+  const text = address.toLowerCase();
+  // A zone id (`fe80::1%eth0`) or anything weird is not an address we will dial.
+  if (text.includes('%')) return undefined;
+  const halves = text.split('::');
+  if (halves.length > 2) return undefined;
+  const parseSide = (side) => {
+    if (side.length === 0) return [];
+    const groups = [];
+    for (const part of side.split(':')) {
+      if (part.length === 0) return undefined;
+      if (part.includes('.')) {
+        // A trailing dotted-quad (`::ffff:169.254.169.254`) is two 16-bit groups.
+        const octets = ipv4Octets(part);
+        if (octets === undefined) return undefined;
+        groups.push(((octets[0] ?? 0) << 8) | (octets[1] ?? 0), ((octets[2] ?? 0) << 8) | (octets[3] ?? 0));
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return undefined;
+      groups.push(Number.parseInt(part, 16));
+    }
+    return groups;
+  };
+  const head = parseSide(halves[0] ?? '');
+  if (head === undefined) return undefined;
+  if (halves.length === 1) return head.length === 8 ? head : undefined;
+  const tail = parseSide(halves[1] ?? '');
+  if (tail === undefined) return undefined;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return undefined;
+  return [...head, ...new Array(missing).fill(0), ...tail];
+}
+
+/**
+ * Whether four IPv4 octets name a target that must never be dialled: `0.0.0.0` ("this
+ * network"), link-local (`169.254.0.0/16`, the cloud metadata range), multicast
+ * (`224.0.0.0/4`), the reserved range and broadcast (`255.255.255.255`).
+ * @param {number[]} octets four octets 0–255.
+ * @returns {boolean} true when the address must be ignored.
+ */
+function ipv4Unsafe(octets) {
+  const [first, second] = octets;
+  if (first === 0) return true; // 0.0.0.0 ("this network") and friends
+  if (first === 169 && second === 254) return true; // link-local, e.g. 169.254.169.254
+  if (first >= 224) return true; // multicast (224/4) through reserved and 255.255.255.255
+  return false;
+}
+
 /**
  * Whether an address an mDNS responder advertised must never be dialled or listed.
  *
@@ -326,7 +375,9 @@ function firstIpv6Group(address) {
  * instance. Link-local (`169.254.0.0/16`, `fe80::/10` — the cloud metadata range),
  * multicast (`224.0.0.0/4`, `ff00::/8`), the unspecified addresses (`0.0.0.0`, `::`),
  * broadcast (`255.255.255.255`) and the rest of the reserved IPv4 space are dropped so a
- * crafted reply can never turn a `/servers` browse into an SSRF probe.
+ * crafted reply can never turn a `/servers` browse into an SSRF probe. An IPv4-mapped
+ * IPv6 address (`::ffff:a9fe:a9fe`, `::ffff:169.254.169.254`) is decoded to the IPv4
+ * address it stands for and judged by the same IPv4 rules.
  * @param {string} address candidate IP literal.
  * @returns {boolean} true when the address must be ignored.
  */
@@ -335,15 +386,24 @@ function isUnsafeAddress(address) {
   if (text.length === 0) return true;
   if (!text.includes(':')) {
     const octets = ipv4Octets(text);
-    if (octets === undefined) return false;
-    const [first, second] = octets;
-    if (first === 0) return true; // 0.0.0.0 ("this network") and friends
-    if (first === 169 && second === 254) return true; // link-local, e.g. 169.254.169.254
-    if (first >= 224) return true; // multicast (224/4) through reserved and 255.255.255.255
-    return false;
+    return octets === undefined ? false : ipv4Unsafe(octets);
   }
   const lowered = text.toLowerCase();
   if (lowered === '::' || lowered === '0:0:0:0:0:0:0:0') return true; // unspecified
+  const groups = ipv6Groups(lowered);
+  if (groups !== undefined) {
+    // IPv4-mapped IPv6 (`::ffff:0:0/96`): the last 32 bits are an IPv4 address, so judge
+    // that address by the IPv4 rules (metadata, multicast, unspecified, broadcast).
+    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+      const high = groups[6] ?? 0;
+      const low = groups[7] ?? 0;
+      return ipv4Unsafe([high >> 8, high & 0xff, low >> 8, low & 0xff]);
+    }
+    const first = groups[0] ?? 0;
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
   const group = firstIpv6Group(lowered);
   if (group === undefined) return false;
   if ((group & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local

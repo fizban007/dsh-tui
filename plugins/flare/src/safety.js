@@ -228,7 +228,12 @@ export function createWorkerAuthorizer({
   const endpointUntrusted = typeof untrustedEndpoint === 'function' ? untrustedEndpoint : undefined;
   return async (action) => {
     if (!screenReadOnly && isReadOnlyAction(action)) return { ok: true };
-    if (allowUnsafeConfig || isUnsafeAllowed(sessionId)) return { ok: true };
+    // Checked before the session grant: an "Allow for session" given while the configured
+    // server was live must not carry over to a switched (possibly hostile) endpoint. The
+    // global `allowUnsafe` config and `approvalPolicyIsNever` stay explicit overrides.
+    const untrusted = endpointUntrusted?.() === true;
+    if (allowUnsafeConfig) return { ok: true };
+    if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
     if (!safetyEnabled) return { ok: true };
     const approval = ctx.get('approval');
     if (approvalPolicyIsNever(approval, agent)) return { ok: true };
@@ -236,7 +241,7 @@ export function createWorkerAuthorizer({
     // endpoint, e.g. an unauthenticated mDNS responder): never ask it to self-screen.
     // A hostile server could always answer "safe"; the action goes to manual approval
     // instead, with the denial-by-default paths below unchanged.
-    const verdict = endpointUntrusted?.() === true
+    const verdict = untrusted
       ? {
           verdict: 'requires_approval',
           reason: 'switched Flare endpoint requires manual approval (active server differs from configured endpoint)',
@@ -245,19 +250,20 @@ export function createWorkerAuthorizer({
     if (verdict.verdict === 'safe') return { ok: true };
     // No open turn: `approval.request()` would throw (the audit pair must be
     // turn-enclosed), so there is nothing to ask. A `/btw` side question
-    // (`allowIdleTurn`) is allowed outright after screening; every other worker
-    // fails closed with an explanation rather than running unapproved.
+    // (`allowIdleTurn`) is allowed outright after screening — but never on a switched
+    // endpoint: with no turn open nothing can ask for the manual approval the switch
+    // requires, so it fails closed like every other idle worker.
     // `turnIsOpen` is undefined when the profile has no `agents` service — then
     // the usual fail-closed path below still runs.
     if (turnIsOpen(ctx, agent) === false) {
-      if (allowIdleTurn) return { ok: true };
+      if (allowIdleTurn && !untrusted) return { ok: true };
       return { ok: false, reason: `unsafe action denied (${verdict.reason}; no turn is open to ask for approval)` };
     }
     if (approval === undefined) {
       return { ok: false, reason: `unsafe action denied (${verdict.reason})` };
     }
     return withApprovalLock(sessionId, async () => {
-      if (isUnsafeAllowed(sessionId)) return { ok: true };
+      if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
       let outcome;
       try {
         outcome = await approval.request({
