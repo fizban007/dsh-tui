@@ -60,8 +60,9 @@ const OSC11_QUERY = '\x1b]11;?\x07'
 /**
  * DA1 ("what are you?") sentinel sent right after the OSC 11 query. A terminal that
  * ignores OSC 11 still answers DA1 (`\x1b[?...c`), so the probe can stop the moment that
- * reply shows up instead of waiting out the whole timeout — and nothing is left pending
- * that could arrive late and leak into the composer.
+ * reply shows up instead of waiting out the whole timeout. A terminal that answers both
+ * sends this reply a few milliseconds after the OSC 11 one, so the probe keeps owning the
+ * terminal until it lands too (otherwise the tty echoes `\x1b[?1;2;4c` onto the screen).
  */
 const DA1_QUERY = '\x1b[c'
 /** A complete OSC 11 colour reply (BEL- or ST-terminated). */
@@ -135,10 +136,18 @@ export interface ProbeThemeOptions {
  * every failure: a non-TTY, a dumb terminal, a terminal that never answers, or a raw-mode
  * error all yield `undefined` so the caller falls back to `COLORFGBG`, then `dark`.
  *
- * Raw mode is always restored — on a reply, on a DA1-only answer, on the timeout, and
- * from temporary SIGINT/SIGTERM/SIGHUP handlers should a signal land mid-probe — so this
- * must run before Ink takes over stdin. Keys typed while the probe was waiting are put
- * back with `stdin.unshift`, never swallowed.
+ * Raw mode is always restored — on the final reply, on the timeout, and from temporary
+ * SIGINT/SIGTERM/SIGHUP handlers should a signal land mid-probe — so this must run before
+ * Ink takes over stdin. Keys typed while the probe was waiting are put back with
+ * `stdin.unshift`, never swallowed.
+ *
+ * The sentinel matters for the restore point, not just for speed: a terminal that answers
+ * both queries sends the DA1 reply (`\x1b[?1;2;4c`) a few milliseconds after the OSC 11
+ * one, so restoring cooked mode the instant the OSC 11 reply parsed let the tty echo that
+ * trailing reply onto the screen at launch. The probe therefore records the OSC 11 theme,
+ * strips that reply, and keeps raw mode + the listener until the DA1 answer lands too (or
+ * the timeout expires) — both replies are then stripped before any typed keys are handed
+ * back. A terminal that ignores OSC 11 answers DA1 first, which settles at once.
  */
 export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeName | undefined> {
   const stdin = opts.stdin ?? process.stdin
@@ -155,6 +164,8 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     let wasFlowing = false
     let buffer = ''
     let timer: ReturnType<typeof setTimeout> | undefined
+    /** The theme the OSC 11 reply named: held until the trailing DA1 reply lands as well. */
+    let pendingTheme: ThemeName | undefined
     const signalHandlers: Array<[NodeJS.Signals, () => void]> = []
 
     const restoreTerminal = (): void => {
@@ -194,16 +205,22 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
     const onData = (chunk: string | Buffer): void => {
       buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
       // A reply arrives in one or two chunks; cap the buffer so a chatty terminal
-      // cannot grow it without bound while we wait for the terminator.
+      // cannot grow it without bound while we wait for the terminators.
       if (buffer.length > 8192) buffer = buffer.slice(-8192)
-      const rgb = parseOsc11Color(buffer)
-      if (rgb !== undefined) {
-        settle(isLightRgb(rgb) ? 'light' : 'dark')
-        return
+      if (pendingTheme === undefined) {
+        const rgb = parseOsc11Color(buffer)
+        if (rgb !== undefined) pendingTheme = isLightRgb(rgb) ? 'light' : 'dark'
       }
-      // A terminal that ignored OSC 11 still answers the DA1 sentinel: nothing more is
-      // coming, so stop waiting the full timeout.
-      if (DA1_REPLY.test(buffer)) settle(undefined)
+      // A terminal that ignored OSC 11 still answers the DA1 sentinel: that reply is the
+      // last one coming, so the probe can stop there (settling with whatever OSC 11 said,
+      // or `undefined` when it was ignored). Until it arrives, the probe keeps raw mode
+      // and its listener: the trailing DA1 reply to a terminal that DID answer OSC 11 must
+      // not land on a cooked tty, where the line discipline would echo it to the screen.
+      const da1Arrived = DA1_REPLY.test(buffer)
+      // Strip whichever replies are complete; typed keys and a still-incomplete reply tail
+      // stay in the buffer (the tail is dropped at settle).
+      if (pendingTheme !== undefined || da1Arrived) buffer = buffer.replace(TERMINAL_REPLY, '')
+      if (da1Arrived) settle(pendingTheme)
     }
 
     const settle = (theme: ThemeName | undefined): void => {
@@ -239,7 +256,9 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
           signalHandlers.push([signal, handler])
         } catch { /* a platform without this signal just skips it */ }
       }
-      timer = setTimeout(() => settle(undefined), Math.max(0, timeoutMs))
+      // On the timeout, settle with whatever the OSC 11 reply said: a terminal may answer
+      // OSC 11 without ever answering DA1, and the theme is still usable.
+      timer = setTimeout(() => settle(pendingTheme), Math.max(0, timeoutMs))
       stdout.write(OSC11_QUERY + DA1_QUERY)
     } catch {
       settle(undefined)

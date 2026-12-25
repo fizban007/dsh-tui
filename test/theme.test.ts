@@ -117,10 +117,52 @@ describe('probeTerminalTheme', () => {
     expect(written).toEqual(['\x1b]11;?\x07\x1b[c'])
     expect(stdin.isRaw).toBe(true)
     stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/ffff/ffff\x07'))
+    // The terminal's answer to the DA1 sentinel follows the OSC 11 reply.
+    stdin.emit('data', Buffer.from('\x1b[?1;2;4c'))
     expect(await pending).toBe('light')
     expect(stdin.isRaw).toBe(false)
     expect(stdin.rawCalls).toEqual([true, false])
     expect(stdin.listenerCount('data')).toBe(0)
+  })
+
+  it('keeps raw mode until the trailing DA1 reply lands, then strips both replies', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 1_000, env })
+    // The OSC 11 reply arrives first: the probe records the theme but must keep owning the
+    // terminal, because the DA1 reply to the sentinel is still in flight — restoring cooked
+    // mode now lets the tty echo `\x1b[?1;2;4c` onto the screen at launch.
+    stdin.emit('data', Buffer.from('a\x1b]11;rgb:ffff/ffff/ffff\x07'))
+    await sleep(10)
+    expect(stdin.isRaw).toBe(true)
+    expect(stdin.listenerCount('data')).toBe(1)
+    expect(stdin.rawCalls).toEqual([true])
+    let resolved = false
+    void pending.then(() => { resolved = true })
+    await sleep(10)
+    expect(resolved).toBe(false)
+    // Keys typed between the two replies are kept, not lost or echoed.
+    stdin.emit('data', Buffer.from('b'))
+    // The DA1 reply settles the probe with the OSC 11 theme and hands the tty back.
+    stdin.emit('data', Buffer.from('\x1b[?1;2;4c'))
+    expect(await pending).toBe('light')
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.rawCalls).toEqual([true, false])
+    expect(stdin.listenerCount('data')).toBe(0)
+    // Both terminal replies are stripped; only the typed keys come back.
+    expect(String(stdin.read() ?? '')).toBe('ab')
+  })
+
+  it('returns the OSC 11 theme at the timeout when no DA1 reply ever arrives', async () => {
+    const stdin = fakeStdin()
+    const { stream: stdout } = fakeStdout()
+    const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 30, env })
+    stdin.emit('data', Buffer.from('k\x1b]11;rgb:0000/0000/0000\x07'))
+    expect(await pending).toBe('dark')
+    expect(stdin.isRaw).toBe(false)
+    expect(stdin.rawCalls).toEqual([true, false])
+    expect(stdin.listenerCount('data')).toBe(0)
+    expect(String(stdin.read() ?? '')).toBe('k')
   })
 
   it('settles fast when a terminal answers DA1 but ignores OSC 11', async () => {
@@ -141,7 +183,7 @@ describe('probeTerminalTheme', () => {
     const stdin = fakeStdin()
     const { stream: stdout } = fakeStdout()
     const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 500, env })
-    stdin.emit('data', Buffer.from('ab\x1b]11;rgb:0000/0000/0000\x07cd'))
+    stdin.emit('data', Buffer.from('ab\x1b]11;rgb:0000/0000/0000\x07cd\x1b[?1;2c'))
     expect(await pending).toBe('dark')
     const leftover = String(stdin.read() ?? '')
     expect(leftover).toBe('abcd')
@@ -194,7 +236,7 @@ describe('probeTerminalTheme', () => {
     }
     const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 200, env, signalTarget })
     expect(live.size).toBe(3)
-    stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/ffff/ffff\x07'))
+    stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?1;2;4c'))
     expect(await pending).toBe('light')
     expect(live.size).toBe(0)
   })
@@ -206,6 +248,7 @@ describe('probeTerminalTheme', () => {
     stdin.emit('data', Buffer.from('\x1b]11;rgb:1e1e/1e1e'))
     await sleep(5)
     stdin.emit('data', Buffer.from('/1e1e\x1b\\'))
+    stdin.emit('data', Buffer.from('\x1b[?1;2;4c'))
     expect(await pending).toBe('dark')
     expect(stdin.listenerCount('data')).toBe(0)
   })
@@ -229,6 +272,7 @@ describe('probeTerminalTheme', () => {
     const pending = probeTerminalTheme({ stdin, stdout, timeoutMs: 200, env })
     stdin.emit('data', Buffer.from('\x1b[?25l\x1b]11;rgb:'))
     stdin.emit('data', Buffer.from('00/00/00\x07'))
+    stdin.emit('data', Buffer.from('\x1b[?1;2;4c'))
     expect(await pending).toBe('dark')
   })
 

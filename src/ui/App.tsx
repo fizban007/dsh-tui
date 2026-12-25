@@ -388,6 +388,13 @@ export function App({
   /** True while the external editor (Ctrl+G) owns the terminal: Ctrl+G is ignored meanwhile. */
   const editorOpen = useRef(false)
   /**
+   * The SGR mouse `stdin` 'data' listener, published by the effect near `mouseRef` so the
+   * external editor (Ctrl+G) can detach it: a 'data' listener switches stdin into flowing
+   * mode and keeps libuv reading fd 0 in parallel with the editor child, stealing about half
+   * its keystrokes while Ink is suspended.
+   */
+  const mouseInputRef = useRef<{ detach: () => void; attach: () => void } | undefined>(undefined)
+  /**
    * Folded pastes: pill id -> the verbatim text the pill stands for. The draft only ever
    * carries `[Pasted #N · M lines]`, so the store is what submit and Ctrl+G expand from.
    */
@@ -541,18 +548,37 @@ export function App({
    * `setRawMode(false)` defers its teardown to a microtask, which a blocking `spawnSync`
    * never let run, so the editor used to inherit a raw terminal.
    *
-   * What Ink does not own, `suspend`/`resume` hand over: mouse reporting, the alternate
-   * screen this UI entered itself, and bracketed paste for render modes Ink does not
-   * manage. `mouseTracking.current` is deliberately left alone — `resume` needs it to turn
-   * mouse reporting back on.
+   * What Ink does not own, `suspend`/`resume` hand over: the App's own SGR mouse `stdin`
+   * 'data' listener (which would otherwise keep libuv reading fd 0 alongside the editor and
+   * steal its keystrokes), mouse reporting, the alternate screen this UI entered itself, and
+   * bracketed paste for render modes Ink does not manage. `mouseTracking.current` is
+   * deliberately left alone — `resume` needs it to turn mouse reporting back on.
    */
   const openExternalEditor = (): void => {
     if (editorOpen.current) return
     editorOpen.current = true
     let suspended = false
+    /** Whether our `stdin` 'data' listener had the stream flowing before the editor took it. */
+    let stdinWasFlowing = false
+    // Ink types `stdin` as a web-style `ReadableStream`; the tty stream underneath carries
+    // the flow controls a real terminal handover needs.
+    const flowStdin = stdin as unknown as {
+      readableFlowing?: boolean | null
+      pause?: () => void
+      resume?: () => void
+    }
     const suspend = (): void => {
       if (suspended) return
       suspended = true
+      // Hand stdin back to the terminal for real: our SGR mouse 'data' listener put stdin
+      // into flowing mode, and detaching Ink's 'readable' reader alone leaves libuv reading
+      // fd 0 in parallel with the editor child — stealing about half its keystrokes. Detach
+      // the listener and pause the stream so the editor owns the tty alone.
+      stdinWasFlowing = flowStdin.readableFlowing === true
+      mouseInputRef.current?.detach()
+      try {
+        flowStdin.pause?.()
+      } catch { /* pausing a closed stdin is best effort */ }
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_OFF)
       process.stdout.write(PASTE_MODE_OFF)
       if (fullscreen) process.stdout.write(EDITOR_LEAVE_SCREEN)
@@ -563,6 +589,16 @@ export function App({
       if (fullscreen) process.stdout.write(EDITOR_ENTER_SCREEN)
       if (mouseTracking.current) process.stdout.write(MOUSE_TRACKING_ON)
       process.stdout.write(PASTE_MODE_ON)
+      // Hand stdin back to the TUI: re-attach the mouse listener and, when the stream was
+      // flowing before the editor, let it flow again. When it was in Ink's paused 'readable'
+      // mode instead, Ink re-attaches that reader right after this returns, which resumes
+      // reading fd 0 without forcing the stream into flowing mode behind its back.
+      mouseInputRef.current?.attach()
+      if (stdinWasFlowing) {
+        try {
+          flowStdin.resume?.()
+        } catch { /* resuming a closed stdin is best effort */ }
+      }
       // A crisp repaint: the editor painted over everything this screen owned.
       setTick(value => value + 1)
     }
@@ -1446,8 +1482,10 @@ export function App({
     const result = transform(input, cursor)
     // Typing (or pasting) the exact text of an issued pill token is literal text, not a
     // second pill: re-key the genuine pill so it keeps its stored paste and the copy stays
-    // ordinary characters (never expanded, never deleted atomically).
-    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => nextPasteId.current++)
+    // ordinary characters (never expanded, never deleted atomically). The pre-edit cursor
+    // anchors the mapping, so pasting a literal token in front of the real pill (even
+    // directly at offset 0 with no separator) still re-keys the real pill, not the copy.
+    const reconciled = reconcilePastePills(input, result.value, pasteStore.current, () => nextPasteId.current++, cursor)
     let position = result.position
     for (const rekey of reconciled.rekeys) {
       const growth = (rekey.end - rekey.start) - (rekey.oldEnd - rekey.oldStart)
@@ -1997,8 +2035,26 @@ export function App({
       pending = /^\x1b(?:\[(?:<(?:[0-9;]*)?)?)?$/.test(rest) ? rest : ''
       if (pending.length > 32) pending = ''
     }
-    stdin.on('data', onData)
-    return () => { stdin.off('data', onData) }
+    // A 'data' listener switches stdin into flowing mode, which is what keeps libuv reading
+    // fd 0. Publish attach/detach through `mouseInputRef` so Ctrl+G's `suspend` can hand the
+    // terminal to the editor child alone (and `resume` put the listener back afterwards).
+    let attached = false
+    const attach = (): void => {
+      if (attached) return
+      attached = true
+      stdin.on('data', onData)
+    }
+    const detach = (): void => {
+      if (!attached) return
+      attached = false
+      stdin.off('data', onData)
+    }
+    mouseInputRef.current = { detach, attach }
+    attach()
+    return () => {
+      detach()
+      mouseInputRef.current = undefined
+    }
   }, [stdin])
 
   useEffect(() => () => {
@@ -2045,7 +2101,8 @@ export function App({
       if (activePicker.action === 'approval') {
         // `v` toggles the full-command inspect view; while it is open the arrows and paging
         // keys scroll the command and Esc returns to the modal (it does not cancel the
-        // approval). Enter still answers the selected choice, which stays on screen.
+        // approval). Enter does nothing there — approving needs a look at the choices, so
+        // leave the inspect view first.
         if (approvalPreviewRowsTotal > 0 && !key.ctrl && !key.meta && chunk === 'v') {
           setApprovalInspect(current => !current)
           setApprovalInspectScroll(0)
@@ -2054,19 +2111,21 @@ export function App({
         if (approvalInspectActive) {
           const windowRows = Math.max(1, pickerInspectWindow(activePicker, width, pickerMaxLines ?? Math.max(1, rows - 1)))
           const maxScroll = Math.max(0, approvalPreviewRowsTotal - windowRows)
+          // Clamp the stored scroll before applying a delta: a terminal resized larger after
+          // `End` leaves the state past the new end, and the first `↑` must move at once.
+          const currentScroll = Math.min(approvalInspectScroll, maxScroll)
           const scrollTo = (next: number): void => { setApprovalInspectScroll(Math.max(0, Math.min(maxScroll, next))) }
           if (key.escape) { setApprovalInspect(false); setApprovalInspectScroll(0); return }
-          if (key.upArrow || chunk === 'k') { scrollTo(approvalInspectScroll - 1); return }
-          if (key.downArrow || chunk === 'j') { scrollTo(approvalInspectScroll + 1); return }
-          if (key.pageUp) { scrollTo(approvalInspectScroll - windowRows); return }
-          if (key.pageDown) { scrollTo(approvalInspectScroll + windowRows); return }
+          if (key.upArrow || chunk === 'k') { scrollTo(currentScroll - 1); return }
+          if (key.downArrow || chunk === 'j') { scrollTo(currentScroll + 1); return }
+          if (key.pageUp) { scrollTo(currentScroll - windowRows); return }
+          if (key.pageDown) { scrollTo(currentScroll + windowRows); return }
           if (key.home) { scrollTo(0); return }
           if (key.end) { scrollTo(maxScroll); return }
-          if (key.return) {
-            const selectedRow = pickerView.index === undefined ? undefined : effectiveRows(activePicker)[pickerView.index]
-            if (selectedRow !== undefined) void choosePicker(activePicker, selectedRow)
-            return
-          }
+          // Enter never approves from the inspect view: the arrows scroll the command, and
+          // the choice the user sees banded is the one they left behind, not a fresh look.
+          // Esc (or `v`) returns to the modal, where Enter answers the selected choice.
+          if (key.return) return
           return
         }
       }

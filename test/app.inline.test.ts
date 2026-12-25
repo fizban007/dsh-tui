@@ -1895,9 +1895,17 @@ describe('Wave 1C: approval modal previews', () => {
     expect(back.some(row => row.includes('❯ Allow once'))).toBe(true)
     expect(answers).toEqual([])
 
-    // `v` again, then Enter: the selected (visible) choice is approved from the inspect view.
+    // `v` again: Enter inside the inspect view never approves — the arrows scroll the
+    // command there, so the banded choice is not what the user is looking at.
     stdin.write('v')
     await tick()
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual([])
+    // Esc returns to the modal (still no answer), and then Enter approves the visible choice.
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 80) })
+    expect(answers).toEqual([])
     stdin.write('\r')
     await tick()
     expect(answers).toEqual(['allowed-once'])
@@ -1929,6 +1937,60 @@ describe('Wave 1C: approval modal previews', () => {
     expect(bottom.some(row => row.includes('Reject'))).toBe(true)
     expect(bottom.length).toBeLessThanOrEqual(9)
     for (const row of bottom) expect(cellWidth(row)).toBeLessThanOrEqual(20)
+    app.unmount()
+    await tick()
+  })
+
+  it('never approves with Enter inside the inspect view at 20x8', async () => {
+    const { app, stdout, stdin, answers } = mountApproval(longApprovalState(), {
+      fullscreen: true, columns: 20, rows: 8, interactiveFrames: true,
+    })
+    await tick()
+    stdin.write('v')
+    await tick()
+    const inspecting = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(inspecting.length).toBeLessThanOrEqual(8)
+    expect(inspecting.at(-1)).toContain('v/esc')
+    // The arrows scroll the command in this view, so Enter must not answer the approval.
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual([])
+    // Esc returns to the modal without answering, and there Enter approves the visible choice.
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 80) })
+    expect(answers).toEqual([])
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+    app.unmount()
+    await tick()
+  })
+
+  it('moves on the first ↑ after End when the terminal was resized larger', async () => {
+    const { app, stdout, stdin } = mountApproval(longApprovalState(), {
+      fullscreen: true, columns: 20, rows: 8, interactiveFrames: true,
+    })
+    await tick()
+    stdin.write('v')
+    await tick()
+    // `End` scrolls the command to its tail at 20 columns.
+    stdin.write('\x1b[F')
+    await tick()
+    const atEnd = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(atEnd.filter(row => row.startsWith(' │ ')).join('')).toContain('| sh')
+    // A wider terminal needs fewer rows for the same command: the stored scroll is now past
+    // its new maximum, and the first ↑ must still move immediately.
+    stdout.columns = 60
+    stdout.emit('resize')
+    await tick()
+    const afterResize = visibleRows(stdout.frames().at(-1) ?? '')
+    const resizedPreview = afterResize.filter(row => row.startsWith(' │ ')).join('\n')
+    stdin.write('\x1b[A')
+    await tick()
+    const afterUp = visibleRows(stdout.frames().at(-1) ?? '')
+    const upPreview = afterUp.filter(row => row.startsWith(' │ ')).join('\n')
+    expect(upPreview, `preview did not move after resize: ${JSON.stringify(afterUp)}`).not.toBe(resizedPreview)
+    expect(afterUp.length).toBeLessThanOrEqual(8)
     app.unmount()
     await tick()
   })
@@ -2868,6 +2930,50 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     expect(restored).toContain('\x1b[?1049h')
     expect(restored).toContain('\x1b[?2004h')
     expect(restored).toContain('\x1b[?1000h')
+  }, 20_000)
+
+  it('detaches and pauses the parent stdin listener while the editor owns the terminal', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    let stream: PassThrough | undefined
+    let releaseEditor: (() => void) | undefined
+    let during: { listeners: number; paused: boolean; flowing: boolean | null } | undefined
+    let after: { listeners: number; paused: boolean } | undefined
+    const editExternal: typeof editInExternalEditor = async (_initialText, opts) => {
+      opts.suspend?.()
+      await new Promise<void>((resolve) => { releaseEditor = resolve })
+      const stdin = stream as PassThrough
+      during = { listeners: stdin.listenerCount('data'), paused: stdin.isPaused(), flowing: stdin.readableFlowing }
+      opts.resume?.()
+      after = { listeners: stdin.listenerCount('data'), paused: stdin.isPaused() }
+      return { ok: true, text: 'edited', changed: true, editor: 'vim' }
+    }
+    const { app, stdin, stdout } = mountEditor(controller, editExternal)
+    stream = stdin
+    await tick()
+    // The App owns a direct stdin 'data' listener for SGR mouse reports. Left attached while
+    // Ink is suspended it kept libuv reading fd 0 alongside the editor child, stealing about
+    // half its keystrokes.
+    const baseline = stdin.listenerCount('data')
+    expect(baseline).toBeGreaterThan(0)
+    const pre = { listeners: baseline, paused: stdin.isPaused() }
+    stdin.write('\x07')
+    await tick()
+    // While the editor runs: the listener is detached and the stream is paused, so the
+    // parent reads nothing from fd 0 while the editor child owns the terminal.
+    expect(releaseEditor).toBeDefined()
+    expect(stdin.listenerCount('data')).toBe(baseline - 1)
+    expect(stdin.isPaused()).toBe(true)
+    releaseEditor?.()
+    await tick()
+    expect(during).toEqual({ listeners: baseline - 1, paused: true, flowing: false })
+    // Resume puts the listener back and restores the stream's pre-editor state, so typing
+    // works again afterwards.
+    expect(after).toEqual(pre)
+    stdin.write('Z')
+    await tick()
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('editedZ')
   }, 20_000)
 
   it('awaits an asynchronous editor, applies the edit only once it resolves and ignores Ctrl+G meanwhile', async () => {

@@ -1010,4 +1010,42 @@ describe('approval modal on short terminals (v0.4.2)', () => {
     // The choices are not optional in the inspect view: every option row is still painted.
     expect(bottomOut.some(row => row.includes('Reject'))).toBe(true)
   })
+
+  it('windows stacked detail rows inside maxLines instead of overflowing the frame', () => {
+    // A rewind confirmation and a three-choice approval whose wrapped descriptions are
+    // taller than a small terminal: the list windows instead of pushing rows past the frame.
+    const rewind: Picker = {
+      action: 'rewind-confirm', title: 'Rewind',
+      subtitle: 'Second turn — the working tree will go back with the conversation',
+      rows: [
+        { label: 'Rewind conversation & restore files', detail: 'the working tree goes back too and loses every uncommitted edit', value: 'tree' },
+        { label: 'Rewind conversation only', detail: 'the working tree stays exactly as it is right now', value: 'conversation' },
+      ],
+      index: 0, filter: '', filterable: false,
+    }
+    const detailed: Picker = {
+      ...longPicker,
+      rows: [
+        { label: 'Allow once', detail: 'run this command one time only', value: 'allowed-once' },
+        { label: 'Allow for session', detail: 'allow every flagged action until the session ends', value: 'allowed-session' },
+        { label: 'Reject', detail: 'do not run it and tell the model why', value: 'rejected' },
+      ],
+    }
+    for (const picker of [rewind, detailed]) {
+      for (const [width, rows] of [[20, 8], [20, 9], [24, 8], [30, 10]] as Array<[number, number]>) {
+        const maxLines = pickerLineBudget(picker, width, rows)
+        const { lines, index, lineRows } = pickerLines(picker, p, width, 10, PREVIEW_MAX_ROWS, { maxLines, reserveLines: 3 })
+        const out = text(lines)
+        // Never taller than the picker budget, never wider than the terminal.
+        expect(lines.length, `${picker.action} at ${width}x${rows}: ${JSON.stringify(out)}`).toBeLessThanOrEqual(maxLines)
+        for (const row of out) {
+          expect(cellWidth(row), `${picker.action} width at ${width}x${rows}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+        }
+        // The selection is the row that is actually painted, with the band on it.
+        expect(index, `${picker.action} index at ${width}x${rows}`).toBe(0)
+        expect(lineRows, `${picker.action} painted row at ${width}x${rows}`).toContain(0)
+        expect(out.some(row => row.includes('❯')), `${picker.action} band at ${width}x${rows}`).toBe(true)
+      }
+    }
+  })
 })

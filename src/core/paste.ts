@@ -145,8 +145,28 @@ export interface PastePillRekey {
  * Locate the single contiguous replacement between an old and a new draft: the common
  * prefix, where the old value's untouched tail starts, and the length delta. Every edit the
  * composer makes (insert, delete, paste) is one such replacement.
+ *
+ * When the composer hands over the pre-edit cursor position (`anchor`) and the edit is a
+ * pure insertion exactly there, that anchor is authoritative: prefix/suffix matching alone
+ * is ambiguous when the inserted text repeats what already sits at the cursor (pasting the
+ * literal token `[Pasted #1 · 7 lines]` at offset 0 in front of the genuine `#1` pill makes
+ * the common prefix cover the whole old value, which would misplace the genuine pill onto
+ * the freshly pasted literal). Checking the anchored split first resolves that case: every
+ * offset before `anchor` is unchanged and every offset at or after it shifts by the delta.
  */
-function editMapping(oldValue: string, newValue: string): { prefix: number; oldEnd: number; delta: number } {
+function editMapping(
+  oldValue: string,
+  newValue: string,
+  anchor?: number,
+): { prefix: number; oldEnd: number; delta: number } {
+  if (typeof anchor === 'number' && Number.isFinite(anchor)) {
+    const at = Math.max(0, Math.min(oldValue.length, Math.floor(anchor)))
+    const head = oldValue.slice(0, at)
+    const tail = oldValue.slice(at)
+    if (newValue.length >= oldValue.length && newValue.startsWith(head) && newValue.endsWith(tail)) {
+      return { prefix: at, oldEnd: at, delta: newValue.length - oldValue.length }
+    }
+  }
   const min = Math.min(oldValue.length, newValue.length)
   let prefix = 0
   while (prefix < min && oldValue.charCodeAt(prefix) === newValue.charCodeAt(prefix)) prefix += 1
@@ -169,19 +189,23 @@ function editMapping(oldValue: string, newValue: string): { prefix: number; oldE
  * now names nothing — and stays ordinary text (never expanded, never deleted atomically).
  *
  * The genuine occurrences are identified by mapping the pre-edit matches through the
- * edit's single contiguous replacement; an occurrence whose token was edited (or which
- * cannot be found at its mapped offset) is treated as destroyed and left to pruning.
- * Re-keys are applied right to left and reported with their spans so the caller can move
- * the cursor the way a length change demands.
+ * edit's single contiguous replacement (anchored on the pre-edit cursor when the caller
+ * passes `anchor`, so an insertion at the cursor can never be mistaken for the old text that
+ * happens to equal it); an occurrence whose token was edited (or which cannot be found at
+ * its mapped offset) is treated as destroyed and left to pruning. Re-keys are applied right
+ * to left and reported with their spans so the caller can move the cursor the way a length
+ * change demands. A fresh id whose token already appears literally in the draft is skipped
+ * — re-keying must never mint an id that a hand-typed copy would then match.
  */
 export function reconcilePastePills(
   oldValue: string,
   newValue: string,
   store: Map<number, string>,
   allocateId: () => number,
+  anchor?: number,
 ): { value: string; rekeys: PastePillRekey[] } {
   if (oldValue === newValue || store.size === 0) return { value: newValue, rekeys: [] }
-  const { prefix, oldEnd, delta } = editMapping(oldValue, newValue)
+  const { prefix, oldEnd, delta } = editMapping(oldValue, newValue, anchor)
   const genuine: Array<{ id: number; start: number; end: number; token: string }> = []
   for (const match of findPastePills(oldValue, store)) {
     let mapped: number | undefined
@@ -204,8 +228,15 @@ export function reconcilePastePills(
     if (occurrences.length <= 1) continue
     const text = store.get(entry.id)
     if (text === undefined) continue
-    const nextId = allocateId()
-    const nextToken = formatPastePill(nextId, countPasteLines(text))
+    const lineCount = countPasteLines(text)
+    // Never re-key onto an id whose token is already sitting in the draft as typed literal
+    // text (or one still tracked): the re-keyed pill would be indistinguishable from it.
+    let nextId = allocateId()
+    let nextToken = formatPastePill(nextId, lineCount)
+    for (let guard = 0; guard < 10_000 && (store.has(nextId) || value.includes(nextToken)); guard += 1) {
+      nextId = allocateId()
+      nextToken = formatPastePill(nextId, lineCount)
+    }
     store.delete(entry.id)
     store.set(nextId, text)
     value = value.slice(0, entry.start) + nextToken + value.slice(entry.end)

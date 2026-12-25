@@ -259,6 +259,72 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(expandPastePills(reconciled.value, store)).toBe(`${pill} end ${text}`)
   })
 
+  it('never re-keys onto an id whose token is already typed literally, and only the real pill expands', () => {
+    // Repro 1: a typed `[Pasted #2 · 7 lines]` is sitting in the draft while #1 is live.
+    // Typing a literal copy of #1 re-keys the genuine pill — it must skip id 2 (whose token
+    // is already in the buffer) and land on #3, or the typed literal would become live.
+    const bigA = lines(7)
+    const store = new Map<number, string>([[1, bigA]])
+    let next = 2
+    const pill1 = formatPastePill(1, 7)
+    const literal2 = formatPastePill(2, 7)
+    const typed = ` ${literal2} `
+    // Typing the literal #2 block: nothing is tracked under id 2, so no re-key happens and
+    // no id is allocated (the composer's counter is still 2).
+    const afterTyped = `${pill1}${typed}`
+    const typing = reconcilePastePills(pill1, afterTyped, store, () => next++, pill1.length)
+    expect(typing).toEqual({ value: afterTyped, rekeys: [] })
+    expect(next).toBe(2)
+    expect([...store.keys()]).toEqual([1])
+    // Typing the literal copy of the #1 token at the end of the draft.
+    const after = `${afterTyped}${pill1}`
+    const reconciled = reconcilePastePills(afterTyped, after, store, () => next++, afterTyped.length)
+    const pill3 = formatPastePill(3, 7)
+    expect(reconciled.value).toBe(`${pill3}${typed}${pill1}`)
+    expect(reconciled.rekeys).toEqual([{
+      oldId: 1,
+      id: 3,
+      oldStart: 0,
+      oldEnd: pill1.length,
+      start: 0,
+      end: pill3.length,
+    }])
+    // The allocator was asked twice (2 collided with the typed literal, 3 was free).
+    expect(next).toBe(4)
+    expect([...store.keys()]).toEqual([3])
+    // Only the genuine pill is live: neither the typed #2 literal nor the typed #1 copy expands.
+    expect(findPastePills(reconciled.value, store).map(match => match.id)).toEqual([3])
+    expect(expandPastePills(reconciled.value, store)).toBe(`${bigA}${typed}${pill1}`)
+  })
+
+  it('anchors the mapping on the pre-edit cursor so a literal pasted at offset 0 re-keys the real pill', () => {
+    // Repro 2: cursor at 0, the literal `[Pasted #1 · 7 lines]` is pasted directly in front
+    // of the genuine #1 pill (no separator). Common-prefix mapping alone would cover the
+    // whole old value and re-key the pasted literal; the anchored mapping shifts the real
+    // pill to its new offset and leaves the pasted copy literal.
+    const bigA = lines(7)
+    const store = new Map<number, string>([[1, bigA]])
+    let next = 2
+    const pill1 = formatPastePill(1, 7)
+    const before = pill1
+    const after = `${pill1}${pill1}`
+    const reconciled = reconcilePastePills(before, after, store, () => next++, 0)
+    const pill2 = formatPastePill(2, 7)
+    const genuineStart = pill1.length
+    expect(reconciled.value).toBe(`${pill1}${pill2}`)
+    expect(reconciled.rekeys).toEqual([{
+      oldId: 1,
+      id: 2,
+      oldStart: genuineStart,
+      oldEnd: genuineStart + pill1.length,
+      start: genuineStart,
+      end: genuineStart + pill2.length,
+    }])
+    // The pasted literal at offset 0 stays literal; the re-keyed genuine pill expands.
+    expect(expandPastePills(reconciled.value, store)).toBe(`${pill1}${bigA}`)
+    expect(next).toBe(3)
+  })
+
   it('leaves the pill and store alone when an edit does not duplicate a token', () => {
     const text = lines(10)
     const pill = formatPastePill(1, 10)
