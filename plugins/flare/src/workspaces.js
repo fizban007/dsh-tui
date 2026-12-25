@@ -130,11 +130,28 @@ function gitIgnoredRelPaths(repoRoot, relPaths) {
     try {
       // Ignore any repository the host process may have pinned through the environment
       // (a dsh spawned from a git hook, say) so the answer describes `repoRoot`.
+      // `GIT_CONFIG*` is stripped as well: `GIT_CONFIG_PARAMETERS` and friends could
+      // re-enable the repository's `core.fsmonitor` (or point git at another config file)
+      // behind the `-c` overrides below, and a `core.fsmonitor` command runs code from
+      // the repository being inspected. The scrub is inline (this file must not import
+      // from `src/`: the plugin is shipped standalone).
       const env = { ...process.env };
-      for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) {
-        delete env[key];
+      for (const key of Object.keys(env)) {
+        if (key === 'GIT_DIR' || key === 'GIT_WORK_TREE' || key === 'GIT_INDEX_FILE'
+          || key === 'GIT_COMMON_DIR' || key === 'GIT_OBJECT_DIRECTORY' || key.startsWith('GIT_CONFIG')) {
+          delete env[key];
+        }
       }
-      child = spawn('git', ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '-z', '--stdin'], {
+      child = spawn('git', [
+        '-c', 'core.excludesFile=/dev/null',
+        // `check-ignore` reads the index, and reading the index runs `core.fsmonitor`,
+        // which is a command taken from the repository's own config: a cloned repo could
+        // therefore execute arbitrary code on the first diff. `core.hooksPath=/dev/null`
+        // is belt-and-braces for the same class of repository-configured commands.
+        '-c', 'core.fsmonitor=false',
+        '-c', 'core.hooksPath=/dev/null',
+        'check-ignore', '-z', '--stdin',
+      ], {
         cwd: repoRoot,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],

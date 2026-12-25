@@ -112,16 +112,34 @@ export function urlHasCredentials(value: string): boolean {
  */
 const SENSITIVE_QUERY_NAMES = [
   'access_token',
+  'refresh_token',
+  'private_token',
+  'x-amz-security-token',
+  'client_secret',
   'token',
-  'key',
   'secret',
-  'auth',
   'password',
   'api_key',
+  'api-key',
   'apikey',
-  'private_token',
+  'auth',
+  'key',
+  'sig',
 ]
-const SENSITIVE_QUERY_SOURCE = `([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[^&#\\s"']+`
+/**
+ * `?name=value` with the value restricted to URL-parameter characters
+ * (`[A-Za-z0-9._~%+/=-]`), never "everything up to `&`/whitespace". The old value class
+ * swallowed punctuation that belongs to the surrounding text — the closing `)` of a
+ * Markdown link, the closing backtick of inline code, `>`, `,` or a `;`-separated tail —
+ * so redacting a pasted URL mangled the prose around it. A value that carries any other
+ * character simply stops there (a token worth redacting is base64url/percent-encoded).
+ *
+ * The lookbehind requires a URL or path character right before the `?`/`&`, so plain prose
+ * like `what ?key=value` is left alone while every real URL/path query (`/x?token=…`,
+ * `a=1&token=…`) still matches. Both constructs are fixed-width and the value run has no
+ * nested quantifier, so the scan stays strictly linear in the input length.
+ */
+const SENSITIVE_QUERY_SOURCE = `(?<=[A-Za-z0-9._~/%+-])([?&](?:${SENSITIVE_QUERY_NAMES.join('|')})=)[A-Za-z0-9._~%+/=-]+`
 
 /** Replace the value of every sensitive query parameter with `[redacted]`. */
 function redactSensitiveQueryParams(text: string): string {

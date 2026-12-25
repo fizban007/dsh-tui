@@ -390,4 +390,49 @@ describe('writeSessionExport', () => {
     // A file path in the same tree still exports as usual.
     expect(writeSessionExport('ok\n', 'folder/note.md', cwd, 'fallback.md').ok).toBe(true)
   })
+
+  it('refuses trailing . and .. segments before resolve can turn out/. into a file named out', () => {
+    const cwd = tempDir()
+    const home = tempDir()
+    const env = { HOME: home } as NodeJS.ProcessEnv
+    // `out/.` names the directory `out`; resolving first would drop the `.` and leave a
+    // regular file called `out` in the cwd. The same holds for a missing nested parent, for
+    // `..`, and for `~/..`, so the raw path is refused before `resolve` collapses it.
+    const hereAndParent: Array<{ raw: string; expected: string }> = [
+      { raw: 'out/.', expected: join(cwd, 'out') },
+      // `out/..` names the parent of the (missing) `out` directory, which is the cwd itself.
+      { raw: 'out/..', expected: cwd },
+      { raw: 'a/b/.', expected: join(cwd, 'a', 'b') },
+      { raw: '.', expected: cwd },
+      { raw: '..', expected: resolve(cwd, '..') },
+      { raw: 'out/./', expected: join(cwd, 'out') },
+      { raw: 'a/b/../', expected: join(cwd, 'a') },
+    ]
+    for (const { raw, expected } of hereAndParent) {
+      const result = writeSessionExport('x\n', raw, cwd, 'fallback.md', env)
+      expect(result, `raw=${raw}`).toEqual({ ok: false, error: `Cannot export to directory: ${expected}` })
+      if (result.ok) continue
+      expect(result.error, `raw=${raw}`).not.toMatch(/EISDIR|ENOTDIR|EACCES|\.dsh-export\./)
+    }
+    const homeSegments: Array<{ raw: string; expected: string }> = [
+      { raw: '~/.', expected: home },
+      { raw: '~/..', expected: resolve(home, '..') },
+      { raw: '~/nested/.', expected: join(home, 'nested') },
+    ]
+    for (const { raw, expected } of homeSegments) {
+      const result = writeSessionExport('x\n', raw, cwd, 'fallback.md', env)
+      expect(result, `raw=${raw}`).toEqual({ ok: false, error: `Cannot export to directory: ${expected}` })
+    }
+    // Nothing was created anywhere: not `out`, not `a`, not `~/.` and no temp file.
+    expect(readdirSync(cwd)).toEqual([])
+    expect(readdirSync(home)).toEqual([])
+    // A dot-prefixed *file* name is still an ordinary export target: only a bare `.`/`..`
+    // segment is a directory.
+    expect(writeSessionExport('y\n', '.hidden.md', cwd, 'fallback.md').ok).toBe(true)
+    expect(readFileSync(join(cwd, '.hidden.md'), 'utf8')).toBe('y\n')
+    // A trailing plain name still exports, even with a dot inside it.
+    const dotted = writeSessionExport('z\n', 'notes/..draft.md', cwd, 'fallback.md')
+    expect(dotted.ok).toBe(true)
+    expect(readdirSync(cwd).sort()).toEqual(['.hidden.md', 'notes'])
+  })
 })

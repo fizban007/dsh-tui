@@ -113,6 +113,47 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials('https://host/r.git?a=1')).toBe('https://host/r.git?a=1')
   })
 
+  it('redacts query tokens without swallowing punctuation around the URL (Round 3 M2)', () => {
+    // The old value class was `[^&#\s"']+`, i.e. "everything up to `&` or whitespace", so a
+    // redacted URL ate the closing `)` of a Markdown link, the closing backtick of inline
+    // code, a trailing `>`, `,` or a `;`-separated tail. The value is now limited to URL
+    // parameter characters, so the surrounding punctuation survives untouched.
+    expect(redactUrlCredentials('See [docs](https://h/x?token=abc) for more.'))
+      .toBe('See [docs](https://h/x?token=[redacted]) for more.')
+    expect(redactUrlCredentials('`curl https://h/x?key=abc`')).toBe('`curl https://h/x?key=[redacted]`')
+    expect(redactUrlCredentials('https://h/x?token=abc>')).toBe('https://h/x?token=[redacted]>')
+    expect(redactUrlCredentials('https://h/x?token=abc,')).toBe('https://h/x?token=[redacted],')
+    expect(redactUrlCredentials('https://h/x?token=abc;other=1')).toBe('https://h/x?token=[redacted];other=1')
+    expect(redactUrlCredentials('https://h/x?token=abc"quoted"')).toBe('https://h/x?token=[redacted]"quoted"')
+    // A value made of the allowed URL characters is still redacted whole.
+    expect(redactUrlCredentials('https://h/x?token=abc-_.~%2F%2B%3D')).toBe('https://h/x?token=[redacted]')
+    // Plain prose that happens to contain `?key=value` is not a URL query: the lookbehind
+    // needs a URL/path character before the `?`/`&`.
+    expect(redactUrlCredentials('what ?key=value and ?token=abc')).toBe('what ?key=value and ?token=abc')
+    expect(redactUrlCredentials('?token=abc')).toBe('?token=abc')
+  })
+
+  it('covers the additional sensitive query keys (Round 3 M2)', () => {
+    expect(redactUrlCredentials('https://h/x?client_secret=s1&refresh_token=s2&sig=s3&x-amz-security-token=s4&api-key=s5'))
+      .toBe('https://h/x?client_secret=[redacted]&refresh_token=[redacted]&sig=[redacted]&x-amz-security-token=[redacted]&api-key=[redacted]')
+    // Case-insensitive, and still only anchored on `?`/`&` so `?signal=1` stays readable.
+    expect(redactUrlCredentials('https://h/x?SIG=abc&api-key=def')).toBe('https://h/x?SIG=[redacted]&api-key=[redacted]')
+    expect(redactUrlCredentials('https://h/x?signal=1&ref=main')).toBe('https://h/x?signal=1&ref=main')
+  })
+
+  it('keeps the query redaction linear on 200k characters (Round 3 M2)', () => {
+    // Near-misses (`?token=` with no value character) are the worst case for the anchored
+    // alternation: every `?` must fail fast, never rescan the tail.
+    const misses = '?token='.repeat(29_000)
+    const matched = 'https://host/r.git?access_token=tok&'.repeat(6_000)
+    expect(misses.length).toBeGreaterThanOrEqual(200_000)
+    expect(matched.length).toBeGreaterThanOrEqual(200_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(misses)).toBe(misses)
+    expect(redactUrlCredentials(matched)).toBe(matched.replaceAll('access_token=tok', 'access_token=[redacted]'))
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('redacts a 100k-character non-URL blob in linear time (no catastrophic backtracking)', () => {
     const blob = 'a'.repeat(100_000)
     const started = performance.now()

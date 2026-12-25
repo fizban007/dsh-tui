@@ -1,16 +1,20 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_UPDATE_REPO,
   UpdateInputError,
   acquireUpdateLock,
+  releaseUpdateLock,
   compareSemver,
   defaultRunner,
   detectInstallMode,
   detectInstallModeDetail,
+  displayRepoUrl,
   gitSafetyArgs,
   isGitCheckout,
   parseBaseSemver,
@@ -2050,25 +2054,28 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       .toBe('https://example.com/~user@host/repo.git')
   })
 
-  it('redacts embedded userinfo before printing a repository URL in warnings and JSON reports', async () => {
+  it('keeps a passwordless ssh user readable while redacting real credentials in warnings and JSON reports', async () => {
     const root = globalRoot()
     // `ssh://git@host` is a legitimate repository URL (a user name, no password), so it is
-    // accepted — but the userinfo is still redacted wherever the URL is printed.
+    // accepted — and it stays readable wherever the URL is printed: redacting the user name
+    // would name a repository nobody can recognise. Real credentials (a `user:pass@`, any
+    // HTTP(S) userinfo, a sensitive query value) are still redacted; see the `displayRepoUrl`
+    // tests below for the full matrix.
     const repo = 'ssh://git@example.com/fork/dsh-tui.git'
     const { runner } = scripted([['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }]])
     const io = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.3.2', check: true, repo, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(io.errors).toEqual(['warning: using a non-default repository: ssh://[redacted]@example.com/fork/dsh-tui.git'])
+    expect(io.errors).toEqual(['warning: using a non-default repository: ssh://git@example.com/fork/dsh-tui.git'])
 
     const json = collect()
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.3.2', check: true, json: true, repo, runner, stdout: json.stdout, stderr: json.stderr,
     })).toBe(0)
     const report = JSON.parse(json.lines.join('\n')) as { repoUrl: string; warning: string }
-    expect(report.repoUrl).toBe('ssh://[redacted]@example.com/fork/dsh-tui.git')
-    expect(report.warning).toBe('using a non-default repository: ssh://[redacted]@example.com/fork/dsh-tui.git')
+    expect(report.repoUrl).toBe('ssh://git@example.com/fork/dsh-tui.git')
+    expect(report.warning).toBe('using a non-default repository: ssh://git@example.com/fork/dsh-tui.git')
   })
 
   it('rejects loose-scheme HTTP(S) credential URLs (no literal //) without echoing the secret', async () => {
@@ -2273,11 +2280,16 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(130)
     expect(io.lines).toEqual([])
-    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    // Round 3: the install and build never ran, so node_modules and dist/ still belong to
+    // the commit being restored — the rollback puts the git state back and stops there.
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
     expect(keys).toContain(`git reset --hard ${HEAD}`)
-    expect(keys.at(-1)).toBe('npm run build')
+    // No reinstall and no rebuild: nothing in the working tree was touched by this run.
+    expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
+    expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toHaveLength(0)
+    expect(keys.filter(key => key.startsWith('git diff --name-only'))).toHaveLength(0)
   })
 
   it('rolls back when SIGINT arrives at the post-merge HEAD read (afterMove)', async () => {
@@ -2295,11 +2307,14 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(130)
     expect(io.lines).toEqual([])
-    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
     expect(keys).toContain(`git reset --hard ${HEAD}`)
-    // The forward install/build never ran: the only build is the rollback's.
-    expect(keys.filter(key => key === 'npm run build')).toHaveLength(1)
+    // Neither the forward install/build nor a rollback rebuild ran: `dist/` was never
+    // touched and already belongs to the commit that was restored.
+    expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
+    expect(keys.filter(key => /^(?:npm|pnpm) install/.test(key))).toHaveLength(0)
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
   })
 
   it('does not claim a rollback or rebuild when SIGINT interrupts the merge before HEAD moves', async () => {
@@ -2690,7 +2705,7 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(130)
     expect(io.lines).toEqual([])
-    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     // The merge is a short local git operation: no abort signal is handed to it, so it
     // cannot be torn in half — the interrupt is noticed right after and rolled back.
     expect(signalOn.get('git merge --ff-only FETCH_HEAD')).toBe(false)
@@ -2699,7 +2714,9 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     const keys = calls.map(callKey)
     expect(keys).toContain('git checkout --quiet main')
     expect(keys).toContain(`git reset --hard ${HEAD}`)
-    expect(keys.at(-1)).toBe('npm run build')
+    // The interrupt landed before the install/build: only git is restored, no rebuild runs.
+    expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
   })
 
   it('stops before the move when a signal lands during the fetch (M6)', async () => {
@@ -2813,34 +2830,97 @@ describe('runUpdate: --ref validation, checkout lock, ext:: block and describeFa
       expect(resolveGitDir(fileRoot)).toBe(real)
     })
 
+    /** The exact bytes an update lock holds: this pid on line 1, a UUID token on line 2. */
+    const LOCK_CONTENT = new RegExp(`^${process.pid}\\n[0-9a-f]{8}-[0-9a-f-]{27}\\n$`)
+
     it('creates the lock atomically as 0600 with this pid and refuses a second holder', () => {
       const gitDir = temp('dsh-tui-lock-')
       const first = acquireUpdateLock(gitDir)
       expect(first.ok).toBe(true)
       const path = join(gitDir, LOCK_NAME)
-      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`)
+      const content = readFileSync(path, 'utf8')
+      // `<pid>\n<unique token>\n`: the token makes a release content-matched (see below).
+      expect(content).toMatch(LOCK_CONTENT)
       expect(statSync(path).mode & 0o777).toBe(0o600)
-      // A second acquire while this process lives is refused with the holder's pid.
+      // Neither the atomic install's temp file nor the `.break` helper is left behind.
+      expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
+      // A second acquire while this process lives is refused, naming the holder pid and the
+      // exact lock file to remove by hand if the pid was reused.
       const second = acquireUpdateLock(gitDir)
       expect(second.ok).toBe(false)
-      if (!second.ok) expect(second.error).toContain(`already running for this checkout (pid ${process.pid})`)
-      rmSync(path, { force: true })
+      if (!second.ok) {
+        expect(second.error).toBe(`Another update (PID ${process.pid}) holds ${path}; if stale after PID reuse, remove ${path}`)
+      }
+      // The live lock is untouched by the refused attempt.
+      expect(readFileSync(path, 'utf8')).toBe(content)
     })
 
-    it('replaces a stale lock whose pid is gone', () => {
-      const gitDir = temp('dsh-tui-lock-stale-')
+    it('replaces a stale lock whose pid is gone (legacy bare-pid and corrupt content alike)', () => {
       // Spawn a child that exits at once: its pid is certainly no longer alive.
       const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      // Legacy bare-pid lock.
+      const gitDir = temp('dsh-tui-lock-stale-')
       writeFileSync(join(gitDir, LOCK_NAME), `${dead}\n`)
       const lock = acquireUpdateLock(gitDir)
       expect(lock.ok).toBe(true)
-      expect(readFileSync(join(gitDir, LOCK_NAME), 'utf8')).toBe(`${process.pid}\n`)
+      expect(readFileSync(join(gitDir, LOCK_NAME), 'utf8')).toMatch(LOCK_CONTENT)
+      expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
+      // Current format whose pid is dead.
+      const tokenDir = temp('dsh-tui-lock-stale-token-')
+      writeFileSync(join(tokenDir, LOCK_NAME), `${dead}\n11111111-2222-3333-4444-555555555555\n`)
+      expect(acquireUpdateLock(tokenDir).ok).toBe(true)
+      expect(readFileSync(join(tokenDir, LOCK_NAME), 'utf8')).toMatch(LOCK_CONTENT)
+      // Corrupt / empty content is stale too, never a wedge.
+      const corruptDir = temp('dsh-tui-lock-corrupt-')
+      writeFileSync(join(corruptDir, LOCK_NAME), 'not-a-pid\n')
+      expect(acquireUpdateLock(corruptDir).ok).toBe(true)
+      expect(readFileSync(join(corruptDir, LOCK_NAME), 'utf8')).toMatch(LOCK_CONTENT)
+      writeFileSync(join(corruptDir, LOCK_NAME), '')
+      expect(acquireUpdateLock(corruptDir).ok).toBe(true)
+      expect(readdirSync(corruptDir)).toEqual([LOCK_NAME])
+    })
+
+    it('reports a directory at the lock path instead of blaming another update', () => {
+      const gitDir = temp('dsh-tui-lock-dir-')
+      const path = join(gitDir, LOCK_NAME)
+      mkdirSync(path)
+      writeFileSync(join(path, 'keep'), 'x')
+      const lock = acquireUpdateLock(gitDir)
+      expect(lock.ok).toBe(false)
+      if (!lock.ok) expect(lock.error).toBe(`Update lock path is a directory: ${path}`)
+      // The directory and its content are left exactly as they are.
+      expect(readFileSync(join(path, 'keep'), 'utf8')).toBe('x')
+      expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
+    })
+
+    it('releases the lock only while it still holds this run\'s exact pid and token', () => {
+      const gitDir = temp('dsh-tui-lock-release-')
+      const path = join(gitDir, LOCK_NAME)
+      const handle = acquireUpdateLock(gitDir)
+      expect(handle.ok).toBe(true)
+      if (!handle.ok) return
+      // Another run took the lock over after ours was broken stale: our release must leave
+      // the new holder's lock in place.
+      writeFileSync(path, `${process.pid}\nother-run-token\n`)
+      releaseUpdateLock(handle)
+      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\nother-run-token\n`)
+      // Same pid, different token: still not ours to remove.
+      writeFileSync(path, `${process.pid}\n${handle.token}-replaced\n`)
+      releaseUpdateLock(handle)
+      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n${handle.token}-replaced\n`)
+      // Our exact bytes: now it goes.
+      writeFileSync(path, `${process.pid}\n${handle.token}\n`)
+      releaseUpdateLock(handle)
+      expect(existsSync(path)).toBe(false)
+      // Releasing an already-released (or missing) lock is a quiet no-op.
+      releaseUpdateLock(handle)
     })
 
     it('refuses a second update while a live lock is held, without touching git', async () => {
       const root = checkoutRoot('0.5.0')
       const lockPath = join(root, '.git', LOCK_NAME)
-      writeFileSync(lockPath, `${process.pid}\n`)
+      const held = `${process.pid}\nlegacy-live-lock\n`
+      writeFileSync(lockPath, held)
       const { runner, calls } = scriptedCheckout([['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]])
       const io = collect()
       expect(await runUpdate({
@@ -2849,11 +2929,93 @@ describe('runUpdate: --ref validation, checkout lock, ext:: block and describeFa
       // Refused before any git command — not even the network ls-remote runs.
       expect(calls).toEqual([])
       expect(io.errors).toEqual([
-        `update failed: another dsh-tui update is already running for this checkout (pid ${process.pid})`,
+        `update failed: Another update (PID ${process.pid}) holds ${lockPath}; if stale after PID reuse, remove ${lockPath}`,
       ])
       // The other update's lock is left alone.
-      expect(readFileSync(lockPath, 'utf8')).toBe(`${process.pid}\n`)
+      expect(readFileSync(lockPath, 'utf8')).toBe(held)
     })
+
+    it('elects exactly one winner when six processes race for the same stale lock (40 trials)', async () => {
+      // Two updaters that both see a dead-PID lock used to `rm` it and write their own
+      // `O_EXCL` file: the first one's fresh lock was deleted by the second, so BOTH reported
+      // success and two updates ran against one checkout. Each trial starts six real
+      // processes (real distinct pids, which worker threads cannot give) on one dead-PID lock
+      // at the same wall-clock instant and counts how many believe they hold it.
+      const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
+      const moduleUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'commands', 'update.ts')).href
+      const probeDir = temp('dsh-tui-lock-race-')
+      const script = join(probeDir, 'race.mjs')
+      writeFileSync(script, [
+        `import { acquireUpdateLock } from ${JSON.stringify(moduleUrl)}`,
+        'const [, , gitDir, startAtRaw] = process.argv',
+        'const startAt = Number(startAtRaw)',
+        'while (Date.now() < startAt) { /* line up on the shared start instant */ }',
+        'const result = acquireUpdateLock(gitDir)',
+        'process.stdout.write(`${JSON.stringify({ ...result, pid: process.pid })}\\n`)',
+        // Stay alive until the parent closes stdin: a winner that exits at once leaves a
+        // dead PID in the lock, which a sibling would (correctly) treat as stale.
+        'process.stdin.resume()',
+        'process.stdin.on("close", () => process.exit(0))',
+        '',
+      ].join('\n'))
+      const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href
+      type RaceChild = { ok: boolean; pid: number; token?: string; error?: string }
+      const raceChild = (
+        gitDir: string,
+        startAt: number,
+      ): Promise<{ outcome: RaceChild; child: ReturnType<typeof spawn> }> =>
+        new Promise((resolvePromise, rejectPromise) => {
+          const child = spawn(process.execPath, ['--import', tsxLoader, script, gitDir, String(startAt)], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+          let out = ''
+          let errText = ''
+          let reported = false
+          child.stdout?.on('data', chunk => {
+            out += chunk
+            if (reported || !out.includes('\n')) return
+            reported = true
+            try {
+              resolvePromise({ outcome: JSON.parse(out) as RaceChild, child })
+            } catch {
+              rejectPromise(new Error(`race child produced an unreadable result: ${JSON.stringify(out)}`))
+            }
+          })
+          child.stderr?.on('data', chunk => { errText += chunk })
+          child.on('error', rejectPromise)
+          child.on('close', () => {
+            if (reported) return
+            rejectPromise(new Error(`race child produced no result: out=${JSON.stringify(out)} err=${JSON.stringify(errText)}`))
+          })
+        })
+      const trials = 40
+      for (let trial = 0; trial < trials; trial += 1) {
+        const gitDir = join(probeDir, `trial-${trial}`)
+        mkdirSync(gitDir)
+        const lockPath = join(gitDir, LOCK_NAME)
+        writeFileSync(lockPath, `${dead}\nlegacy-dead-pid\n`)
+        const startAt = Date.now() + 200
+        const started = await Promise.all(Array.from({ length: 6 }, () => raceChild(gitDir, startAt)))
+        const outcomes = started.map(entry => entry.outcome)
+        const winners = outcomes.filter(outcome => outcome.ok)
+        expect(winners.length, `trial ${trial}: ${JSON.stringify(outcomes)}`).toBe(1)
+        const winner = winners[0]
+        if (winner === undefined) return
+        // The winner's exact bytes are the lock (nobody unlinked them), no `.break`/`.tmp`
+        // leftovers remain, and every loser named the lock file it was refused by.
+        expect(readFileSync(lockPath, 'utf8')).toBe(`${winner.pid}\n${winner.token}\n`)
+        expect(readdirSync(gitDir)).toEqual([LOCK_NAME])
+        for (const loser of outcomes.filter(outcome => !outcome.ok)) {
+          expect(loser.error, `trial ${trial}`).toContain(lockPath)
+        }
+        // Let the children exit only now, once the trial is over.
+        await Promise.all(started.map(({ child }) => new Promise<void>(resolvePromise => {
+          child.on('close', () => resolvePromise())
+          child.stdin?.end()
+        })))
+        rmSync(lockPath)
+      }
+    }, 180_000)
 
     it('recovers from a stale lock and releases its own lock on success and on failure', async () => {
       const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).trim()
@@ -2872,7 +3034,7 @@ describe('runUpdate: --ref validation, checkout lock, ext:: block and describeFa
       expect(await runUpdate({
         packageRoot: root, currentVersion: '0.4.0', env: {}, runner: ok.runner, stdout: io.stdout, stderr: io.stderr,
       })).toBe(0)
-      expect(heldDuringBuild).toBe(`${process.pid}\n`)
+      expect(heldDuringBuild).toMatch(LOCK_CONTENT)
       expect(existsSync(lockPath)).toBe(false)
 
       // Failure: the lock is released after a failing build too.
@@ -3141,4 +3303,332 @@ describe('runUpdate: no-op move rollback, timeout and quoted recovery (zero-bug 
     expect(delays).toContain(300_000)
     expect(delays).not.toContain(120_000)
   })
+})
+
+describe('runUpdate: Round 3 hardening (M2 error redaction, URL whitespace, local paths, protocol allow-list, ssh display)', () => {
+  const SECRET = 'SECRETQ123'
+
+  it('keeps passwordless ssh:// userinfo readable while redacting real credentials (displayRepoUrl)', () => {
+    // A user name with no password is not a secret and names the repository: `ssh://git@host`
+    // is the ordinary ssh clone URL and must stay recognisable in warnings and JSON reports.
+    expect(displayRepoUrl('ssh://git@github.com/fizban007/dsh-tui.git')).toBe('ssh://git@github.com/fizban007/dsh-tui.git')
+    expect(displayRepoUrl('git+ssh://git@github.com/fizban007/dsh-tui.git')).toBe('git+ssh://git@github.com/fizban007/dsh-tui.git')
+    expect(displayRepoUrl('ssh://git@github.com:2222/fizban007/dsh-tui.git')).toBe('ssh://git@github.com:2222/fizban007/dsh-tui.git')
+    expect(displayRepoUrl(DEFAULT_UPDATE_REPO)).toBe(DEFAULT_UPDATE_REPO)
+    // A `user:pass@` on any scheme, any HTTP(S) userinfo (a token) and every sensitive query
+    // value are still redacted.
+    expect(displayRepoUrl('ssh://user:pass@host/r.git')).toBe('ssh://[redacted]@host/r.git')
+    expect(displayRepoUrl('ssh://user@foo:SECRET_PASS@evil.com/r.git')).toBe('ssh://[redacted]@evil.com/r.git')
+    expect(displayRepoUrl('https://TOKEN@host/r.git')).toBe('https://[redacted]@host/r.git')
+    expect(displayRepoUrl('https:user:SECRET@host/r.git')).toBe('https:[redacted]@host/r.git')
+    expect(displayRepoUrl('ssh://git@host/r.git?access_token=abc&x=1')).toBe('ssh://git@host/r.git?access_token=[redacted]&x=1')
+    expect(displayRepoUrl('https://TOKEN@host/r.git?token=abc')).toBe('https://[redacted]@host/r.git?token=[redacted]')
+  })
+
+  it('redacts query tokens and userinfo in git error text in --check, checkout and global mode (M2)', async () => {
+    const gitUrl = `https://h.invalid/r.git?access_token=${SECRET}&x=1/`
+    const stderr = `fatal: unable to access '${gitUrl}': Could not resolve host: h.invalid\n`
+
+    // --check (ls-remote), plain and --json.
+    {
+      const { runner } = scripted([['git ls-remote', { ok: false, status: 128, stdout: '', stderr }]])
+      for (const json of [false, true]) {
+        const io = collect()
+        expect(await runUpdate({
+          packageRoot: globalRoot(), currentVersion: '0.3.2', check: true, json, runner, stdout: io.stdout, stderr: io.stderr,
+        })).toBe(1)
+        const printed = [...io.lines, ...io.errors].join('\n')
+        expect(printed).not.toContain(SECRET)
+        expect(printed).toContain('r.git?access_token=[redacted]&x=1/')
+      }
+    }
+
+    // checkout mode: the fetch failure.
+    {
+      const { runner } = scriptedCheckout([['git fetch', { ok: false, status: 128, stdout: '', stderr }]])
+      const io = collect()
+      expect(await runUpdate({
+        packageRoot: checkoutRoot('0.5.0'), currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+      })).toBe(1)
+      const printed = io.errors.join('\n')
+      expect(printed).not.toContain(SECRET)
+      expect(printed).toContain('r.git?access_token=[redacted]&x=1/')
+    }
+
+    // global mode: the clone failure, and git's own userinfo in the echoed URL.
+    {
+      const userinfo = `https://operator:SECRET_PASS9@h.invalid/r.git?access_token=${SECRET}&x=1/`
+      const { runner } = scripted([
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.4.0') }],
+        ['git clone', { ok: false, status: 128, stdout: '', stderr: `fatal: unable to access '${userinfo}': Could not resolve host: h.invalid\n` }],
+      ])
+      for (const json of [false, true]) {
+        const io = collect()
+        expect(await runUpdate({
+          packageRoot: globalRoot(), currentVersion: '0.3.2', json, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+        })).toBe(1)
+        const printed = [...io.lines, ...io.errors].join('\n')
+        expect(printed).not.toContain(SECRET)
+        expect(printed).not.toContain('SECRET_PASS9')
+        expect(printed).toContain('https://[redacted]@h.invalid/r.git?access_token=[redacted]&x=1/')
+      }
+    }
+  })
+
+  it('rejects repository URLs with embedded whitespace or control characters without echoing them', async () => {
+    const empty = globalRoot()
+    const injected = [
+      'https://u:SE\tCRET@host/repo.git',
+      'https://u:SE\nCRET@host/repo.git',
+      'https://u:SE\rCRET@host/repo.git',
+      'https:\t//u:SECRET@host/repo.git',
+      'ht\ttps://u:SECRET@host/repo.git',
+      'https://u:SE\u0000CRET@host/repo.git',
+      'https://u:SE\u007fCRET@host/repo.git',
+    ]
+    for (const repo of injected) {
+      let caught: unknown
+      try {
+        resolveRepoUrl({ repo, packageRoot: empty, env: {} })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, JSON.stringify(repo)).toBeInstanceOf(UpdateInputError)
+      const message = (caught as Error).message
+      expect(message, JSON.stringify(repo)).toContain('whitespace or control characters')
+      expect(message, JSON.stringify(repo)).not.toContain('CRET')
+      expect(message, JSON.stringify(repo)).not.toContain('SECRET')
+    }
+    // The env candidate goes through the same validator, and `update` exits 2 without
+    // running a single command.
+    expect(() => resolveRepoUrl({
+      packageRoot: empty, env: { DSH_TUI_UPDATE_REPO: 'https://u:SE\nCRET@host/repo.git' },
+    })).toThrow(UpdateInputError)
+    const { runner, calls } = scripted()
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: empty, repo: 'https://u:SE\tCRET@host/repo.git', runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(2)
+    expect(io.errors.join('\n')).not.toContain('CRET')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('treats a local filesystem path as a path, not a credentialed URL', () => {
+    const empty = globalRoot()
+    const dir = temp('dsh-tui-update-paths-')
+    // `/tmp/…/https:foo@/repo` contains an `https:foo@` fragment but is a directory on disk.
+    const weird = join(dir, 'https:foo@')
+    mkdirSync(join(weird, 'repo'), { recursive: true })
+    for (const repo of [
+      join(weird, 'repo'),
+      '/tmp/https:foo@/repo',
+      './https:foo@/repo',
+      '../https:foo@/repo',
+      '../https:user:pass@/repo',
+      '~/https:foo@/repo',
+    ]) {
+      expect(resolveRepoUrl({ repo, packageRoot: empty, env: {} }), repo).toBe(repo)
+    }
+    // A relative name that is an existing directory with a credential-looking name is a path too.
+    const cwd = process.cwd()
+    try {
+      process.chdir(dir)
+      expect(resolveRepoUrl({ repo: 'https:foo@/repo', packageRoot: empty, env: {} })).toBe('https:foo@/repo')
+    } finally {
+      process.chdir(cwd)
+    }
+    // A real credential URL is still refused after the path exception.
+    expect(() => resolveRepoUrl({ repo: 'https://u:SECRET@host/repo.git', packageRoot: empty, env: {} }))
+      .toThrow('must not embed credentials')
+  })
+
+  it.skipIf(process.platform === 'win32')('pins GIT_ALLOW_PROTOCOL so a user env cannot re-enable ext::', async () => {
+    const bin = temp('dsh-tui-update-allow-bin-')
+    const shim = join(bin, 'git')
+    writeFileSync(shim, '#!/bin/sh\nprintf "%s\\n" "$GIT_ALLOW_PROTOCOL"\nprintf "%s\\n" "$GIT_TERMINAL_PROMPT"\n')
+    chmodSync(shim, 0o755)
+    const result = await defaultRunner('git', ['ls-remote', '--tags', '--refs', 'https://example.invalid/r.git'], {
+      cwd: bin,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, GIT_ALLOW_PROTOCOL: 'ext:file' },
+    })
+    expect(result.ok, result.stderr).toBe(true)
+    expect(result.stdout.trim().split('\n')).toEqual(['file:git:ssh:http:https', '0'])
+  })
+})
+
+describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, descendant cleanup)', () => {
+  const HEAD = HEAD_COMMIT
+  const MOVED = MOVED_COMMIT
+
+  it('restores only the git state when a signal lands before install/build, even with a manifest change', async () => {
+    // Interrupt after the move but before the install ever ran. `node_modules` and `dist/`
+    // still belong to the commit being restored, so the rollback must put the git state
+    // back and stop — no reinstall, no rebuild. A non-empty manifest diff and an available
+    // pnpm make it obvious the old code would have reinstalled and rebuilt here.
+    const root = checkoutRoot('0.5.0')
+    writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n')
+    touchDist(root)
+    const calls: Call[] = []
+    let moved = false
+    const runner: UpdateRunner = (cmd, args, opts) => {
+      calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
+      const key = `${cmd} ${args.join(' ')}`
+      if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git status --porcelain') return { ...OK, stdout: '' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${moved ? MOVED : HEAD}\n` }
+      if (key === 'git merge --ff-only FETCH_HEAD') {
+        // The merge itself completes on the non-abortable runner while the signal lands.
+        return new Promise<UpdateRunnerResult>(resolve => {
+          process.kill(process.pid, 'SIGINT')
+          setTimeout(() => {
+            moved = true
+            resolve({ ...OK })
+          }, 20)
+        })
+      }
+      if (key === `git reset --hard ${HEAD}`) {
+        moved = false
+        return { ...OK }
+      }
+      if (key === 'git checkout --quiet main') return { ...OK }
+      if (key.startsWith('git diff --name-only')) return { ...OK, stdout: 'pnpm-lock.yaml\n' }
+      if (key === 'pnpm --version') return { ...OK, stdout: '10.0.0\n' }
+      return { ...OK }
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.lines).toEqual([])
+    expect(io.errors).toEqual([
+      `update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`,
+    ])
+    const keys = calls.map(callKey)
+    expect(keys).toContain('git checkout --quiet main')
+    expect(keys).toContain(`git reset --hard ${HEAD}`)
+    // Not a single package-manager command ran, and not even the manifest diff that would
+    // have decided whether to reinstall: git was the only thing the run changed.
+    expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
+    expect(keys.filter(key => key.startsWith('git diff --name-only'))).toEqual([])
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+  })
+
+  it('still reinstalls and rebuilds when the signal lands after the install started', async () => {
+    // Control for the rule above: the forward install did run, so `node_modules` may be
+    // half-written and the rollback must reinstall (the manifests changed) and rebuild
+    // instead of trusting it.
+    const root = checkoutRoot('0.5.0')
+    writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n')
+    touchDist(root)
+    let installs = 0
+    const { runner, calls } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git diff --name-only', { stdout: 'pnpm-lock.yaml\n' }],
+        ['pnpm --version', { stdout: '10.0.0\n' }],
+      ],
+      {
+        respond: key => {
+          if (key !== 'pnpm install --frozen-lockfile') return undefined
+          installs += 1
+          if (installs > 1) return { ...OK }
+          // The forward install is still running when SIGINT reaches this process alone.
+          return new Promise<UpdateRunnerResult>(resolve => {
+            process.kill(process.pid, 'SIGINT')
+            setTimeout(() => resolve({ ok: false, status: null, stdout: '', stderr: '', error: 'interrupted' }), 20)
+          })
+        },
+      },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(130)
+    expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
+    const keys = calls.map(callKey)
+    expect(keys.filter(key => key === 'pnpm install --frozen-lockfile')).toHaveLength(2)
+    expect(keys.filter(key => key.startsWith('git diff --name-only'))).toHaveLength(1)
+    expect(keys.at(-1)).toBe('npm run build')
+  })
+
+  it('shell-quotes the branch name in the rollback recovery command', async () => {
+    if (process.platform === 'win32') return
+    // `;`, `$`, `(` and `)` are all legal in a git ref name: pasted into a shell unquoted,
+    // the recovery command would run `id` instead of checking the branch out.
+    const branch = 'wip;$(id)'
+    const root = checkoutRoot('0.5.0')
+    touchDist(root)
+    const { runner } = scriptedCheckout(
+      [
+        ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
+        ['git reset --hard', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
+      ],
+      { branch },
+    )
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: root, currentVersion: '0.4.0', ref: branch, env: {}, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(io.errors).toEqual([
+      `update failed: npm run build failed: tsc failed; rollback failed (git reset --hard ${HEAD.slice(0, 12)} failed: fatal: could not reset) — recover with: cd ${root} && git checkout '${branch}' && git reset --hard ${HEAD} && npm run build`,
+    ])
+    // The unquoted form is not what was printed: the recovery command can be pasted verbatim.
+    expect(io.errors.join('\n')).not.toContain(`git checkout ${branch} &&`)
+  })
+
+  it.skipIf(process.platform === 'win32')('kills a prompt-blocked child of an aborted non-detached git child', async () => {
+    // A network git (`fetch`) is not detached — it keeps our process group so `ssh` can open
+    // /dev/tty — so aborting it signals the git PID alone. Its own child is the `ssh` sitting
+    // on a passphrase prompt: it must be signalled too, and killed off with SIGKILL even
+    // after git exited and the descendant was re-parented to init.
+    const bin = temp('dsh-tui-update-descendant-bin-')
+    const shim = join(bin, 'git')
+    const pidFile = join(bin, 'descendant.pid')
+    const readyFile = join(bin, 'descendant.ready')
+    // The descendant ignores SIGTERM and would keep running for 30 s: only the SIGKILL
+    // escalation removes it, and the bounded loop keeps a broken build from leaking forever.
+    writeFileSync(shim, [
+      '#!/bin/sh',
+      `sh -c 'trap "" TERM; echo ready > "${readyFile}"; i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done' &`,
+      `echo $! > '${pidFile}'`,
+      'wait',
+      '',
+    ].join('\n'))
+    chmodSync(shim, 0o755)
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }
+    const controller = new AbortController()
+    const pending = defaultRunner('git', ['fetch', '--no-tags', '--', 'https://example.invalid/r.git', 'v0.5.0'], {
+      cwd: bin, env, signal: controller.signal, timeoutMs: 30_000,
+    })
+    const waitFor = async (path: string): Promise<boolean> => {
+      const deadline = Date.now() + 10_000
+      while (!existsSync(path) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+      return existsSync(path)
+    }
+    expect(await waitFor(pidFile)).toBe(true)
+    expect(await waitFor(readyFile)).toBe(true)
+    const descendant = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+    expect(Number.isSafeInteger(descendant) && descendant > 0).toBe(true)
+    const alive = (): boolean => {
+      try {
+        process.kill(descendant, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    expect(alive()).toBe(true)
+    controller.abort()
+    const result = await pending
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('interrupted')
+    // The SIGTERM was ignored (the descendant traps it), so it is still there right after —
+    // and then the SIGKILL escalation, still pending after the git child exited, removes it.
+    expect(alive()).toBe(true)
+    const deadline = Date.now() + 10_000
+    while (alive() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+    expect(alive()).toBe(false)
+  }, 30_000)
 })

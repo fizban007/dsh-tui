@@ -550,3 +550,58 @@ test('a file replacing a repository directory is a change and merges into a file
     await cleanup();
   }
 });
+
+test('changedFiles never runs a repository-configured core.fsmonitor command', async () => {
+  // A repository's `.git/config` can name any command in `core.fsmonitor`, and git runs it
+  // whenever it reads the index — including the `git check-ignore` that `changedFiles()`
+  // uses to filter ignored overlay files. Inspecting a cloned repository would therefore
+  // execute its code on the very first diff.
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-fsmonitor-')));
+  const bin = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-fsmonitor-bin-')));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, '.gitignore'), 'ignored.txt\n');
+    await fs.writeFile(path.join(repo, 'tracked.txt'), 'tracked\n');
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: repo });
+
+    const marker = path.join(bin, 'ran');
+    const hook = path.join(bin, 'fsmonitor.sh');
+    const quotedMarker = `'${marker.replace(/'/g, "'\\''")}'`;
+    await fs.writeFile(hook, `#!/bin/sh\necho ran >> ${quotedMarker}\necho "version 2"\n`);
+    await fs.chmod(hook, 0o755);
+    execFileSync('git', ['config', 'core.fsmonitor', hook], { cwd: repo });
+
+    // Control: an ordinary `git check-ignore` in this repository does run the hook, so the
+    // assertion below is about the neutralisation and not about a hook git never calls.
+    execFileSync('git', ['check-ignore', '--stdin'], { cwd: repo, input: 'ignored.txt\n' });
+    assert.equal(await fs.readFile(marker, 'utf8').then(text => text.includes('ran'), () => false), true);
+    await fs.rm(marker, { force: true });
+
+    const workspace = makeWorkspace(repo);
+    await fs.writeFile(path.join(workspace.upper, 'added.txt'), 'new\n');
+    // An ignored file in the overlay makes `changedFiles()` ask git about it, which is
+    // exactly the call that used to run the repository's fsmonitor command.
+    await fs.writeFile(path.join(workspace.upper, 'ignored.txt'), 'ignored\n');
+    const changes = await workspace.changedFiles();
+    assert.deepEqual(changes.map(change => change.rel), ['added.txt']);
+    assert.equal(await fs.stat(marker).then(() => true, () => false), false, 'the fsmonitor hook ran');
+
+    // The same holds when the host process carries `GIT_CONFIG_PARAMETERS` pointing at the
+    // hook: `GIT_CONFIG*` is scrubbed from the child's environment as well.
+    const previous = process.env.GIT_CONFIG_PARAMETERS;
+    process.env.GIT_CONFIG_PARAMETERS = `'core.fsmonitor=${hook}'`;
+    try {
+      const again = await workspace.changedFiles();
+      assert.deepEqual(again.map(change => change.rel), ['added.txt']);
+      assert.equal(await fs.stat(marker).then(() => true, () => false), false, 'the fsmonitor hook ran via GIT_CONFIG_PARAMETERS');
+    } finally {
+      if (previous === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = previous;
+    }
+    await workspace.dispose();
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+    await fs.rm(bin, { recursive: true, force: true });
+  }
+});

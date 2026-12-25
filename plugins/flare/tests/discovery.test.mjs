@@ -196,6 +196,40 @@ test('normalizeServerUrl rejects backslash and loose-scheme URLs without echoing
   assert.equal(normalizeServerUrl('https://flare.example.com/'), 'https://flare.example.com');
 });
 
+test('normalizeServerUrl rejects whitespace and control characters without echoing them', () => {
+  // WHATWG `new URL` silently strips tabs, newlines and other C0 controls from the input, so
+  // `https://u:SE\tCRET@host` would parse as a credential-carrying URL and
+  // `https:\t//u:SECRET@host` as a scheme this plugin accepts. Any such character anywhere
+  // in the URL is refused outright, and the input is never echoed back (it may carry a
+  // password or a token).
+  const attempts = [
+    'https://u:SE\tCRET_TOKEN@host',
+    'https://u:SE\nCRET_TOKEN@host',
+    'https://u:SE\rCRET_TOKEN@host',
+    'https:\t//u:SECRET_TOKEN@host',
+    'ht\ttps://u:SECRET_TOKEN@host',
+    'https://host\t:8001/repo',
+    'https://host:8001/re/SECRET_TOKEN po',
+    'https://host:8001/repo\u0000/SECRET_TOKEN',
+    'https://host:8001/repo\u007f/SECRET_TOKEN',
+    'https://u:SE\u000bCRET_TOKEN@host',
+  ];
+  for (const attempt of attempts) {
+    assert.throws(
+      () => normalizeServerUrl(attempt),
+      (error) => {
+        assert.match(error.message, /invalid server URL/, JSON.stringify(attempt));
+        assert.ok(!error.message.includes('SECRET_TOKEN'), `the secret must never be echoed (${JSON.stringify(attempt)})`);
+        assert.ok(!error.message.includes('host'), `the input must never be echoed (${JSON.stringify(attempt)})`);
+        return true;
+      },
+      JSON.stringify(attempt),
+    );
+  }
+  // Surrounding whitespace is still trimmed away — that is not "inside" the URL.
+  assert.equal(normalizeServerUrl('  http://127.0.0.1:8001/  '), 'http://127.0.0.1:8001');
+});
+
 // ---------------------------------------------------------------------------
 // encodeMdnsPtrQuery
 // ---------------------------------------------------------------------------

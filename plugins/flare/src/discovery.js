@@ -75,6 +75,12 @@ function trimDots(name) {
 export function normalizeServerUrl(raw) {
   const trimmed = String(raw ?? '').trim().replace(/\/+$/, '');
   if (trimmed.length === 0) throw new Error('server URL is empty');
+  // Whitespace and control characters inside the URL are never valid in an authority or a
+  // path this plugin dials: WHATWG `new URL` silently strips tabs and newlines, so
+  // `https://u:SE\tCRET@host` would otherwise parse as a credential URL and
+  // `https:\t//u:SECRET@host` as a scheme it accepts. Refuse outright; never echo the
+  // input (it may carry a password or token).
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) throw new Error('invalid server URL');
   // A backslash is never part of an `http`/`https` URL this plugin dials: WHATWG `new URL`
   // treats `\` as `/` for special schemes, so `https:/\user:SECRET@host/repo.git` and
   // `https:\\user:SECRET@host/repo.git` would parse as credential-carrying URLs (or smuggle

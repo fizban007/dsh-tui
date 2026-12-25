@@ -15,8 +15,22 @@
  * the exact git/npm argument lists and the temp-dir cleanup — is unit-testable without
  * touching the network or the real global prefix.
  */
-import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import {
+  cpSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { redactUrlCredentials } from '../core/redact.js'
@@ -135,14 +149,37 @@ function readPackageName(root: string): string | undefined {
 }
 
 /**
- * A repository URL safe to print: any embedded userinfo is replaced with `[redacted]`.
+ * A repository URL safe to print: any embedded password or token is replaced with
+ * `[redacted]`, while the ordinary passwordless ssh user name stays readable.
  *
  * `resolveRepoUrl` already refuses credentialed URLs, so this is defence in depth for
  * warnings, error lines and JSON reports alike — a token or password must never reach the
  * terminal even if a URL carrying one slips through some other path.
+ *
+ * `ssh://git@host/…` carries a user NAME, not a secret, and it is the ordinary ssh clone URL:
+ * redacting it would make every warning and JSON report name a repository nobody can
+ * recognise. A colon in the userinfo (`ssh://user:pass@host`), any HTTP(S) userinfo
+ * (`https://TOKEN@host`) and every sensitive query value (`?access_token=…`) are still
+ * redacted — the shared redactor does the work; this only shields the colon-free,
+ * non-HTTP(S) userinfo it would otherwise wipe out.
  */
-function displayRepoUrl(url: string): string {
-  return redactUrlCredentials(url)
+export function displayRepoUrl(url: string): string {
+  const kept: string[] = []
+  // The userinfo run excludes whitespace and the authority delimiters and is greedy, so a
+  // userinfo that itself contains an `@` (`ssh://user@foo:pass@evil.com`) is matched whole —
+  // it holds a `:` and is therefore never shielded.
+  const shielded = url.replace(
+    /(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\+)*[a-z][a-z0-9.-]*:\/\/)([^\s/?#]+)@/gi,
+    (match, scheme: string, userinfo: string) => {
+      const base = scheme.replace(/^(?:git\+)+/i, '').toLowerCase()
+      if (base === 'http://' || base === 'https://' || userinfo.includes(':')) return match
+      kept.push(match)
+      return `\u0000${kept.length - 1}\u0000`
+    },
+  )
+  if (kept.length === 0) return redactUrlCredentials(url)
+  const redacted = redactUrlCredentials(shielded)
+  return redacted.replace(/\u0000(\d+)\u0000/g, (match, index: string) => kept[Number(index)] ?? match)
 }
 
 /**
@@ -158,6 +195,23 @@ function displayRepoUrl(url: string): string {
  * non-matching token backtrack exponentially (7.8 s for `'a+'.repeat(30) + '@'`).
  */
 const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9.-]*\+)*https?:[\\/]*[^\s/?#]{1,512}@/i
+
+/**
+ * Whether a repository argument is a local filesystem path rather than a URL: absolute
+ * (`/srv/repo`), explicitly relative (`./repo`, `../repo`, `~/repo`), a Windows drive path,
+ * or a relative name that is an existing directory on disk. Such a value can contain an `@`
+ * or a `scheme:` fragment (`/tmp/https:foo@/repo`) without embedding any credential — git
+ * reads it as a path.
+ */
+function looksLikeFilesystemPath(token: string): boolean {
+  if (token.length === 0) return false
+  if (/^(?:\/|~\/|\.{1,2}[\\/]|[A-Za-z]:[\\/])/.test(token)) return true
+  try {
+    return existsSync(token) && statSync(token).isDirectory()
+  } catch {
+    return false
+  }
+}
 
 /**
  * Whether ANY `scheme://` segment of a repository URL embeds credentials.
@@ -184,6 +238,10 @@ const LOOSE_HTTP_CREDENTIALS = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9.-]*\+)*https?:[\
  */
 function hasEmbeddedUrlCredentials(url: string): boolean {
   for (const token of url.split(/\s+/)) {
+    // A local filesystem path is not a URL: `/tmp/https:foo@/repo` or `./https:user:pass@/x`
+    // names a directory on this machine, so it carries no credential to reject (and git
+    // treats it as a path, never dialling anything).
+    if (looksLikeFilesystemPath(token)) continue
     if (token.length > 0 && LOOSE_HTTP_CREDENTIALS.test(token)) return true
     let from = 0
     for (;;) {
@@ -214,7 +272,8 @@ function hasEmbeddedUrlCredentials(url: string): boolean {
 
 /**
  * Validate a repository URL: never flag-like, never an `ext::` transport (which runs an
- * arbitrary local command: `ext::sh -c …`), never carrying embedded credentials.
+ * arbitrary local command: `ext::sh -c …`), never containing whitespace or control
+ * characters, never carrying embedded credentials.
  */
 function validateRepoUrl(url: string): void {
   if (url.startsWith('-')) {
@@ -227,6 +286,13 @@ function validateRepoUrl(url: string): void {
     if (/^ext::/i.test(token)) {
       throw new UpdateInputError('repository URL must not use the ext:: transport')
     }
+  }
+  // Whitespace and control characters have no business in a repository URL, and WHATWG
+  // `new URL` (and git) silently strip tabs and newlines: `https://u:SE\tCRET@host` or
+  // `https:\t//u:SECRET@host` would otherwise slip past the credential check. Refused
+  // outright, and never echoed (the value may carry a password).
+  if (/[\s\x00-\x1f\x7f]/.test(url)) {
+    throw new UpdateInputError('repository URL must not contain whitespace or control characters')
   }
   if (hasEmbeddedUrlCredentials(url)) {
     // Never echo the value: it carries a password or token.
@@ -417,6 +483,46 @@ export function gitSafetyArgs(cmd: string, args: readonly string[]): string[] {
 }
 
 /**
+ * Direct child PIDs of `pid`, best effort: Linux exposes them in
+ * `/proc/<pid>/task/<tid>/children` (one list per thread), other POSIX systems get
+ * `pgrep -P`. Never throws — a missing `/proc`, a vanished task or an absent `pgrep` all
+ * simply mean "no descendants found".
+ */
+function directChildPids(pid: number): number[] {
+  const pids = new Set<number>()
+  const add = (text: string): void => {
+    for (const part of text.split(/\s+/)) {
+      if (!/^[0-9]+$/.test(part)) continue
+      const child = Number.parseInt(part, 10)
+      if (Number.isSafeInteger(child) && child > 0) pids.add(child)
+    }
+  }
+  if (process.platform === 'linux') {
+    try {
+      for (const task of readdirSync(`/proc/${pid}/task`)) {
+        try {
+          add(readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8'))
+        } catch {
+          /* the task exited between readdir and read */
+        }
+      }
+      return [...pids]
+    } catch {
+      /* no /proc here, or the child already exited: try pgrep below */
+    }
+  }
+  if (process.platform !== 'win32') {
+    try {
+      const found = spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8', timeout: 1_000 })
+      if (typeof found.stdout === 'string') add(found.stdout)
+    } catch {
+      /* pgrep missing, or the child already exited */
+    }
+  }
+  return [...pids]
+}
+
+/**
  * Default runner: an async `spawn` with a deadline and a non-interactive git environment.
  *
  * The child is tracked through the call's `AbortSignal`: aborting it kills the child with
@@ -428,7 +534,14 @@ export function gitSafetyArgs(cmd: string, args: readonly string[]): string[] {
  */
 export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
   const finalArgs = [...gitSafetyArgs(cmd, args), ...args]
-  const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }
+  const env: NodeJS.ProcessEnv = {
+    ...(opts.env ?? process.env),
+    GIT_TERMINAL_PROMPT: '0',
+    // Pinned after the inherited environment: a user's `GIT_ALLOW_PROTOCOL=ext:file` (or
+    // `core.protocol.allow`) would otherwise re-allow the `ext::` transport that the
+    // `-c protocol.ext.allow=never` flag on every network git command forbids.
+    GIT_ALLOW_PROTOCOL: 'file:git:ssh:http:https',
+  }
   // Clone + full install + build on a slow network/laptop can take minutes; a shorter default
   // kills a healthy update halfway through its build.
   const timeoutMs = opts.timeoutMs ?? 300_000
@@ -445,11 +558,23 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
     let timedOut = false
     /** True once a kill (abort, timeout or overflow) was asked for. */
     let killing = false
+    /**
+     * Direct children of a killed non-detached child (a prompt-blocked `ssh` helper), by
+     * PID. A non-detached child shares our process group, so it is signalled by PID; its
+     * own children are remembered here so they can be signalled too — and killed off with
+     * SIGKILL even after the direct child exited and they were re-parented to init.
+     */
+    const descendants = new Set<number>()
     const finish = (result: UpdateRunnerResult): void => {
       if (settled) return
       settled = true
-      if (killTimer !== undefined) clearTimeout(killTimer)
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+      // Keep the SIGKILL escalation timer alive while a tracked descendant may still be
+      // running: settling this call must not leave a prompt-blocked `ssh` behind.
+      if (killTimer !== undefined && !(killing && descendants.size > 0)) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
       signal?.removeEventListener('abort', onAbort)
       resolve(result)
     }
@@ -469,10 +594,24 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
         ...(reason === undefined ? {} : { error: reason }),
       }
     }
+    /** Signal every remembered descendant of a non-detached child (best effort). */
+    const signalDescendants = (sig: NodeJS.Signals): void => {
+      for (const pid of [...descendants]) {
+        try {
+          process.kill(pid, sig)
+        } catch {
+          // ESRCH: the descendant is already gone (EPERM is left for the next sweep).
+          if (sig !== 'SIGKILL') descendants.delete(pid)
+        }
+      }
+      if (sig === 'SIGKILL') descendants.clear()
+    }
     /**
      * Signal the child. A detached child leads its own process group, so the group kill
      * reaches its whole tree; a non-detached (network git) child shares ours and must be
-     * signalled by PID alone — `kill(-pid)` would signal our own group.
+     * signalled by PID alone — `kill(-pid)` would signal our own group. Its direct children
+     * (the `ssh` that is probably sitting on a passphrase prompt) are signalled first: git
+     * dies on SIGTERM and they would be re-parented to init and outlive the aborted update.
      */
     const signalChild = (sig: NodeJS.Signals): void => {
       if (child === undefined) return
@@ -485,6 +624,9 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
         } catch {
           /* fall through to the child handle */
         }
+      } else if (child.pid !== undefined) {
+        for (const pid of directChildPids(child.pid)) descendants.add(pid)
+        signalDescendants(sig)
       }
       try {
         child.kill(sig)
@@ -521,7 +663,12 @@ export const defaultRunner: UpdateRunner = (cmd, args, opts) => {
       if (killTimer !== undefined) return
       killTimer = setTimeout(() => {
         killTimer = undefined
-        if (settled) return
+        if (settled) {
+          // The direct child already exited, but a remembered descendant (the re-parented
+          // `ssh` that ignored SIGTERM) may still be alive: finish it off.
+          signalDescendants('SIGKILL')
+          return
+        }
         signalChild('SIGKILL')
         releaseStreams()
         finish(resultFor(null, 'SIGKILL'))
@@ -595,8 +742,19 @@ const NOISY_GIT_LINE = /^(?:Cloning into |From |hint:|warning:|remote:|Receiving
  * A git failure usually prints progress chatter first (`Cloning into '…'`, `From https://…`,
  * `hint: …`) and the real diagnostic — `fatal: …` or `error: …` — somewhere below it, so
  * stderr is scanned for those lines first; a single-line stderr behaves exactly as before.
+ *
+ * Git quotes the URL it failed on — `fatal: unable to access 'https://host/r.git?access_token=…'`
+ * — and that URL can carry a token even when the repository this run was given did not (a
+ * redirect, a credential in `.git/config`, a `--repo` in the environment). Every failure line
+ * therefore goes through {@link redactUrlCredentials} before it is printed or put in a JSON
+ * report.
  */
 function describeFailure(result: UpdateRunnerResult): string {
+  return redactUrlCredentials(rawDescribeFailure(result))
+}
+
+/** The unredacted failure line (see {@link describeFailure}, which is what callers use). */
+function rawDescribeFailure(result: UpdateRunnerResult): string {
   if (result.error !== undefined && result.error.length > 0) return result.error
   const stderr = result.stderr.trim()
   if (stderr.length > 0) {
@@ -686,13 +844,16 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
   let failure = ''
   /** True when `failure` came from a rollback step (see `finalize`). */
   let failureInRollback = false
-  const err = (line: string): void => { failure = line; failureInRollback = false }
+  // Both failure sinks redact URL credentials: every message — a `describeFailure` string, a
+  // git diagnostic, a lock path — ends up here and is what the terminal or the `--json`
+  // report prints, so this is the one place that guarantees no token or password escapes.
+  const err = (line: string): void => { failure = redactUrlCredentials(line); failureInRollback = false }
   /** Record a rollback failure: a signal arriving meanwhile must keep it (see `finalize`). */
-  const rollbackErr = (line: string): void => { failure = line; failureInRollback = true }
+  const rollbackErr = (line: string): void => { failure = redactUrlCredentials(line); failureInRollback = true }
   /** Set when an explicit `--repo` is not the default repository (see `nonDefaultRepoWarning`). */
   let repoWarning: string | undefined
-  /** Path of the per-checkout update lock held by this run, when it took one. */
-  let updateLock: string | undefined
+  /** The per-checkout update lock held by this run, when it took one. */
+  let updateLock: UpdateLockHandle | undefined
   const finish = (code: number): number => {
     if (code === 0) return 0
     const line = failure.length > 0 ? failure : 'update failed'
@@ -810,7 +971,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
         err(`update failed: ${lock.error}`)
         return finalize(1)
       }
-      updateLock = lock.path
+      updateLock = { path: lock.path, token: lock.token }
     }
 
     // ---- Step 1: which ref to move to ------------------------------------------------ //
@@ -1062,6 +1223,18 @@ function installRecoveryCommand(packageRoot: string): string {
 /** Lock file name kept inside the checkout's git directory while an update runs. */
 const UPDATE_LOCK_NAME = 'dsh-tui-update.lock'
 
+/** Suffix of the one-shot helper lock that serialises breaking a stale update lock. */
+const UPDATE_LOCK_BREAK_SUFFIX = '.break'
+
+/** How old a `.break` helper lock must be before another updater treats it as abandoned. */
+const UPDATE_LOCK_BREAK_STALE_MS = 3_000
+
+/** How long the loser of the `.break` helper waits before retrying the atomic install. */
+const UPDATE_LOCK_RETRY_MS = 15
+
+/** How many install attempts a run makes while other updaters keep breaking the same stale lock. */
+const UPDATE_LOCK_ATTEMPTS = 8
+
 /**
  * The checkout's git directory without asking git: `<root>/.git` when it is a directory, or
  * the `gitdir:` target of a `.git` file (linked worktree / submodule). Falls back to
@@ -1089,54 +1262,174 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** A lock this process holds: its file path plus the token identifying our own install. */
+export interface UpdateLockHandle {
+  path: string
+  token: string
+}
+
+/** The exact bytes a lock file carries for one acquisition: `<pid>\n<token>\n`. */
+function updateLockContent(token: string): string {
+  return `${process.pid}\n${token}\n`
+}
+
 /**
- * Take the per-checkout update lock: an atomically created (`O_EXCL`) file in the git
- * directory holding this process's PID.
+ * The PID a lock file names: the first line of the current `<pid>\n<token>\n` format, and
+ * of the bare `<pid>\n` a legacy build wrote. Anything else (empty or corrupt content) is
+ * undefined and is treated as stale, so a half-written lock can never wedge updates.
+ */
+function updateLockPid(content: string): number | undefined {
+  const first = content.split('\n', 1)[0]?.trim() ?? ''
+  if (!/^[0-9]+$/.test(first)) return undefined
+  const pid = Number.parseInt(first, 10)
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+}
+
+/** Synchronous backoff for the rare contended stale-lock path (no busy spin, no async yield). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/**
+ * Publish `content` at `path` atomically: the bytes go to a unique sibling temp file first
+ * and are then hard-linked into place, so no reader ever sees an empty or half-written lock
+ * file (the old `writeFileSync(..., 'wx')` exposed an empty file between `open` and `write`,
+ * which a second updater read as "corrupt = stale" and broke), and `link` fails with `EEXIST`
+ * rather than truncating another run's lock. The temp file is always unlinked afterwards.
+ */
+function linkUpdateLock(path: string, content: string): void {
+  const tmp = `${path}.tmp.${process.pid}.${randomUUID()}`
+  try {
+    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+    linkSync(tmp, path)
+  } finally {
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* never created, or already unlinked */
+    }
+  }
+}
+
+/**
+ * Take the per-checkout update lock: a file in the git directory holding `<pid>\n<token>\n`,
+ * installed atomically by hard-linking a fully written temp file.
  *
  * Two updates running against the same checkout would race on `git checkout`, `npm install`
- * and the `dist/` backup, corrupting the build; the lock makes the second one fail cleanly.
- * A lock whose PID is no longer alive (a previous update killed hard) is stale and is
- * removed, so a crash never wedges future updates.
+ * and the `dist/` backup, corrupting the build; the lock makes the second one fail cleanly
+ * with the exact lock path and holder PID. A lock whose PID is no longer alive (a previous
+ * update killed hard) or whose content is corrupt is stale and is broken, so a crash never
+ * wedges future updates. Breaking is serialised through an `O_EXCL` `.break` helper lock:
+ * only its winner re-reads the lock, confirms the holder is still dead and unlinks it —
+ * losers never unlink anything, they just retry the atomic install — so two updaters that
+ * both see the same stale lock can never delete each other's fresh lock.
  */
-export function acquireUpdateLock(gitDir: string): { ok: true; path: string } | { ok: false; path: string; error: string } {
+export function acquireUpdateLock(
+  gitDir: string,
+): ({ ok: true } & UpdateLockHandle) | { ok: false; path: string; error: string } {
   const path = join(gitDir, UPDATE_LOCK_NAME)
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const token = randomUUID()
+  const content = updateLockContent(token)
+  const breakPath = `${path}${UPDATE_LOCK_BREAK_SUFFIX}`
+  for (let attempt = 0; attempt < UPDATE_LOCK_ATTEMPTS; attempt += 1) {
+    // A directory (or anything else that is not a regular file) at the lock path is a broken
+    // installation, not a concurrent update: say exactly that instead of claiming another
+    // update holds it forever. Checked before the link so the error is the same either way.
     try {
-      writeFileSync(path, `${process.pid}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
-      return { ok: true, path }
+      if (!lstatSync(path).isFile()) return { ok: false, path, error: `Update lock path is a directory: ${path}` }
+    } catch {
+      /* nothing at the lock path yet: the link below creates it */
+    }
+    try {
+      linkUpdateLock(path, content)
+      return { ok: true, path, token }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code
-      if (code !== 'EEXIST') return { ok: false, path, error: `could not create the update lock: ${messageOf(error)}` }
-      let holder = Number.NaN
-      try {
-        holder = Number.parseInt(readFileSync(path, 'utf8').trim(), 10)
-      } catch {
-        /* unreadable lock: treat as stale */
+      if (code !== 'EEXIST') {
+        return { ok: false, path, error: `could not create the update lock: ${messageOf(error)}` }
       }
-      if (Number.isFinite(holder) && holder > 0 && processAlive(holder)) {
-        return {
-          ok: false,
-          path,
-          error: `another dsh-tui update is already running for this checkout (pid ${holder})`,
+    }
+    // Something appeared at the lock path: read it to see whether its holder is alive.
+    let holderText: string
+    try {
+      if (!lstatSync(path).isFile()) return { ok: false, path, error: `Update lock path is a directory: ${path}` }
+      holderText = readFileSync(path, 'utf8')
+    } catch {
+      // The lock vanished between the link and the read: try to install ours again.
+      continue
+    }
+    const holder = updateLockPid(holderText)
+    if (holder !== undefined && processAlive(holder)) {
+      return {
+        ok: false,
+        path,
+        error: `Another update (PID ${holder}) holds ${path}; if stale after PID reuse, remove ${path}`,
+      }
+    }
+    // Stale lock (the holder is gone, or the content is corrupt). Serialise the break: only
+    // the winner of the `O_EXCL` `.break` helper ever unlinks it.
+    let breakWinner = false
+    try {
+      writeFileSync(breakPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      breakWinner = true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'EEXIST') {
+        return { ok: false, path, error: `could not break the stale update lock: ${messageOf(error)}` }
+      }
+      // Another updater is breaking the same stale lock. Clear a `.break` abandoned by a
+      // breaker killed hard, then wait briefly and retry the install — never unlink here.
+      try {
+        if (Date.now() - lstatSync(breakPath).mtimeMs > UPDATE_LOCK_BREAK_STALE_MS) rmSync(breakPath, { force: true })
+      } catch {
+        /* the helper lock is already gone */
+      }
+      sleepSync(UPDATE_LOCK_RETRY_MS)
+      continue
+    }
+    if (breakWinner) {
+      try {
+        // Re-read under the helper lock: the lock may have changed hands since the check
+        // above, and a live holder's lock is never removed.
+        let currentText: string | undefined
+        try {
+          currentText = readFileSync(path, 'utf8')
+        } catch {
+          currentText = undefined // vanished: nothing left to break
         }
-      }
-      // Stale lock (the holder is gone, or the file is unreadable): remove it and try once more.
-      try {
-        rmSync(path, { force: true })
-      } catch {
-        /* the retry below reports the real failure */
+        if (currentText !== undefined) {
+          const current = updateLockPid(currentText)
+          if (current === undefined || !processAlive(current)) {
+            try {
+              rmSync(path, { force: true })
+            } catch {
+              /* the retry below reports the real failure */
+            }
+          }
+        }
+      } finally {
+        try {
+          rmSync(breakPath, { force: true })
+        } catch {
+          /* best effort: an orphaned helper ages out via UPDATE_LOCK_BREAK_STALE_MS */
+        }
       }
     }
   }
-  return { ok: false, path, error: 'could not acquire the update lock (another update holds it)' }
+  return { ok: false, path, error: `could not acquire the update lock ${path} (another update keeps taking it)` }
 }
 
-/** Remove an update lock file (best effort; never fails a run). */
-function releaseUpdateLock(path: string): void {
+/**
+ * Remove the lock file, but only while it still holds our exact `<pid>\n<token>` bytes: a
+ * lock another run took over after ours was broken stale is never deleted by the run that
+ * lost it. Best effort; never fails a run.
+ */
+export function releaseUpdateLock(handle: UpdateLockHandle): void {
   try {
-    rmSync(path, { force: true })
+    if (readFileSync(handle.path, 'utf8') !== updateLockContent(handle.token)) return
+    rmSync(handle.path, { force: true })
   } catch {
-    /* best effort cleanup */
+    /* already gone, or not ours to remove: best effort cleanup */
   }
 }
 
@@ -1225,6 +1518,19 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
    * at all — even on an up-to-date checkout whose git state never moved.
    */
   let buildStarted = false
+  /**
+   * Whether the forward dependency install ever ran an install command. Until it does,
+   * `node_modules` still matches whatever the checkout had before the move.
+   */
+  let depsTouched = false
+  /**
+   * Runner for the forward install: records the moment a real install command starts, so a
+   * rollback can tell "never touched node_modules" from "installed half-way".
+   */
+  const installRunner: UpdateRunner = (cmd, args, opts) => {
+    if ((cmd === 'pnpm' || cmd === 'npm') && args[0] === 'install') depsTouched = true
+    return runner(cmd, args, opts)
+  }
 
   /**
    * Put the checkout back where it was before the move and leave a working `dist/` behind.
@@ -1261,10 +1567,15 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       reportRollback(`${label}; the checkout was already at ${restoreLabel}`)
       return code
     }
+    // A signal that landed after the move but before the forward install or build ever
+    // touched `node_modules` or `dist/`: the git state is the only thing this run changed,
+    // so putting it back is the whole rollback. Reinstalling and rebuilding would only redo
+    // work the checkout already has for `previousHead` (a win over a slow rebuild).
+    const restoreGitOnly = signal !== undefined && !depsTouched && !buildStarted
     // Dependency manifests changed with the move? Then node_modules built for the failed
     // target does not match previousHead and must be reinstalled before the rollback build.
     let manifestsChanged = false
-    if (movedHead) {
+    if (movedHead && !restoreGitOnly) {
       const changed = await plainRunner(
         'git',
         ['diff', '--name-only', previousHead, state.head, '--', ...DEPENDENCY_MANIFESTS],
@@ -1319,11 +1630,20 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       }
     }
     if (!restored) {
-      reportRollback(`${label}; rollback failed (${gitFailure}) — recover with: cd ${shellQuote(packageRoot)} && git checkout ${previousBranch ?? previousHead} && git reset --hard ${previousHead} && npm run build`)
+      // Every interpolated value that can carry shell metacharacters is quoted: the package
+      // root, the branch name (`;`, `$`, quotes and backticks are legal in git refs) and the
+      // commit (already hex, quoted for symmetry).
+      reportRollback(`${label}; rollback failed (${gitFailure}) — recover with: cd ${shellQuote(packageRoot)} && git checkout ${shellQuote(previousBranch ?? previousHead)} && git reset --hard ${shellQuote(previousHead)} && npm run build`)
       return code
     }
     const moved = movedHead || branchChanged
     const atLabel = moved ? `rolled back to ${restoreLabel}` : `the checkout was already at ${restoreLabel}`
+    if (restoreGitOnly) {
+      // Nothing but git moved: `node_modules` and `dist/` were never touched, so there is
+      // nothing to reinstall or rebuild.
+      reportRollback(`${label}; ${atLabel}; dependencies and build untouched`)
+      return code
+    }
     if (manifestsChanged) {
       const reinstallError = await installDependencies(plainRunner, packageRoot, buildEnv, 'checkout')
       if (reinstallError !== undefined) {
@@ -1403,7 +1723,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // From here HEAD (or the working tree) has changed: an install or build failure must roll
     // the checkout back. The rollback uses the plain runner: it has to finish even when a
     // signal interrupted the run.
-    const installError = await installDependencies(runner, packageRoot, buildEnv, 'checkout')
+    const installError = await installDependencies(installRunner, packageRoot, buildEnv, 'checkout')
     if (installError !== undefined) return await rollback(installError)
     // The build may remove `dist/` (`npm run clean`) before it compiles: an interrupt from
     // here on must restore the backup even when the checkout itself never moved.

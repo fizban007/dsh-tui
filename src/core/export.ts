@@ -348,17 +348,26 @@ function isExistingDirectory(path: string): boolean {
 }
 
 /**
+ * A raw path whose final segment is `.` or `..` (`out/.`, `out/..`, `.`, `..`), checked on
+ * the text the user typed: `resolve()` would collapse that segment away, so `out/.` would
+ * otherwise turn into a regular file named `out` inside the cwd.
+ */
+const TRAILING_DOT_SEGMENT = /(?:^|[/\\])\.{1,2}$/
+
+/**
  * Why an explicit `/export <path>` destination cannot be written, when it names a
- * directory: the raw path ends with a path separator (`notes/`, `~/public_html/`, `~/`), or
- * the resolved path is an existing directory. Writing there would attempt the atomic rename
- * onto a directory and fail with a raw `EISDIR`/`ENOTDIR` after a temp file was written, so
- * the destination is refused up front with a clear message and nothing is created.
+ * directory: the raw path ends with a path separator (`notes/`, `~/public_html/`, `~/`) or
+ * with a `.`/`..` segment (`out/.`, `out/..`), or the resolved path is an existing
+ * directory. Writing there would attempt the atomic rename onto a directory and fail with
+ * a raw `EISDIR`/`ENOTDIR` after a temp file was written, so the destination is refused up
+ * front with a clear message and nothing is created.
  */
 function directoryDestinationError(rawPath: string | undefined, target: string): string | undefined {
   const trimmed = typeof rawPath === 'string' ? rawPath.trim() : ''
   if (trimmed.length === 0) return undefined
   const trailingSeparator = trimmed.endsWith('/') || trimmed.endsWith('\\')
-  if (!trailingSeparator && !isExistingDirectory(target)) return undefined
+  const trailingDotSegment = TRAILING_DOT_SEGMENT.test(trimmed)
+  if (!trailingSeparator && !trailingDotSegment && !isExistingDirectory(target)) return undefined
   return `Cannot export to directory: ${resolve(target)}`
 }
 
