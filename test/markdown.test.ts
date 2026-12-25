@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import {
   inlineSpans, markdownLines, resolveFileHref, splitStreamingMarkdown, streamingMarkdownLines,
 } from '../src/ui/markdown.js'
+import { assistantReplyText } from '../src/core/copy.js'
 import {
   cellWidth, inlineSpans as linesInlineSpans, markdownLines as linesMarkdownLines, mergeSpans, plain,
   streamingLines, wrapSpans, type RenderedLine, type Span,
@@ -45,6 +46,11 @@ function copyRow(rows: RenderedLine[], index: number): string | undefined {
     end: { row: index, col: cellWidth(text) - 1 },
     endBoundary: false,
   })
+}
+
+/** Index of a code block's closing `└────` border row, or -1 when the block carries none. */
+function rowsIndexOfFooter(rows: RenderedLine[]): number {
+  return rows.findIndex(row => plain(row.spans).startsWith('└'))
 }
 
 describe('inline markdown (marked-powered)', () => {
@@ -266,6 +272,69 @@ describe('tables', () => {
     expect((lines[2]?.match(/│/g) ?? []).length).toBe(2)
   })
 
+  it('separates consecutive body rows with a rule aligned to the columns (v0.5.4)', () => {
+    const table = [
+      '| Name | Notes |',
+      '| --- | --- |',
+      '| alpha | first body row with a note long enough to wrap |',
+      '| beta | second row |',
+      '| gamma | third row |',
+    ].join('\n')
+    const rows = markdownLines(table, 40)
+    expectRowsFit(rows, 40)
+    const lines = textOf(rows)
+    const isRule = (line: string | undefined): boolean => /^─+┼─+$/.test(line ?? '')
+    // The header rule and one rule between each pair of consecutive body rows, but none
+    // after the final row (the table has no bottom frame).
+    const ruleRows = rows.filter(row => isRule(plain(row.spans)))
+    expect(ruleRows).toHaveLength(3)
+    expect(isRule(lines[1])).toBe(true)
+    expect(isRule(lines.at(-1))).toBe(false)
+    for (const rule of ruleRows) {
+      const text = plain(rule.spans)
+      // Same glyphs and width as the header divider; the whole row is decoration.
+      expect(text).toBe(plain(rows[1]!.spans))
+      expect(cellWidth(text)).toBe(cellWidth(plain(rows[0]!.spans)))
+      expect(rule.spans).toEqual([{ text, color: 'rule' }])
+      expect(rule.decor).toBe(cellWidth(text))
+      // A copy over the rule yields nothing: every cell of the row is decoration.
+      const index = rows.indexOf(rule)
+      expect(copyRow(rows, index)).toBeUndefined()
+    }
+    // The rules partition the body into one contiguous block per logical row: the wrapped
+    // first row keeps every one of its physical rows together, with no rule inside it.
+    const ruleIndexes = rows.map((row, index) => (isRule(plain(row.spans)) ? index : -1)).filter(index => index >= 0)
+    const blockBetween = (from: number, to: number | undefined): string[] =>
+      rows.slice(from, to).map(row => plain(row.spans))
+    const alpha = blockBetween(ruleIndexes[0]! + 1, ruleIndexes[1])
+    const beta = blockBetween(ruleIndexes[1]! + 1, ruleIndexes[2])
+    const gamma = blockBetween(ruleIndexes[2]! + 1, undefined)
+    expect(alpha.length).toBeGreaterThan(1)
+    expect(alpha.some(line => line.includes('alpha'))).toBe(true)
+    expect(beta).toHaveLength(1)
+    expect(beta[0]).toContain('beta')
+    expect(gamma).toHaveLength(1)
+    expect(gamma[0]).toContain('gamma')
+  })
+
+  it('keeps the table rules and the 1-row invariant across narrow and wide terminals (v0.5.4)', () => {
+    const table = [
+      '| Name | Notes |',
+      '| --- | --- |',
+      '| alpha | a fairly long note that wraps |',
+      '| beta | short |',
+    ].join('\n')
+    for (const width of [4, 8, 12, 20, 30, 60, 120]) {
+      const rows = markdownLines(table, width)
+      expectRowsFit(rows, width)
+      for (const row of rows) {
+        const text = plain(row.spans)
+        // Every separator (table rule or vertical-fallback rule) is full-row decoration.
+        if (/^[─┼]+$/.test(text)) expect(row.decor).toBe(cellWidth(text))
+      }
+    }
+  })
+
   it('falls back to a vertical Header: value list when the columns do not fit', () => {
     const table = [
       '| Name | Count | Note | Owner |',
@@ -290,9 +359,14 @@ describe('code blocks, rules, raw HTML and spacing', () => {
     const typed = markdownLines('```ts\nlet a = 1\n\nlet b = 2\n```', 40)
     expect(textOf(typed)[0]?.startsWith('┌─ ts ')).toBe(true)
     expect(typed[0]?.decor).toBe(40)
-    expect(textOf(typed).slice(1)).toEqual(['│ let a = 1', '│ ', '│ let b = 2'])
-    expect(typed.slice(1).every(row => row.decor === 2)).toBe(true)
-    expect(typed.slice(1).some(span => (span.spans ?? []).some(part => part.color === 'code'))).toBe(false)
+    // The code rows sit between the header and the closing border.
+    expect(textOf(typed).slice(1, -1)).toEqual(['│ let a = 1', '│ ', '│ let b = 2'])
+    expect(typed.slice(1, -1).every(row => row.decor === 2)).toBe(true)
+    expect(typed.slice(1, -1).some(span => (span.spans ?? []).some(part => part.color === 'code'))).toBe(false)
+    // The closing border matches the header: `└` plus the rule across the same span.
+    expect(textOf(typed).at(-1)).toBe(`└${'─'.repeat(39)}`)
+    expect(typed.at(-1)?.decor).toBe(40)
+    expect(typed.at(-1)?.spans).toEqual([{ text: `└${'─'.repeat(39)}`, color: 'rule', dim: true }])
     expectRowsFit(typed, 40)
 
     const plainFence = markdownLines('```\nplain text\n```', 30)
@@ -300,7 +374,7 @@ describe('code blocks, rules, raw HTML and spacing', () => {
     expect(spanWith(plainFence[1]?.spans ?? [], 'plain')).toMatchObject({ color: 'code' })
 
     const narrow = markdownLines('```ts\nconst x = 1\n```', 12)
-    expect(textOf(narrow).some(line => line.includes('┌─') || line.startsWith('│ '))).toBe(false)
+    expect(textOf(narrow).some(line => line.includes('┌─') || line.startsWith('│ ') || line.startsWith('└'))).toBe(false)
     expect(textOf(narrow).join(' ')).toContain('const')
     expectRowsFit(narrow, 12)
   })
@@ -308,6 +382,68 @@ describe('code blocks, rules, raw HTML and spacing', () => {
   it('keeps the code rail out of a drag-copy', () => {
     const rows = markdownLines('```ts\nconst x = 1\n```', 60)
     expect(copyRow(rows, 1)).toBe('const x = 1')
+    // The closing border is full-row decoration too, so a copy over it yields nothing.
+    expect(copyRow(rows, rows.length - 1)).toBeUndefined()
+  })
+
+  it('closes a framed code block with a bottom border matching the header (v0.5.4)', () => {
+    const rows = markdownLines('```ts\nconst x = 1\n```', 60)
+    const lines = textOf(rows)
+    expect(lines[0]?.startsWith('┌─ ts ')).toBe(true)
+    expect(lines.at(-1)).toBe(`└${'─'.repeat(59)}`)
+    // Both borders span the same width and carry the same dim rule style as decoration.
+    expect(cellWidth(lines.at(-1) ?? '')).toBe(cellWidth(lines[0] ?? ''))
+    expect(rows.at(-1)?.spans).toEqual([{ text: `└${'─'.repeat(59)}`, color: 'rule', dim: true }])
+    expect(rows.at(-1)?.decor).toBe(60)
+    expectRowsFit(rows, 60)
+
+    // A wide terminal stops both borders at the frame's 64-cell cap, still matching.
+    const wide = textOf(markdownLines('```ts\nconst x = 1\n```', 120))
+    expect(cellWidth(wide[0] ?? '')).toBe(64)
+    expect(cellWidth(wide.at(-1) ?? '')).toBe(64)
+    expect(wide.at(-1)?.startsWith('└')).toBe(true)
+
+    // An indented code block is framed the same way and closes the same way.
+    const indented = textOf(markdownLines('    let indented = 1', 40))
+    expect(indented[0]?.startsWith('┌─ code ')).toBe(true)
+    expect(indented.at(-1)).toBe(`└${'─'.repeat(39)}`)
+
+    // Narrow terminals open no frame, so none closes; the 1-row invariant holds at every
+    // width from 4 to 120, and a framed block's border is always its last row.
+    for (let width = 4; width <= 120; width += 1) {
+      const swept = markdownLines('```ts\nconst value = someFunction(alpha, beta, gamma, delta)\n```', width)
+      expectRowsFit(swept, width)
+      const footer = rowsIndexOfFooter(swept)
+      if (width >= 16) {
+        expect(footer).toBe(swept.length - 1)
+        expect(cellWidth(textOf(swept)[footer] ?? '')).toBe(Math.min(width, 64))
+      } else {
+        expect(footer).toBe(-1)
+      }
+    }
+  })
+
+  it('waits for the closing fence before drawing the bottom border while streaming (v0.5.4)', () => {
+    const open = textOf(streamingMarkdownLines('```ts\nconst x = 1', 60))
+    expect(open.some(line => line.includes('┌─ ts'))).toBe(true)
+    expect(open.some(line => line.includes('└'))).toBe(false)
+    // The fence closes: the border appears under the code, still after its last row.
+    const closed = textOf(streamingMarkdownLines('```ts\nconst x = 1\n```', 60))
+    expect(closed.at(-1)).toBe(`└${'─'.repeat(59)}`)
+    // A closed fence followed by prose keeps its border; the prose renders untouched.
+    const mixed = textOf(streamingMarkdownLines('```ts\nconst x = 1\n```\n\n**after**', 60))
+    expect(mixed.some(line => line === `└${'─'.repeat(59)}`)).toBe(true)
+    expect(mixed.some(line => line.includes('after'))).toBe(true)
+  })
+
+  it('leaves /copy code raw extraction untouched by the closing border (v0.5.4)', () => {
+    const reply = 'Intro\n\n```ts\nconst x = 1\nlet y = 2\n```'
+    const rows = textOf(markdownLines(reply, 60))
+    expect(rows.some(line => line.startsWith('┌─ ts '))).toBe(true)
+    expect(rows.at(-1)).toBe(`└${'─'.repeat(59)}`)
+    // `/copy code` reads the reply text itself, so the border glyphs never reach it.
+    const resolved = assistantReplyText([{ kind: 'assistant', text: reply }], 'code')
+    expect(resolved).toMatchObject({ ok: true, text: 'const x = 1\nlet y = 2' })
   })
 
   it('draws a horizontal rule in the rule colour, capped at 24 cells', () => {

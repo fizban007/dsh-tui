@@ -236,7 +236,12 @@ describe('highlighted code blocks inside markdown', () => {
       expect(text).toContain('answer')
       if (width >= 16) {
         expect(plain(rows[0]?.spans ?? []).startsWith('┌─ ts ')).toBe(true)
-        const codeRows = rows.slice(1)
+        // The closing border sits under the code rows and matches the header's span.
+        const footer = rows[rows.length - 1]!
+        expect(plain(footer.spans).startsWith('└')).toBe(true)
+        expect(cellWidth(plain(footer.spans))).toBe(cellWidth(plain(rows[0]!.spans)))
+        expect(footer.decor).toBe(cellWidth(plain(footer.spans)))
+        const codeRows = rows.slice(1, -1)
         expect(codeRows.length).toBeGreaterThan(0)
         expect(codeRows.every(row => row.decor === 2)).toBe(true)
         expect(codeRows.every(row => plain(row.spans).startsWith('│ '))).toBe(true)
@@ -245,19 +250,23 @@ describe('highlighted code blocks inside markdown', () => {
         expect(codeRows[0]?.spans.some(span => span.color === 'num' && span.text === '42')).toBe(true)
       } else {
         expect(rows.some(row => plain(row.spans).startsWith('┌─'))).toBe(false)
+        expect(rows.some(row => plain(row.spans).startsWith('└'))).toBe(false)
       }
     }
   })
 
   it('keeps softWrap on the continuation rows of a wrapped highlighted line', () => {
     const long = 'const value = someFunction(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)'
-    const rows = markdownLines(fence('ts', long), 40).slice(1)
+    const all = markdownLines(fence('ts', long), 40)
+    // Body rows sit between the header and the closing border.
+    expect(plain(all[all.length - 1]!.spans).startsWith('└')).toBe(true)
+    const rows = all.slice(1, -1)
     expect(rows.length).toBeGreaterThan(1)
     expect(rows.every(row => row.decor === 2)).toBe(true)
     expect(rows[0]?.softWrap).toBeUndefined()
     expect(rows.slice(1).every(row => row.softWrap === true)).toBe(true)
     expect(rows[0]?.spans.some(span => span.color === 'accent' && span.text === 'const')).toBe(true)
-    for (const row of rows) expect(cellWidth(plain(row.spans))).toBeLessThanOrEqual(40)
+    for (const row of all) expect(cellWidth(plain(row.spans))).toBeLessThanOrEqual(40)
   })
 
   it('leaves an unknown fence uncoloured behind the rail', () => {

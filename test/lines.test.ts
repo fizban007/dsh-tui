@@ -71,7 +71,8 @@ describe('markdown', () => {
     const table = ['| Name | Count |', '| :--- | ---: |', '| alpha | 1 |', '| beta | 22 |'].join('\n')
     const rendered = markdownLines(table, 50)
     const lines = textOf(rendered)
-    expect(lines).toHaveLength(4)
+    // Header, the header rule, the two body rows and the rule between them.
+    expect(lines).toHaveLength(5)
     expect(lines[0]).toContain('Name')
     expect(lines[0]).toContain('Count')
     expect(lines[0]).toContain(' │ ')
@@ -81,8 +82,10 @@ describe('markdown', () => {
     expect(lines[1]).toMatch(/^─+┼─+$/)
     expect(lines[2]).toContain('alpha')
     expect(lines[2]?.endsWith('1')).toBe(true)
-    expect(lines[3]?.endsWith('22')).toBe(true)
-    expect(lines[2]?.length).toBe(lines[3]?.length)
+    expect(lines[3]).toMatch(/^─+┼─+$/)
+    expect(lines[3]).toBe(lines[1])
+    expect(lines[4]?.endsWith('22')).toBe(true)
+    expect(lines[2]?.length).toBe(lines[4]?.length)
   })
   it('wraps table cells to the terminal width without breaking the column layout', () => {
     const table = [
@@ -125,7 +128,7 @@ describe('code block framing (Wave 2)', () => {
   it('opens with a rule header named by the fence language and rails every code row', () => {
     const rows = markdownLines('```ts\nconst x = 1\n```', 60)
     const lines = textOf(rows)
-    expect(lines).toHaveLength(2)
+    expect(lines).toHaveLength(3)
     expect(lines[0]).toBe(`┌─ ts ${'─'.repeat(60 - 6)}`)
     // The header is pure decoration, so a copy over the block skips it entirely.
     expect(rows[0]?.decor).toBe(60)
@@ -133,6 +136,10 @@ describe('code block framing (Wave 2)', () => {
     expect(lines[1]).toBe('│ const x = 1')
     expect(rows[1]?.decor).toBe(2)
     expect(rows[1]?.spans[0]).toEqual({ text: '│ ', color: 'rule' })
+    // The frame closes under the last code row with a rule as wide as the header.
+    expect(lines[2]).toBe(`└${'─'.repeat(60 - 1)}`)
+    expect(rows[2]?.decor).toBe(60)
+    expect(rows[2]?.spans).toEqual([{ text: lines[2], color: 'rule', dim: true }])
     expectRowsFit(rows, 60)
   })
 
@@ -166,12 +173,14 @@ describe('code block framing (Wave 2)', () => {
     const long = 'const value = someFunction(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)'
     const rows = markdownLines(`\`\`\`ts\n${long}\n\`\`\``, 40)
     expectRowsFit(rows, 40)
-    const body = rows.slice(1)
+    // Header above, closing border below: the code rows are what sits between them.
+    const body = rows.slice(1, -1)
     expect(body.length).toBeGreaterThan(1)
     expect(body.every(row => row.decor === 2)).toBe(true)
     expect(body[0]?.softWrap).toBeUndefined()
     expect(body.slice(1).every(row => row.softWrap === true)).toBe(true)
     expect(body.every(row => textOf([row])[0]?.startsWith('│ ') === true)).toBe(true)
+    expect(textOf([rows[rows.length - 1]!])[0]?.startsWith('└')).toBe(true)
   })
 
   it('keeps the rail on an empty line inside a fence', () => {

@@ -577,14 +577,28 @@ function markdownTableLines(
       out.push({ spans: mergeSpans(spans) })
     }
   }
-  emitRow(header, true)
-  const rule: string[] = []
-  for (let column = 0; column < columns; column++) {
-    if (column > 0) rule.push('─┼─')
-    rule.push('─'.repeat(widths[column] ?? 4))
+  // One thin muted rule across the table's own column widths, with `┼` at the column
+  // dividers. The same row separates the header from the body and each logical body row
+  // from the next, and the whole row is decoration (`decor` = its width), so a drag-copy
+  // over the table skips it and yields the cells alone.
+  const separator = (): RenderedLine => {
+    const rule: string[] = []
+    for (let column = 0; column < columns; column++) {
+      if (column > 0) rule.push('─┼─')
+      rule.push('─'.repeat(widths[column] ?? 4))
+    }
+    const text = rule.join('')
+    return { spans: [{ text, color: 'rule' }], decor: cellWidth(text) }
   }
-  out.push({ spans: [{ text: rule.join(''), color: 'rule' }] })
-  for (const row of rows) emitRow(row, false)
+  emitRow(header, true)
+  out.push(separator())
+  // The separator goes after every physical row of the previous logical row, so a cell
+  // that wraps onto several lines stays one visually grouped block. No rule follows the
+  // final row: the table has no bottom frame.
+  rows.forEach((row, index) => {
+    if (index > 0) out.push(separator())
+    emitRow(row, false)
+  })
   return out
 }
 
@@ -676,6 +690,32 @@ function codeFrameHeader(lang: string, width: number): RenderedLine[] {
 }
 
 /**
+ * A code block's closing border: `└──────` in the rule colour, as wide as the `┌─ lang ─`
+ * frame above it (the narrower of the terminal and 64 cells). The whole row is decoration
+ * (`decor` = its width), so copying a block yields the code alone.
+ */
+function codeFrameFooter(width: number): RenderedLine[] {
+  const span = Math.max(4, Math.min(width, CODE_FRAME_MAX_WIDTH))
+  const text = `└${'─'.repeat(Math.max(0, span - 1))}`
+  return [{ spans: [{ text, color: 'rule', dim: true }], decor: cellWidth(text) }]
+}
+
+/**
+ * Whether a code token came from a fence that has not been closed yet — a still-streaming
+ * fenced block, whose opener is its first line and whose closing fence has not arrived.
+ * Indented code blocks carry no opener and are always whole.
+ */
+function fenceStillOpen(raw: string): boolean {
+  const lines = raw.replace(/\n+$/, '').split('\n')
+  const open = FENCE_MARK.exec(lines[0] ?? '')
+  if (open === null) return false
+  if (lines.length < 2) return true
+  const marker = open[1] ?? ''
+  const last = (lines[lines.length - 1] ?? '').trim()
+  return !(last.length >= marker.length && last[0] === marker[0] && /^[`~]+$/.test(last))
+}
+
+/**
  * Fenced and indented code blocks behind the open-right frame (plain wrap below 16 cells).
  * The body spans come from `highlightCodeBlock` (keywords, strings, numbers, comments by
  * palette role; plaintext fences stay `code`, unknown languages keep the default colour),
@@ -709,6 +749,9 @@ function renderCodeBlock(token: Tokens.Code, width: number): RenderedLine[] {
       })
     }
   }
+  // Close the frame under the last row of the block. A still-streaming fence has no
+  // closing fence yet, so its bottom border waits until the fence actually ends.
+  if (framed && !fenceStillOpen(token.raw ?? '')) out.push(...codeFrameFooter(width))
   return out
 }
 
