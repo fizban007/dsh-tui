@@ -208,15 +208,17 @@ describe('diagnostic redaction', () => {
     expect(redactUrlCredentials('https://h/x?monkey=1&state=1')).toBe('https://h/x?monkey=1&state=1')
   })
 
-  it('detects and redacts whitespace inside URL userinfo (Round 3 follow-up)', () => {
-    // WHATWG `new URL` strips tabs/newlines and a terminal cannot show NBSP/U+2028 either, so
-    // a userinfo split by them is still a credential — and must be redacted, not leaked.
+  it('detects and redacts horizontal/unicode whitespace inside user:pass@ userinfo (Round 3 follow-up)', () => {
+    // WHATWG `new URL` strips tabs and a terminal cannot show NBSP/U+2028/U+3000/BOM either, so
+    // a userinfo carrying a `:` password separator and split by them is still a credential —
+    // and must be redacted, not leaked.
     const forms: Array<[string, string]> = [
       ['https://u:SE\tCRET@host', 'https://[redacted]@host'],
-      ['https://u:SE\nCRET@host', 'https://[redacted]@host'],
-      ['https://u:SE\rCRET@host', 'https://[redacted]@host'],
       ['https://u:SE\u00a0CRET@host', 'https://[redacted]@host'],
       ['https://u:SE\u2028CRET@host', 'https://[redacted]@host'],
+      ['https://u:SE\u3000CRET@host', 'https://[redacted]@host'],
+      ['https://u\u00a0:SECRET@host', 'https://[redacted]@host'],
+      ['https://u\u2028:SECRET@host', 'https://[redacted]@host'],
       ['git+https://u:SE\tCRET@host', 'git+https://[redacted]@host'],
       ['https:/\\u:SE\tCRET@host', 'https:/\\[redacted]@host'],
     ]
@@ -226,10 +228,76 @@ describe('diagnostic redaction', () => {
       const scanned = redactSecrets(`clone ${form} now`, [])
       expect(scanned, JSON.stringify(form)).not.toContain('SE')
       expect(scanned, JSON.stringify(form)).not.toContain('CRET')
+      // Redaction is idempotent for these shapes too.
+      expect(redactUrlCredentials(expected), JSON.stringify(form)).toBe(expected)
     }
     // A plain space still separates prose: a URL and an unrelated address are not spliced.
     expect(redactUrlCredentials('https://host and user@example.com')).toBe('https://host and user@example.com')
     expect(urlHasCredentials('https://host and user@example.com')).toBe(false)
+  })
+
+  it('never matches across newlines or bare-userinfo whitespace (R8-M1)', () => {
+    // This redactor runs over multi-line transcripts, `/export` Markdown, TSVs and logs. The
+    // old `[^ /?#]+` userinfo class swallowed a newline (or a tab) and turned an unrelated
+    // `@`-handle or address on the next line into a redacted "userinfo" — corrupting
+    // dependency lists and contacts. A bare userinfo (no `:` password separator) now admits
+    // no whitespace at all, and no shape admits CR or LF.
+    for (const text of [
+      'https://nodejs.org\n@types/node',
+      'https://example.com\nalice@example.com',
+      'https://example.com\talice@example.com',
+      'https://example.com\r\nalice@example.com',
+      '# deps\nhttps://nodejs.org\n@types/node\n@types/jest\nalice@example.com\n',
+      'see https://example.com:notes\n@alice is the maintainer',
+    ]) {
+      expect(redactSecrets(text, []), JSON.stringify(text)).toBe(text)
+      expect(redactUrlCredentials(text), JSON.stringify(text)).toBe(text)
+    }
+    // None of those is a credential either: the `@` is on another line (or after a tab).
+    for (const text of [
+      'https://nodejs.org\n@types/node',
+      'https://example.com\nalice@example.com',
+      'https://example.com\talice@example.com',
+    ]) {
+      expect(urlHasCredentials(text), JSON.stringify(text)).toBe(false)
+    }
+    // A `user:pass@` split by a newline/space is still CREDENTIAL-SHAPED to WHATWG `new URL`
+    // (which strips the newline), so `urlHasCredentials` must say so even though redaction
+    // refuses to edit multi-line text.
+    expect(urlHasCredentials('https://u:SE\nCRET@host')).toBe(true)
+    expect(urlHasCredentials('https://u:SE\rCRET@host')).toBe(true)
+    expect(urlHasCredentials('https://u:SE\tCRET@host')).toBe(true)
+    expect(redactUrlCredentials('https://u:SE\tCRET@host')).toBe('https://[redacted]@host')
+    expect(redactSecrets('clone https://u:SE\tCRET@host now', [])).toBe('clone https://[redacted]@host now')
+    expect(redactUrlCredentials('https://u:SE\nCRET@host')).toBe('https://u:SE\nCRET@host')
+    // The newline-split password still does not leak into a single-line redaction.
+    expect(redactSecrets('https://u:SE\nCRET@host', [])).toBe('https://u:SE\nCRET@host')
+    // Real userinfo is still redacted in all its forms.
+    expect(redactUrlCredentials('ssh://git@host/r.git')).toBe('ssh://[redacted]@host/r.git')
+    expect(redactUrlCredentials('ssh://user@foo:SECRET@evil.com/r.git')).toBe('ssh://[redacted]@evil.com/r.git')
+    expect(redactUrlCredentials('https://TOKEN@host/r.git')).toBe('https://[redacted]@host/r.git')
+  })
+
+  it('stays linear on 200k multi-line text and repeated "+" tokens (R8-M1)', () => {
+    const blob = 'a'.repeat(200_000)
+    const lines = 'https://nodejs.org\n@types/node\nalice@example.com\n'.repeat(4_800)
+    const userinfo = 'https://u:SE\tCRET@host '.repeat(8_000)
+    const tricky = `${'a+'.repeat(30)}@`
+    expect(lines.length).toBeGreaterThanOrEqual(200_000)
+    expect(userinfo.length).toBeGreaterThanOrEqual(180_000)
+    const started = performance.now()
+    expect(redactUrlCredentials(blob)).toBe(blob)
+    expect(redactUrlCredentials(lines)).toBe(lines)
+    expect(redactSecrets(lines, [])).toBe(lines)
+    expect(redactUrlCredentials(userinfo)).toBe('https://[redacted]@host '.repeat(8_000))
+    expect(redactUrlCredentials(tricky)).toBe(tricky)
+    expect(performance.now() - started).toBeLessThan(50)
+    const hasStarted = performance.now()
+    expect(urlHasCredentials(blob)).toBe(false)
+    expect(urlHasCredentials(tricky)).toBe(false)
+    expect(urlHasCredentials('https://u:SE\tCRET@host')).toBe(true)
+    expect(urlHasCredentials('https://u:SE\nCRET@host')).toBe(true)
+    expect(performance.now() - hasStarted).toBeLessThan(50)
   })
 
   it('keeps the wide query value class linear on 200k characters (Round 3 follow-up)', () => {

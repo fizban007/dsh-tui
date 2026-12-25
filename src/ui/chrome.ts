@@ -783,6 +783,26 @@ export const APPROVAL_PREVIEW_MAX_LINES = 5_000
  */
 export const APPROVAL_TRUNCATED_WARNING_TEXT = '⚠ command truncated (exceeds display cap — reject if unsure)'
 
+/** UTF-8 bytes of the code point starting at `index` (1/2/3, or 4 for a surrogate pair). */
+function utf8WidthAt(source: string, index: number): number {
+  const code = source.charCodeAt(index)
+  if (code < 0x80) return 1
+  if (code < 0x800) return 2
+  if (code >= 0xd800 && code <= 0xdbff && index + 1 < source.length) {
+    const next = source.charCodeAt(index + 1)
+    if (next >= 0xdc00 && next <= 0xdfff) return 4
+  }
+  return 3
+}
+
+/** Length of the line break at `index` (`\r\n`, `\r` or `\n`), or 0 when there is none. */
+function lineBreakLengthAt(source: string, index: number): number {
+  const code = source.charCodeAt(index)
+  if (code === 0x0a) return 1
+  if (code === 0x0d) return source.charCodeAt(index + 1) === 0x0a ? 2 : 1
+  return 0
+}
+
 /** UTF-8 byte length of `text` (ASCII fast path; the slow path walks code points). */
 function utf8ByteLength(text: string): number {
   if (text.length === 0) return 0
@@ -881,6 +901,54 @@ function capApprovalPreview(preview: readonly Span[][]): { rows: Span[][]; trunc
     bytes += rowBytes
   }
   return { rows, truncated }
+}
+
+/**
+ * Cut a RAW approval payload (a core tool call's `command` or file path) down to
+ * {@link APPROVAL_PREVIEW_MAX_LINES} non-blank lines and {@link APPROVAL_PREVIEW_MAX_BYTES}
+ * UTF-8 bytes BEFORE it is escaped and split into rows.
+ *
+ * {@link capApprovalPreview} already enforces the same budget on finished preview rows, but a
+ * core tool call arrives as one raw string: a 1 MB / 500k-line `command` would otherwise be
+ * escaped, split into 500k line strings and mapped to 500k `Span[]` rows — every one of them
+ * thrown away again when the preview is capped. Capping the text first keeps the whole build
+ * bounded: one linear pass over the kept prefix, one escape, one row per kept line.
+ *
+ * The scan mirrors what {@link previewTextLines} plus {@link capApprovalPreview} do: `\r\n`,
+ * `\r` and `\n` all end a line, a space/tab-only line is blank (dropped, and it costs neither
+ * a line nor bytes), and the cut always lands on a code-point boundary (UTF-8 widths are
+ * counted per code point, so a surrogate pair or a multi-byte character is never split).
+ */
+function capApprovalPayloadText(text: string): { text: string; truncated: boolean } {
+  const source = String(text ?? '')
+  if (source.length === 0) return { text: source, truncated: false }
+  let lines = 0
+  let bytes = 0
+  let index = 0
+  while (index < source.length) {
+    const lineStart = index
+    let lineEnd = index
+    while (lineEnd < source.length && lineBreakLengthAt(source, lineEnd) === 0) lineEnd += 1
+    let lineBytes = 0
+    let blank = true
+    for (let at = lineStart; at < lineEnd;) {
+      const code = source.charCodeAt(at)
+      if (code !== 0x20 && code !== 0x09) blank = false
+      const width = utf8WidthAt(source, at)
+      if (!blank && bytes + lineBytes + width > APPROVAL_PREVIEW_MAX_BYTES) {
+        return { text: source.slice(0, at), truncated: true }
+      }
+      lineBytes += width
+      at += width === 4 ? 2 : 1
+    }
+    if (!blank) {
+      if (lines >= APPROVAL_PREVIEW_MAX_LINES) return { text: source.slice(0, lineStart), truncated: true }
+      lines += 1
+      bytes += lineBytes
+    }
+    index = lineEnd + lineBreakLengthAt(source, lineEnd)
+  }
+  return { text: source, truncated: false }
 }
 
 /** Unicode bidi override / isolate / direction-mark characters that reorder what is drawn. */
@@ -1305,10 +1373,20 @@ function computeApprovalPreview(
   // make line 2 look commented out (`ls -la # list the files` / `curl … | sh`), and the
   // dangerous tail has to be readable on its own row. The warning row leads the list when
   // any control character was rendered visibly.
-  const preview = (rows: Span[][], hasControl: boolean): Span[][] =>
-    hasControl ? [[{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }], ...rows] : rows
+  //
+  // The RAW text is capped FIRST (`capApprovalPayloadText`): a 1 MB / 500k-line tool command
+  // must never be escaped, split into 500k line strings and mapped to 500k `Span[]` rows only
+  // for the preview cap to throw all but the first 5,000 away again. The truncation warning
+  // row is what tells the user the command continues past what is displayed.
+  const preview = (rows: Span[][], hasControl: boolean, truncated: boolean): Span[][] => {
+    const leading: Span[][] = []
+    if (truncated) leading.push([{ text: APPROVAL_TRUNCATED_WARNING_TEXT, color: 'warn', bold: true }])
+    if (hasControl) leading.push([{ text: CONTROL_WARNING_TEXT, color: 'warn', bold: true }])
+    return leading.length === 0 ? rows : [...leading, ...rows]
+  }
   if (typeof args.command === 'string' && args.command.trim().length > 0) {
-    const escaped = escapePreviewControls(args.command)
+    const capped = capApprovalPayloadText(args.command)
+    const escaped = escapePreviewControls(capped.text)
     const lines = previewTextLines(escaped.text)
     if (lines.length === 0) return undefined
     const rows: Span[][] = lines.map((line, index) => (
@@ -1316,13 +1394,14 @@ function computeApprovalPreview(
         ? [{ text: '$ ', color: 'shell', bold: true }, { text: line, color: 'code' }]
         : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
     ))
-    return preview(rows, escaped.hasControl)
+    return preview(rows, escaped.hasControl, capped.truncated)
   }
   const rawPath = typeof args.file_path === 'string' && args.file_path.length > 0
     ? args.file_path
     : (typeof args.path === 'string' && args.path.length > 0 ? args.path : undefined)
   if (rawPath === undefined) return undefined
-  const escapedPath = escapePreviewControls(rawPath)
+  const cappedPath = capApprovalPayloadText(rawPath)
+  const escapedPath = escapePreviewControls(cappedPath.text)
   const lines = previewTextLines(escapedPath.text)
   if (lines.length === 0) return undefined
   const rows: Span[][] = lines.map((line, index) => (
@@ -1330,7 +1409,7 @@ function computeApprovalPreview(
       ? [{ text: `${approval.toolName}: `, color: 'warn' }, { text: line, color: 'code' }]
       : [{ text: '  ', dim: true }, { text: line, color: 'code' }]
   ))
-  return preview(rows, escapedPath.hasControl)
+  return preview(rows, escapedPath.hasControl, cappedPath.truncated)
 }
 
 /** One approval preview as a frame paints it: the normalised rows and their wrap at a width. */

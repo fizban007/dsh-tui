@@ -2,31 +2,42 @@ const SECRET_KEY = /(key|token|secret|password|passwd|auth|credential)/i
 /** A value that is plainly a filesystem path, not a credential (an inherited `SSH_AUTH_SOCK`, say). */
 const PATH_VALUE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/
 /**
- * `scheme://userinfo@host` — the userinfo part can carry a password.
+ * The userinfo of a `scheme://userinfo@host` URL, in two shapes:
  *
- * The userinfo run stops only at whitespace or a path/query/fragment delimiter — never at
- * `@` — so a userinfo that itself contains an `@` (`ssh://user@foo:SECRET@evil.com/r.git`)
+ * - `user:pass@` — a userinfo carrying a `:` password separator. Horizontal and Unicode
+ *   whitespace (`\t`, NBSP, U+2028, U+3000, BOM, …) is allowed inside it, because WHATWG
+ *   `new URL` strips tabs and a terminal cannot show the rest: `https://u:SE\tCRET@host` is
+ *   a credentialed URL and must be redacted like `https://u:SECRET@host`.
+ * - `user@` with no colon — no whitespace at all (`[^\s/?#]`), so a host at the end of one
+ *   line and an `@`-handle on the next stay separate.
+ *
+ * Neither shape allows a plain space, CR or LF. This redactor runs over multi-line
+ * transcripts, `/export` Markdown, TSVs and logs, where the old `[^ /?#]+` class swallowed
+ * the newline and `https://nodejs.org\n@types/node` became `https://[redacted]@types/node`
+ * (and `https://example.com\nalice@example.com` lost the address). A newline is never part
+ * of a match here; {@link hasWhitespaceSplitPassword} still flags a newline-split
+ * `user:pass@` for `urlHasCredentials`.
+ *
+ * The userinfo run stops only at the authority delimiters (and the whitespace rules above) —
+ * never at `@` — so a userinfo that itself contains an `@` (`ssh://user@foo:SECRET@evil.com/r.git`)
  * is matched whole up to the LAST `@` of the authority instead of leaking the password
  * after the first one.
  *
- * The lookbehind anchors the scheme at the start of a word (`git+ssh://` and `see:https://`
- * still match, an `xhttps://` inside a longer run does not): without it every offset inside
- * a long non-URL blob (`'a'.repeat(100_000)`) began a `[a-z0-9+.-]*` scan that ran to the
- * end of the string, which made redaction quadratic — seconds for one 100 KB line.
- *
- * The userinfo run excludes only an ASCII space (plus the authority delimiters): WHATWG
- * `new URL` silently strips tabs and newlines, and Unicode spaces (NBSP, U+2028, …) are
- * invisible in a terminal, so `https://u:SE\tCRET@host` still parses as a credentialed URL
- * and must be redacted like `https://u:SECRET@host`. Excluding the plain space keeps prose
- * like `https://host and user@example.com` from being spliced into one "userinfo".
+ * The scheme class deliberately omits `+` so a repeated `git+` prefix has one parse (see
+ * {@link URL_USERINFO_LOOSE_SOURCE}); the `:` in the password shape is excluded from the
+ * username class, so the username run stops at the first colon and cannot backtrack.
  */
-const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^ /?#]+)@'
+const URL_USERINFO_USERINFO = '(?:[^\\r\\n\\x20/?#:]+:[^\\r\\n\\x20/?#]*|[^\\s/?#]+)'
+
+/** `scheme://user[:pass]@host` — see {@link URL_USERINFO_USERINFO} for the whitespace rules. */
+const URL_USERINFO_SOURCE =
+  `(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)(?:${URL_USERINFO_USERINFO})@`
 
 /**
  * The same userinfo for the spellings WHATWG `new URL` accepts without a literal `//`:
  * `https:user:pass@host`, `https:/\user:pass@host`, `https:\\user:pass@host` (special
  * schemes treat `\` as `/`). Only an `http`/`https` base (with any npm `git+` prefixes) can
- * parse a userinfo this way, and the userinfo run is bounded at 512 characters so a
+ * parse a userinfo this way, and each userinfo run is bounded (255/255/512 characters) so a
  * pathological string full of `http:` crumbs cannot go quadratic either.
  *
  * The inner scheme class deliberately omits `+`: a repeated `git+` prefix is `[a-z][a-z0-9.-]*\+`,
@@ -35,7 +46,43 @@ const URL_USERINFO_SOURCE = '(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\\/\\/)([^ /?#]+
  * token backtrack exponentially. Keeping `+` out leaves one way to split each prefix.
  */
 const URL_USERINFO_LOOSE_SOURCE =
-  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)([^ /?#]{1,512})@'
+  '(?<![a-z0-9+.-])((?:[a-z][a-z0-9.-]*\\+)*https?:[\\\\/]*)(?:[^\\r\\n\\x20/?#:]{1,255}:[^\\r\\n\\x20/?#]{0,255}|[^\\s/?#]{1,512})@'
+
+/**
+ * Whether `text` holds a `scheme://user:pass@` authority whose userinfo is split by
+ * whitespace the redaction regex deliberately refuses to cross (a CR, LF, or plain space
+ * would let it merge separate lines or words of a transcript).
+ *
+ * Only an authority that carries a `:` password separator before its last `@` counts:
+ * `https://u:SE\nCRET@host` is a credentialed URL to WHATWG `new URL` (which strips the
+ * newline), while `https://nodejs.org\n@types/node` is a host at the end of one line and an
+ * `@`-handle on the next and must not be reported as a credential.
+ *
+ * Linear: the authority scan stops at `/`, `?`, `#` or a plain space, so the windows of
+ * distinct `://` occurrences never overlap.
+ */
+function hasWhitespaceSplitPassword(text: string): boolean {
+  let from = text.indexOf('://')
+  while (from >= 0) {
+    // The same word-start anchor the userinfo regexes use: `://` belongs to a scheme only
+    // when the run of scheme characters before it starts with a letter and is not glued to a
+    // longer word (`1https://user:pw@host` is not a scheme at all).
+    let runStart = from
+    while (runStart > 0 && /[a-z0-9+.-]/i.test(text[runStart - 1] ?? '')) runStart -= 1
+    if (runStart < from && /^[a-z]/i.test(text[runStart] ?? '')) {
+      const start = from + 3
+      let lastAt = -1
+      for (let index = start; index < text.length; index += 1) {
+        const ch = text[index] ?? ''
+        if (ch === '/' || ch === '?' || ch === '#' || ch === ' ') break
+        if (ch === '@') lastAt = index
+      }
+      if (lastAt > start && text.slice(start, lastAt).includes(':')) return true
+    }
+    from = text.indexOf('://', from + 1)
+  }
+  return false
+}
 
 /** Anchored single-match testers (no `g`: a shared global regex carries `lastIndex`). */
 const URL_USERINFO_TEST = new RegExp(URL_USERINFO_SOURCE, 'i')
@@ -98,6 +145,10 @@ export function urlHasCredentials(value: string): boolean {
   const text = String(value ?? '')
   if (text.length === 0) return false
   if (URL_USERINFO_TEST.test(text) || URL_USERINFO_LOOSE_TEST.test(text)) return true
+  // A `user:pass@` whose password is split by a newline/space the redaction regex refuses to
+  // cross (`https://u:SE\nCRET@host`) is still a credential to WHATWG `new URL`, which
+  // strips the newline — flag it here even though redaction leaves multi-line text alone.
+  if (hasWhitespaceSplitPassword(text)) return true
   for (const token of text.split(/\s+/)) {
     if (token.length === 0) continue
     let url: URL
