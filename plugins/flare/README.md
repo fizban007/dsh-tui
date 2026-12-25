@@ -21,10 +21,10 @@ Three rows are mounted from this directory:
 ## Install and configure
 
 ```sh
-dsh-tui setup --flare-url http://192.0.2.10:8001
+dst setup --flare-url http://192.0.2.10:8001
 ```
 
-`dsh-tui setup` writes `~/.dsh/profiles/flare` with these three plugins
+`dst setup` writes `~/.dsh/profiles/flare` with these three plugins
 inserted by absolute path (`llm-flare` → `index.js`, `flare-agent` →
 `agent.js`, `flare-compaction` → `compaction.js`); a dev checkout can also
 insert the same paths by hand.

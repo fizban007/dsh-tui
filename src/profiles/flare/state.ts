@@ -122,12 +122,11 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
   // shows its title/first line. Answer text is not relayed by the worker at all.
   const reasoningDelta = phase === 'reasoning' && typeof p.text === 'string' ? p.text : ''
   const clearsReasoning = phase === 'round' || phase === 'tool' || phase === 'nudge' || phase === 'start'
-  // The thinking phase is explicit: the worker opens it with the first reasoning delta,
+  // The thinking phase is explicit: the worker opens it with the first reasoning delta and
   // refreshes a trailing window while that reasoning streams (each snapshot replaces the
-  // previous one), and clears it the moment a tool call starts, a tool result lands, or
-  // the run finishes or is cancelled. Any phase other than `thinking` — or a coalesced
-  // `reasoning` flush from the very stream that opened the phase — therefore also ends it
-  // here, so a worker that died mid-thought can never leave a live preview.
+  // previous one). Any phase other than `thinking` — or a coalesced `reasoning` flush from
+  // the very stream that opened the phase — ends the live flag, so a worker that died
+  // mid-thought can never leave a live preview; the window itself is kept below.
   const thinkingEvent = phase === 'thinking'
   const thinkingActive = thinkingEvent && p.thinking === true
   const tailSource = thinkingEvent && typeof p.reasoningTail === 'string' ? p.reasoningTail : ''
@@ -174,14 +173,19 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     const text = (priorReasoning ?? '') + reasoningDelta
     reasoning = text.length > WORKER_REASONING_LIMIT ? text.slice(0, WORKER_REASONING_LIMIT) : text
   }
-  // A coalesced `reasoning` flush (120 ms / 512 chars) rides inside the thinking phase the
-  // worker opened with its `phase: 'thinking'` snapshots, so it must not wipe the live
-  // preview the expanded lane is rendering. Every other non-`thinking` phase — `start`,
-  // `round`, `tool`, `nudge`, `output`, and the explicit `thinking: false` clear that closes
-  // the phase on finish or cancellation — ends it and drops both fields.
+  // `thinking` is the live flag: a coalesced `reasoning` flush (120 ms / 512 chars) rides
+  // inside the phase the worker opened with its `phase: 'thinking'` snapshots, so it keeps
+  // the flag, and every other non-`thinking` phase — `start`, `round`, `tool`, `nudge`,
+  // `output`, and the explicit `thinking: false` clear that closes the phase on finish or
+  // cancellation — ends it.
+  //
+  // `reasoningTail` is the worker run's last known trailing window, and it outlives the
+  // thinking phase: a running lane reserves a fixed-height thinking preview, so the last
+  // thought stays on the entry (shown dimmed) while the worker executes a tool call
+  // instead of blanking the row and shifting the transcript below it.
   const preservesThinking = phase === 'reasoning'
   const keptThinking = preservesThinking && previous?.thinking === true
-  const keptTail = preservesThinking && typeof previous?.reasoningTail === 'string' ? previous.reasoningTail : ''
+  const keptTail = typeof previous?.reasoningTail === 'string' ? previous.reasoningTail : ''
   const nextThinking = thinkingActive || keptThinking
   const nextTail = reasoningTail.length > 0 ? reasoningTail : keptTail
   const next: WorkerProgress = {
@@ -192,8 +196,9 @@ export function applyWorkerProgress(host: ProfileNotificationHost, p: Record<str
     ...(output.length > 0 ? { output } : {}),
     ...(roll.length > 0 ? { roll } : {}),
     ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
-    // Rebuilt on every event: a `thinking` snapshot sets them, a `reasoning` flush keeps
-    // the phase alive, and any other phase clears both.
+    // `thinking` is the live flag (a `thinking` snapshot sets it, a `reasoning` flush keeps
+    // it, everything else clears it); `reasoningTail` is the run's last known window and
+    // survives the phase boundaries so a fixed-height preview has a thought to show.
     ...(nextThinking ? { thinking: true } : {}),
     ...(nextTail.length === 0 ? {} : { reasoningTail: nextTail }),
   }

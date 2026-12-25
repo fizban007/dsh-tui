@@ -370,7 +370,7 @@ describe('runUpdate: input validation', () => {
 
     const blank = collect()
     expect(await runUpdate({ packageRoot: root, ref: '   ', runner, stdout: blank.stdout, stderr: blank.stderr })).toBe(2)
-    expect(blank.errors).toEqual(['--ref needs a value: dsh-tui update --ref <tag|branch>'])
+    expect(blank.errors).toEqual(['--ref needs a value: dst update --ref <tag|branch>'])
     expect(calls).toHaveLength(0)
   })
 
@@ -404,7 +404,7 @@ describe('runUpdate: --check', () => {
       packageRoot: root, currentVersion: '0.3.2', check: true, runner, stdout: plain.stdout, stderr: plain.stderr,
     })).toBe(0)
     expect(plain.errors).toEqual([])
-    expect(plain.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
+    expect(plain.lines).toEqual(['dst 0.3.2 -> 0.4.0 available (run `dst update`)'])
     // Only the install-mode probe and the tag listing ran: nothing was cloned, installed or built.
     expect(calls.map(callKey)).toEqual([
       'npm prefix -g',
@@ -434,7 +434,7 @@ describe('runUpdate: --check', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', check: true, runner, stdout: plain.stdout, stderr: plain.stderr,
     })).toBe(0)
-    expect(plain.lines).toEqual(['dsh-tui 0.4.0 is up to date'])
+    expect(plain.lines).toEqual(['dst 0.4.0 is up to date'])
 
     const json = collect()
     expect(await runUpdate({
@@ -499,7 +499,7 @@ describe('runUpdate: already up to date', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(io.lines).toEqual(['dsh-tui 0.4.0 is up to date'])
+    expect(io.lines).toEqual(['dst 0.4.0 is up to date'])
     // The install mode is probed (`npm prefix -g`) before any network call; nothing was cloned.
     expect(calls.map(callKey)).toEqual([
       'npm prefix -g',
@@ -512,7 +512,7 @@ describe('runUpdate: already up to date', () => {
       packageRoot: root, currentVersion: '0.4.0', force: true, runner, stdout: forced.stdout, stderr: forced.stderr,
     })).toBe(0)
     expect(calls.some(call => call.cmd === 'git' && call.args[0] === 'clone')).toBe(true)
-    expect(forced.lines[0]).toBe('Updated dsh-tui: 0.4.0 -> 0.4.0')
+    expect(forced.lines[0]).toBe('Updated dst: 0.4.0 -> 0.4.0')
   })
 })
 
@@ -580,8 +580,8 @@ describe('runUpdate: global npm install mode', () => {
 
     // The new version comes from the clone's package.json.
     expect(io.lines).toEqual([
-      'Updated dsh-tui: 0.3.2 -> 0.4.1',
-      'Restart any running dsh-tui session to use the new version.',
+      'Updated dst: 0.3.2 -> 0.4.1',
+      'Restart any running dst session to use the new version.',
     ])
     // The temp clone and its directory are gone afterwards.
     expect(tempDir.length).toBeGreaterThan(0)
@@ -764,7 +764,7 @@ describe('runUpdate: linked git checkout mode', () => {
       packageRoot: root, currentVersion: '0.4.0', env, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
     expect(io.errors).toEqual([])
-    expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.5.0'])
+    expect(io.lines).toEqual(['Updated dst (checkout): 0.4.0 -> 0.5.0'])
     expect(calls.map(callKey)).toEqual([
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
       ...CHECKOUT_PREFIX,
@@ -830,7 +830,7 @@ describe('runUpdate: linked git checkout mode', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', ref: 'v0.6.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.6.0'])
+    expect(io.lines).toEqual(['Updated dst (checkout): 0.4.0 -> 0.6.0'])
     expect(calls.map(callKey)).toEqual([
       ...CHECKOUT_PREFIX,
       `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.6.0`,
@@ -852,7 +852,7 @@ describe('runUpdate: linked git checkout mode', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', ref: 'release', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(io.lines).toEqual(['Updated dsh-tui (checkout): 0.4.0 -> 0.6.0'])
+    expect(io.lines).toEqual(['Updated dst (checkout): 0.4.0 -> 0.6.0'])
     expect(calls.map(callKey)).toEqual([
       'git status --porcelain',
       'git symbolic-ref --quiet --short HEAD',
@@ -1510,7 +1510,7 @@ describe('runUpdate: package name check and install mode detection', () => {
       'npm prefix -g',
       `git ls-remote --tags --refs ${DEFAULT_UPDATE_REPO}`,
     ])
-    expect(io.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
+    expect(io.lines).toEqual(['dst 0.3.2 -> 0.4.0 available (run `dst update`)'])
 
     // The JSON check report says `unsupported` (with the reason) instead of misleadingly
     // calling this install `global`, and still carries the version/tag fields.
@@ -1790,7 +1790,7 @@ describe('runUpdate: prerelease current versions', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.6.0-rc.1', check: true, runner, stdout: plain.stdout, stderr: plain.stderr,
     })).toBe(0)
-    expect(plain.lines).toEqual(['dsh-tui 0.6.0-rc.1 is up to date'])
+    expect(plain.lines).toEqual(['dst 0.6.0-rc.1 is up to date'])
 
     const json = collect()
     expect(await runUpdate({
@@ -1803,7 +1803,7 @@ describe('runUpdate: prerelease current versions', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.6.0-rc.1', runner, stdout: shortCircuit.stdout, stderr: shortCircuit.stderr,
     })).toBe(0)
-    expect(shortCircuit.lines).toEqual(['dsh-tui 0.6.0-rc.1 is up to date'])
+    expect(shortCircuit.lines).toEqual(['dst 0.6.0-rc.1 is up to date'])
     expect(calls.some(call => call.cmd === 'git' && call.args[0] === 'clone')).toBe(false)
 
     // The stable release of the same base (`0.6.0`) IS an upgrade over `0.6.0-rc.1`.
@@ -1812,7 +1812,7 @@ describe('runUpdate: prerelease current versions', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.6.0-rc.1', check: true, runner: newer.runner, stdout: offered.stdout, stderr: offered.stderr,
     })).toBe(0)
-    expect(offered.lines).toEqual(['dsh-tui 0.6.0-rc.1 -> 0.6.0 available (run `dsh-tui update`)'])
+    expect(offered.lines).toEqual(['dst 0.6.0-rc.1 -> 0.6.0 available (run `dst update`)'])
   })
 })
 
@@ -1895,7 +1895,7 @@ describe('runUpdate: credential checks across URL schemes and --json failures', 
       packageRoot: root, currentVersion: '0.3.2', check: true, repo, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
     expect(io.errors).toEqual([`warning: using a non-default repository: ${repo}`])
-    expect(io.lines).toEqual(['dsh-tui 0.3.2 -> 0.4.0 available (run `dsh-tui update`)'])
+    expect(io.lines).toEqual(['dst 0.3.2 -> 0.4.0 available (run `dst update`)'])
 
     // The default repository (or no `--repo` at all) is not a warning.
     const quiet = collect()
@@ -2448,7 +2448,7 @@ describe('runUpdate: default async runner (real subprocesses)', () => {
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', check: true, env: process.env, repo, stdout: io.stdout, stderr: io.stderr,
     })).toBe(0)
-    expect(io.lines).toEqual(['dsh-tui 0.4.0 -> 0.9.0 available (run `dsh-tui update`)'])
+    expect(io.lines).toEqual(['dst 0.4.0 -> 0.9.0 available (run `dst update`)'])
   })
 
   it.skipIf(process.platform === 'win32')('kills a slow child on SIGINT delivered to this process alone and returns 130', async () => {

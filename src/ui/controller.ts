@@ -407,7 +407,7 @@ export class SessionController {
       runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0,
       queuedPrompts: [],
     })
-    this.addNotice(`dsh child exited unexpectedly (${how}) — restart dsh-tui to continue`, 'err')
+    this.addNotice(`dsh child exited unexpectedly (${how}) — restart dst to continue`, 'err')
   }
 
   /**

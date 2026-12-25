@@ -3,7 +3,7 @@
  * Build and package a portable release tarball, then prove it is shippable.
  *
  * The tarball is what a target machine installs (`npm install -g ./dsh-tui-<version>.tgz`
- * followed by `dsh-tui setup`), so a packaging mistake is invisible until it is on someone
+ * followed by `dst setup`), so a packaging mistake is invisible until it is on someone
  * else's machine. This script therefore does three things and refuses to print install
  * instructions unless all three hold:
  *
@@ -235,4 +235,4 @@ console.log(`  ${tarball}`)
 console.log('')
 console.log('Install on the target machine:')
 console.log(`  npm install -g ./${version.length > 0 ? label : 'dsh-tui-<version>.tgz'}`)
-console.log('  dsh-tui setup --flare-url http://<host>:8001')
+console.log('  dst setup --flare-url http://<host>:8001')

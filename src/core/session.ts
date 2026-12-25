@@ -147,9 +147,11 @@ export interface WorkerProgress {
    */
   thinking?: boolean
   /**
-   * The trailing window of the worker's reasoning (bounded to a fixed number of code
-   * points, replaced on each snapshot rather than appended) for an expanded thinking
-   * preview. Absent or empty whenever {@link thinking} is not true.
+   * The last known trailing window of the worker's reasoning (bounded to a fixed number of
+   * code points, replaced on each snapshot rather than appended) for a thinking preview.
+   * Unlike {@link thinking} it outlives the thinking phase: it keeps the run's newest
+   * thought so a fixed-height preview still has something to show while the worker
+   * executes a tool call, and it is absent until the worker has reasoned at all.
    */
   reasoningTail?: string
 }

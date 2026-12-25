@@ -1,15 +1,15 @@
 # dsh profiles
 
 These are the source assets for the `flare` and `dsh-tui` profiles that
-`dsh-tui -p flare` and `dsh-tui -p dsh-tui` (`dsh-tui` is the default target)
+`dst -p flare` and `dst -p dsh-tui` (`dsh-tui` is the default target)
 run against.
 
-`dsh-tui setup` installs working copies into `$DSH_HOME/profiles` (default
+`dst setup` installs working copies into `$DSH_HOME/profiles` (default
 `~/.dsh/profiles`) — on a fresh machine that is all that is needed:
 
 ```sh
 npm install -g ./dsh-tui-<version>.tgz
-dsh-tui setup --flare-url http://<host>:8001
+dst setup --flare-url http://<host>:8001
 ```
 
 - `flare/` — `cordis.patch.yml` is the template `setup` copies into

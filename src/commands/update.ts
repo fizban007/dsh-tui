@@ -1,5 +1,5 @@
 /**
- * `dsh-tui update`: self-upgrade to the latest release tag (or an explicit `--ref`).
+ * `dst update`: self-upgrade to the latest release tag (or an explicit `--ref`).
  *
  * Two install shapes, decided by whether the running package is a linked git checkout:
  *
@@ -42,7 +42,7 @@ import { VERSION } from '../version.js'
 /** Where releases live when nothing else names a repository. */
 export const DEFAULT_UPDATE_REPO = 'https://github.com/fizban007/dsh-tui.git'
 
-/** Bad `dsh-tui update` input (`--repo` with credentials, flag-like `--ref`): exit 2. */
+/** Bad `dst update` input (`--repo` with credentials, flag-like `--ref`): exit 2. */
 export class UpdateInputError extends Error {
   constructor(message: string) {
     super(message)
@@ -943,7 +943,7 @@ function nonDefaultRepoWarning(repo: string | undefined, resolved: string): stri
 }
 
 /**
- * Run `dsh-tui update`. Returns the process exit code: 0 on success (including "already up
+ * Run `dst update`. Returns the process exit code: 0 on success (including "already up
  * to date" and `--check`), 1 on a failed step, 2 on bad input, 130 when interrupted by
  * SIGINT, 143 when interrupted by SIGTERM and 129 when interrupted by SIGHUP.
  */
@@ -1057,7 +1057,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
     const requestedRef = options.ref === undefined ? undefined : options.ref.trim()
     if (options.ref !== undefined) {
       if (requestedRef === undefined || requestedRef.length === 0) {
-        throw new UpdateInputError('--ref needs a value: dsh-tui update --ref <tag|branch>')
+        throw new UpdateInputError('--ref needs a value: dst update --ref <tag|branch>')
       }
       validateRefValue(requestedRef)
     }
@@ -1142,13 +1142,13 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
       if (json) {
         out(JSON.stringify(report, null, 2))
       } else if (upToDate) {
-        out(`dsh-tui ${current} is up to date`)
+        out(`dst ${current} is up to date`)
       } else if (latestVersion === undefined && !refExplicit) {
         // No release tag to compare against: say so plainly rather than calling a branch a
         // newer version number.
         out(`no release tags found; will track ${targetRef}`)
       } else {
-        out(`dsh-tui ${current} -> ${latestVersion ?? targetRef} available (run \`dsh-tui update\`)`)
+        out(`dst ${current} -> ${latestVersion ?? targetRef} available (run \`dst update\`)`)
       }
       return finalize(0)
     }
@@ -1166,7 +1166,7 @@ export async function runUpdate(options: UpdateOptions): Promise<number> {
         ...(repoWarning === undefined ? {} : { warning: repoWarning }),
       }
       if (json) out(JSON.stringify(report, null, 2))
-      else out(`dsh-tui ${current} is up to date`)
+      else out(`dst ${current} is up to date`)
       return finalize(0)
     }
 
@@ -2004,7 +2004,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       ...(ctx.warning === undefined ? {} : { warning: ctx.warning }),
     }
     if (json) out(JSON.stringify(report, null, 2))
-    else out(`Updated dsh-tui (checkout): ${current} -> ${next}`)
+    else out(`Updated dst (checkout): ${current} -> ${next}`)
     return 0
   } finally {
     removeDistBackup(backupDir)
@@ -2091,8 +2091,8 @@ async function updateGlobal(ctx: ModeContext): Promise<number> {
     if (json) {
       out(JSON.stringify(report, null, 2))
     } else {
-      out(`Updated dsh-tui: ${current} -> ${next}`)
-      out('Restart any running dsh-tui session to use the new version.')
+      out(`Updated dst: ${current} -> ${next}`)
+      out('Restart any running dst session to use the new version.')
     }
     return 0
   } finally {

@@ -15,14 +15,14 @@ import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
 
-const USAGE = `dsh-tui — a small, terminal-native TUI for the DeepSeek Harness
+const USAGE = `dst — a small, terminal-native TUI for the DeepSeek Harness
 
 Usage:
-  dsh-tui [tui] [options]             interactive UI
-  dsh-tui probe [options]             connect, report route/capabilities/diagnostics, exit
-  dsh-tui raw [options] <prompt...>   send one prompt and print raw notifications
-  dsh-tui setup [options]             install the dsh-tui and flare profiles into DSH_HOME
-  dsh-tui update [options]            upgrade dsh-tui to the latest release
+  dst [tui] [options]                 interactive UI
+  dst probe [options]                 connect, report route/capabilities/diagnostics, exit
+  dst raw [options] <prompt...>       send one prompt and print raw notifications
+  dst setup [options]                 install the dsh-tui and flare profiles into DSH_HOME
+  dst update [options]                upgrade dsh-tui to the latest release
 
 Options:
   -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare)
@@ -41,14 +41,14 @@ Options:
   -V, --version         print the version
   --help                show this help
 
-Setup options (dsh-tui setup):
+Setup options (dst setup):
   --flare-url <url>     flare server endpoint written into the generated flare profile (no user:pass@)
   --only <name>         install only one profile: dsh-tui or flare
   --force               replace a profile that already exists
   --dsh-home <dir>      DSH_HOME to install into (default: $DSH_HOME or ~/.dsh)
   --json                print the install summary as JSON
 
-Update options (dsh-tui update):
+Update options (dst update):
   --check               report whether an update is available without changing anything
   --ref <tag|branch>    update to a specific tag or branch (default: the latest vX.Y.Z tag)
   --repo <url>          repository to update from (no user:pass@ on http(s); default: package.json repository)
@@ -117,7 +117,7 @@ const VALUE_FLAGS = new Set([
 ])
 
 /**
- * Boolean flags that stay flags even after a `raw` prompt has begun: `dsh-tui raw "fix it"
+ * Boolean flags that stay flags even after a `raw` prompt has begun: `dst raw "fix it"
  * --yes` is a scripted invocation, not a prompt that mentions `--yes`.
  */
 const BOOLEAN_FLAGS = new Set([
@@ -364,7 +364,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     })
   }
   if (values.url !== undefined && values.url.trim().length === 0) {
-    console.error('--url needs a value: dsh-tui --url http://host:port')
+    console.error('--url needs a value: dst --url http://host:port')
     return 2
   }
   // The value is written into the overlay patch and shown by `/diag` and `probe`,
@@ -404,7 +404,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (command === 'raw') {
     const prompt = positionals.slice(1).join(' ').trim()
     if (prompt.length === 0) {
-      console.error('raw needs a prompt: dsh-tui raw [options] <prompt...>')
+      console.error('raw needs a prompt: dst raw [options] <prompt...>')
       return 2
     }
     return runRaw({

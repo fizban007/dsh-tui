@@ -185,11 +185,17 @@ const LANE_ROLL_ROWS = 3
 /** Tool-call rows shown when the lane is expanded (click it or ctrl+o). */
 const LANE_ROLL_ROWS_EXPANDED = 10
 /**
- * Reasoning rows shown under an expanded running lane's `Thinking…` header: the newest
- * wrapped lines of the worker's trailing reasoning window, so the preview stays a short
- * tail instead of pushing the transcript around as the model thinks.
+ * Reasoning rows an expanded running lane's thinking block always reserves under its
+ * `Thinking…` header: the newest wrapped lines of the worker's trailing reasoning window,
+ * padded with quiet rails when the worker has not filled them.
+ *
+ * The count is fixed, not a maximum: a worker alternating between reasoning and tool
+ * calls would otherwise change the lane's height every time it pauses to call a tool,
+ * shifting every row beneath it.
  */
-export const MAX_WORKER_THINKING_TAIL_LINES = 3
+export const MAX_WORKER_THINKING_TAIL_LINES = 4
+/** Rows the expanded thinking block occupies while a lane runs: header + four rails. */
+export const WORKER_THINKING_EXPANDED_ROWS = MAX_WORKER_THINKING_TAIL_LINES + 1
 /** Round counters are bookkeeping, not activity: the lane header already carries `rN`. */
 const ROUND_STEP = /^round \d+$/
 /** The flare worker catalog's tool names: a step starting with one is a tool call. */
@@ -274,6 +280,22 @@ const BODY_GUTTER = ' │    '
  */
 const THINKING_SPINNER = FOOTER_SPINNER[0] ?? '⠋'
 const THINKING_RAIL = '  │ '
+
+/**
+ * The newest single line of a worker's trailing reasoning window, for the collapsed
+ * thinking row: its last non-empty line with its runs of whitespace collapsed, so the
+ * preview shows what the worker is on now rather than the opening of the window.
+ */
+function lastThoughtLine(tail: string | undefined): string {
+  const text = typeof tail === 'string' ? tail : ''
+  if (text.length === 0) return ''
+  const lines = text.split('\n')
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = (lines[index] ?? '').replace(/\s+/g, ' ').trim()
+    if (line.length > 0) return line
+  }
+  return ''
+}
 
 /**
  * The status label of a finished lane. A persisted record knows how the run really
@@ -432,28 +454,55 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   }
   /**
    * The live thinking preview of a running worker, emitted after the rolling tool-row
-   * window so the window's clamp can never elide it. Collapsed thinking is one muted
-   * spinner row inside the lane gutter; expanded thinking (ctrl+o or `/thinking full`)
-   * adds the newest wrapped lines of the worker's trailing 512-code-point reasoning tail
-   * behind a dim rail. A worker that is not thinking right now — the phase ends on a tool
-   * call, a tool result, a finish or a cancel — contributes no rows at all.
+   * window so the window's clamp can never elide it — and always at a FIXED height, so a
+   * worker that alternates between reasoning and tool calls never shifts the rows below it:
+   *
+   * - **collapsed** (`ctx.thinking !== 'full'`): exactly one row — the spinner and
+   *   `Thinking…` plus, when the worker has reasoned, the newest single-line thought.
+   * - **expanded** (`/thinking full` or ctrl+o): exactly {@link WORKER_THINKING_EXPANDED_ROWS}
+   *   rows — the bare header plus {@link MAX_WORKER_THINKING_TAIL_LINES} rails carrying the
+   *   newest wrapped lines of the trailing reasoning window, with the unused rails kept as
+   *   quiet reserved rails.
+   *
+   * The last thought a worker emitted stays on its progress entry between bursts, so a
+   * tool call dims the preview instead of collapsing the lane. A lane with no progress yet
+   * still reserves the same rows. `/thinking off` reserves nothing, and a finished, failed
+   * or cancelled lane never reaches this function: its own summary replaces the live lane.
    */
   const pushThinking = (): void => {
     if (ctx.thinking === 'off') return
-    if (progress === undefined || progress.thinking !== true) return
+    const live = progress?.thinking === true
+    const tail = (progress?.reasoningTail ?? '').trim()
+    const expanded = ctx.thinking === 'full'
+    // Collapsed, the single row carries the newest thought; expanded, the thought moves
+    // behind the rails below a bare header.
+    const snippet = expanded ? '' : lastThoughtLine(tail)
     pushSafe(clampRow([
       { text: BODY_GUTTER, color: 'rule' },
-      { text: `${THINKING_SPINNER} Thinking…`, color: 'accent', italic: true },
+      { text: `${THINKING_SPINNER} Thinking…`, color: 'accent', italic: true, ...(live ? {} : { dim: true }) },
+      ...(snippet.length === 0 ? [] : [{ text: ` ${snippet}`, dim: true, italic: true }]),
     ], width), cellWidth(BODY_GUTTER))
-    if (ctx.thinking !== 'full') return
-    const tail = (progress.reasoningTail ?? '').trim()
-    if (tail.length === 0) return
+    if (!expanded) return
     const railWidth = cellWidth(BODY_GUTTER) + cellWidth(THINKING_RAIL)
     // Wrap inside the rail with four cells of slack, then clamp: at a very narrow width
     // the wrap minimum (`12`) can exceed the room left, and the clamp is what keeps the
     // row one screen row wide.
-    const wrapped = wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - railWidth) - 4))
-    for (const line of wrapped.slice(-MAX_WORKER_THINKING_TAIL_LINES)) {
+    const wrapped = tail.length === 0
+      ? []
+      : wrapParagraphs([{ text: tail }], Math.max(12, Math.max(0, width - railWidth) - 4))
+    const shown = wrapped.slice(-MAX_WORKER_THINKING_TAIL_LINES)
+    // The newest lines sit at the bottom of the block; the rails above them stay reserved
+    // (empty) until the tail fills the window, so the block's height never changes.
+    const lead = MAX_WORKER_THINKING_TAIL_LINES - shown.length
+    for (let index = 0; index < MAX_WORKER_THINKING_TAIL_LINES; index += 1) {
+      const line = index < lead ? undefined : shown[index - lead]
+      if (line === undefined) {
+        pushSafe(clampRow([
+          { text: BODY_GUTTER, color: 'rule' },
+          { text: THINKING_RAIL, color: 'rule', dim: true },
+        ], width), railWidth)
+        continue
+      }
       pushSafe(clampRow([
         { text: BODY_GUTTER, color: 'rule' },
         { text: THINKING_RAIL, color: 'rule', dim: true },

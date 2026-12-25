@@ -116,7 +116,7 @@ export function applyTuiSignal(
 
 export async function runTui(options: TuiOptions): Promise<number> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
-    console.error('the interactive UI needs a TTY (try `dsh-tui raw <prompt>`)')
+    console.error('the interactive UI needs a TTY (try `dst raw <prompt>`)')
     return 2
   }
   // Preferences are a convenience like history: a missing, corrupt or unwritable

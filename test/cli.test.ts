@@ -44,7 +44,7 @@ describe('--resume argument parsing', () => {
   })
 })
 
-describe('dsh-tui update CLI wiring', () => {
+describe('dst update CLI wiring', () => {
   /** Run `main` with console.log/error captured into strings. */
   async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -65,7 +65,7 @@ describe('dsh-tui update CLI wiring', () => {
   it('advertises update and its options in --help', async () => {
     const { code, out } = await run(['--help'])
     expect(code).toBe(0)
-    expect(out).toContain('dsh-tui update [options]')
+    expect(out).toContain('dst update [options]')
     expect(out).toContain('--check')
     expect(out).toContain('--ref <tag|branch>')
     expect(out).toContain('--repo <url>')
