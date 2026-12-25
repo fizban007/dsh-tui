@@ -133,7 +133,7 @@ describe('log render cache', () => {
     const first = textOf(buildLogLines(stateWith(items, {
       workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 1, steps: ['read src/parser.ts'], roll: [{ kind: 'step', text: 'read src/parser.ts', tool: 'read', args: 'src/parser.ts' }] } },
     }), 100, false, p, {}, cache))
-    expect(first.join('\n')).toContain('  │ ⠋ Read src/parser.ts')
+    expect(first.join('\n')).toContain(' │    ⠋ Read src/parser.ts')
 
     // The controller replaces `workerProgress` (a new object, same `items` array) as
     // each progress event lands — that has to invalidate the memo.
@@ -230,7 +230,7 @@ describe('log render cache', () => {
       },
     })
     const before = buildLogLines(stateWith(withOpen, { workerProgress: progress(1, 'ls') }), 100, false, p, {}, cache)
-    expect(textOf(before).join('\n')).toContain('  │ ⠋ Run ls')
+    expect(textOf(before).join('\n')).toContain(' │    ⠋ Run ls')
     // The three closed turns are the finalized prefix; the open turn (and its lane) is live.
     const prefixLines = cache.prefix?.lines.length ?? 0
     expect(prefixLines).toBeGreaterThan(0)
@@ -239,7 +239,7 @@ describe('log render cache', () => {
     // A progress event replaces `workerProgress` and leaves `items` alone: the prefix is
     // reused (the very same row objects) and only the open turn is rendered again.
     const after = buildLogLines(stateWith(withOpen, { workerProgress: progress(2, 'pnpm test') }), 100, false, p, {}, cache)
-    expect(textOf(after).join('\n')).toContain('  │ ⠋ Run pnpm test')
+    expect(textOf(after).join('\n')).toContain(' │    ⠋ Run pnpm test')
     for (let index = 0; index < prefixLines; index += 1) expect(after[index]).toBe(before[index])
     expect(textOf(after)).toEqual(textOf(buildLogLines(stateWith(withOpen, { workerProgress: progress(2, 'pnpm test') }), 100, false, p)))
   })
@@ -261,9 +261,9 @@ describe('log render cache', () => {
       },
     })
     const first = textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('ls') }), 100, false, p, {}, cache))
-    expect(first.join('\n')).toContain('  │ ⠋ Run ls')
+    expect(first.join('\n')).toContain(' │    ⠋ Run ls')
     const second = textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('pnpm test') }), 100, false, p, {}, cache))
-    expect(second.join('\n')).toContain('  │ ⠋ Run pnpm test')
+    expect(second.join('\n')).toContain(' │    ⠋ Run pnpm test')
     expect(second).toEqual(textOf(buildLogLines(stateWith(withRunning, { workerProgress: progress('pnpm test') }), 100, false, p)))
   })
 

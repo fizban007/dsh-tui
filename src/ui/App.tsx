@@ -2312,7 +2312,7 @@ export function App({
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
   const liveLines = liveStart >= transcript.lines.length ? [] : transcript.lines.slice(liveStart)
-  const streaming = streamingLines(state, contentWidth, folds)
+  const streaming = streamingLines(state, contentWidth, folds, clockNow)
   const liveTail = liveLines.length === 0 ? streaming : streaming.length === 0 ? liveLines : [...liveLines, ...streaming]
   // No copy when nothing is live: the cached transcript array is used as-is, so a frame
   // that only moved the clock touches no transcript rows at all.

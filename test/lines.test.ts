@@ -380,25 +380,25 @@ describe('log grammar', () => {
   it('folds reasoning to the “Thought” header and expands to the whole block', () => {
     const items: Item[] = [{ id: 1, kind: 'reasoning', title: 'Checking the logs', body: 'Detailed steps', text: 'Checking the logs\nDetailed steps' }]
     const folded = buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p)
-    expect(textOf(folded)).toEqual([' ▸ Thought (2 lines) · Ctrl-T to expand'])
+    expect(textOf(folded)).toEqual([' ├─ ▸ Thought (2 lines) · Ctrl-T to expand'])
     expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 1, expanded: false })
     const labelSpans = folded[0]?.spans ?? []
     expect(labelSpans.every(span => span.dim === true)).toBe(true)
     // The triangle is upright: it is a glyph, not the italic label the block used to print.
     expect(labelSpans.find(span => span.text.includes('▸'))?.italic).not.toBe(true)
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
-    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ▾ Thought (2 lines)', ' │ Checking the logs', ' │ Detailed steps'])
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', ' │    Checking the logs', ' │    Detailed steps'])
   })
   it('counts a single thinking line as “1 line” and four as “4 lines”', () => {
     const one: Item[] = [{ id: 1, kind: 'reasoning', title: 'Only one line', body: '', text: 'Only one line' }]
-    expect(textOf(buildLogLines(stateWith(one, { thinking: 'titles' }), 60, false, p))).toEqual([' ▸ Thought (1 line) · Ctrl-T to expand'])
-    expect(textOf(buildLogLines(stateWith(one, { thinking: 'full' }), 60, false, p))).toEqual([' ▾ Thought (1 line)', ' │ Only one line'])
+    expect(textOf(buildLogLines(stateWith(one, { thinking: 'titles' }), 60, false, p))).toEqual([' ├─ ▸ Thought (1 line) · Ctrl-T to expand'])
+    expect(textOf(buildLogLines(stateWith(one, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (1 line) · Ctrl-T to collapse', ' │    Only one line'])
     const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo\n\nthree\nfour' }]
     const folded = buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)
-    expect(textOf(folded)).toEqual([' ▸ Thought (4 lines) · Ctrl-T to expand'])
+    expect(textOf(folded)).toEqual([' ├─ ▸ Thought (4 lines) · Ctrl-T to expand'])
     // Expanded: the header names the count and every non-blank line sits on the rail.
     const open = buildLogLines(stateWith(four, { thinking: 'full' }), 60, false, p)
-    expect(textOf(open)).toEqual([' ▾ Thought (4 lines)', ' │ one', ' │ two', ' │ three', ' │ four'])
+    expect(textOf(open)).toEqual([' ├─ ▾ Thought (4 lines) · Ctrl-T to collapse', ' │    one', ' │    two', ' │    three', ' │    four'])
     expect(open.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
     // A block with no content prints nothing at all, in every mode.
     const empty: Item[] = [{ id: 3, kind: 'reasoning', title: '', body: '', text: '   \n\n' }]
@@ -406,8 +406,8 @@ describe('log grammar', () => {
   })
   it('clamps the Thought header to the viewport at narrow widths', () => {
     const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo\nthree\nfour' }]
-    // The folded header is 39 cells wide at full length (` ▸ Thought (4 lines) · Ctrl-T to
-    // expand`): widths 20..35 used to emit a row wider than the terminal, which wraps and
+    // The folded header is 42 cells wide at full length (` ├─ ▸ Thought (4 lines) · Ctrl-T to
+    // expand`): narrow terminals used to emit a row wider than the viewport, which wraps and
     // corrupts every row below on the fullscreen viewport.
     for (const width of [10, 20, 35, 60, 120]) {
       for (const mode of ['titles', 'full'] as const) {
@@ -426,9 +426,81 @@ describe('log grammar', () => {
     }
     // The header fits whole at 60 cells and is shortened at 20 and 35.
     expect(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)))
-      .toEqual([' ▸ Thought (4 lines) · Ctrl-T to expand'])
+      .toEqual([' ├─ ▸ Thought (4 lines) · Ctrl-T to expand'])
     expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 20, false, p))[0] ?? '')).toBeLessThanOrEqual(20)
     expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 35, false, p))[0] ?? '')).toBeLessThanOrEqual(35)
+  })
+  it('hangs the Thought block on the unbroken turn spine (column 1)', () => {
+    const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo' }]
+    const folded = buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)
+    const opened = buildLogLines(stateWith(four, { thinking: 'full' }), 60, false, p)
+    // Header opens with the turn's branch connector — the `│` at column 1 never breaks.
+    expect(textOf(folded)[0]?.startsWith(' ├─ ▸ Thought')).toBe(true)
+    expect(textOf(opened)[0]?.startsWith(' ├─ ▾ Thought')).toBe(true)
+    // Body rows keep the same spine at column 1 and indent under it — no second, shifted `│`.
+    for (const row of textOf(opened).slice(1)) {
+      expect(row.startsWith(' │    ')).toBe(true)
+      expect(row[1]).toBe('│')
+      expect(row.slice(2).includes('│')).toBe(false)
+    }
+    // Expanded header names the collapse shortcut.
+    expect(textOf(opened)[0]).toContain('· Ctrl-T to collapse')
+    // The decoration a copy skips is the gutter: the branch on the header, the indent on rows.
+    expect(folded[0]?.decor).toBe(cellWidth(' ├─ '))
+    expect(opened.slice(1).every(line => line.decor === cellWidth(' │    '))).toBe(true)
+    // Every row stays one screen row inside the viewport from 4 to 120 cells wide.
+    const long: Item[] = [{ id: 3, kind: 'reasoning', title: '', body: '', text: 'a long thought line that would wrap at a narrow width' }]
+    for (let width = 4; width <= 120; width += 1) {
+      for (const mode of ['titles', 'full'] as const) {
+        for (const line of buildLogLines(stateWith(long, { thinking: mode }), width, false, p)) {
+          expect(cellWidth(line.spans.map(span => span.text).join(''))).toBeLessThanOrEqual(width)
+          expect(line.decor ?? 0).toBeLessThanOrEqual(width)
+        }
+      }
+    }
+  })
+  it('previews live streaming thinking behind the same spine (newest four lines, or all when full)', () => {
+    const reasoning = ['thought one', 'thought two', 'thought three', 'thought four', 'thought five', 'thought six'].join('\n')
+    const running = stateWith([{ id: 1, kind: 'user', text: 'live question' }], {
+      status: 'running', inFlight: true, live: { reasoning, text: '', tools: {} },
+    })
+    const collapsed = textOf(streamingLines(running, 80, {}, 0))
+    // Header on the turn's branch with the spinner frame for the clock reading.
+    expect(collapsed[0]).toBe(' ├─ ⠋ Thinking…')
+    // Collapsed (`titles`): the newest four wrapped lines on the body gutter — no earlier ones.
+    expect(collapsed.slice(1)).toEqual([' │    thought three', ' │    thought four', ' │    thought five', ' │    thought six'])
+    // The spinner frame follows the clock at the footer's 100 ms cadence.
+    expect(textOf(streamingLines(running, 80, {}, 100))[0]).toBe(' ├─ ⠙ Thinking…')
+    expect(textOf(streamingLines(running, 80, {}, 1_000))[0]).toBe(' ├─ ⠋ Thinking…')
+    // Expanded (`full`): every line.
+    const full = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, thinking: 'full', live: { reasoning, text: '', tools: {} },
+    }), 80, {}, 0))
+    expect(full.slice(1)).toEqual([' │    thought one', ' │    thought two', ' │    thought three', ' │    thought four', ' │    thought five', ' │    thought six'])
+    // `/thinking off` hides the preview entirely.
+    expect(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, thinking: 'off', live: { reasoning, text: '', tools: {} },
+    }), 80, {}, 0)).toEqual([])
+    // The trunk draft's reasoning renders before any official stream text arrives.
+    const draft = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, draft: { attemptId: 't1', text: '', reasoning: 'draft thought', startedAt: 0 },
+    }), 80, {}, 0))
+    expect(draft).toEqual([' ├─ ⠋ Thinking…', ' │    draft thought'])
+    // Thinking previews first, then the streamed reply text on the same spine.
+    const both = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, live: { reasoning: 'pondering', text: 'partial answer', tools: {} },
+    }), 80, {}, 0))
+    expect(both[0]).toBe(' ├─ ⠋ Thinking…')
+    expect(both[1]).toBe(' │    pondering')
+    expect(both.some(row => row.startsWith(' ├─ ') && row.includes('partial answer'))).toBe(true)
+    // Hidden while the active turn is folded, like the rest of the live tail.
+    expect(streamingLines(running, 80, { turns: new Map([[1, false]]) }, 0)).toEqual([])
+    // Every row stays inside the viewport from 4 to 120 cells wide.
+    for (let width = 4; width <= 120; width += 1) {
+      for (const line of streamingLines(running, width, {}, 0)) {
+        expect(cellWidth(line.spans.map(span => span.text).join(''))).toBeLessThanOrEqual(width)
+      }
+    }
   })
   it('folds non-bash tool calls to a summary like shell commands and expands to the call and output', () => {
     const items: Item[] = [
@@ -504,10 +576,10 @@ describe('log grammar', () => {
     const reasoning: Item[] = [{ id: 7, kind: 'reasoning', title: 'Checking logs', body: 'detail here', text: 'Checking logs\ndetail here' }]
     const folded = buildLogLines(stateWith(reasoning), 60, false, p)
     expect(folded).toHaveLength(1)
-    expect(textOf(folded)).toEqual([' ▸ Thought (2 lines) · Ctrl-T to expand'])
+    expect(textOf(folded)).toEqual([' ├─ ▸ Thought (2 lines) · Ctrl-T to expand'])
     expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 7, expanded: false })
     const opened = buildLogLines(stateWith(reasoning), 60, false, p, { reasoning: new Map([[7, true]]) })
-    expect(textOf(opened)).toEqual([' ▾ Thought (2 lines)', ' │ Checking logs', ' │ detail here'])
+    expect(textOf(opened)).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', ' │    Checking logs', ' │    detail here'])
     expect(opened.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
 
     const tool: Item[] = [
@@ -598,8 +670,8 @@ describe('flare worker tools', () => {
     expect(foldedText).toHaveLength(2)
     // The stock-Flare header grammar: status glyph, bold Title-Case role, the mission
     // (no elbows, no parentheses), then the muted counts and duration.
-    expect(foldedText[0]).toBe(' ✓ Scout Find two files  (1 pin)  1.2s')
-    expect(foldedText[1]).toContain(' ✓ Modify Rename the helper')
+    expect(foldedText[0]).toBe(' ├─ ✓ Scout Find two files  (1 pin)  1.2s')
+    expect(foldedText[1]).toContain(' ├─ ✓ Modify Rename the helper')
     expect(foldedText[1]).toContain('(overlayfs)')
     expect(foldedText[1]).toContain('4.2s')
     expect(foldedText[1]).toContain('+1')
@@ -607,13 +679,13 @@ describe('flare worker tools', () => {
     expect(folded[0]?.click).toEqual({ kind: 'tool', key: 's1', expanded: false })
     const open = buildLogLines(stateWith(workerItems), 100, false, p, { tools: new Map([['s1', true], ['m1', true]]) })
     const text = textOf(open)
-    expect(text[0]).toBe(' ✓ Scout Find two files  (1 pin)  1.2s')
+    expect(text[0]).toBe(' ├─ ✓ Scout Find two files  (1 pin)  1.2s')
     // The result body hangs off the same single rail as the call rows.
-    expect(text[1]).toBe('   │ Two files matched.')
+    expect(text[1]).toBe(' │    Two files matched.')
     expect(text.some(line => line.includes('Pins (1)'))).toBe(true)
     expect(text.some(line => line.includes('--- src/a.ts:1-2 (entry) ---'))).toBe(true)
     expect(text.some(line => line.includes('L1: one'))).toBe(true)
-    expect(text.some(line => line.includes(' ✓ Modify Rename the helper'))).toBe(true)
+    expect(text.some(line => line.includes(' ├─ ✓ Modify Rename the helper'))).toBe(true)
     expect(text.some(line => line.includes('Changed files (1, +1 −1): src/a.ts'))).toBe(true)
     const added = open.find(line => textOf([line])[0]?.includes('+ new') === true)
     expect(added).toBeDefined()
@@ -629,7 +701,7 @@ describe('flare worker tools', () => {
     const runningLines = textOf(buildLogLines(stateWith(running), 80, false, p))
     // A running lane is its header plus the single reserved thinking row on the rail:
     // no box elbows and no fixed reserved call window.
-    expect(runningLines).toEqual([' ⠋ Audit Check invariants', '   │ ⠋ Thinking…'])
+    expect(runningLines).toEqual([' ├─ ⠋ Audit Check invariants', ' │    ⠋ Thinking…'])
     const failedItems: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'm2', name: 'modify', args: '{"task":"Boom task"}', startedAt: 0 },
       {
@@ -638,7 +710,7 @@ describe('flare worker tools', () => {
       },
     ]
     const failed = textOf(buildLogLines(stateWith(failedItems), 90, false, p))
-    expect(failed[0]).toBe(' ✗ Modify Boom task  worker failed (overlayfs)')
+    expect(failed[0]).toBe(' ├─ ✗ Modify Boom task  worker failed (overlayfs)')
     expect(failed.some(line => line.includes('worker error: boom'))).toBe(true)
   })
   it('surfaces merge conflicts instead of a clean success', () => {
@@ -685,7 +757,7 @@ describe('flare worker tools', () => {
     ]
     // Its own change applied, so the lane is not marked as conflicted.
     const folded = textOf(buildLogLines(stateWith(items), 100, false, p))
-    expect(folded[0]).toContain(' ✓ Modify Edit the second file')
+    expect(folded[0]).toContain(' ├─ ✓ Modify Edit the second file')
     expect(folded[0]).not.toContain('merge conflicts')
 
     const open = buildLogLines(stateWith(items), 100, false, p, { tools: new Map([['m4', true]]) })
@@ -713,13 +785,13 @@ describe('flare worker live progress', () => {
     // a status glyph, a bold Title-Case verb and its arguments; the thinking preview stays
     // a fixed single row at the foot.
     expect(rollingText).toEqual([
-      ' ⠋ Modify Fix it',
-      '   │ ⠋ Read src/a.ts',
-      '   │ ⠋ Edit src/a.ts',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Modify Fix it',
+      ' │    ⠋ Read src/a.ts',
+      ' │    ⠋ Edit src/a.ts',
+      ' │    ⠋ Thinking…',
     ])
     // no box elbows anywhere: every row under the header hangs off the one thin rail
-    expect(rollingText.slice(1).every(line => line.startsWith('   │ '))).toBe(true)
+    expect(rollingText.slice(1).every(line => line.startsWith(' │    '))).toBe(true)
     expect(rolling.every(line => line.click?.kind === 'tool' && line.click.expanded === false)).toBe(true)
     // the round counter is bookkeeping, never an activity row
     expect(rollingText.some(line => line.includes('round 2'))).toBe(false)
@@ -735,8 +807,8 @@ describe('flare worker live progress', () => {
       workerProgress: { w1: { kind: 'modify', phase: 'round', round: 3, steps: ['round 3'], roll: [{ kind: 'step', text: 'round 3' }] } },
     })
     expect(textOf(buildLogLines(justStarted, 100, false, p))).toEqual([
-      ' ⠋ Modify Fix it',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Modify Fix it',
+      ' │    ⠋ Thinking…',
     ])
   })
 
@@ -754,20 +826,20 @@ describe('flare worker live progress', () => {
     // grows to five rows and then elides the earlier calls behind a muted row.
     for (const count of [0, 1, 5, 9]) {
       const rows = textOf(buildLogLines(withCalls(count), 100, false, p))
-      expect(rows[0]).toBe(' ⠋ Scout Where x')
-      expect(rows[rows.length - 1]).toBe('   │ ⠋ Thinking…')
+      expect(rows[0]).toBe(' ├─ ⠋ Scout Where x')
+      expect(rows[rows.length - 1]).toBe(' │    ⠋ Thinking…')
       const expectedCalls = Math.min(count, 5)
       const elided = count - expectedCalls
       expect(rows, `count=${count}`).toHaveLength(1 + (elided > 0 ? 1 : 0) + expectedCalls + 1)
-      if (elided > 0) expect(rows[1]).toBe(`   │ … ${elided} earlier row${elided === 1 ? '' : 's'}`)
+      if (elided > 0) expect(rows[1]).toBe(` │    … ${elided} earlier row${elided === 1 ? '' : 's'}`)
     }
     // No fixed reserved call window: with no calls the lane is the header and one row.
-    expect(textOf(buildLogLines(withCalls(0), 100, false, p))).toEqual([' ⠋ Scout Where x', '   │ ⠋ Thinking…'])
+    expect(textOf(buildLogLines(withCalls(0), 100, false, p))).toEqual([' ├─ ⠋ Scout Where x', ' │    ⠋ Thinking…'])
     // An expanded lane lists every call — no elision row survives.
     const expanded = textOf(buildLogLines(withCalls(9), 100, false, p, { tools: new Map([['w1', true]]) }))
     expect(expanded).toHaveLength(1 + 9 + 1)
-    expect(expanded[1]).toBe('   │ ⠋ Read src/f0.ts')
-    expect(expanded[9]).toBe('   │ ⠋ Read src/f8.ts')
+    expect(expanded[1]).toBe(' │    ⠋ Read src/f0.ts')
+    expect(expanded[9]).toBe(' │    ⠋ Read src/f8.ts')
     expect(expanded.some(line => line.includes('earlier row'))).toBe(false)
 
     // The worker's live reasoning feeds the activity line, never a lane row.
@@ -781,7 +853,7 @@ describe('flare worker live progress', () => {
       },
     })
     const thinkingText = textOf(buildLogLines(thinking, 100, false, p))
-    expect(thinkingText).toEqual([' ⠋ Scout Where x', '   │ ⠋ Run rg x', '   │ ⠋ Thinking…'])
+    expect(thinkingText).toEqual([' ├─ ⠋ Scout Where x', ' │    ⠋ Run rg x', ' │    ⠋ Thinking…'])
     expect(thinkingText.join('\n')).not.toContain('Tracing the retry helper')
     expect(thinkingText.join('\n')).not.toContain('read showed nothing')
   })
@@ -807,10 +879,10 @@ describe('flare worker live progress', () => {
     // One row per tool call: Run for the shell step, Read for the file read; shell output
     // and round counters never take a row of their own.
     expect(rolling).toEqual([
-      ' ⠋ Scout Where x',
-      '   │ ⠋ Run rg x',
-      '   │ ⠋ Read src/a.ts',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Scout Where x',
+      ' │    ⠋ Run rg x',
+      ' │    ⠋ Read src/a.ts',
+      ' │    ⠋ Thinking…',
     ])
     expect(rolling.join('\n')).not.toContain('src/a.ts:1:x')
     expect(rolling.some(line => line.includes('round 1'))).toBe(false)
@@ -824,16 +896,16 @@ describe('flare worker live progress', () => {
       workerProgress: { w1: { kind: 'scout', phase: 'tool', round: 2, steps: [], roll: longRoll } },
     })
     const windowed = textOf(buildLogLines(longState, 100, false, p))
-    expect(windowed[0]).toBe(' ⠋ Scout Where x')
-    expect(windowed[1]).toBe('   │ … 7 earlier rows')
-    expect(windowed[2]).toBe('   │ ⠋ Run entry 7')
-    expect(windowed[6]).toBe('   │ ⠋ Run entry 11')
-    expect(windowed[7]).toBe('   │ ⠋ Thinking…')
+    expect(windowed[0]).toBe(' ├─ ⠋ Scout Where x')
+    expect(windowed[1]).toBe(' │    … 7 earlier rows')
+    expect(windowed[2]).toBe(' │    ⠋ Run entry 7')
+    expect(windowed[6]).toBe(' │    ⠋ Run entry 11')
+    expect(windowed[7]).toBe(' │    ⠋ Thinking…')
     expect(windowed.some(line => line.includes('entry 6'))).toBe(false)
     const full = textOf(buildLogLines(longState, 100, false, p, { tools: new Map([['w1', true]]) }))
     expect(full).toHaveLength(1 + 12 + 1)
-    expect(full[1]).toBe('   │ ⠋ Run entry 0')
-    expect(full[12]).toBe('   │ ⠋ Run entry 11')
+    expect(full[1]).toBe(' │    ⠋ Run entry 0')
+    expect(full[12]).toBe(' │    ⠋ Run entry 11')
   })
 
   it('renders no worker prose rows: shell output rides the active Run row inline', () => {
@@ -852,9 +924,9 @@ describe('flare worker live progress', () => {
     // The newest live shell output line rides the active Run row itself — never a row of its
     // own — clipped to the hint's own budget (v0.5.4).
     expect(rolling).toEqual([
-      ' ⠋ Scout Where x',
-      '   │ ⠋ Run pnpm test · src/a.test.ts:12:1 expe…',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Scout Where x',
+      ' │    ⠋ Run pnpm test · src/a.test.ts:12:1 expe…',
+      ' │    ⠋ Thinking…',
     ])
     const joined = rolling.join('\n')
     // no prose row of any kind, and the shell output never takes a row of its own
@@ -877,7 +949,7 @@ describe('flare worker live progress', () => {
         w1: { kind: 'scout', phase: 'round', round: 2, steps: ['round 2'], roll: [{ kind: 'step', text: 'round 2' }] },
       },
     })
-    expect(textOf(buildLogLines(quietState, 110, false, p))).toEqual([' ⠋ Scout Where x', '   │ ⠋ Thinking…'])
+    expect(textOf(buildLogLines(quietState, 110, false, p))).toEqual([' ├─ ⠋ Scout Where x', ' │    ⠋ Thinking…'])
   })
 
   it('renders rolled tool steps with Title-Case verbs and their argument text', () => {
@@ -900,10 +972,10 @@ describe('flare worker live progress', () => {
     // two tool calls, two rail rows; the round counter and the loop-guard nudge are not
     // tool calls, so neither takes a row
     expect(text).toEqual([
-      ' ⠋ Modify Fix it',
-      '   │ ⠋ Run pnpm test',
-      '   │ ⠋ Read src/a.ts:1-20',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Modify Fix it',
+      ' │    ⠋ Run pnpm test',
+      ' │    ⠋ Read src/a.ts:1-20',
+      ' │    ⠋ Thinking…',
     ])
     const runLine = lines.find(line => textOf([line])[0]?.includes('Run pnpm test'))
     expect(runLine?.spans.find(span => span.text === 'Run')?.bold).toBe(true)
@@ -918,9 +990,9 @@ describe('flare worker live progress', () => {
     })
     const fallbackText = textOf(buildLogLines(fallback, 100, false, p))
     expect(fallbackText).toEqual([
-      ' ⠋ Modify Fix it',
-      '   │ ⠋ Run pnpm test',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Modify Fix it',
+      ' │    ⠋ Run pnpm test',
+      ' │    ⠋ Thinking…',
     ])
   })
 })
@@ -943,17 +1015,25 @@ describe('flare worker lanes', () => {
     // round counter appears in a header or as a row.
     const rolling = textOf(buildLogLines(state, 110, false, p))
     expect(rolling).toEqual([
-      ' ⠋ Scout Locate x',
-      '   │ ⠋ Run rg x · src/b.ts:2:x',
-      '   │ ⠋ Thinking…',
-      ' ⠋ Modify Fix y',
-      '   │ ⠋ Edit src/c.ts',
-      '   │ ⠋ Thinking…',
+      ' ├─ ⠋ Scout Locate x',
+      ' │    ⠋ Run rg x · src/b.ts:2:x',
+      ' │    ⠋ Thinking…',
+      ' ├─ ⠋ Modify Fix y',
+      ' │    ⠋ Edit src/c.ts',
+      ' │    ⠋ Thinking…',
     ])
     expect(rolling.join('\n')).not.toContain('src/a.ts:1:x')
     expect(rolling.some(line => line.includes('round 3'))).toBe(false)
     expect(rolling.some(line => line.includes('round 2'))).toBe(false)
-    expect(rolling.some(line => line.includes('├─'))).toBe(false)
+    // Each header carries the turn's own branch connector, so the `│` spine is unbroken;
+    // every other row is a subrow on that same spine (` │    `), never a second elbow or a
+    // shifted vertical bar.
+    for (const line of rolling) {
+      if (line.startsWith(' ├─ ')) continue
+      expect(line.startsWith(' │    '), line).toBe(true)
+      expect(line.slice(2).includes('│'), line).toBe(false)
+      expect(line.includes('├') || line.includes('╰'), line).toBe(false)
+    }
 
     // A lane with more calls than the compact tail elides its earlier calls behind a row;
     // expanding that lane lists them all while the other lane is untouched.
@@ -967,7 +1047,7 @@ describe('flare worker lanes', () => {
       },
     })
     const compact = textOf(buildLogLines(many, 110, false, p))
-    expect(compact).toContain('   │ … 2 earlier rows')
+    expect(compact).toContain(' │    … 2 earlier rows')
     expect(compact.filter(line => line.includes('rg pat'))).toHaveLength(5)
     expect(compact.some(line => line.includes('Edit src/c.ts'))).toBe(true)
     const expanded = textOf(buildLogLines(many, 110, false, p, { tools: new Map([['s1', true]]) }))
@@ -994,7 +1074,7 @@ describe('flare worker lanes', () => {
       // one row per tool call, and never a wrapped continuation row
       const row = lines[1]!
       const text = row.spans.map(span => span.text).join('')
-      expect(text).toContain('   │ ⠋ Run ')
+      expect(text).toContain(' │    ⠋ Run ')
       // the header and the call row both fit the width, so nothing can wrap
       for (const line of lines) {
         expect(line.spans.map(span => span.text).join('').length).toBeLessThanOrEqual(width)
@@ -1011,8 +1091,8 @@ describe('flare worker lanes', () => {
     })
     const expanded = textOf(buildLogLines(many, 100, false, p, { tools: new Map([['w1', true]]) }))
     expect(expanded).toHaveLength(1 + 12 + 1)
-    expect(expanded[1]).toBe('   │ ⠋ Read src/f0.ts')
-    expect(expanded[12]).toBe('   │ ⠋ Read src/f11.ts')
+    expect(expanded[1]).toBe(' │    ⠋ Read src/f0.ts')
+    expect(expanded[12]).toBe(' │    ⠋ Read src/f11.ts')
   })
 })
 
@@ -1312,8 +1392,8 @@ describe('row decoration (mouse selection skips the gutter)', () => {
       stateWith([{ id: 1, kind: 'reasoning', title: 'T', body: 'b', text: 'thinking hard' }], { thinking: 'full' }),
       80, false, p,
     )
-    expect(reasoning.find(line => textOf([line])[0]?.includes('Thought ('))?.decor).toBe(3)
-    expect(reasoning.find(line => textOf([line])[0]?.includes('thinking hard'))?.decor).toBe(cellWidth(' │ '))
+    expect(reasoning.find(line => textOf([line])[0]?.includes('Thought ('))?.decor).toBe(cellWidth(' ├─ '))
+    expect(reasoning.find(line => textOf([line])[0]?.includes('thinking hard'))?.decor).toBe(cellWidth(' │    '))
     const streaming = streamingLines(stateWith([], { live: { reasoning: '', text: 'streaming text', tools: {} } }), 80)
     expect(streaming[0]?.decor).toBe(cellWidth(' ├─ '))
   })
@@ -1329,12 +1409,12 @@ describe('row decoration (mouse selection skips the gutter)', () => {
       },
     })
     const lines = buildLogLines(state, 100, false, p)
-    // The header row is all text — status glyph, role and mission — so there is no
-    // decorative gutter to skip when copying it.
-    expect(lines[0]?.decor).toBeUndefined()
-    // Every row beneath it hangs off the one thin rail, which copy skips.
-    expect(lines[1]?.decor).toBe(cellWidth('   │ '))
-    expect(lines[2]?.decor).toBe(cellWidth('   │ '))
+    // The header opens with the turn's branch connector (` ├─ `), which is decoration a copy
+    // skips — the glyph, role and mission after it are the row's text.
+    expect(lines[0]?.decor).toBe(cellWidth(' ├─ '))
+    // Every row beneath it hangs off the same spine (` │    `), which copy skips too.
+    expect(lines[1]?.decor).toBe(cellWidth(' │    '))
+    expect(lines[2]?.decor).toBe(cellWidth(' │    '))
   })
 })
 
@@ -1788,8 +1868,8 @@ describe('tool groups share the live-tail classification (v0.5.3 S10)', () => {
     expect(committed.some(row => row.includes('subagent'))).toBe(false)
     // The running subagent lane — header and its reserved rows — lives entirely in the live
     // tail, which is what inline mode repaints instead of committing to `<Static>`.
-    expect(live.some(row => row.startsWith(' ⠋ Explore') && row.includes('running'))).toBe(true)
-    expect(rows.filter(row => row.startsWith(' ⠋ Explore')).length).toBe(1, 'the lane is drawn once')
+    expect(live.some(row => row.startsWith(' ├─ ⠋ Explore') && row.includes('running'))).toBe(true)
+    expect(rows.filter(row => row.startsWith(' ├─ ⠋ Explore')).length).toBe(1, 'the lane is drawn once')
   })
 
   it('keeps a finished lane its own group instead of folding it into a stale summary', () => {
@@ -1804,11 +1884,11 @@ describe('tool groups share the live-tail classification (v0.5.3 S10)', () => {
     // row, one lane row.
     expect(rows.some(row => row.includes('Read 1 file, called 1 tool'))).toBe(false)
     expect(rows.filter(row => row.includes(' ├─ Read 1 file')).length).toBe(1)
-    expect(rows.filter(row => row.startsWith(' ✓ Explore')).length).toBe(1)
+    expect(rows.filter(row => row.startsWith(' ├─ ✓ Explore')).length).toBe(1)
     // Its rows stay in the live tail while the group is the last thing in the transcript,
     // matching the index `mutableTailStart` names for the trailing group.
     expect(split.liveStart).toBe(3)
-    expect(rows.slice(split.liveStart).some(row => row.startsWith(' ✓ Explore'))).toBe(true)
+    expect(rows.slice(split.liveStart).some(row => row.startsWith(' ├─ ✓ Explore'))).toBe(true)
   })
 
   it('commits only the prompt while the lane comes first and the read call is still running', () => {
@@ -1827,7 +1907,7 @@ describe('tool groups share the live-tail classification (v0.5.3 S10)', () => {
     const committed = rows.slice(0, split.liveStart)
     expect(committed.some(row => row.includes(' ├─'))).toBe(false)
     expect(committed.some(row => row.includes(' › look at the repo'))).toBe(true)
-    expect(rows.slice(split.liveStart).some(row => row.startsWith(' ⠋ Explore'))).toBe(true)
+    expect(rows.slice(split.liveStart).some(row => row.startsWith(' ├─ ⠋ Explore'))).toBe(true)
   })
 })
 

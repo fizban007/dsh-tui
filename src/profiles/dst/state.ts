@@ -46,6 +46,8 @@ export interface DstSubagentStep {
   tool?: string
   args?: string
   text: string
+  /** The call reported a failure (a `tool-end` with an error, or a failed status hint). */
+  failed?: boolean
 }
 
 /** Live progress of one subagent child run, keyed by the child session id. */
@@ -123,6 +125,7 @@ function sameSubagent(left: DstSubagentProgress | undefined, right: DstSubagentP
   return left.steps.every((step, index) => {
     const other = right.steps[index]
     return other !== undefined && step.text === other.text && step.tool === other.tool && step.args === other.args
+      && step.failed === other.failed
   })
 }
 
@@ -291,6 +294,13 @@ export function applyDstSessionEvent(
   }
 }
 
+/** Whether a child tool event reports a failure: an explicit `failed`, an error status or a non-zero exit. */
+function stepFailedFlag(params: Record<string, any>): boolean {
+  if (params?.failed === true || params?.isError === true) return true
+  if (typeof params?.status === 'string' && /^(error|failed)$/i.test(params.status)) return true
+  return typeof params?.exitCode === 'number' && Number.isFinite(params.exitCode) && params.exitCode !== 0
+}
+
 /** One child's tool call as a bounded, one-line step row. */
 function subagentStep(params: Record<string, any>): DstSubagentStep | undefined {
   const tool = typeof params.tool === 'string' && params.tool.length > 0 ? params.tool : undefined
@@ -298,7 +308,12 @@ function subagentStep(params: Record<string, any>): DstSubagentStep | undefined 
   const args = raw.length > SUBAGENT_ARGS_LIMIT ? `${raw.slice(0, SUBAGENT_ARGS_LIMIT - 1)}…` : raw
   const text = tool === undefined ? args : args.length === 0 ? tool : `${tool} ${args}`
   if (text.length === 0) return undefined
-  return { ...(tool === undefined ? {} : { tool }), ...(args.length === 0 ? {} : { args }), text }
+  return {
+    ...(tool === undefined ? {} : { tool }),
+    ...(args.length === 0 ? {} : { args }),
+    ...(stepFailedFlag(params) ? { failed: true } : {}),
+    text,
+  }
 }
 
 /**
@@ -368,6 +383,22 @@ export function applyDstNotification(
       if (step === undefined) return true
       const steps = [...base.steps, step]
       while (steps.length > SUBAGENT_STEP_LIMIT) steps.shift()
+      next = { ...base, status: 'running', steps }
+      break
+    }
+    case 'tool-end': {
+      // A child tool call's outcome: a failure marks the newest step of that tool (or the
+      // newest step at all) so the lane can show its red cross and pin it in the compact
+      // tail instead of letting it elide away (v0.5.4). A success changes nothing.
+      if (!stepFailedFlag(params)) return true
+      const tool = typeof params.tool === 'string' && params.tool.length > 0 ? params.tool : undefined
+      let target = -1
+      for (let index = base.steps.length - 1; index >= 0; index -= 1) {
+        const candidate = base.steps[index]
+        if (candidate !== undefined && (tool === undefined || candidate.tool === tool)) { target = index; break }
+      }
+      if (target < 0) return true
+      const steps = base.steps.map((step, index) => (index === target ? { ...step, failed: true } : step))
       next = { ...base, status: 'running', steps }
       break
     }

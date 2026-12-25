@@ -13,7 +13,7 @@ import {
   cellWidth, clampRow, fitText, gutter, mergeSpans, plain, reasoningTitle, sanitizeRow, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { INDENT } from '../../ui/theme.js'
+import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { Item, WorkerActivity, WorkerProgress } from '../../core/session.js'
 import { renderBtwCard } from '../btw.js'
 import type { LogContext, ToolEntry, ToolResultItem } from '../types.js'
@@ -188,20 +188,23 @@ const RUNNING_TAIL_CALLS = 5
 /** Tool-call rows a finished lane shows by default: the newest four calls, still scannable. */
 const FINISHED_TAIL_CALLS = 4
 /**
- * The single thin muted rail every row beneath a worker header hangs off.
- *
- * The header starts with one leading space so its status glyph sits on column 1 — the same
- * column as the main thread's `▸ Thought` marker and the outer turn rail (`│`), where the
- * glyph at column 0 left the worker lanes one cell to the left of everything else
- * (v0.5.4 polish). The role starts at column 3, and the rail's own rule sits right under
- * the role's first letter — no box elbows, no nested rails.
+ * The turn's own branch connector a worker header opens with: ` ├─ ` (the same `BRANCH`
+ * every main-thread tool group uses), so the FreeHand vertical `│` spine at column 1 runs
+ * unbroken through the lane — above the header, through it, and below it.
  */
-const WORKER_RAIL = '   │ '
+const WORKER_BRANCH = BRANCH
 /**
- * The deeper mark an expanded thinking tail hangs off, inside the worker rail: it lands on
- * the column the call verbs start at, so a thought wraps flush under `Run`/`Read`.
+ * The single rail every worker subrow hangs off (v0.5.4): the theme's own body gutter
+ * ` │    `, whose `│` sits on the SAME column-1 spine as the header's `├─` and the turn
+ * rail — no second, shifted vertical bar anywhere in the lane.
  */
-const THINKING_RAIL = '   │   '
+const WORKER_RAIL = INDENT
+/**
+ * The deeper indent an expanded thinking tail hangs off: the same spine column, two cells
+ * further in, so a thought wraps flush under the `Thinking…` header without drawing a
+ * second `│` column.
+ */
+const THINKING_RAIL = `${INDENT}  `
 /**
  * Cells reserved between a worker header's mission text and its metadata suffix, so a
  * truncated mission (`…`) always keeps visible breathing room before `(N pins) (overlayfs) r2`.
@@ -465,6 +468,29 @@ function workerCallFactsFromStep(step: Extract<FlareWorkerStep, { kind: 'tool' }
   }
 }
 
+/** Whether a tool call failed: an explicit error flag or a non-zero shell exit status. */
+function workerCallFailed(call: WorkerCallFact): boolean {
+  return call.isError === true || (call.exitCode !== undefined && call.exitCode !== 0)
+}
+
+/**
+ * The compact tail of a lane's tool calls, with failed calls pinned (v0.5.4, from stock
+ * `flare-code`): the newest `tailCount` calls plus every older call that failed, kept in
+ * their original order, so a failure never vanishes behind the elision row once enough
+ * successful calls arrive after it. `elided` counts only the calls actually hidden — a
+ * kept failed row is not counted as elided.
+ */
+function pinnedCallTail<T>(items: readonly T[], tailCount: number, isFailed: (item: T) => boolean): { shown: T[]; elided: number } {
+  if (items.length <= tailCount) return { shown: [...items], elided: 0 }
+  const tailStart = items.length - tailCount
+  const shown: T[] = []
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!
+    if (index >= tailStart || isFailed(item)) shown.push(item)
+  }
+  return { shown, elided: items.length - shown.length }
+}
+
 /**
  * Whether a tool call is a `finish` that succeeded — and so adds nothing to the rail: the
  * green `✓` on the lane's own header already says the worker finished cleanly, so the row
@@ -489,8 +515,8 @@ interface WorkerCallRowOptions {
 
 /**
  * One tool-call row inside the worker rail:
- * `   │ ✓ Run pnpm test (exit 0)  155ms` — status glyph, bold Title-Case verb, accent
- * argument text, a muted `(exit N)` for a Run, and the muted duration. The trailing notes
+ * ` │    ✓ Run pnpm test (exit 0)  155ms` — bold status glyph, bold Title-Case verb,
+ * accent argument text, a muted `(exit N)` for a Run, and the muted duration. The trailing notes
  * are reserved before the arguments are truncated, so a long Run command is shortened with
  * `…` while its exit status and duration always survive. Clamped to the terminal width, so
  * it is always one screen row.
@@ -502,7 +528,7 @@ interface WorkerCallRowOptions {
  */
 function workerCallRowSpans(call: WorkerCallFact, width: number, options: WorkerCallRowOptions = {}): Span[] {
   const railWidth = cellWidth(WORKER_RAIL)
-  const failed = call.isError === true || (call.exitCode !== undefined && call.exitCode !== 0)
+  const failed = workerCallFailed(call)
   const pending = call.pending && !failed
   const glyph = pending ? (options.frame ?? WORKER_SPINNER) : failed ? CALL_FAIL : CALL_OK
   const glyphColor = pending ? 'accent' : failed ? 'err' : 'ok'
@@ -538,8 +564,10 @@ function workerCallRowSpans(call: WorkerCallFact, width: number, options: Worker
   const args = call.args.length === 0 || argsRoom < 2 ? '' : fitText(call.args, argsRoom)
   return clampRow([
     { text: WORKER_RAIL, color: 'rule' },
-    { text: `${glyph} `, color: glyphColor },
+    { text: `${glyph} `, color: glyphColor, bold: true },
     { text: verb, bold: true },
+    // A space always separates the (possibly `…`-truncated) argument from the trailing
+    // `(exit N)` note, so a shortened command never reads `…(exit 0)`.
     ...(args.length === 0 ? [] : [{ text: ` ${args}`, color: 'accent' }]),
     ...notes,
     ...hint,
@@ -592,14 +620,16 @@ function headerSuffix(parts: readonly Span[], duration: Span | undefined): Span[
 }
 
 /**
- * The worker header row — status glyph, bold Title-Case role, the mission text, then any
- * muted notes (status, pins, overlayfs, rounds, diff counts, duration).
+ * The worker header row — the turn's branch connector, bold status glyph, bold Title-Case
+ * role, the accent mission text, then any muted notes (status, pins, overlayfs, rounds,
+ * diff counts, duration).
  *
- * The status glyph starts on column 1 (` ${glyph} `), lined up with the main thread's
- * `▸ Thought` marker and the outer turn rail. The metadata suffix and the
- * {@link HEADER_METADATA_GAP}-cell gap before it are reserved BEFORE the mission is
- * truncated, so a shortened mission (`…`) always keeps visible breathing room before
- * `(N pins) (overlayfs) r2  1.3s` and the notes never run off the right edge.
+ * It opens with the FreeHand ` ├─ ` branch and the bold status glyph beside it, so the
+ * turn's `│` spine at column 1 runs unbroken through the lane (` ├─ ✓ Scout …`) exactly
+ * like a main-thread tool group. The metadata suffix and the {@link HEADER_METADATA_GAP}-
+ * cell gap before it are reserved BEFORE the mission is truncated, so a shortened mission
+ * (`…`) always keeps visible breathing room before `(N pins) (overlayfs) r2  1.3s` and the
+ * notes never run off the right edge.
  */
 function workerHeaderSpans(
   glyph: string,
@@ -610,10 +640,10 @@ function workerHeaderSpans(
   snippetColor: string | undefined,
   width: number,
 ): Span[] {
-  // One leading space puts the glyph on column 1 and the role on column 3, where the rail
-  // beneath it (`WORKER_RAIL`) hangs its rule under the role's first letter.
-  const glyphText = ` ${glyph} `
-  const prefixWidth = cellWidth(glyphText) + cellWidth(role)
+  // ` ├─ ` puts the branch arm on the turn spine (and already ends in a space), then the
+  // bold glyph and the role.
+  const glyphText = `${glyph} `
+  const prefixWidth = cellWidth(WORKER_BRANCH) + cellWidth(glyphText) + cellWidth(role)
   // A mission is always separated from the suffix by the full gap; a header with no mission
   // needs only one cell before its notes.
   const gap = suffix.length === 0 ? 0 : snippet.length === 0 ? 1 : HEADER_METADATA_GAP
@@ -622,7 +652,8 @@ function workerHeaderSpans(
   const room = width - prefixWidth - suffixWidth - snippetLead
   const shown = snippet.length === 0 || room < 2 ? '' : fitText(snippet, room)
   return clampRow([
-    { text: glyphText, color: glyphColor },
+    { text: WORKER_BRANCH, color: 'rule' },
+    { text: glyphText, color: glyphColor, bold: true },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(snippetColor === undefined ? {} : { color: snippetColor }) }]),
     ...(suffix.length === 0 ? [] : [{ text: ' '.repeat(gap) }, ...suffix]),
@@ -736,18 +767,21 @@ function pushWorkerReason(
 /**
  * One Flare worker lane (v0.5.4 stock-Flare grammar):
  *
- * - a header row — ` ⠋ Scout find the parsers` while running, ` ✓ Scout find the parsers
- *   (1 pin) r5  1.2s` when finished — with the status glyph on column 1 (lined up with
- *   the main thread's `▸ Thought` marker and the outer turn rail), the bold Title-Case
- *   role beside it (no box elbows, no parentheses around the mission) and the metadata
- *   suffix reserved behind a two-cell gap before the mission is truncated;
- * - a single thin muted `   │ ` rail underneath it, its rule under the role's first
- *   letter, carrying the newest tool calls: the last five while running, the last four
- *   once finished, each with a status glyph (`✓` / `✗` / `⠋`), a bold Title-Case verb,
- *   the accent argument text, then the reserved trailing `(exit N)` for a Run and the
- *   muted duration (` (exit 0)  155ms` / `  2.3s`), preceded by an elision row
- *   (`… N earlier row(s)` / `… N earlier tool call(s)`) when calls were cut. A `finish`
- *   that succeeded takes no rail row (or elision slot): the header's green `✓` says it;
+ * - a header row — ` ├─ ⠋ Scout find the parsers` while running, ` ├─ ✓ Scout find the
+ *   parsers  (1 pin) r5  1.2s` when finished — opening with the turn's own FreeHand branch
+ *   connector (` ├─ `) so the `│` spine at column 1 never breaks, then the bold status
+ *   glyph, the bold Title-Case role (no parentheses around the mission), the accent
+ *   mission and the metadata suffix reserved behind a two-cell gap before the mission is
+ *   truncated;
+ * - a single rail underneath it on the SAME spine (` │    `, the theme's body gutter — no
+ *   second, shifted vertical bar), carrying the newest tool calls: the last five while
+ *   running, the last four once finished, each with a bold status glyph (`✓` / `✗` /
+ *   `⠋`), a bold Title-Case verb, the accent argument text, then the reserved trailing
+ *   `(exit N)` for a Run and the muted duration (` (exit 0)  155ms` / `  2.3s`), preceded
+ *   by an elision row (`… N earlier row(s)` / `… N earlier tool call(s)`) when calls were
+ *   cut. Older FAILED calls stay pinned in the tail and are not counted as elided. A
+ *   `finish` that succeeded takes no rail row (or elision slot): the header's green `✓`
+ *   says it;
  * - the fixed-height running thinking preview inside the rail (one row collapsed, five
  *   rows under `/thinking full`, none when finished or off);
  * - click the header (or `Ctrl+O`) to expand: a running lane shows every recorded call,
@@ -772,6 +806,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   const target: ClickTarget = { kind: 'tool', key, expanded: open }
   const out: RenderedLine[] = []
   const railWidth = cellWidth(WORKER_RAIL)
+  const branchWidth = cellWidth(WORKER_BRANCH)
   // A rail's decoration never exceeds the terminal: below the rail's own width (a 4-cell
   // terminal) the row is clamped to what fits and its `decor` is clamped with it.
   const decorFor = (decor: number): number => Math.max(0, Math.min(decor, width))
@@ -858,7 +893,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     const runStart = progress?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
     const runElapsed = elapsedMillis(ctx.now, runStart)
     const runSuffix: Span[] = runElapsed === undefined ? [] : [{ text: formatCallDuration(runElapsed), dim: true }]
-    push(workerHeaderSpans(frame, 'accent', role, mission, runSuffix, 'accent', width))
+    push(workerHeaderSpans(frame, 'accent', role, mission, runSuffix, 'accent', width), branchWidth)
     const recorded = workerActivityRows(progress)
     // A `finish` that succeeded is already said by the header's green `✓`: its row is
     // omitted from the rail and from the elision count (v0.5.4 polish).
@@ -867,8 +902,13 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     // How many calls the ring has seen in total: `rollTotal` counts the ones it trimmed, so
     // the elision row names every earlier call, not only those still in the window.
     const total = Math.max(calls.length, (progress?.rollTotal ?? 0) - redundant)
-    const shown = open ? calls : calls.slice(-RUNNING_TAIL_CALLS)
-    const earlier = Math.max(0, total - shown.length)
+    // Failed calls among the older ones stay pinned in the compact tail (v0.5.4): only the
+    // calls actually hidden are counted as elided.
+    const windowed = open
+      ? { shown: calls, elided: 0 }
+      : pinnedCallTail(calls, RUNNING_TAIL_CALLS, row => workerCallFailed(workerCallFactsFromActivity(row)))
+    const shown = windowed.shown
+    const earlier = Math.max(0, total - calls.length) + windowed.elided
     if (earlier > 0) push(workerElisionSpans(earlierRowsLabel(earlier), width), railWidth)
     // The newest non-empty line of a chatty shell call rides the active `Run` row inline
     // (never a new row, so the lane's height is unchanged while output streams).
@@ -912,7 +952,7 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   push(workerHeaderSpans(
     headerFailed ? CALL_FAIL : CALL_OK, headerFailed ? 'err' : 'ok',
     role, mission, headerSuffix(noteParts, durationSpan), undefined, width,
-  ))
+  ), branchWidth)
 
   // Only the tool calls that earn a rail row: a succeeded `finish` is already said by the
   // header's green `✓`, so it neither occupies a tail slot nor counts in the elision row
@@ -955,12 +995,13 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   }
 
   // Compact (the default for a finished lane too): the newest four tool calls stay visible
-  // so a finished worker remains scannable — its full body opens on click or ctrl+o.
+  // so a finished worker remains scannable — its full body opens on click or ctrl+o. Any
+  // older FAILED call stays pinned in the tail (v0.5.4) and is not counted as elided.
   if (toolSteps.length > 0) {
-    const shown = toolSteps.slice(-FINISHED_TAIL_CALLS)
-    const earlier = (record?.stepsDropped ?? 0) + (toolSteps.length - shown.length)
+    const windowed = pinnedCallTail(toolSteps, FINISHED_TAIL_CALLS, step => workerCallFailed(workerCallFactsFromStep(step)))
+    const earlier = (record?.stepsDropped ?? 0) + windowed.elided
     if (earlier > 0) push(workerElisionSpans(earlierCallsLabel(earlier), width), railWidth)
-    for (const step of shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
+    for (const step of windowed.shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width), railWidth)
   }
   if (failed) {
     if (flare !== undefined) {

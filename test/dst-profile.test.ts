@@ -124,15 +124,22 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
     ctx.emit('session/event', undefined, { type: 'tool/call', data: { name: 'read', arguments: '{}' } })
     expect(events).toHaveLength(3)
 
-    ctx.emit('subagent/end', { ...info, stopReason: 'completed' })
+    // A failed child tool result is relayed as `tool-end` so the lane can draw its red cross
+    // and pin the call in the compact tail (a successful result is not relayed).
+    ctx.emit('session/event', { id: 'child-1' }, { type: 'tool/result', data: { error: { message: 'boom' } } })
     expect(events[3]).toMatchObject({
+      sessionId: 'parent', childId: 'child-1', runId: 'run-1', provider: 'explorer', phase: 'tool-end', failed: true,
+    })
+
+    ctx.emit('subagent/end', { ...info, stopReason: 'completed' })
+    expect(events[4]).toMatchObject({
       sessionId: 'parent', childId: 'child-1', runId: 'run-1', phase: 'end', stopReason: 'completed',
     })
-    expect(events[3]?.durationMs).toBeGreaterThanOrEqual(0)
+    expect(events[4]?.durationMs).toBeGreaterThanOrEqual(0)
 
     // After the end the child is forgotten: its events are no longer relayed.
     ctx.emit('session/event', { id: 'child-1' }, { type: 'tool/call', data: { name: 'read', arguments: '{}' } })
-    expect(events).toHaveLength(4)
+    expect(events).toHaveLength(5)
 
     // The disposer detaches every listener, so a late event reaches nothing.
     dispose()
@@ -140,7 +147,7 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
     expect(ctx.handlers.get('subagent/end')).toEqual([])
     expect(ctx.handlers.get('session/event')).toEqual([])
     ctx.emit('subagent/start', info)
-    expect(events).toHaveLength(4)
+    expect(events).toHaveLength(5)
   })
 
   it('closes a tracked child even when the end payload omits its parent', () => {
@@ -476,6 +483,31 @@ describe('dst state folding', () => {
     // The end of an unknown child updates nothing.
     send({ childId: 'ghost', runId: 'r3', phase: 'end', stopReason: 'completed' })
     expect(dstState(snapshot()).subagents['ghost']).toBeUndefined()
+  })
+
+  it('marks the child call that reported a failure so the lane can draw and pin it', () => {
+    const { host, snapshot } = fakeHost(stateWith())
+    const send = (params: Record<string, any>): boolean => applyDstNotification('dsh-tui/subagent-progress', params, host)
+    send({ childId: 'kid', runId: 'r1', phase: 'start' })
+    send({ childId: 'kid', runId: 'r1', phase: 'tool', tool: 'bash', summary: 'pnpm lint' })
+    send({ childId: 'kid', runId: 'r1', phase: 'tool', tool: 'read', summary: 'src/a.ts' })
+    // A successful outcome says nothing new.
+    send({ childId: 'kid', runId: 'r1', phase: 'tool-end', tool: 'read' })
+    expect(dstState(snapshot()).subagents['kid']?.steps.every(step => step.failed !== true)).toBe(true)
+    // A failed one marks the newest call of that tool only.
+    send({ childId: 'kid', runId: 'r1', phase: 'tool-end', tool: 'bash', failed: true })
+    const steps = dstState(snapshot()).subagents['kid']?.steps ?? []
+    expect(steps[0]).toEqual({ tool: 'bash', args: 'pnpm lint', text: 'bash pnpm lint', failed: true })
+    expect(steps[1]?.failed).toBeUndefined()
+    // The failure survives an unrelated step arriving after it (and a later `tool-end`
+    // without a `failed` flag changes nothing).
+    send({ childId: 'kid', runId: 'r1', phase: 'tool', tool: 'read', summary: 'src/b.ts' })
+    send({ childId: 'kid', runId: 'r1', phase: 'tool-end', tool: 'read' })
+    expect(dstState(snapshot()).subagents['kid']?.steps[0]?.failed).toBe(true)
+    expect(dstState(snapshot()).subagents['kid']?.steps[2]?.failed).toBeUndefined()
+    // A `tool` payload that itself carries a failure hint is marked at once.
+    send({ childId: 'kid', runId: 'r1', phase: 'tool', tool: 'bash', summary: 'false', exitCode: 1 })
+    expect(dstState(snapshot()).subagents['kid']?.steps.at(-1)).toMatchObject({ tool: 'bash', failed: true })
   })
 
   it('answers an empty state for a session that never folded anything', () => {
@@ -866,27 +898,26 @@ const liveState = (subagents: Record<string, DstSubagentProgress>): DstState => 
 })
 
 describe('subagent lane rendering', () => {
-  it('draws a running lane with a glyph header and the child tool rows on one rail', () => {
+  it('draws a running lane with a glyph header and the child tool rows on one unbroken rail', () => {
     const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find the retry helper' }) }
     const folds = {}
     const ctx = logCtx(100, false, liveState({ kid: runningChild() }))
     const lines = renderSubagentLane(entry, ctx, folds)
     expect(lines).toBeDefined()
     const rows = rowTexts(lines!)
-    // v0.5.4 header: spinner, bold Title-Case role, mission — no elbows, no parentheses.
-    expect(rows[0]).toContain('⠋ Explorer')
+    // v0.5.4 header: the turn's own branch connector, bold spinner, bold Title-Case role and
+    // the mission — the `│` at column 1 of the turn spine stays unbroken through the lane.
+    expect(rows[0]!.startsWith(' ├─ ⠋ Explorer')).toBe(true)
+    expect(rows[0]!.indexOf('├')).toBe(1)
     expect(rows[0]).toContain('find the retry helper')
     expect(rows[0]).toContain('running · r2 · bash grep -n retry src')
-    expect(rows[0]).not.toContain('├─')
-    // The glyph sits on column 1 — the column the main thread's `▸ Thought` marker and the
-    // outer turn rail sit on — so the lane is no longer one cell to their left.
-    expect(rows[0]!.indexOf('⠋')).toBe(1)
-    expect(rows[0]!.startsWith(' ⠋ Explorer')).toBe(true)
-    // The two calls hang off one thin rail, its rule right under the role's first letter.
+    // Every subrow hangs off the same spine column (` │    `), never a second shifted bar.
     expect(lines).toHaveLength(3)
-    expect(rows[1]).toContain('   │ ')
-    expect(rows[1]!.indexOf('│')).toBe(rows[0]!.indexOf('Explorer'))
-    expect(rows.slice(1).every(row => row.startsWith('   │ '))).toBe(true)
+    expect(rows.slice(1).every(row => row.startsWith(' │    '))).toBe(true)
+    for (const row of rows.slice(1)) {
+      expect(row.indexOf('│')).toBe(1)
+      expect(row.slice(2).includes('│')).toBe(false)
+    }
     expect(rows[1]).toContain('✓ Read src/a.ts')
     expect(rows[2]).toContain('⠋ Run grep -n retry src')
     expectRowsFit(lines!, 100, 'running lane')
@@ -900,9 +931,9 @@ describe('subagent lane rendering', () => {
     const seven = Array.from({ length: 7 }, (_, index) => step(index))
     const compact = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: seven }) })), {})!
     const rows = rowTexts(compact)
-    // Header + elision + the newest five calls.
+    // Header + elision + the newest five calls, all on the one spine.
     expect(compact).toHaveLength(7)
-    expect(rows[1]).toContain('   │ … 2 earlier tool calls')
+    expect(rows[1]).toBe(' │    … 2 earlier tool calls')
     // Single-character ellipsis with a space, never a three-dot run.
     expect(rows[1]).not.toContain('...')
     expect(rows[1]).not.toContain('..')
@@ -1024,9 +1055,9 @@ describe('subagent lane rendering', () => {
       ],
     })
     const rows = rowTexts(renderSubagentLane(entry, logCtx(100, false, liveState({ kid: child })), {})!)
-    expect(rows[1]).toContain('✓ Web Search retry helper docs')
-    // A narration step carries no tool glyph: a quiet `↳ text` row on the same rail.
-    expect(rows[2]).toContain('   │ ↳ searching the docs')
+    expect(rows[1]).toBe(' │    ✓ Web Search retry helper docs')
+    // A narration step carries no tool glyph: a quiet `↳ text` row on the same spine rail.
+    expect(rows[2]).toBe(' │    ↳ searching the docs')
   })
 
   it('keeps one screen row per line at every width from 4 to 120', () => {
@@ -1040,30 +1071,31 @@ describe('subagent lane rendering', () => {
     }
   })
 
-  it('keeps column-1 glyph alignment, the rail under the role and breathing room before the notes', () => {
+  it('hangs the header on the turn branch and keeps breathing room before the notes', () => {
     const mission = 'find every place the retry helper is called, including the tests and the docs'
     const runningEntry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: mission }) }
     // A mission that fits keeps two spaces before the status notes; a long one is cut with
-    // `…` and the notes survive whole behind the same gap.
+    // `…` and the notes survive whole behind the same gap, all behind the turn's ` ├─ `.
     const roomy = rowTexts(renderSubagentLane(runningEntry, logCtx(120, false, liveState({})), {})!)[0]!
-    expect(roomy).toBe(` ⠋ Explorer ${mission}  running`)
+    expect(roomy).toBe(` ├─ ⠋ Explorer ${mission}  running`)
     for (const width of [40, 60, 80]) {
       const rows = renderSubagentLane(runningEntry, logCtx(width, false, liveState({})), {})!
       const head = rowTexts(rows)[0]!
       expect(cellWidth(head)).toBeLessThanOrEqual(width)
-      expect(head, `width=${width}`).toMatch(/^ ⠋ Explorer .*… {2}running$/)
+      expect(head, `width=${width}`).toMatch(/^ ├─ ⠋ Explorer .*… {2}running$/)
       expectRowsFit(rows, width)
     }
 
-    // The finished lane uses the same column-1 glyph and gap before its duration.
+    // The finished lane uses the same branch connector, bold glyph and gap before its duration.
     const finished = subagentResult('sub-1', 'done\n', 'ok')
     const okRow = rowTexts(renderSubagentLane(finished, logCtx(100, false), {})!)[0]!
-    expect(okRow).toBe(' ✓ Explorer find the retry helper  4.2s')
-    expect(okRow.indexOf('✓')).toBe(1)
+    expect(okRow).toBe(' ├─ ✓ Explorer find the retry helper  4.2s')
+    expect(okRow.indexOf('✓')).toBe(4)
+    expect(okRow.indexOf('├')).toBe(1)
     const failed = subagentResult('sub-1', 'boom\n', 'error')
     const failRow = rowTexts(renderSubagentLane(failed, logCtx(100, false), {})!)[0]!
-    expect(failRow.startsWith(' ✗ Explorer')).toBe(true)
-    expect(failRow.indexOf('✗')).toBe(1)
+    expect(failRow.startsWith(' ├─ ✗ Explorer')).toBe(true)
+    expect(failRow.indexOf('✗')).toBe(4)
   })
 
   it('declines every call that is not a subagent', () => {
@@ -1082,17 +1114,19 @@ describe('subagent lane rendering', () => {
     const firstRows = rowTexts(first)
     const secondRows = rowTexts(second)
 
-    // Header: the spinner glyph and the elapsed counter move with the clock.
-    expect(firstRows[0]).toContain(` ${frameAt(21_000)} Explorer`)
-    expect(secondRows[0]).toContain(` ${frameAt(21_400)} Explorer`)
+    // Header: the branch connector stays on the spine, and the spinner glyph and elapsed
+    // counter move with the clock.
+    expect(firstRows[0]).toContain(` ├─ ${frameAt(21_000)} Explorer`)
+    expect(secondRows[0]).toContain(` ├─ ${frameAt(21_400)} Explorer`)
     expect(firstRows[0]).not.toBe(secondRows[0])
     expect(firstRows[0]).toMatch(/find the retry helper {2}running · r2 · .* {2}1\.0s$/)
     expect(secondRows[0]).toMatch(/find the retry helper {2}running · r2 · .* {2}1\.4s$/)
-    // The newest (in-flight) child call row turns its own spinner too; finished calls stay ✓.
+    // The newest (in-flight) child call row turns its own spinner too; finished calls stay ✓,
+    // and every row sits on the turn's one spine.
     const last = firstRows.length - 1
-    expect(firstRows[last]).toContain(`   │ ${frameAt(21_000)} Run grep -n retry src`)
-    expect(secondRows[last]).toContain(`   │ ${frameAt(21_400)} Run grep -n retry src`)
-    expect(secondRows[1]).toContain('   │ ✓ Read src/a.ts')
+    expect(firstRows[last]).toBe(` │    ${frameAt(21_000)} Run grep -n retry src`)
+    expect(secondRows[last]).toBe(` │    ${frameAt(21_400)} Run grep -n retry src`)
+    expect(secondRows[1]).toBe(' │    ✓ Read src/a.ts')
     // No vertical jitter: the same rows, animated in place.
     expect(second).toHaveLength(first.length)
 
@@ -1102,16 +1136,75 @@ describe('subagent lane rendering', () => {
     }
     const bare = rowTexts(renderSubagentLane(dispatched, logCtx(100, false, liveState({}), 32_500), {})!)
     expect(bare).toHaveLength(1)
-    expect(bare[0]).toMatch(/^ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Explorer find x {2}running {2}2\.5s$/)
+    expect(bare[0]).toMatch(/^ ├─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Explorer find x {2}running {2}2\.5s$/)
 
     // A clock-less render stays deterministic: first braille frame and no elapsed text.
-    expect(rowTexts(renderSubagentLane(entry, logCtx(100, false, state), {})!)[0]).toContain(' ⠋ Explorer')
+    expect(rowTexts(renderSubagentLane(entry, logCtx(100, false, state), {})!)[0]).toContain(' ├─ ⠋ Explorer')
     expect(rowTexts(renderSubagentLane(entry, logCtx(100, false, state), {})!)[0]).not.toContain('1.0s')
     // Clamped to the terminal width at every narrow and wide size while the clock is set.
     for (let width = 4; width <= 120; width += 1) {
       expectRowsFit(renderSubagentLane(entry, logCtx(width, false, state, 21_000), {})!, width, `running w=${width}`)
       expectRowsFit(renderSubagentLane(entry, logCtx(width, true, state, 21_400), {})!, width, `expanded w=${width}`)
       expectRowsFit(renderSubagentLane(dispatched, logCtx(width, false, liveState({}), 32_500), {})!, width, `bare w=${width}`)
+    }
+  })
+
+  it('pins an older failed child call in the compact tail and counts only hidden rows as elided', () => {
+    const entry: ToolEntry = { call: subagentCall('sub-1', { agent: 'explorer', task: 'find x' }) }
+    const step = (index: number, failed = false): DstSubagentStep => ({
+      tool: 'read', args: `src/f${index}.ts`, text: `read src/f${index}.ts`, ...(failed ? { failed: true } : {}),
+    })
+    // Seven calls: the first failed, the six after it succeeded. The newest five show plus
+    // the pinned failure — only the one call truly hidden counts as elided.
+    const steps = [step(0, true), ...Array.from({ length: 6 }, (_value, index) => step(index + 1))]
+    const compact = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps }) })), {})!
+    const rows = rowTexts(compact)
+    expect(rows[1]).toBe(' │    … 1 earlier tool call')
+    expect(rows[2]).toBe(' │    ✗ Read src/f0.ts')
+    // The four finished calls after the pinned failure keep their green tick; the newest one
+    // is the call the child is on now, so it carries the spinner frame.
+    expect(rows.slice(3, 7)).toEqual(Array.from({ length: 4 }, (_value, index) => ` │    ✓ Read src/f${index + 2}.ts`))
+    expect(rows[7]).toMatch(/^ │    [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Read src\/f6\.ts$/)
+    expectRowsFit(compact, 100, 'pinned failure lane')
+
+    // The control: with no failure the newest five show and two are elided.
+    const passingSteps = Array.from({ length: 7 }, (_value, index) => step(index))
+    const passing = renderSubagentLane(entry, logCtx(100, false, liveState({ kid: runningChild({ steps: passingSteps }) })), {})!
+    expect(rowTexts(passing)[1]).toBe(' │    … 2 earlier tool calls')
+    expect(rowTexts(passing).join('\n')).not.toContain('✗')
+
+    // Expanded, every call is listed once (the pinned failure included) with no elision row.
+    const opened = renderSubagentLane(entry, logCtx(100, true, liveState({ kid: runningChild({ steps }) })), {})!
+    expect(opened).toHaveLength(1 + 7)
+    expect(rowTexts(opened).join('\n')).not.toContain('earlier tool call')
+  })
+
+  it('draws every finished lane row — header, expanded body and folded error preview — on the one spine', () => {
+    const failed = subagentResult('sub-1', 'line one\nline two\nboom: the child crashed\n', 'error')
+    const openRows = rowTexts(renderSubagentLane(failed, logCtx(100, true), {})!)
+    expect(openRows[0]!.startsWith(' ├─ ✗ Explorer')).toBe(true)
+    expect(openRows[0]!.indexOf('├')).toBe(1)
+    for (const row of openRows.slice(1)) {
+      expect(row.startsWith(' │    '), row).toBe(true)
+      expect(row.indexOf('│')).toBe(1)
+      expect(row.slice(2).includes('│')).toBe(false)
+    }
+    // The folded failure preview sits on the same spine.
+    const foldedRows = rowTexts(renderSubagentLane(failed, logCtx(100, false), {})!)
+    expect(foldedRows[0]!.startsWith(' ├─ ✗ Explorer')).toBe(true)
+    for (const row of foldedRows.slice(1)) {
+      expect(row.startsWith(' │    '), row).toBe(true)
+      expect(row.indexOf('│')).toBe(1)
+      expect(row.slice(2).includes('│')).toBe(false)
+    }
+    // A successful finished lane hangs its markdown body off the same spine.
+    const ok = subagentResult('sub-1', '## Findings\n\nbody text\n', 'ok')
+    const okRows = rowTexts(renderSubagentLane(ok, logCtx(100, true), {})!)
+    expect(okRows[0]!.startsWith(' ├─ ✓ Explorer')).toBe(true)
+    for (const row of okRows.slice(1)) {
+      expect(row.startsWith(' │    '), row).toBe(true)
+      expect(row.indexOf('│')).toBe(1)
+      expect(row.slice(2).includes('│')).toBe(false)
     }
   })
 })

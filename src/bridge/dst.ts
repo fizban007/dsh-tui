@@ -31,11 +31,13 @@ export interface SubagentProgressEvent {
   runId: string
   /** The subagent provider/agent name, when the runner reported one. */
   provider?: string
-  phase: 'start' | 'step' | 'tool' | 'end'
-  /** `phase: 'tool'` — the tool the child called. */
+  phase: 'start' | 'step' | 'tool' | 'tool-end' | 'end'
+  /** `phase: 'tool'` — the tool the child called (`tool-end`: the tool that finished). */
   tool?: string
   /** `phase: 'tool'` — its arguments on one compact line. */
   summary?: string
+  /** `phase: 'tool-end'` — the call reported a failure (relayed so a lane can pin it). */
+  failed?: boolean
   /** `phase: 'end'` — why the run stopped. */
   stopReason?: string
   /** `phase: 'end'` — how long the child ran. */
@@ -218,6 +220,23 @@ export function subscribeSubagentProgress(
         tool,
         summary,
       })
+    } else if (type === 'tool/result') {
+      // A child's failed tool call: relayed as `tool-end` so the lane draws its red cross
+      // and pins it in the compact tail. A successful result says nothing new.
+      const data = event?.data ?? {}
+      const message = (data.message ?? {}) as Record<string, any>
+      const failed = data.error !== undefined || message.isError === true
+      if (failed) {
+        emit({
+          sessionId: run.parentSessionId,
+          childId,
+          runId: run.runId,
+          ...(run.provider === undefined ? {} : { provider: run.provider }),
+          phase: 'tool-end',
+          ...(typeof data.name === 'string' && data.name.length > 0 ? { tool: data.name } : {}),
+          failed: true,
+        })
+      }
     } else if (type === 'step/start') {
       emit({
         sessionId: run.parentSessionId,

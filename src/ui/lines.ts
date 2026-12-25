@@ -8,6 +8,7 @@ import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
 import type { LogContext, ProfileExtension, ToolEntry } from '../profiles/types.js'
 import { markdownLines, streamingMarkdownLines } from './markdown.js'
 import { pairDiffBlock, renderDiffTextSpans, renderUnifiedDiff, type DiffSegment } from './diff.js'
+import { FOOTER_SPINNER } from './chrome.js'
 
 import {
   cellWidth, clampRow, decorOf, duration, fitText, graphemeSegments, graphemeWidth, gutter, kfmt, mergeSpans, padText,
@@ -943,28 +944,38 @@ function renderLogItems(
         if (ctx.thinking !== 'off' && item.text.trim().length > 0) {
           const open = folds.reasoning?.get(item.id) ?? ctx.thinking === 'full'
           const target: ClickTarget = { kind: 'reasoning', id: item.id, expanded: open }
-          // The block folds to one muted header naming how much was thought and how to open
-          // it, and expands to the whole text on a subtle rail. The leading triangle is
-          // upright (never italic) and is the same width folded or open, so `decor` (the
-          // cells a copy skips) is fixed.
+          // The block hangs off the turn's own spine so the `│` at column 1 never breaks:
+          // the header opens with the FreeHand branch connector (` ├─ `) exactly like a tool
+          // group's summary row, and the thought lines sit on the body gutter (` │    `)
+          // under the same spine. The leading triangle is upright (never italic) and is the
+          // same width folded or open, so the header's decoration is fixed.
           const lines = item.text.split('\n').filter(line => line.trim().length > 0)
           const count = lines.length
-          const spans: Span[] = [
-            { text: open ? ' ▾ ' : ' ▸ ', dim: true },
+          const body: Span[] = [
+            { text: open ? '▾ ' : '▸ ', dim: true },
             { text: `Thought (${count} ${count === 1 ? 'line' : 'lines'})`, dim: true },
+            { text: open ? ' · Ctrl-T to collapse' : ' · Ctrl-T to expand', dim: true },
           ]
-          if (!open) spans.push({ text: ' · Ctrl-T to expand', dim: true })
           // Clamped like every other row: at a narrow width the header would otherwise run
-          // past the viewport (widths 20..35 emitted 39-cell rows). `clampRow` collapses the
-          // row to one plain span when it has to shorten, so the muted style is re-applied.
+          // past the viewport. `clampRow` collapses the row to one plain span when it has to
+          // shorten, so the muted style is re-applied to whatever span comes back.
+          const headerSpans = clampRow([{ text: BRANCH, color: 'rule', dim: true }, ...body], w)
+            .map(span => ({ ...span, dim: true }))
           out.push({
-            spans: clampRow(spans, w).map(span => ({ ...span, dim: true })),
+            spans: headerSpans,
             click: target,
-            decor: 3,
+            decor: Math.min(cellWidth(BRANCH), w),
           })
           if (open) {
             for (const line of lines) {
-              out.push(...gutter([{ text: ' │ ', color: 'rule' }], [{ text: line, dim: true, italic: true }], w).map(rendered => ({ ...rendered, click: target })))
+              for (const rendered of gutter([{ text: INDENT, color: 'rule' }], [{ text: line, dim: true, italic: true }], w)) {
+                out.push({
+                  ...rendered,
+                  spans: clampRow(rendered.spans, w),
+                  decor: Math.min(rendered.decor ?? cellWidth(INDENT), w),
+                  click: target,
+                })
+              }
             }
           }
         }
@@ -1316,6 +1327,21 @@ function activeTurnCollapsed(state: SessionState, folds: FoldOverrides): boolean
   return false
 }
 
+/** Wrapped thinking lines the collapsed streaming preview keeps (the newest four). */
+const STREAMING_THINKING_LINES = 4
+
+/**
+ * The braille spinner frame for one wall-clock reading, at the footer's 100 ms cadence.
+ * A call with no clock (`now === undefined`) gets the first frame, so clock-less renders
+ * stay deterministic.
+ */
+function spinnerFrameFor(now: number | undefined): string {
+  const frames = FOOTER_SPINNER
+  if (now === undefined || !Number.isFinite(now) || frames.length === 0) return frames[0] ?? '⠋'
+  const index = ((Math.floor(now / 100) % frames.length) + frames.length) % frames.length
+  return frames[index] ?? frames[0] ?? '⠋'
+}
+
 /**
  * The provisional tail: the reply text streamed so far (`live.text`, or the trunk draft
  * before the official chunks arrive) as ` ├─ ` / ` │  ` rows. It is NOT part of the
@@ -1324,14 +1350,46 @@ function activeTurnCollapsed(state: SessionState, folds: FoldOverrides): boolean
  * to stay in the live region so they can grow, be replaced by retries, or vanish when
  * the real assistant message lands. Hidden while the active turn is folded.
  */
-export function streamingLines(state: SessionState, width: number, folds: FoldOverrides = {}): RenderedLine[] {
+export function streamingLines(state: SessionState, width: number, folds: FoldOverrides = {}, now?: number): RenderedLine[] {
   // Same rule as the committed transcript (review S12): wrap to the cells the terminal has.
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
+  if (activeTurnCollapsed(state, folds)) return []
+  const out: RenderedLine[] = []
+  // Streaming main-thread thinking: while the model reasons before writing, the live tail
+  // shows `⠋ Thinking…` on the turn's branch and the newest thought lines on the body
+  // gutter, so the wait is visible before any reply text arrives. Collapsed (`titles`, the
+  // default) previews the newest four wrapped lines; `full` shows every line; `off` hides
+  // the block. The spinner frame turns with the caller's clock (`now`), the same 100 ms
+  // cadence the footer uses.
+  const reasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
+  if (state.thinking !== 'off' && reasoning.trim().length > 0) {
+    out.push({
+      spans: clampRow([
+        { text: BRANCH, color: 'rule' },
+        { text: `${spinnerFrameFor(now)} Thinking…`, color: 'accent', italic: true },
+      ], w),
+      decor: Math.min(cellWidth(BRANCH), w),
+    })
+    const wrapped: Span[][] = []
+    for (const line of reasoning.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      for (const row of wrapParagraphs([{ text: trimmed, dim: true, italic: true }], Math.max(4, w - cellWidth(INDENT)))) {
+        wrapped.push(row.spans)
+      }
+    }
+    const shown = state.thinking === 'full' ? wrapped : wrapped.slice(-STREAMING_THINKING_LINES)
+    for (const spans of shown) {
+      out.push({
+        spans: clampRow(mergeSpans([{ text: INDENT, color: 'rule' }, ...spans]), w),
+        decor: Math.min(cellWidth(INDENT), w),
+      })
+    }
+  }
   const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
-  if (liveText.length === 0 || activeTurnCollapsed(state, folds)) return []
+  if (liveText.length === 0) return out
   const mark = [{ text: BRANCH, color: 'rule' }]
   const rest = [{ text: ' │  ', color: 'rule' }]
-  const out: RenderedLine[] = []
   // The provisional tail is markdown, like the reply it will become — so a heading, bold run
   // or unclosed code fence already looks the way it will when it commits. `streamingMarkdownLines`
   // renders the settled prefix from the lexer cache and only re-parses the growing tail.

@@ -15,20 +15,25 @@ import {
   cellWidth, clampRow, fitText, mergeSpans, plain, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
-import { INDENT } from '../../ui/theme.js'
+import { BRANCH, INDENT } from '../../ui/theme.js'
 import type { SessionState } from '../../core/session.js'
 import type { ActivityStatus, LogContext, ToolCallItem, ToolEntry } from '../types.js'
 import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
 
 /**
- * The single thin muted rail every row beneath a subagent header hangs off (v0.5.4):
- * the header starts with one leading space, so the status glyph sits on column 1 — the
- * column the main thread's `▸ Thought` marker and the outer turn rail sit on — and the
- * role starts at column 3. The rail's rule hangs right under the role's first letter —
- * no box elbows, no nested rails. The same rail the Flare worker lanes use, duplicated
- * here so the two profiles never import from each other.
+ * The turn's own branch connector a subagent lane header opens with: ` ├─ ` (the same
+ * `BRANCH` every main-thread tool group uses), so the FreeHand vertical `│` spine at
+ * column 1 runs unbroken through the lane — above the header, through it, and below it
+ * (v0.5.4). Duplicated from the Flare lanes so the two profiles never import from each
+ * other.
  */
-const DST_RAIL = '   │ '
+const DST_BRANCH = BRANCH
+/**
+ * The single thin muted rail every row beneath a subagent header hangs off: the theme's
+ * own body gutter ` │    `, whose `│` sits on the SAME column-1 spine as the header's
+ * `├─` and the turn rail — no second, shifted vertical bar anywhere in the lane.
+ */
+const DST_RAIL = INDENT
 /** Child tool calls a running lane shows by default: the newest five. */
 const RUNNING_TAIL_CALLS = 5
 /**
@@ -292,16 +297,40 @@ function dstToolVerb(tool: string): string {
   return words.length > 0 ? words : 'Call'
 }
 
+/** Whether a child tool call reported a failure (`tool-end` relayed it as failed). */
+function dstStepFailed(step: DstSubagentStep): boolean {
+  return step.failed === true
+}
+
 /**
- * The subagent header row — status glyph, bold Title-Case role, the mission text, then the
- * lane's own status notes (running round/activity, or the finished status and duration).
+ * The compact tail of a running child's tool calls, with failed calls pinned (v0.5.4,
+ * from stock `flare-code`): the newest `tailCount` calls plus every older call that
+ * failed, kept in their original order, so a failure never vanishes behind the elision
+ * row once enough successful calls arrive after it. `elided` counts only the calls truly
+ * hidden — a kept failed row is not counted as elided.
+ */
+function pinnedStepTail(steps: readonly DstSubagentStep[], tailCount: number): { shown: DstSubagentStep[]; elided: number } {
+  if (steps.length <= tailCount) return { shown: [...steps], elided: 0 }
+  const tailStart = steps.length - tailCount
+  const shown: DstSubagentStep[] = []
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index]!
+    if (index >= tailStart || dstStepFailed(step)) shown.push(step)
+  }
+  return { shown, elided: steps.length - shown.length }
+}
+
+/**
+ * The subagent header row — the turn's branch connector, bold status glyph, bold Title-Case
+ * role, the mission text, then the lane's own status notes (running round/activity, or the
+ * finished status and duration).
  *
- * The status glyph starts on column 1 (` ${glyph} `), lined up with the main thread's
- * `▸ Thought` marker and the outer turn rail, and the role starts at column 3 where the
- * rail beneath it hangs. The notes and the {@link HEADER_METADATA_GAP}-cell gap before
- * them are reserved BEFORE the mission is cut with `…`, so a shortened mission keeps
- * visible breathing room before its notes and the notes survive a narrow terminal — the
- * row never exceeds `width`.
+ * It opens with the FreeHand ` ├─ ` branch and the bold status glyph beside it, so the
+ * turn's `│` spine at column 1 runs unbroken through the lane (` ├─ ⠋ Explorer …`) exactly
+ * like a main-thread tool group and the Flare worker lanes. The notes and the
+ * {@link HEADER_METADATA_GAP}-cell gap before them are reserved BEFORE the mission is cut
+ * with `…`, so a shortened mission keeps visible breathing room before its notes and the
+ * notes survive a narrow terminal — the row never exceeds `width`.
  */
 function dstHeaderSpans(
   glyph: string,
@@ -312,8 +341,10 @@ function dstHeaderSpans(
   missionColor: string | undefined,
   width: number,
 ): Span[] {
-  const glyphText = ` ${glyph} `
-  const prefixWidth = cellWidth(glyphText) + cellWidth(role)
+  // ` ├─ ` puts the branch arm on the turn spine (and already ends in a space), then the
+  // bold glyph and the bold role.
+  const glyphText = `${glyph} `
+  const prefixWidth = cellWidth(DST_BRANCH) + cellWidth(glyphText) + cellWidth(role)
   // A mission is always separated from the notes by the full gap; a header with no mission
   // needs only one cell before its notes.
   const gap = notes.length === 0 ? 0 : mission.length === 0 ? 1 : HEADER_METADATA_GAP
@@ -322,7 +353,8 @@ function dstHeaderSpans(
   const room = width - prefixWidth - notesWidth - missionLead
   const shown = mission.length === 0 || room < 2 ? '' : fitText(mission, room)
   return clampRow([
-    { text: glyphText, color: glyphColor },
+    { text: DST_BRANCH, color: 'rule' },
+    { text: glyphText, color: glyphColor, bold: true },
     { text: role, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, ...(missionColor === undefined ? {} : { color: missionColor }) }]),
     ...(notes.length === 0 ? [] : [{ text: ' '.repeat(gap) }, ...notes]),
@@ -331,9 +363,11 @@ function dstHeaderSpans(
 
 /**
  * One child tool call inside the subagent rail:
- * `   │ ✓ Read src/a.ts` / `   │ ⠋ Run grep -n retry src` — status glyph, bold Title-Case
- * verb and the accent argument summary. A narration step (no tool) stays a quiet `↳ text`
- * row on the same rail. Clamped to the terminal width, so it is always one screen row.
+ * ` │    ✓ Read src/a.ts` / ` │    ⠋ Run grep -n retry src` — bold status glyph, bold
+ * Title-Case verb and the accent argument summary. The rail's `│` sits on the turn's own
+ * column-1 spine, so the lane never draws a second, shifted bar. A narration step (no tool)
+ * stays a quiet `↳ text` row on the same rail. Clamped to the terminal width, so it is
+ * always one screen row.
  */
 function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string, width: number): Span[] {
   const railWidth = cellWidth(DST_RAIL)
@@ -350,13 +384,13 @@ function childStepSpans(step: DstSubagentStep, glyph: string, glyphColor: string
   const shown = args.length === 0 || argsRoom < 2 ? '' : fitText(args, argsRoom)
   return clampRow([
     { text: DST_RAIL, color: 'rule' },
-    { text: glyphText, color: glyphColor },
+    { text: glyphText, color: glyphColor, bold: true },
     { text: verb, bold: true },
     ...(shown.length === 0 ? [] : [{ text: ` ${shown}`, color: 'accent' }]),
   ], width)
 }
 
-/** `   │ … N earlier tool call(s)` — the child calls the compact tail leaves out. */
+/** ` │    … N earlier tool call(s)` — the child calls the compact tail leaves out. */
 function laneElisionSpans(count: number, width: number): Span[] {
   return clampRow([
     { text: DST_RAIL, color: 'rule' },
@@ -365,12 +399,13 @@ function laneElisionSpans(count: number, width: number): Span[] {
 }
 
 /**
- * One `subagent` lane: a status glyph, the bold Title-Case agent role and its mission with
- * the lane's own status meta (round and newest activity while running, the status and
- * duration once finished), then the child's tool calls on a single thin rail — the newest
- * five by default with a `… N earlier tool call(s)` elision, every call once expanded —
- * and the markdown-rendered result when expanded (or a two-line error preview when a
- * folded lane failed).
+ * One `subagent` lane: the turn's branch connector, a bold status glyph, the bold
+ * Title-Case agent role and its mission with the lane's own status meta (round and newest
+ * activity while running, the status and duration once finished), then the child's tool
+ * calls on one thin rail on the turn spine — the newest five by default with a
+ * `… N earlier tool call(s)` elision (older failed calls stay pinned), every call once
+ * expanded — and the markdown-rendered result when expanded (or a two-line error preview
+ * when a folded lane failed).
  */
 export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] | undefined {
   const call = entry.call
@@ -384,6 +419,7 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
   const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
   const railWidth = cellWidth(DST_RAIL)
+  const branchWidth = cellWidth(DST_BRANCH)
   const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
   const active = running ? liveChildFor(call, dstState({ profileState: ctx.profileState })) : undefined
   const newest = active?.steps[active.steps.length - 1]
@@ -403,26 +439,33 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     const runStart = active?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
     const elapsed = elapsedMillis(ctx.now, runStart)
     if (elapsed !== undefined) meta.push({ text: `  ${formatCallDuration(elapsed)}`, dim: true })
-    push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width))
+    push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width), branchWidth)
     // Clicking a running lane folds the child rows away entirely (override === false);
     // otherwise the newest five calls roll by default and ctrl+o or a click shows them all.
     if (override === false) return out
     const steps = active?.steps ?? []
-    const shown = open ? steps : steps.slice(-RUNNING_TAIL_CALLS)
-    const earlier = steps.length - shown.length
-    if (earlier > 0) push(laneElisionSpans(earlier, width), railWidth)
-    for (let index = 0; index < shown.length; index += 1) {
-      const step = shown[index]!
+    // Older failed calls stay pinned in the compact tail (v0.5.4); only the calls actually
+    // hidden are counted as elided.
+    const windowed = open
+      ? { shown: steps, elided: 0 }
+      : pinnedStepTail(steps, RUNNING_TAIL_CALLS)
+    if (windowed.elided > 0) push(laneElisionSpans(windowed.elided, width), railWidth)
+    for (let index = 0; index < windowed.shown.length; index += 1) {
+      const step = windowed.shown[index]!
       // The child's newest step is the one it is on now (spinner); every earlier one has
-      // already been left behind (green tick). A narration step has no tool glyph at all.
-      const inFlight = index === shown.length - 1 && steps[steps.length - 1] === step
-      push(childStepSpans(step, inFlight ? frame : CALL_OK, inFlight ? 'accent' : 'ok', width), railWidth)
+      // already been left behind (green tick, or red cross when it reported a failure). A
+      // narration step has no tool glyph at all.
+      const inFlight = index === windowed.shown.length - 1 && steps[steps.length - 1] === step
+      const stepFailed = dstStepFailed(step)
+      const glyph = stepFailed ? CALL_FAIL : inFlight ? frame : CALL_OK
+      const glyphColor = stepFailed ? 'err' : inFlight ? 'accent' : 'ok'
+      push(childStepSpans(step, glyph, glyphColor, width), railWidth)
     }
     return out
   }
   const failed = result.status === 'error'
   const meta: Span[] = [{ text: statusText(result), ...(failed ? { color: 'err' } : { dim: true }) }]
-  push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width))
+  push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width), branchWidth)
   if (open) {
     const body = result.output.replace(/\n+$/, '')
     if (body.trim().length > 0) {
