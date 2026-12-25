@@ -3552,6 +3552,17 @@ function restoreObstructions(
  * a nested repository the recovery listing reports as a gitlink all refuse before
  * `checkout-index` runs unless the recovery point holds what would be replaced.
  *
+ * Restored content carries the repository's own line endings, not the raw blob bytes
+ * (v0.5.3 S03): the capture wrote its tree with `git add -A` + `git write-tree`, so blobs
+ * hold the canonical (clean-converted) form, and `checkout-index` writes them back through
+ * the same conversion `git checkout` applies — `core.autocrlf`, `core.eol`, and
+ * `.gitattributes` `text`/`eol`. Line endings are deliberately preserved: only executable
+ * drivers (`filter.*`, `diff.*`) are neutralised, because a worktree file in any other form
+ * would no longer match what git considers the tree's content. The changed-path comparison
+ * (`git diff <tree>`, run against the temporary index) applies that conversion too, so a
+ * file already in the configured worktree form — a CRLF file matching an LF blob under
+ * `core.autocrlf=true` — is neither reported changed nor rewritten.
+ *
  * A checkpoint also belongs to one work tree: `options.expectedRepoRoot` names the
  * work tree it was captured in, and a restore that would run in a different worktree of
  * the same repository refuses before touching anything (worktrees share the object

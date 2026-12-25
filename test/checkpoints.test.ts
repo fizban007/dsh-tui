@@ -2721,6 +2721,53 @@ describe('restore writes only files that changed and prunes what it removes (v0.
     expect(mode & 0o077).toBe(0)
   })
 
+  it('restores a file in the repository line-ending configuration and leaves a matching one alone (S03)', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'core.autocrlf', 'true')
+    writeFileSync(join(repo, 'words.txt'), 'alpha\r\nbeta\r\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    // The checkpoint stores the canonical (LF) form in its tree object: the capture's
+    // `git add -A` cleans the worktree bytes, exactly like a commit would.
+    const blob = execFileSync('git', ['-C', repo, 'cat-file', 'blob', `${turn1.tree as string}:words.txt`], { encoding: 'utf8' })
+    expect(blob).toBe('alpha\nbeta\n')
+
+    // A file already in the configured worktree form matches the tree, so nothing is
+    // checked out and its bytes are not rewritten.
+    const same = await snapshotWorkingTree(repo)
+    expect(same.ok).toBe(true)
+    const unchanged = await restoreGitTree(repo, turn1.tree as string, { currentTree: same.tree as string })
+    expect(unchanged.ok).toBe(true)
+    expect(unchanged.restored).toBe(0)
+
+    // A later turn edits it; the rewind writes the blob back through the same conversion
+    // `git checkout` applies, so the file returns as CRLF rather than as the raw LF blob.
+    writeFileSync(join(repo, 'words.txt'), 'alpha\r\ngamma\r\n', 'utf8')
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(restored.restored).toBe(1)
+    expect(readFileSync(join(repo, 'words.txt'), 'utf8')).toBe('alpha\r\nbeta\r\n')
+  })
+
+  it('applies a `.gitattributes` eol rule on restore too (S03)', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'core.autocrlf', 'false')
+    writeFileSync(join(repo, '.gitattributes'), '*.txt text eol=crlf\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'one\r\ntwo\r\n', 'utf8')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    writeFileSync(join(repo, 'a.txt'), 'one\r\nthree\r\n', 'utf8')
+    const current = await snapshotWorkingTree(repo)
+    expect(current.ok).toBe(true)
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: current.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(restored.restored).toBe(1)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\r\ntwo\r\n')
+  })
+
   it('removes `..abc`, a dangling symlink, and prunes the directories it empties (S04)', async () => {
     const repo = gitRepo()
     writeFileSync(join(repo, 'a.txt'), 'after turn 1\n', 'utf8')
