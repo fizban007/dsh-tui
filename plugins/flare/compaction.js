@@ -11,6 +11,7 @@ import {
   buildCompactionPrompt,
   buildCompactionSchema,
   formatCompactionHandoff,
+  parseCompactionPayload,
   strictToolsEnabled,
 } from './src/catalog.js';
 import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
@@ -37,6 +38,140 @@ function lastAssistantContinuation(session, currentBaseURL) {
     }
     return undefined;
   }
+  return undefined;
+}
+
+/** DSH message roles → the Flare wire role names (the adapter's own mapping). */
+const WIRE_ROLE = { user: 'ROLE_USER', assistant: 'ROLE_ASSISTANT', tool: 'ROLE_TOOL', system: 'ROLE_SYSTEM' };
+
+/**
+ * The messages the selected compaction span carries AFTER the assistant message its trunk
+ * continuation ends on — a tool result that followed the assistant's `scout` call, a later
+ * user message, and so on.
+ *
+ * The Flare continuation resumes after the assistant message that ended the trunk turn, so
+ * those trailing messages are not part of the parent prefix: they have to ride in
+ * `delta_messages` or the server summarizes a span whose tail it never saw while the
+ * checkpoint replaces all of it (review F12).
+ *
+ * `undefined` means the span cannot be aligned with the continuation at all (the anchor is
+ * not in `input.messages`, or a later assistant turn stands between them) — the caller then
+ * summarizes the selected messages through the basic path. An absent/empty
+ * `input.messages` (older callers) contributes no suffix.
+ *
+ * @param {any} input
+ * @param {string} parentContinuationId
+ * @returns {Array<Record<string, any>> | undefined}
+ */
+function spanSuffixAfterContinuation(input, parentContinuationId) {
+  const messages = Array.isArray(input?.messages) ? input.messages : undefined;
+  if (messages === undefined) return [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== 'assistant') continue;
+    const continuationId = message.source?.replayState?.response?.continuationId;
+    if (continuationId !== parentContinuationId) return undefined;
+    return messages.slice(index + 1);
+  }
+  return undefined;
+}
+
+/**
+ * DSH messages as Flare wire messages, for the suffix a compaction delta appends after the
+ * parent prefix: `tool` results (with the tool name recovered from a preceding `tool-call`
+ * block), text, reasoning and tool-call blocks. Attachments are named in place — the
+ * compaction request carries no image attachments.
+ *
+ * @param {ReadonlyArray<Record<string, any>>} messages the suffix to map
+ * @param {ReadonlyArray<Record<string, any>>} span the whole selected span: the tool-call
+ *   block naming a tool result's tool lives BEFORE the assistant continuation, so the name
+ *   lookup needs the span, not just the suffix
+ * @returns {Array<Record<string, any>>}
+ */
+function wireSpanMessages(messages, span = messages) {
+  const toolNames = new Map();
+  for (const message of span) {
+    for (const block of Array.isArray(message?.content) ? message.content : []) {
+      if (block?.type === 'tool-call' && typeof block.id === 'string') toolNames.set(block.id, String(block.name ?? ''));
+    }
+  }
+  const mapped = [];
+  for (const message of messages) {
+    const blocks = Array.isArray(message?.content) ? message.content : [];
+    if (message?.role === 'tool') {
+      const callId = typeof message.toolCallId === 'string'
+        ? message.toolCallId
+        : (typeof message.source?.callId === 'string' ? message.source.callId : '');
+      const texts = [];
+      for (const block of blocks) {
+        if (block?.type === 'text') texts.push(String(block.text ?? ''));
+        else if (block?.type === 'image') texts.push('[image]');
+        else if (block?.type === 'file') texts.push(`[file: ${block.attachment?.name ?? 'attachment'}]`);
+      }
+      mapped.push({
+        role: 'ROLE_TOOL',
+        parts: [{
+          tool_result: {
+            id: callId,
+            name: toolNames.get(callId) ?? '',
+            content: texts.join('\n'),
+            is_error: message.isError === true,
+            image_urls: [],
+          },
+        }],
+      });
+      continue;
+    }
+    const parts = [];
+    for (const block of blocks) {
+      if (block?.type === 'text') parts.push({ text: String(block.text ?? '') });
+      else if (block?.type === 'reasoning') parts.push({ reasoning: String(block.text ?? '') });
+      else if (block?.type === 'tool-call') {
+        parts.push({
+          tool_call: {
+            id: String(block.id ?? ''),
+            name: String(block.name ?? ''),
+            arguments_json: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}),
+          },
+        });
+      } else if (block?.type === 'image') parts.push({ text: '[image]' });
+      else if (block?.type === 'file') parts.push({ text: `[file: ${block.attachment?.name ?? 'attachment'}]` });
+    }
+    if (parts.length === 0) parts.push({ text: '' });
+    mapped.push({ role: WIRE_ROLE[message?.role] ?? 'ROLE_USER', parts });
+  }
+  return mapped;
+}
+
+/**
+ * The compaction turn's finish reasons that mean the model answered in full. An absent
+ * reason is accepted (older servers omit it); anything else — `length`, `max_tokens`,
+ * `content_filter`, an error — means the text is a fragment.
+ */
+const COMPACTION_FINISHED_REASONS = new Set(['', 'stop', 'end_turn', 'completed']);
+
+/**
+ * Why a Flare compaction response is not a usable summary, or `undefined` when it is.
+ *
+ * Three ways a "successful" stream is still no summary (review F13):
+ * - a finish reason that names a truncated or failed turn (`length`, `max_tokens`, …);
+ * - no output text at all;
+ * - text that is not the required handoff JSON (`goal`, `completed_edits`, `open_issues`,
+ *   `touched_files`) — a prose fragment or an empty answer must not replace the active
+ *   history with a bare `Compacted session context:` line.
+ *
+ * @param {any} completed the stream's `completed` event
+ * @param {unknown} raw the accumulated output text
+ * @returns {string | undefined}
+ */
+export function compactionRejectionReason(completed, raw) {
+  const finish = typeof completed?.finish_reason === 'string' ? completed.finish_reason.trim().toLowerCase() : '';
+  if (!COMPACTION_FINISHED_REASONS.has(finish)) {
+    return `finish_reason ${JSON.stringify(finish)} is not a completed turn`;
+  }
+  const text = String(raw ?? '').trim();
+  if (text.length === 0) return 'the compaction answer was empty';
+  if (parseCompactionPayload(text) === undefined) return 'the compaction answer does not match the required handoff schema';
   return undefined;
 }
 
@@ -148,14 +283,29 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
     const schemaJson = buildCompactionSchema(touched);
     const prompt = buildCompactionPrompt(schemaJson);
     const model = agent.model?.current?.();
+    // The continuation's parent prefix ends on the assistant message that ended the trunk
+    // turn. Anything the selected span carries AFTER that message (a tool result for the
+    // assistant's `scout`/`modify` call, a later user turn) is not in the parent prefix, so
+    // it rides in the delta ahead of the summary prompt — otherwise the checkpoint replaces
+    // messages the server was never shown (review F12). A span that cannot be aligned with
+    // the continuation at all is summarized through the basic path instead.
+    const spanSuffix = spanSuffixAfterContinuation(input, parentContinuationId);
+    if (spanSuffix === undefined) return super.summarize(input, agent, signal);
     const start = {
       parent_continuation_id: parentContinuationId,
-      delta_messages: [{ role: 'ROLE_USER', parts: [{ text: prompt }] }],
+      delta_messages: [
+        ...wireSpanMessages(spanSuffix, Array.isArray(input?.messages) ? input.messages : spanSuffix),
+        { role: 'ROLE_USER', parts: [{ text: prompt }] },
+      ],
       tools: [],
       parallel_tool_calls: false,
       require_exact_prefix: false,
       ephemeral_prefix_cache: true,
     };
+    // The generation budget the profile configured for compaction (review F17): without it
+    // the server applies its own default instead of `maxTokens` (8,192 from the profile patch).
+    const maxTokens = Number(this.config?.maxTokens);
+    if (Number.isFinite(maxTokens) && maxTokens > 0) start.max_output_tokens = Math.trunc(maxTokens);
     if (model?.reasoningEffort !== undefined) start.reasoning_effort = String(model.reasoningEffort);
     if (strictToolsEnabled(capabilities)) {
       start.tool_choice = allowedToolChoice([], false);
@@ -201,6 +351,18 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       releaseContinuation();
     }
     if (completed === undefined && compactionContinuationId === undefined) {
+      return super.summarize(input, agent, signal);
+    }
+    // A stream that "completed" is still no summary when the turn was cut short, produced no
+    // text, or answered outside the handoff schema: replacing the active history with a bare
+    // `Compacted session context:` line hides the selected span from every later request
+    // (review F13). Summarize through the basic path instead — and when that fails too, the
+    // error propagates so the caller keeps the history it has.
+    const rejection = compactionRejectionReason(completed, text);
+    if (rejection !== undefined) {
+      try {
+        this.ctx?.logger?.info?.(`compaction: Flare summary rejected (${rejection}) — falling back to basic compaction`);
+      } catch { /* logging never decides a compaction */ }
       return super.summarize(input, agent, signal);
     }
     const handoff = formatCompactionHandoff(text, touched);

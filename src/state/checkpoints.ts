@@ -813,9 +813,14 @@ function gitConfigListingEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * back with U+FFFD replacement characters, naming a different config key), so it cannot be
  * neutralised faithfully either — and a repository that hides a driver behind invalid
  * bytes must not be run at all. The bytes are validated with a round-trip comparison.
+ *
+ * A key defined in more than one config file — a CI image's `/etc/gitconfig` and the
+ * user's `~/.gitconfig`, say — is listed once per file. It is emitted once here, so the
+ * driver list and the `GIT_CONFIG_COUNT` neutraliser entries carry no duplicates.
  */
 function decodeConfigListingKeys(raw: Buffer): string | undefined {
   let decoded = ''
+  const seen = new Set<string>()
   let start = 0
   for (let index = 0; index <= raw.length; index += 1) {
     if (index < raw.length && raw[index] !== 0) continue
@@ -823,7 +828,10 @@ function decodeConfigListingKeys(raw: Buffer): string | undefined {
     if (key.length > 0) {
       const text = key.toString('utf8')
       if (Buffer.compare(Buffer.from(text, 'utf8'), key) !== 0) return undefined
-      decoded += `${text}\0`
+      if (!seen.has(text)) {
+        seen.add(text)
+        decoded += `${text}\0`
+      }
     }
     start = index + 1
   }

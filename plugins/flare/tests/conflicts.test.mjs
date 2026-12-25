@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { conflictNotice, ownerLabel, partitionConflicts } from '../src/conflicts.js';
+import { makeWorkspace } from './support/workspaces.mjs';
+import { mergeModifyWorkspaces } from '../src/merge.js';
+
+/** A canonical scratch repository directory (never created through a symlinked tempdir). */
+async function makeRepo(prefix) {
+  return await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
+}
 
 test('ownerLabel names the sibling by its task, then by call id', () => {
   assert.equal(ownerLabel({ callId: 'call-1', task: 'Fix the parser' }), 'modify(Fix the parser)');
@@ -58,4 +68,117 @@ test('conflictNotice reports only the conflicts no awaiting worker will report',
   // An unattributed conflict is the awaiting joiner's own, so it does not notify.
   assert.equal(conflictNotice([{ rel: 'c.txt', reason: 'r' }], second), undefined);
   assert.notEqual(conflictNotice([{ rel: 'c.txt', reason: 'r' }], undefined), undefined);
+});
+
+test('parallel writes to `f` and `f/child` are a structural conflict in both merge orders (F02)', async () => {
+  // From an empty base, one sibling writes the regular file `f` while another writes
+  // `f/child`: the two paths cannot both land, because one needs `f` to be a file and the
+  // other needs it to be a directory. Whichever order they merge in, neither result may be
+  // silently converted away — the directory form owns the path, the file's bytes survive as
+  // a candidate, and both sides carry their owner.
+  const owners = [
+    { callId: 'call-a', task: 'Write file f' },
+    { callId: 'call-b', task: 'Write f/child' },
+  ];
+  const orders = [
+    { label: 'file first', indexes: [0, 1], repoFileBase: false },
+    { label: 'child first', indexes: [1, 0], repoFileBase: false },
+    { label: 'file first, base file present', indexes: [0, 1], repoFileBase: true },
+    { label: 'child first, base file present', indexes: [1, 0], repoFileBase: true },
+  ];
+  for (const order of orders) {
+    const repo = await makeRepo('flare-merge-structural-');
+    try {
+      if (order.repoFileBase) await fs.writeFile(path.join(repo, 'f'), 'base bytes\n');
+      const fileWorkspace = makeWorkspace(repo);
+      const childWorkspace = makeWorkspace(repo);
+      if (order.repoFileBase) {
+        // The repository holds a regular file `f`, so the child write goes straight into the
+        // overlay (a merged-view guard refuses `write('f/child')` over a regular file).
+        await fs.writeFile(path.join(fileWorkspace.upper, 'f'), 'from the file sibling\n');
+        await fs.mkdir(path.join(childWorkspace.upper, 'f'), { recursive: true });
+        await fs.writeFile(path.join(childWorkspace.upper, 'f', 'child'), 'from the child sibling\n');
+      } else {
+        const written = await fileWorkspace.write('f', 'from the file sibling\n');
+        assert.equal(written.isError, false, `${order.label}: ${written.content}`);
+        const nested = await childWorkspace.write('f/child', 'from the child sibling\n');
+        assert.equal(nested.isError, false, `${order.label}: ${nested.content}`);
+      }
+      const workspaces = order.indexes.map(index => (index === 0 ? fileWorkspace : childWorkspace));
+      const orderOwners = order.indexes.map(index => owners[index]);
+      const merged = await mergeModifyWorkspaces(repo, workspaces, { owners: orderOwners });
+
+      const structural = merged.conflicts.filter(conflict => conflict.kind === 'structural');
+      const ancestorConflict = structural.find(conflict => conflict.rel === 'f');
+      const descendantConflict = structural.find(conflict => conflict.rel === 'f/child');
+      assert.ok(ancestorConflict !== undefined, `${order.label}: expected an "f" conflict, got ${JSON.stringify(merged.conflicts)}`);
+      assert.ok(descendantConflict !== undefined, `${order.label}: expected an "f/child" conflict, got ${JSON.stringify(merged.conflicts)}`);
+      // Each side names the sibling it collides with and its own owner.
+      assert.match(ancestorConflict.reason, /f\/child needs f to be a directory/);
+      assert.match(descendantConflict.reason, /sibling file f cannot share this path/);
+      assert.equal(ancestorConflict.owner.callId, 'call-a');
+      assert.equal(descendantConflict.owner.callId, 'call-b');
+      assert.deepEqual(descendantConflict.candidates, ancestorConflict.candidates);
+
+      // The directory form landed with the child's exact bytes…
+      assert.equal((await fs.stat(path.join(repo, 'f'))).isDirectory(), true);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'child'), 'utf8'), 'from the child sibling\n');
+      // …and the file sibling's output was preserved as a candidate, never dropped.
+      assert.deepEqual(ancestorConflict.candidates, order.repoFileBase ? ['f.conflict', 'f.base'] : ['f.conflict']);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'from the file sibling\n');
+      if (order.repoFileBase) {
+        assert.equal(await fs.readFile(path.join(repo, 'f.base'), 'utf8'), 'base bytes\n');
+      }
+      // `f` did not land as a regular file: the path is a directory, so it is not reported as
+      // a modified file of its own — the candidate is.
+      assert.ok(!merged.modified_paths.includes('f'), JSON.stringify(merged.modified_paths));
+      assert.ok(merged.modified_paths.includes('f/child'));
+      assert.ok(merged.modified_paths.includes('f.conflict'));
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a NUL byte past the first 8 KiB keeps a binary conflict and writes no text markers (F06)', async () => {
+  // `looksBinary` used to probe only the first 8,192 bytes, so a NUL after that point let
+  // `git merge-file` write text conflict markers into binary content.
+  const repo = await makeRepo('flare-merge-late-nul-');
+  try {
+    const filler = Buffer.from('a'.repeat(8200), 'ascii');
+    const nul = Buffer.from([0]);
+    const base = Buffer.concat([filler, nul, Buffer.from('base\n', 'ascii')]);
+    const ours = Buffer.concat([filler, nul, Buffer.from('ours\n', 'ascii')]);
+    const theirs = Buffer.concat([filler, nul, Buffer.from('theirs\n', 'ascii')]);
+    await fs.writeFile(path.join(repo, 'late.bin'), base);
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
+    await fs.writeFile(path.join(first.upper, 'late.bin'), ours);
+    await fs.writeFile(path.join(second.upper, 'late.bin'), theirs);
+
+    const merged = await mergeModifyWorkspaces(repo, [first, second], {
+      owners: [{ callId: 'call-a', task: 'Ours' }, { callId: 'call-b', task: 'Theirs' }],
+    });
+
+    assert.equal(merged.conflicts.length, 1, JSON.stringify(merged.conflicts));
+    const conflict = merged.conflicts[0];
+    assert.equal(conflict.rel, 'late.bin');
+    assert.equal(conflict.kind, 'binary');
+    assert.equal(conflict.owner.callId, 'call-b');
+    assert.deepEqual(conflict.candidates, ['late.bin.base', 'late.bin.theirs']);
+
+    // The file kept in place is ours, byte for byte, with no conflict markers in it.
+    const stayed = await fs.readFile(path.join(repo, 'late.bin'));
+    assert.equal(stayed.equals(ours), true);
+    assert.equal(stayed.includes(Buffer.from('<<<<<<<', 'ascii')), false);
+    // Both candidates were preserved verbatim.
+    assert.equal((await fs.readFile(path.join(repo, 'late.bin.base'))).equals(base), true);
+    assert.equal((await fs.readFile(path.join(repo, 'late.bin.theirs'))).equals(theirs), true);
+    assert.deepEqual(
+      merged.modified_paths,
+      ['late.bin', 'late.bin.base', 'late.bin.theirs'],
+    );
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
 });

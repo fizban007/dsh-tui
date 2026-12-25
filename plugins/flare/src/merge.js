@@ -86,9 +86,16 @@ export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
   return snapshot;
 }
 
+/**
+ * Whether a side of the merge is binary: any NUL byte anywhere in the buffer.
+ *
+ * The whole buffer is already in memory here, so there is no reason to stop at a prefix —
+ * a probe limited to the first 8 KiB missed a NUL past it and let `git merge-file` write
+ * text conflict markers into a binary file.
+ */
 function looksBinary(buffer) {
   if (buffer === undefined) return false;
-  return buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0);
+  return buffer.includes(0);
 }
 
 function lineEnding(text) {
@@ -212,6 +219,65 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
 }
 
 /**
+ * Structural (file-vs-directory) conflicts among the batch's proposed paths.
+ *
+ * A sibling that writes the file `f` and another that writes `f/child` cannot both land at
+ * their own paths: one of them needs `f` to be a regular file and the other needs it to be a
+ * directory. Applied in either order one silently converts (and so destroys) the other's
+ * result — `ensureRepoDir` removes the file, `writeRepoFile` removes the directory — so the
+ * conflict is decided before any layer is applied.
+ *
+ * Every non-deleted change a workspace proposes is a path it wants on disk. One workspace's
+ * proposed path is an *ancestor conflict* when another workspace proposes a path strictly
+ * beneath it. Returns a map keyed by the ancestor path: the workspace index that proposed
+ * it and the descendants (with the index of the workspace that proposed each).
+ *
+ * @param {Array<Array<{ rel: string, kind?: string, after?: string }>>} changedByWorkspace
+ * @returns {Promise<Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>>}
+ */
+async function structuralConflicts(changedByWorkspace) {
+  /**
+   * Proposed regular-file path → the workspace indexes that propose it.
+   *
+   * Only a regular file blocks a directory. A symlink component may already resolve to a
+   * directory inside the repository (`ensureRepoDir` honours that), and an escaping link is
+   * caught by the containment check below — treating either as a structural conflict would
+   * steal its own `symlink` verdict.
+   */
+  const proposed = new Map();
+  for (let index = 0; index < changedByWorkspace.length; index += 1) {
+    for (const change of changedByWorkspace[index]) {
+      if (change.kind === 'deleted') continue;
+      const stat = await lstatOrUndefined(change.after);
+      if (stat?.isFile() !== true) continue;
+      const owners = proposed.get(change.rel);
+      if (owners === undefined) proposed.set(change.rel, new Set([index]));
+      else owners.add(index);
+    }
+  }
+  const ancestors = new Map();
+  for (const [rel, owners] of proposed) {
+    const parts = rel.split('/');
+    for (let length = 1; length < parts.length; length += 1) {
+      const prefix = parts.slice(0, length).join('/');
+      const prefixOwners = proposed.get(prefix);
+      if (prefixOwners === undefined) continue;
+      for (const ancestorIndex of prefixOwners) {
+        for (const index of owners) {
+          if (ancestorIndex === index) continue;
+          const record = ancestors.get(prefix) ?? { index: ancestorIndex, descendants: [] };
+          if (!record.descendants.some(entry => entry.rel === rel && entry.index === index)) {
+            record.descendants.push({ rel, index });
+          }
+          ancestors.set(prefix, record);
+        }
+      }
+    }
+  }
+  return ancestors;
+}
+
+/**
  * Merge several successful modify workspaces in call order. The first sibling
  * applies cleanly; later siblings three-way merge against the pre-batch base.
  *
@@ -295,6 +361,56 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   }
   const modifiedPaths = new Set();
   const conflicts = [];
+  // A file-vs-directory conflict across siblings is resolved before any layer is applied:
+  // applying `f` and `f/child` one after the other silently converts (and destroys) the
+  // first result. The ancestor file's bytes (and the pre-batch bytes) are kept as
+  // candidates beside it, the directory form owns the path, and both sides are reported.
+  const structural = await structuralConflicts(changedByWorkspace);
+  /** The ancestor paths whose files were preserved as candidates, by candidate name. */
+  const ancestorCandidates = new Map();
+  /** `${index}\u0000${rel}` of a descendant → the ancestor paths it collides with. */
+  const descendantAncestors = new Map();
+  for (const [ancestor, record] of structural) {
+    for (const descendant of record.descendants) {
+      const key = `${descendant.index}\u0000${descendant.rel}`;
+      const list = descendantAncestors.get(key) ?? [];
+      if (!list.includes(ancestor)) list.push(ancestor);
+      descendantAncestors.set(key, list);
+    }
+  }
+  for (let index = 0; index < changedByWorkspace.length; index += 1) {
+    const owner = ownerAt(index);
+    const owned = owner === undefined || owner === null ? {} : { owner };
+    for (const change of changedByWorkspace[index]) {
+      if (change.kind === 'deleted') continue;
+      const record = structural.get(change.rel);
+      if (record === undefined) continue;
+      // This workspace wrote a regular file (or a symlink) where a sibling needs a
+      // directory: it cannot land at `change.rel`. Keep its bytes — and the pre-batch
+      // bytes — beside it as candidates so neither result is lost.
+      const incomingStat = await lstatOrUndefined(change.after);
+      let incoming;
+      if (incomingStat?.isFile() === true) incoming = await fs.readFile(change.after);
+      else if (incomingStat?.isSymbolicLink() === true) incoming = Buffer.from(await fs.readlink(change.after), 'utf8');
+      const candidates = [];
+      for (const [suffix, bytes] of [['conflict', incoming], ['base', base.get(change.rel)]]) {
+        const written = await writeCandidate(canonicalRoot, change.rel, suffix, bytes);
+        if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+      }
+      const known = ancestorCandidates.get(change.rel);
+      if (known === undefined) ancestorCandidates.set(change.rel, [...candidates]);
+      else for (const candidate of candidates) if (!known.includes(candidate)) known.push(candidate);
+      const descendants = record.descendants.map(entry => entry.rel).join(', ');
+      conflicts.push({
+        rel: change.rel,
+        kind: 'structural',
+        reason: `structural conflict — ${descendants} need${record.descendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the directory and preserved this file as ${candidates.join(', ') || 'a candidate'}`,
+        candidates,
+        ...owned,
+      });
+      for (const candidate of candidates) modifiedPaths.add(candidate);
+    }
+  }
   for (let index = 0; index < workspaces.length; index += 1) {
     const workspace = workspaces[index];
     // The incoming sibling owns any conflict its change causes: the first sibling
@@ -302,6 +418,22 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     const owner = ownerAt(index);
     const owned = owner === undefined || owner === null ? {} : { owner };
     for (const change of changedByWorkspace[index]) {
+      // An ancestor file that a sibling needs to be a directory: handled above (kept as
+      // candidates, nothing written at its own path).
+      if (change.kind !== 'deleted' && structural.has(change.rel)) continue;
+      if (change.kind !== 'deleted') {
+        const ancestorPaths = descendantAncestors.get(`${index}\u0000${change.rel}`);
+        if (ancestorPaths !== undefined) {
+          const candidates = ancestorPaths.flatMap(ancestor => ancestorCandidates.get(ancestor) ?? []);
+          conflicts.push({
+            rel: change.rel,
+            kind: 'structural',
+            reason: `structural conflict — sibling file ${ancestorPaths.join(', ')} cannot share this path and was preserved as ${candidates.join(', ') || 'a candidate'}; kept the directory form`,
+            candidates,
+            ...owned,
+          });
+        }
+      }
       const dest = path.join(canonicalRoot, change.rel);
       const deleting = change.kind === 'deleted';
       // The incoming entry decides how much of the path has to stay inside the repository:

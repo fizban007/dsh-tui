@@ -617,14 +617,18 @@ describe('git config neutraliser listing (B2)', () => {
     expect(pairs.get('diff.t\u2028c.command')).toBe('')
   })
 
-  it('keeps the exact listing assertions when the host configures filter.lfs.* (CI baseline)', async () => {
+  it('keeps the exact listing assertions when the host configures an lfs-style filter (CI baseline)', async () => {
     // A GitHub Actions Ubuntu image ships `/etc/gitconfig` with `filter.lfs.clean/smudge/
     // process`. `GIT_CONFIG*` is scrubbed before git runs, so a global `~/.gitconfig` under
     // an isolated HOME is the same kind of baseline: present in every listing, never
-    // repo-local.
+    // repo-local. The simulated driver carries its own name — the same keys in both files
+    // would list twice — so the expected baseline is the outer host's own drivers plus the
+    // simulated three, whether or not the host configures `filter.lfs.*`.
+    const outerBaseline = await hostBaselineKeys()
+    const simulated = ['filter.host-lfs-sim.clean', 'filter.host-lfs-sim.process', 'filter.host-lfs-sim.smudge']
     const home = tempDir('dsh-tui-gitdiff-hostlfs-')
     writeFileSync(join(home, '.gitconfig'), [
-      '[filter "lfs"]',
+      '[filter "host-lfs-sim"]',
       '\tclean = git-lfs clean -- %f',
       '\tsmudge = git-lfs smudge -- %f',
       '\tprocess = git-lfs filter-process',
@@ -632,9 +636,27 @@ describe('git config neutraliser listing (B2)', () => {
     ].join('\n'), 'utf8')
     const env = cleanGitEnv({ env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home } })
 
-    // The baseline really is in force for this environment.
+    // The baseline really is in force for this environment: the host's own drivers plus the
+    // simulated ones, each listed exactly once.
     const baseline = await listingBaseline(env)
-    expect(baseline).toEqual(['filter.lfs.clean', 'filter.lfs.process', 'filter.lfs.smudge'])
+    expect(baseline).toEqual([...outerBaseline, ...simulated].sort())
+
+    // The same key defined in two config files (a CI image's `/etc/gitconfig` and the user's
+    // `~/.gitconfig`, say) is listed once per file by `git config --get-regexp`. A second
+    // definition of the simulated driver in the same file stands in for that: the listing
+    // still names each key once, so no duplicate neutraliser entry is emitted.
+    writeFileSync(join(home, '.gitconfig'), [
+      '[filter "host-lfs-sim"]',
+      '\tclean = git-lfs clean -- %f',
+      '\tsmudge = git-lfs smudge -- %f',
+      '\tprocess = git-lfs filter-process',
+      '[filter "host-lfs-sim"]',
+      '\tclean = git-lfs clean -- %f',
+      '\tsmudge = git-lfs smudge -- %f',
+      '\tprocess = git-lfs filter-process',
+      '',
+    ].join('\n'), 'utf8')
+    expect((await listingBaseline(env)).sort()).toEqual(baseline)
     // A pristine repository lists exactly that baseline — nothing else.
     const pristine = await listNeutralisableConfig(gitRepo(), env)
     expect(pristine.ok).toBe(true)

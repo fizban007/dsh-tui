@@ -604,6 +604,76 @@ test('whenSettled waits for a batch that nobody awaits, and never rejects', asyn
   assert.equal(done, true);
 });
 
+test('a late sibling cannot overtake a paused apply, and whenSettled waits for the chain (F03)', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-chain-'));
+  await fs.writeFile(path.join(repo, 'lines.txt'), 'one\ntwo\nthree\n');
+  const first = makeWorkspace(repo);
+  const second = makeWorkspace(repo);
+  await first.edit('lines.txt', 'two', 'TWO first');
+  await second.edit('lines.txt', 'two', 'TWO second');
+
+  const gate = deferred();
+  const events = [];
+  const batcher = createModifyBatcher({
+    apply: async (workspace, context, meta) => {
+      if (meta?.baseSnapshot !== undefined) await captureBaseSnapshot(context.repoRoot, [workspace], meta.baseSnapshot);
+      events.push('apply:captured');
+      // Paused after base capture — the exact window a late sibling used to overtake in.
+      await gate.promise;
+      const applied = await workspace.applyToRepo();
+      events.push('apply:done');
+      return applied;
+    },
+    merge: async (workspaces, context, meta) => {
+      events.push('merge:start');
+      return mergeModifyWorkspaces(context.repoRoot, workspaces, {
+        owners: meta?.owners,
+        ...(meta?.baseSnapshot === undefined
+          ? {}
+          : { baseBytes: meta.baseSnapshot.bytes, baseModes: meta.baseSnapshot.modes }),
+      });
+    },
+  });
+  const context = { repoRoot: repo, sessionId: 's50' };
+
+  // A joins a two-sibling batch and the turn ends before B ever reports: A's worktree is
+  // applied alone, and that apply pauses after it captured the pre-batch base.
+  batcher.arm({ key: 's50:c', expected: 2, context, callId: 'a' });
+  await batcher.join({
+    key: 's50:c', expected: 2, workspace: first, context, callId: 'a', owner: { callId: 'a', task: 'first' },
+  });
+  batcher.flushPrefix('s50:');
+  // `captureBaseSnapshot` runs real git, so wait for the apply to reach its pause.
+  for (let attempt = 0; attempt < 400 && events.length === 0; attempt += 1) await tick();
+  assert.deepEqual(events, ['apply:captured'], 'the apply is paused mid-write');
+
+  // B reports late. Its merge must not start while A is still applying, and the gate
+  // must not open until the whole settlement chain — A's apply, then B's merge — is done.
+  let settled = false;
+  const waiting = batcher.whenSettled('s50:').then(() => { settled = true; });
+  batcher.arm({ key: 's50:c', expected: 2, context, callId: 'b' });
+  const straggler = batcher.join({
+    key: 's50:c', expected: 2, workspace: second, context, callId: 'b', owner: { callId: 'b', task: 'second' },
+  });
+  await tick();
+  await tick();
+  assert.deepEqual(events, ['apply:captured'], 'the late merge waits behind the paused apply');
+  assert.equal(settled, false, 'whenSettled is still waiting on the chain');
+
+  // Releasing A lets it land first; only then does B merge — against A's landed file and
+  // the shared pre-batch base — so A can never silently overwrite B afterwards.
+  gate.resolve();
+  const result = await straggler;
+  await waiting;
+  assert.deepEqual(events, ['apply:captured', 'apply:done', 'merge:start'], 'A landed before B merged');
+  assert.equal(settled, true, 'whenSettled waits for the whole chain');
+  assert.equal(result.conflicts.length, 1, 'the late sibling sees the conflict it caused');
+  assert.equal(result.conflicts[0].rel, 'lines.txt');
+  const merged = await fs.readFile(path.join(repo, 'lines.txt'), 'utf8');
+  assert.match(merged, /<<<<<<< ours\nTWO first\n=======\nTWO second\n>>>>>>> theirs/m);
+  await fs.rm(repo, { recursive: true, force: true });
+});
+
 test('dispose(prefix) drops the session\'s settled record once its apply finishes', async () => {
   const applied = [];
   const gate = deferred();

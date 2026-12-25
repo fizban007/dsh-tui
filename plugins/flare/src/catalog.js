@@ -425,8 +425,18 @@ export function buildCompactionPrompt(schemaJson) {
   return `Summarize our session so far so a fresh continuation can resume without losing work.\n\n[OUTPUT FORMAT] Respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n${schemaJson}`;
 }
 
-/** Parse the schema-constrained compaction answer and format flare-code's handoff prompt. */
-export function formatCompactionHandoff(raw, touchedFiles = new Set()) {
+/**
+ * One compaction answer parsed against the required handoff schema.
+ *
+ * Returns the parsed object only when `raw` (optionally inside a Markdown fence) is a JSON
+ * value carrying every required field with its declared type: `goal` (string),
+ * `completed_edits` and `open_issues` (arrays) and `touched_files` (array). `undefined`
+ * otherwise — an unparseable or schema-violating answer is not a summary.
+ *
+ * @param {unknown} raw
+ * @returns {{ goal: string, completed_edits: unknown[], open_issues: unknown[], touched_files: any[] } | undefined}
+ */
+export function parseCompactionPayload(raw) {
   const trimmed = String(raw ?? '').trim();
   let candidate = trimmed;
   if (candidate.startsWith('```json')) candidate = candidate.slice(7);
@@ -437,15 +447,23 @@ export function formatCompactionHandoff(raw, touchedFiles = new Set()) {
   try {
     parsed = JSON.parse(candidate);
   } catch {
-    return `Compacted session context:\n${trimmed}`;
+    return undefined;
   }
   if (parsed === null || typeof parsed !== 'object'
     || typeof parsed.goal !== 'string'
     || !Array.isArray(parsed.completed_edits)
     || !Array.isArray(parsed.open_issues)
     || !Array.isArray(parsed.touched_files)) {
-    return `Compacted session context:\n${trimmed}`;
+    return undefined;
   }
+  return parsed;
+}
+
+/** Parse the schema-constrained compaction answer and format flare-code's handoff prompt. */
+export function formatCompactionHandoff(raw, touchedFiles = new Set()) {
+  const trimmed = String(raw ?? '').trim();
+  const parsed = parseCompactionPayload(raw);
+  if (parsed === undefined) return `Compacted session context:\n${trimmed}`;
   const touched = parsed.touched_files.filter(item => item !== null && typeof item === 'object'
     && typeof item.path === 'string' && touchedFiles.has(item.path));
   let out = 'Compacted session context:\n';

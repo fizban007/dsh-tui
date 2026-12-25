@@ -953,6 +953,46 @@ export async function resolveEffectiveEntry(workspace, relative) {
   return entry;
 }
 
+/** How an obstructing ancestor reads in a tool error. */
+const ANCESTOR_KIND_LABEL = {
+  file: 'a regular file',
+  symlink: 'a symlink',
+  other: 'a special file',
+};
+
+/**
+ * The first proper ancestor of `relative` that the overlay's merged view shows as something
+ * other than a directory — a regular file, a symlink or a special file — or `undefined` when
+ * every ancestor is a directory or absent.
+ *
+ * Creating the upper directories for a nested path (`write('f/child')`) would otherwise
+ * convert a merged-view file `f` into a directory: the upper `f/` shadows the repository's
+ * file `f`, and `applyToRepo` deletes that file to make room for the directory, so its bytes
+ * are gone from the overlay and the repository alike (review F01). Converting is only allowed
+ * after the file was removed explicitly, which the merged view then shows as absent (or as an
+ * upper directory the worker itself created).
+ *
+ * @param {{ repoRoot: string, upper: string }} workspace workspace or `{ repoRoot, upper }` pair
+ * @param {string} relative repository-relative path
+ * @returns {Promise<{ relative: string, kind: string } | undefined>}
+ */
+export async function ancestorObstruction(workspace, relative) {
+  const trimmed = String(relative ?? '').replace(/^\.\/+/, '').replace(/\/+$/, '');
+  const segments = trimmed.split('/').filter(segment => segment.length > 0);
+  if (segments.length <= 1) return undefined;
+  let walked = '';
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index] ?? '';
+    const entries = await readEffectiveDirectory(workspace, walked);
+    walked = walked.length === 0 ? segment : `${walked}/${segment}`;
+    const entry = entries.get(segment);
+    // Absent, or a directory: nothing on disk would be replaced by creating beneath it.
+    if (entry === undefined || entry.kind === 'dir') continue;
+    return { relative: walked, kind: entry.kind };
+  }
+  return undefined;
+}
+
 /**
  * Which of `relPaths` git ignores, from one batched `git check-ignore`.
  *
@@ -1875,8 +1915,18 @@ export class OverlayWorkspace {
     if (this.readOnly) {
       return { content: `Error: Edit ${trimmed}: workspace is read-only`, summary: `Edit ${trimmed}`, isError: true };
     }
-    if (String(target ?? '').length === 0) {
+    // Runtime argument validation (review F09): a missing `target` matched the empty string
+    // and a missing `replacement` was interpolated as the literal text `undefined`. An
+    // explicitly supplied empty replacement is still valid — it deletes the target span.
+    if (typeof target !== 'string' || target.length === 0) {
       return { content: `Error: Edit ${trimmed}: target text must not be empty`, summary: `Edit ${trimmed}`, isError: true };
+    }
+    if (typeof replacement !== 'string') {
+      return {
+        content: `Error: Edit ${trimmed}: replacement must be a string (use an empty string to delete the target)`,
+        summary: `Edit ${trimmed}`,
+        isError: true,
+      };
     }
     let targetPath;
     let upperPath;
@@ -1897,6 +1947,19 @@ export class OverlayWorkspace {
       }
     } catch (error) {
       return { content: `Error: Edit ${trimmed}: ${error.message}`, summary: `Edit ${trimmed}`, isError: true };
+    }
+    // Every proper ancestor has to be a directory in the merged view: creating the upper
+    // directories for a nested path would convert a file (or symlink) standing there into a
+    // directory and destroy its bytes (review F01).
+    if (targetPath.inside === true) {
+      const obstruction = await ancestorObstruction(this, relative);
+      if (obstruction !== undefined) {
+        return {
+          content: `Error: Edit ${trimmed}: ${obstruction.relative} is ${ANCESTOR_KIND_LABEL[obstruction.kind] ?? 'not a directory'}, not a directory — remove it before writing beneath it`,
+          summary: `Edit ${trimmed}`,
+          isError: true,
+        };
+      }
     }
     let before;
     try {
@@ -1946,6 +2009,16 @@ export class OverlayWorkspace {
     if (this.readOnly) {
       return { content: `Error: Write ${trimmed}: workspace is read-only`, summary: `Write ${trimmed}`, isError: true };
     }
+    // Runtime argument validation (review F09): a missing `content` used to be coerced to
+    // `''`, silently truncating the file. An explicitly supplied empty string still writes
+    // an empty file; anything that is not a string is a tool error.
+    if (typeof content !== 'string') {
+      return {
+        content: `Error: Write ${trimmed}: content must be a string (got ${content === undefined ? 'nothing' : typeof content})`,
+        summary: `Write ${trimmed}`,
+        isError: true,
+      };
+    }
     let upperPath;
     let relative;
     let inside = false;
@@ -1976,20 +2049,33 @@ export class OverlayWorkspace {
     if (kind === 'dir') {
       return { content: `Error: Write ${trimmed}: ${inside ? relative : trimmed} is a directory`, summary: `Write ${trimmed}`, isError: true };
     }
+    // Every proper ancestor has to be a directory in the merged view (review F01). A lower
+    // file `f` is invisible to `mkdir -p upper/f`, so `write('f/child')` used to create an
+    // upper directory `f/` that shadowed — and on apply deleted — the repository's file.
+    if (inside) {
+      const obstruction = await ancestorObstruction(this, relative);
+      if (obstruction !== undefined) {
+        return {
+          content: `Error: Write ${trimmed}: ${obstruction.relative} is ${ANCESTOR_KIND_LABEL[obstruction.kind] ?? 'not a directory'}, not a directory — remove it before writing beneath it`,
+          summary: `Write ${trimmed}`,
+          isError: true,
+        };
+      }
+    }
     // First copy-up of an inside-repo path: record what the repository held before this
     // workspace wrote it, so a merge knows the base this write was made against.
     if (inside) await this.recordBaseSnapshot(relative);
     try {
       await fsp.mkdir(path.dirname(upperPath), { recursive: true });
-      await fsp.writeFile(upperPath, String(content ?? ''), 'utf8');
+      await fsp.writeFile(upperPath, content, 'utf8');
     } catch (error) {
       // A parent component that is a file (`write('f.txt/inner', ...)`) fails with ENOTDIR:
       // report it as a tool error rather than throwing out of the tool call.
       return { content: `Error: Write ${trimmed}: ${error.message}`, summary: `Write ${trimmed}`, isError: true };
     }
     await preserveLowerMode(this.repoRoot, relative, upperPath);
-    const lines = String(content ?? '').split('\n').length;
-    const size = formatSize(Buffer.byteLength(String(content ?? ''), 'utf8'));
+    const lines = content.split('\n').length;
+    const size = formatSize(Buffer.byteLength(content, 'utf8'));
     return {
       content: `wrote ${trimmed} (${lines} lines, ${size})`,
       summary: `${relative} (${lines} lines, ${size})`,

@@ -792,8 +792,59 @@ async function streamWorkerTurn(client, start, signal, loopGuard, onReasoning) {
   };
 }
 
+/**
+ * The tool error for one missing or mistyped required argument (review F09).
+ *
+ * Strict tools are off on some servers, so the model can call a workspace tool with a field
+ * omitted or of the wrong type. `undefined` used to reach `write` (`String(content ?? '')`
+ * truncated the file to nothing) and `edit` (interpolated into the file as the literal text
+ * `undefined`). The failure is returned as a tool error the model can read, before the
+ * workspace is touched; an intentionally supplied empty string stays valid for `content`
+ * and `replacement`.
+ */
+function toolArgError(tool, field, requirement) {
+  return {
+    content: `Error: ${tool}: ${field} ${requirement}`,
+    summary: tool.charAt(0).toUpperCase() + tool.slice(1),
+    isError: true,
+  };
+}
+
+/** Validate one workspace tool call's required string arguments before dispatch. */
+function validateToolArgs(name, args) {
+  const requireString = (field, nonEmpty) => {
+    const value = args?.[field];
+    if (typeof value !== 'string') {
+      const got = value === undefined ? 'missing' : `a ${value === null ? 'null' : typeof value}`;
+      return toolArgError(name, field, `must be a string (argument is ${got})`);
+    }
+    if (nonEmpty === true && value.trim().length === 0) {
+      return toolArgError(name, field, 'must not be empty');
+    }
+    return undefined;
+  };
+  switch (name) {
+    case 'read':
+      return requireString('path', true);
+    case 'grep':
+      return requireString('pattern', true);
+    case 'edit':
+      return requireString('path', true) ?? requireString('target', true) ?? requireString('replacement', false);
+    case 'write':
+      return requireString('path', true) ?? requireString('content', false);
+    case 'shell':
+      return requireString('command', true);
+    case 'view_image':
+      return requireString('path', true);
+    default:
+      return undefined;
+  }
+}
+
 async function executeWorkspaceTool(workspace, capabilities, call, signal, onOutput) {
   const args = parseArgs(call.arguments);
+  const argFailure = validateToolArgs(call.name, args);
+  if (argFailure !== undefined) return argFailure;
   switch (call.name) {
     case 'read':
       return workspace.read(args.path, args.start_line, args.end_line);
@@ -1484,9 +1535,21 @@ export async function runWorker({
       // files, conflicts, batch join), while the result still opens with
       // `success: false` so the trunk knows the worker never reported completion — but
       // does not lose, or redo, the edits already on disk.
+      //
+      // Cancellation can land in the awaited steps that end the worker's final round
+      // (deleting a superseded continuation) or in the diff generation below. Nothing of
+      // the overlay is on disk at either point, so an aborted worker discards it and
+      // reports cancelled instead of committing its edits and logging success (review F10).
+      let diff;
+      if (workerReturn.success || workerReturn.partial === true) {
+        if (!signal?.aborted) diff = await workspace.diff();
+        if (diff === undefined || signal?.aborted) {
+          diff = undefined;
+          workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
+        }
+      }
       const partial = workerReturn.partial === true;
-      if (workerReturn.success || partial) {
-        const diff = await workspace.diff();
+      if (diff !== undefined) {
         if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         // The batch merge reports its conflicts back through the join; only the last
         // joiner awaits it, so only that sibling sees them.

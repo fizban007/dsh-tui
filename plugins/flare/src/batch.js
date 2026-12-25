@@ -43,7 +43,13 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
    * and `.git/` of the siblings that already landed.
    */
   const settled = new Map();
-  /** Apply/merge promises still running, by key — what {@link whenSettled} waits on. */
+  /**
+   * The tail of each key's settlement chain, by key — what {@link whenSettled} waits on.
+   *
+   * Every apply/merge for one key is chained behind the previous one, and the value here
+   * is the never-rejecting promise at the end of that chain, so awaiting it awaits every
+   * settlement queued for the key before it (review F03).
+   */
   const inflight = new Map();
 
   /** Apply one accepted worktree or merge several; `undefined` when none was accepted. */
@@ -116,7 +122,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     // Bounded memory: a long session settles many keys.
     if (settled.size > 256) settled.delete(settled.keys().next().value);
     const missing = Math.max(0, batch.pending);
-    batch.done = (async () => {
+    /** This batch's own apply/merge, with its worktrees released once it is over. */
+    const settleThisBatch = async () => {
       const { workspaces, context } = batch;
       try {
         return await settle(workspaces, context, lastJoiner, batch, batch.forceMerge === true, baseSnapshot);
@@ -127,7 +134,16 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
         await Promise.all(workspaces.map(workspace =>
           typeof workspace?.dispose === 'function' ? workspace.dispose().catch(() => {}) : undefined));
       }
-    })();
+    };
+    // Settlements for one key run one after another, never side by side. A late sibling
+    // of an already-flushed batch (a straggler joining while the earlier apply is still
+    // writing) used to start its merge at once, and the earlier apply — finishing last —
+    // replaced the later sibling's work with no conflict at all (review F03). Chaining the
+    // new settlement behind the previous one for this key means the earlier apply lands
+    // first and the later sibling then merges against it (and against the shared
+    // pre-batch base), so neither can silently overwrite the other.
+    const previous = inflight.get(key);
+    batch.done = previous === undefined ? settleThisBatch() : previous.then(() => settleThisBatch());
     if (late && typeof onLateSettled === 'function') {
       // Nobody awaits this flush (deadline, turn end, session dispose), so the
       // outcome is reported instead of vanishing.
@@ -138,6 +154,8 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
     }
     // A late flush has no caller to surface a failure to.
     batch.done.catch(() => {});
+    // The new tail of the key's settlement chain: it settles only after every earlier
+    // settlement for this key, so awaiting it covers the whole chain (review F03).
     const tracked = batch.done.then(() => {}, () => {});
     inflight.set(key, tracked);
     void tracked.then(() => { if (inflight.get(key) === tracked) inflight.delete(key); });
@@ -264,13 +282,25 @@ export function createModifyBatcher({ apply, merge, onApplied, onLateSettled, de
   };
 
   /**
-   * Resolves once every apply/merge already started for keys under `prefix` has
-   * finished (never rejects). The next model request awaits this, so the model
-   * never reads the repository while a batch it was told about is still landing.
+   * Resolves once every apply/merge started for keys under `prefix` — and every
+   * settlement chained behind one — has finished (never rejects). The next model request
+   * awaits this, so the model never reads the repository while a batch it was told about
+   * is still landing: a straggler that chained its merge behind a paused apply keeps the
+   * gate closed until the whole chain — the earlier apply and then the merge — is done
+   * (review F03).
    */
   const whenSettled = async (prefix) => {
-    const running = [...inflight].filter(([key]) => prefix === undefined || key.startsWith(prefix));
-    await Promise.all(running.map(([, done]) => done));
+    for (;;) {
+      const running = [...inflight].filter(([key]) => prefix === undefined || key.startsWith(prefix));
+      if (running.length === 0) return;
+      await Promise.all(running.map(([, done]) => done));
+      // A settlement chained onto one of the tails while this gate waited is the next
+      // tail; the loop awaits it too. A tail still in the map (its own removal handler
+      // has not run yet) is settled and dropped here so the loop always makes progress.
+      for (const [key, done] of running) {
+        if (inflight.get(key) === done) inflight.delete(key);
+      }
+    }
   };
 
   /**

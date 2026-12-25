@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
-import { FlareCompactionEngine, isContinuationUnavailableError } from '../compaction.js';
+import { FlareCompactionEngine, compactionRejectionReason, isContinuationUnavailableError } from '../compaction.js';
 
 test('isContinuationUnavailableError recognises grpc status codes and string forms', () => {
   // Numeric gRPC status: 5 = NOT_FOUND, 9 = FAILED_PRECONDITION.
@@ -159,6 +159,223 @@ test('compaction falls back when the transport wrapped the gRPC status in a caus
       cause: { code: 14 },
     });
     await assert.rejects(() => engineThrowing(other).summarize({}, AGENT, undefined), /failed: unavailable/);
+  } finally {
+    BasicCompactionEngine.prototype.summarize = original;
+  }
+});
+
+/**
+ * An engine whose compaction stream yields `events` and records every `start` request it was
+ * handed, so a test can inspect the delta messages and generation budget the Flare
+ * continuation is asked for.
+ */
+function engineWithEvents(starts, events, config = { maxTokens: 512 }) {
+  const engine = Object.create(FlareCompactionEngine.prototype);
+  engine.ctx = {
+    get(name) {
+      if (name !== 'flare') return undefined;
+      return {
+        adapter: {
+          async capabilities() {
+            return {
+              strict_tools: false,
+              speculative_grammar_delivery: false,
+              supports_vision: false,
+              allow_logprobs: true,
+              max_model_len: 100000,
+            };
+          },
+        },
+        client: {
+          async *sessionTurn(start) {
+            starts.push(start);
+            for (const event of events) yield event;
+          },
+          async deleteContinuation() {},
+        },
+      };
+    },
+  };
+  engine.config = config;
+  return engine;
+}
+
+/** The required handoff JSON a healthy compaction answer carries. */
+const VALID_HANDOFF = JSON.stringify({
+  goal: 'ship feature',
+  completed_edits: ['edited a'],
+  open_issues: ['test it'],
+  touched_files: [],
+});
+
+/** The three messages a selected compaction span normally holds. */
+const SPAN_USER = { role: 'user', content: [{ type: 'text', text: 'fix the parser' }] };
+const SPAN_ASSISTANT = {
+  role: 'assistant',
+  content: [{ type: 'tool-call', id: 'call-scout', name: 'scout', arguments: '{"question":"where"}' }],
+  source: { replayState: { response: { continuationId: 'parent-cont' } } },
+};
+const SPAN_TOOL = {
+  role: 'tool',
+  toolCallId: 'call-scout',
+  content: [{ type: 'text', text: 'DISTINCTIVE_TOOL_RESULT_XYZ: parser at src/a.ts:12' }],
+};
+
+test('the compaction delta carries the span tail that follows the assistant continuation (F12)', async () => {
+  const starts = [];
+  const engine = engineWithEvents(starts, [
+    { text_delta: { text: VALID_HANDOFF } },
+    { completed: { continuation: { continuation_id: 'compaction-cont' }, finish_reason: 'stop' } },
+  ]);
+  const result = await engine.summarize({ messages: [SPAN_USER, SPAN_ASSISTANT, SPAN_TOOL] }, AGENT, undefined);
+
+  assert.equal(starts.length, 1, 'the Flare continuation ran once');
+  const delta = starts[0].delta_messages;
+  // The tool result the assistant's `scout` call produced is NOT in the parent prefix: it
+  // must ride in the delta, before the summary prompt, or the checkpoint would replace a
+  // message the server was never shown.
+  assert.equal(delta.length, 2, 'the tool result plus the summary prompt');
+  const toolMessage = delta[0];
+  assert.equal(toolMessage.role, 'ROLE_TOOL');
+  const toolResult = toolMessage.parts[0].tool_result;
+  assert.equal(toolResult.id, 'call-scout');
+  assert.equal(toolResult.name, 'scout', 'the tool name comes from the preceding tool-call block');
+  assert.match(toolResult.content, /DISTINCTIVE_TOOL_RESULT_XYZ/);
+  // The summary prompt stays the last message of the request.
+  assert.equal(delta[1].role, 'ROLE_USER');
+  assert.match(delta[1].parts[0].text, /\[OUTPUT FORMAT\]/);
+  // And the response is the schema-shaped handoff.
+  assert.match(result.summary[0].text, /Goal: ship feature/);
+});
+
+test('a span that cannot be aligned with the continuation uses the basic compaction path (F12)', async () => {
+  const original = BasicCompactionEngine.prototype.summarize;
+  const basic = { summary: [{ type: 'text', text: 'basic fallback summary' }] };
+  let basicCalls = 0;
+  BasicCompactionEngine.prototype.summarize = async function fallback() {
+    basicCalls += 1;
+    return basic;
+  };
+  try {
+    // No assistant anchor inside the span (the user message and tool result only): the
+    // continuation's prefix does not correspond to the selected region.
+    const noAnchorStarts = [];
+    const noAnchor = engineWithEvents(noAnchorStarts, [
+      { completed: { continuation: { continuation_id: 'compaction-cont' }, finish_reason: 'stop' } },
+    ]);
+    assert.deepEqual(await noAnchor.summarize({ messages: [SPAN_USER, SPAN_TOOL] }, AGENT, undefined), basic);
+    assert.equal(noAnchorStarts.length, 0, 'no Flare continuation request is opened for an unaligned span');
+
+    // A newer assistant turn with a different continuation stands between the anchor and the
+    // span tail: the prefix is not this span either.
+    const mismatchStarts = [];
+    const mismatch = engineWithEvents(mismatchStarts, [
+      { completed: { continuation: { continuation_id: 'compaction-cont' }, finish_reason: 'stop' } },
+    ]);
+    const otherAssistant = {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'another turn' }],
+      source: { replayState: { response: { continuationId: 'different-cont' } } },
+    };
+    assert.deepEqual(
+      await mismatch.summarize({ messages: [SPAN_USER, SPAN_ASSISTANT, SPAN_TOOL, otherAssistant] }, AGENT, undefined),
+      basic,
+    );
+    assert.equal(mismatchStarts.length, 0);
+    assert.equal(basicCalls, 2);
+  } finally {
+    BasicCompactionEngine.prototype.summarize = original;
+  }
+});
+
+test('compaction sends the configured maxTokens as max_output_tokens (F17)', async () => {
+  const events = [
+    { text_delta: { text: VALID_HANDOFF } },
+    { completed: { continuation: { continuation_id: 'compaction-cont' }, finish_reason: 'stop' } },
+  ];
+  // A nondefault budget reaches the wire request verbatim.
+  const starts = [];
+  const engine = engineWithEvents(starts, events, { maxTokens: 4096 });
+  await engine.summarize({}, AGENT, undefined);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].max_output_tokens, 4096);
+
+  // The profile's own budget rides the same way, beside the continuation id it belongs to.
+  const profileStarts = [];
+  const profileEngine = engineWithEvents(profileStarts, events, { maxTokens: 8192 });
+  await profileEngine.summarize({}, AGENT, undefined);
+  assert.equal(profileStarts[0].max_output_tokens, 8192);
+  assert.equal(profileStarts[0].parent_continuation_id, 'parent-cont');
+});
+
+test('a truncated, empty or schema-violating compaction answer falls back to basic compaction (F13)', async () => {
+  const original = BasicCompactionEngine.prototype.summarize;
+  const basic = { summary: [{ type: 'text', text: 'basic fallback summary' }] };
+  let basicCalls = 0;
+  BasicCompactionEngine.prototype.summarize = async function fallback() {
+    basicCalls += 1;
+    return basic;
+  };
+  try {
+    const cases = [
+      {
+        name: 'finish_reason=length with no text',
+        events: [{ completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'length' } }],
+        reason: /finish_reason/,
+      },
+      {
+        name: 'max_tokens truncation with a partial answer',
+        events: [
+          { text_delta: { text: '{"goal":"ship' } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'max_tokens' } },
+        ],
+        reason: /finish_reason/,
+      },
+      {
+        name: 'stop with empty output',
+        events: [{ completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } }],
+        reason: /empty/,
+      },
+      {
+        name: 'stop with prose instead of the handoff JSON',
+        events: [
+          { text_delta: { text: 'here is a summary of the work' } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+      {
+        name: 'stop with JSON missing touched_files',
+        events: [
+          { text_delta: { text: JSON.stringify({ goal: 'g', completed_edits: [], open_issues: [] }) } },
+          { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+        ],
+        reason: /required handoff schema/,
+      },
+    ];
+    for (const entry of cases) {
+      const starts = [];
+      const engine = engineWithEvents(starts, entry.events);
+      const result = await engine.summarize({}, AGENT, undefined);
+      assert.deepEqual(result, basic, `${entry.name} falls back to the basic path`);
+      assert.equal(starts.length, 1, `${entry.name} still asked the Flare continuation first`);
+      // The rejection reason names what was wrong with the answer.
+      const completed = entry.events.at(-1).completed;
+      const text = entry.events.find(event => event.text_delta)?.text_delta?.text ?? '';
+      assert.match(compactionRejectionReason(completed, text) ?? '', entry.reason, entry.name);
+    }
+    assert.equal(basicCalls, cases.length, 'every rejected answer is summarized by the basic path');
+
+    // Control: a complete, schema-shaped answer with a completed finish reason is used as-is.
+    const goodStarts = [];
+    const good = engineWithEvents(goodStarts, [
+      { text_delta: { text: VALID_HANDOFF } },
+      { completed: { continuation: { continuation_id: 'c1' }, finish_reason: 'stop' } },
+    ]);
+    const handoff = await good.summarize({}, AGENT, undefined);
+    assert.match(handoff.summary[0].text, /Goal: ship feature/);
+    assert.equal(basicCalls, cases.length, 'a valid answer never reaches the basic path');
+    assert.equal(compactionRejectionReason({ finish_reason: 'stop' }, VALID_HANDOFF), undefined);
   } finally {
     BasicCompactionEngine.prototype.summarize = original;
   }
