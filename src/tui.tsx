@@ -42,6 +42,20 @@ export interface TuiOptions {
    * probe, so the dsh boot overlaps the OSC 11 round-trip.
    */
   pendingConnection?: Promise<Connection>
+  /**
+   * Aborts the in-flight `connect()` (`cli.ts` owns its `AbortController` when it started the
+   * connection; `runTui` aborts its own otherwise). Called when the user exits while the
+   * shell is still connecting (`/quit`, `Ctrl+D`, `Ctrl+C`) so the `dsh` child is killed and
+   * the overlay removed at once instead of hanging the process until `connect()` resolves or
+   * times out (v0.6.2 startup audit H2).
+   */
+  abortConnect?: () => void
+  /**
+   * Called once `runTui` has installed its own SIGINT/SIGTERM/SIGHUP handlers, so a caller
+   * that watched those signals during module load (`cli.ts`) can detach its own handlers and
+   * hand signal ownership over cleanly (v0.6.2 startup audit H1).
+   */
+  onSignalHandoff?: () => void
   /** Test seam replacing `connect()` (v0.6.2 Pass 2). */
   connect?: typeof connect
   /** Test seam replacing {@link probeTerminalTheme}. */
@@ -160,6 +174,14 @@ export async function runTui(options: TuiOptions): Promise<number> {
       effectiveSecretValues(options.target.env, process.env),
     )
 
+  // The abort controller for a connection `runTui` starts itself, plus the caller's hook for
+  // a connection `cli.ts` started: aborting either kills the pending `dsh` boot at once so an
+  // exit while connecting returns to the shell immediately (v0.6.2 startup audit H2).
+  const ownAbort = new AbortController()
+  const abortConnect = (): void => {
+    try { ownAbort.abort() } catch { /* already aborted */ }
+    try { options.abortConnect?.() } catch { /* already aborted */ }
+  }
   // Start connecting immediately (v0.6.2 Pass 2 P2): from `cli.ts` the promise is already in
   // flight, overlapping `import('./tui.js')`; otherwise it starts here, before the theme
   // probe, so the dsh boot overlaps the OSC 11 round-trip too.
@@ -175,6 +197,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
         ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
         ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        signal: ownAbort.signal,
       })
     } catch (error) {
       connectionPromise = Promise.reject(error)
@@ -209,7 +232,11 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const abortBoot = (): void => {
     if (bootExiting) return
     bootExiting = true
+    shuttingDown = true
     restoreRawMode()
+    // Abort a still-pending connect at once: without this the exit would wait for the whole
+    // `dsh` boot (or the 60 s initialize timeout) to finish (v0.6.2 startup audit H1/H2).
+    abortConnect()
     const timer = setTimeout(() => { process.exit(1) }, 5000)
     timer.unref?.()
     void closePendingConnection().finally(() => { clearTimeout(timer); process.exit(1) })
@@ -225,6 +252,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
   process.on('SIGTERM', onBootSigterm)
   process.on('SIGHUP', onBootSighup)
   process.on('SIGINT', onBootSigint)
+  // `runTui` owns the signals from here: a caller's pre-startup handlers (`cli.ts`) stand
+  // down now so a later signal is handled once, by the TUI's own shutdown path.
+  options.onSignalHandoff?.()
 
   // Theme: `DSH_TUI_THEME` > saved preference > auto. The probe holds raw mode until the DA1
   // sentinel lands (or its timeout expires), so it must settle before Ink attaches stdin; it
@@ -314,9 +344,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
       altScreen.leave()
       const timer = setTimeout(() => { process.exit(1) }, 5000)
       timer.unref?.()
-      // Close a connection that is still booting (or already attached) BEFORE exiting: a
-      // signal landing while the connecting shell is up must not strand the dsh child or its
-      // `/tmp/dsh-tui-*` overlay directory (v0.6.2 Pass 2 P2).
+      // Abort a still-booting connect immediately, then close whatever it produced: a signal
+      // landing while the connecting shell is up must neither strand the dsh child / its
+      // `/tmp/dsh-tui-*` overlay nor wait out the boot (v0.6.2 Pass 2 P2, audit H2).
+      abortConnect()
       void closePendingConnection()
         .then(() => controller.close())
         .catch(() => {})
@@ -356,6 +387,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const attachFlow = (async (): Promise<void> => {
     const connection = await connected
     if (connection === undefined) {
+      // The TUI already closed (or a signal aborted the boot): the aborted `connect()` is
+      // the expected outcome, not a failure to report (v0.6.2 startup audit H2).
+      if (shuttingDown || bootExiting) return
       const outcome = connectOutcome
       connectFailure = describeConnectError(outcome !== undefined && 'error' in outcome ? outcome.error : 'unknown error')
       if (!appClosed) {
@@ -381,6 +415,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
       )
     }
   })().catch((error: unknown) => {
+    // An error raised while the TUI is already shutting down (`controller.attach` after an
+    // aborted connect) is not a connect failure to report.
+    if (shuttingDown || bootExiting) return
     connectFailure = describeConnectError(error)
     if (!appClosed) {
       appClosed = true
@@ -394,6 +431,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
   } finally {
     // The TUI is over: a late editor `resume()` must not touch the terminal either.
     markTuiExiting()
+    // Exiting while still connecting (`/quit`, `Ctrl+D`, `Ctrl+C`) aborts the pending connect
+    // at once — killing the dsh child and removing its overlay — so the process returns to
+    // the shell immediately instead of hanging until `connect()` resolves or times out
+    // (v0.6.2 startup audit H2).
+    shuttingDown = true
+    abortConnect()
     stopProgramStatus()
     await controller.close()
     process.off('exit', clearOnExit)

@@ -89,6 +89,32 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
     expect(controller.getSnapshot().connecting).toBe(true)
   }, 20_000)
 
+  it('keeps the 50 ms spinner tick alive while connecting (startup audit L1)', async () => {
+    const controller = SessionController.pending(pendingTarget())
+    // Count the renders: React re-reads the external store on every render, so a ticking
+    // `animating` interval shows up as repeated `getSnapshot()` calls. Before the fix
+    // `animating` ignored `state.connecting`, the interval never started, and the braille
+    // spinner in `Connecting to flare…` stayed frozen on its first frame.
+    const original = controller.getSnapshot.bind(controller)
+    let renders = 0
+    controller.getSnapshot = (): ReturnType<typeof original> => {
+      renders += 1
+      return original()
+    }
+    const { app, stdout } = mount(controller, true)
+    await tick()
+    const idleRenders = renders
+    await new Promise(resolve => { setTimeout(resolve, 400) })
+    app.unmount()
+    await tick()
+    // Half a second of connecting: several 50 ms ticks re-rendered the shell.
+    expect(renders - idleRenders).toBeGreaterThanOrEqual(4)
+    const out = stdout.text()
+    expect(out).toContain('Connecting to flare…')
+    // The painted footer carries a braille spinner glyph.
+    expect(out.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/)).not.toBeNull()
+  }, 20_000)
+
   it('fullscreen: queues a prompt typed while connecting and dispatches it when attach resolves', async () => {
     const target = pendingTarget()
     const controller = SessionController.pending(target)

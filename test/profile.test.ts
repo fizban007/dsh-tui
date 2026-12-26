@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -408,6 +408,52 @@ process.exit(1)
         name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
       }
       await expect(readProfileDumpAsync(target)).rejects.toThrow(/does not exist in .*\/profiles/)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('aborts an in-flight asynchronous dump at once and kills its dsh child (startup audit H1)', async () => {
+    const fx = makeFixture()
+    try {
+      const sleepStub = join(fx.dir, 'sleep-dsh.mjs')
+      const pidFile = join(fx.dir, 'child.pid')
+      writeFileSync(sleepStub, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+setTimeout(() => {}, 60_000)
+`, 'utf8')
+      chmodSync(sleepStub, 0o755)
+      process.env.DSH_TUI_DSH_BIN = sleepStub
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      const controller = new AbortController()
+      const pending = readProfileDumpAsync(target, controller.signal)
+      pending.catch(() => {})
+      for (let attempt = 0; attempt < 600 && !existsSync(pidFile); attempt += 1) {
+        await new Promise(resolve => { setTimeout(resolve, 5) })
+      }
+      expect(existsSync(pidFile)).toBe(true)
+      const abortedAt = Date.now()
+      controller.abort()
+      await expect(pending).rejects.toThrow(/aborted/)
+      // No waiting for the dump's 30 s timeout or a graceful child exit.
+      expect(Date.now() - abortedAt).toBeLessThan(2000)
+      // The spawned `dsh --dump-config` child was killed.
+      const pid = Number(readFileSync(pidFile, 'utf8'))
+      let alive = true
+      for (let attempt = 0; attempt < 200 && alive; attempt += 1) {
+        await new Promise(resolve => { setTimeout(resolve, 10) })
+        try {
+          process.kill(pid, 0)
+        } catch {
+          alive = false
+        }
+      }
+      expect(alive).toBe(false)
+      // An aborted dump never writes a cache entry.
+      expect(cacheFiles(fx.cacheHome)).toHaveLength(0)
     } finally {
       fx.restore()
     }

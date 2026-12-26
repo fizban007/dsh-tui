@@ -292,4 +292,69 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       restoreTty()
     }
   })
+
+  it('aborts the pending connect as soon as the shell exits while connecting (audit H2)', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // The abort hook rejects the in-flight connect, exactly as `connect()` does on abort.
+    const abortConnect = vi.fn(() => {
+      connection.reject(Object.assign(new Error('connect was aborted'), { name: 'AbortError' }))
+    })
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      abortConnect,
+      probeTheme: async () => 'dark',
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      expect(abortConnect).not.toHaveBeenCalled()
+      // `/quit`, `Ctrl+D` and `Ctrl+C` on an empty prompt all unmount the app, which resolves
+      // `waitUntilExit` and enters `runTui`'s `finally`.
+      const closedAt = Date.now()
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+      // The abort runs in the finally block, so the process returns at once rather than
+      // waiting for the connect promise (or its 60 s timeout) to settle.
+      expect(abortConnect).toHaveBeenCalledTimes(1)
+      expect(Date.now() - closedAt).toBeLessThan(1000)
+      // The aborted connect is the expected outcome, not a connect failure to print.
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('aborts the connection runTui started itself when the shell exits while connecting (audit H2)', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let captured: AbortSignal | undefined
+    const run = runTui({
+      target,
+      mode: 'stock',
+      connect: ((options: { signal?: AbortSignal }) => {
+        captured = options.signal
+        return connection.promise
+      }) as unknown as Parameters<typeof runTui>[0]['connect'],
+      probeTheme: async () => 'dark',
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      expect(captured).toBeDefined()
+      expect(captured?.aborted).toBe(false)
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+      expect(captured?.aborted).toBe(true)
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      restoreTty()
+    }
+  })
 })

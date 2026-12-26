@@ -22,6 +22,21 @@ export interface ConnectOptions {
   additionalWritableRoots?: readonly string[]
   /** Generation budget forwarded to `initialize` (`--max-tokens`). */
   maxTokens?: number
+  /**
+   * Aborts the connection attempt (v0.6.2 startup audit H1/H2): an aborted signal kills any
+   * spawned `dsh --dump-config` or `dsh` server child at once, removes the overlay temp dir
+   * and rejects with `connectAbortedError()` instead of waiting for the boot or the 60 s
+   * initialize timeout.
+   */
+  signal?: AbortSignal
+}
+
+/** The error an aborted `connect()` rejects with (`code: 'ABORTED'`). */
+export function connectAbortedError(): Error {
+  const error = new Error('connect was aborted')
+  error.name = 'AbortError'
+  ;(error as Error & { code?: string }).code = 'ABORTED'
+  return error
 }
 
 /**
@@ -101,9 +116,14 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
 
 export async function connect(options: ConnectOptions): Promise<Connection> {
   const { target } = options
+  const callerSignal = options.signal
+  const signalAborted = (): boolean => callerSignal?.aborted === true
+  if (signalAborted()) throw connectAbortedError()
   // Asynchronous so a launch can overlap the dump with loading the TUI and probing the
-  // terminal theme instead of blocking the event loop on `dsh --dump-config`.
-  const dump = await readProfileDumpAsync(target)
+  // terminal theme instead of blocking the event loop on `dsh --dump-config`. The caller's
+  // signal aborts the dump too (startup audit H1): an aborted launch never waits for it.
+  const dump = await readProfileDumpAsync(target, callerSignal)
+  if (signalAborted()) throw connectAbortedError()
   const rows = dump.rows
   const fallback = defaultRouteFromDump(rows)
   const provider = target.provider ?? fallback?.provider
@@ -217,6 +237,33 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     exitHandlers.push(handler)
   }
 
+  // Aborting the caller's signal kills the just-spawned `dsh` at once, removes the overlay
+  // and rejects the pending `initialize` (v0.6.2 startup audit H1/H2): an exited or
+  // cancelled launch must return to the shell immediately, not wait out the boot or the
+  // 60 s initialize timeout.
+  let aborted = false
+  let rejectAbort: ((error: Error) => void) | undefined
+  const abortPromise = new Promise<never>((_, reject) => { rejectAbort = reject })
+  // Nobody awaits `abortPromise` once `initialize` already won the race: keep its rejection
+  // from surfacing as an unhandled rejection.
+  void abortPromise.catch(() => {})
+  const onCallerAbort = (): void => {
+    aborted = true
+    expectedExit = true
+    startupDone = true
+    detachStartupSignals()
+    try { child.kill('SIGKILL') } catch { /* already gone */ }
+    removeOverlay()
+    rejectAbort?.(connectAbortedError())
+  }
+  if (callerSignal !== undefined) {
+    if (callerSignal.aborted) onCallerAbort()
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+  const detachCallerAbort = (): void => {
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+
   const client = new JsonRpcClient(child.stdout, child.stdin)
   client.start()
   client.onProtocolError((line) => {
@@ -231,6 +278,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const fail = async (error: unknown): Promise<never> => {
     expectedExit = true
     startupDone = true
+    detachCallerAbort()
     detachStartupSignals()
     await stopChild(child)
     removeOverlay()
@@ -241,15 +289,29 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   let init: { serverInfo?: ServerInfo; capabilities?: unknown }
   try {
-    const signal = AbortSignal.timeout(60_000)
-    init = await client.request('initialize', initializeParams(target, route, {
-      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-    }), { signal }) as typeof init
+    const timeoutSignal = AbortSignal.timeout(60_000)
+    // A caller abort (startup audit H1/H2) rejects the race immediately; the waiting
+    // `initialize` loses and its rejection is absorbed by `Promise.race`.
+    const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, callerSignal])
+    init = await Promise.race([
+      client.request('initialize', initializeParams(target, route, {
+        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      }), { signal }),
+      abortPromise,
+    ]) as typeof init
   } catch (error) {
+    if (aborted) {
+      // The abort handler already killed the child and removed the overlay: reject cleanly
+      // without waiting for a graceful stop.
+      detachCallerAbort()
+      removeOverlay()
+      throw connectAbortedError()
+    }
     // distinguish spawn failure and aborts
     const reason = spawnError !== undefined ? spawnError : error
     return fail(reason)
   }
+  detachCallerAbort()
 
   const serverInfo = init?.serverInfo ?? {}
   const capabilities = init?.capabilities ?? {}

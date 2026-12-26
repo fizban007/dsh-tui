@@ -337,8 +337,24 @@ function spawnProfileDumpSync(target: ResolvedTarget, env: NodeJS.ProcessEnv): P
   return { rows: parseDump(result.stdout ?? ''), raw: result.stdout ?? '', stderr }
 }
 
-/** Run `dsh --dump-config` without blocking the event loop (spawn, not spawnSync). */
-function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv): Promise<ProfileDump> {
+/** The error an aborted profile dump rejects with (`code: 'ABORTED'`, like the rest of dst). */
+export function profileDumpAbortedError(): Error {
+  const error = new Error('dsh --dump-config was aborted')
+  error.name = 'AbortError'
+  ;(error as Error & { code?: string }).code = 'ABORTED'
+  return error
+}
+
+/**
+ * Run `dsh --dump-config` without blocking the event loop (spawn, not spawnSync).
+ *
+ * `signal` (v0.6.2 startup audit H1) aborts the dump immediately: the spawned `dsh` is
+ * `SIGKILL`ed — a hard kill, because an aborted startup cannot wait for a graceful exit —
+ * and the call rejects with {@link profileDumpAbortedError} instead of blocking the exit
+ * until the dump times out.
+ */
+function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<ProfileDump> {
+  if (signal?.aborted === true) return Promise.reject(profileDumpAbortedError())
   const secrets = environmentSecretValues(env)
   return new Promise((resolvePromise, reject) => {
     let child: ReturnType<typeof spawn>
@@ -354,12 +370,18 @@ function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv): 
     let received = 0
     let settled = false
     let timedOut = false
+    const onAbort = (): void => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish(() => { reject(profileDumpAbortedError()) })
+    }
     const finish = (settle: () => void): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       settle()
     }
+    signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
       child.kill('SIGTERM')
@@ -421,13 +443,19 @@ export function readProfileDump(target: ResolvedTarget): ProfileDump {
  * {@link readProfileDump} without blocking the event loop: the cache is consulted first and
  * a miss runs `dsh --dump-config` through `spawn`, so a caller can overlap the dump with
  * loading the TUI and probing the terminal theme.
+ *
+ * `signal` (v0.6.2 startup audit H1) aborts an in-flight dump: the spawned `dsh` is killed
+ * and the read rejects at once instead of blocking an aborted launch.
  */
-export async function readProfileDumpAsync(target: ResolvedTarget): Promise<ProfileDump> {
+export async function readProfileDumpAsync(target: ResolvedTarget, signal?: AbortSignal): Promise<ProfileDump> {
+  const aborted = (): boolean => signal?.aborted === true
+  if (aborted()) throw profileDumpAbortedError()
   const env = dshProcessEnv(target)
   const { cacheDir, cacheFile, fingerprint } = profileDumpCacheLookup(target, env)
   const cached = readCachedProfileDump(cacheFile, fingerprint)
   if (cached !== undefined) return cached
-  const dump = await spawnProfileDumpAsync(target, env)
+  const dump = await spawnProfileDumpAsync(target, env, signal)
+  if (aborted()) throw profileDumpAbortedError()
   writeCachedProfileDump(cacheDir, cacheFile, fingerprint, dump)
   return dump
 }

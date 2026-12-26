@@ -722,19 +722,59 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   // Parallel startup (v0.6.2 Pass 2 P2): start the connection BEFORE `import('./tui.js')`,
   // so the dsh boot (`dsh --dump-config` + spawn + `initialize`) overlaps the ~120 ms module
   // graph load and the OSC 11 theme probe instead of following them serially.
-  // A signal while the theme probe holds raw mode (and the connection is still starting)
-  // restores the terminal first: `connect()`'s own startup handler then exits on the signal,
-  // and `exit()` skips listeners registered after it.
+  //
+  // Signals during this window (v0.6.2 startup audit H1): a listener that only restored raw
+  // mode swallowed the signal (attaching any listener replaces the default termination), so
+  // the boot handler below aborts the in-flight `connect()`, restores raw mode and exits with
+  // the POSIX signal code (`128 + signum`: 130/143/129). `runTui` calls `onSignalHandoff`
+  // once its own handlers are installed, so every signal is handled exactly once.
+  const connectAbort = new AbortController()
   const restoreRawMode = (): void => {
     try {
       const stdin = process.stdin as { isRaw?: boolean; setRawMode?: (mode: boolean) => void }
       if (stdin.isRaw === true) stdin.setRawMode?.(false)
     } catch { /* the terminal is already gone */ }
   }
-  process.on('SIGINT', restoreRawMode)
-  process.on('SIGTERM', restoreRawMode)
-  process.on('SIGHUP', restoreRawMode)
+  const signalExitCode = (signal: NodeJS.Signals): number =>
+    signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
   let pendingConnection: Promise<import('./dsh/connection.js').Connection> | undefined
+  let bootSignalOwner = true
+  const onBootSignal = (signal: NodeJS.Signals): void => {
+    if (!bootSignalOwner) return
+    bootSignalOwner = false
+    detachBootSignals()
+    const code = signalExitCode(signal)
+    restoreRawMode()
+    // Kills any spawned `dsh --dump-config` / `dsh` child and removes its overlay at once,
+    // so the exit below never waits for the boot (or its 60 s timeout).
+    connectAbort.abort()
+    const finish = (): void => { process.exit(code) }
+    const connection = pendingConnection
+    if (connection === undefined) {
+      finish()
+      return
+    }
+    // A connection that already resolved before the signal closes cleanly first; the bounded
+    // timer guarantees exit even if a cleanup step stalls.
+    const timer = setTimeout(finish, 500)
+    void connection.then(c => c.close().catch(() => {}), () => {})
+      .finally(() => { clearTimeout(timer); finish() })
+  }
+  const onBootSigint = (): void => { onBootSignal('SIGINT') }
+  const onBootSigterm = (): void => { onBootSignal('SIGTERM') }
+  const onBootSighup = (): void => { onBootSignal('SIGHUP') }
+  const detachBootSignals = (): void => {
+    process.off('SIGINT', onBootSigint)
+    process.off('SIGTERM', onBootSigterm)
+    process.off('SIGHUP', onBootSighup)
+  }
+  process.on('SIGINT', onBootSigint)
+  process.on('SIGTERM', onBootSigterm)
+  process.on('SIGHUP', onBootSighup)
+  const handOffBootSignals = (): void => {
+    bootSignalOwner = false
+    detachBootSignals()
+  }
   try {
     const { connect } = await import('./dsh/connection.js')
     pendingConnection = connect({
@@ -742,6 +782,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
+      signal: connectAbort.signal,
     })
     // `runTui` observes this promise; catching here keeps an aborted boot from surfacing an
     // unhandled rejection if the TUI module never gets to attach it.
@@ -752,6 +793,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       mode,
       fullscreen: values.inline !== true,
       pendingConnection,
+      abortConnect: () => { connectAbort.abort() },
+      onSignalHandoff: handOffBootSignals,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
       ...(values['continue'] === true ? { continueSession: true } : {}),
@@ -759,16 +802,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(resume.resumePicker ? { resumePicker: true } : {}),
     })
   } catch (error) {
-    // `import('./tui.js')` (or anything before `runTui` took ownership) failed: close the
-    // connection that was already starting so no dsh child or overlay temp dir leaks.
+    // `import('./tui.js')` (or anything before `runTui` took ownership) failed: abort and
+    // close the connection that was already starting so no dsh child or overlay temp dir
+    // leaks.
+    connectAbort.abort()
     if (pendingConnection !== undefined) {
       void pendingConnection.then(connection => connection.close().catch(() => {}), () => {})
     }
     throw error
   } finally {
-    process.off('SIGINT', restoreRawMode)
-    process.off('SIGTERM', restoreRawMode)
-    process.off('SIGHUP', restoreRawMode)
+    // Never leave the pre-runTui handlers installed: `runTui` detaches them at handoff, and
+    // a failed import or early return still cleans them up here.
+    detachBootSignals()
   }
 }
 

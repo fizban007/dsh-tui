@@ -358,6 +358,14 @@ export class FlareAdapter extends LlmAdapter {
      * @type {Promise<any> | undefined}
      */
     this.capabilitiesPromise = undefined;
+    /**
+     * The shared state behind {@link capabilitiesPromise}: the underlying RPC runs on its
+     * own `AbortController` (never a single caller's signal) and every waiter is
+     * ref-counted, so one caller aborting never cancels an unaborted caller's read and the
+     * shared RPC is cancelled only once every active waiter has aborted.
+     * @type {{ promise: Promise<any>, controller: AbortController, waiters: number } | undefined}
+     */
+    this.capabilitiesShare = undefined;
     this.trunkSeq = 0;
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
@@ -523,8 +531,11 @@ export class FlareAdapter extends LlmAdapter {
     // stale and must not repopulate the cache or re-emit for this server.
     this.endpointGen += 1;
     // Nobody may join a read that was started against the previous endpoint: the probe's
-    // own answer becomes the cache right below.
+    // own answer becomes the cache right below. The stale read keeps running for its own
+    // waiters (it holds its share through its local reference), but it is no longer this
+    // adapter's in-flight read.
     this.capabilitiesPromise = undefined;
+    this.capabilitiesShare = undefined;
     // Replace the cache with the probe result: the old server's capabilities never apply.
     this.capabilitiesCache = { at: Date.now(), value: capabilities };
     this.emitCapabilities(capabilities);
@@ -602,28 +613,85 @@ export class FlareAdapter extends LlmAdapter {
     // Coalesce: one in-flight read serves every concurrent caller (the startup budget warm
     // and `initialize`'s resolveModel, then the first turn), so a launch issues one
     // GetCapabilities RPC instead of two concurrent ones (v0.6.2 P5).
-    if (this.capabilitiesPromise !== undefined) return await this.capabilitiesPromise;
-    // Capture the generation (and client) before awaiting: a `/servers` switch can commit
-    // while this read is in flight, and an old server's answer must never poison the new
-    // server's cache or re-emit capabilities for it.
-    const gen = this.endpointGen;
-    const client = this.client;
-    const promise = (async () => {
-      const value = await client.getCapabilities(signal);
-      if (gen === this.endpointGen) {
-        this.capabilitiesCache = { at: Date.now(), value };
-        this.emitCapabilities(value);
+    //
+    // The shared read runs on its own AbortController and every waiter is ref-counted
+    // (startup audit M1): a caller's signal cancels only that caller's wait — an aborting
+    // initiator never cross-cancels an unaborted joiner, and an aborting joiner is released
+    // at once instead of being ignored until the initiator's read finishes. The underlying
+    // RPC is cancelled only once every active waiter has aborted.
+    let share = this.capabilitiesShare;
+    if (share === undefined || this.capabilitiesPromise !== share.promise) {
+      // Capture the generation (and client) before awaiting: a `/servers` switch can commit
+      // while this read is in flight, and an old server's answer must never poison the new
+      // server's cache or re-emit capabilities for it.
+      const gen = this.endpointGen;
+      const client = this.client;
+      const controller = new AbortController();
+      const promise = (async () => {
+        const value = await client.getCapabilities(controller.signal);
+        if (gen === this.endpointGen) {
+          this.capabilitiesCache = { at: Date.now(), value };
+          this.emitCapabilities(value);
+        }
+        return value;
+      })();
+      share = { promise, controller, waiters: 0 };
+      this.capabilitiesShare = share;
+      this.capabilitiesPromise = promise;
+      const clear = () => {
+        // Only clear our own slot: a `/servers` switch drops it (or the new endpoint's read
+        // replaces it), and a stale settle must not wipe that later read.
+        if (this.capabilitiesPromise === promise) {
+          this.capabilitiesPromise = undefined;
+          this.capabilitiesShare = undefined;
+        }
+      };
+      promise.then(clear, clear);
+    }
+    const waiting = share;
+    waiting.waiters += 1;
+    let settled = false;
+    let onAbort;
+    /** Leave the waiter set exactly once, always detaching this caller's abort listener. */
+    const release = (aborted) => {
+      if (settled) return;
+      settled = true;
+      if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort);
+      waiting.waiters -= 1;
+      if (aborted && waiting.waiters === 0) {
+        // Every active waiter has aborted: cancel the shared RPC and detach it so the next
+        // caller starts a fresh read instead of joining one that is being cancelled.
+        if (this.capabilitiesShare === waiting) {
+          this.capabilitiesPromise = undefined;
+          this.capabilitiesShare = undefined;
+        }
+        waiting.controller.abort();
       }
-      return value;
-    })();
-    this.capabilitiesPromise = promise;
-    const clear = () => {
-      // Only clear our own slot: a `/servers` switch drops it (or the new endpoint's read
-      // replaces it), and a stale settle must not wipe that later read.
-      if (this.capabilitiesPromise === promise) this.capabilitiesPromise = undefined;
     };
-    promise.then(clear, clear);
-    return await promise;
+    if (signal === undefined || signal === null) {
+      try {
+        return await waiting.promise;
+      } finally {
+        release(false);
+      }
+    }
+    return await new Promise((resolve, reject) => {
+      onAbort = () => {
+        release(true);
+        reject(new LlmError('Flare request was aborted', 'ABORTED'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      waiting.promise.then(
+        (value) => {
+          release(false);
+          resolve(value);
+        },
+        (error) => {
+          release(false);
+          reject(error);
+        },
+      );
+    });
   }
 
   /**
@@ -1280,6 +1348,13 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   close() {
+    // A pending shared capabilities read belongs to this adapter (startup audit M1):
+    // detach and cancel it so a closed adapter leaves no RPC in flight and no waiter waiting
+    // on a transport that is about to be torn down.
+    const share = this.capabilitiesShare;
+    this.capabilitiesPromise = undefined;
+    this.capabilitiesShare = undefined;
+    share?.controller.abort();
     this.client.close();
   }
 }

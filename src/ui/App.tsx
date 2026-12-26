@@ -898,7 +898,10 @@ export function App({
   /** A local `!<command>` is still running: its card streams output and repaints on the tick. */
   const shellRunning = state.items.some(item => item.kind === 'shell' && item.status === 'running')
   // A profile may be animating while the main turn is idle (Flare's `/btw` cards).
-  const animating = busy || profile?.isActivityAnimating?.(state) === true || shellRunning
+  // `state.connecting` keeps the 50 ms tick alive too: the `Connecting to <profile>…` footer
+  // carries a braille spinner that must turn while the connection is still booting
+  // (v0.6.2 startup audit L1).
+  const animating = busy || profile?.isActivityAnimating?.(state) === true || shellRunning || state.connecting === true
   useEffect(() => {
     if (!busy) { busySince.current = undefined; if (!animating) return }
     busySince.current ??= Date.now()

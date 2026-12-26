@@ -191,6 +191,72 @@ test('a pre-assigned transport stand-in is used without building a stub', async 
   assert.equal(await client.ensureClient(), stand);
 });
 
+// ---- channel construction coalescing and close-during-init (startup audit M2) ---- //
+
+/** A FlareClient whose channel builder is counted instead of opening a real socket. */
+function countingChannelClient() {
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  const built = [];
+  client.buildChannel = (service) => {
+    const stub = {
+      service,
+      closed: false,
+      getCapabilities() {},
+      close() { stub.closed = true; },
+    };
+    built.push(stub);
+    return stub;
+  };
+  return { client, built };
+}
+
+test('concurrent ensureClient calls share one channel instance (startup audit M2)', async () => {
+  const { client, built } = countingChannelClient();
+  const [first, second] = await Promise.all([client.ensureClient(), client.ensureClient()]);
+  assert.equal(first, second, 'both concurrent callers got the exact same channel');
+  assert.equal(built.length, 1, 'only one channel was constructed');
+  assert.equal(client.client, first);
+  // A later call reuses it without constructing anything.
+  assert.equal(await client.ensureClient(), first);
+  assert.equal(built.length, 1);
+  client.close();
+  assert.equal(first.closed, true, 'close releases the shared channel');
+  assert.equal(client.client, undefined);
+});
+
+test('close() during the lazy proto load constructs and leaks zero channels (startup audit M2)', async () => {
+  const { client, built } = countingChannelClient();
+  const pending = client.ensureClient();
+  // The channel construction is still awaiting the lazy proto parse here: closing now must
+  // stop it from ever building a channel on the closed client.
+  client.close();
+  await assert.rejects(pending, /closed/i);
+  assert.equal(built.length, 0, 'no channel was constructed after close()');
+  assert.equal(client.client, undefined);
+  // A closed client refuses later calls too rather than resurrecting a channel.
+  await assert.rejects(client.ensureClient(), /closed/i);
+  assert.equal(built.length, 0);
+});
+
+test('a failed channel construction clears the slot so the next call retries (startup audit M2)', async () => {
+  const { client, built } = countingChannelClient();
+  let attempts = 0;
+  client.buildChannel = (service) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('channel construction failed');
+    const stub = { service, close() {} };
+    built.push(stub);
+    return stub;
+  };
+  await assert.rejects(client.ensureClient(), /channel construction failed/);
+  assert.equal(client.client, undefined);
+  assert.equal(client.clientPromise, undefined, 'the failed construction cleared the slot');
+  const stub = await client.ensureClient();
+  assert.equal(stub, built[0], 'the retry built the channel');
+  assert.equal(attempts, 2);
+  client.close();
+});
+
 test('the proto loader is imported lazily, not at module load', () => {
   const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /^\s*import\s+protoLoader\s+from\s+['"]@grpc\/proto-loader['"]/m);

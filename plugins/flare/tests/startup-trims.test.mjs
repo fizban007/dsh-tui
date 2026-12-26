@@ -28,6 +28,55 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+/**
+ * An AbortSignal wrapper that counts its live listeners, so a test can prove a waiter
+ * detached its abort listener on settle (no listener leaks).
+ */
+function trackedAbort() {
+  const controller = new AbortController();
+  let live = 0;
+  const signal = {
+    get aborted() { return controller.signal.aborted; },
+    addEventListener(type, listener, options) {
+      live += 1;
+      controller.signal.addEventListener(type, listener, options);
+    },
+    removeEventListener(type, listener, options) {
+      live -= 1;
+      controller.signal.removeEventListener(type, listener, options);
+    },
+  };
+  return { controller, signal, listeners: () => live };
+}
+
+/**
+ * A signal-aware `getCapabilities` stand-in: it records the signal the adapter handed it
+ * and rejects when that signal aborts, the way the gRPC transport does.
+ */
+function gatedCapabilities(adapter, gate) {
+  const state = { calls: 0, rpcSignal: undefined, aborted: 0 };
+  adapter.client.getCapabilities = signal => {
+    state.calls += 1;
+    state.rpcSignal = signal;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        state.aborted += 1;
+        reject(new Error('Flare getCapabilities was aborted'));
+      };
+      if (signal?.aborted === true) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      gate.promise.then(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ model_id: 'local/model', max_model_len: 65536 });
+      });
+    });
+  };
+  return state;
+}
+
 test('concurrent capability reads share one GetCapabilities RPC and one notification', async () => {
   const adapter = makeAdapter();
   const gate = deferred();
@@ -214,4 +263,92 @@ test('resolveModel reuses a warmup read that answers inside its grace period', a
   assert.deepEqual(info.reasoning.efforts, [{ id: 'high', name: 'high' }]);
   await warm;
   adapter.close();
+});
+
+// ---- coalesced capability reads and per-waiter cancellation (startup audit M1) ---- //
+
+test('one caller aborting does not cancel an unaborted caller shared capability read (M1)', async () => {
+  const adapter = makeAdapter();
+  const gate = deferred();
+  const state = gatedCapabilities(adapter, gate);
+  const callerA = trackedAbort();
+  const first = adapter.capabilities(callerA.signal);
+  const second = adapter.capabilities();
+  assert.equal(state.calls, 1, 'one shared GetCapabilities RPC');
+  callerA.controller.abort();
+  await assert.rejects(first, /aborted/);
+  assert.equal(state.rpcSignal.aborted, false, 'the shared RPC keeps running for the unaborted waiter');
+  assert.equal(state.aborted, 0, 'the transport call was not cancelled');
+  assert.equal(callerA.listeners(), 0, 'the aborted waiter detached its abort listener');
+  gate.resolve();
+  assert.equal((await second).model_id, 'local/model', 'the unaborted caller still gets its answer');
+  assert.equal(state.aborted, 0);
+  adapter.close();
+});
+
+test('an aborting joiner is released at once while the initiator read continues (M1)', async () => {
+  const adapter = makeAdapter();
+  const gate = deferred();
+  const state = gatedCapabilities(adapter, gate);
+  const initiator = adapter.capabilities();
+  const joiner = trackedAbort();
+  const joined = adapter.capabilities(joiner.signal);
+  assert.equal(state.calls, 1, 'the joiner shares the initiator RPC');
+  joiner.controller.abort();
+  // The joiner rejects while the RPC is still pending — it is never held until the
+  // initiator's slow read answers.
+  const outcome = await Promise.race([
+    joined.then(() => 'resolved', error => error),
+    new Promise(resolve => { const timer = setTimeout(() => resolve('timeout'), 250); timer.unref?.(); }),
+  ]);
+  assert.ok(outcome instanceof Error, `the joiner rejected promptly (got ${String(outcome)})`);
+  assert.match(outcome.message, /aborted/);
+  assert.equal(state.rpcSignal.aborted, false, 'the initiator RPC was not cancelled');
+  assert.equal(joiner.listeners(), 0, 'the joiner detached its abort listener');
+  gate.resolve();
+  assert.equal((await initiator).model_id, 'local/model', 'the initiator still resolves');
+  adapter.close();
+});
+
+test('the shared RPC is cancelled only once every active waiter has aborted (M1)', async () => {
+  const adapter = makeAdapter();
+  const gate = deferred();
+  const state = gatedCapabilities(adapter, gate);
+  const callerA = trackedAbort();
+  const callerB = trackedAbort();
+  const first = adapter.capabilities(callerA.signal);
+  const second = adapter.capabilities(callerB.signal);
+  assert.equal(state.calls, 1);
+  callerA.controller.abort();
+  await assert.rejects(first, /aborted/);
+  assert.equal(state.rpcSignal.aborted, false, 'one waiter remains active');
+  assert.equal(state.aborted, 0);
+  callerB.controller.abort();
+  await assert.rejects(second, /aborted/);
+  assert.equal(state.rpcSignal.aborted, true, 'the last waiter aborting cancels the shared RPC');
+  assert.equal(state.aborted, 1);
+  assert.equal(callerA.listeners(), 0);
+  assert.equal(callerB.listeners(), 0);
+  // The cancelled read no longer owns the in-flight slot: the next call starts fresh.
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(adapter.capabilitiesPromise, undefined, 'the cancelled read cleared the slot');
+  gate.resolve();
+  const fresh = await adapter.capabilities();
+  assert.equal(fresh.model_id, 'local/model');
+  assert.equal(state.calls, 2, 'a new RPC was issued after the cancelled one');
+  adapter.close();
+});
+
+test('closing the adapter aborts and detaches an in-flight shared capability read (M1)', async () => {
+  const adapter = makeAdapter();
+  const gate = deferred();
+  const state = gatedCapabilities(adapter, gate);
+  const waiter = trackedAbort();
+  const pending = adapter.capabilities(waiter.signal);
+  adapter.close();
+  assert.equal(state.rpcSignal.aborted, true, 'close cancels the shared RPC');
+  await assert.rejects(pending, /aborted/);
+  assert.equal(adapter.capabilitiesPromise, undefined);
+  assert.equal(adapter.capabilitiesShare, undefined);
+  assert.equal(waiter.listeners(), 0);
 });

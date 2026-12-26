@@ -96,6 +96,17 @@ export class FlareClient {
      * @type {any}
      */
     this.client = undefined;
+    /**
+     * The in-flight channel construction, so concurrent first RPCs share one channel
+     * instead of each constructing (and leaking) their own (startup audit M2).
+     * @type {Promise<any> | undefined}
+     */
+    this.clientPromise = undefined;
+    /**
+     * Whether `close()` ran. A channel construction still awaiting the proto parse then
+     * refuses to build a channel instead of leaking one on a closed client (audit M2).
+     */
+    this.closed = false;
   }
 
   /**
@@ -104,16 +115,41 @@ export class FlareClient {
    * Callers use `this.client ?? await this.ensureClient()`: once the stub exists the `??`
    * short-circuits, so no await runs and an RPC still reaches its first write in the same
    * turn (a signal aborted right after the call cancels the stream instead of racing it).
+   *
+   * Concurrent callers share one construction promise, so two parallel first RPCs open one
+   * channel rather than two (the loser used to overwrite the field and leak its channel,
+   * startup audit M2). A `close()` landing while the lazy proto load is still in flight sets
+   * `closed`, and the construction then rejects without ever creating a channel.
    */
   async ensureClient() {
-    if (this.client === undefined) {
-      const service = await continuationService();
-      this.client = new service(
-        this.target,
-        this.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
-      );
+    if (this.client !== undefined) return this.client;
+    if (this.clientPromise === undefined) {
+      if (this.closed) throw new LlmError('Flare client was closed', 'ABORTED');
+      const promise = (async () => {
+        const service = await continuationService();
+        if (this.closed) throw new LlmError('Flare client was closed', 'ABORTED');
+        if (this.client === undefined) this.client = this.buildChannel(service);
+        return this.client;
+      })();
+      this.clientPromise = promise;
+      const clear = () => {
+        if (this.clientPromise === promise) this.clientPromise = undefined;
+      };
+      promise.then(clear, clear);
     }
-    return this.client;
+    return await this.clientPromise;
+  }
+
+  /**
+   * Build the grpc channel stub for one generated service constructor. A method so a test
+   * can count channels without opening real sockets.
+   * @param {any} service the generated `ContinuationService` constructor
+   */
+  buildChannel(service) {
+    return new service(
+      this.target,
+      this.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
+    );
   }
 
   /** Build fresh metadata for one request. */
@@ -314,6 +350,9 @@ export class FlareClient {
 
   close() {
     // A client that never made an RPC has no channel to close (the stub is built lazily).
+    // `closed` also stops a channel construction still awaiting the proto parse from
+    // creating one afterwards (startup audit M2).
+    this.closed = true;
     this.client?.close?.();
     this.client = undefined;
   }
