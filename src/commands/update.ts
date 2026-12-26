@@ -1380,19 +1380,22 @@ function installRecoveryCommand(packageRoot: string): string {
 
 /**
  * How to put the checkout back on `previousHead` by hand without discarding work
- * (Round-3 R08).
+ * (Round-3 R08, v0.6.4 H15).
  *
- * `git reset --keep` moves the branch and rewrites the files the two commits differ in while
- * refusing — never silently discarding — an untracked or modified file in the way, so the
- * recovery never needs `git stash --include-untracked` (which misses ignored files) or
+ * Every worktree write goes through `git checkout --no-overwrite-ignore`, so an ignored file
+ * written since the update made git refuse instead of silently replacing it — the recipe
+ * never needs `git stash --include-untracked` (which misses ignored files) or
  * `git reset --hard` (which drops whatever the working tree holds) and never pops a stash
- * this update did not create.
+ * this update did not create. On a branch the detached checkout puts the worktree at
+ * `previousHead` first, then the branch is moved to that commit without touching the
+ * worktree (`git update-ref`) and `HEAD` re-attaches to it (`git symbolic-ref`).
  */
 function manualRollbackCommand(packageRoot: string, previousBranch: string | null, previousHead: string): string {
-  const target = previousBranch === null
-    ? `--detach ${shellQuote(previousHead)}`
-    : shellQuote(previousBranch)
-  return `cd ${shellQuote(packageRoot)} && git checkout ${target} && git reset --keep ${shellQuote(previousHead)} && npm run build`
+  const build = 'npm run build'
+  if (previousBranch === null) {
+    return `cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && ${build}`
+  }
+  return `cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && git update-ref refs/heads/${shellQuote(previousBranch)} ${shellQuote(previousHead)} && git symbolic-ref HEAD refs/heads/${shellQuote(previousBranch)} && ${build}`
 }
 
 /** Lock file name kept inside the checkout's git directory while an update runs. */
@@ -1958,6 +1961,97 @@ async function supportsNoOverwriteIgnore(
   return major > 2 || (major === 2 && minor >= 14)
 }
 
+/** Outcome of one write-time-protected worktree rollback move. */
+interface RollbackMove {
+  ok: boolean
+  /** Why the move failed; empty when `ok`. */
+  failure: string
+}
+
+/**
+ * Move the checkout to `target` with ignored-file protection that holds at WRITE time
+ * (v0.6.4 H15), shared by `dst update --rollback` and the automatic rollback.
+ *
+ * The collision scan runs before this and can only see the files that exist while it scans:
+ * an ignored file saved between that scan and Git writing the worktree (for instance while
+ * `git --version` ran) used to be silently replaced by `git reset --keep`, which has no
+ * `--no-overwrite-ignore`. Every worktree write here is therefore a
+ * `git checkout --no-overwrite-ignore`, which makes git itself refuse the moment an ignored
+ * path is in the way and leaves both the file and `HEAD` untouched. That flag needs Git 2.14+,
+ * so a git without it refuses the rollback before touching anything.
+ *
+ * - Detached (`branch === null`): one protected `git checkout --detach <target>`.
+ * - Branch already at `target`: one protected `git checkout <branch>`.
+ * - Branch elsewhere: step A moves the worktree detached to `target` (protected); step B moves
+ *   `refs/heads/<branch>` with a compare-and-swap against `expectedBranchHead` (`git
+ *   update-ref`), so a branch tip the user moved concurrently is kept — the CAS fails, `HEAD`
+ *   is put back on the branch and the caller reports the concurrent move; step C re-attaches
+ *   `HEAD` to the branch with `git symbolic-ref`, leaving the worktree and index at `target`.
+ */
+async function rollbackWorktreeProtected(params: {
+  packageRoot: string
+  env: NodeJS.ProcessEnv
+  plainRunner: UpdateRunner
+  target: string
+  /** The branch to land on, or `null` for a detached checkout at `target`. */
+  branch: string | null
+  /**
+   * The branch tip the caller expects; when omitted it is read from `refs/heads/<branch>`.
+   * The CAS in step B moves the branch only when its tip is still this commit.
+   */
+  expectedBranchHead?: string
+}): Promise<RollbackMove> {
+  const { packageRoot, env, plainRunner, target, branch } = params
+  const at = target.slice(0, 12)
+  if (!(await supportsNoOverwriteIgnore(plainRunner, packageRoot, env))) {
+    return {
+      ok: false,
+      failure: `safe rollback needs Git 2.14+ (--no-overwrite-ignore is not supported by this git) — nothing was moved`,
+    }
+  }
+  if (branch === null) {
+    const detached = await plainRunner('git', ['checkout', '--detach', '--no-overwrite-ignore', '--quiet', target], { cwd: packageRoot, env })
+    if (!detached.ok) return { ok: false, failure: `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(detached)}` }
+    return { ok: true, failure: '' }
+  }
+  const branchRef = `refs/heads/${branch}`
+  let branchTip = params.expectedBranchHead ?? ''
+  if (branchTip.length === 0) {
+    const tip = await plainRunner('git', ['rev-parse', '--verify', '--quiet', branchRef], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    branchTip = tip.ok ? tip.stdout.trim() : ''
+  }
+  if (branchTip.length === 0) return { ok: false, failure: `cannot read ${branchRef}` }
+  // The branch already stands at the target (a tag was checked out detached, so the branch
+  // never moved): one protected checkout both moves the worktree and re-attaches HEAD.
+  if (branchTip === target) {
+    const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
+    if (!reattach.ok) return { ok: false, failure: `git checkout --no-overwrite-ignore ${branch} failed: ${describeFailure(reattach)}` }
+    return { ok: true, failure: '' }
+  }
+  // Step A: write the worktree at the target detached, protected by git itself. An ignored
+  // file written even microseconds before git updates the files makes git refuse, leaving
+  // both the file and HEAD (still on the branch at its old tip) untouched.
+  const stepA = await plainRunner('git', ['checkout', '--detach', '--no-overwrite-ignore', '--quiet', target], { cwd: packageRoot, env })
+  if (!stepA.ok) return { ok: false, failure: `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(stepA)}` }
+  // Step B: move the branch to the target only when its tip is still the commit the caller
+  // read. A branch the user advanced concurrently fails the CAS; the moved tip is kept and
+  // HEAD goes back to the branch instead of being stranded detached.
+  const update = await plainRunner('git', ['update-ref', '-m', 'dst update rollback', branchRef, target, branchTip], { cwd: packageRoot, env })
+  if (!update.ok) {
+    const restore = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
+    const note = restore.ok ? '' : ` (restoring HEAD to ${branch} also failed: ${describeFailure(restore)})`
+    return {
+      ok: false,
+      failure: `branch ${branch} moved concurrently away from ${branchTip.slice(0, 12)} (git update-ref failed: ${describeFailure(update)})${note}`,
+    }
+  }
+  // Step C: re-attach HEAD to the branch. The worktree and index already hold the target and
+  // the branch ref now names the target, so `HEAD` simply points at it again.
+  const symbolic = await plainRunner('git', ['symbolic-ref', 'HEAD', branchRef], { cwd: packageRoot, env })
+  if (!symbolic.ok) return { ok: false, failure: `git symbolic-ref HEAD ${branchRef} failed: ${describeFailure(symbolic)}` }
+  return { ok: true, failure: '' }
+}
+
 /**
  * `dst update --rollback <rev>`: put a linked checkout back on `<rev>` through the same
  * collision preflight the automatic rollback runs (Round-4 T07).
@@ -1965,10 +2059,11 @@ async function supportsNoOverwriteIgnore(
  * This is the guarded rollback retry a stopped rollback prints. After a failed update whose
  * rollback stopped before touching Git, the user moves the colliding paths aside and runs
  * this; it re-reads the checkout, re-runs the incoming-path collision scan immediately before
- * Git moves (listing every colliding path if any is left), then moves with `git reset --keep`
- * (branch) or `git checkout --detach` and rebuilds. Nothing untracked, ignored or committed is
- * discarded: a collision refuses the retry, and a branch reset keeps its moved tip reachable
- * through the reflog.
+ * Git moves (listing every colliding path if any is left), then moves with the
+ * write-time-protected rollback (a detached checkout plus a CAS branch ref update, v0.6.4
+ * H15) and rebuilds. Nothing untracked, ignored or committed is discarded: a collision
+ * refuses the retry, git itself refuses an ignored file that appears after the scan, and a
+ * branch move keeps its previous tip reachable through the reflog.
  */
 async function updateRollbackTo(ctx: {
   packageRoot: string
@@ -2000,7 +2095,7 @@ async function updateRollbackTo(ctx: {
   const at = target.slice(0, 12)
   const current = currentHead.slice(0, 12)
 
-  // Tracked changes made after the update: `git reset --keep` would refuse or rewrite them,
+  // Tracked changes made after the update: the rollback checkout would refuse or rewrite them,
   // so the retry refuses first and names every path instead.
   const status = await plainRunner('git', ['status', '--porcelain', '--untracked-files=no'], {
     cwd: packageRoot, env, timeoutMs: 30_000,
@@ -2025,30 +2120,29 @@ async function updateRollbackTo(ctx: {
     return failed(`${obstruction.message} — ${current} was left where it was.${colliding}${incomplete}`)
   }
 
-  const overwriteFlag = (await supportsNoOverwriteIgnore(plainRunner, packageRoot, env)) ? ['--no-overwrite-ignore'] : []
-  let moved = true
-  let failure = ''
-  if (branch !== null) {
-    const reset = await plainRunner('git', ['reset', '--keep', target], { cwd: packageRoot, env })
-    if (!reset.ok) {
-      moved = false
-      failure = `git reset --keep ${at} failed: ${describeFailure(reset)}`
-    }
-  } else {
-    const detached = await plainRunner('git', ['checkout', '--detach', ...overwriteFlag, target], { cwd: packageRoot, env })
-    if (!detached.ok) {
-      moved = false
-      failure = `git checkout --detach ${at} failed: ${describeFailure(detached)}`
-    }
-  }
-  if (moved) {
+  // The move itself is write-time protected (v0.6.4 H15): an ignored file that appeared after
+  // the scan above makes git refuse, and a branch tip the user moved concurrently fails the
+  // CAS instead of being overwritten.
+  const move = await rollbackWorktreeProtected({
+    packageRoot,
+    env,
+    plainRunner,
+    target,
+    branch,
+    // On a branch HEAD names its tip, so `currentHead` is the commit the CAS must still see.
+    ...(branch === null ? {} : { expectedBranchHead: currentHead }),
+  })
+  let failure = move.ok ? '' : move.failure
+  if (move.ok) {
     const after = await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
     if (!after.ok || after.stdout.trim() !== target) {
-      moved = false
       failure = `HEAD is at ${after.ok ? after.stdout.trim().slice(0, 12) : 'an unknown commit'} instead of ${at}`
+    } else if (branch !== null) {
+      const onBranch = await plainRunner('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+      if (!onBranch.ok || onBranch.stdout.trim() !== branch) failure = `HEAD is not on branch ${branch}`
     }
   }
-  if (!moved) return failed(`cannot roll back to ${at}: ${failure} — ${current} is still the checkout's HEAD`)
+  if (failure.length > 0) return failed(`cannot roll back to ${at}: ${failure} — the checkout's previous HEAD was ${current}`)
 
   // Rebuild the install at the commit that was rolled back to: `dist/` for the newer commit
   // does not match `previousHead`.
@@ -2069,8 +2163,9 @@ async function updateRollbackTo(ctx: {
  * tag or any ref that is not that branch is checked out detached at `FETCH_HEAD` — no other
  * local branch is ever checked out, moved or reset, so unpushed commits on `dev` (or an
  * untouched `main`) survive a failed update. A rollback puts `previousBranch` back and only
- * runs `git reset --keep` on a branch THIS run actually fast-forwarded — preserving, so
- * untracked content in the way is refused rather than discarded. `dist/` is backed up
+ * moves a branch THIS run actually fast-forwarded, through the write-time-protected
+ * checkout plus CAS ref update of {@link rollbackWorktreeProtected} — so ignored and
+ * untracked content in the way is refused by git rather than discarded. `dist/` is backed up
  * before anything changes so a rollback can restore a working install even when the rollback
  * rebuild itself fails.
  *
@@ -2159,7 +2254,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
    *
    * The clean-tree check that let the update start predates the move and the install. A
    * tracked file edited (or a commit made, or a branch switched) while the install ran would
-   * be destroyed by the `git checkout` + `git reset --keep` of a rollback, so the expected
+   * be destroyed by the checkout and ref update of a rollback, so the expected
    * branch, the expected HEAD, the index and the working tree are all verified first — and so
    * is the untracked or ignored content the rollback's own paths would overwrite (re-audit H06).
    *
@@ -2203,7 +2298,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       }
     }
     // Untracked or ignored content at a path the rollback itself writes: git does not report
-    // it in the status above, and `git reset --keep` would overwrite an ignored file or an
+    // it in the status above, and an unprotected checkout would overwrite an ignored file or an
     // untracked directory there silently (re-audit H06). Probed from wherever HEAD is now, so
     // a moved branch or HEAD (Round-5 U05) still enumerates the collisions the rollback would
     // hit rather than leaving the guidance without them.
@@ -2302,7 +2397,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     }
     // The clean check that let the update start says nothing about what changed while it ran:
     // a tracked file edited (or a commit made) during the install would be discarded by the
-    // `git checkout` + `git reset --keep` below, and untracked or ignored content at a path
+    // rollback's checkout and ref update below, and untracked or ignored content at a path
     // the rollback writes would be overwritten. When the checkout is no longer where the
     // move left it, the rollback stops with the user's work intact instead of resetting it.
     const obstruction = await rollbackObstruction(state)
@@ -2313,7 +2408,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       // revisions are printed instead.
       //
       // Round-4 T07: while ANY collision remains — or the scan could not check every
-      // incoming path — no manual `checkout`/`reset --keep` recipe is printed at all. Moving
+      // incoming path — no manual checkout/ref-update recipe is printed at all. Moving
       // Git by hand after clearing only the first named path overwrote the rest, so the
       // advice points at `dst update --rollback <commit>` instead: the guarded retry that
       // re-runs this very collision scan immediately before Git moves.
@@ -2362,47 +2457,34 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       manifestsChanged = changed.ok && changed.stdout.trim().length > 0
     }
     // Restore git state: back onto the branch the user was on (a detached checkout is undone
-    // by that checkout; no other branch is ever touched), then reset THAT branch only when
-    // its own HEAD still differs from `previousHead` — a branch this run never moved (or a
-    // no-op merge) is already at `previousHead` and its unpushed commits stay put.
+    // by that checkout; no other branch is ever touched), moving THAT branch to `previousHead`
+    // with a compare-and-swap against the tip it holds now — a branch this run never moved
+    // (or a no-op merge) is already at `previousHead` and its unpushed commits stay put.
     //
-    // `reset --keep`, not `--hard`: it moves the branch and updates the files that differ
-    // while refusing an untracked file in the way, instead of discarding whatever the
-    // working tree holds (re-audit H06). The colliding paths it cannot see — ignored files
-    // and untracked directories — were already ruled out by rollbackObstruction.
+    // Every worktree write is a `git checkout --no-overwrite-ignore` (v0.6.4 H15): ignored
+    // files have no `--keep` protection under `git reset --keep`, so git itself refuses if one
+    // appeared after `rollbackObstruction`'s scan and both the file and HEAD stay as they were.
     let restored = true
-    let verified = false
     let gitFailure = ''
-    if (previousBranch !== null) {
-      const back = await plainRunner('git', ['checkout', '--quiet', previousBranch], { cwd: packageRoot, env })
-      if (!back.ok) {
-        restored = false
-        gitFailure = `git checkout ${previousBranch} failed: ${describeFailure(back)}`
-      } else {
-        const onBranch = await readCheckoutState()
-        if (onBranch.branch !== previousBranch) {
-          restored = false
-          gitFailure = `HEAD is not on branch ${previousBranch}`
-        } else if (onBranch.head !== previousHead) {
-          const reset = await plainRunner('git', ['reset', '--keep', previousHead], { cwd: packageRoot, env })
-          if (!reset.ok) {
-            restored = false
-            gitFailure = `git reset --keep ${restoreLabel} failed: ${describeFailure(reset)}`
-          }
-        } else {
-          verified = true
-        }
-      }
-    } else {
-      const detached = await plainRunner('git', ['checkout', '--detach', '--quiet', previousHead], { cwd: packageRoot, env })
-      if (!detached.ok) {
-        restored = false
-        gitFailure = `git checkout --detach ${restoreLabel} failed: ${describeFailure(detached)}`
-      }
+    const restoreMove = await rollbackWorktreeProtected({
+      packageRoot,
+      env,
+      plainRunner,
+      target: previousHead,
+      branch: previousBranch,
+      // On the user's own branch the rollback state's HEAD is that branch's tip: the CAS
+      // moves it only if it is still the commit this run left behind.
+      ...(previousBranch !== null && state.branch === previousBranch && state.head.length > 0
+        ? { expectedBranchHead: state.head }
+        : {}),
+    })
+    if (!restoreMove.ok) {
+      restored = false
+      gitFailure = restoreMove.failure
     }
-    // Verify the restore really landed before claiming it: a checkout or reset that reported
-    // success but left HEAD elsewhere is a failed rollback, not a rollback.
-    if (restored && !verified) {
+    // Verify the restore really landed before claiming it: a checkout or ref update that
+    // reported success but left HEAD elsewhere is a failed rollback, not a rollback.
+    if (restored) {
       const finalState = await readCheckoutState()
       if (finalState.head === '' || finalState.head !== previousHead) {
         restored = false

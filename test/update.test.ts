@@ -169,11 +169,16 @@ function touchDist(root: string): void {
 
 /**
  * A scripted checkout runner whose git state behaves like a real repository:
+ * - `--version` reports Git 2.39.2 by default (2.14+ has `--no-overwrite-ignore`), overridable
+ *   through `gitVersion` so the Git < 2.14 refusal can be exercised;
  * - `symbolic-ref --quiet --short HEAD` reports the branch HEAD is on (detached → fails);
- * - `rev-parse HEAD` reports the current commit;
- * - a merge or detached checkout moves HEAD (a no-op merge leaves it where it was), and the
- *   rollback commands (`git checkout --quiet <branch>`, `git reset --keep <sha>`,
- *   `git checkout --detach --quiet <sha>`) move it back exactly as git would — so the
+ * - `rev-parse HEAD` reports the current commit and `rev-parse --verify --quiet
+ *   refs/heads/<branch>` the branch tip;
+ * - a merge or detached checkout moves HEAD (a no-op merge leaves it where it was); the
+ *   write-time-protected rollback commands (`git checkout --detach --no-overwrite-ignore
+ *   --quiet <sha>`, `git checkout --no-overwrite-ignore --quiet <branch>`, a CAS `git
+ *   update-ref` against the expected tip — failing when the branch moved — and `git
+ *   symbolic-ref HEAD refs/heads/<branch>`) move state exactly as git would, so the
  *   rollback's own verification reads see real state;
  * - everything else comes from the `rules` (first matching prefix wins) or succeeds.
  */
@@ -184,6 +189,8 @@ function scriptedCheckout(
     head?: string
     moved?: string
     noopMerge?: boolean
+    /** The `git --version` answer the scripted git reports (default: Git 2.39.2). */
+    gitVersion?: string
     onCall?: (call: Call) => void
     /** Per-call response for commands no rule matches (e.g. a build that fails once). */
     respond?: (key: string, call: Call) => UpdateRunnerResult | Promise<UpdateRunnerResult> | undefined
@@ -213,22 +220,39 @@ function scriptedCheckout(
         break
       }
     }
+    if (answer === undefined && key === 'git --version') {
+      answer = { ...OK, stdout: `${options.gitVersion ?? 'git version 2.39.2'}\n` }
+    }
     if (answer === undefined && key === 'git symbolic-ref --quiet --short HEAD') {
       answer = onBranch === null
         ? { ok: false, status: 1, stdout: '', stderr: '' }
         : { ...OK, stdout: `${onBranch}\n` }
     }
     if (answer === undefined && key === 'git rev-parse HEAD') answer = { ...OK, stdout: `${currentHead}\n` }
+    if (answer === undefined && key.startsWith('git rev-parse --verify --quiet refs/heads/')) {
+      answer = { ...OK, stdout: `${branchHead}\n` }
+    }
+    if (answer === undefined && cmd === 'git' && args[0] === 'update-ref') {
+      // The rollback's CAS branch move: `git update-ref -m <msg> refs/heads/<branch> <new>
+      // <expected>`. It lands only while the branch tip is still the expected commit.
+      const positional = args.slice(args.indexOf('-m') >= 0 ? args.indexOf('-m') + 2 : 1)
+      const ref = positional[0] ?? ''
+      const expected = positional[2]
+      const name = ref.replace(/^refs\/heads\//, '')
+      answer = name === branch && branch !== null && expected !== undefined && branchHead !== expected
+        ? { ok: false, status: 1, stdout: '', stderr: 'fatal: cannot lock ref' }
+        : { ...OK }
+    }
     if (answer === undefined) answer = options.respond?.(key, call)
     if (answer === undefined) answer = { ...OK }
     // Model the git state changes of the commands the update and its rollback run.
     // (A `respond` hook may answer asynchronously; its state changes are modelled by the
     // hook itself — the default table below only covers synchronous answers.)
     if (!(answer instanceof Promise) && answer.ok) {
-      if (key === 'git merge --ff-only FETCH_HEAD' && !options.noopMerge && onBranch !== null) {
+      if (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD' && !options.noopMerge && onBranch !== null) {
         branchHead = moved
         currentHead = moved
-      } else if (key === 'git checkout --detach FETCH_HEAD' && !options.noopMerge) {
+      } else if (key === 'git checkout --detach --no-overwrite-ignore FETCH_HEAD' && !options.noopMerge) {
         currentHead = moved
         onBranch = null
       } else if (key.startsWith('git checkout --quiet ')) {
@@ -238,6 +262,19 @@ function scriptedCheckout(
       } else if (key.startsWith('git checkout --detach --quiet ')) {
         currentHead = key.slice('git checkout --detach --quiet '.length).trim()
         onBranch = null
+      } else if (key.startsWith('git checkout --detach --no-overwrite-ignore --quiet ')) {
+        currentHead = key.slice('git checkout --detach --no-overwrite-ignore --quiet '.length).trim()
+        onBranch = null
+      } else if (key.startsWith('git checkout --no-overwrite-ignore --quiet ')) {
+        const name = key.slice('git checkout --no-overwrite-ignore --quiet '.length).trim()
+        onBranch = name
+        currentHead = name === branch ? branchHead : head
+      } else if (key.startsWith('git update-ref -m dst update rollback refs/heads/')) {
+        const rest = key.slice('git update-ref -m dst update rollback refs/heads/'.length).split(' ')
+        const target = rest[1]
+        if (target !== undefined && target.length > 0) branchHead = target
+      } else if (key.startsWith('git symbolic-ref HEAD refs/heads/')) {
+        onBranch = key.slice('git symbolic-ref HEAD refs/heads/'.length).trim()
       } else if (key.startsWith('git reset --keep ')) {
         const target = key.slice('git reset --keep '.length).trim()
         currentHead = target
@@ -279,10 +316,9 @@ const ROLLBACK_INCOMING_PATHS = `git diff-tree -r --no-renames --name-only --dif
 const UPDATE_INCOMING_PATHS = `git diff-tree -r --no-renames --name-only --diff-filter=A -z ${HEAD_COMMIT} FETCH_HEAD`
 
 /**
- * The git capability probe for `--no-overwrite-ignore` (Round-3 R07). A scripted git that
- * answers nothing for `git --version` (the default `{ ok: true, stdout: '' }`) advertises no
- * version, so the flag is left off and the recorded merge/checkout commands stay as they were;
- * the real-Git tests exercise the flag itself.
+ * The git capability probe for `--no-overwrite-ignore` (Round-3 R07, v0.6.4 H15). The
+ * scripted git answers Git 2.39.2 by default, so every rollback path is write-time protected;
+ * a test exercises the Git < 2.14 refusal by passing `gitVersion: 'git version 2.13.7'`.
  */
 const GIT_VERSION = 'git --version'
 
@@ -797,7 +833,7 @@ describe('runUpdate: linked git checkout mode', () => {
       `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       // Where HEAD ended up: `main` moved to the release commit.
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
@@ -866,7 +902,7 @@ describe('runUpdate: linked git checkout mode', () => {
       GIT_VERSION,
       'git rev-parse --verify --quiet refs/tags/v0.6.0',
       // A tag is checked out detached at the fetched commit: no local branch is touched.
-      'git checkout --detach FETCH_HEAD',
+      'git checkout --detach --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -891,7 +927,7 @@ describe('runUpdate: linked git checkout mode', () => {
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
       'git rev-parse --verify --quiet refs/tags/release',
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -936,24 +972,25 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
       // B3: the failed build puts the checkout back on the branch it fast-forwarded. The
       // rollback reads git's real state first (HEAD + branch), re-checks that the checkout is
       // still clean and where the move left it (B07), compares dependency manifests between
-      // the two commits, checks the branch out again, sees its HEAD still moved and resets it
-      // to the commit it was on, verifies the restore actually landed…
+      // the two commits, then moves with the write-time-protected rollback (H15): a detached
+      // checkout at the previous commit, a CAS `git update-ref` of the branch and a
+      // `git symbolic-ref` re-attach, then verifies the restore actually landed…
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
-      'git checkout --quiet main',
-      'git rev-parse HEAD',
-      'git symbolic-ref --quiet --short HEAD',
-      `git reset --keep ${HEAD}`,
+      GIT_VERSION,
+      `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`,
+      `git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`,
+      'git symbolic-ref HEAD refs/heads/main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       // …and rebuilds `dist/` from it.
@@ -969,7 +1006,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
         ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
         ['git diff --name-only', { stdout: '' }],
         ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
-        ['git reset --keep', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['git update-ref', { ok: false, status: 128, stdout: '', stderr: 'fatal: cannot lock ref' }],
       ],
     )
     const io = collect()
@@ -977,11 +1014,12 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (git reset --keep ${HEAD.slice(0, 12)} failed: fatal: could not reset) — HEAD is at ${MOVED.slice(0, 12)} on main and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout main && git reset --keep ${HEAD} && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (branch main moved concurrently away from ${MOVED.slice(0, 12)} (git update-ref failed: fatal: cannot lock ref)) — HEAD is at ${MOVED.slice(0, 12)} on main and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout --no-overwrite-ignore --detach ${HEAD} && git update-ref refs/heads/main ${HEAD} && git symbolic-ref HEAD refs/heads/main && npm run build`,
     ])
-    // No rebuild was attempted once the reset failed, and no rollback was claimed.
+    // No rebuild was attempted once the ref update failed, and no rollback was claimed.
     expect(calls.filter(call => callKey(call) === 'npm run build')).toHaveLength(1)
-    expect(calls.map(callKey).at(-1)).toBe(`git reset --keep ${HEAD}`)
+    // HEAD is restored to the branch the CAS left at its moved tip.
+    expect(calls.map(callKey).at(-1)).toBe('git checkout --no-overwrite-ignore --quiet main')
   })
 
   it('rolls back when installing dependencies fails after the merge', async () => {
@@ -1002,17 +1040,18 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
     expect(await runUpdate({
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
-    expect(calls.map(callKey).slice(-13)).toEqual([
+    expect(calls.map(callKey).slice(-14)).toEqual([
+      'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
-      'git checkout --quiet main',
-      'git rev-parse HEAD',
-      'git symbolic-ref --quiet --short HEAD',
-      `git reset --keep ${HEAD}`,
+      GIT_VERSION,
+      `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`,
+      `git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`,
+      'git symbolic-ref HEAD refs/heads/main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1038,7 +1077,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       `git fetch --no-tags -- ${repo} v0.5.0`,
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -1072,7 +1111,7 @@ describe('runUpdate: checkout rollback and repo/ref consistency (B3, B4)', () =>
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
       'git rev-parse --verify --quiet refs/tags/release',
-      'git checkout --detach FETCH_HEAD',
+      'git checkout --detach --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -1142,7 +1181,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git rev-parse --verify --quiet refs/tags/dev',
       // Not the branch the user is on: the fetched commit is checked out detached, so the
       // local `dev` branch (with its unpushed commits) is never touched.
-      'git checkout --detach FETCH_HEAD',
+      'git checkout --detach --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -1154,7 +1193,10 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
-      'git checkout --quiet main',
+      // `main` is already at previousHead: one write-time-protected checkout re-attaches it.
+      GIT_VERSION,
+      'git rev-parse --verify --quiet refs/heads/main',
+      'git checkout --no-overwrite-ignore --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1197,7 +1239,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
       'git rev-parse --verify --quiet refs/tags/v0.5.0',
-      'git checkout --detach FETCH_HEAD',
+      'git checkout --detach --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       `npm install --include=dev --prefix ${root} --no-package-lock`,
       'npm run build',
@@ -1208,7 +1250,9 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
-      'git checkout --quiet main',
+      GIT_VERSION,
+      'git rev-parse --verify --quiet refs/heads/main',
+      'git checkout --no-overwrite-ignore --quiet main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1251,7 +1295,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       // Forward install (frozen lockfile, as before).
       'pnpm --version',
@@ -1265,10 +1309,10 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       MANIFEST_DIFF,
-      'git checkout --quiet main',
-      'git rev-parse HEAD',
-      'git symbolic-ref --quiet --short HEAD',
-      `git reset --keep ${HEAD}`,
+      GIT_VERSION,
+      `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`,
+      `git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`,
+      'git symbolic-ref HEAD refs/heads/main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'pnpm --version',
@@ -1354,8 +1398,8 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
     // HEAD never moved: no hard reset and no manifest comparison were needed.
     expect(keys).not.toContain(`git reset --keep ${HEAD}`)
     expect(keys.some(key => key.startsWith('git diff --name-only'))).toBe(false)
-    // `main` is checked out again (a no-op), and the backed-up dist/ comes back.
-    expect(keys).toContain('git checkout --quiet main')
+    // `main` is checked out again (a no-op, write-time protected), and the backed-up dist/ comes back.
+    expect(keys).toContain('git checkout --no-overwrite-ignore --quiet main')
     expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
   })
 
@@ -1384,7 +1428,7 @@ describe('runUpdate: branch-safe checkout rollback (N2)', () => {
       packageRoot: root, currentVersion: '0.4.0', ref: 'v0.5.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     const keys = calls.map(callKey)
-    expect(keys).toContain(`git checkout --detach --quiet ${HEAD}`)
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
     expect(keys.some(key => key.startsWith('git checkout --quiet'))).toBe(false)
     expect(keys).not.toContain(`git reset --keep ${HEAD}`)
   })
@@ -1622,7 +1666,7 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       `git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`,
       UPDATE_INCOMING_PATHS,
       GIT_VERSION,
-      'git merge --ff-only FETCH_HEAD',
+      'git merge --ff-only --no-overwrite-ignore FETCH_HEAD',
       'git rev-parse HEAD',
       'pnpm --version',
       'pnpm install --frozen-lockfile',
@@ -1634,10 +1678,10 @@ describe('runUpdate: checkout lockfile cleanliness', () => {
       'git status --porcelain --untracked-files=no',
       ROLLBACK_INCOMING_PATHS,
       `git diff --name-only ${HEAD} ${MOVED_COMMIT} -- package.json pnpm-lock.yaml package-lock.json`,
-      'git checkout --quiet main',
-      'git rev-parse HEAD',
-      'git symbolic-ref --quiet --short HEAD',
-      `git reset --keep ${HEAD}`,
+      GIT_VERSION,
+      `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`,
+      `git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED_COMMIT}`,
+      'git symbolic-ref HEAD refs/heads/main',
       'git rev-parse HEAD',
       'git symbolic-ref --quiet --short HEAD',
       'npm run build',
@@ -1827,7 +1871,9 @@ describe('runUpdate: rollback keeps edits made during the install (B07)', () => 
     expect(git(['rev-parse', 'main'], checkout)).toBe(previous)
     expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
     expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('one\n')
-    expect(calls).toContain(`git reset --keep ${previous}`)
+    // The rollback is write-time protected (H15): detached checkout, CAS ref update, re-attach.
+    expect(calls).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${previous}`)
+    expect(calls.some(key => key.startsWith('git update-ref -m dst update rollback refs/heads/main '))).toBe(true)
     expect(io.errors.join('\n'))
       .toContain(`update failed: npm install failed: ENOSPC; rolled back to ${previous.slice(0, 12)} and rebuilt`)
   }, 30_000)
@@ -1956,7 +2002,7 @@ describe('runUpdate: rollback keeps edits made during the install (B07)', () => 
     expect(run.git(['rev-parse', 'HEAD'], run.checkout)).toBe(run.previous)
     expect(readFileSync(join(run.checkout, 'notes.txt'), 'utf8')).toBe('one\n')
     expect(readFileSync(join(run.checkout, 'scratch.txt'), 'utf8')).toBe('kept\n')
-    expect(run.calls).toContain(`git reset --keep ${run.previous}`)
+    expect(run.calls).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${run.previous}`)
   }, 30_000)
 })
 
@@ -2135,7 +2181,7 @@ describe('runUpdate: forward collisions and rollback guidance (Round-3 R07, R08)
         ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
         ['git diff --name-only', { stdout: '' }],
         ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
-        ['git reset --keep', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['git update-ref', { ok: false, status: 128, stdout: '', stderr: 'fatal: cannot lock ref' }],
       ],
     )
     const io = collect()
@@ -2146,7 +2192,7 @@ describe('runUpdate: forward collisions and rollback guidance (Round-3 R07, R08)
     const message = io.errors.join('\n')
     // Both revisions are printed: the moved tip the branch is on now and the previous commit.
     expect(message).toContain(`HEAD is at ${MOVED_COMMIT.slice(0, 12)} on main and the previous commit is ${HEAD_COMMIT.slice(0, 12)}`)
-    expect(message).toContain(`recover with: cd ${root} && git checkout main && git reset --keep ${HEAD_COMMIT} && npm run build`)
+    expect(message).toContain(`recover with: cd ${root} && git checkout --no-overwrite-ignore --detach ${HEAD_COMMIT} && git update-ref refs/heads/main ${HEAD_COMMIT} && git symbolic-ref HEAD refs/heads/main && npm run build`)
     expect(message).not.toContain('git reset --hard')
     expect(message).not.toContain('git stash')
   })
@@ -2293,7 +2339,7 @@ describe('runUpdate: forward collisions and rollback guidance (Round-3 R07, R08)
     expect(readFileSync(join(checkout, 'a.saved'), 'utf8')).toBe('personal a\n')
     expect(readFileSync(join(checkout, 'b.saved'), 'utf8')).toBe('personal b\n')
     expect(okIo.lines.join('\n')).toContain(`Rolled back dst (checkout) to ${previous.slice(0, 12)}`)
-    expect(retryOk.calls).toContain(`git reset --keep ${previous}`)
+    expect(retryOk.calls).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${previous}`)
     expect(okIo.errors.filter(line => !line.startsWith('warning: using a non-default repository'))).toEqual([])
   }, 30_000)
 })
@@ -2584,19 +2630,50 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
     const root = checkoutRoot('0.5.0')
     const calls: Call[] = []
     let buildCalls = 0
-    let movedYet = false
+    /** Where HEAD points and where `refs/heads/main` points; `detached` until re-attached. */
+    let headCommit = HEAD
+    let branchTip = HEAD
+    let detached = false
     const runner: UpdateRunner = (cmd, args, opts) => {
       calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
       const key = `${cmd} ${args.join(' ')}`
       if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
-      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
-      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${movedYet ? MOVED_COMMIT : HEAD}\n` }
-      if (key === 'git merge --ff-only FETCH_HEAD') {
-        movedYet = true
+      if (key === 'git --version') return { ...OK, stdout: 'git version 2.39.2\n' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') {
+        return detached ? { ok: false, status: 1, stdout: '', stderr: '' } : { ...OK, stdout: 'main\n' }
+      }
+      if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${headCommit}\n` }
+      if (key === 'git rev-parse --verify --quiet refs/heads/main') return { ...OK, stdout: `${branchTip}\n` }
+      if (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD') {
+        branchTip = MOVED_COMMIT
+        headCommit = MOVED_COMMIT
+        return { ...OK }
+      }
+      if (key === `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`) {
+        headCommit = HEAD
+        detached = true
+        return { ...OK }
+      }
+      if (key === 'git checkout --no-overwrite-ignore --quiet main') {
+        headCommit = branchTip
+        detached = false
+        return { ...OK }
+      }
+      if (key.startsWith('git update-ref -m dst update rollback refs/heads/main ')) {
+        const target = args[args.length - 2]
+        if (args[args.length - 1] !== branchTip || target === undefined) {
+          return { ok: false, status: 1, stdout: '', stderr: 'fatal: cannot lock ref' }
+        }
+        branchTip = target
+        return { ...OK }
+      }
+      if (key === 'git symbolic-ref HEAD refs/heads/main') {
+        detached = false
         return { ...OK }
       }
       if (key === `git reset --keep ${HEAD}`) {
-        movedYet = false
+        headCommit = HEAD
+        branchTip = HEAD
         return { ...OK }
       }
       if (key === 'npm run build') {
@@ -2623,10 +2700,11 @@ describe('runUpdate: SIGINT/SIGTERM handling', () => {
     expect(io.lines).toEqual([])
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
     const keys = calls.map(callKey)
-    // The rollback ran with the plain runner: branch restored, branch reset to previousHead,
-    // verified back at previousHead, then rebuilt.
-    expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    // The rollback ran with the plain runner: detached checkout at previousHead, CAS branch
+    // update and symbolic-ref re-attach, verified back at previousHead, then rebuilt.
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED_COMMIT}`)
+    expect(keys).toContain('git symbolic-ref HEAD refs/heads/main')
     expect(keys.at(-1)).toBe('npm run build')
   })
 
@@ -3106,7 +3184,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
    * `onMerge` runs inside the merge command (so a test can deliver a signal at that exact
    * moment); `onAfterMove` runs inside the post-merge `rev-parse HEAD` read (the `afterMove`
    * probe); `mergeMoves: false` models an interrupted merge that never moved HEAD;
-   * `stubbornReset` makes `git reset --keep` claim success without moving HEAD back.
+   * `stubbornReset` makes the protected detached checkout claim success without moving HEAD back.
    */
   function statefulCheckout(options: {
     root: string
@@ -3116,23 +3194,32 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     buildFails?: boolean
     /** Replaces the `npm run build` response (e.g. a build interrupted mid-clean). */
     onBuild?: () => Promise<UpdateRunnerResult> | UpdateRunnerResult
+    /** The write-time-protected detached checkout claims success without moving HEAD. */
     stubbornReset?: boolean
     lockfile?: boolean
     reinstallFails?: boolean
   }): { runner: UpdateRunner; calls: Call[] } {
     const calls: Call[] = []
-    let moved = false
+    /** Where HEAD points (the commit). */
+    let headCommit = HEAD
+    /** Where `refs/heads/main` points. */
+    let branchTip = HEAD
+    /** Whether HEAD is detached (between the protected checkout and symbolic-ref re-attach). */
+    let detached = false
     let revParses = 0
     let frozenInstalls = 0
     const runner: UpdateRunner = (cmd, args) => {
       calls.push({ cmd, args: [...args] })
       const key = `${cmd} ${args.join(' ')}`
       if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git --version') return { ...OK, stdout: 'git version 2.39.2\n' }
       if (key === 'git status --porcelain') return { ...OK, stdout: '' }
-      if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
+      if (key === 'git symbolic-ref --quiet --short HEAD') {
+        return detached ? { ok: false, status: 1, stdout: '', stderr: '' } : { ...OK, stdout: 'main\n' }
+      }
       if (key === 'git rev-parse HEAD') {
         revParses += 1
-        const headOut = `${moved ? MOVED : HEAD}\n`
+        const headOut = `${headCommit}\n`
         // The second read is the post-move check right after the merge/checkout.
         if (revParses === 2 && options.onAfterMove !== undefined) {
           const hook = options.onAfterMove
@@ -3140,21 +3227,60 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
         }
         return { ...OK, stdout: headOut }
       }
-      if (key === 'git merge --ff-only FETCH_HEAD') {
+      if (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD' || key === 'git merge --ff-only FETCH_HEAD') {
         const moves = options.mergeMoves !== false
         if (options.onMerge !== undefined) {
           const hook = options.onMerge
           return Promise.resolve(hook()).then(() => {
-            if (moves) moved = true
+            if (moves) {
+              branchTip = MOVED
+              headCommit = MOVED
+            }
             return { ...OK }
           })
         }
-        if (moves) moved = true
+        if (moves) {
+          branchTip = MOVED
+          headCommit = MOVED
+        }
         return { ...OK }
       }
-      if (key === 'git checkout --quiet main') return { ...OK }
+      if (key === `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`) {
+        if (options.stubbornReset !== true) headCommit = HEAD
+        detached = true
+        return { ...OK }
+      }
+      if (key === 'git checkout --no-overwrite-ignore --quiet main') {
+        detached = false
+        headCommit = branchTip
+        return { ...OK }
+      }
+      if (key === `git rev-parse --verify --quiet refs/heads/main`) {
+        return { ...OK, stdout: `${branchTip}\n` }
+      }
+      if (key.startsWith('git update-ref -m dst update rollback refs/heads/main ')) {
+        const target = args[args.length - 2]
+        const expected = args[args.length - 1]
+        if (expected !== branchTip || target === undefined) {
+          return { ok: false, status: 1, stdout: '', stderr: 'fatal: cannot lock ref' }
+        }
+        branchTip = target
+        return { ...OK }
+      }
+      if (key === 'git symbolic-ref HEAD refs/heads/main') {
+        detached = false
+        return { ...OK }
+      }
+      if (key === 'git checkout --quiet main') {
+        detached = false
+        headCommit = branchTip
+        return { ...OK }
+      }
       if (key === `git reset --keep ${HEAD}`) {
-        if (options.stubbornReset !== true) moved = false
+        if (options.stubbornReset !== true) {
+          headCommit = HEAD
+          branchTip = HEAD
+        }
         return { ...OK }
       }
       if (key.startsWith('git diff --name-only')) {
@@ -3202,8 +3328,9 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     // the commit being restored — the rollback puts the git state back and stops there.
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
-    expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
+    expect(keys).toContain('git symbolic-ref HEAD refs/heads/main')
     // No reinstall and no rebuild: nothing in the working tree was touched by this run.
     expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toHaveLength(0)
@@ -3227,7 +3354,7 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     expect(io.lines).toEqual([])
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     const keys = calls.map(callKey)
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
     // Neither the forward install/build nor a rollback rebuild ran: `dist/` was never
     // touched and already belongs to the commit that was restored.
     expect(keys.filter(key => key === 'npm run build')).toHaveLength(0)
@@ -3295,10 +3422,10 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
       packageRoot: root, currentVersion: '0.4.0', env: {}, runner, stdout: io.stdout, stderr: io.stderr,
     })).toBe(1)
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (HEAD is at ${MOVED.slice(0, 12)} instead of ${HEAD.slice(0, 12)}) — HEAD is at ${MOVED.slice(0, 12)} on main and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout main && git reset --keep ${HEAD} && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (HEAD is at ${MOVED.slice(0, 12)} instead of ${HEAD.slice(0, 12)}) — HEAD is at ${MOVED.slice(0, 12)} on main and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout --no-overwrite-ignore --detach ${HEAD} && git update-ref refs/heads/main ${HEAD} && git symbolic-ref HEAD refs/heads/main && npm run build`,
     ])
     expect(io.errors.join('\n')).not.toContain('rolled back to')
-    expect(calls.map(callKey)).toContain(`git reset --keep ${HEAD}`)
+    expect(calls.map(callKey)).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
   })
 
   it('restores the backed-up dist/ when the rollback reinstall fails', async () => {
@@ -3453,8 +3580,8 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     expect(io.lines).toEqual([])
     expect(io.errors).toEqual([`update interrupted (SIGHUP); rolled back to ${HEAD.slice(0, 12)} and rebuilt`])
     const keys = calls.map(callKey)
-    expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
     expect(readFileSync(join(root, 'dist', 'cli.js'), 'utf8')).toBe('// built\n')
   })
 
@@ -3594,10 +3721,11 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
       const key = `${cmd} ${args.join(' ')}`
       signalOn.set(key, opts.signal !== undefined)
       if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git --version') return { ...OK, stdout: 'git version 2.39.2\n' }
       if (key === 'git status --porcelain') return { ...OK, stdout: '' }
       if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
       if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${moved ? MOVED : HEAD}\n` }
-      if (key === 'git merge --ff-only FETCH_HEAD') {
+      if (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD') {
         // The merge itself completes (it is not abortable) and the signal lands meanwhile.
         return new Promise<UpdateRunnerResult>(resolve => {
           process.kill(process.pid, 'SIGINT')
@@ -3607,6 +3735,15 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
           }, 20)
         })
       }
+      if (key === `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`) {
+        moved = false
+        return { ...OK }
+      }
+      if (key.startsWith('git update-ref -m dst update rollback refs/heads/main ')) {
+        return { ...OK }
+      }
+      if (key === 'git symbolic-ref HEAD refs/heads/main') return { ...OK }
+      if (key === 'git checkout --no-overwrite-ignore --quiet main') return { ...OK }
       if (key === `git reset --keep ${HEAD}`) {
         moved = false
         return { ...OK }
@@ -3626,15 +3763,14 @@ describe('runUpdate: SIGHUP, rollback failures and child process groups (M3, M4,
     expect(io.errors).toEqual([`update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`])
     // The merge is a short local git operation: no abort signal is handed to it, so it
     // cannot be torn in half — the interrupt is noticed right after and rolled back.
-    expect(signalOn.get('git merge --ff-only FETCH_HEAD')).toBe(false)
+    expect(signalOn.get('git merge --ff-only --no-overwrite-ignore FETCH_HEAD')).toBe(false)
     // The network fetch stays abortable so Ctrl-C during a slow fetch ends the run at once.
     expect(signalOn.get(`git fetch --no-tags -- ${DEFAULT_UPDATE_REPO} v0.5.0`)).toBe(true)
     const keys = calls.map(callKey)
-    expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
     // The interrupt landed before the install/build: only git is restored, no rebuild runs.
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
   })
 
   it('stops before the move when a signal lands during the fetch (M6)', async () => {
@@ -4260,7 +4396,7 @@ describe('runUpdate: no-op move rollback, timeout and quoted recovery (zero-bug 
     const { runner, calls } = scriptedCheckout(
       [['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }]],
       {
-        respond: key => (key === 'git merge --ff-only FETCH_HEAD'
+        respond: key => (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD'
           ? { ok: false, status: 1, stdout: '', stderr: 'fatal: Not possible to fast-forward, aborting.\n' }
           : undefined),
       },
@@ -4605,6 +4741,235 @@ describe('runUpdate: Round 3 hardening (M2 error redaction, URL whitespace, loca
   })
 })
 
+describe('runUpdate: write-time protected rollback (v0.6.4 H15)', () => {
+  /**
+   * Release A (v0.5.2) tracks `a.txt` and `b.txt`; release B (v0.6.0) drops both and ignores
+   * them — so a rollback back to A has to create two paths that are ignored in B.
+   */
+  function h15Fixture(): ReturnType<typeof realRollbackFixture> {
+    return realRollbackFixture({
+      beforeOld: dir => {
+        writeFileSync(join(dir, 'a.txt'), 'a old\n')
+        writeFileSync(join(dir, 'b.txt'), 'b old\n')
+      },
+      beforeIncoming: dir => {
+        rmSync(join(dir, 'a.txt'), { force: true })
+        rmSync(join(dir, 'b.txt'), { force: true })
+        writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\na.txt\nb.txt\n')
+      },
+    })
+  }
+
+  /** Land the checkout on release B with a scripted npm and real git. */
+  async function advanceToIncoming(checkout: string, source: string, env: NodeJS.ProcessEnv): Promise<void> {
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') touchDist(checkout)
+        return { ...OK }
+      }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    const code = await runUpdate({
+      packageRoot: checkout, currentVersion: '0.5.2', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr,
+    })
+    expect(code, io.errors.join('\n')).toBe(0)
+  }
+
+  it('refuses a rollback when an ignored file appears during the git --version probe (H15 repro)', async () => {
+    const { source, checkout, previous, env, git } = h15Fixture()
+    await advanceToIncoming(checkout, source, env)
+    const moved = git(['rev-parse', 'HEAD'], checkout)
+    expect(moved).not.toBe(previous)
+
+    // The guarded rollback scans incoming paths, then probes `git --version` before moving.
+    // Recreate `b.txt` inside that probe: the scan already passed, the write is not.
+    let versionCalls = 0
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === '--version') {
+        versionCalls += 1
+        writeFileSync(join(checkout, 'b.txt'), 'personalNEW\n')
+      }
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') touchDist(checkout)
+        return { ...OK }
+      }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.6.0', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr, rollback: previous,
+    })).toBe(1)
+    expect(versionCalls).toBeGreaterThan(0)
+    // Git's own `--no-overwrite-ignore` refused the checkout: the file, HEAD and the branch
+    // are exactly where they were, and release A's `a.txt` was not created.
+    expect(readFileSync(join(checkout, 'b.txt'), 'utf8')).toBe('personalNEW\n')
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(moved)
+    expect(git(['rev-parse', 'main'], checkout)).toBe(moved)
+    expect(existsSync(join(checkout, 'a.txt'))).toBe(false)
+    const message = io.errors.join('\n')
+    expect(message).toContain(`cannot roll back to ${previous.slice(0, 12)}`)
+    expect(message).toContain('--no-overwrite-ignore')
+  }, 30_000)
+
+  it('refuses the automatic rollback when an ignored file appears after its collision scan (H15)', async () => {
+    const { source, checkout, previous, env, git } = h15Fixture()
+    let versionCalls = 0
+    let builds = 0
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === '--version') {
+        versionCalls += 1
+        // The first probe protects the forward merge; the second protects the rollback,
+        // which runs after its own incoming-path scan.
+        if (versionCalls === 2) writeFileSync(join(checkout, 'b.txt'), 'personalNEW\n')
+      }
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') {
+          builds += 1
+          if (builds === 1) return { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }
+          touchDist(checkout)
+        }
+        return { ...OK }
+      }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.5.2', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    expect(versionCalls).toBe(2)
+    const moved = git(['rev-parse', 'main'], checkout)
+    expect(moved).not.toBe(previous)
+    // The ignored file appeared between the scan and git's worktree write: git refused, so
+    // the file and the moved checkout both survive intact.
+    expect(readFileSync(join(checkout, 'b.txt'), 'utf8')).toBe('personalNEW\n')
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(moved)
+    expect(existsSync(join(checkout, 'a.txt'))).toBe(false)
+    const message = io.errors.join('\n')
+    expect(message).toContain('rollback failed')
+    expect(message).toContain('--no-overwrite-ignore')
+  }, 30_000)
+
+  it('refuses a rollback before touching git on Git older than 2.14 (H15)', async () => {
+    const { source, checkout, previous, env, git } = h15Fixture()
+    await advanceToIncoming(checkout, source, env)
+    const moved = git(['rev-parse', 'main'], checkout)
+    expect(moved).not.toBe(previous)
+
+    const calls: string[] = []
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      const key = `${cmd} ${args.join(' ')}`
+      calls.push(key)
+      if (cmd === 'git' && args[0] === '--version') return { ...OK, stdout: 'git version 2.13.7\n' }
+      if (cmd === 'npm' || cmd === 'pnpm') return { ...OK }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.6.0', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr, rollback: previous,
+    })).toBe(1)
+
+    // No write-time protection is available, so the rollback refuses before any git write.
+    expect(calls.some(key => key.startsWith('git checkout') || key.startsWith('git update-ref')
+      || key.startsWith('git symbolic-ref HEAD'))).toBe(false)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(moved)
+    expect(git(['rev-parse', 'main'], checkout)).toBe(moved)
+    expect(existsSync(join(checkout, 'a.txt'))).toBe(false)
+    const message = io.errors.join('\n')
+    expect(message).toContain('Git 2.14+')
+    expect(message).toContain('--no-overwrite-ignore')
+  }, 30_000)
+
+  it('keeps a branch tip that moved concurrently between the checkout and the CAS ref update (H15)', async () => {
+    const { source, checkout, previous, env, git } = realRollbackFixture()
+    await advanceToIncoming(checkout, source, env)
+    const moved = git(['rev-parse', 'main'], checkout)
+    expect(moved).not.toBe(previous)
+    // A commit the branch is advanced onto between step A (detached checkout) and step B.
+    const concurrent = git(['commit-tree', `${moved}^{tree}`, '-p', moved, '-m', 'concurrent commit'], checkout)
+
+    let injected = false
+    const calls: string[] = []
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      const key = `${cmd} ${args.join(' ')}`
+      calls.push(key)
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') touchDist(checkout)
+        return { ...OK }
+      }
+      const result = await defaultRunner(cmd, args, { ...opts, env })
+      if (!injected && key === `git checkout --detach --no-overwrite-ignore --quiet ${previous}` && result.ok) {
+        injected = true
+        git(['update-ref', 'refs/heads/main', concurrent], checkout)
+      }
+      return result
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.6.0', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr, rollback: previous,
+    })).toBe(1)
+    expect(injected).toBe(true)
+    expect(calls).toContain(`git update-ref -m dst update rollback refs/heads/main ${previous} ${moved}`)
+    // The CAS failed: the branch keeps the commit the user landed concurrently and HEAD is
+    // put back on it instead of being stranded detached at the rolled-back commit.
+    expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(concurrent)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(concurrent)
+    expect(git(['symbolic-ref', '--short', 'HEAD'], checkout)).toBe('main')
+    const message = io.errors.join('\n')
+    expect(message).toContain(`branch main moved concurrently away from ${moved.slice(0, 12)}`)
+    expect(message).toContain('git update-ref failed')
+  }, 30_000)
+
+  it('moves a branch back cleanly on an uncontested rollback, keeping the old tip in the reflog (H15 control)', async () => {
+    const { source, checkout, previous, env, git } = realRollbackFixture()
+    await advanceToIncoming(checkout, source, env)
+    const moved = git(['rev-parse', 'main'], checkout)
+    expect(moved).not.toBe(previous)
+
+    const calls: string[] = []
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      calls.push(`${cmd} ${args.join(' ')}`)
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') {
+          rmSync(join(checkout, 'dist'), { recursive: true, force: true })
+          touchDist(checkout)
+        }
+        return { ...OK }
+      }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.6.0', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr, rollback: previous,
+    })).toBe(0)
+    expect(io.errors.filter(line => !line.startsWith('warning: using a non-default repository'))).toEqual([])
+    expect(io.lines.join('\n')).toContain(`Rolled back dst (checkout) to ${previous.slice(0, 12)}`)
+
+    // The branch and HEAD both moved back to A and HEAD is attached to `main` again.
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
+    expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(previous)
+    expect(git(['symbolic-ref', '--short', 'HEAD'], checkout)).toBe('main')
+    // The update-ref moved the branch atomically and Git appended to the reflog, keeping
+    // the tip the branch was on before.
+    const reflog = git(['reflog', 'main', '--format=%H %gs'], checkout)
+    expect(reflog).toContain(`${moved} `)
+    expect(reflog).toContain('dst update rollback')
+    // The old release's content and a working dist/ are back.
+    expect(readFileSync(join(checkout, 'notes.txt'), 'utf8')).toBe('one\n')
+    expect(existsSync(join(checkout, 'dist', 'cli.js'))).toBe(true)
+    // The worktree moved detached first, then the branch ref, then HEAD re-attached.
+    expect(calls).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${previous}`)
+    expect(calls).toContain(`git update-ref -m dst update rollback refs/heads/main ${previous} ${moved}`)
+    expect(calls).toContain('git symbolic-ref HEAD refs/heads/main')
+  }, 30_000)
+})
+
 describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, descendant cleanup)', () => {
   const HEAD = HEAD_COMMIT
   const MOVED = MOVED_COMMIT
@@ -4623,10 +4988,11 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
       calls.push({ cmd, args: [...args], ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) })
       const key = `${cmd} ${args.join(' ')}`
       if (key.startsWith('git ls-remote')) return { ...OK, stdout: lsRemoteOutput('v0.5.0') }
+      if (key === 'git --version') return { ...OK, stdout: 'git version 2.39.2\n' }
       if (key === 'git status --porcelain') return { ...OK, stdout: '' }
       if (key === 'git symbolic-ref --quiet --short HEAD') return { ...OK, stdout: 'main\n' }
       if (key === 'git rev-parse HEAD') return { ...OK, stdout: `${moved ? MOVED : HEAD}\n` }
-      if (key === 'git merge --ff-only FETCH_HEAD') {
+      if (key === 'git merge --ff-only --no-overwrite-ignore FETCH_HEAD') {
         // The merge itself completes on the non-abortable runner while the signal lands.
         return new Promise<UpdateRunnerResult>(resolve => {
           process.kill(process.pid, 'SIGINT')
@@ -4636,6 +5002,15 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
           }, 20)
         })
       }
+      if (key === `git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`) {
+        moved = false
+        return { ...OK }
+      }
+      if (key.startsWith('git update-ref -m dst update rollback refs/heads/main ')) {
+        return { ...OK }
+      }
+      if (key === 'git symbolic-ref HEAD refs/heads/main') return { ...OK }
+      if (key === 'git checkout --no-overwrite-ignore --quiet main') return { ...OK }
       if (key === `git reset --keep ${HEAD}`) {
         moved = false
         return { ...OK }
@@ -4654,8 +5029,8 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
       `update interrupted (SIGINT); rolled back to ${HEAD.slice(0, 12)}; dependencies and build untouched`,
     ])
     const keys = calls.map(callKey)
-    expect(keys).toContain('git checkout --quiet main')
-    expect(keys).toContain(`git reset --keep ${HEAD}`)
+    expect(keys).toContain(`git checkout --detach --no-overwrite-ignore --quiet ${HEAD}`)
+    expect(keys).toContain(`git update-ref -m dst update rollback refs/heads/main ${HEAD} ${MOVED}`)
     // Not a single package-manager command ran, and not even the manifest diff that would
     // have decided whether to reinstall: git was the only thing the run changed.
     expect(keys.filter(key => /^(?:npm|pnpm) /.test(key))).toEqual([])
@@ -4711,7 +5086,7 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
     const { runner } = scriptedCheckout(
       [
         ['git ls-remote', { stdout: lsRemoteOutput('v0.5.0') }],
-        ['git reset --keep', { ok: false, status: 128, stdout: '', stderr: 'fatal: could not reset' }],
+        ['git update-ref', { ok: false, status: 128, stdout: '', stderr: 'fatal: cannot lock ref' }],
         ['npm run build', { ok: false, status: 1, stdout: '', stderr: 'tsc failed' }],
       ],
       { branch },
@@ -4722,10 +5097,10 @@ describe('runUpdate: Round 3 hardening (git-only rollback, branch quoting, desce
     })).toBe(1)
     // Round-5 U19: the pre-update build goes back before the recovery command is printed.
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (git reset --keep ${HEAD.slice(0, 12)} failed: fatal: could not reset) — HEAD is at ${MOVED.slice(0, 12)} on ${branch} and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout '${branch}' && git reset --keep ${HEAD} && npm run build Restored the previous dist/ so dst stays runnable.`,
+      `update failed: npm run build failed: tsc failed; rollback failed (branch ${branch} moved concurrently away from ${MOVED.slice(0, 12)} (git update-ref failed: fatal: cannot lock ref)) — HEAD is at ${MOVED.slice(0, 12)} on ${branch} and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout --no-overwrite-ignore --detach ${HEAD} && git update-ref refs/heads/'${branch}' ${HEAD} && git symbolic-ref HEAD refs/heads/'${branch}' && npm run build Restored the previous dist/ so dst stays runnable.`,
     ])
     // The unquoted form is not what was printed: the recovery command can be pasted verbatim.
-    expect(io.errors.join('\n')).not.toContain(`git checkout ${branch} &&`)
+    expect(io.errors.join('\n')).not.toContain(`refs/heads/${branch} `)
   })
 
   it.skipIf(process.platform === 'win32')('kills a prompt-blocked child of an aborted non-detached git child', async () => {
