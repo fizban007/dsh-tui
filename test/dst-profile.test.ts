@@ -5,7 +5,10 @@ import { compactOneLineArgs, createDstBtwRunner, DST_BTW_ALLOWED_TOOLS, subscrib
 import { exportSessionMarkdown } from '../src/core/export.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { dstActivityStatus, dstFooterBadges, renderPlanExitResult, renderSubagentLane, renderTodoResult, todoListLines } from '../src/profiles/dst/render.js'
+import {
+  dstActivityStatus, dstFooterBadges, dstTodoDockLines, renderPlanExitResult, renderSubagentLane, renderTodoResult,
+  todoListLines, TODO_DOCK_MAX_ROWS,
+} from '../src/profiles/dst/render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, emptyDstState, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from '../src/profiles/dst/state.js'
 import type { ProfileExtension, ToolCallItem, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item, type SessionState } from '../src/ui/controller.js'
@@ -767,20 +770,210 @@ describe('dst footer badges', () => {
     expect(text.indexOf('goal r3')).toBeLessThan(text.indexOf('todos 1/2'))
     expect(text.indexOf('todos 1/2')).toBeLessThan(text.indexOf('perm yolo'))
   })
+
+  it('drops the todo badge once turn/start marks the list stale', () => {
+    const stale = stateWith({
+      profileState: {
+        planActive: false,
+        todos: [{ content: 'a', status: 'in_progress' }],
+        todosStale: true,
+        subagents: {},
+      } satisfies DstState,
+    })
+    expect(badgeText(stale, 130)).toBe('')
+  })
+})
+
+// ---- todo dock --------------------------------------------------------------------------------------------------- //
+
+describe('dst todo dock', () => {
+  const todos: DstTodo[] = [
+    { content: 'wire lanes', status: 'completed' },
+    { content: 'write tests', status: 'in_progress' },
+    { content: 'ship it', status: 'pending' },
+  ]
+  const dockState = (items: DstTodo[], extra: Partial<DstState> = {}): SessionState => stateWith({
+    profileState: { planActive: false, todos: items, subagents: {}, ...extra } satisfies DstState,
+  })
+
+  it('stays hidden for empty lists, stale lists, and widths below 16', () => {
+    expect(dstTodoDockLines(stateWith(), 100)).toEqual([])
+    expect(dstTodoDockLines(dockState([]), 100)).toEqual([])
+    expect(dstTodoDockLines(dockState(todos, { todosStale: true }), 100)).toEqual([])
+    expect(dstTodoDockLines(dockState(todos), 15)).toEqual([])
+    expect(dstTodoDockLines(dockState(todos), 16).length).toBeGreaterThan(0)
+  })
+
+  it('renders active todos expanded by default with header counts and status glyphs', () => {
+    const lines = dstTodoDockLines(dockState(todos), 100)
+    expect(rowTexts(lines)).toEqual([
+      '  ▾ Todos 1/3 · 1 in progress · 1 pending · /todos',
+      '  ✓ wire lanes',
+      '  ◐ write tests',
+      '  ○ ship it',
+    ])
+    expect(lines[1]?.decor).toBe(4)
+    // Zero-count segments drop, as does the toggle hint on a medium terminal.
+    const active = dstTodoDockLines(dockState([{ content: 'only active', status: 'in_progress' }]), 50)
+    expect(rowTexts(active)[0]).toBe('  ▾ Todos 0/1 · 1 in progress')
+    // Collapsed keeps the header shape without item rows.
+    expect(rowTexts(dstTodoDockLines(dockState(todos, { todosCollapsed: true }), 100)))
+      .toEqual(['  ▸ Todos 1/3 · 1 in progress · 1 pending · /todos'])
+    // 24 columns still shows items; under 24 the dock is header-only.
+    expect(dstTodoDockLines(dockState(todos), 24).length).toBeGreaterThan(1)
+    expect(dstTodoDockLines(dockState(todos), 20)).toHaveLength(1)
+  })
+
+  it('caps the dock at TODO_DOCK_MAX_ROWS with a dim overflow row', () => {
+    const many: DstTodo[] = Array.from({ length: 8 }, (_, index) => ({
+      content: `item ${index + 1}`,
+      status: index === 0 ? 'completed' : index === 1 ? 'in_progress' : 'pending',
+    }))
+    const lines = dstTodoDockLines(dockState(many), 100)
+    expect(lines).toHaveLength(TODO_DOCK_MAX_ROWS)
+    expect(rowTexts(lines)).toEqual([
+      '  ▾ Todos 1/8 · 1 in progress · 6 pending · /todos',
+      '  ✓ item 1',
+      '  ◐ item 2',
+      '  ○ item 3',
+      '  ○ item 4',
+      '    … +4 more',
+    ])
+    const five: DstTodo[] = Array.from({ length: 5 }, (_, index) => ({ content: `item ${index + 1}`, status: 'pending' }))
+    const fitting = dstTodoDockLines(dockState(five), 100)
+    expect(fitting).toHaveLength(TODO_DOCK_MAX_ROWS)
+    expect(rowTexts(fitting).some(row => row.includes('more'))).toBe(false)
+  })
+
+  it('auto-collapses an all-completed list to one summary row regardless of expansion', () => {
+    const done: DstTodo[] = [
+      { content: 'a', status: 'completed' },
+      { content: 'b', status: 'completed' },
+    ]
+    for (const collapsed of [undefined, true]) {
+      const lines = dstTodoDockLines(dockState(done, collapsed === undefined ? {} : { todosCollapsed: collapsed }), 100)
+      expect(rowTexts(lines)).toEqual(['  ✓ Todos 2/2 done'])
+      expect(lines[0]?.spans.find(span => span.text === '✓ ')?.color).toBe('ok')
+    }
+  })
+
+  it('folds turn/start into stale state, hides dock and badge, and clears stale on any write', () => {
+    const one: DstTodo[] = [{ content: 'one', status: 'pending' }]
+    const active = foldEvents([{ type: 'todo/write', data: { todos: one } }])
+    expect(active.state.todosStale).toBeUndefined()
+    const stale = foldEvents([
+      { type: 'todo/write', data: { todos: one } },
+      { type: 'turn/start', data: { turn: 2 } },
+    ])
+    expect(stale.state.todos).toEqual(one)
+    expect(stale.state.todosStale).toBe(true)
+    const staleState = stateWith({ profileState: stale.state })
+    expect(dstTodoDockLines(staleState, 100)).toEqual([])
+    expect(dstFooterBadges(staleState, 130)).toEqual([])
+    // An identical write clears stale so the dock comes back.
+    const revised = foldEvents([
+      { type: 'todo/write', data: { todos: one } },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'todo/write', data: { todos: one } },
+    ])
+    expect(revised.state.todosStale).toBeUndefined()
+    expect(dstTodoDockLines(stateWith({ profileState: revised.state }), 100).length).toBeGreaterThan(0)
+    // A clear write hides immediately; turn/start on an empty list is a no-op.
+    const cleared = foldEvents([
+      { type: 'todo/write', data: { todos: one } },
+      { type: 'todo/write', data: { todos: [] } },
+    ])
+    expect(cleared.state.todos).toEqual([])
+    expect(dstTodoDockLines(stateWith({ profileState: cleared.state }), 100)).toEqual([])
+    expect(foldEvents([{ type: 'turn/start', data: {} }]).patchCount).toBe(0)
+    expect(foldEvents([
+      { type: 'todo/write', data: { todos: one } },
+      { type: 'turn/start', data: {} },
+      { type: 'turn/start', data: {} },
+    ]).patchCount).toBe(2)
+  })
+
+  it('replays todo/write and turn/start raw events into the same dock state', () => {
+    const { host, snapshot } = fakeHost(stateWith({
+      profileState: { planActive: false, todos: [{ content: 'stale item', status: 'pending' }], subagents: {} } satisfies DstState,
+    }))
+    dstProfile.onSessionReset?.(host)
+    expect(dstState(snapshot()).todos).toEqual([])
+    const events = [
+      { type: 'todo/write', data: { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }] } },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'todo/write', data: { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }] } },
+    ]
+    for (const event of events) dstProfile.onSessionEvent?.(event, host, { replaying: true })
+    const replayed = snapshot()
+    const expected = stateWith({
+      profileState: {
+        planActive: false,
+        todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }],
+        subagents: {},
+      } satisfies DstState,
+    })
+    expect(rowTexts(dstTodoDockLines(replayed, 100))).toEqual(rowTexts(dstTodoDockLines(expected, 100)))
+    // Replaying the same log without the final write leaves the dock stale-hidden.
+    const { host: staleHost, snapshot: staleSnapshot } = fakeHost(stateWith())
+    for (const event of events.slice(0, 2)) dstProfile.onSessionEvent?.(event, staleHost, { replaying: true })
+    expect(dstTodoDockLines(staleSnapshot(), 100)).toEqual([])
+  })
+
+  it('keeps every dock row inside the terminal width', () => {
+    const done: DstTodo[] = [{ content: 'a '.repeat(30).trim(), status: 'completed' }]
+    const many: DstTodo[] = Array.from({ length: 8 }, (_, index) => ({
+      content: `a long todo item number ${index + 1} that wraps at narrow widths`,
+      status: index === 0 ? 'completed' : index === 1 ? 'in_progress' : 'pending',
+    }))
+    const states = [
+      ['active', dockState(todos)],
+      ['done', dockState(done)],
+      ['many', dockState(many)],
+      ['collapsed', dockState(todos, { todosCollapsed: true })],
+    ] as const
+    for (const width of [16, 24, 50, 63, 100]) {
+      for (const [label, state] of states) {
+        const lines = dstTodoDockLines(state, width)
+        expect(lines.length, `${label}@${width}`).toBeLessThanOrEqual(TODO_DOCK_MAX_ROWS)
+        expectRowsFit(lines, width, `${label}@${width}`)
+      }
+    }
+  })
 })
 
 // ---- /todos command ----------------------------------------------------------------------------------------------- //
 
 /** A controller stub that only answers what `/todos` uses. */
-function commandController(state: SessionState): { controller: SessionController; info: Span[][][] } {
+function commandController(state: SessionState): {
+  controller: SessionController
+  info: Span[][][]
+  patches: Array<Partial<SessionState>>
+  flashes: string[]
+} {
   const info: Span[][][] = []
+  const patches: Array<Partial<SessionState>> = []
+  const flashes: string[] = []
+  let current = state
   const controller = {
-    getSnapshot: () => state,
+    getSnapshot: () => current,
+    profileHost: {
+      get state() { return current },
+      set: (patch: Partial<SessionState>) => {
+        patches.push(patch)
+        current = { ...current, ...patch }
+      },
+      addNotice: () => {},
+      append: () => {},
+      nextItemId: () => 1,
+      request: async () => ({}),
+    },
     addInfo: (lines: Span[][] | string[]) => {
       info.push(lines.map(line => typeof line === 'string' ? [{ text: line }] : line))
     },
+    flash: (text: string) => { flashes.push(text) },
   } as unknown as SessionController
-  return { controller, info }
+  return { controller, info, patches, flashes }
 }
 
 describe('/todos command', () => {
@@ -791,7 +984,7 @@ describe('/todos command', () => {
     expect(info[0]?.map(spans => plain(spans)).join('\n')).toBe('No todos in this session yet.')
   })
 
-  it('prints the checklist with a glyph per status', () => {
+  it('toggles todosCollapsed on an active dock and flashes the new state', () => {
     const state = stateWith({
       profileState: {
         planActive: false,
@@ -803,11 +996,64 @@ describe('/todos command', () => {
         subagents: {},
       } satisfies DstState,
     })
-    const { controller, info } = commandController(state)
+    const { controller, info, patches, flashes } = commandController(state)
     expect(dstProfile.handleCommand?.('/todos', '/todos', '', controller)).toBe(true)
-    const rows = (info[0] ?? []).map(spans => plain(spans))
-    expect(rows).toEqual(['✓ wire lanes', '◐ write tests', '○ ship it'])
-    expectRowsFit((info[0] ?? []).map(spans => ({ spans })), 100, '/todos card')
+    expect(info).toEqual([])
+    expect(patches).toHaveLength(1)
+    expect(dstState(controller.getSnapshot()).todosCollapsed).toBe(true)
+    expect(flashes).toEqual(['Todos collapsed · /todos to expand'])
+    // A second invocation expands it again.
+    expect(dstProfile.handleCommand?.('/todos', '/todos', '', controller)).toBe(true)
+    expect(dstState(controller.getSnapshot()).todosCollapsed).toBe(false)
+    expect(flashes).toEqual([
+      'Todos collapsed · /todos to expand',
+      'Todos expanded · /todos to collapse',
+    ])
+    expect(patches).toHaveLength(2)
+  })
+
+  it('falls back to the transcript card when the list is stale or all done', () => {
+    const cases: Array<{ label: string; state: SessionState; rows: string[] }> = [
+      {
+        label: 'stale',
+        state: stateWith({
+          profileState: {
+            planActive: false,
+            todos: [
+              { content: 'wire lanes', status: 'completed' },
+              { content: 'write tests', status: 'in_progress' },
+              { content: 'ship it', status: 'pending' },
+            ],
+            todosStale: true,
+            subagents: {},
+          } satisfies DstState,
+        }),
+        rows: ['✓ wire lanes', '◐ write tests', '○ ship it'],
+      },
+      {
+        label: 'all done',
+        state: stateWith({
+          profileState: {
+            planActive: false,
+            todos: [
+              { content: 'wire lanes', status: 'completed' },
+              { content: 'ship it', status: 'completed' },
+            ],
+            subagents: {},
+          } satisfies DstState,
+        }),
+        rows: ['✓ wire lanes', '✓ ship it'],
+      },
+    ]
+    for (const entry of cases) {
+      const { controller, info, patches, flashes } = commandController(entry.state)
+      expect(dstProfile.handleCommand?.('/todos', '/todos', '', controller), entry.label).toBe(true)
+      expect(patches, entry.label).toEqual([])
+      expect(flashes, entry.label).toEqual([])
+      const rows = (info[0] ?? []).map(spans => plain(spans))
+      expect(rows, entry.label).toEqual(entry.rows)
+      expectRowsFit((info[0] ?? []).map(spans => ({ spans })), 100, `/todos card (${entry.label})`)
+    }
   })
 
   it('leaves every other command to the core', () => {

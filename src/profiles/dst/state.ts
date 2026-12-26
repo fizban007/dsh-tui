@@ -72,6 +72,17 @@ export interface DstState {
   planActive: boolean
   goal?: DstGoal
   todos: DstTodo[]
+  /**
+   * Whether the todo dock is collapsed to its one-row header. Optional: omitted or
+   * false means expanded, so the live checklist shows while active todos exist.
+   */
+  todosCollapsed?: boolean
+  /**
+   * Set by the next `turn/start` after a write: the list snapshot is retained for
+   * `/todos`, but the dock and footer badge hide it until the next write. Optional:
+   * omitted or false means the list is active in the current turn.
+   */
+  todosStale?: boolean
   subagents: Record<string, DstSubagentProgress>
 }
 
@@ -97,6 +108,8 @@ export function dstState(state: { profileState?: unknown } | undefined): DstStat
     planActive: raw.planActive === true,
     ...(isRecord(raw.goal) ? { goal: raw.goal as DstGoal } : {}),
     todos: Array.isArray(raw.todos) ? raw.todos as DstTodo[] : [],
+    ...(typeof raw.todosCollapsed === 'boolean' ? { todosCollapsed: raw.todosCollapsed } : {}),
+    ...(typeof raw.todosStale === 'boolean' ? { todosStale: raw.todosStale } : {}),
     subagents: isRecord(raw.subagents) ? raw.subagents as Record<string, DstSubagentProgress> : {},
   }
 }
@@ -175,10 +188,12 @@ export function normalizeTodos(raw: unknown): DstTodo[] {
  * Fold one raw session event into the profile's state.
  *
  * `plan/mode` sets plan mode, `goal/change` creates, edits, pauses, resumes, completes,
- * blocks or clears the goal, `todo/write` replaces the checklist (whole-list last-wins),
- * and `turn/end` drops the finished subagent entries of the turn that just closed. Live
- * events and the replayed log of a resumed session go through the same code, so a
- * resumed session shows the same plan, goal and todo list the live one did.
+ * blocks or clears the goal, `todo/write` replaces the checklist (whole-list last-wins)
+ * and clears its stale flag, `turn/start` marks the last checklist stale so a finished
+ * list stops lingering in the next turn, and `turn/end` drops the finished subagent
+ * entries of the turn that just closed. Live events and the replayed log of a resumed
+ * session go through the same code, so a resumed session shows the same plan, goal and
+ * todo list the live one did.
  */
 export function applyDstSessionEvent(
   event: { type?: string; data?: Record<string, any> } | undefined,
@@ -189,7 +204,8 @@ export function applyDstSessionEvent(
   // Every session event reaches this hook, and most of them (`step/start`, `tool/call`,
   // stream chunks, ordinary messages) say nothing about the profile's projections: reject
   // them before touching the state at all.
-  if (type !== 'plan/mode' && type !== 'goal/change' && type !== 'todo/write' && type !== 'turn/end' && type !== 'user/message') return
+  if (type !== 'plan/mode' && type !== 'goal/change' && type !== 'todo/write' && type !== 'turn/start'
+    && type !== 'turn/end' && type !== 'user/message') return
   const data = isRecord(event?.data) ? event.data : {}
   if (type === 'user/message') {
     // The runner advances a goal's round counter by admitting one goal-sourced user
@@ -273,8 +289,15 @@ export function applyDstSessionEvent(
     }
     case 'todo/write': {
       const todos = normalizeTodos(data.todos)
-      if (sameTodos(current.todos, todos)) return
-      host.set({ profileState: { ...current, todos } })
+      const unchanged = sameTodos(current.todos, todos)
+      if (unchanged && current.todosStale !== true) return
+      const { todosStale: _stale, ...rest } = current
+      host.set({ profileState: { ...rest, todos } })
+      return
+    }
+    case 'turn/start': {
+      if (current.todos.length === 0 || current.todosStale === true) return
+      host.set({ profileState: { ...current, todosStale: true } })
       return
     }
     case 'turn/end': {

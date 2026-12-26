@@ -9774,3 +9774,150 @@ describe('Shift+Tab permission cycling (Piece 2B)', () => {
     await tick()
   }, 20_000)
 })
+
+describe('profile dock (chrome.dockLines)', () => {
+  function stripAnsi(text: string): string {
+    return text
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+  }
+
+  function screenRows(frame: string): string[] {
+    return stripAnsi(frame).split('\n').map(row => row.trimEnd())
+  }
+
+  function mountDebug(
+    controller: SessionController,
+    columns: number,
+    rows: number,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  function dockState(extra: Partial<SessionState> = {}, dstExtra: Record<string, unknown> = {}): SessionState {
+    return baseState([{ id: 1, kind: 'user', text: 'hello' }], {
+      status: 'idle', inFlight: false, profileExtension: dstProfile,
+      profileState: {
+        planActive: false,
+        todos: [
+          { content: 'write the dock', status: 'completed' },
+          { content: 'ship it', status: 'in_progress' },
+        ],
+        subagents: {},
+        ...dstExtra,
+      },
+      ...extra,
+    })
+  }
+
+  it('paints the dock above the composer in inline mode and repaints it in place', async () => {
+    const { controller } = fakeController(dockState())
+    ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+    const expanded = mountInline(controller)
+    await tick()
+    expanded.app.unmount()
+    await tick()
+    const expandedFrame = stripAnsi(expanded.stdout.lastFrame())
+    expect(expandedFrame).toContain('▾ Todos 1/2 · 1 in progress')
+    expect(expandedFrame).toContain('◐ ship it')
+    expect(expandedFrame.indexOf('▾ Todos 1/2')).toBeLessThan(expandedFrame.indexOf('› '))
+    // The live dock paints once, not as a committed <Static> row replayed on every frame.
+    expect(stripAnsi(expanded.stdout.text()).split('▾ Todos 1/2').length - 1).toBe(1)
+
+    // Collapsing updates the live chrome row without appending a second copy.
+    const second = fakeController(dockState())
+    ;(second.controller as unknown as { profile?: unknown }).profile = dstProfile
+    const live = mountInline(second.controller)
+    await tick()
+    second.set(dockState({}, { todosCollapsed: true }))
+    await tick()
+    live.app.unmount()
+    await tick()
+    const collapsedFrame = stripAnsi(live.stdout.lastFrame())
+    expect(collapsedFrame).toContain('▸ Todos 1/2 · 1 in progress')
+    expect(collapsedFrame).not.toContain('◐ ship it')
+  })
+
+  it('keeps the fullscreen frame exact with the dock above the queue and composer, and hides it for panels/modals', async () => {
+    const state = dockState({ queuedPrompts: ['next prompt'] })
+    const { controller, set } = fakeController(state)
+    const { app, stdin, stdout } = mountDebug(controller, 100, 24)
+    await tick()
+    let frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    const dockRow = frame.findIndex(row => row.includes('▾ Todos 1/2 · 1 in progress'))
+    const queueRow = frame.findIndex(row => row.includes('Queued (1)'))
+    const composerRow = frame.findIndex(row => row.includes('Ask anything'))
+    expect(dockRow).toBeGreaterThan(-1)
+    expect(queueRow).toBeGreaterThan(dockRow)
+    expect(composerRow).toBeGreaterThan(queueRow)
+    expect(frame.some(row => row.includes('◐ ship it'))).toBe(true)
+
+    // A `/` menu panel hides the dock and still paints exactly the frame height.
+    stdin.write('/')
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(false)
+    stdin.write('\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 120) })
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('▾ Todos 1/2'))).toBe(true)
+
+    // The search bar (Ctrl+F) owns the bottom panel and hides the dock too.
+    stdin.write('\x06')
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(false)
+    stdin.write('\x06')
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('▾ Todos 1/2'))).toBe(true)
+
+    // An approval modal (active picker) hides the dock and keeps the frame exact.
+    set({
+      ...dockState(),
+      pendingApproval: { id: 'a1', toolName: 'bash', reason: 'run the tests', resolve: () => {} },
+    })
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(false)
+    expect(frame.some(row => row.includes('Allow bash?'))).toBe(true)
+    set(dockState())
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('▾ Todos 1/2'))).toBe(true)
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('hides the dock on a terminal shorter than 10 rows and keeps the exact frame height', async () => {
+    const { controller } = fakeController(dockState())
+    const { app, stdout } = mountDebug(controller, 100, 9)
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(9)
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(false)
+    app.unmount()
+    await tick()
+  })
+})

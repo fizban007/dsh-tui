@@ -2615,9 +2615,9 @@ export class SessionController {
     }
     this.set({ items })
     // A resumed session's profile state is derived from its own log: fold the raw events
-    // into the profile, so plan mode, the active goal, the todo list and any subagent
-    // run come back exactly as the live session showed them. A fork and a rewind both
-    // end here too, so they restore the child's state the same way.
+    // into the profile, so its own session projections and live lanes come back exactly
+    // as the live session showed them. A fork and a rewind both end here too, so they
+    // restore the child's state the same way.
     this.profile.onSessionReset?.(this.profileHost)
     for (const event of events as Array<Record<string, any>>) {
       this.profile.onSessionEvent?.(event, this.profileHost, { replaying: true })
@@ -2692,8 +2692,8 @@ export class SessionController {
       // replace it, and `pruneCheckpoints` drops anything the child does not reach).
       const carried = loadCheckpoints(from)
       // The child is picked up through the resume path, which is also what clears the
-      // profile's per-session state (plan mode, goal, todos) and replays the child's log
-      // into it — a fork taken before the switch keeps its state if the fork itself fails.
+      // profile's per-session state and replays the child's log into it — a fork taken
+      // before the switch keeps its state if the fork itself fails.
       const info = await this.enterSession(childId)
       for (const entry of carried) {
         if (entry.turn <= this.turnCount) saveCheckpoint({ ...entry, sessionId: childId })
@@ -3655,9 +3655,9 @@ export class SessionController {
   private onEvent(event: Record<string, any>): void {
     const data = (event.data ?? {}) as Record<string, any>
     const time = typeof event.time === 'number' ? event.time : Date.now()
-    // The active profile folds every raw session event into its own state first (DST's
-    // plan mode, goal, todo list and live subagent lanes); nothing below knows about
-    // those projections.
+    // The active profile folds every raw session event into its own state first (its
+    // own projections and live subagent lanes); nothing below knows about those
+    // projections.
     this.profile.onSessionEvent?.(event, this.profileHost, { replaying: false })
     switch (event.type) {
       case 'step/start': {

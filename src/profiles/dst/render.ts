@@ -74,6 +74,16 @@ const BODY_ROW_LIMIT = 200
 const GOAL_BADGE_MIN_WIDTH = 90
 const TODO_BADGE_MIN_WIDTH = 105
 const PERM_BADGE_MIN_WIDTH = 115
+/** Rows the todo dock may occupy in the composer chrome, header included. */
+export const TODO_DOCK_MAX_ROWS = 6
+/** Narrowest terminal that still renders the one-row dock header. */
+const TODO_DOCK_MIN_WIDTH = 16
+/** Below this width the dock shows only its header, not the item rows. */
+const TODO_DOCK_ITEMS_MIN_WIDTH = 24
+/** Width at which the dock header has room for its `/todos` toggle hint. */
+const TODO_DOCK_HINT_MIN_WIDTH = 56
+/** Item rows the expanded dock may paint before the overflow line. */
+const TODO_DOCK_ITEM_ROWS = TODO_DOCK_MAX_ROWS - 1
 
 /** Merge a row's spans and guarantee it is one screen row no wider than `width`. */
 function rowOf(spans: Span[], width: number): Span[] {
@@ -163,6 +173,76 @@ export function renderTodoResult(entry: ToolEntry, ctx: LogContext, open: boolea
     ...rail.subrow(),
     { text: `${done}/${todos.length} done`, ...(active ? { color: 'accent' } : { dim: true }) },
   ], rail.subrowWidth, ctx.width, target)
+  return out
+}
+
+/**
+ * The live todo dock pinned above the composer: a compact checklist for the active
+ * session, hidden when there are no todos, when the list was cleared by a later
+ * `turn/start`, or on a terminal too narrow for a readable header.
+ *
+ * The header carries the per-status counts (`▾` expanded, `▸` collapsed) and the item
+ * rows reuse the transcript checklist's `✓`/`◐`/`○` glyphs in authoritative model
+ * order. All-completed lists auto-collapse to one `✓ Todos N/N done` summary row
+ * until the next `turn/start` hides them. At most {@link TODO_DOCK_MAX_ROWS} rows are
+ * returned: the header, up to five item rows, or four item rows plus a dim
+ * `… +N more` overflow row.
+ */
+export function dstTodoDockLines(state: SessionState, width: number): RenderedLine[] {
+  const dst = dstState(state)
+  const todos = dst.todos
+  if (todos.length === 0 || dst.todosStale === true || !Number.isFinite(width) || width < TODO_DOCK_MIN_WIDTH) return []
+  const done = todos.filter(todo => todo.status === 'completed').length
+  const activeCount = todos.filter(todo => todo.status === 'in_progress').length
+  const pendingCount = todos.length - done - activeCount
+  const out: RenderedLine[] = []
+  if (done === todos.length) {
+    pushRow(out, [
+      { text: '  ' },
+      { text: '✓ ', color: 'ok' },
+      { text: `Todos ${done}/${todos.length} done`, dim: true },
+    ], 2, width)
+    return out
+  }
+  const collapsed = dst.todosCollapsed === true
+  const header: Span[] = [
+    { text: '  ' },
+    { text: collapsed ? '▸ ' : '▾ ', color: 'accent' },
+    { text: 'Todos ', color: 'accent', bold: true },
+    { text: `${done}/${todos.length}` },
+  ]
+  if (activeCount > 0) header.push({ text: ` · ${activeCount} in progress`, color: 'accent' })
+  if (pendingCount > 0) header.push({ text: ` · ${pendingCount} pending`, dim: true })
+  if (width >= TODO_DOCK_HINT_MIN_WIDTH) header.push({ text: ' · /todos', dim: true })
+  pushRow(out, header, 2, width)
+  if (collapsed || width < TODO_DOCK_ITEMS_MIN_WIDTH) return out
+
+  // Lay out every item in authoritative order, wrapping long content beneath a
+  // 4-cell hanging indent (2-cell margin + 2-cell status mark).
+  const itemRows: Array<{ spans: Span[]; softWrap: boolean }> = []
+  for (const todo of todos) {
+    const mark = todoMark(todo.status)
+    const body: Span = { text: todo.content, ...(todo.status === 'completed' ? { dim: true } : {}) }
+    wrapParagraphs([body], Math.max(4, width - 4)).forEach((row, index) => {
+      itemRows.push({
+        spans: index === 0
+          ? [{ text: '  ' }, { text: mark.text, color: mark.color }, ...row.spans]
+          : [{ text: '    ' }, ...row.spans],
+        softWrap: row.softWrap === true,
+      })
+    })
+  }
+  if (itemRows.length <= TODO_DOCK_ITEM_ROWS) {
+    for (const row of itemRows) pushRow(out, row.spans, 4, width, undefined, row.softWrap)
+    return out
+  }
+  // One row is reserved for the overflow marker, so at most four item rows paint.
+  const shown = itemRows.slice(0, TODO_DOCK_ITEM_ROWS - 1)
+  for (const row of shown) pushRow(out, row.spans, 4, width, undefined, row.softWrap)
+  pushRow(out, [
+    { text: '    ' },
+    { text: `… +${itemRows.length - shown.length} more`, dim: true },
+  ], 4, width)
   return out
 }
 
@@ -526,7 +606,7 @@ export function dstFooterBadges(state: SessionState, width: number): Span[] {
     const badge = goalBadge(dst.goal)
     if (badge !== undefined) badges.push(badge)
   }
-  if (dst.todos.length > 0 && width >= TODO_BADGE_MIN_WIDTH) {
+  if (dst.todos.length > 0 && dst.todosStale !== true && width >= TODO_BADGE_MIN_WIDTH) {
     const done = dst.todos.filter(todo => todo.status === 'completed').length
     const active = dst.todos.some(todo => todo.status === 'in_progress')
     if (done < dst.todos.length || active) {

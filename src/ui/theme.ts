@@ -94,7 +94,7 @@ export interface TurnRailSpec {
 export interface TurnRail {
   readonly id: string
   readonly hasSpine: boolean
-  /** Raw text values (for `renderUnifiedDiff`/`todoListLines`/btw lead and exact cell math). */
+  /** Raw text values (for `renderUnifiedDiff`/profile checklist cards/btw lead and exact cell math). */
   readonly branchText: string
   readonly barText: string
   readonly subrowText: string

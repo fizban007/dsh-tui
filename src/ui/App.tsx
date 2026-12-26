@@ -2792,19 +2792,6 @@ export function App({
   // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
   const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
   /**
-   * The rows the frame can give a popup — the `/` menu or the `@` file menu — spending what
-   * the rest of the frame needs first: the activity block, the queue strip, the two rules,
-   * a one-row composer and the transcript floor (re-audit H04).
-   *
-   * A popup's choice rows and its pagination footer are one block at the bottom of the
-   * frame. Painting a full eight-row menu plus its footer on a short terminal
-   * overflowed the frame, so Ink scrolled the rows above it off the screen while the click
-   * hit map still read the popup from where it would have been — and a click on the visible
-   * `1 of 23 · ↑↓ for more` footer ran a hidden command. The budget is handed to the
-   * renderers, so the painted rows and the hit map come from the same bounded slice.
-   */
-  const popupRows = Math.max(1, rows - (activity.length + queueView.length + 2 + 1 + MIN_TRANSCRIPT_ROWS))
-  /**
    * The composer popups for one (draft, caret) pair: the `/` command menu and the `@` file
    * menu, each with the row its index selects.
    *
@@ -2863,12 +2850,44 @@ export function App({
   })
   const menu = popups.menu
   const menuSelection = popups.menuSelection
-  const menuView = menu.length > 0
-    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities, popupRows)
-    : []
   const mentionToken = popups.mentionToken
   const mentionMatches = popups.mentionMatches
   const mentionSelection = popups.mentionSelection
+  /** Which panel owns the bottom rows right now (`'none'` when only the plain footer paints). */
+  const panel: 'none' | Exclude<BottomPanel, 'footer'> = activePicker !== undefined
+    ? 'picker'
+    : searchOpen
+      ? 'search'
+      : menu.length > 0
+        ? 'menu'
+        : mentionToken !== undefined && mentionMatches.length > 0
+          ? 'mention'
+          : helpOpen ? 'help' : 'none'
+  /**
+   * A profile's optional dock rows (empty when it offers none or has nothing to show).
+   * Pinned between the activity block and the queue strip while no picker/modal, panel,
+   * overlay or short-terminal guard owns the frame; never painted inside `<Static>`.
+   */
+  const dockView = activePicker === undefined && panel === 'none' && diffOverlay === undefined && rows >= 10
+    ? (profile?.chrome?.dockLines?.(state, width) ?? [])
+    : []
+  const bottomPanel: BottomPanel = panel === 'none' ? 'footer' : panel
+  /**
+   * The rows the frame can give a popup — the `/` menu or the `@` file menu — spending what
+   * the rest of the frame needs first: the activity block, the profile dock, the queue
+   * strip, the two rules, a one-row composer and the transcript floor (re-audit H04).
+   *
+   * A popup's choice rows and its pagination footer are one block at the bottom of the
+   * frame. Painting a full eight-row menu plus its footer on a short terminal
+   * overflowed the frame, so Ink scrolled the rows above it off the screen while the click
+   * hit map still read the popup from where it would have been — and a click on the visible
+   * `1 of 23 · ↑↓ for more` footer ran a hidden command. The budget is handed to the
+   * renderers, so the painted rows and the hit map come from the same bounded slice.
+   */
+  const popupRows = Math.max(1, rows - (activity.length + dockView.length + queueView.length + 2 + 1 + MIN_TRANSCRIPT_ROWS))
+  const menuView = menu.length > 0
+    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities, popupRows)
+    : []
   const mentionView = mentionToken === undefined || mentionMatches.length === 0
     ? []
     : fileMenuLines(mentionMatches, mentionToken.query, palette, width, mentionSelection, popupRows)
@@ -2900,21 +2919,6 @@ export function App({
   const footerView = [footerLine(state, palette, width, hint, Date.now(), profile, footerStyle)]
 
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
-  /**
-   * Which view owns the bottom rows right now, in the same precedence {@link bottomLines}
-   * paints with. Mouse hit-testing reads this instead of the popup state: a click may only
-   * ever reach the view that is actually on screen, so the `Ctrl+F` search bar or the `?`
-   * help grid standing over the `/` menu cannot dispatch a hidden command (re-audit R03).
-   */
-  const bottomPanel: BottomPanel = activePicker !== undefined
-    ? 'picker'
-    : searchOpen
-      ? 'search'
-      : menu.length > 0
-        ? 'menu'
-        : mentionView.length > 0
-          ? 'mention'
-          : helpOpen ? 'help' : 'footer'
   /**
    * This frame is the view that now owns the bottom rows: whatever transition ran while it
    * was being built is committed, so bottom-row hit-testing is live again (Round-4 T04).
@@ -2985,10 +2989,10 @@ export function App({
     for (let index = 0; index < wrapped.length; index += 1) {
       if ((wrapped[index]?.spans ?? []).some(span => span.inverse === true)) { cursorRow = index; break }
     }
-    // Rows the frame paints whatever the composer does: the activity block, the queue strip,
-    // the two rules and the bottom block. The composer takes what is left — capped, and
-    // leaving the transcript its floor while the frame has room for it.
-    const chrome = activity.length + queueView.length + 1 + 1 + bottomLines.length
+    // Rows the frame paints whatever the composer does: the activity block, the profile
+    // dock, the queue strip, the two rules and the bottom block. The composer takes what
+    // is left — capped, and leaving the transcript its floor while the frame has room.
+    const chrome = activity.length + dockView.length + queueView.length + 1 + 1 + bottomLines.length
     const available = Math.max(1, rows - chrome)
     const maxRows = Math.max(1, Math.min(MAX_COMPOSER_ROWS, available - MIN_TRANSCRIPT_ROWS))
     const height = Math.min(wrapped.length, maxRows)
@@ -3004,7 +3008,7 @@ export function App({
   const pickerOpen = activePicker !== undefined && pickerView !== undefined
   const fixedLines = pickerOpen
     ? 1 + pickerView.lines.length
-    : activity.length + queueView.length + 1 + inputView.length + 1 + bottomLines.length
+    : activity.length + dockView.length + queueView.length + 1 + inputView.length + 1 + bottomLines.length
   // The fullscreen frame paints exactly `rows` rows: the transcript takes what the chrome
   // leaves, down to 0 on a tiny terminal. A picker owns the hard budget (`rows - 1`), and a
   // bounded composer means neither case needs a forced floor that would push past the frame.
@@ -3091,11 +3095,11 @@ export function App({
 
   const pickerTop = viewportHeight + 1
   // The rows above the popup, in paint order: the transcript viewport, the activity block,
-  // the queue strip (parked or waiting follow-ups), the rule, the composer, the rule. The
-  // queue strip is one row per queued prompt, so leaving it out shifted every popup
-  // hit-test up by that many rows and made a click run a different command than the one
+  // the profile dock, the queue strip (parked or waiting follow-ups), the rule, the
+  // composer, the rule. The dock and queue strip are row-variable, so leaving either out
+  // shifted every popup hit-test and made a click run a different command than the one
   // under the pointer (review S09).
-  const menuTop = viewportHeight + activity.length + queueView.length + 1 + inputView.length + 1
+  const menuTop = viewportHeight + activity.length + dockView.length + queueView.length + 1 + inputView.length + 1
   // The window each popup paints, from the same budget its rows were rendered with: the
   // debug layout reports what is actually on screen, footer included (re-audit H04).
   const menuWindow = menu.length > 0 ? popupWindow(menu.length, menuSelection, popupRows) : undefined
@@ -4474,6 +4478,7 @@ export function App({
   const liveTailView = inlineView(fullscreen, connectingShell ? [] : liveTail, width)
   const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
   const activityView = safeRows(activity, width)
+  const dockRender = safeRows(dockView, width)
   const queueRender = safeRows(queueView, width)
   const inputRender = safeRows(inputView, width)
   const bottomRender = safeRows(bottomLines, width)
@@ -4531,6 +4536,7 @@ export function App({
               : (
                 <>
                   {activityView.map((line, index) => <SpanLine key={`a${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
+                  {dockRender.map((line, index) => <SpanLine key={`dock${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
                   {queueRender.map((line, index) => <SpanLine key={`q${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}
                   <SpanLine line={ruleView} palette={palette} linksEnabled={linksEnabled} />
                   {inputRender.map((line, index) => <SpanLine key={`i${index}`} line={line} palette={palette} linksEnabled={linksEnabled} />)}

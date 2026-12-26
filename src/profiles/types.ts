@@ -232,6 +232,16 @@ export interface ProfileExtension {
     /** Extra footer spans (badges) drawn after the target badge. */
     footerBadges?(state: SessionState, width: number): Span[]
     /**
+     * Extra rows pinned above the composer's queue strip (a profile's own dock).
+     *
+     * Return `[]` when nothing should show: an empty dock costs no rows. Every row
+     * must be a single screen row no wider than `width`; the core clamps it through
+     * `safeRows` and budgets the rows into the frame geometry for both fullscreen and
+     * inline modes. The dock is only requested while no panel, picker, overlay or
+     * short-terminal guard is active.
+     */
+    dockLines?(state: SessionState, width: number): RenderedLine[]
+    /**
      * Omit the `● …` main activity row above the composer entirely (default `false`).
      *
      * A profile whose transcript already carries its own live activity (the Flare worker

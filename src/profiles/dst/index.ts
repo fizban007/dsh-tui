@@ -15,8 +15,8 @@ import type { SessionState } from '../../core/session.js'
 import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
 import type { ProfileExtension } from '../types.js'
 import {
-  dstActivityStatus, dstArgSummary, dstFooterBadges, planMarkdown, renderPlanExitResult, renderSubagentLane,
-  renderTodoResult, todoListLines,
+  dstActivityStatus, dstArgSummary, dstFooterBadges, dstTodoDockLines, planMarkdown, renderPlanExitResult,
+  renderSubagentLane, renderTodoResult, todoListLines,
 } from './render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
 import { createDstExecEvents } from './exec-events.js'
@@ -53,6 +53,7 @@ export const dstProfile: ProfileExtension = {
     busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
     activityStatus: (state, runningTool, nowMs) => dstActivityStatus(state, runningTool, nowMs) ?? btwActivityStatus(state, nowMs),
     footerBadges: (state, width) => dstFooterBadges(state, width),
+    dockLines: (state, width) => dstTodoDockLines(state, width),
   },
   tools: {
     isLaneTool: name => name === 'subagent',
@@ -124,9 +125,19 @@ export const dstProfile: ProfileExtension = {
       return true
     }
     if (name !== '/todos') return false
-    const todos = dstState(controller.getSnapshot()).todos
+    const dst = dstState(controller.getSnapshot())
+    const todos = dst.todos
     if (todos.length === 0) {
       controller.addInfo([[{ text: 'No todos in this session yet.', dim: true }]])
+      return true
+    }
+    const done = todos.filter(todo => todo.status === 'completed').length
+    const active = todos.filter(todo => todo.status === 'in_progress').length
+    const pending = todos.length - done - active
+    if (dst.todosStale !== true && active + pending > 0) {
+      const collapsed = dst.todosCollapsed === true
+      controller.profileHost.set({ profileState: { ...dst, todosCollapsed: !collapsed } })
+      controller.flash?.(collapsed ? 'Todos expanded · /todos to collapse' : 'Todos collapsed · /todos to expand', 2)
       return true
     }
     // The core's info renderer wraps each row to the terminal it is drawing in, so the

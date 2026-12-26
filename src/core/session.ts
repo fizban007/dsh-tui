@@ -367,10 +367,10 @@ export interface SessionState<P = unknown> {
   /** Parent tool-call id -> latest progress from its running flare worker. */
   workerProgress?: Record<string, WorkerProgress>
   /**
-   * The active profile's own per-session state, owned entirely by the profile (DST's
-   * plan mode, active goal, todo list and live subagent lanes). The core never reads
-   * its shape: it only clears it when the session is replaced and tracks its identity
-   * in the render cache.
+   * The active profile's own per-session state, owned entirely by the profile (its
+   * plan mode, goal, checklist and live subagent lanes). The core never reads its
+   * shape: it only clears it when the session is replaced and tracks its identity in
+   * the render cache.
    */
   profileState?: unknown
   /** Live main-thread text/reasoning preview from the flare adapter before official chunks. */

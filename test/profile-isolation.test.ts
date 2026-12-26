@@ -393,14 +393,23 @@ describe('core isolation: the core never knows Flare', () => {
     }
   })
 
+  it('keeps the profile todo vocabulary out of core source files', () => {
+    // The dock seam is generic: the core asks the active profile for rows and never
+    // knows what they mean. No mention of the DST profile's todo vocabulary may leak in.
+    for (const file of CORE_FILES) {
+      expect(srcOf(file), `${file} must not mention todo`).not.toMatch(/todo/i)
+    }
+  })
+
   it('reaches profile behaviour only through the ProfileExtension hooks', () => {
     const app = srcOf('ui/App.tsx')
     const chrome = srcOf('ui/chrome.ts')
     const lines = srcOf('ui/lines.ts')
     const controller = srcOf('ui/controller.ts')
-    for (const hook of ['isActivityAnimating', 'onEscape', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand']) {
+    for (const hook of ['isActivityAnimating', 'onEscape', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand', 'dockLines']) {
       expect(app, `App must go through profile.${hook}`).toContain(hook)
     }
+    expect(srcOf('profiles/types.ts')).toContain('dockLines?')
     expect(chrome).toContain('activityStatus')
     expect(lines).toContain('renderCustomItem')
     expect(lines).toContain('renderToolLane')

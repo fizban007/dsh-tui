@@ -1582,7 +1582,7 @@ export function buildLogLinesSplit(
     const foldReads: FoldRead[] = []
     let usedProfileState = false
     // Probe `ctx.profileState` reads: a turn whose render consulted profile state (a worker
-    // record, a DST todo card) is only reusable while that state is untouched.
+    // record, a profile-owned card) is only reusable while that state is untouched.
     const probeCtx: LogContext = {
       ...ctx,
       get profileState() {
