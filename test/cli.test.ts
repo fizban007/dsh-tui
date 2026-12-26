@@ -74,19 +74,7 @@ describe('dst update CLI wiring', () => {
     expect(out).toContain('--check')
     expect(out).toContain('--ref <tag|branch>')
     expect(out).toContain('--repo <url>')
-    expect(out).toContain('--rollback <rev>')
-  })
-
-  it('keeps a --rollback value attached to its flag and refuses a flag-like one (T07)', async () => {
-    expect(parseCliArgs(['update', '--rollback', 'abc123def456']).values).toMatchObject({ rollback: 'abc123def456' })
-    expect(extractResume(['update', '--rollback', 'abc123def456']))
-      .toEqual({ args: ['update', '--rollback', 'abc123def456'], resumePicker: false })
-    const joined = await run(['update', '--rollback=-bad'])
-    expect(joined.code).toBe(2)
-    expect(joined.err).toContain('must not start with "-"')
-    const both = await run(['update', '--rollback', 'abc123', '--check'])
-    expect(both.code).toBe(2)
-    expect(both.err).toContain('choose either --check or --rollback')
+    expect(out).not.toContain('--rollback')
   })
 
   it('keeps --ref and --repo values attached to their flags, not positionals', () => {
@@ -115,45 +103,12 @@ describe('dst update CLI wiring', () => {
     expect(err).not.toContain('pw-marker-777')
   })
 
-  it('keeps --branch and --expected-tip attached to their flags and requires --rollback (v0.6.6 A09)', async () => {
-    const abc = 'abc123def4567890abc123def4567890abc123de'
-    const tip = '9999888877776666555544443333222211110000'
-    // Both are value flags: their values are never taken as positional words.
-    expect(parseCliArgs(['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip]).values)
-      .toMatchObject({ rollback: abc, branch: 'main', 'expected-tip': tip })
-    expect(extractResume(['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip]))
-      .toEqual({ args: ['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip], resumePicker: false })
-    const { code: helpCode, out: helpOut } = await run(['--help'])
-    expect(helpCode).toBe(0)
-    expect(helpOut).toContain('--branch <name>')
-    expect(helpOut).toContain('--expected-tip <rev>')
-
-    // Both refine --rollback: without it they are a usage error (exit 2) naming the flag.
-    const branchOnly = await run(['update', '--branch', 'main'])
-    expect(branchOnly.code).toBe(2)
-    expect(branchOnly.err).toContain('--branch requires --rollback')
-    const tipOnly = await run(['update', '--expected-tip', tip])
-    expect(tipOnly.code).toBe(2)
-    expect(tipOnly.err).toContain('--expected-tip requires --rollback')
-
-    // Empty and flag-like values are refused cleanly, never handed to git.
-    const emptyBranch = await run(['update', '--rollback', abc, '--branch='])
-    expect(emptyBranch.code).toBe(2)
-    expect(emptyBranch.err).toContain('--branch needs a branch name')
-    const dashBranch = await run(['update', '--rollback', abc, '--branch=-bad'])
-    expect(dashBranch.code).toBe(2)
-    expect(dashBranch.err).toContain('must not start with "-"')
-    const emptyTip = await run(['update', '--rollback', abc, '--expected-tip='])
-    expect(emptyTip.code).toBe(2)
-    expect(emptyTip.err).toContain('--expected-tip needs a commit')
-    const dashTip = await run(['update', '--rollback', abc, '--expected-tip=-bad'])
-    expect(dashTip.code).toBe(2)
-    expect(dashTip.err).toContain('must not start with "-"')
-    // The same failure with `--json` is machine-readable on stdout, never a bare exit.
-    const jsonEmpty = await run(['update', '--rollback', abc, '--branch=', '--json'])
-    expect(jsonEmpty.code).toBe(2)
-    expect(JSON.parse(jsonEmpty.out)).toMatchObject({ ok: false })
-    expect(JSON.parse(jsonEmpty.out).error).toContain('--branch needs a branch name')
+  it('keeps --check and --json as update flags and rejects the removed rollback flags', async () => {
+    expect(extractResume(['update', '--check', '--json']))
+      .toEqual({ args: ['update', '--check', '--json'], resumePicker: false })
+    const removed = await run(['update', '--rollback', 'abc123def456'])
+    expect(removed.code).toBe(2)
+    expect(removed.err).toContain('--rollback')
   })
 })
 
