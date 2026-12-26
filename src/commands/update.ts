@@ -1380,22 +1380,39 @@ function installRecoveryCommand(packageRoot: string): string {
 
 /**
  * How to put the checkout back on `previousHead` by hand without discarding work
- * (Round-3 R08, v0.6.4 H15).
+ * (Round-3 R08, v0.6.4 H15, v0.6.5 N09).
  *
  * Every worktree write goes through `git checkout --no-overwrite-ignore`, so an ignored file
  * written since the update made git refuse instead of silently replacing it — the recipe
  * never needs `git stash --include-untracked` (which misses ignored files) or
  * `git reset --hard` (which drops whatever the working tree holds) and never pops a stash
- * this update did not create. On a branch the detached checkout puts the worktree at
- * `previousHead` first, then the branch is moved to that commit without touching the
- * worktree (`git update-ref`) and `HEAD` re-attaches to it (`git symbolic-ref`).
+ * this update did not create. `actualBranchTip` is the live `refs/heads/<branch>` tip read
+ * after the failure: every `git update-ref` here is compare-and-swap guarded against it
+ * (never unconditional, so a commit the user made is never dropped), and when the branch
+ * already stands at `previousHead` the recipe only re-attaches `HEAD`. A detached checkout
+ * simply detaches at `previousHead`.
  */
-function manualRollbackCommand(packageRoot: string, previousBranch: string | null, previousHead: string): string {
+function manualRollbackCommand(
+  packageRoot: string,
+  previousBranch: string | null,
+  previousHead: string,
+  actualBranchTip?: string,
+): string {
   const build = 'npm run build'
+  const root = `cd ${shellQuote(packageRoot)}`
   if (previousBranch === null) {
-    return `cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && ${build}`
+    return `${root} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && ${build}`
   }
-  return `cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && git update-ref refs/heads/${shellQuote(previousBranch)} ${shellQuote(previousHead)} && git symbolic-ref HEAD refs/heads/${shellQuote(previousBranch)} && ${build}`
+  const branch = shellQuote(previousBranch)
+  if (actualBranchTip === previousHead) {
+    return `${root} && git checkout --no-overwrite-ignore ${branch} && ${build}`
+  }
+  // Without a live tip there is nothing to compare-and-swap against: point at the guarded
+  // rollback retry instead of printing an unconditional `git update-ref` (v0.6.5 N09).
+  if (actualBranchTip === undefined || actualBranchTip.length === 0) {
+    return `${root} && dst update --rollback ${shellQuote(previousHead)}`
+  }
+  return `${root} && git checkout --no-overwrite-ignore --detach ${shellQuote(previousHead)} && git update-ref refs/heads/${branch} ${shellQuote(previousHead)} ${shellQuote(actualBranchTip)} && git checkout --no-overwrite-ignore ${branch} && ${build}`
 }
 
 /** Lock file name kept inside the checkout's git directory while an update runs. */
@@ -1961,11 +1978,100 @@ async function supportsNoOverwriteIgnore(
   return major > 2 || (major === 2 && minor >= 14)
 }
 
+/** Which git mutations completed before a rollback move settled (v0.6.5 N26). */
+interface RollbackPhases {
+  /** The worktree was checked out detached at the target commit. */
+  detached: boolean
+  /** `refs/heads/<branch>` was moved to the target commit (CAS `update-ref`). */
+  refUpdated: boolean
+  /** `HEAD` was re-attached to the branch on the rolled-back worktree. */
+  attached: boolean
+}
+
 /** Outcome of one write-time-protected worktree rollback move. */
 interface RollbackMove {
   ok: boolean
   /** Why the move failed; empty when `ok`. */
   failure: string
+  /** Which git mutations actually completed before the move settled (v0.6.5 N26). */
+  phases: RollbackPhases
+  /** HEAD commit read live after the move settled (never a stale pre-rollback value). */
+  actualHead: string
+  /** Symbolic branch HEAD is on after the move, or `null` when detached. */
+  actualBranch: string | null
+  /** Live `refs/heads/<branch>` tip after the move, when a branch was involved. */
+  actualBranchTip?: string
+  /** True when the branch tip the rollback expected had moved concurrently (v0.6.5 N08/N09/N27). */
+  diverged?: boolean
+  /** The other worktree holding the branch, when one was found (v0.6.5 N10). */
+  branchOccupiedBy?: string
+}
+
+/** The canonical path of a directory: realpath when it exists, `resolve` otherwise. */
+function canonicalDirectoryPath(dir: string): string {
+  try {
+    return realpathSync(dir)
+  } catch {
+    return resolve(dir)
+  }
+}
+
+/**
+ * The OTHER worktree that has `branchRef` checked out, or `undefined` when none does
+ * (v0.6.5 N10).
+ *
+ * Moving a branch another worktree has checked out leaves that worktree's `HEAD`, index and
+ * working tree describing a commit its ref no longer names. `git worktree list --porcelain`
+ * is the only occupancy view Git offers without touching the branch, so both the rollback's
+ * ref move and its reattachment consult it first. The checkout itself is excluded by
+ * canonical path (`realpath` so a symlinked parent does not read as another worktree).
+ */
+async function branchOccupiedByOtherWorktree(
+  plainRunner: UpdateRunner,
+  packageRoot: string,
+  env: NodeJS.ProcessEnv,
+  branchRef: string,
+): Promise<string | undefined> {
+  const listed = await plainRunner('git', ['worktree', 'list', '--porcelain'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  if (!listed.ok) return undefined
+  const self = canonicalDirectoryPath(packageRoot)
+  let worktree: string | undefined
+  for (const rawLine of listed.stdout.split('\n')) {
+    const line = rawLine.trim()
+    if (line.startsWith('worktree ')) {
+      worktree = line.slice('worktree '.length).trim()
+      continue
+    }
+    if (!line.startsWith('branch ') || worktree === undefined || worktree.length === 0) continue
+    if (line.slice('branch '.length).trim() !== branchRef) continue
+    if (canonicalDirectoryPath(worktree) !== self) return worktree
+  }
+  return undefined
+}
+
+/** The checkout's live HEAD commit and symbolic branch, read through a runner. */
+async function readCheckoutHeadState(
+  plainRunner: UpdateRunner,
+  packageRoot: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ head: string; branch: string | null }> {
+  const head = await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  const branch = await plainRunner('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  return {
+    head: head.ok ? head.stdout.trim() : '',
+    branch: branch.ok && branch.stdout.trim().length > 0 ? branch.stdout.trim() : null,
+  }
+}
+
+/** The live commit `ref` names, or `''` when it does not exist. */
+async function readLiveRefTip(
+  plainRunner: UpdateRunner,
+  packageRoot: string,
+  env: NodeJS.ProcessEnv,
+  ref: string,
+): Promise<string> {
+  const tip = await plainRunner('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: packageRoot, env, timeoutMs: 30_000 })
+  return tip.ok ? tip.stdout.trim() : ''
 }
 
 /**
@@ -1981,12 +2087,21 @@ interface RollbackMove {
  * so a git without it refuses the rollback before touching anything.
  *
  * - Detached (`branch === null`): one protected `git checkout --detach <target>`.
- * - Branch already at `target`: one protected `git checkout <branch>`.
- * - Branch elsewhere: step A moves the worktree detached to `target` (protected); step B moves
- *   `refs/heads/<branch>` with a compare-and-swap against `expectedBranchHead` (`git
- *   update-ref`), so a branch tip the user moved concurrently is kept — the CAS fails, `HEAD`
- *   is put back on the branch and the caller reports the concurrent move; step C re-attaches
- *   `HEAD` to the branch with `git symbolic-ref`, leaving the worktree and index at `target`.
+ * - `allowBranchReset === false` (the update checked out a tag detached and never moved the
+ *   branch, v0.6.5 N08): `refs/heads/<branch>` is NEVER written. When the branch still stands
+ *   at `target` HEAD re-attaches with one protected checkout; when the user committed to the
+ *   branch meanwhile the move fails with `diverged: true` and the branch is left untouched.
+ * - Branch already at `target`: one protected `git checkout <branch>` (after an occupancy check).
+ * - Branch elsewhere: step A moves the worktree detached to `target` (protected); an occupancy
+ *   check (v0.6.5 N10) refuses before step B when another worktree has acquired the branch;
+ *   step B moves `refs/heads/<branch>` with a compare-and-swap against `expectedBranchHead`
+ *   (`git update-ref`), so a branch tip the user moved concurrently is kept; step C re-verifies
+ *   occupancy and that the branch still names `target` (v0.6.5 N27) and re-attaches `HEAD` with
+ *   `git checkout --no-overwrite-ignore <branch>` — never `git symbolic-ref`, which would attach
+ *   a concurrently moved branch and leave its index staged against it.
+ *
+ * Every failure path re-reads the live HEAD, branch and ref tip through `plainRunner`, so the
+ * caller reports what git actually holds rather than a stale pre-rollback state (v0.6.5 N26).
  */
 async function rollbackWorktreeProtected(params: {
   packageRoot: string
@@ -2000,56 +2115,173 @@ async function rollbackWorktreeProtected(params: {
    * The CAS in step B moves the branch only when its tip is still this commit.
    */
   expectedBranchHead?: string
+  /**
+   * Whether this rollback may move `refs/heads/<branch>` at all (v0.6.5 N08). False for a
+   * rollback of a detached update (a tag or other ref): the branch never moved, so a
+   * rollback must never move it — not even back to where it started.
+   */
+  allowBranchReset?: boolean
 }): Promise<RollbackMove> {
   const { packageRoot, env, plainRunner, target, branch } = params
+  const allowBranchReset = params.allowBranchReset !== false
   const at = target.slice(0, 12)
-  if (!(await supportsNoOverwriteIgnore(plainRunner, packageRoot, env))) {
+  const phases: RollbackPhases = { detached: false, refUpdated: false, attached: false }
+  const branchRef = branch === null ? undefined : `refs/heads/${branch}`
+  /** Settle with the live post-move HEAD, branch and ref tip (never a stale value). */
+  const settle = async (
+    ok: boolean,
+    failure: string,
+    extra: { diverged?: boolean; branchOccupiedBy?: string } = {},
+  ): Promise<RollbackMove> => {
+    const live = await readCheckoutHeadState(plainRunner, packageRoot, env)
+    const tip = branchRef === undefined ? '' : await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
     return {
-      ok: false,
-      failure: `safe rollback needs Git 2.14+ (--no-overwrite-ignore is not supported by this git) — nothing was moved`,
+      ok,
+      failure: ok ? '' : failure,
+      phases: { ...phases },
+      actualHead: live.head,
+      actualBranch: live.branch,
+      ...(tip.length === 0 ? {} : { actualBranchTip: tip }),
+      ...(extra.diverged === true ? { diverged: true } : {}),
+      ...(extra.branchOccupiedBy === undefined ? {} : { branchOccupiedBy: extra.branchOccupiedBy }),
     }
   }
-  if (branch === null) {
+  if (!(await supportsNoOverwriteIgnore(plainRunner, packageRoot, env))) {
+    return settle(false, `safe rollback needs Git 2.14+ (--no-overwrite-ignore is not supported by this git) — nothing was moved`)
+  }
+  if (branch === null || branchRef === undefined) {
     const detached = await plainRunner('git', ['checkout', '--detach', '--no-overwrite-ignore', '--quiet', target], { cwd: packageRoot, env })
-    if (!detached.ok) return { ok: false, failure: `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(detached)}` }
-    return { ok: true, failure: '' }
+    if (!detached.ok) return settle(false, `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(detached)}`)
+    phases.detached = true
+    return settle(true, '')
   }
-  const branchRef = `refs/heads/${branch}`
-  let branchTip = params.expectedBranchHead ?? ''
-  if (branchTip.length === 0) {
-    const tip = await plainRunner('git', ['rev-parse', '--verify', '--quiet', branchRef], { cwd: packageRoot, env, timeoutMs: 30_000 })
-    branchTip = tip.ok ? tip.stdout.trim() : ''
+  // A branch this rollback is not allowed to move (v0.6.5 N08): the update checked out a tag
+  // or other ref detached and never wrote the branch, so a user commit on it is sacred.
+  if (!allowBranchReset) {
+    const liveTip = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
+    if (liveTip.length === 0) return settle(false, `cannot read ${branchRef}`)
+    if (liveTip !== target) {
+      return settle(
+        false,
+        `branch ${branch} stands at ${liveTip.slice(0, 12)} (the user moved it while the checkout was detached) — this update never moved ${branch}, so ${branchRef} was left untouched instead of being reset to ${at}`,
+        { diverged: true },
+      )
+    }
+    const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
+    if (occupied !== undefined) {
+      return settle(
+        false,
+        `branch ${branch} is checked out in another worktree (${occupied}) — HEAD was left detached at ${at} rather than attached to ${branch}`,
+        { branchOccupiedBy: occupied },
+      )
+    }
+    const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
+    if (!reattach.ok) return settle(false, `git checkout --no-overwrite-ignore ${branch} failed: ${describeFailure(reattach)}`)
+    phases.attached = true
+    return settle(true, '')
   }
-  if (branchTip.length === 0) return { ok: false, failure: `cannot read ${branchRef}` }
+  let expected = params.expectedBranchHead ?? ''
+  if (expected.length === 0) expected = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
+  if (expected.length === 0) return settle(false, `cannot read ${branchRef}`)
   // The branch already stands at the target (a tag was checked out detached, so the branch
   // never moved): one protected checkout both moves the worktree and re-attaches HEAD.
-  if (branchTip === target) {
+  if (expected === target) {
+    const liveTip = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
+    if (liveTip.length === 0) return settle(false, `cannot read ${branchRef}`)
+    if (liveTip !== target) {
+      return settle(false, `branch ${branch} moved to ${liveTip.slice(0, 12)} instead of ${at}`, { diverged: true })
+    }
+    const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
+    if (occupied !== undefined) {
+      return settle(
+        false,
+        `branch ${branch} is checked out in another worktree (${occupied}) — HEAD was left detached at ${at}`,
+        { branchOccupiedBy: occupied },
+      )
+    }
     const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
-    if (!reattach.ok) return { ok: false, failure: `git checkout --no-overwrite-ignore ${branch} failed: ${describeFailure(reattach)}` }
-    return { ok: true, failure: '' }
+    if (!reattach.ok) return settle(false, `git checkout --no-overwrite-ignore ${branch} failed: ${describeFailure(reattach)}`)
+    phases.attached = true
+    return settle(true, '')
   }
   // Step A: write the worktree at the target detached, protected by git itself. An ignored
   // file written even microseconds before git updates the files makes git refuse, leaving
   // both the file and HEAD (still on the branch at its old tip) untouched.
   const stepA = await plainRunner('git', ['checkout', '--detach', '--no-overwrite-ignore', '--quiet', target], { cwd: packageRoot, env })
-  if (!stepA.ok) return { ok: false, failure: `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(stepA)}` }
+  if (!stepA.ok) return settle(false, `git checkout --detach --no-overwrite-ignore ${at} failed: ${describeFailure(stepA)}`)
+  phases.detached = true
+  // Occupancy before the ref move (v0.6.5 N10): another worktree that acquired the branch
+  // must not have it moved out from under its HEAD/index.
+  const occupiedBeforeMove = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
+  if (occupiedBeforeMove !== undefined) {
+    return settle(
+      false,
+      `branch ${branch} was checked out in another worktree (${occupiedBeforeMove}) before ${branchRef} could be moved — ${branchRef} stays at ${expected.slice(0, 12)} and HEAD is detached at ${at}`,
+      { branchOccupiedBy: occupiedBeforeMove },
+    )
+  }
   // Step B: move the branch to the target only when its tip is still the commit the caller
   // read. A branch the user advanced concurrently fails the CAS; the moved tip is kept and
   // HEAD goes back to the branch instead of being stranded detached.
-  const update = await plainRunner('git', ['update-ref', '-m', 'dst update rollback', branchRef, target, branchTip], { cwd: packageRoot, env })
+  const update = await plainRunner('git', ['update-ref', '-m', 'dst update rollback', branchRef, target, expected], { cwd: packageRoot, env })
   if (!update.ok) {
-    const restore = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
-    const note = restore.ok ? '' : ` (restoring HEAD to ${branch} also failed: ${describeFailure(restore)})`
-    return {
-      ok: false,
-      failure: `branch ${branch} moved concurrently away from ${branchTip.slice(0, 12)} (git update-ref failed: ${describeFailure(update)})${note}`,
-    }
+    const liveTip = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
+    const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
+    const restore = occupied === undefined
+      ? await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
+      : undefined
+    const note = restore === undefined
+      ? ` (HEAD stays detached at ${at}: branch ${branch} is checked out in ${occupied})`
+      : restore.ok ? '' : ` (restoring HEAD to ${branch} also failed: ${describeFailure(restore)})`
+    return settle(
+      false,
+      `branch ${branch} moved concurrently away from ${expected.slice(0, 12)}${liveTip.length > 0 ? ` to ${liveTip.slice(0, 12)}` : ''} (git update-ref failed: ${describeFailure(update)})${note}`,
+      // Diverged means the live tip is no longer the commit the caller expected: a CAS that
+      // failed for another reason (a lock) leaves the branch where the caller left it.
+      liveTip.length > 0 && liveTip !== expected ? { diverged: true } : {},
+    )
   }
-  // Step C: re-attach HEAD to the branch. The worktree and index already hold the target and
-  // the branch ref now names the target, so `HEAD` simply points at it again.
-  const symbolic = await plainRunner('git', ['symbolic-ref', 'HEAD', branchRef], { cwd: packageRoot, env })
-  if (!symbolic.ok) return { ok: false, failure: `git symbolic-ref HEAD ${branchRef} failed: ${describeFailure(symbolic)}` }
-  return { ok: true, failure: '' }
+  phases.refUpdated = true
+  // Step C: re-verify occupancy and the branch tip before re-attaching (v0.6.5 N10, N27).
+  const occupiedAfterMove = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
+  if (occupiedAfterMove !== undefined) {
+    // Another worktree acquired the branch right after the CAS: put the branch back (CAS
+    // against the target we just wrote) so that worktree's HEAD/index are not left mismatched.
+    const revert = await plainRunner('git', ['update-ref', '-m', 'dst update rollback revert', branchRef, expected, target], { cwd: packageRoot, env })
+    const revertNote = revert.ok
+      ? `reverted ${branchRef} to ${expected.slice(0, 12)}`
+      : `could not revert ${branchRef} to ${expected.slice(0, 12)} (${describeFailure(revert)})`
+    return settle(
+      false,
+      `another worktree (${occupiedAfterMove}) acquired branch ${branch} before HEAD could re-attach — ${revertNote}; HEAD stays detached at ${at}`,
+      { branchOccupiedBy: occupiedAfterMove },
+    )
+  }
+  const tipBeforeAttach = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
+  if (tipBeforeAttach !== target) {
+    return settle(
+      false,
+      `branch ${branch} moved to ${tipBeforeAttach.length > 0 ? tipBeforeAttach.slice(0, 12) : 'an unreadable commit'} after it was rolled back to ${at} — HEAD was left detached at ${at} so no staged diff is left against the moved branch; reconcile ${branch} before re-attaching`,
+      { diverged: true },
+    )
+  }
+  const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
+  if (!reattach.ok) {
+    return settle(
+      false,
+      `worktree detached at ${at} and ${branchRef} already moved to ${at}, but re-attaching HEAD to branch ${branch} failed (${describeFailure(reattach)}) — the dist/ for ${at} still needs rebuilding; once the cause is cleared re-attach with: cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore ${shellQuote(branch)} && npm run build`,
+    )
+  }
+  phases.attached = true
+  const final = await readCheckoutHeadState(plainRunner, packageRoot, env)
+  if (final.head !== target || final.branch !== branch) {
+    const where = `${final.head.length > 0 ? final.head.slice(0, 12) : 'an unknown commit'}${final.branch === null ? ' (detached HEAD)' : ` on ${final.branch}`}`
+    const detail = phases.refUpdated && branchRef !== undefined
+      ? ` — the worktree was moved to ${at} and ${branchRef} is already at ${at}, but re-attaching HEAD to ${branch} did not land; rebuild dist/ after re-attaching`
+      : ''
+    return settle(false, `after rollback HEAD is at ${where} instead of ${at} on ${branch}${detail}`)
+  }
+  return settle(true, '')
 }
 
 /**
@@ -2129,7 +2361,9 @@ async function updateRollbackTo(ctx: {
     plainRunner,
     target,
     branch,
-    // On a branch HEAD names its tip, so `currentHead` is the commit the CAS must still see.
+    // An explicit rollback is allowed to move the branch back; on a branch HEAD names its
+    // tip, so `currentHead` is the commit the CAS must still see.
+    allowBranchReset: true,
     ...(branch === null ? {} : { expectedBranchHead: currentHead }),
   })
   let failure = move.ok ? '' : move.failure
@@ -2142,7 +2376,28 @@ async function updateRollbackTo(ctx: {
       if (!onBranch.ok || onBranch.stdout.trim() !== branch) failure = `HEAD is not on branch ${branch}`
     }
   }
-  if (failure.length > 0) return failed(`cannot roll back to ${at}: ${failure} — the checkout's previous HEAD was ${current}`)
+  if (failure.length > 0) {
+    // Report the LIVE post-failure state, never the stale pre-rollback `state` (v0.6.5 N09,
+    // N26). When the branch diverged — a tip that is neither the target nor the commit the
+    // rollback started from — no `git update-ref` advice is printed at all: it could drop the
+    // user's commits (v0.6.5 N09).
+    const liveState = await readCheckoutHeadState(plainRunner, packageRoot, env)
+    const liveHeadRaw = liveState.head.length > 0 ? liveState.head : move.actualHead
+    const liveBranchValue = liveState.head.length > 0 ? liveState.branch : move.actualBranch
+    const liveHead = liveHeadRaw.length > 0 ? liveHeadRaw.slice(0, 12) : 'an unknown commit'
+    const liveWhere = `${liveHead}${liveBranchValue === null ? ' (detached HEAD)' : ` on ${liveBranchValue}`}`
+    const freshTip = branch === null ? '' : await readLiveRefTip(plainRunner, packageRoot, env, `refs/heads/${branch}`)
+    const liveTip = branch === null ? undefined : (freshTip.length > 0 ? freshTip : move.actualBranchTip)
+    const tipNote = liveTip !== undefined && liveTip.length > 0 && liveTip !== target
+      ? ` and refs/heads/${branch} is at ${liveTip.slice(0, 12)}`
+      : ''
+    const diverged = move.diverged === true
+      || (branch !== null && liveTip !== undefined && liveTip.length > 0 && liveTip !== target && liveTip !== currentHead)
+    const guidance = diverged
+      ? ` branch ${branch ?? 'HEAD'} and HEAD must be reconciled before re-attaching (inspect with git log, preserve the moved tip with git branch before-rollback ${liveHead}, then retry: dst update --rollback ${shellQuote(currentHead)})`
+      : ` recover with: ${manualRollbackCommand(packageRoot, branch, target, liveTip)}`
+    return failed(`cannot roll back to ${at}: ${failure}; HEAD is now at ${liveWhere}${tipNote};${guidance} — the checkout's previous HEAD was ${current}`)
+  }
 
   // Rebuild the install at the commit that was rolled back to: `dist/` for the newer commit
   // does not match `previousHead`.
@@ -2219,11 +2474,19 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
   const restoreLabel = previousHead.slice(0, 12)
   const buildEnv = localBuildEnv(env)
   const recovery = installRecoveryCommand(packageRoot)
-  /** How to put the checkout back on `previousHead` by hand, without discarding work. */
-  const manualRollback = manualRollbackCommand(packageRoot, previousBranch, previousHead)
   /** Where the checkout is now, for the recovery guidance: the commit and the branch. */
   const describeHead = (state: { head: string; branch: string | null }): string =>
     `${state.head.length > 0 ? state.head.slice(0, 12) : 'an unknown commit'}${state.branch === null ? ' (detached HEAD)' : ` on ${state.branch}`}`
+  /**
+   * The live `refs/heads/<previousBranch>` tip right now (v0.6.5 N09): recovery guidance reads
+   * it after a failure so every `git update-ref` it prints is CAS-guarded against the real
+   * tip, never against a stale pre-failure value.
+   */
+  const readLiveBranchTip = async (): Promise<string | undefined> => {
+    if (previousBranch === null) return undefined
+    const tip = await plainRunner('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${previousBranch}`], { cwd: packageRoot, env, timeoutMs: 30_000 })
+    return tip.ok ? tip.stdout.trim() : ''
+  }
 
   /**
    * Read the checkout's real HEAD and branch through the non-abortable `plainRunner`: the
@@ -2247,6 +2510,15 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
    */
   let movedTo = ''
   let moveDetached = false
+  /**
+   * Whether THIS run fast-forwarded `previousBranch` (v0.6.5 N08).
+   *
+   * True only when a `git merge --ff-only` moved the branch the user was on and the commit
+   * actually changed. A detached checkout of a tag or another ref never moved the branch, and
+   * a no-op fast-forward did not either — a rollback of such an update must never write
+   * `refs/heads/<branch>`, so a commit the user made on it meanwhile stays untouched.
+   */
+  let branchMovedByUpdate = false
 
   /**
    * Why the checkout can no longer be rolled back safely, or undefined when a rollback would
@@ -2430,9 +2702,19 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
         ? ` HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}${branchMoved ? ` (the rollback restores ${intended})` : ''};${tipNote}`
         : ''
       const guardedRetry = `dst update --rollback ${shellQuote(previousHead)}`
+      // Live tip after the failure (v0.6.5 N09): a `git update-ref` recipe is only ever
+      // CAS-guarded against it, and a branch that diverged gets no `update-ref` at all.
+      const liveTip = await readLiveBranchTip()
+      const expectedTipForRollback = branchMovedByUpdate && state.branch === previousBranch && state.head.length > 0
+        ? state.head
+        : undefined
+      const divergedTip = previousBranch !== null && liveTip !== undefined && liveTip.length > 0
+        && liveTip !== previousHead && liveTip !== expectedTipForRollback
       const advice = collisions || incomplete
         ? ` Retry the rollback with: ${guardedRetry} (it repeats this collision check immediately before moving Git).`
-        : ` Roll back by hand with: ${manualRollback}`
+        : divergedTip
+          ? ` Reconcile branch ${previousBranch} (at ${(liveTip ?? '').slice(0, 12)}) against ${restoreLabel} before rolling back (inspect with git log, preserve the moved tip with git branch before-rollback ${(liveTip ?? '').slice(0, 12)}), then retry: ${guardedRetry}`
+          : ` Roll back by hand with: ${manualRollbackCommand(packageRoot, previousBranch, previousHead, liveTip)}`
       // Round-5 U19: the previous dist/ goes back BEFORE the guidance is printed — the
       // advised `dst update --rollback` itself runs from `dist/cli.js`, which the failed
       // forward build may already have removed.
@@ -2472,6 +2754,9 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       plainRunner,
       target: previousHead,
       branch: previousBranch,
+      // A branch this run never moved (a detached tag update, v0.6.5 N08) must never be
+      // written by the rollback: only a real fast-forward of `previousBranch` may reset it.
+      allowBranchReset: branchMovedByUpdate,
       // On the user's own branch the rollback state's HEAD is that branch's tip: the CAS
       // moves it only if it is still the commit this run left behind.
       ...(previousBranch !== null && state.branch === previousBranch && state.head.length > 0
@@ -2502,7 +2787,25 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       // the moved tip survive. Round-5 U19: the working `dist/` goes back before the advice so
       // the recovery command has an executable to run.
       const distNote = restoreDistForGuidance()
-      reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(state)} and the previous commit is ${restoreLabel}; recover with: ${manualRollback}${distNote}`)
+      // Report the LIVE post-failure state, never the stale pre-rollback `state` (v0.6.5
+      // N09/N26), and read the branch tip fresh so any printed `git update-ref` is
+      // CAS-guarded against what git holds right now — and omitted entirely when the branch
+      // diverged from both the rollback target and the tip this update left.
+      const liveState = await readCheckoutState()
+      const liveTip = await readLiveBranchTip()
+      const expectedTipForRollback = branchMovedByUpdate && state.branch === previousBranch && state.head.length > 0
+        ? state.head
+        : undefined
+      const diverged = restoreMove.diverged === true
+        || (previousBranch !== null && liveTip !== undefined && liveTip.length > 0
+          && liveTip !== previousHead && liveTip !== expectedTipForRollback)
+      const tipNote = liveTip !== undefined && liveTip.length > 0 && liveTip !== previousHead
+        ? ` and refs/heads/${previousBranch} is at ${liveTip.slice(0, 12)}`
+        : ''
+      const guidance = diverged
+        ? ` branch ${previousBranch} and HEAD must be reconciled before rolling back (inspect with git log, preserve the moved tip with git branch before-rollback ${(liveTip ?? '').slice(0, 12)}), then retry: dst update --rollback ${shellQuote(previousHead)}`
+        : ` recover with: ${manualRollbackCommand(packageRoot, previousBranch, previousHead, liveTip)}`
+      reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(liveState)}${tipNote} and the previous commit is ${restoreLabel};${guidance}${distNote}`)
       return code
     }
     const moved = movedHead || branchChanged
@@ -2622,6 +2925,10 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     // tell this run's own move from a commit the user made while the install ran.
     const movedHeadProbe = await plainRunner('git', ['rev-parse', 'HEAD'], { cwd: packageRoot, env, timeoutMs: 30_000 })
     movedTo = movedHeadProbe.ok ? movedHeadProbe.stdout.trim() : ''
+    // Only a fast-forward that actually moved the branch the user was on makes the branch
+    // the rollback's to reset (v0.6.5 N08): a detached tag checkout or a no-op merge leaves
+    // it false, so a user commit made on that branch during the install is never rewritten.
+    branchMovedByUpdate = !moveDetached && previousBranch !== null && movedTo.length > 0 && movedTo !== previousHead
     if (signalNow() !== undefined) return await rollback('interrupted')
 
     // From here HEAD (or the working tree) has changed: an install or build failure must roll
