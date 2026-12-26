@@ -1327,6 +1327,62 @@ test('a tag the worker deleted is removed through git update-ref -d (v0.6.5 N18)
   }
 });
 
+test('a packed tag deletion never rewinds a branch whose loose ref is ahead of packed-refs (v0.6.6 G06)', async (t) => {
+  // The worker only deletes the tag, yet git rewrites `.git/packed-refs` — which still
+  // holds the branch tip from before the second commit, superseded by the loose branch file.
+  // Flat-merging the rewritten packed file read that stale tip as a worker change and
+  // rewound (or conflicted) `main`. The effective ref state is rebuilt loose-over-packed, so
+  // the only delta is the tag deletion.
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g06-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim();
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=1\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'base']);
+    const baseCommit = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['tag', 'foo']);
+    git(repo, ['pack-refs', '--all']);
+    // A second commit lands as a loose ref ahead of the packed entry for main.
+    await fs.writeFile(path.join(repo, 'a'), 'a=2\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'second']);
+    const secondCommit = git(repo, ['rev-parse', 'HEAD']);
+    assert.notEqual(baseCommit, secondCommit);
+    assert.match(await fs.readFile(path.join(repo, '.git', 'packed-refs'), 'utf8'), new RegExp(baseCommit),
+      'packed-refs still names the stale tip of main');
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/main']), secondCommit, 'loose main is ahead of packed-refs');
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/tags/foo']), true);
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git tag -d foo', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `deleting a packed tag must not conflict with an untouched loose branch: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/tags/foo']), false, 'the deleted tag is gone');
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/main']), secondCommit,
+      'untouched main stays on the second commit (never rewound to the stale packed tip)');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']), secondCommit);
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=2\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a branch rename creates the new ref and deletes the old one (v0.6.5 N18)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-branch-rename-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
@@ -1510,6 +1566,215 @@ test('a worker commit still lands cleanly when the live checkout stays on the sa
     assert.equal(git(repo, ['status', '--porcelain']), '', 'the checkout is clean after the apply');
     assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a-new\n', 'the worker content landed');
     assert.equal(applied.unpreserved, undefined, 'a clean apply leaves nothing unpreserved');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a worker deletion of a branch checked out in another worktree conflicts and keeps it (v0.6.6 G08)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-del-')));
+  const sibling = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-del-sibling-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.rm(sibling, { recursive: true, force: true });
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    git(repo, ['branch', 'other']);
+    const otherOid = git(repo, ['rev-parse', 'refs/heads/other']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git branch -D other', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    // The user checks `other` out in a linked worktree while the worker ran.
+    git(repo, ['worktree', 'add', '-q', sibling, 'other']);
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/refs/heads/other');
+    assert.ok(conflict !== undefined, `an occupied branch deletion conflicts: ${JSON.stringify(applied.conflicts)}`);
+    assert.match(conflict.reason, /checked out in another worktree/);
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/other']).trim(), otherOid, 'the occupied branch is kept');
+    assert.equal(git(sibling, ['rev-parse', 'HEAD']).trim(), otherOid);
+    assert.equal(git(sibling, ['status', '--porcelain']).trim(), '', 'the sibling worktree stays clean');
+  } finally {
+    await fs.rm(sibling, { recursive: true, force: true });
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a worker branch switch onto a branch another worktree holds conflicts and pins the commit (v0.6.6 G08)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-switch-')));
+  const sibling = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-switch-sibling-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.rm(sibling, { recursive: true, force: true });
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    git(repo, ['branch', 'other']);
+    const baseOther = git(repo, ['rev-parse', 'refs/heads/other']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git checkout -q other && echo w > a && git add a && git commit -qm w && git rev-parse HEAD', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+    const workerCommit = /\b[0-9a-f]{40}\b/.exec(worker.content)?.[0] ?? '';
+    assert.match(workerCommit, /^[0-9a-f]{40}$/, worker.content);
+
+    // A linked worktree acquires `other` after the worker committed on it.
+    git(repo, ['worktree', 'add', '-q', sibling, 'other']);
+
+    const applied = await workspace.applyToRepo();
+    const refConflict = applied.conflicts.find(entry => entry.rel === '.git/refs/heads/other');
+    assert.ok(refConflict !== undefined, `the branch update conflicts: ${JSON.stringify(applied.conflicts)}`);
+    assert.match(refConflict.reason, /checked out in another worktree/);
+    assert.ok(refConflict.candidates.length > 0, 'the worker commit is pinned to a recovery ref');
+    assert.equal(git(repo, ['rev-parse', refConflict.candidates[0]]).trim(), workerCommit,
+      'the recovery ref names the worker commit');
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/other']).trim(), baseOther, 'the occupied branch tip is untouched');
+    assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'the main checkout never attaches to the occupied branch');
+    assert.equal(git(sibling, ['rev-parse', 'HEAD']).trim(), baseOther, 'the sibling worktree still points at its branch tip');
+    assert.equal(git(sibling, ['status', '--porcelain']).trim(), '', 'the sibling worktree stays clean');
+  } finally {
+    await fs.rm(sibling, { recursive: true, force: true });
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a conflicting branch rename keeps the source branch and the live HEAD (v0.6.6 G09)', async (t) => {
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  // HEAD-following rename: `main` -> `fresh` while the live `fresh` appears at another commit.
+  {
+    const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g09-head-')));
+    try {
+      await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+      git(repo, ['init', '-q']);
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-qm', 'init']);
+      const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+      const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const worker = await workspace.shell(`git branch -m ${mainBranch} fresh`, '.', 30);
+      assert.equal(worker.isError, false, worker.content);
+
+      // The user creates `fresh` at a different commit while the worker ran.
+      git(repo, ['checkout', '-q', '-b', 'fresh']);
+      git(repo, ['commit', '--allow-empty', '-qm', 'user fresh']);
+      const userFresh = git(repo, ['rev-parse', 'refs/heads/fresh']).trim();
+      git(repo, ['checkout', '-q', mainBranch]);
+
+      const applied = await workspace.applyToRepo();
+      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/refs/heads/fresh'),
+        `the conflicting fresh branch is reported: ${JSON.stringify(applied.conflicts)}`);
+      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/HEAD'),
+        `HEAD stays where it was: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(git(repo, ['rev-parse', `refs/heads/${mainBranch}`]).trim(), baseOid, 'the source branch is not deleted');
+      assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'HEAD stays on the source branch');
+      assert.equal(git(repo, ['rev-parse', 'refs/heads/fresh']).trim(), userFresh, 'the live fresh branch is untouched');
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+  // Non-HEAD rename: `old` -> `fresh` while the live `fresh` appears at another commit.
+  {
+    const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g09-side-')));
+    try {
+      await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+      git(repo, ['init', '-q']);
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-qm', 'init']);
+      git(repo, ['branch', 'old']);
+      const oldOid = git(repo, ['rev-parse', 'refs/heads/old']).trim();
+
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const worker = await workspace.shell('git branch -m old fresh', '.', 30);
+      assert.equal(worker.isError, false, worker.content);
+
+      git(repo, ['checkout', '-q', '-b', 'fresh']);
+      git(repo, ['commit', '--allow-empty', '-qm', 'user fresh']);
+      const userFresh = git(repo, ['rev-parse', 'refs/heads/fresh']).trim();
+      git(repo, ['checkout', '-q', '-']);
+
+      const applied = await workspace.applyToRepo();
+      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/refs/heads/old'),
+        `the rename source is kept when its destination conflicted: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(git(repo, ['rev-parse', 'refs/heads/old']).trim(), oldOid, 'old stays at its commit');
+      assert.equal(git(repo, ['rev-parse', 'refs/heads/fresh']).trim(), userFresh, 'the live fresh branch is untouched');
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('HEAD never attaches to a branch that disappeared before apply (v0.6.6 A05)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-a05-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    git(repo, ['branch', 'other']);
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git checkout -q other', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    // The user deletes `other` while the worker sits on it (no ref change in the overlay).
+    git(repo, ['branch', '-D', 'other']);
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, `HEAD attachment to a vanished branch conflicts: ${JSON.stringify(applied.conflicts)}`);
+    assert.match(conflict.reason, /refs\/heads\/other/);
+    assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'HEAD stays on the live branch');
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/other']), false, 'the deleted branch is not resurrected');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a branch with a non-ASCII name is created and attached through check-ref-format (v0.6.6 L01)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-l01-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git checkout -q -b revisión && echo w > a && git add a && git commit -qm w', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `a UTF-8 branch name applies cleanly: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), 'refs/heads/revisión');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'w\n');
+    assert.equal(git(repo, ['status', '--porcelain']).trim(), '', 'the worktree and index are clean');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
