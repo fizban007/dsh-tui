@@ -1,8 +1,8 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, profileDumpArgs, readProfileDump, sdkServerRows } from '../src/dsh/profile.js'
+import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, profileDumpArgs, readProfileDump, readProfileDumpAsync, sdkServerRows } from '../src/dsh/profile.js'
 import type { ResolvedTarget } from '../src/types.js'
 
 const DUMP = `# == @deepseek-ai/dsh-base
@@ -201,6 +201,215 @@ process.exit(1)
       if (previous === undefined) delete process.env.DSH_TUI_DSH_BIN
       else process.env.DSH_TUI_DSH_BIN = previous
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('profile-dump cache (v0.6.2 Pass 1, P1)', () => {
+  const DUMP_OUTPUT = [
+    '- id: agent-default-model',
+    "  name: '@deepseek-ai/dsh-agent-default-model'",
+    '  config:',
+    '    provider: stub',
+    '    model: stub-model',
+    '',
+  ].join('\n')
+
+  /** A stub `dsh` that records every invocation so a cache hit is observable. */
+  function makeFixture(): {
+    dir: string
+    cacheHome: string
+    dshHome: string
+    profileDir: string
+    patch: string
+    restore: () => void
+  } {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-dumpcache-'))
+    const cacheHome = join(dir, 'cache')
+    const dshHome = join(dir, 'dsh')
+    const profileDir = join(dshHome, 'profiles', 'stub')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), '{"name":"stub-profile"}\n', 'utf8')
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '- id: stub\n  disabled: true\n', 'utf8')
+    const patch = join(dir, 'route.yml')
+    writeFileSync(patch, '- id: agent-default-model\n', 'utf8')
+    const calls = join(dir, 'calls.log')
+    const stub = join(dir, 'stub-dsh.mjs')
+    writeFileSync(stub, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(calls)}, 'x')
+process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
+`, 'utf8')
+    chmodSync(stub, 0o755)
+    const previousBin = process.env.DSH_TUI_DSH_BIN
+    const previousCache = process.env.XDG_CACHE_HOME
+    const previousDsh = process.env.DSH_HOME
+    process.env.DSH_TUI_DSH_BIN = stub
+    process.env.XDG_CACHE_HOME = cacheHome
+    delete process.env.DSH_HOME
+    return {
+      dir,
+      cacheHome,
+      dshHome,
+      profileDir,
+      patch,
+      restore: () => {
+        if (previousBin === undefined) delete process.env.DSH_TUI_DSH_BIN
+        else process.env.DSH_TUI_DSH_BIN = previousBin
+        if (previousCache === undefined) delete process.env.XDG_CACHE_HOME
+        else process.env.XDG_CACHE_HOME = previousCache
+        if (previousDsh === undefined) delete process.env.DSH_HOME
+        else process.env.DSH_HOME = previousDsh
+        rmSync(dir, { recursive: true, force: true })
+      },
+    }
+  }
+
+  /** How many times the stub `dsh` ran for the current fixture. */
+  function spawnCount(dir: string): number {
+    try {
+      return readFileSync(join(dir, 'calls.log'), 'utf8').length
+    } catch {
+      return 0
+    }
+  }
+
+  function cacheFiles(cacheHome: string): string[] {
+    try {
+      return readdirSync(join(cacheHome, 'dsh-tui', 'profile-dump-cache')).filter(name => name.endsWith('.json'))
+    } catch {
+      return []
+    }
+  }
+
+  it('serves a repeated read from the cache without spawning dsh again', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      const first = readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      expect(defaultRouteFromDump(first.rows)).toEqual({ provider: 'stub', model: 'stub-model' })
+      const second = readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      expect(second.raw).toBe(first.raw)
+      expect(second.rows).toEqual(first.rows)
+      // One private cache entry was written for the target identity.
+      expect(cacheFiles(fx.cacheHome)).toHaveLength(1)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('invalidates the cache when a file under the profile changes', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      // A different size changes the file stamp even if the mtime granularity were coarse.
+      writeFileSync(join(fx.profileDir, 'cordis.patch.yml'), '- id: stub\n  disabled: false\n# edited\n', 'utf8')
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('invalidates the cache when a target patch file changes', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      writeFileSync(fx.patch, '- id: agent-default-model\n  config:\n    model: other-model\n', 'utf8')
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('ignores a corrupt cache entry and rewrites it', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      for (const name of cacheFiles(fx.cacheHome)) {
+        writeFileSync(join(fx.cacheHome, 'dsh-tui', 'profile-dump-cache', name), '{ not json', 'utf8')
+      }
+      const dump = readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+      expect(defaultRouteFromDump(dump.rows)).toEqual({ provider: 'stub', model: 'stub-model' })
+      for (const name of cacheFiles(fx.cacheHome)) {
+        expect(() => JSON.parse(readFileSync(join(fx.cacheHome, 'dsh-tui', 'profile-dump-cache', name), 'utf8'))).not.toThrow()
+      }
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('falls back to running dsh when the cache directory cannot be created', () => {
+    const fx = makeFixture()
+    try {
+      // A regular file where the cache directory's parent should be makes mkdir fail.
+      mkdirSync(join(fx.cacheHome, 'dsh-tui'), { recursive: true })
+      writeFileSync(join(fx.cacheHome, 'dsh-tui', 'profile-dump-cache'), 'not a directory', 'utf8')
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
+      }
+      const first = readProfileDump(target)
+      const second = readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+      expect(first.raw).toBe(DUMP_OUTPUT)
+      expect(second.raw).toBe(DUMP_OUTPUT)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('runs the dump asynchronously and shares the same cache with the sync path', async () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      const dump = await readProfileDumpAsync(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      expect(defaultRouteFromDump(dump.rows)).toEqual({ provider: 'stub', model: 'stub-model' })
+      // A second async read is a cache hit, and so is the synchronous reader.
+      await readProfileDumpAsync(target)
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('reports a failing asynchronous dump the same way as the synchronous one', async () => {
+    const fx = makeFixture()
+    try {
+      const stub = join(fx.dir, 'failing-dsh.mjs')
+      writeFileSync(stub, `#!/usr/bin/env node
+process.stderr.write('profile "stub" does not exist\\n')
+process.exit(1)
+`, 'utf8')
+      chmodSync(stub, 0o755)
+      process.env.DSH_TUI_DSH_BIN = stub
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
+      }
+      await expect(readProfileDumpAsync(target)).rejects.toThrow(/does not exist in .*\/profiles/)
+    } finally {
+      fx.restore()
     }
   })
 })

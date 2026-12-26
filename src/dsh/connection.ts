@@ -5,7 +5,7 @@ import { rmSync } from 'node:fs'
 import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
-import { defaultRouteFromDump, readProfileDump } from './profile.js'
+import { defaultRouteFromDump, readProfileDumpAsync } from './profile.js'
 import { dshBin, dshProcessEnv } from './spawn.js'
 import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
 
@@ -101,7 +101,9 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
 
 export async function connect(options: ConnectOptions): Promise<Connection> {
   const { target } = options
-  const dump = readProfileDump(target)
+  // Asynchronous so a launch can overlap the dump with loading the TUI and probing the
+  // terminal theme instead of blocking the event loop on `dsh --dump-config`.
+  const dump = await readProfileDumpAsync(target)
   const rows = dump.rows
   const fallback = defaultRouteFromDump(rows)
   const provider = target.provider ?? fallback?.provider

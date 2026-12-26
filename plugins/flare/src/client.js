@@ -1,6 +1,5 @@
 /** gRPC transport for Flare's turn-boundary continuation service. */
 import grpc from '@grpc/grpc-js';
-import protoLoader from '@grpc/proto-loader';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { importHostDsh } from './host-dsh.js';
@@ -9,22 +8,41 @@ const { LlmError, attributionHeaders } = await importHostDsh('@deepseek-ai/dsh-l
 
 const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'proto', 'continuations.proto');
 
+/**
+ * The generated `ContinuationService` constructor, built on first use.
+ *
+ * `@grpc/proto-loader` (protobufjs) and its `loadSync` parse of `continuations.proto` are
+ * the heaviest synchronous work in this module, and a client that has not made an RPC yet
+ * needs neither: the loader is imported and the proto parsed on the first RPC, so loading
+ * the plugin does not pay for a transport it may never use (v0.6.2 P5).
+ */
 let service = undefined;
+/** The in-flight load, so two concurrent first RPCs parse the proto once. */
+let servicePromise = undefined;
 function continuationService() {
-  if (service === undefined) {
-    const definition = protoLoader.loadSync(PROTO_PATH, {
-      keepCase: true,
-      longs: String,
-      enums: String,
-      defaults: true,
-      oneofs: true,
-    });
-    // `loadPackageDefinition` returns a namespace tree the generated proto types cannot
-    // describe, so the service constructor is read through an explicit `any` view.
-    const loaded = /** @type {any} */ (grpc.loadPackageDefinition(definition));
-    service = loaded.flare.continuations.v1.ContinuationService;
+  if (service !== undefined) return Promise.resolve(service);
+  if (servicePromise === undefined) {
+    servicePromise = (async () => {
+      const loadedModule = await import('@grpc/proto-loader');
+      const protoLoader = loadedModule.default ?? loadedModule;
+      const definition = protoLoader.loadSync(PROTO_PATH, {
+        keepCase: true,
+        longs: String,
+        enums: String,
+        defaults: true,
+        oneofs: true,
+      });
+      // `loadPackageDefinition` returns a namespace tree the generated proto types cannot
+      // describe, so the service constructor is read through an explicit `any` view.
+      const loaded = /** @type {any} */ (grpc.loadPackageDefinition(definition));
+      service = loaded.flare.continuations.v1.ContinuationService;
+      return service;
+    })();
+    // A failed import/parse must not poison every later call: clear the slot so the next
+    // RPC retries.
+    servicePromise.catch(() => { servicePromise = undefined; });
   }
-  return service;
+  return servicePromise;
 }
 
 /** Wrap a gRPC failure in the LLM error vocabulary without losing the transport status. */
@@ -71,10 +89,31 @@ export class FlareClient {
     this.apiKey = (typeof apiKey === 'string' && apiKey.length > 0
       ? apiKey
       : (typeof apiKeyEnv === 'string' ? process.env[apiKeyEnv] : undefined)) || undefined;
-    this.client = new (continuationService())(
-      target,
-      secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
-    );
+    /**
+     * The grpc service stub, built on the first RPC ({@link ensureClient}): constructing it
+     * parses `continuations.proto`, which a client that never makes a call does not need.
+     * `undefined` until then (or when a test assigns a stand-in directly).
+     * @type {any}
+     */
+    this.client = undefined;
+  }
+
+  /**
+   * The grpc service stub, creating the channel (and parsing the proto) on first use.
+   *
+   * Callers use `this.client ?? await this.ensureClient()`: once the stub exists the `??`
+   * short-circuits, so no await runs and an RPC still reaches its first write in the same
+   * turn (a signal aborted right after the call cancels the stream instead of racing it).
+   */
+  async ensureClient() {
+    if (this.client === undefined) {
+      const service = await continuationService();
+      this.client = new service(
+        this.target,
+        this.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
+      );
+    }
+    return this.client;
   }
 
   /** Build fresh metadata for one request. */
@@ -86,9 +125,11 @@ export class FlareClient {
   }
 
   /** One unary RPC with cancellation and a bounded deadline. */
-  unary(method, request, signal) {
-    if (signal?.aborted) return Promise.reject(new LlmError('Flare request was aborted', 'ABORTED'));
-    return new Promise((resolve, reject) => {
+  async unary(method, request, signal) {
+    if (signal?.aborted) throw new LlmError('Flare request was aborted', 'ABORTED');
+    const client = this.client ?? await this.ensureClient();
+    if (signal?.aborted) throw new LlmError('Flare request was aborted', 'ABORTED');
+    return await new Promise((resolve, reject) => {
       let call;
       const onAbort = () => {
         try { call?.cancel(); } catch {}
@@ -100,7 +141,7 @@ export class FlareClient {
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        call = this.client[method](request, this.metadata(), { deadline: Date.now() + this.timeoutMs }, done);
+        call = client[method](request, this.metadata(), { deadline: Date.now() + this.timeoutMs }, done);
       } catch (error) {
         signal?.removeEventListener('abort', onAbort);
         reject(transportError(error, `Flare ${method}`));
@@ -134,7 +175,9 @@ export class FlareClient {
    */
   async append(header, chunks, signal) {
     if (signal?.aborted) throw new LlmError('Flare append was aborted', 'ABORTED');
-    const call = this.client.append(this.metadata());
+    const client = this.client ?? await this.ensureClient();
+    if (signal?.aborted) throw new LlmError('Flare append was aborted', 'ABORTED');
+    const call = client.append(this.metadata());
     let response;
     let failure;
     const done = new Promise((resolve, reject) => {
@@ -195,7 +238,9 @@ export class FlareClient {
    */
   async *sessionTurn(start, signal) {
     if (signal?.aborted) throw new LlmError('Flare turn was aborted', 'ABORTED');
-    const call = this.client.session(this.metadata());
+    const client = this.client ?? await this.ensureClient();
+    if (signal?.aborted) throw new LlmError('Flare turn was aborted', 'ABORTED');
+    const call = client.session(this.metadata());
     const queue = [];
     const waiters = [];
     let settled = false;
@@ -268,6 +313,8 @@ export class FlareClient {
   }
 
   close() {
-    this.client.close();
+    // A client that never made an RPC has no channel to close (the stub is built lazily).
+    this.client?.close?.();
+    this.client = undefined;
   }
 }

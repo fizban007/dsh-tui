@@ -6,9 +6,13 @@ import {
   FREEHAND_RAIL,
   INDENT,
   PIPE,
+  LOGO_GRADIENT_STOPS,
+  PALETTES,
   SPINELESS_RAIL,
   THEME_PREFERENCES,
   createTurnRail,
+  logoRowSpans,
+  logoRows,
   detectTheme,
   envThemeOverride,
   isLightRgb,
@@ -588,5 +592,48 @@ describe('turn rail (TurnRail contract)', () => {
       const row: RenderedLine = rail.spacer(true)
       if (row.decor !== undefined) expect(row.decor).toBe(cellWidth(row.spans.map(span => span.text).join('')))
     }
+  })
+})
+
+describe('logoRowSpans (P6 coalesced wordmark)', () => {
+  const dark = PALETTES.dark
+
+  it('draws one span per gradient band and reproduces the row text', () => {
+    const rows = logoRows(dark)
+    for (const cells of rows) {
+      const spans = logoRowSpans(cells)
+      expect(spans).toHaveLength(LOGO_GRADIENT_STOPS)
+      expect(spans.map(span => span.text).join('')).toBe(cells.map(cell => cell.ch).join(''))
+      // Every band carries a colour and neighbouring spans differ (no two bands share one).
+      expect(spans.every(span => typeof span.color === 'string' && span.color.length === 7)).toBe(true)
+      for (let index = 1; index < spans.length; index += 1) {
+        expect(spans[index]?.color).not.toBe(spans[index - 1]?.color)
+      }
+    }
+  })
+
+  it('honours a custom stop count and leaves uncoloured padding uncoloured', () => {
+    // Six columns, three stops: each band is one quantized colour, and a band whose cells
+    // are all uncoloured padding becomes one uncoloured run.
+    const cells = [
+      { ch: 'a', color: dark.s1 }, { ch: 'b', color: dark.s1 },
+      { ch: 'c', color: dark.s2 }, { ch: 'd', color: dark.s2 },
+      { ch: ' ', color: undefined }, { ch: ' ', color: undefined },
+    ]
+    const spans = logoRowSpans(cells, 3)
+    expect(spans).toEqual([
+      { text: 'ab', color: dark.s1 },
+      { text: 'cd', color: dark.s2 },
+      { text: '  ' },
+    ])
+    // A band with no coloured cell (a short row's trailing padding) collapses to a single
+    // uncoloured run beside the coloured bands.
+    const padding = logoRowSpans([
+      { ch: 'x', color: dark.s3 }, { ch: 'y', color: dark.s3 },
+      { ch: ' ', color: undefined }, { ch: ' ', color: undefined },
+    ], 2)
+    expect(padding).toEqual([{ text: 'xy', color: dark.s3 }, { text: '  ' }])
+    // An empty row draws nothing.
+    expect(logoRowSpans([])).toEqual([])
   })
 })

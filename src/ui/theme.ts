@@ -660,3 +660,55 @@ export function logoRows(p: Palette): LogoCell[][] {
     return cells
   })
 }
+
+/**
+ * Number of quantized gradient stops one banner logo row is drawn with.
+ *
+ * A unique colour per character turned the six-row wordmark into ~110 single-cell Ink
+ * `<Text>` nodes that `mergeSpans` could not coalesce, so Yoga and `string-width` measured
+ * every cell individually on the first frame (v0.6.2 P6). Quantizing the ribbon into a
+ * handful of bands keeps the spectrum sweep while drawing each row as at most this many
+ * spans.
+ */
+export const LOGO_GRADIENT_STOPS = 8
+
+/**
+ * One logo row from {@link logoRows} coalesced into quantized gradient-stop spans.
+ *
+ * The row's columns are cut into `stops` equal bands across the wordmark width. Each band
+ * whose cells carry a colour is painted with the band's representative colour — the colour
+ * of the first coloured cell in it, so the gradient still advances evenly across the
+ * ribbon — and adjacent cells of one band collapse into a single span. A space has no glyph
+ * of its own, so a band's internal spaces ride in the same span as its glyphs (the printed
+ * text is unchanged); a band with no coloured cell (a short row's padding) becomes one
+ * uncoloured space run. Concatenating the spans reproduces the exact logo text and width
+ * of the cells; only the span count drops.
+ *
+ * @param cells one row of {@link logoRows}
+ * @param stops gradient bands across the row (default {@link LOGO_GRADIENT_STOPS})
+ */
+export function logoRowSpans(cells: readonly LogoCell[], stops: number = LOGO_GRADIENT_STOPS): Span[] {
+  const width = cells.length
+  if (width === 0) return []
+  const bands = Math.max(1, Math.min(Math.floor(stops), width))
+  const bandOf = (index: number): number => Math.min(bands - 1, Math.floor((index * bands) / width))
+  const bandColor: Array<string | undefined> = new Array(bands).fill(undefined)
+  for (let index = 0; index < width; index += 1) {
+    const color = cells[index]?.color
+    if (color === undefined) continue
+    const band = bandOf(index)
+    if (bandColor[band] === undefined) bandColor[band] = color
+  }
+  const spans: Span[] = []
+  for (let index = 0; index < width; index += 1) {
+    const ch = cells[index]?.ch ?? ' '
+    const color = bandColor[bandOf(index)]
+    const last = spans[spans.length - 1]
+    if (last !== undefined && last.color === color) {
+      last.text += ch
+      continue
+    }
+    spans.push(color === undefined ? { text: ch } : { text: ch, color })
+  }
+  return spans
+}

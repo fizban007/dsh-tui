@@ -5,7 +5,9 @@ import {
   sanitizeTerminalText, sliceViewport, streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
-import { FREEHAND_RAIL, PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
+import {
+  FREEHAND_RAIL, LOGO_GRADIENT_STOPS, LOGO_MARK, LOGO_WIDTH, PALETTES, SPINELESS_RAIL, logoRowSpans, logoRows,
+} from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
 import type { Item, ShellItem } from '../src/ui/controller.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
@@ -745,6 +747,55 @@ describe('log grammar', () => {
     expect(text).not.toContain('⢰⠋⢳')
     const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('profile fast · dsh profile flare')
+  })
+  it('coalesces the banner wordmark into quantized gradient stops', () => {
+    const banner = (): Item => ({
+      id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0',
+    })
+    const cells = logoRows(p)
+    const logoText = cells.map(row => row.map(cell => cell.ch).join(''))
+    const lines = buildLogLines(stateWith([banner()]), 90, false, p)
+    let totalLogoSpans = 0
+    for (let row = 0; row < LOGO_MARK.length; row += 1) {
+      const line = lines[row]!
+      const text = textOf([line])[0]!
+      // Identical geometry and alignment: the two-cell margin, the 24-cell wordmark, and
+      // the beside column starting at the same offset as before.
+      expect(text.startsWith(`  ${logoText[row]}`)).toBe(true)
+      expect(cellWidth(text.slice(0, 2 + LOGO_WIDTH))).toBe(2 + LOGO_WIDTH)
+      expect(cellWidth(text)).toBeLessThanOrEqual(90)
+      // The first span is the margin; the logo itself is drawn as exactly one span per
+      // gradient band (8), the same spans logoRowSpans builds for the row's cells.
+      expect(line.spans[0]).toEqual({ text: '  ' })
+      const logoSpans = line.spans.slice(1, 1 + LOGO_GRADIENT_STOPS)
+      expect(logoSpans).toEqual(logoRowSpans(cells[row]!))
+      expect(logoSpans).toHaveLength(LOGO_GRADIENT_STOPS)
+      totalLogoSpans += logoSpans.length
+      // Each band carries its first coloured cell's spectrum colour, and the colours
+      // advance across the ribbon instead of repeating one flat tint.
+      for (let band = 0; band < LOGO_GRADIENT_STOPS; band += 1) {
+        const firstColored = cells[row]!.find((cell, index) =>
+          cell.color !== undefined
+          && Math.min(LOGO_GRADIENT_STOPS - 1, Math.floor((index * LOGO_GRADIENT_STOPS) / LOGO_WIDTH)) === band)
+        expect(logoSpans[band]?.color).toBe(firstColored?.color)
+      }
+      expect(new Set(logoSpans.map(span => span.color)).size).toBe(LOGO_GRADIENT_STOPS)
+      // The ribbon's first row opens on the palette's first spectrum stop (later rows
+      // drift down the ramp with the row index, exactly as logoRows colours them).
+      if (row === 0) expect(logoSpans[0]?.color?.toLowerCase()).toBe(p.s1.toLowerCase())
+    }
+    // The per-character cells (~130 coloured cells) collapse to one span per band per row.
+    const perChar = cells.reduce((count, row) => count + row.filter(cell => cell.color !== undefined).length, 0)
+    expect(perChar).toBeGreaterThan(100)
+    expect(totalLogoSpans).toBe(LOGO_GRADIENT_STOPS * LOGO_MARK.length)
+    expect(totalLogoSpans).toBeLessThan(perChar / 2)
+    // The light palette keeps the same band geometry with its own spectrum colours.
+    const light = PALETTES.light
+    const lightLines = buildLogLines(stateWith([banner()]), 90, false, light)
+    const lightSpans = lightLines[0]!.spans.slice(1, 1 + LOGO_GRADIENT_STOPS)
+    expect(lightSpans).toEqual(logoRowSpans(logoRows(light)[0]!))
+    expect(lightSpans[0]?.color?.toLowerCase()).toBe(light.s1.toLowerCase())
+    expect(lightSpans[0]?.color).not.toBe(p.s1)
   })
   it('prints command echoes and info answers under the thread lead', () => {
     const items: Item[] = [

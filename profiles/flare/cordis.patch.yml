@@ -166,3 +166,10 @@
   disabled: true
 - id: cli-account
   disabled: true
+# The multi-provider pi-ai route is dead weight on this profile too: no Flare
+# turn routes through it (the `flare` provider owns every model), and leaving
+# it enabled loads `@earendil-works/pi-ai`, `zod` and `@js-temporal/polyfill`
+# on every boot for a dormant provider. Re-enable it to use pi-ai providers
+# alongside the Flare adapter.
+- id: llm-pi-ai
+  disabled: true

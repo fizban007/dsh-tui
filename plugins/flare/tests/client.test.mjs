@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { FlareClient } from '../src/client.js';
 
 /**
@@ -166,4 +167,33 @@ test('append resolves the response when the stream ends normally', async () => {
   assert.ok(result !== undefined && !(result instanceof Error), `expected a response, got ${String(result)}`);
   assert.equal(result.continuation_id, 'cont-4');
   assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});
+
+test('the transport and proto parse are built on the first RPC, not at construction', async () => {
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  assert.equal(client.client, undefined, 'no grpc stub until an RPC is made');
+  // Building the stub lazily parses `continuations.proto` once; the same stub serves later calls.
+  const stub = await client.ensureClient();
+  assert.equal(typeof stub.getCapabilities, 'function');
+  assert.equal(await client.ensureClient(), stub, 'the stub is built once and reused');
+  client.close();
+  assert.equal(client.client, undefined, 'close releases the stub');
+  // Closing a client that never made a call is safe (no channel exists to close).
+  const unused = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  unused.close();
+  assert.equal(unused.client, undefined);
+});
+
+test('a pre-assigned transport stand-in is used without building a stub', async () => {
+  const stand = { getCapabilities() {}, close() {} };
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = stand;
+  assert.equal(await client.ensureClient(), stand);
+});
+
+test('the proto loader is imported lazily, not at module load', () => {
+  const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /^\s*import\s+protoLoader\s+from\s+['"]@grpc\/proto-loader['"]/m);
+  assert.doesNotMatch(source, /^\s*import\s+.*\sfrom\s+['"]@grpc\/proto-loader['"]/m);
+  assert.match(source, /await import\(['"]@grpc\/proto-loader['"]\)/);
 });

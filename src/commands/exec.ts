@@ -5,7 +5,7 @@ import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contr
 import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
 import { connect } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
-import { resolveProfile } from '../profiles/resolve.js'
+import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
 import type { ExecEventTranslator, ExecProfileEvent } from '../profiles/types.js'
 import type { ConfigOverrides, ResolvedTarget } from '../types.js'
 import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
@@ -1062,12 +1062,11 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   let translator: ExecEventTranslator | undefined
   if (ndjson) {
     const methods = (connection.capabilities as { dshTui?: { methods?: string[] } } | undefined)?.dshTui?.methods ?? []
-    const profile = resolveProfile({
+    translator = createExecEventsForProfile({
       bridgeMethods: methods,
       ...(connection.rows === undefined ? {} : { rows: connection.rows }),
       profile: options.target.profile,
     })
-    translator = profile.createExecEvents?.()
   }
   const emitTranslated = (events: ExecProfileEvent[] | undefined): void => {
     if (events === undefined) return

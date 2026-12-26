@@ -27,6 +27,19 @@ const MAX_LOOP_BREAKS_PER_TURN = 2;
  * payload never reaches the per-session format store (kahawai audit M4).
  */
 export const MAX_ANSWER_FORMAT_BYTES = 256 * 1024;
+/**
+ * How long a cached `GetCapabilities` answer stays fresh: the budget followers and the
+ * model metadata read it from here, and a fresh read is one coalesced RPC (v0.6.2 P5).
+ */
+const CAPABILITIES_CACHE_TTL_MS = 30_000;
+/**
+ * How long `resolveModel` waits for the startup capability warmup before answering
+ * `initialize` with optimistic model metadata anyway. The warmup begins when the plugin
+ * applies, so a healthy endpoint has usually answered by the time `initialize` arrives;
+ * this grace keeps its context window and reasoning efforts when it is merely a few
+ * milliseconds behind, and an unresponsive endpoint costs at most this much (v0.6.2 P5).
+ */
+const CAPABILITIES_INIT_GRACE_MS = 100;
 
 class LoopDetectedError extends Error {
   constructor(detection) {
@@ -334,6 +347,17 @@ export class FlareAdapter extends LlmAdapter {
     this.config = config;
     this.fixedCatalog = config.catalog === 'flare';
     this.capabilitiesCache = undefined;
+    /**
+     * The in-flight `GetCapabilities` read every concurrent caller shares (v0.6.2 P5).
+     *
+     * `followParallelBudget` warms the cache when the plugin applies, and `initialize`
+     * (via `resolveModel`) and the first turn ask again moments later: coalescing them on
+     * one promise means a launch issues one RPC instead of two concurrent ones. Cleared
+     * the moment the read settles, and dropped on a `/servers` switch so no caller joins a
+     * read that belongs to the previous endpoint.
+     * @type {Promise<any> | undefined}
+     */
+    this.capabilitiesPromise = undefined;
     this.trunkSeq = 0;
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
@@ -498,6 +522,9 @@ export class FlareAdapter extends LlmAdapter {
     // A new generation: any capability read still in flight against the old client is
     // stale and must not repopulate the cache or re-emit for this server.
     this.endpointGen += 1;
+    // Nobody may join a read that was started against the previous endpoint: the probe's
+    // own answer becomes the cache right below.
+    this.capabilitiesPromise = undefined;
     // Replace the cache with the probe result: the old server's capabilities never apply.
     this.capabilitiesCache = { at: Date.now(), value: capabilities };
     this.emitCapabilities(capabilities);
@@ -524,8 +551,25 @@ export class FlareAdapter extends LlmAdapter {
     }));
   }
 
+  /**
+   * Model metadata for `initialize` / `llm/model`.
+   *
+   * `dsh`'s `initialize` calls this through `resolveCallConfig`, so a blocking capability
+   * read here put every millisecond of network RTT — or an offline endpoint's connection
+   * error — on the launch path (`dst -p flare` could not start offline to let the user
+   * switch servers via `/servers`). With the cache cold, the startup warmup gets only a
+   * short grace ({@link capabilitiesForInit}); if it has not answered by then the model is
+   * described optimistically from its configured name and the warmup keeps running in the
+   * background with its error swallowed. Real turns (`generate`) still `await` the
+   * capabilities before the first request, so a broken endpoint reports its transport
+   * failure where it matters (v0.6.2 P5).
+   */
   async resolveModel(provider, model, signal) {
-    return this.modelInfo(provider, model, await this.capabilities(signal));
+    const cached = this.capabilitiesCache !== undefined
+      && Date.now() - this.capabilitiesCache.at < CAPABILITIES_CACHE_TTL_MS
+      ? this.capabilitiesCache.value
+      : await this.capabilitiesForInit();
+    return this.modelInfo(provider, model, cached ?? {});
   }
 
   stream(options) {
@@ -551,20 +595,62 @@ export class FlareAdapter extends LlmAdapter {
 
   async capabilities(signal) {
     const now = Date.now();
-    if (this.capabilitiesCache !== undefined && now - this.capabilitiesCache.at < 30_000) {
+    if (this.capabilitiesCache !== undefined && now - this.capabilitiesCache.at < CAPABILITIES_CACHE_TTL_MS) {
       return this.capabilitiesCache.value;
     }
+    if (signal?.aborted) throw new LlmError('Flare request was aborted', 'ABORTED');
+    // Coalesce: one in-flight read serves every concurrent caller (the startup budget warm
+    // and `initialize`'s resolveModel, then the first turn), so a launch issues one
+    // GetCapabilities RPC instead of two concurrent ones (v0.6.2 P5).
+    if (this.capabilitiesPromise !== undefined) return await this.capabilitiesPromise;
     // Capture the generation (and client) before awaiting: a `/servers` switch can commit
     // while this read is in flight, and an old server's answer must never poison the new
     // server's cache or re-emit capabilities for it.
     const gen = this.endpointGen;
     const client = this.client;
-    const value = await client.getCapabilities(signal);
-    if (gen === this.endpointGen) {
-      this.capabilitiesCache = { at: Date.now(), value };
-      this.emitCapabilities(value);
+    const promise = (async () => {
+      const value = await client.getCapabilities(signal);
+      if (gen === this.endpointGen) {
+        this.capabilitiesCache = { at: Date.now(), value };
+        this.emitCapabilities(value);
+      }
+      return value;
+    })();
+    this.capabilitiesPromise = promise;
+    const clear = () => {
+      // Only clear our own slot: a `/servers` switch drops it (or the new endpoint's read
+      // replaces it), and a stale settle must not wipe that later read.
+      if (this.capabilitiesPromise === promise) this.capabilitiesPromise = undefined;
+    };
+    promise.then(clear, clear);
+    return await promise;
+  }
+
+  /**
+   * Capabilities for `initialize`, bounded by a short grace period.
+   *
+   * The warmup `followParallelBudget` starts when the plugin applies usually answers before
+   * `initialize` arrives; waiting briefly for it keeps the model's context window and
+   * reasoning efforts in `initialize`'s validation. A slow or offline endpoint falls through
+   * to the caller's optimistic model metadata instead of blocking the launch (v0.6.2 P5).
+   * @returns the capabilities when they arrive in time, else `undefined`.
+   */
+  async capabilitiesForInit() {
+    let timer;
+    const grace = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(undefined), CAPABILITIES_INIT_GRACE_MS);
+      // The grace timer must never hold the process open by itself.
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    try {
+      return (await Promise.race([this.capabilities(), grace])) ?? undefined;
+    } catch {
+      // Offline or refused: the caller answers optimistically and the first real use
+      // reports the transport failure.
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
-    return value;
   }
 
   modelInfo(provider, model, capabilities) {

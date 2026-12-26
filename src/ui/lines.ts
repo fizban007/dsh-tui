@@ -1,7 +1,7 @@
 /** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type DiffLine, type FileDiff } from '../core/tools.js'
 import {
-  BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRows, railOf, type Palette, type TurnRail,
+  BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRowSpans, logoRows, railOf, type Palette, type TurnRail,
 } from './theme.js'
 import type { Item, SessionState, ShellItem, WorkerProgress } from '../core/session.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
@@ -152,7 +152,11 @@ function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: 
   for (let i = 0; i < rows; i++) {
     const spans: Span[] = [{ text: '  ' }]
     const row = logo[i]
-    if (row !== undefined) for (const cell of row) spans.push({ text: cell.ch, ...(cell.color === undefined ? {} : { color: cell.color }) })
+    // Each logo row is drawn as quantized gradient-stop spans (at most LOGO_GRADIENT_STOPS
+    // Ink <Text> nodes per row) instead of one node per character: the printed wordmark,
+    // its width and the spectrum sweep stay the same while frame 1 measures ~8 spans per
+    // row rather than ~24 single cells (v0.6.2 P6).
+    if (row !== undefined) spans.push(...logoRowSpans(row))
     else spans.push({ text: ' '.repeat(LOGO_WIDTH) })
     const text = beside[i]
     if (text !== undefined && text.length > 0) spans.push({ text: '   ' }, ...text)

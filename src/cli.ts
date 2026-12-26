@@ -5,20 +5,21 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { envHome, expandHome, resolveAddDirs, resolveTarget } from './config.js'
 import { VERSION } from './version.js'
-import { runProbe } from './commands/probe.js'
-import {
-  ExecUsageError, assertExecAnswerFormatExclusive, assertExecOutputSchemaStdinFree, loadExecAnswerFormat,
-  loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission, parseExecTimeout,
-  readStdinText, resolveExecPrompt, runExec, writeExecJsonError,
-} from './commands/exec.js'
+// Every subcommand module is imported dynamically inside its own branch (below), so a run
+// loads only the graph it needs: `dst --version` / `help` load no subcommand at all,
+// `setup` / `update` load no dsh connection code, and `exec` never reaches the TUI stack.
 import type { ExecAnswerFormat, ExecAnswerFormatFlags, ExecImageBlock, ExecOutputFormat } from './commands/exec.js'
-import { runRaw } from './commands/raw.js'
-import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
 import type { SetupProfileName } from './commands/setup.js'
-import { runUpdate } from './commands/update.js'
 import { urlHasCredentials } from './core/redact.js'
+import { enableCompileCache } from './dsh/spawn.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
+
+// Turn on Node's V8 compile cache before any subcommand module graph loads (and forward
+// the same directory to the spawned `dsh` through `dshProcessEnv`). `enableCompileCache`
+// is silent about an unwritable directory and a no-op when NODE_DISABLE_COMPILE_CACHE is
+// set or NODE_COMPILE_CACHE already names one, so a sandboxed launch never fails here.
+enableCompileCache()
 
 const USAGE = `dst — a small, terminal-native TUI for the DeepSeek Harness
 
@@ -452,7 +453,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     parsed = parseCliArgs(argv)
   } catch (error) {
     const first = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
-    if (argvWantsExecJsonError(argv)) writeExecJsonError(first, 2, 'usage')
+    if (argvWantsExecJsonError(argv)) {
+      const { writeExecJsonError } = await import('./commands/exec.js')
+      writeExecJsonError(first, 2, 'usage')
+    }
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
@@ -479,14 +483,19 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   // and input checks below — still writes a `{ type: 'error', ... }` object to stdout, in
   // addition to its stderr message and the deterministic exit code.
   const execJsonErrors = command === 'exec' && valuesWantExecJsonErrors(values)
-  const usageFail = (message: string): number => {
+  /** Report one usage error (stderr + optional exec JSON error on stdout) and answer exit 2. */
+  const usageFail = async (message: string): Promise<number> => {
     console.error(message)
-    if (execJsonErrors) writeExecJsonError(message, 2, 'usage')
+    if (execJsonErrors) {
+      const { writeExecJsonError } = await import('./commands/exec.js')
+      writeExecJsonError(message, 2, 'usage')
+    }
     return 2
   }
   if (command === 'setup') {
     // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
     // target (resolveTarget reads profiles and config that may not exist yet).
+    const { runSetup, SETUP_PROFILE_NAMES } = await import('./commands/setup.js')
     const only = values.only
     let profiles: SetupProfileName[] | undefined
     if (only !== undefined) {
@@ -509,6 +518,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (command === 'update') {
     // `update` upgrades the package itself: like `setup` it runs before any profile exists
     // and needs no target (resolveTarget reads profiles and config that may not exist yet).
+    const { runUpdate } = await import('./commands/update.js')
     return runUpdate({
       packageRoot: packageRoot(),
       currentVersion: VERSION,
@@ -575,6 +585,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 
   if (command === 'probe') {
+    const { runProbe } = await import('./commands/probe.js')
     return runProbe({
       target,
       mode,
@@ -590,6 +601,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       console.error('raw needs a prompt: dst raw [options] <prompt...>')
       return 2
     }
+    const { runRaw } = await import('./commands/raw.js')
     return runRaw({
       target,
       mode,
@@ -605,6 +617,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     // Every input problem is a usage error raised BEFORE `dsh` spawns: a conflicting or
     // unknown `--output-format`, a prompt that cannot be resolved, an unreadable/oversized/
     // non-image `--image`, a bad `--timeout`.
+    const {
+      ExecUsageError, assertExecAnswerFormatExclusive, assertExecOutputSchemaStdinFree, loadExecAnswerFormat,
+      loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission, parseExecTimeout,
+      readStdinText, resolveExecPrompt, runExec,
+    } = await import('./commands/exec.js')
     let outputFormat: ExecOutputFormat
     let includeDeltas = false
     try {

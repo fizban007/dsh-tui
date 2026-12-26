@@ -1,7 +1,10 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { delimiter, dirname, join } from 'node:path'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import type { DshRow, ModelRoute, ResolvedTarget } from '../types.js'
-import { dshProcessEnv, dshBin } from './spawn.js'
+import { dshProcessEnv, dshBin, userCacheHome } from './spawn.js'
 
 export interface ProfileDump {
   rows: DshRow[]
@@ -81,30 +84,352 @@ export function profileDumpArgs(target: ResolvedTarget, patches: readonly string
   return args
 }
 
-export function readProfileDump(target: ResolvedTarget): ProfileDump {
+// ---- profile-dump cache ------------------------------------------------------------------ //
+//
+// `dsh --profile <name> --dump-config` boots the whole Cordis graph to print the composed
+// profile, which is the single most expensive step of a launch. Its output only changes
+// when one of its inputs changes, so it is cached under the user cache root keyed by a
+// fingerprint over every such input: the `dsh` binary, its own `package.json`, the DSH home
+// and profile, every file the profile mounts plus the home-level patches, every explicit
+// target patch, and the config-affecting environment. Any mismatch, missing file, stat
+// error or unreadable/corrupt cache falls back to running `dsh` — a cache directory problem
+// must never fail a launch.
+
+/** Version of the cache envelope; bump it to discard every stored entry. */
+const PROFILE_DUMP_CACHE_VERSION = 1
+/** How deep the walk under `$DSH_HOME/profiles/<profile>` descends. */
+const PROFILE_DUMP_WALK_MAX_DEPTH = 4
+/** Cap on files stamped per dump (a runaway directory must not stall a launch). */
+const PROFILE_DUMP_WALK_MAX_FILES = 2_000
+/** `dsh --dump-config` timeout, matching the synchronous call. */
+const PROFILE_DUMP_TIMEOUT_MS = 30_000
+/** Output cap for `--dump-config`, matching the synchronous `maxBuffer`. */
+const PROFILE_DUMP_MAX_BYTES = 32 * 1024 * 1024
+
+/** One file's identity: its resolved path, modification time and size (or that it is gone). */
+interface FileStamp {
+  path: string
+  realpath?: string
+  mtimeMs?: number
+  size?: number
+  missing?: true
+}
+
+function stampFile(filePath: string): FileStamp {
+  try {
+    const real = realpathSync(filePath)
+    const stat = statSync(real)
+    return { path: filePath, realpath: real, mtimeMs: stat.mtimeMs, size: stat.size }
+  } catch {
+    return { path: filePath, missing: true }
+  }
+}
+
+/** A bare binary name resolved against `PATH`; an explicit path is returned as given. */
+function resolveBinaryPath(bin: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (bin.includes('/') || bin.includes('\\')) return bin
+  const pathValue = env.PATH ?? env.Path ?? ''
+  for (const dir of pathValue.split(delimiter)) {
+    if (dir.length === 0) continue
+    const candidate = join(dir, bin)
+    try {
+      if (statSync(candidate).isFile()) return candidate
+    } catch { /* not in this directory */ }
+  }
+  return undefined
+}
+
+/** The `package.json` nearest a resolved dsh binary (a few levels up), when one exists. */
+function nearestPackageJson(realBin: string): string | undefined {
+  let dir = dirname(realBin)
+  for (let depth = 0; depth < 5; depth += 1) {
+    const candidate = join(dir, 'package.json')
+    try {
+      if (statSync(candidate).isFile()) return candidate
+    } catch { /* keep walking up */ }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
+
+/** Collect every file under one directory, bounded in depth and count, cycle-safe. */
+function collectProfileFiles(root: string, out: string[], seen: Set<string>, depth: number): void {
+  if (depth > PROFILE_DUMP_WALK_MAX_DEPTH || out.length >= PROFILE_DUMP_WALK_MAX_FILES) return
+  let names: string[]
+  try {
+    names = readdirSync(root).sort()
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (out.length >= PROFILE_DUMP_WALK_MAX_FILES) return
+    const full = join(root, name)
+    let real: string
+    try {
+      real = realpathSync(full)
+    } catch {
+      out.push(full)
+      continue
+    }
+    if (seen.has(real)) continue
+    seen.add(real)
+    let stat: ReturnType<typeof statSync>
+    try {
+      stat = statSync(real)
+    } catch {
+      out.push(full)
+      continue
+    }
+    if (stat.isDirectory()) collectProfileFiles(full, out, seen, depth + 1)
+    else out.push(full)
+  }
+}
+
+/** Every input file a profile dump reads: the profile tree, home-level patches, target patches. */
+function profileDumpInputFiles(target: ResolvedTarget): string[] {
+  const files: string[] = []
+  const seen = new Set<string>()
+  collectProfileFiles(join(target.dshHome, 'profiles', target.profile), files, seen, 0)
+  try {
+    for (const name of readdirSync(target.dshHome).sort()) {
+      if (/^cordis.*\.ya?ml$/.test(name)) files.push(join(target.dshHome, name))
+    }
+  } catch { /* no DSH home yet */ }
+  files.push(join(target.dshHome, 'package.json'))
+  for (const patch of target.patches) files.push(patch)
+  return [...new Set(files)].sort()
+}
+
+/** Digest of the config-affecting environment: inherited `DSH_*` values plus the target env. */
+function profileDumpEnvDigest(env: NodeJS.ProcessEnv, targetEnv: Record<string, string>): string {
+  const entries: Array<[string, string]> = []
+  for (const key of Object.keys(env)) {
+    const value = env[key]
+    if (value === undefined || !key.startsWith('DSH_')) continue
+    entries.push([key, value])
+  }
+  for (const [key, value] of Object.entries(targetEnv)) entries.push([`target:${key}`, value])
+  entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+  return sha256Hex(JSON.stringify(entries))
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * Fingerprint of every input the dump output depends on. Equal fingerprints mean the cached
+ * dump is still the one `dsh` would print; any change (or any missing file) yields a new one.
+ */
+function profileDumpFingerprint(target: ResolvedTarget, env: NodeJS.ProcessEnv): string {
+  const bin = dshBin(env)
+  const resolved = resolveBinaryPath(bin, env)
+  const binary: FileStamp & { bin: string } = resolved === undefined
+    ? { bin, path: bin, missing: true }
+    : { bin, ...stampFile(resolved) }
+  const dshPackage = binary.missing === true || binary.realpath === undefined
+    ? undefined
+    : nearestPackageJson(binary.realpath)
+  const input = {
+    version: PROFILE_DUMP_CACHE_VERSION,
+    profile: target.profile,
+    dshHome: target.dshHome,
+    patches: [...target.patches],
+    binary,
+    dshPackage: dshPackage === undefined ? undefined : stampFile(dshPackage),
+    folder: stampFile(join(target.dshHome, 'profiles', target.profile)),
+    files: profileDumpInputFiles(target).map(stampFile),
+    env: profileDumpEnvDigest(env, target.env),
+  }
+  return sha256Hex(JSON.stringify(input))
+}
+
+/** Directory holding the cached dumps under the user cache root. */
+function profileDumpCacheDir(env: NodeJS.ProcessEnv): string {
+  return join(userCacheHome(env), 'dsh-tui', 'profile-dump-cache')
+}
+
+/** One cache file per target identity (home, profile, patch list). */
+function profileDumpCacheFile(target: ResolvedTarget, cacheDir: string): string {
+  const identity = sha256Hex(JSON.stringify([target.dshHome, target.profile, target.patches])).slice(0, 32)
+  return join(cacheDir, `${identity}.json`)
+}
+
+interface ProfileDumpCacheEntry {
+  version: number
+  fingerprint: string
+  raw: string
+  stderr: string
+}
+
+/** Read a cached dump when its envelope is intact and its fingerprint still matches. */
+function readCachedProfileDump(cacheFile: string, fingerprint: string): ProfileDump | undefined {
+  let text: string
+  try {
+    text = readFileSync(cacheFile, 'utf8')
+  } catch {
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const entry = parsed as Partial<ProfileDumpCacheEntry>
+  if (entry.version !== PROFILE_DUMP_CACHE_VERSION) return undefined
+  if (entry.fingerprint !== fingerprint) return undefined
+  if (typeof entry.raw !== 'string') return undefined
+  const raw = entry.raw
+  const stderr = typeof entry.stderr === 'string' ? entry.stderr : ''
+  return { rows: parseDump(raw), raw, stderr }
+}
+
+/** Store one dump atomically (temp file + rename, mode `0600`); failures are ignored. */
+function writeCachedProfileDump(cacheDir: string, cacheFile: string, fingerprint: string, dump: ProfileDump): void {
+  const tmp = `${cacheFile}.${process.pid}.${Date.now().toString(36)}.tmp`
+  const entry: ProfileDumpCacheEntry = {
+    version: PROFILE_DUMP_CACHE_VERSION,
+    fingerprint,
+    raw: dump.raw,
+    stderr: dump.stderr,
+  }
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    writeFileSync(tmp, JSON.stringify(entry), { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, cacheFile)
+  } catch {
+    try {
+      unlinkSync(tmp)
+    } catch { /* never created */ }
+  }
+}
+
+/** The failure message for a `dsh --dump-config` that ran and exited non-zero (or by signal). */
+function profileDumpFailure(target: ResolvedTarget, status: number | null, stderr: string): Error {
+  const detail = stderr.trim()
+  if (/does not exist/i.test(detail)) {
+    return new Error(`target "${target.name}" needs the dsh profile "${target.profile}", which does not exist in ${target.dshHome}/profiles (create it or choose another target)\n${detail}`)
+  }
+  return new Error(`dsh --profile ${target.profile} --dump-config exited ${status ?? 'signal'}\n${detail}`)
+}
+
+/** Run `dsh --dump-config` synchronously (the cache-miss path of {@link readProfileDump}). */
+function spawnProfileDumpSync(target: ResolvedTarget, env: NodeJS.ProcessEnv): ProfileDump {
   // The child's environment is what its own diagnostics can echo back: redact those
   // credential values (and token shapes) out of stderr before it is thrown or reported,
   // so a failing `dsh --dump-config` never prints an API key to the terminal.
-  const env = dshProcessEnv(target)
-  const result = spawnSync(dshBin(), profileDumpArgs(target), {
+  const result = spawnSync(dshBin(env), profileDumpArgs(target), {
     encoding: 'utf8',
     env,
-    timeout: 30_000,
-    maxBuffer: 32 * 1024 * 1024,
+    timeout: PROFILE_DUMP_TIMEOUT_MS,
+    maxBuffer: PROFILE_DUMP_MAX_BYTES,
   })
   const secrets = environmentSecretValues(env)
   if (result.error !== undefined) {
     throw new Error(`dsh --dump-config failed: ${redactSecrets(result.error.message, secrets)}`)
   }
   const stderr = redactSecrets(result.stderr ?? '', secrets)
-  if (result.status !== 0) {
-    const detail = stderr.trim()
-    if (/does not exist/i.test(detail)) {
-      throw new Error(`target "${target.name}" needs the dsh profile "${target.profile}", which does not exist in ${target.dshHome}/profiles (create it or choose another target)\n${detail}`)
-    }
-    throw new Error(`dsh --profile ${target.profile} --dump-config exited ${result.status ?? 'signal'}\n${detail}`)
-  }
+  if (result.status !== 0) throw profileDumpFailure(target, result.status, stderr)
   return { rows: parseDump(result.stdout ?? ''), raw: result.stdout ?? '', stderr }
+}
+
+/** Run `dsh --dump-config` without blocking the event loop (spawn, not spawnSync). */
+function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv): Promise<ProfileDump> {
+  const secrets = environmentSecretValues(env)
+  return new Promise((resolvePromise, reject) => {
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(dshBin(env), profileDumpArgs(target), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      reject(new Error(`dsh --dump-config failed: ${redactSecrets(message, secrets)}`))
+      return
+    }
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    let received = 0
+    let settled = false
+    let timedOut = false
+    const finish = (settle: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      settle()
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGTERM')
+    }, PROFILE_DUMP_TIMEOUT_MS)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      received += chunk.length
+      if (received > PROFILE_DUMP_MAX_BYTES) {
+        child.kill('SIGKILL')
+        finish(() => { reject(new Error(`dsh --dump-config failed: output exceeded ${PROFILE_DUMP_MAX_BYTES} bytes`)) })
+        return
+      }
+      stdout.push(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr.push(chunk) })
+    child.on('error', (error) => {
+      finish(() => { reject(new Error(`dsh --dump-config failed: ${redactSecrets(error.message, secrets)}`)) })
+    })
+    child.on('close', (code) => {
+      if (timedOut) {
+        finish(() => { reject(new Error(`dsh --dump-config failed: timed out after ${PROFILE_DUMP_TIMEOUT_MS}ms`)) })
+        return
+      }
+      const raw = Buffer.concat(stdout).toString('utf8')
+      const detail = redactSecrets(Buffer.concat(stderr).toString('utf8'), secrets)
+      if (code !== 0) {
+        finish(() => { reject(profileDumpFailure(target, code, detail)) })
+        return
+      }
+      finish(() => { resolvePromise({ rows: parseDump(raw), raw, stderr: detail }) })
+    })
+  })
+}
+
+/** The profile dump's cache location and the fingerprint that decides whether it is current. */
+function profileDumpCacheLookup(target: ResolvedTarget, env: NodeJS.ProcessEnv): {
+  cacheDir: string
+  cacheFile: string
+  fingerprint: string
+} {
+  const cacheDir = profileDumpCacheDir(env)
+  return {
+    cacheDir,
+    cacheFile: profileDumpCacheFile(target, cacheDir),
+    fingerprint: profileDumpFingerprint(target, env),
+  }
+}
+
+export function readProfileDump(target: ResolvedTarget): ProfileDump {
+  const env = dshProcessEnv(target)
+  const { cacheDir, cacheFile, fingerprint } = profileDumpCacheLookup(target, env)
+  const cached = readCachedProfileDump(cacheFile, fingerprint)
+  if (cached !== undefined) return cached
+  const dump = spawnProfileDumpSync(target, env)
+  writeCachedProfileDump(cacheDir, cacheFile, fingerprint, dump)
+  return dump
+}
+
+/**
+ * {@link readProfileDump} without blocking the event loop: the cache is consulted first and
+ * a miss runs `dsh --dump-config` through `spawn`, so a caller can overlap the dump with
+ * loading the TUI and probing the terminal theme.
+ */
+export async function readProfileDumpAsync(target: ResolvedTarget): Promise<ProfileDump> {
+  const env = dshProcessEnv(target)
+  const { cacheDir, cacheFile, fingerprint } = profileDumpCacheLookup(target, env)
+  const cached = readCachedProfileDump(cacheFile, fingerprint)
+  if (cached !== undefined) return cached
+  const dump = await spawnProfileDumpAsync(target, env)
+  writeCachedProfileDump(cacheDir, cacheFile, fingerprint, dump)
+  return dump
 }
 
 /** The profile's effective default route: the first enabled `dsh-agent-default-model` row. */
