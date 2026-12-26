@@ -1273,7 +1273,7 @@ test('a packed tag deletion never rewinds a branch whose loose ref is ahead of p
   };
   try {
     await fs.writeFile(path.join(repo, 'a'), 'a=1\n');
-    git(repo, ['init', '-q']);
+    git(repo, ['init', '-q', '-b', 'main']);
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-qm', 'base']);
     const baseCommit = git(repo, ['rev-parse', 'HEAD']);
@@ -1328,7 +1328,7 @@ test('git pack-refs inside the overlay never deletes the packed branches it move
   };
   try {
     await fs.writeFile(path.join(repo, 'a'), 'a=1\n');
-    git(repo, ['init', '-q']);
+    git(repo, ['init', '-q', '-b', 'main']);
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-qm', 'base']);
     const baseCommit = git(repo, ['rev-parse', 'HEAD']);
@@ -1596,7 +1596,7 @@ test('a worker branch switch onto a branch another worktree holds fails fast (v0
 
     const workspace = makeWorkspace(repo);
     if (!(await requireOverlayShell(t, workspace))) return;
-    const worker = await workspace.shell('git checkout -q other && echo w > a && git add a && git commit -qm w && git rev-parse HEAD', '.', 30);
+    const worker = await workspace.shell('git checkout -q other && echo w > a && git add a && git -c user.name=t -c user.email=t@t commit -qm w && git rev-parse HEAD', '.', 30);
     assert.equal(worker.isError, false, worker.content);
     const workerCommit = /\b[0-9a-f]{40}\b/.exec(worker.content)?.[0] ?? '';
     assert.match(workerCommit, /^[0-9a-f]{40}$/, worker.content);
@@ -1744,7 +1744,7 @@ test('a branch with a non-ASCII name is created and attached through check-ref-f
 
     const workspace = makeWorkspace(repo);
     if (!(await requireOverlayShell(t, workspace))) return;
-    const worker = await workspace.shell('git checkout -q -b revisión && echo w > a && git add a && git commit -qm w', '.', 30);
+    const worker = await workspace.shell('git checkout -q -b revisión && echo w > a && git add a && git -c user.name=t -c user.email=t@t commit -qm w', '.', 30);
     assert.equal(worker.isError, false, worker.content);
 
     const applied = await workspace.applyToRepo();

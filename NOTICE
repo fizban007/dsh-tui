@@ -9,11 +9,17 @@ Third-party attributions
 
 NVIDIA hyperflare-inference
   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+  Copyright (c) 2026 Flare community contributors
   Licensed under the Apache License, Version 2.0.
 
   `plugins/flare/proto/continuations.proto` is derived from the Helios
-  continuation protocol in NVIDIA `hyperflare-inference`, and the Flare profile
-  keeps wire compatibility with that protocol.
+  continuation protocol in NVIDIA `hyperflare-inference`, and the Flare
+  profile keeps wire compatibility with that protocol. The Flare agent,
+  compaction, and worker modules under `plugins/flare/` — including
+  `plugins/flare/src/system-prompt.js`, `plugins/flare/src/catalog.js`,
+  `plugins/flare/src/safety.js`, `plugins/flare/src/loop-guard.js`,
+  `plugins/flare/compaction.js`, and worker/agent behavior — are derived
+  from `flare-code` in `NVIDIA/hyperflare-inference`.
 
   https://github.com/NVIDIA/hyperflare-inference
 
@@ -24,7 +30,9 @@ Microsoft FreeHand
   Licensed under the MIT License.
 
   The TUI colour palettes (dark and light), input-area chrome layout, and log
-  grammar in `src/ui/` are inspired by and adapted from Microsoft FreeHand.
+  grammar in `src/ui/`, as well as the progress-updates prompt block in
+  `profiles/dsh-tui/plugins/progress-updates.mjs`, are inspired by and adapted
+  from Microsoft FreeHand.
 
   https://github.com/microsoft/FreeHand
 

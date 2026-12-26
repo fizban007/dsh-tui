@@ -5,3 +5,6 @@ allowBuilds:
 onlyBuiltDependencies:
   - esbuild
   - protobufjs
+# Allow dst update to install freshly published @deepseek-ai/dsh-* pre-releases when global minimumReleaseAge is enabled.
+minimumReleaseAgeExclude:
+  - '@deepseek-ai/*'
