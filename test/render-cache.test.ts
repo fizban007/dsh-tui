@@ -3,12 +3,12 @@ import { buildLogLines, buildLogLinesSplit, createLogRenderCache, mutableTailSta
 
 /** Total items held in the per-turn cache units (the settled prefix). */
 function cachedItems(cache: LogRenderCache): number {
-  return (cache.units ?? []).reduce((count, unit) => count + unit.items.length, 0)
+  return (cache.units ?? []).reduce((count, unit) => count + (unit?.items.length ?? 0), 0)
 }
 
 /** Every row the per-turn cache holds, in transcript order. */
 function cachedRows(cache: LogRenderCache): RenderedLine[] {
-  return (cache.units ?? []).flatMap(unit => unit.lines)
+  return (cache.units ?? []).flatMap(unit => unit?.lines ?? [])
 }
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
@@ -583,7 +583,7 @@ describe('per-turn render cache (v0.5.6 Phase 1)', () => {
     let line = 0
     for (const unit of cache.units ?? []) {
       offsets.push(line)
-      line += unit.lines.length
+      line += unit?.lines.length ?? 0
     }
     return offsets
   }
@@ -679,5 +679,165 @@ describe('per-turn render cache (v0.5.6 Phase 1)', () => {
     }
     // The streaming draft still produced new rows at the very end of the transcript.
     expect(after.lines.length).toBeGreaterThan(before.lines.length)
+  })
+})
+
+describe('per-turn cache with a live item inside a reused turn (goblin audit HIGH #1, LOW #2)', () => {
+  /**
+   * Turn 0 of a one-turn transcript with `live` inserted just before its turn-end receipt:
+   * the card or call is still live, but the turn closes with nothing streaming (no reasoning
+   * or assistant after it), so the whole turn is cached with `liveItem` inside it.
+   */
+  function turnZeroWithLive(live: Item): { items: Item[]; nextId: number } {
+    const base = transcript(1)
+    const receipt = base.items[base.items.length - 1]!
+    return { items: [...base.items.slice(0, -1), live, receipt], nextId: base.nextId }
+  }
+
+  /** Cached and uncached renders must agree on every row and on where the live tail begins. */
+  function expectSplitParity(state: SessionState, cache: LogRenderCache, folds: FoldOverrides = {}): {
+    cached: ReturnType<typeof buildLogLinesSplit>
+    uncached: ReturnType<typeof buildLogLinesSplit>
+  } {
+    const cached = buildLogLinesSplit(state, 100, false, p, folds, cache, flareProfile)
+    const uncached = buildLogLinesSplit(state, 100, false, p, folds, undefined, flareProfile)
+    expect(textOf(cached.lines)).toEqual(textOf(uncached.lines))
+    expect(cached.liveStart).toBe(uncached.liveStart)
+    expect(cached.turnOffsets).toEqual(uncached.turnOffsets)
+    return { cached, uncached }
+  }
+
+  it('keeps the /btw card live when Turn 0 is reused as Turn 1 is appended', () => {
+    const btw: Item = { id: 900, kind: 'btw', btwId: 'btw-1', question: 'why?', status: 'running', steps: ['read a.ts'], startedAt: 0 }
+    const { items, nextId } = turnZeroWithLive(btw)
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, flareProfile)
+    const beforeUnits = cache.units ?? []
+    expect(beforeUnits.length).toBe(1)
+    expect(beforeUnits[0], 'the turn closes with the card still live, so it is cached').toBeDefined()
+
+    // Turn 1's user prompt lands while the /btw card still runs: Turn 0 is served from cache.
+    const appended: Item[] = [...items, { id: nextId, kind: 'user', text: 'next question' }]
+    const { cached } = expectSplitParity(stateWith(appended), cache)
+    expect(cache.units?.[0]).toBe(beforeUnits[0])
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines.slice(cached.liveStart)).join('\n')).toContain('◇ btw · why?')
+  })
+
+  it('keeps a running !shell card live when a later turn is folded', () => {
+    const base = transcript(2)
+    const receipt = base.items[6]! // turn 0's turn-end
+    const shell: Item = { id: 900, kind: 'shell', command: 'sleep 30', cwd: '/tmp/x', status: 'running', output: '', startedAt: 0 }
+    const items: Item[] = [...base.items.slice(0, 6), shell, receipt, ...base.items.slice(7)]
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, flareProfile)
+    expect(cache.units?.[0]).toBeDefined()
+
+    // Folding Turn 1 re-renders that turn only; Turn 0 is reused with its live shell card.
+    const { cached } = expectSplitParity(stateWith(items), cache, { turns: new Map([[8, false]]) })
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines.slice(cached.liveStart)).join('\n')).toContain('sleep 30')
+  })
+
+  it('keeps an open tool call live when a later turn is folded', () => {
+    const base = transcript(2)
+    const receipt = base.items[6]! // turn 0's turn-end
+    const openCall: Item = { id: 900, kind: 'tool-call', callId: 'open-1', name: 'bash', args: JSON.stringify({ command: 'sleep 9' }), startedAt: 0 }
+    const items: Item[] = [...base.items.slice(0, 6), openCall, receipt, ...base.items.slice(7)]
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, flareProfile)
+    expect(cache.units?.[0]).toBeDefined()
+
+    const { cached } = expectSplitParity(stateWith(items), cache, { turns: new Map([[8, false]]) })
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines.slice(cached.liveStart)).join('\n')).toContain('Running 1 shell command')
+  })
+
+  it('keeps a later turn live item exact when its consumed tool-result came from an earlier reused turn', () => {
+    // Turn 0's call is answered inside Turn 1 (a result after the receipt, audit M1), and
+    // Turn 1 also holds the live item: a running `!shell` card after the result. Both turns
+    // are cached; reusing them for the next appended prompt must keep the cross-turn
+    // consumed result and the live-tail split identical to an uncached render.
+    const banner: Item = { id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }
+    const items: Item[] = [
+      banner,
+      { id: 2, kind: 'user', text: 'run slow thing' },
+      { id: 3, kind: 'tool-call', callId: 'late-x', name: 'bash', args: JSON.stringify({ command: 'sleep 5' }), startedAt: 0 },
+      { id: 4, kind: 'turn-end', outcome: 'aborted' },
+      { id: 5, kind: 'user', text: 'next' },
+      { id: 6, kind: 'tool-result', callId: 'late-x', name: 'bash', status: 'error', output: 'killed' },
+      { id: 7, kind: 'shell', command: 'echo hi', cwd: '/tmp/x', status: 'running', output: '', startedAt: 0 },
+      { id: 8, kind: 'turn-end', outcome: 'completed', durationMs: 10 },
+    ]
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, flareProfile)
+    const beforeUnits = cache.units ?? []
+    expect(beforeUnits.length).toBe(2)
+    expect(beforeUnits[0]).toBeDefined()
+    expect(beforeUnits[1]).toBeDefined()
+
+    // The next prompt lands while the shell card still runs: both turns are served from cache.
+    const appended: Item[] = [...items, { id: 9, kind: 'user', text: 'another question' }]
+    const { cached } = expectSplitParity(stateWith(appended), cache)
+    expect(cache.units?.[0]).toBe(beforeUnits[0])
+    expect(cache.units?.[1]).toBe(beforeUnits[1])
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines.slice(cached.liveStart)).join('\n')).toContain('echo hi')
+  })
+
+  it('keeps a pending prompt echo live when a later turn is folded', () => {
+    const base = transcript(1)
+    const echo: Item = { id: 900, kind: 'user', text: 'echoed prompt' }
+    const echoReceipt: Item = { id: 901, kind: 'turn-end', outcome: 'completed', durationMs: 10 }
+    const turn2 = turnItems(2, 910)
+    const items: Item[] = [...base.items, echo, echoReceipt, ...turn2]
+    const state = stateWith(items, { pendingEchoIds: [900] })
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(state, 100, false, p, {}, cache, flareProfile)
+    const beforeUnits = cache.units ?? []
+    expect(beforeUnits.length).toBe(3)
+    expect(beforeUnits[1], 'the pending echo turn is cached with its live item inside').toBeDefined()
+
+    // Folding Turn 2 re-renders that turn; the echo turn is reused and its row is the split.
+    const { cached } = expectSplitParity(state, cache, { turns: new Map([[910, false]]) })
+    expect(cached.liveStart).toBeLessThan(cached.lines.length)
+    expect(textOf(cached.lines.slice(cached.liveStart)).join('\n')).toContain('echoed prompt')
+  })
+
+  it('keeps later turns aligned with their own cache slot after an uncached turn (audit LOW #2)', () => {
+    const base = transcript(1)
+    const shell: Item = { id: 900, kind: 'shell', command: 'sleep 30', cwd: '/tmp/x', status: 'running', output: '', startedAt: 0 }
+    // Turn 1 holds a running shell with an assistant reply after it: streaming rows inside
+    // the live tail, so the turn is not cacheable (`finalUnit = false`).
+    const turn1: Item[] = [
+      { id: 901, kind: 'user', text: 'Turn one prompt' },
+      shell,
+      { id: 902, kind: 'assistant', text: 'still going' },
+      { id: 903, kind: 'turn-end', outcome: 'completed', durationMs: 10 },
+    ]
+    // Turn 2 is an ordinary closed turn (reasoning, a shell call, an assistant reply): it is
+    // cacheable at its own ordinal even though the live item sits in Turn 1.
+    const items: Item[] = [...base.items, ...turn1, ...turnItems(2, 910)]
+    const cache = createLogRenderCache()
+    buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, flareProfile)
+    const beforeUnits = cache.units ?? []
+    // Turn 1 is a placeholder slot, not a dropped entry: Turn 2 sits at index 2 either way.
+    expect(beforeUnits.length).toBe(3)
+    expect(beforeUnits[1]).toBeUndefined()
+    expect(beforeUnits[2], 'Turn 2 is cached at its own ordinal').toBeDefined()
+
+    // Toggling a fold in Turn 0 forces a fresh render past the identity fast path; Turn 2
+    // must still hit its cache slot and reuse its RenderedLine objects by identity.
+    const { cached } = expectSplitParity(stateWith(items), cache, { reasoning: new Map([[3, true]]) })
+    const afterUnits = cache.units ?? []
+    expect(afterUnits.length).toBe(3)
+    expect(afterUnits[1]).toBeUndefined()
+    expect(afterUnits[2], 'Turn 2 is reused from its own slot').toBe(beforeUnits[2])
+    const turn2Rows = beforeUnits[2]!.lines
+    const start = cached.lines.indexOf(turn2Rows[0]!)
+    expect(start, 'Turn 2 rows are in the render').toBeGreaterThanOrEqual(0)
+    for (let row = 0; row < turn2Rows.length; row += 1) {
+      expect(cached.lines[start + row], `Turn 2 row ${row}`).toBe(turn2Rows[row])
+    }
   })
 })

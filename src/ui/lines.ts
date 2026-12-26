@@ -545,11 +545,16 @@ export interface LogRenderCache {
   /** Where each user turn starts in `lines` (the timeline rail's ticks). */
   turnOffsets: TurnOffset[] | undefined
   /**
-   * The per-turn cache: one entry per finalized turn (items up to and including a
+   * The per-turn cache: one entry per turn of the transcript (items up to and including a
    * `turn-end`) and the rows it produced, so a fold toggle re-renders only the turn(s) it
    * touched and every untouched turn keeps its `RenderedLine` objects (v0.5.6 Phase 1).
+   *
+   * Indexed by turn ordinal, with `undefined` for a turn that could not be cached on the
+   * previous render (it held streaming reasoning/assistant rows inside the live tail). The
+   * placeholder keeps every later turn aligned with its own `prevUnits[unitIndex]` entry,
+   * so one uncached turn no longer costs the cache for every turn after it (audit LOW #2).
    */
-  units: CachedUnit[] | undefined
+  units: Array<CachedUnit | undefined> | undefined
   /**
    * The clock (`LogContext.now`) the cached rows were rendered with.
    *
@@ -1620,8 +1625,10 @@ export function buildLogLinesSplit(
   // A structural change (width, palette, profile, rail, streaming mode, cwd, thinking,
   // expanded) invalidates every cached turn; a fold change only invalidates the turns whose
   // recorded fold reads changed.
-  const prevUnits: CachedUnit[] = cache !== undefined && keyHit ? (cache.units ?? []) : []
-  const nextUnits: CachedUnit[] = []
+  const prevUnits: Array<CachedUnit | undefined> = cache !== undefined && keyHit ? (cache.units ?? []) : []
+  // One slot per turn, `undefined` for a turn that could not be cached this render, so the
+  // next render's `prevUnits[unitIndex]` still names the same turn (audit LOW #2).
+  const nextUnits: Array<CachedUnit | undefined> = []
   let cursor = 0
   for (let unitIndex = 0; unitIndex < turnEnds.length; unitIndex += 1) {
     const rangeStart = unitIndex === 0 ? 0 : (turnEnds[unitIndex - 1] ?? -1) + 1
@@ -1629,10 +1636,15 @@ export function buildLogLinesSplit(
     // A turn is cacheable unless it holds reasoning/assistant rows inside the mutable tail
     // (`liveItem`): those render differently while live (streaming header / markdown). A turn
     // whose only live part is an unresolved tool call is cached and validated by `openCalls`.
+    // Only the turn that itself contains `liveItem` can hold streaming rows; a turn *after*
+    // it is closed by its own receipt and caches normally, so turns after a live turn keep
+    // hitting the cache (goblin audit LOW #2).
     let finalUnit = true
-    for (let index = Math.max(rangeStart, liveItem); index < rangeEnd; index += 1) {
-      const kind = items[index]?.kind
-      if (kind === 'reasoning' || kind === 'assistant') { finalUnit = false; break }
+    if (liveItem >= rangeStart && liveItem < rangeEnd) {
+      for (let index = liveItem; index < rangeEnd; index += 1) {
+        const kind = items[index]?.kind
+        if (kind === 'reasoning' || kind === 'assistant') { finalUnit = false; break }
+      }
     }
     const enter: UnitCursor = { hasPrev, inTurn: cursorInTurn, inReply: cursorInReply }
     const cached = prevUnits[unitIndex]
@@ -1646,6 +1658,19 @@ export function buildLogLinesSplit(
       for (const turn of cached.turnOffsets) {
         turnOffsets.push({ id: turn.id, line: base + turn.line, preview: turn.preview })
       }
+      // `liveItem` can sit inside a finished turn — a running `/btw` card, a running `!`
+      // shell, an unresolved tool call, a pending prompt echo — and that turn is still
+      // cacheable (`finalUnit` only rejects streaming reasoning/assistant rows). Restoring
+      // its rows without restoring the live-tail split left `splitLine` as `out.length`, so
+      // `liveStart` pointed past the still-live rows and inline `<Static>` printed them as
+      // committed (audit HIGH #1). The split lands exactly where this render's own walk
+      // would have put it: a consumed item keeps its group's first row (audit M1), anything
+      // else its recorded item line.
+      if (splitLine === undefined && liveItem >= rangeStart && liveItem < rangeEnd) {
+        const liveObj = items[liveItem]
+        const consumed = liveObj === undefined ? undefined : consumedLines.get(liveObj.id)
+        splitLine = consumed ?? (base + (cached.itemLines[liveItem - rangeStart] ?? 0))
+      }
       hasPrev = cached.exit.hasPrev
       cursorInTurn = cached.exit.inTurn
       cursorInReply = cached.exit.inReply
@@ -1653,8 +1678,9 @@ export function buildLogLinesSplit(
       cursor = rangeEnd
       continue
     }
-    const unit = composeRange(rangeStart, rangeEnd, false, finalUnit)
-    if (unit !== undefined) nextUnits.push(unit)
+    // Always occupies a slot: `undefined` for an uncached turn keeps the turn ordinals of
+    // every later entry aligned with `prevUnits[unitIndex]` (audit LOW #2).
+    nextUnits.push(composeRange(rangeStart, rangeEnd, false, finalUnit))
     cursor = rangeEnd
   }
   // The open tail (an unfinished turn) plus, when streaming is included, the transient
@@ -1687,7 +1713,7 @@ export function buildLogLinesSplit(
     cache.liveItem = liveItem
     cache.turnOffsets = turnOffsets
     cache.now = now
-    cache.units = nextUnits.length > 0 ? nextUnits : undefined
+    cache.units = nextUnits.some(unit => unit !== undefined) ? nextUnits : undefined
   }
   return { lines: out, liveStart, turnOffsets }
 }

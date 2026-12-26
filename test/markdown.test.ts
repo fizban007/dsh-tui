@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import {
   inlineSpans, markdownLines, resolveFileHref, splitStreamingMarkdown, streamingMarkdownLines,
 } from '../src/ui/markdown.js'
@@ -954,6 +954,42 @@ describe('resolveFileHref caching (v0.5.6 Phase 2)', () => {
     } finally {
       rmSync(workspace, { recursive: true, force: true })
       rmSync(other, { recursive: true, force: true })
+    }
+  })
+
+  it('expires a cached negative answer after its short TTL so a newly created file links, while a positive answer stands (audit LOW #3)', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-tui-md-href-ttl-'))
+    const now = vi.spyOn(Date, 'now')
+    try {
+      mkdirSync(join(workspace, 'src'), { recursive: true })
+      let clock = 1_000_000
+      now.mockImplementation(() => clock)
+
+      // A miss is cached for the TTL: a burst of renders within it does not re-stat.
+      expect(resolveFileHref('src/created-later.ts', workspace)).toBeUndefined()
+      const file = join(workspace, 'src', 'created-later.ts')
+      writeFileSync(file, 'export {}\n', 'utf8')
+      clock += 4_000
+      expect(resolveFileHref('src/created-later.ts', workspace)).toBeUndefined()
+      // Past the TTL the next ask re-resolves and finds the file, and the positive hit sticks.
+      clock += 2_000
+      const href = resolveFileHref('src/created-later.ts', workspace)
+      expect(href).toBe(pathToFileURL(file).href)
+
+      // A positive answer has no TTL: removing the file does not unlink a settled span.
+      rmSync(file)
+      clock += 60_000
+      expect(resolveFileHref('src/created-later.ts', workspace)).toBe(href)
+      // A miss resolved after the removal is cached only for its own TTL.
+      expect(resolveFileHref('src/created-later.ts:9', workspace)).toBeUndefined()
+      writeFileSync(file, 'export {}\n', 'utf8')
+      clock += 4_000
+      expect(resolveFileHref('src/created-later.ts:9', workspace)).toBeUndefined()
+      clock += 2_000
+      expect(resolveFileHref('src/created-later.ts:9', workspace)).toBe(href)
+    } finally {
+      now.mockRestore()
+      rmSync(workspace, { recursive: true, force: true })
     }
   })
 })

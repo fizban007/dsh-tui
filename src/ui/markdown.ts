@@ -222,11 +222,18 @@ function realRootOf(root: string): string {
 }
 
 /**
- * `(cwd, token)` → resolved href, or `null` for "not a linkable workspace file". The negative
- * answers are cached too: most code spans are not file paths, and re-`stat`ing every one of
- * them on every render was the cost this removes.
+ * `(cwd, token)` → resolved href (or `null` for "not a linkable workspace file") and when the
+ * answer was computed.
+ *
+ * Positive hits stay cached for the life of the entry: a file that rendered as a link keeps
+ * its href, and the LRU bound keeps the map small. Negative answers get a short TTL instead
+ * (audit LOW #3): an agent often names a file a moment before creating it, and caching the
+ * miss forever left that span unlinked for the rest of the session. The TTL keeps a rapid
+ * stream of renders (resizes, scrolls, clock ticks) from re-`stat`ing every prose token while
+ * still letting the link appear within a few seconds of the file existing.
  */
-const fileHrefCache = new Map<string, string | null>()
+const NEGATIVE_HREF_TTL_MS = 5_000
+const fileHrefCache = new Map<string, { href: string | null; at: number }>()
 
 /** The expensive half of {@link resolveFileHref}: confinement, real paths and the file check. */
 function resolveFileHrefUncached(raw: string, cwd: string): string | undefined {
@@ -274,13 +281,19 @@ export function resolveFileHref(token: string, cwd: string | undefined): string 
   const key = `${cwd}\u0000${raw}`
   const hit = fileHrefCache.get(key)
   if (hit !== undefined) {
-    // Refresh recency: re-insert so the LRU's first key is the oldest.
+    // A positive answer stands; a negative one only stands for the TTL, so a file the agent
+    // has since created links on the next render after it (audit LOW #3). Expiry does not
+    // refresh `at`: the TTL runs from when the miss was resolved.
+    if (hit.href !== null || Date.now() - hit.at < NEGATIVE_HREF_TTL_MS) {
+      // Refresh recency: re-insert so the LRU's first key is the oldest.
+      fileHrefCache.delete(key)
+      fileHrefCache.set(key, hit)
+      return hit.href === null ? undefined : hit.href
+    }
     fileHrefCache.delete(key)
-    fileHrefCache.set(key, hit)
-    return hit === null ? undefined : hit
   }
   const resolved = resolveFileHrefUncached(raw, cwd)
-  fileHrefCache.set(key, resolved ?? null)
+  fileHrefCache.set(key, { href: resolved ?? null, at: Date.now() })
   while (fileHrefCache.size > FILE_HREF_CACHE_MAX_ENTRIES) {
     const oldest = fileHrefCache.keys().next().value
     if (oldest === undefined) break
