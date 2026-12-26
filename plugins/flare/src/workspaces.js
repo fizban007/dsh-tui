@@ -2336,6 +2336,15 @@ async function copyAppliedFile(upperPath, dest, rel, stat, targetMode = undefine
       await atomicReplaceFile(dest, content, mode);
       return;
     }
+    if (existing?.isFile() === true && ((existing.mode & 0o777) & ~mode & 0o777) !== 0) {
+      // Tightening an existing file (`0644` → `0600`): copying in place would expose the new
+      // (potentially private) bytes at the looser mode until the `chmod` lands, or for good
+      // when it fails (v0.6.5 Piece 6 review). The private temp is born `0600` and `chmod`ed
+      // before the rename, so the live file is untouched if the `chmod` fails.
+      const content = await fsp.readFile(upperPath);
+      await atomicReplaceFile(dest, content, mode);
+      return;
+    }
     // A brand-new private file (`0600` and tighter, e.g. an ignored key or credential) is
     // created through the private `0600` temp-and-rename path: a plain `copyFile` would be
     // born `0644` under the usual umask before the `chmod` (v0.6.5 N22). Ordinary copies
@@ -5633,7 +5642,26 @@ export class OverlayWorkspace {
             // A non-directory the editor saved where the upper layer holds a directory:
             // when the change set owns paths beneath it the engine kept that entry and
             // reported them (re-audit H07); the walk keeps it too, never `rm`ing it.
-            if (changeAncestors.has(rel) || changeRels.has(rel)) continue;
+            // Any ignored (non-change-set) entries the worker staged beneath this directory
+            // have no other landing path — the engine does not see them — so the overlay is
+            // the only copy of them: retain the workspace for recovery instead of letting
+            // disposal destroy them (v0.6.5 Piece 6 review).
+            if (changeAncestors.has(rel) || changeRels.has(rel)) {
+              const prefix = `${rel}/`;
+              const unapplied = pendingUpperPaths.filter(entry => entry.startsWith(prefix) && !changeRels.has(entry));
+              if (unapplied.length > 0) {
+                walkUnpreserved = true;
+                const shown = unapplied.slice(0, 3).join(', ');
+                const more = unapplied.length > 3 ? `, +${unapplied.length - 3} more` : '';
+                conflicts.push({
+                  rel,
+                  kind: 'structural',
+                  reason: `structural conflict — the repository entry ${rel} is not a directory, so this worker's unapplied entries under ${rel} (${shown}${more}) could not land; kept the repository's entry and retained the workspace for recovery`,
+                  candidates: [],
+                });
+              }
+              continue;
+            }
             // The staged directory may replace the live entry only when that entry is still
             // what this worker started from (`rm f && mkdir f`, recorded as that same file)
             // — Round-4 T13: a file the editor saved or edited at that path since (an empty

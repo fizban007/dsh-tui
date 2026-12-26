@@ -2892,3 +2892,86 @@ test('a candidate that cannot be reallocated drops the claim and flags unpreserv
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('a candidate deleted before verification is restored in place and reported intact (v0.6.5 Piece 6 review)', async () => {
+  // Verification bundled `replacement === candidate` into the failure branch: when a missing
+  // candidate was rewritten at its exact own name, it was still stripped from the conflict,
+  // the reason claimed it was missing, and the merge was flagged `unpreserved`. An in-place
+  // restoration is a full preservation.
+  const repo = await makeRepo('flare-p6-restore-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const fileWorkspace = makeWorkspace(repo);
+    const childWorkspace = makeWorkspace(repo);
+    assert.equal((await fileWorkspace.write('f', 'from the file sibling\n')).isError, false);
+    assert.equal((await childWorkspace.write('f/child', 'from the child sibling\n')).isError, false);
+    const candidate = path.join(repo, 'f.conflict');
+    const originalWriteFile = fs.writeFile;
+    const originalRm = fs.rm;
+    let removedOnce = false;
+    fs.writeFile = async (target, data, options) => {
+      const result = await originalWriteFile.call(fs, target, data, options);
+      if (!removedOnce && String(target) === candidate) {
+        removedOnce = true;
+        await originalRm.call(fs, candidate, { force: true });
+      }
+      return result;
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [fileWorkspace, childWorkspace]);
+      assert.equal(removedOnce, true, 'the candidate was deleted once after its first write');
+      const conflict = merged.conflicts.find(entry => entry.rel === 'f' && entry.kind === 'structural');
+      assert.ok(conflict !== undefined, JSON.stringify(merged.conflicts));
+      assert.deepEqual(conflict.candidates, ['f.conflict'], 'the restored candidate stays reported');
+      assert.equal(conflict.reason.includes('missing or altered after apply'), false);
+      assert.equal(merged.unpreserved, undefined, 'an in-place restoration is a full preservation');
+      assert.equal(await fs.readFile(candidate, 'utf8'), 'from the file sibling\n');
+    } finally {
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('tightening an existing file through the merge engine never exposes the new bytes at the looser mode (v0.6.5 Piece 6 review)', async () => {
+  // `writeRepoFile` wrote the new bytes into the existing 0644 inode before `chmod`, so a
+  // failed chmod left private bytes in a world-readable file. A tightening write now goes
+  // through the private temp-and-rename: the live file keeps its old bytes and mode.
+  const repo = await makeRepo('flare-p6-tighten-merge-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const dest = path.join(repo, 'a.txt');
+    await fs.writeFile(dest, 'old\n');
+    await fs.chmod(dest, 0o644);
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('a.txt', 'secret\n')).isError, false);
+    await fs.chmod(path.join(workspace.upper, 'a.txt'), 0o600);
+    const originalChmod = fs.chmod;
+    fs.chmod = async (target, mode) => {
+      const name = String(target);
+      if (name === dest || path.basename(name).startsWith('.dsh-apply-')) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalChmod.call(fs, target, mode);
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [workspace]);
+      const conflict = merged.conflicts.find(entry => entry.rel === 'a.txt');
+      assert.ok(conflict !== undefined, JSON.stringify(merged));
+      assert.equal(conflict.kind, 'structural');
+      assert.match(conflict.reason, /could not write a\.txt/);
+      assert.equal(await fs.readFile(dest, 'utf8'), 'old\n',
+        'the live file never receives the private bytes at the looser mode');
+      assert.equal((await fs.lstat(dest)).mode & 0o777, 0o644, 'the live mode is untouched');
+      const leftovers = (await fs.readdir(repo)).filter(name => name.startsWith('.dsh-apply-'));
+      assert.deepEqual(leftovers, [], 'the private temp is cleaned up');
+    } finally {
+      fs.chmod = originalChmod;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

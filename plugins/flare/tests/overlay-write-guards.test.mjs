@@ -2130,3 +2130,84 @@ test('a staged ignored directory skipped over a changed live file retains the wo
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('mixed tracked and ignored children under a staged directory over an edited live file retain the overlay (v0.6.5 Piece 6 review)', async (t) => {
+  // The worker replaced the live regular file `box` with a directory holding a tracked child
+  // `box/tracked.txt` (the merge engine's change set) and an ignored child
+  // `box/secret.ignored` (only the raw walk sees it). When the editor edited `box` and the
+  // walk skipped the staged directory because the change set already owned a path beneath
+  // it, the ignored child was never visited and `unpreserved` stayed false, so disposal
+  // destroyed `box/secret.ignored`.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': '*.ignored\n', box: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const staged = await workspace.shell(
+      'rm box && mkdir box && echo T > box/tracked.txt && echo S > box/secret.ignored',
+      '.', 30,
+    );
+    assert.equal(staged.isError, false, staged.content);
+    await fs.writeFile(path.join(repo, 'box'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(applied.unpreserved, true,
+      'the unapplied ignored child keeps the overlay for recovery');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'box' && /unapplied entries/.test(entry.reason));
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /box\/secret\.ignored/);
+    assert.match(conflict.reason, /retained the workspace for recovery/);
+    assert.equal(await fs.readFile(path.join(repo, 'box'), 'utf8'), 'user\n', 'the live file stays');
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'box', 'secret.ignored'), 'utf8'), 'S\n',
+      'the ignored child is still in the overlay upper layer');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('tightening an existing ignored file to 0600 never exposes the new bytes in the looser inode (v0.6.5 Piece 6 review)', async () => {
+  // `copyAppliedFile` copied into the existing 0644 file before `chmod`, so a failed chmod
+  // left the new (private) bytes written into the live 0644 file. Tightening now goes
+  // through the private temp-and-rename: on failure the live file is untouched.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    await fs.chmod(path.join(repo, 'f'), 0o644);
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'secret\n')).isError, false);
+    await fs.chmod(path.join(workspace.upper, 'f'), 0o600);
+    const dest = path.join(repo, 'f');
+    const originalChmod = fs.chmod;
+    fs.chmod = async (target, mode) => {
+      const name = String(target);
+      if (name === dest || path.basename(name).startsWith('.dsh-apply-')) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalChmod.call(fs, target, mode);
+    };
+    try {
+      await assert.rejects(workspace.applyToRepo(), /permission denied/);
+      assert.equal(await fs.readFile(dest, 'utf8'), 'old\n',
+        'the live file never receives the private bytes at the looser mode');
+      assert.equal((await fs.lstat(dest)).mode & 0o777, 0o644, 'the live mode is untouched');
+      const leftovers = (await fs.readdir(repo)).filter(name => name.startsWith('.dsh-apply-'));
+      assert.deepEqual(leftovers, [], 'the private temp is cleaned up');
+    } finally {
+      fs.chmod = originalChmod;
+    }
+
+    // Control: the same tightening lands with the expected mode when chmod works.
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(dest, 'utf8'), 'secret\n');
+    assert.equal((await fs.lstat(dest)).mode & 0o777, 0o600);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

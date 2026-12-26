@@ -681,6 +681,15 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
     await atomicReplaceFile(dest, content, mode);
     return;
   }
+  if (existing?.isFile() === true && mode !== undefined
+    && ((existing.mode & 0o777) & ~mode & 0o777) !== 0) {
+    // The new mode clears a permission bit of the existing file (`0644` → `0600`): writing in
+    // place would expose the new (potentially private) bytes at the looser mode until the
+    // `chmod` lands, or for good when it fails (v0.6.5 Piece 6 review). The private temp is
+    // `0600` from creation and `chmod`ed before the rename, so nothing is ever exposed.
+    await atomicReplaceFile(dest, content, mode);
+    return;
+  }
   // A brand-new file (nothing in place after any rm above) with an explicit mode is born
   // private `0600`, so a tight mode never has a world-readable window before `chmod`
   // (v0.6.5 N22).
@@ -2211,13 +2220,18 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       // Only the exact expected bytes prove the candidate still carries this merge's content.
       if (liveBytes !== undefined && liveBytes.equals(expected)) continue;
       const replacement = await allocateCandidate(candidate, expected);
-      if (replacement === undefined || replacement === candidate) {
+      if (replacement === undefined) {
         // Nothing fresh could hold the bytes: never claim they are at `candidate`.
         failedCandidates.add(candidate);
         verificationUnpreserved = true;
         candidateBytes.delete(candidate);
         continue;
       }
+      // Rewritten at the exact same name (`wx` succeeded because the file was missing or
+      // removed): the candidate is intact on disk with its expected bytes again, so it stays
+      // in the conflict exactly as reported — no displacement and no failure (v0.6.5 Piece 6
+      // review).
+      if (replacement === candidate) continue;
       displacedCandidates.set(candidate, replacement);
       // The displaced name no longer holds this candidate: the map handed to the single
       // workspace's apply names only candidates that are expected on disk (v0.6.4 H13).
