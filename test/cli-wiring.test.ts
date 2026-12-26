@@ -22,7 +22,7 @@ import { main } from '../src/cli.js'
 import { initializeParams } from '../src/dsh/connection.js'
 import type { ModelRoute, ResolvedTarget } from '../src/types.js'
 
-const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'DSH_HOME'] as const
+const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'DSH_HOME', 'DSH_TUI_PROFILE'] as const
 let saved: Record<string, string | undefined> = {}
 let home = ''
 
@@ -125,5 +125,44 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
     const bare = initializeParams(target, { provider: 'p', model: 'm' })
     expect('reasoningEffort' in bare).toBe(false)
     expect('maxTokens' in bare).toBe(false)
+  })
+})
+
+describe('default target resolution in the CLI (flag > DSH_TUI_PROFILE > config default > dsh-tui)', () => {
+  /** Write one config.toml into this test's hermetic config home. */
+  function writeConfig(body: string): void {
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'config.toml'), body)
+  }
+
+  it('passes the config default, DSH_TUI_PROFILE and -p through to the command in order', async () => {
+    writeConfig('default = "flare"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    delete process.env.DSH_TUI_PROFILE
+
+    // 1. Config default when nothing overrides it.
+    expect(await main(['probe', '--json'])).toBe(0)
+    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'flare', profile: 'flare' })
+
+    // 2. DSH_TUI_PROFILE beats the config default (and a custom target carries its spec).
+    process.env.DSH_TUI_PROFILE = 'quick'
+    expect(await main(['probe', '--json'])).toBe(0)
+    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+
+    // 3. -p beats DSH_TUI_PROFILE.
+    expect(await main(['probe', '-p', 'dsh-tui', '--json'])).toBe(0)
+    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+
+    // A blank env var falls through to the config default again.
+    process.env.DSH_TUI_PROFILE = '   '
+    expect(await main(['probe', '--json'])).toBe(0)
+    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'flare', profile: 'flare' })
+  })
+
+  it('falls back to dsh-tui when the config names no default and no env var is set', async () => {
+    writeConfig('[targets.quick]\nprofile = "custom"\n')
+    delete process.env.DSH_TUI_PROFILE
+    expect(await main(['probe', '--json'])).toBe(0)
+    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
   })
 })

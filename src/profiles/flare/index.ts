@@ -14,7 +14,7 @@ import type { ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem
 import { btwLines, flareResultLines, statusTextFor, workerLaneLines } from './render.js'
 import { runServersCommand } from './servers.js'
 import {
-  applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, flareWorkerRecordFor,
+  applyFlareSessionEvent, applyTrunkProgress, applyWorkerProgress, askBtw, cancelBtw, flareState, flareWorkerRecordFor,
   grantFlareSession, resetFlareState, type FlareWorkerRecord,
 } from './state.js'
 import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './tools.js'
@@ -360,11 +360,37 @@ function workerTraceMarkdown(record: FlareWorkerRecord): string {
   return parts.join('\n\n')
 }
 
+/**
+ * Whether SystemOne screening is bypassed for this Flare session: the configured
+ * `flare-agent.allowUnsafe` (`--allow-unsafe`, advertised by the bridge as
+ * `bridgeProfile.allowUnsafe`) or an `Allow for session` grant recorded in the session's
+ * Flare state.
+ */
+function flareUnsafeActive(state: SessionState): boolean {
+  if (state.bridgeProfile?.allowUnsafe === true) return true
+  return flareState(state).sessionUnsafeGrant === true
+}
+
+/**
+ * The Flare footer's permission badge (` · perm <preset>`), shown at width ≥ 115.
+ *
+ * The preset and the SystemOne bypass are two axes, so the badge never hides the second: with
+ * `--allow-unsafe` or an `Allow for session` grant active the badge is always `warn` and reads
+ * `<preset>+unsafe` (or `unsafe` when no preset is set), so `perm workspace-write` is never
+ * shown as if its flagged actions were still being screened.
+ */
 function flareFooterBadges(state: SessionState, width: number): Span[] {
+  if (width < 115) return []
   const preset = state.permissionPreset
-  if (preset === undefined || preset.length === 0 || preset === 'default' || width < 115) return []
-  const color = /(default|read|plan|safe|restrict|manual|ask|none)/i.test(preset) ? 'dim' : 'warn'
-  return [{ text: ` · perm ${preset}`, color }]
+  const unsafe = flareUnsafeActive(state)
+  if (preset === undefined || preset.length === 0 || preset === 'default') {
+    return unsafe ? [{ text: ' · perm unsafe', color: 'warn' }] : []
+  }
+  if (!unsafe) {
+    const color = /(default|read|plan|safe|restrict|manual|ask|none)/i.test(preset) ? 'dim' : 'warn'
+    return [{ text: ` · perm ${preset}`, color }]
+  }
+  return [{ text: ` · perm ${preset}+unsafe`, color: 'warn' }]
 }
 
 /**

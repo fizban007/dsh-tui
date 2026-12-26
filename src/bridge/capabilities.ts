@@ -180,6 +180,14 @@ export interface BridgeCapabilities {
   version: number
   methods: string[]
   notifications: string[]
+  /**
+   * Opaque, profile-owned facts about the mounted provider (e.g. `{ allowUnsafe: true }` when
+   * a Flare profile was configured with `--allow-unsafe`). Never interpreted by the core: the
+   * bridge advertises it, the TUI stores it untouched on `SessionState.bridgeProfile`, and
+   * only the active profile reads its meaning (e.g. to warn in the footer while SystemOne is
+   * bypassed). Absent when the profile has nothing to report.
+   */
+  profile?: Record<string, unknown>
 }
 
 /** Whether every service `needs` names is mounted (an absent requirement is always met). */
@@ -222,11 +230,15 @@ export function advertisedNotifications(availability: BridgeServiceAvailability 
 }
 
 /** The complete `capabilities.dshTui` block for a profile's available services. */
-export function bridgeCapabilities(availability: BridgeServiceAvailability = {}): BridgeCapabilities {
+export function bridgeCapabilities(
+  availability: BridgeServiceAvailability = {},
+  profile?: Record<string, unknown>,
+): BridgeCapabilities {
   return {
     version: PROTOCOL_VERSION,
     methods: advertisedMethods(availability),
     notifications: advertisedNotifications(availability),
+    ...(profile === undefined ? {} : { profile }),
   }
 }
 

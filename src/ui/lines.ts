@@ -1163,8 +1163,10 @@ function projectBlocks(
  * One settled or live Thought block: the single renderer for both.
  *
  * The header opens on the turn rail's branch (`rail.branch()`, dim for a settled block) and
- * the body lines wrap under `rail.bodyIndent()` — plain indentation, no leading `│` — so a
- * thought line keeps its shape and its indentation while streaming and after it settles.
+ * the body lines wrap under the rail's subrow gutter (`rail.subrow()`), so an expanded or
+ * streaming thought hangs off the same vertical spine as every other turn subrow — the
+ * ` │    ` column on the FreeHand rail, plain spaces on the spineless one — and a thought
+ * line keeps its shape while streaming and after it settles.
  */
 function renderThoughtBlock(block: Extract<TurnBlock, { kind: 'reasoning' }>, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
   const w = ctx.width
@@ -1178,14 +1180,14 @@ function renderThoughtBlock(block: Extract<TurnBlock, { kind: 'reasoning' }>, ct
   const id = block.id ?? -1
   const open = folds.reasoning?.get(id) ?? ctx.thinking === 'full'
   const wrapBody = block.live || open
-  const bodyWidth = Math.max(4, w - rail.bodyIndentWidth)
+  const bodyWidth = Math.max(4, w - rail.subrowWidth)
   const wrapped: RenderedLine[] = []
   if (wrapBody) {
     for (const line of rawLines) {
       for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
         wrapped.push({
-          spans: clampRow(mergeSpans([...rail.bodyIndent({ dim: true }), ...row.spans]), w),
-          decor: Math.min(rail.bodyIndentWidth, w),
+          spans: clampRow(mergeSpans([...rail.subrow({ dim: true }), ...row.spans]), w),
+          decor: Math.min(rail.subrowWidth, w),
           ...(row.softWrap === true ? { softWrap: true } : {}),
         })
       }

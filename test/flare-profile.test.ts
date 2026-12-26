@@ -5,9 +5,9 @@ import {
 } from '../src/profiles/flare/render.js'
 import {
   FLARE_WORKER_RECORD_TYPE, applyFlareSessionEvent, applyWorkerProgress, emptyFlareState, flareState,
-  flareWorkerRecordFor, parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
+  flareWorkerRecordFor, grantFlareSession, parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
 } from '../src/profiles/flare/state.js'
-import type { WorkerActivity, WorkerProgress } from '../src/core/session.js'
+import type { SessionState, WorkerActivity, WorkerProgress } from '../src/core/session.js'
 import type { ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item } from '../src/ui/controller.js'
 import {
@@ -2434,5 +2434,52 @@ describe('turn rail adoption (v0.5.4)', () => {
     expect(spineless.some(row => row.includes('╰─'))).toBe(true)
     for (const row of spineless) expect(row.startsWith(' │')).toBe(false)
     expectRowsFit(btwLines(item, 80, undefined, false, true, SPINELESS_RAIL), 80, 'spineless btw')
+  })
+})
+
+// ---- permission badge + allowUnsafe visibility (v0.6.1 item 2) ---------------------------------------------------- //
+
+describe('permission footer badge reflects allowUnsafe (v0.6.1)', () => {
+  const badge = (extra: Partial<SessionState>): Span[] | undefined =>
+    flareProfile.chrome?.footerBadges?.(stateWith(extra), 115)
+
+  it('warns with perm <preset>+unsafe when the bridge reports allowUnsafe', () => {
+    expect(badge({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: true } }))
+      .toEqual([{ text: ' · perm workspace-write+unsafe', color: 'warn' }])
+    expect(badge({ permissionPreset: 'read-only', bridgeProfile: { allowUnsafe: true } }))
+      .toEqual([{ text: ' · perm read-only+unsafe', color: 'warn' }])
+    expect(badge({ permissionPreset: 'danger-full-access', bridgeProfile: { allowUnsafe: true } }))
+      .toEqual([{ text: ' · perm danger-full-access+unsafe', color: 'warn' }])
+  })
+
+  it('shows perm unsafe when allowUnsafe is active and no preset is set', () => {
+    expect(badge({ bridgeProfile: { allowUnsafe: true } })).toEqual([{ text: ' · perm unsafe', color: 'warn' }])
+    expect(badge({ permissionPreset: 'default', bridgeProfile: { allowUnsafe: true } }))
+      .toEqual([{ text: ' · perm unsafe', color: 'warn' }])
+  })
+
+  it('warns when an Allow for session grant bypassed screening', async () => {
+    const { host, snapshot } = fakeHost(stateWith({
+      bridgeMethods: ['flare/allow-session'], permissionPreset: 'workspace-write',
+    }))
+    await grantFlareSession(host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBe(true)
+    expect(flareProfile.chrome?.footerBadges?.(snapshot(), 115))
+      .toEqual([{ text: ' · perm workspace-write+unsafe', color: 'warn' }])
+    // A session reset drops the grant with the rest of the session's Flare state.
+    flareProfile.onSessionReset?.(host)
+    expect(flareProfile.chrome?.footerBadges?.(snapshot(), 115))
+      .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+  })
+
+  it('keeps the plain badge when allowUnsafe is off and hides it below 115 columns', () => {
+    expect(badge({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: false } }))
+      .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+    expect(badge({ permissionPreset: 'read-only' })).toEqual([{ text: ' · perm read-only', color: 'dim' }])
+    expect(badge({ permissionPreset: 'default' })).toEqual([])
+    expect(badge({})).toEqual([])
+    expect(flareProfile.chrome?.footerBadges?.(
+      stateWith({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: true } }), 100,
+    )).toEqual([])
   })
 })

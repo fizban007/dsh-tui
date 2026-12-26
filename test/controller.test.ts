@@ -1199,6 +1199,32 @@ describe('SessionController', () => {
     await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
   })
 
+  it('keeps the bridge-advertised profile bag on the session state and across /new (v0.6.1)', async () => {
+    const { connection } = fakeConnection({}, { methods: ['session/cancel', 'flare/allow-session'] })
+    ;(connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/cancel', 'flare/allow-session'], profile: { allowUnsafe: true } },
+    }
+    const controller = new SessionController(connection)
+    const state = controller.getSnapshot()
+    expect(state.bridgeProfile).toEqual({ allowUnsafe: true })
+    // The Flare footer reads the bypass from the opaque bag and warns with the preset.
+    expect(flareProfile.chrome?.footerBadges?.({ ...state, permissionPreset: 'workspace-write' }, 115))
+      .toEqual([{ text: ' · perm workspace-write+unsafe', color: 'warn' }])
+    // `/new` replaces the session; the connection's advertised facts stay.
+    await controller.newSession()
+    expect(controller.getSnapshot().sessionId).not.toBe(state.sessionId)
+    expect(controller.getSnapshot().bridgeProfile).toEqual({ allowUnsafe: true })
+
+    // A bridge without the bag leaves it undefined, and a non-object bag is ignored.
+    const plain = fakeConnection({}, { methods: ['session/cancel'] })
+    expect(new SessionController(plain.connection).getSnapshot().bridgeProfile).toBeUndefined()
+    const malformed = fakeConnection({}, { methods: ['session/cancel'] })
+    ;(malformed.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: [], profile: 'nope' },
+    }
+    expect(new SessionController(malformed.connection).getSnapshot().bridgeProfile).toBeUndefined()
+  })
+
   it('never overwrites a permission preset that arrived before the catalog answered (v0.5.4)', async () => {
     let answer: (value: unknown) => void = () => {}
     const gated = new Promise((resolve) => { answer = resolve })

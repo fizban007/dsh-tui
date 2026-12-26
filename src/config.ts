@@ -53,30 +53,69 @@ function validateTargetSpec(name: string, raw: Record<string, unknown>, file: st
   return raw as unknown as TargetSpec
 }
 
-export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string, TargetSpec> {
+/** The trimmed string, or `undefined` when it is absent or blank. */
+function nonEmpty(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
+}
+
+interface LoadedConfig {
+  targets: Record<string, TargetSpec>
+  /** The top-level `default` target name, when the config names one. */
+  defaultName?: string
+}
+
+/**
+ * Read the user config once: the built-in plus user targets, and the top-level `default`
+ * target name (`default = "flare"`).
+ *
+ * A missing file is an empty config (the built-ins alone). A malformed file, an invalid
+ * target entry or a non-string / blank `default` throws with the config path, so a typo in
+ * the file is reported before `dsh` is spawned instead of being silently ignored.
+ */
+function loadConfig(env: NodeJS.ProcessEnv): LoadedConfig {
   const targets: Record<string, TargetSpec> = {}
   for (const [name, spec] of Object.entries(BUILTIN_TARGETS)) targets[name] = { ...spec }
   const file = configPath(env)
-  if (existsSync(file)) {
-    let doc: unknown
-    try {
-      doc = parseToml(readFileSync(file, 'utf8'))
-    } catch (error) {
-      throw new Error(`config ${file}: ${error instanceof Error ? error.message : String(error)}`)
+  if (!existsSync(file)) return { targets }
+  let doc: unknown
+  try {
+    doc = parseToml(readFileSync(file, 'utf8'))
+  } catch (error) {
+    throw new Error(`config ${file}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (!isRecord(doc)) throw new Error(`config ${file}: expected a TOML table`)
+  let defaultName: string | undefined
+  if (doc.default !== undefined) {
+    if (typeof doc.default !== 'string' || doc.default.trim().length === 0) {
+      throw new Error(`config ${file}: "default" must be a non-empty string`)
     }
-    if (!isRecord(doc)) throw new Error(`config ${file}: expected a TOML table`)
-    const rawTargets = doc.targets
-    if (rawTargets !== undefined) {
-      if (!isRecord(rawTargets)) throw new Error(`config ${file}: "targets" must be a table`)
-      for (const [name, rawSpec] of Object.entries(rawTargets)) {
-        if (name.trim().length === 0) throw new Error(`config ${file}: target names must be non-empty`)
-        if (!isRecord(rawSpec)) throw new Error(`config ${file}: targets.${name} must be a table`)
-        const spec = validateTargetSpec(name, rawSpec, file)
-        targets[name] = { ...(targets[name] ?? {}), ...spec }
-      }
+    defaultName = doc.default.trim()
+  }
+  const rawTargets = doc.targets
+  if (rawTargets !== undefined) {
+    if (!isRecord(rawTargets)) throw new Error(`config ${file}: "targets" must be a table`)
+    for (const [name, rawSpec] of Object.entries(rawTargets)) {
+      if (name.trim().length === 0) throw new Error(`config ${file}: target names must be non-empty`)
+      if (!isRecord(rawSpec)) throw new Error(`config ${file}: targets.${name} must be a table`)
+      const spec = validateTargetSpec(name, rawSpec, file)
+      targets[name] = { ...(targets[name] ?? {}), ...spec }
     }
   }
-  return targets
+  return defaultName === undefined ? { targets } : { targets, defaultName }
+}
+
+export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string, TargetSpec> {
+  return loadConfig(env).targets
+}
+
+/**
+ * The target name the user config's top-level `default` names, or `undefined` when the
+ * config sets none (or has no config file at all).
+ */
+export function loadConfigDefault(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return loadConfig(env).defaultName
 }
 
 /**
@@ -125,11 +164,16 @@ export interface TargetArgs {
 
 /**
  * Resolve `-p/--profile` plus CLI overrides into one concrete target.
- * A configured target of that name wins; otherwise the value names a dsh profile directly.
+ *
+ * The target name comes from, in order: the CLI `-p/--profile` flag, the `DSH_TUI_PROFILE`
+ * environment variable, the config file's top-level `default`, and finally `dsh-tui`. A
+ * blank value at any tier falls through to the next one. A configured target of the chosen
+ * name wins (with its own settings); otherwise the name is used as a dsh profile directly.
  */
 export function resolveTarget(args: TargetArgs, env: NodeJS.ProcessEnv = process.env): ResolvedTarget {
-  const targets = loadTargets(env)
-  const name = args.profile ?? 'dsh-tui'
+  const config = loadConfig(env)
+  const targets = config.targets
+  const name = nonEmpty(args.profile) ?? nonEmpty(env.DSH_TUI_PROFILE) ?? config.defaultName ?? 'dsh-tui'
   const found = targets[name]
   const spec: TargetSpec = found !== undefined ? found : { profile: name }
   const profile = spec.profile ?? name

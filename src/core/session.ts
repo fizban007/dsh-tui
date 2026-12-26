@@ -379,6 +379,14 @@ export interface SessionState<P = unknown> {
   thinking: ThinkingMode
   bridgeMethods: string[]
   /**
+   * Opaque, profile-owned facts the bridge advertised in its `initialize` capabilities
+   * (`capabilities.dshTui.profile`). The core stores the bag untouched and never interprets
+   * it: only the active profile reads its meaning (e.g. whether unsafe auto-approval is
+   * configured, so the footer can show it). It describes the connection, so it survives
+   * session resets; absent when the bridge reports none.
+   */
+  bridgeProfile?: Record<string, unknown>
+  /**
    * The active profile extension (`flare` or `dst`), resolved once for the connection.
    * Stable for the session's lifetime; the core reads it to decide what a profile owns.
    */

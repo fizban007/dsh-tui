@@ -972,6 +972,14 @@ export function apply(ctx, config) {
 
   const flareService = ctx.get('flare');
   if (flareService !== undefined && typeof flareService === 'object') {
+    /**
+     * Whether this profile was configured with `flare-agent.allowUnsafe` (`--allow-unsafe`):
+     * SystemOne screening is bypassed for every flagged worker action. Published on the
+     * provider service so the bridge can advertise it in its capabilities and the TUI's
+     * footer can show `perm …+unsafe` instead of an invisible second safety axis.
+     */
+    flareService.allowUnsafe = config.allowUnsafe === true;
+
     /** In-flight `/btw` runs, keyed by session + call id, so the user can cancel them (flare-code Esc). */
     const btwRuns = new Map();
     /** Run one read-only `/btw` side-question scout forked from the live trunk. */

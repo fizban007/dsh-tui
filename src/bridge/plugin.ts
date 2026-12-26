@@ -137,9 +137,25 @@ class BridgeServer extends BaseServer {
         // What this profile can actually serve: a verb whose optional service is not
         // mounted is left out, so a capability-reading client refuses `/fork` and
         // `/rewind` before anything changes (`./capabilities.ts`).
-        dshTui: bridgeCapabilities(this.serviceAvailability()),
+        dshTui: bridgeCapabilities(this.serviceAvailability(), this.bridgeProfile()),
       },
     }
+  }
+
+  /**
+   * Opaque, profile-owned facts the bridge advertises in `initialize` (`dshTui.profile`).
+   *
+   * When the Flare provider is mounted with its agent plugin, its `allowUnsafe` config
+   * (`--allow-unsafe`) is published so the TUI can show that SystemOne screening is bypassed
+   * instead of an invisible second safety axis. Nothing here is read by the core: the TUI
+   * stores the bag on `SessionState.bridgeProfile` and the active profile decides what it
+   * means. Absent when no provider is mounted.
+   */
+  private bridgeProfile(): Record<string, unknown> | undefined {
+    const flare = serviceOf(this.ctxRef, 'flare')
+    if (flare === undefined || flare === null) return undefined
+    const allowUnsafe = (flare as { allowUnsafe?: unknown }).allowUnsafe === true
+    return { allowUnsafe }
   }
 
   /**

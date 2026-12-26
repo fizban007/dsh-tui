@@ -397,6 +397,10 @@ export async function grantFlareSession(host: ProfileNotificationHost): Promise<
   if (!host.state.bridgeMethods.includes('flare/allow-session')) return
   try {
     await host.request('flare/allow-session', { sessionId: host.state.sessionId })
+    // Remember the grant in the session's Flare state: the footer badge then shows the
+    // bypassed screening (`perm <preset>+unsafe`) for the rest of the session.
+    const current = flareState(host.state)
+    if (current.sessionUnsafeGrant !== true) host.set({ profileState: { ...current, sessionUnsafeGrant: true } })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     host.addNotice(`allow session failed: ${message}`, 'warn')
@@ -465,6 +469,13 @@ export interface FlareWorkerRecord {
 export interface FlareProfileState {
   /** Worker records by the tool call id (or the `/btw` card id) that produced them. */
   workerRecords: Record<string, FlareWorkerRecord>
+  /**
+   * Whether this session was granted `Allow for session` (`flare/allow-session`): SystemOne
+   * screening is bypassed for every flagged worker action of the session. The footer badge
+   * shows it (`perm <preset>+unsafe`) so a bypassed session is never mistaken for a screened
+   * one. Cleared with the rest of the session's Flare state when the session is replaced.
+   */
+  sessionUnsafeGrant?: boolean
 }
 
 const WORKER_OUTCOMES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'round-limit', 'loop-detected', 'cancelled'])
@@ -512,8 +523,11 @@ export function emptyFlareState(): FlareProfileState {
 /** The Flare state carried by a session state, or an empty one when it has none yet. */
 export function flareState(source: { profileState?: unknown } | undefined): FlareProfileState {
   const raw = source?.profileState
-  if (!isRecord(raw) || !isRecord(raw.workerRecords)) return emptyFlareState()
-  return { workerRecords: raw.workerRecords as Record<string, FlareWorkerRecord> }
+  if (!isRecord(raw)) return emptyFlareState()
+  return {
+    workerRecords: isRecord(raw.workerRecords) ? raw.workerRecords as Record<string, FlareWorkerRecord> : {},
+    ...(raw.sessionUnsafeGrant === true ? { sessionUnsafeGrant: true } : {}),
+  }
 }
 
 /** The persisted record for one worker call, when the session log carried one. */

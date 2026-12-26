@@ -5,7 +5,7 @@ import {
   sanitizeTerminalText, sliceViewport, streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
-import { PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
+import { FREEHAND_RAIL, PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
 import { selectionText } from '../src/ui/selection.js'
 import type { Item, ShellItem } from '../src/ui/controller.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
@@ -387,18 +387,18 @@ describe('log grammar', () => {
     // The triangle is upright: it is a glyph, not the italic label the block used to print.
     expect(labelSpans.find(span => span.text.includes('▸'))?.italic).not.toBe(true)
     expect(textOf(buildLogLines(stateWith(items, { thinking: 'off' }), 60, false, p))).toEqual([])
-    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', '      Checking the logs', '      Detailed steps'])
+    expect(textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', ' │    Checking the logs', ' │    Detailed steps'])
   })
   it('counts a single thinking line as “1 line” and four as “4 lines”', () => {
     const one: Item[] = [{ id: 1, kind: 'reasoning', title: 'Only one line', body: '', text: 'Only one line' }]
     expect(textOf(buildLogLines(stateWith(one, { thinking: 'titles' }), 60, false, p))).toEqual([' ├─ ▸ Thought (1 line) · Ctrl-T to expand'])
-    expect(textOf(buildLogLines(stateWith(one, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (1 line) · Ctrl-T to collapse', '      Only one line'])
+    expect(textOf(buildLogLines(stateWith(one, { thinking: 'full' }), 60, false, p))).toEqual([' ├─ ▾ Thought (1 line) · Ctrl-T to collapse', ' │    Only one line'])
     const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo\n\nthree\nfour' }]
     const folded = buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)
     expect(textOf(folded)).toEqual([' ├─ ▸ Thought (4 lines) · Ctrl-T to expand'])
-    // Expanded: the header names the count and every non-blank line sits under the label.
+    // Expanded: the header names the count and every non-blank line sits on the turn spine.
     const open = buildLogLines(stateWith(four, { thinking: 'full' }), 60, false, p)
-    expect(textOf(open)).toEqual([' ├─ ▾ Thought (4 lines) · Ctrl-T to collapse', '      one', '      two', '      three', '      four'])
+    expect(textOf(open)).toEqual([' ├─ ▾ Thought (4 lines) · Ctrl-T to collapse', ' │    one', ' │    two', ' │    three', ' │    four'])
     expect(open.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
     // A block with no content prints nothing at all, in every mode.
     const empty: Item[] = [{ id: 3, kind: 'reasoning', title: '', body: '', text: '   \n\n' }]
@@ -430,24 +430,25 @@ describe('log grammar', () => {
     expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 20, false, p))[0] ?? '')).toBeLessThanOrEqual(20)
     expect(cellWidth(textOf(buildLogLines(stateWith(four, { thinking: 'titles' }), 35, false, p))[0] ?? '')).toBeLessThanOrEqual(35)
   })
-  it('hangs the Thought header on the turn spine and indents content without a leading │', () => {
+  it('draws the Thought header and its expanded body on the shared turn spine', () => {
     const four: Item[] = [{ id: 2, kind: 'reasoning', title: 'one', body: '', text: 'one\ntwo' }]
     const folded = buildLogLines(stateWith(four, { thinking: 'titles' }), 60, false, p)
     const opened = buildLogLines(stateWith(four, { thinking: 'full' }), 60, false, p)
     // The header opens with the turn's branch connector — the `│` at column 1 never breaks.
     expect(textOf(folded)[0]?.startsWith(' ├─ ▸ Thought')).toBe(true)
     expect(textOf(opened)[0]?.startsWith(' ├─ ▾ Thought')).toBe(true)
-    // Expanded content rows are plain indented text under the `Thought` label: no leading `│`
-    // at all (a rail glyph on each row made terminal-wrapped continuations look broken).
+    // Expanded content rows hang off the rail's subrow gutter: the one `│` spine stays at
+    // column 1 and no row draws a second, shifted vertical bar.
     for (const row of textOf(opened).slice(1)) {
-      expect(row.startsWith('      ')).toBe(true)
-      expect(row.includes('│')).toBe(false)
+      expect(row.startsWith(' │    ')).toBe(true)
+      expect(row.indexOf('│')).toBe(1)
+      expect(row.slice(2).includes('│')).toBe(false)
     }
     // Expanded header names the collapse shortcut.
     expect(textOf(opened)[0]).toContain('· Ctrl-T to collapse')
-    // The decoration a copy skips is the gutter: the branch on the header, the indent on rows.
+    // The decoration a copy skips is the gutter: the branch on the header, the subrow on rows.
     expect(folded[0]?.decor).toBe(cellWidth(' ├─ '))
-    expect(opened.slice(1).every(line => line.decor === cellWidth('      '))).toBe(true)
+    expect(opened.slice(1).every(line => line.decor === cellWidth(' │    '))).toBe(true)
     // Every row stays one screen row inside the viewport from 4 to 120 cells wide.
     const long: Item[] = [{ id: 3, kind: 'reasoning', title: '', body: '', text: 'a long thought line that would wrap at a narrow width' }]
     for (let width = 4; width <= 120; width += 1) {
@@ -459,7 +460,7 @@ describe('log grammar', () => {
       }
     }
   })
-  it('wraps long expanded Thinking lines inside the width with no leading │', () => {
+  it('wraps long expanded Thinking lines inside the width on the shared subrow gutter', () => {
     const thought = 'the parser pipeline rewrote the retry helper and then checked every invariant in the suite before finishing'
     const item: Item[] = [{ id: 4, kind: 'reasoning', title: 'long', body: '', text: thought }]
     for (const width of [20, 60, 100]) {
@@ -468,13 +469,14 @@ describe('log grammar', () => {
       // Header stays on the turn spine, clickable and muted.
       expect(rows[0]?.startsWith(' ├─ ▾ Thought (1 line) · Ctrl-T to collapse') || rows[0]?.startsWith(' ├─ ▾ Thought')).toBe(true)
       expect(lines[0]?.click).toEqual({ kind: 'reasoning', id: 4, expanded: true })
-      // The content wraps into several viewport-width rows, each indented under the label and
-      // carrying no leading rail glyph anywhere.
+      // The content wraps into several viewport-width rows, each on the shared ` │    `
+      // subrow gutter: the one spine at column 1, no second shifted bar.
       const body = rows.slice(1)
       expect(body.length).toBeGreaterThan(1)
       for (const row of body) {
-        expect(row.startsWith('      ')).toBe(true)
-        expect(row.includes('│')).toBe(false)
+        expect(row.startsWith(' │    ')).toBe(true)
+        expect(row.indexOf('│')).toBe(1)
+        expect(row.slice(2).includes('│')).toBe(false)
         expect(cellWidth(row)).toBeLessThanOrEqual(width)
       }
       for (const line of lines) {
@@ -485,13 +487,88 @@ describe('log grammar', () => {
       expect(lines.slice(2).every(line => line.softWrap === true)).toBe(true)
       // Every character of the thought survives the wrap; nothing is dropped or truncated.
       // The wrapped rows are contiguous slices of the one logical line.
-      expect(body.map(row => row.slice('      '.length)).join('')).toBe(thought)
-      // Body text stays muted italic.
+      expect(body.map(row => row.slice(' │    '.length)).join('')).toBe(thought)
+      // Body text stays muted italic (the subrow gutter itself is the rule-coloured first span).
       for (const line of lines.slice(1)) {
-        for (const span of line.spans) {
+        expect(line.spans[0]?.text).toBe(' │    ')
+        for (const span of line.spans.slice(1)) {
           if (span.text.trim().length === 0) continue
           expect(span.dim).toBe(true)
           expect(span.italic).toBe(true)
+        }
+      }
+    }
+  })
+  it('draws Thought body rows on whichever rail is active (FreeHand spine, spineless spaces)', () => {
+    // One long thought so both settled-expanded and live-streaming rows wrap onto several rows.
+    const thought = 'the parser pipeline rewrote the retry helper and then checked every invariant in the suite before finishing'
+    const settled: Item[] = [{ id: 4, kind: 'reasoning', title: 'long', body: '', text: thought }]
+    const live = stateWith([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'running', inFlight: true, live: { reasoning: thought, text: '', tools: {} },
+    })
+    // FreeHand: the shared ` │    ` subrow gutter on every wrapped body row, header on the branch.
+    for (const width of [20, 60, 100]) {
+      const settledRows = buildLogLinesSplit(stateWith(settled, { thinking: 'full' }), width, false, p, {}, undefined, undefined, 0, { rail: FREEHAND_RAIL }).lines
+      const settledText = textOf(settledRows)
+      expect(settledText[0]?.startsWith(' ├─ ▾ Thought')).toBe(true)
+      expect(settledRows[0]?.decor).toBe(cellWidth(' ├─ '))
+      for (const line of settledRows.slice(1)) {
+        const row = textOf([line])[0] ?? ''
+        expect(row.startsWith(' │    ')).toBe(true)
+        expect(row.indexOf('│')).toBe(1)
+        expect(row.slice(2).includes('│')).toBe(false)
+        expect(line.decor).toBe(cellWidth(' │    '))
+        expect(cellWidth(row)).toBeLessThanOrEqual(width)
+      }
+      // Continuations of the wrapped logical line are soft wraps of the same row.
+      expect(settledRows.slice(2).every(line => line.softWrap === true)).toBe(true)
+      // A drag-copy skips the gutter and reassembles the thought text alone.
+      expect(settledText.slice(1).map(row => row.slice(' │    '.length)).join('')).toBe(thought)
+
+      const streamingRows = streamingLines(live, width, {}, 0, FREEHAND_RAIL)
+      const streamingText = textOf(streamingRows)
+      expect(streamingText[0]?.startsWith(' ├─ ⠋ Thinking…')).toBe(true)
+      for (const line of streamingRows.slice(1)) {
+        const row = textOf([line])[0] ?? ''
+        expect(row.startsWith(' │    ')).toBe(true)
+        expect(row.indexOf('│')).toBe(1)
+        expect(row.slice(2).includes('│')).toBe(false)
+        expect(line.decor).toBe(cellWidth(' │    '))
+        expect(cellWidth(row)).toBeLessThanOrEqual(width)
+      }
+      expect(streamingRows.slice(2).every(line => line.softWrap === true)).toBe(true)
+    }
+    // Spineless: the same grammar drawn with plain spaces — no spine glyph anywhere.
+    const spinelessSettled = buildLogLinesSplit(
+      stateWith(settled, { thinking: 'full' }), 60, false, p, {}, undefined, undefined, 0, { rail: SPINELESS_RAIL },
+    ).lines
+    expect(textOf(spinelessSettled)[0]?.startsWith('  ▾ Thought')).toBe(true)
+    for (const line of spinelessSettled.slice(1)) {
+      const row = textOf([line])[0] ?? ''
+      expect(row.startsWith('    ')).toBe(true)
+      expect(row).not.toMatch(/[│├╰]/)
+      expect(line.decor).toBe(cellWidth('    '))
+    }
+    expect(textOf(spinelessSettled).slice(1).map(row => row.slice('    '.length)).join('')).toBe(thought)
+    const spinelessStreaming = streamingLines(live, 60, {}, 0, SPINELESS_RAIL)
+    expect(textOf(spinelessStreaming)[0]?.startsWith('  ⠋ Thinking…')).toBe(true)
+    for (const line of spinelessStreaming.slice(1)) {
+      const row = textOf([line])[0] ?? ''
+      expect(row.startsWith('    ')).toBe(true)
+      expect(row).not.toMatch(/[│├╰]/)
+      expect(line.decor).toBe(cellWidth('    '))
+    }
+    // Every width from 4 to 120 keeps every thought row one screen row inside the viewport.
+    for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+      for (let width = 4; width <= 120; width += 1) {
+        const rows = buildLogLinesSplit(stateWith(settled, { thinking: 'full' }), width, false, p, {}, undefined, undefined, 0, { rail }).lines
+        for (const line of rows) {
+          expect(cellWidth(textOf([line])[0] ?? '')).toBeLessThanOrEqual(width)
+          expect(line.decor ?? 0).toBeLessThanOrEqual(width)
+        }
+        for (const line of streamingLines(live, width, {}, 0, rail)) {
+          expect(cellWidth(textOf([line])[0] ?? '')).toBeLessThanOrEqual(width)
+          expect(line.decor ?? 0).toBeLessThanOrEqual(width)
         }
       }
     }
@@ -504,8 +581,8 @@ describe('log grammar', () => {
     const collapsed = textOf(streamingLines(running, 80, {}, 0))
     // Header on the turn's branch with the spinner frame for the clock reading.
     expect(collapsed[0]).toBe(' ├─ ⠋ Thinking…')
-    // Collapsed (`titles`): the newest four wrapped lines on the body gutter — no earlier ones.
-    expect(collapsed.slice(1)).toEqual(['      thought three', '      thought four', '      thought five', '      thought six'])
+    // Collapsed (`titles`): the newest four wrapped lines on the subrow gutter — no earlier ones.
+    expect(collapsed.slice(1)).toEqual([' │    thought three', ' │    thought four', ' │    thought five', ' │    thought six'])
     // The spinner frame follows the clock at the footer's 100 ms cadence.
     expect(textOf(streamingLines(running, 80, {}, 100))[0]).toBe(' ├─ ⠙ Thinking…')
     expect(textOf(streamingLines(running, 80, {}, 1_000))[0]).toBe(' ├─ ⠋ Thinking…')
@@ -513,7 +590,7 @@ describe('log grammar', () => {
     const full = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
       status: 'running', inFlight: true, thinking: 'full', live: { reasoning, text: '', tools: {} },
     }), 80, {}, 0))
-    expect(full.slice(1)).toEqual(['      thought one', '      thought two', '      thought three', '      thought four', '      thought five', '      thought six'])
+    expect(full.slice(1)).toEqual([' │    thought one', ' │    thought two', ' │    thought three', ' │    thought four', ' │    thought five', ' │    thought six'])
     // `/thinking off` hides the preview entirely.
     expect(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
       status: 'running', inFlight: true, thinking: 'off', live: { reasoning, text: '', tools: {} },
@@ -522,13 +599,13 @@ describe('log grammar', () => {
     const draft = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
       status: 'running', inFlight: true, draft: { attemptId: 't1', text: '', reasoning: 'draft thought', startedAt: 0 },
     }), 80, {}, 0))
-    expect(draft).toEqual([' ├─ ⠋ Thinking…', '      draft thought'])
+    expect(draft).toEqual([' ├─ ⠋ Thinking…', ' │    draft thought'])
     // Thinking previews first, then the streamed reply text on the same spine.
     const both = textOf(streamingLines(stateWith([{ id: 1, kind: 'user', text: 'q' }], {
       status: 'running', inFlight: true, live: { reasoning: 'pondering', text: 'partial answer', tools: {} },
     }), 80, {}, 0))
     expect(both[0]).toBe(' ├─ ⠋ Thinking…')
-    expect(both[1]).toBe('      pondering')
+    expect(both[1]).toBe(' │    pondering')
     expect(both.some(row => row.startsWith(' ├─ ') && row.includes('partial answer'))).toBe(true)
     // Hidden while the active turn is folded, like the rest of the live tail.
     expect(streamingLines(running, 80, { turns: new Map([[1, false]]) }, 0)).toEqual([])
@@ -623,7 +700,7 @@ describe('log grammar', () => {
     expect(textOf(folded)).toEqual([' ├─ ▸ Thought (2 lines) · Ctrl-T to expand'])
     expect(folded[0]?.click).toEqual({ kind: 'reasoning', id: 7, expanded: false })
     const opened = buildLogLines(stateWith(reasoning), 60, false, p, { reasoning: new Map([[7, true]]) })
-    expect(textOf(opened)).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', '      Checking logs', '      detail here'])
+    expect(textOf(opened)).toEqual([' ├─ ▾ Thought (2 lines) · Ctrl-T to collapse', ' │    Checking logs', ' │    detail here'])
     expect(opened.every(line => line.click?.kind === 'reasoning' && line.click.expanded === true)).toBe(true)
 
     const tool: Item[] = [
@@ -1437,7 +1514,7 @@ describe('row decoration (mouse selection skips the gutter)', () => {
       80, false, p,
     )
     expect(reasoning.find(line => textOf([line])[0]?.includes('Thought ('))?.decor).toBe(cellWidth(' ├─ '))
-    expect(reasoning.find(line => textOf([line])[0]?.includes('thinking hard'))?.decor).toBe(cellWidth('      '))
+    expect(reasoning.find(line => textOf([line])[0]?.includes('thinking hard'))?.decor).toBe(cellWidth(' │    '))
     const streaming = streamingLines(stateWith([], { live: { reasoning: '', text: 'streaming text', tools: {} } }), 80)
     expect(streaming[0]?.decor).toBe(cellWidth(' ├─ '))
   })
@@ -2049,7 +2126,7 @@ describe('unified transcript blocks and composer (blueprint §3)', () => {
     expect(laneRow).toBeGreaterThanOrEqual(0)
     expect(live[laneRow + 1]).toBe(' │')
     expect(live[laneRow + 2]).toBe(' ├─ ⠋ Thinking…')
-    expect(live[laneRow + 3]).toBe('      pondering')
+    expect(live[laneRow + 3]).toBe(' │    pondering')
     // …and a spacer separates the streaming thinking block from the streaming reply.
     expect(live[laneRow + 4]).toBe(' │')
     expect(live[laneRow + 5]).toBe(' ├─ partial answer')
@@ -2212,7 +2289,7 @@ describe('collapsed Thought blocks skip body wrapping (v0.5.6 Phase 1, deliverab
       // Collapsed: the body is never wrapped (it would all be discarded).
       expect(wrap).not.toHaveBeenCalled()
 
-      // Expanded: the same block wraps its body under the indented rail, wrapped to the width.
+      // Expanded: the same block wraps its body under the subrow gutter, wrapped to the width.
       wrap.mockClear()
       const opened = textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))
       expect(wrap).toHaveBeenCalled()
@@ -2220,7 +2297,7 @@ describe('collapsed Thought blocks skip body wrapping (v0.5.6 Phase 1, deliverab
       // The 62-cell first thought wraps to two rows at 60 columns; the other two ride under it.
       expect(opened.length).toBeGreaterThan(3)
       for (const row of opened) expect(cellWidth(row)).toBeLessThanOrEqual(60)
-      expect(opened.slice(1).every(row => row.startsWith('      '))).toBe(true)
+      expect(opened.slice(1).every(row => row.startsWith(' │    '))).toBe(true)
     } finally {
       wrap.mockRestore()
     }

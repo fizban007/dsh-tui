@@ -295,6 +295,19 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(dstProfile.methods).not.toContain('flare/btw')
   })
 
+  it('carries the opaque profile bag only when the bridge reports one (v0.6.1)', () => {
+    const availability: BridgeServiceAvailability = { flare: true }
+    // Nothing to report: the block is exactly the three protocol fields, no empty bag.
+    expect('profile' in bridgeCapabilities(availability)).toBe(false)
+    expect('profile' in bridgeCapabilities()).toBe(false)
+    // The bridge advertises the mounted provider's `allowUnsafe` config untouched; the core
+    // never interprets it (the Flare profile reads it for the footer badge).
+    const withProfile = bridgeCapabilities(availability, { allowUnsafe: true })
+    expect(withProfile.profile).toEqual({ allowUnsafe: true })
+    expect(withProfile.methods).toEqual(advertisedMethods(availability))
+    expect(bridgeCapabilities(availability, { allowUnsafe: false }).profile).toEqual({ allowUnsafe: false })
+  })
+
   it('a provider-only Flare profile advertises no Flare side-question verbs (S08)', () => {
     // `llm-flare` mounted without `flare-agent`: the `flare` service exists, so every verb
     // and stream that only needs the provider is advertised — but `flare/btw` and

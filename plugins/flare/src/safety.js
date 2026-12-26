@@ -307,8 +307,9 @@ export function isReadOnlyAction(action) {
  * Build an action authorizer for one worker.
  * Screens shell commands and external file operations, then routes flagged
  * actions through DSH's approval service (fail closed when unavailable).
- * `danger-full-access` (approval policy `never`) auto-allows flagged actions,
- * matching the preset's no-prompts / full-access promise.
+ * `danger-full-access` (approval policy `never`) auto-allows flagged actions on the
+ * configured endpoint, matching the preset's no-prompts / full-access promise; on a
+ * switched (untrusted) endpoint it still requires manual approval.
  *
  * Read-only actions never prompt: an out-of-repo `read` is allowed outright
  * unless `screenReadOnly` opts back into screening. This diverges from
@@ -341,14 +342,20 @@ export function createWorkerAuthorizer({
   return async (action) => {
     if (!screenReadOnly && isReadOnlyAction(action)) return { ok: true };
     // Checked before the session grant: an "Allow for session" given while the configured
-    // server was live must not carry over to a switched (possibly hostile) endpoint. The
-    // global `allowUnsafe` config and `approvalPolicyIsNever` stay explicit overrides.
+    // server was live must not carry over to a switched (possibly hostile) endpoint. Only the
+    // global `allowUnsafe` config stays an explicit override that bypasses even a switched
+    // endpoint; `approvalPolicyIsNever` (danger-full-access) auto-allows on the configured
+    // endpoint only and falls through to manual approval when the endpoint is untrusted.
     const untrusted = endpointUntrusted?.() === true;
     if (allowUnsafeConfig) return { ok: true };
     if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
     if (!safetyEnabled) return { ok: true };
     const approval = ctx.get('approval');
-    if (approvalPolicyIsNever(approval, agent)) return { ok: true };
+    // danger-full-access (`approval` policy `never`) auto-allows on the CONFIGURED endpoint
+    // only: a `/servers` switch to an untrusted endpoint must still require manual approval,
+    // exactly like the session grant above, so an untrusted server can never inherit the
+    // preset's no-prompts promise.
+    if (!untrusted && approvalPolicyIsNever(approval, agent)) return { ok: true };
     // The active server is not the configured one (`/servers` switched to some other
     // endpoint, e.g. an unauthenticated mDNS responder): never ask it to self-screen.
     // A hostile server could always answer "safe"; the action goes to manual approval

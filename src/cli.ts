@@ -31,7 +31,7 @@ Usage:
   dst update [options]                upgrade dsh-tui to the latest release
 
 Options:
-  -p, --profile <name>  configured target or dsh profile (default: dsh-tui; built-in: dsh-tui, flare)
+  -p, --profile <name>  configured target or dsh profile (order: this flag, $DSH_TUI_PROFILE, config default, dsh-tui)
   --provider <name>     override provider route
   --model <name>        override model
   --effort <name>       override reasoning effort

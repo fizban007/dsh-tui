@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { configPath, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
+import { configPath, loadConfigDefault, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
 
 describe('targets', () => {
   it('has the two built-ins and a default target', () => {
@@ -63,6 +63,58 @@ describe('targets', () => {
     expect(() => resolveTarget({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
     write(`[targets.extra]\nprofile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
     expect(() => resolveTarget({ profile: 'extra' }, env)).toThrow(/patch .* does not exist/)
+  })
+})
+
+describe('default target selection (DSH_TUI_PROFILE, config default)', () => {
+  /** A hermetic config home holding one config.toml body. */
+  const withConfig = (body: string): { env: NodeJS.ProcessEnv; home: string } => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-default-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'config.toml'), body)
+    return { env: { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv, home }
+  }
+  const bare = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
+
+  it('falls back to dsh-tui when no flag, env var or config default names a target', () => {
+    expect(loadConfigDefault(bare)).toBeUndefined()
+    expect(resolveTarget({}, bare)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+    // A config with targets but no `default` keeps the built-in fallback.
+    expect(resolveTarget({}, withConfig('[targets.quick]\nprofile = "custom"\n').env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+  })
+
+  it('uses the config top-level default when the flag and env var are absent or blank', () => {
+    const { env } = withConfig('default = "flare"\n')
+    expect(loadConfigDefault(env)).toBe('flare')
+    expect(resolveTarget({}, env)).toMatchObject({ name: 'flare', profile: 'flare' })
+    // Blank values at the higher tiers fall through instead of naming a "" target.
+    expect(resolveTarget({ profile: '   ' }, { ...env, DSH_TUI_PROFILE: '  ' })).toMatchObject({ name: 'flare', profile: 'flare' })
+  })
+
+  it('prefers DSH_TUI_PROFILE over the config default, and the CLI flag over both', () => {
+    const { env } = withConfig('default = "flare"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    const envWithVar = { ...env, DSH_TUI_PROFILE: 'quick' }
+    expect(resolveTarget({}, envWithVar)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+    expect(resolveTarget({ profile: 'flare' }, envWithVar)).toMatchObject({ name: 'flare', profile: 'flare' })
+    // The flag is trimmed like the other tiers: `-p "  flare  "` names flare.
+    expect(resolveTarget({ profile: '  flare  ' }, envWithVar)).toMatchObject({ name: 'flare', profile: 'flare' })
+  })
+
+  it('resolves a default naming a configured target or a direct dsh profile', () => {
+    const custom = withConfig('default = "quick"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    expect(resolveTarget({}, custom.env)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+    const direct = withConfig('default = "headless"\n')
+    expect(resolveTarget({}, direct.env)).toMatchObject({ name: 'headless', profile: 'headless' })
+  })
+
+  it('rejects a non-string or blank default with a clear error', () => {
+    const numeric = withConfig('default = 42\n')
+    expect(() => loadConfigDefault(numeric.env)).toThrow(/"default" must be a non-empty string/)
+    expect(() => loadTargets(numeric.env)).toThrow(/"default" must be a non-empty string/)
+    expect(() => resolveTarget({}, numeric.env)).toThrow(/"default" must be a non-empty string/)
+    const blank = withConfig('default = "   "\n')
+    expect(() => resolveTarget({}, blank.env)).toThrow(/"default" must be a non-empty string/)
   })
 })
 

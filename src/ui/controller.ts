@@ -453,9 +453,16 @@ export class SessionController {
 
   constructor(private readonly connection: Connection) {
     this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
-    const capabilities = connection.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
+    const capabilities = connection.capabilities as
+      { dshTui?: { version?: number; methods?: string[]; profile?: unknown } } | undefined
     const route = connection.route
     const bridgeMethods = capabilities?.dshTui?.methods ?? []
+    // Opaque, profile-owned facts the bridge advertised (never read by the core): kept on the
+    // state so the active profile can show provider facts such as an active `allowUnsafe`.
+    const advertisedProfile = capabilities?.dshTui?.profile
+    const bridgeProfile = advertisedProfile !== null && typeof advertisedProfile === 'object' && !Array.isArray(advertisedProfile)
+      ? advertisedProfile as Record<string, unknown>
+      : undefined
     this.profile = resolveProfile({
       bridgeMethods,
       ...(connection.rows === undefined ? {} : { rows: connection.rows }),
@@ -477,6 +484,7 @@ export class SessionController {
       hint: '',
       thinking: 'titles',
       bridgeMethods,
+      ...(bridgeProfile === undefined ? {} : { bridgeProfile }),
       profileExtension: this.profile,
       stepChars: 0,
       streamChars: 0,

@@ -183,6 +183,10 @@ describe('CLI help', () => {
       expect(await main(['--help'])).toBe(0)
       const help = log.mock.calls.flat().join('\n')
       expect(help).toContain('-p, --profile <name>')
+      // The default-target precedence is documented where the flag is: flag, env, config
+      // `default`, built-in fallback.
+      expect(help).toContain('$DSH_TUI_PROFILE')
+      expect(help).toContain('config default')
       expect(help).not.toContain('--target')
       expect(help).not.toContain('--progress-updates')
       for (const flag of ['--allow-unsafe', '--no-agents-md', '--url <url>']) {
