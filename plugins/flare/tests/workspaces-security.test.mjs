@@ -1214,3 +1214,303 @@ test('an uncontested worker branch switch and detached commit apply through the 
     await fs.rm(detached, { recursive: true, force: true });
   }
 });
+
+test('a deep loose branch name is tracked in the baseline ref snapshot (v0.6.5 N28)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-deep-ref-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    // Nested deeper than the old `depth > 6` walk cap: refs/heads/org/dev/team/release/0/6/4/topic.
+    const deep = 'org/dev/team/release/0/6/4/topic';
+    git(repo, ['branch', deep]);
+    git(repo, ['checkout', '-q', deep]);
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
+    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `the deep branch advances with no ref conflict: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(git(repo, ['rev-parse', `refs/heads/${deep}`]).trim(), workerOid, 'the deep branch tip is the worker commit');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a branch the worker deleted is removed through git update-ref -d, loose and packed (v0.6.5 N18)', async (t) => {
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const packed of [false, true]) {
+    const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), `flare-ws-branch-del-${packed ? 'packed' : 'loose'}-`)));
+    try {
+      await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+      git(repo, ['init', '-q']);
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-qm', 'init']);
+      git(repo, ['branch', 'work']);
+      if (packed) git(repo, ['pack-refs', '--all']);
+      assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/work']), true, 'branch exists before the worker runs');
+
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const worker = await workspace.shell('git branch -D work', '.', 30);
+      assert.equal(worker.isError, false, worker.content);
+
+      const applied = await workspace.applyToRepo();
+      assert.deepEqual(
+        applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+        [],
+        `${packed ? 'packed' : 'loose'}: a deleted branch has no ref conflict: ${JSON.stringify(applied.conflicts)}`,
+      );
+      assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/work']), false,
+        `${packed ? 'packed' : 'loose'}: the deleted branch is gone from the live repository`);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a tag the worker deleted is removed through git update-ref -d (v0.6.5 N18)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-tag-del-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    git(repo, ['tag', 'v0']);
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/tags/v0']), true);
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git tag -d v0', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `a deleted tag has no ref conflict: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/tags/v0']), false, 'the deleted tag is gone from the live repository');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a branch rename creates the new ref and deletes the old one (v0.6.5 N18)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-branch-rename-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    git(repo, ['checkout', '-q', '-b', 'old']);
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git branch -m old new', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `a branch rename has no ref conflict: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/new']).trim(), baseOid, 'the renamed branch exists at the commit');
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/old']), false, 'the old branch name is gone');
+    assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), 'refs/heads/new', 'HEAD follows the renamed branch');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a diverged branch deletion keeps the moved live ref and conflicts (v0.6.5 N18)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-branch-del-diverge-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const baseBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    git(repo, ['branch', 'work']);
+    const baseWork = git(repo, ['rev-parse', 'refs/heads/work']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git branch -D work', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    // The user moves `work` to a fresh commit while the worker ran: the conditional delete
+    // must not remove the user's ref.
+    git(repo, ['checkout', '-q', 'work']);
+    git(repo, ['commit', '--allow-empty', '-qm', 'user work']);
+    const userWork = git(repo, ['rev-parse', 'refs/heads/work']).trim();
+    assert.notEqual(userWork, baseWork);
+    git(repo, ['checkout', '-q', baseBranch]);
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/work']).trim(), userWork, 'the moved live branch is preserved');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/refs/heads/work');
+    assert.ok(conflict !== undefined, `a structural conflict names the diverged branch: ${JSON.stringify(applied.conflicts)}`);
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /refs\/heads\/work moved after this worker opened/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a live checkout switch keeps the user checkout untouched and pins the worker commit (v0.6.5 N19)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-checkout-switch-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
+    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
+
+    // The user switches to a new branch at the same base before the apply runs: the worker's
+    // worktree file, index, branch ref and HEAD must not touch the user's active checkout.
+    git(repo, ['checkout', '-q', '-b', 'other']);
+    const applied = await workspace.applyToRepo();
+    assert.equal(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), 'other', 'the user branch stays active');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), baseOid, 'the user branch tip is untouched');
+    assert.equal(git(repo, ['rev-parse', `refs/heads/${mainBranch}`]).trim(), baseOid, 'the worker branch ref is untouched');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree file is untouched');
+    assert.deepEqual(applied.modified_paths, [], 'nothing was landed in the moved checkout');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /checkout switch — HEAD moved after this worker opened \(from ref: refs\/heads\/\S+ to ref: refs\/heads\/other\)/);
+    assert.match(conflict.reason, /kept the live checkout untouched and saved the worker's commit as refs\/flare-conflicts\//);
+    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
+    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
+    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
+    assert.equal(applied.unpreserved, undefined, 'a pinned commit leaves nothing unpreserved');
+    await workspace.dispose();
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a live checkout switch with only staged worker work is unpreserved and names no recovery ref (v0.6.5 N19)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-checkout-staged-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    // Staged only (no commit): the overlay index then holds the only copy of the worker's work.
+    const worker = await workspace.shell('echo a-new > a && git add a', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    git(repo, ['checkout', '-q', '-b', 'other']);
+    const applied = await workspace.applyToRepo();
+    assert.equal(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), 'other', 'the user branch stays active');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), baseOid, 'the user branch tip is untouched');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
+    assert.deepEqual(conflict.candidates, [], 'no commit was made, so nothing is pinned');
+    assert.equal(applied.unpreserved, true, 'staged-only work keeps the overlay for recovery');
+    await workspace.dispose();
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a worker commit still lands cleanly when the live checkout stays on the same branch (v0.6.5 N19 control)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-checkout-same-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const baseBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
+    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `an unchanged checkout has no .git conflict: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), baseBranch, 'the branch stays active');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), workerOid, 'the branch tip is the worker commit');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the checkout is clean after the apply');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a-new\n', 'the worker content landed');
+    assert.equal(applied.unpreserved, undefined, 'a clean apply leaves nothing unpreserved');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
