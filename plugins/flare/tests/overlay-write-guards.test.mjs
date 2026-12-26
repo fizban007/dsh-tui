@@ -1227,18 +1227,23 @@ test('a re-created directory keeps entries inside an always-ignored subdirectory
 
     const shelled = await workspace.shell('rm -rf f && echo A > f');
     assert.equal(shelled.isError, false, shelled.content);
-    assert.equal(workspace.deletionScopes.get('f')?.get('f/target')?.ignoredTree, true,
-      'the always-ignored directory is recorded coarse');
+    // A small always-ignored directory is enumerated exactly (v0.6.5 N07/N20): its entries
+    // are recorded with real digests instead of one coarse marker, and `f/target/new` was
+    // absent at the removal.
+    const targetEntry = workspace.deletionScopes.get('f')?.get('f/target');
+    assert.equal(targetEntry?.kind, 'dir', 'the always-ignored directory is recorded');
+    assert.equal(targetEntry?.ignoredTree, undefined, 'a small ignored directory is enumerated exactly');
+    assert.equal(workspace.deletionScopes.get('f')?.has('f/target/new'), false, 'the editor file was absent at removal');
 
     await fs.writeFile(path.join(repo, 'f', 'target', 'new'), 'user\n');
 
     const applied = await workspace.applyToRepo();
     assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
     assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new'), 'utf8'), 'user\n', 'the editor file survives');
-    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target' || entry.rel === 'f/target/new');
     assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
     assert.equal(conflict.kind, 'structural');
-    assert.match(conflict.reason, /the repository entry f\/target was changed after this worker replaced f; kept it/);
+    assert.match(conflict.reason, /the repository entry f\/target(\/new)? was (added|changed) after this worker replaced f; kept it/);
     const leaf = applied.conflicts.find(entry => entry.rel === 'f');
     assert.ok(leaf !== undefined, JSON.stringify(applied.conflicts));
     assert.deepEqual(leaf.candidates, ['f.conflict']);
@@ -1423,6 +1428,296 @@ test('uncontested ignored build outputs still land with zero conflicts (v0.6.4 H
     assert.equal(await fs.readFile(path.join(repo, 'dist', 'out.js'), 'utf8'), 'built\n');
     assert.equal(applied.modified_paths.includes('f'), false);
     assert.equal(applied.modified_paths.includes('dist/out.js'), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an earlier descendant removal keeps its truth when a later ancestor removal samples the editor save (v0.6.5 N06)', async (t) => {
+  // The Codex N06 repro #1: `rm -rf f/sub` captures f/sub's tree, the editor saves
+  // `f/sub/x = user`, and the worker then runs `rm -rf f && mkdir f` and rewrites
+  // `f/sub/x = A`. The later ancestor scope sampled the live editor save, and the shortest-root
+  // lookup picked it — silently replacing `user` with `A`. First-seen truth must win.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removedSub = await workspace.shell('rm -rf f/sub');
+    assert.equal(removedSub.isError, false, removedSub.content);
+    assert.equal(workspace.deletionScopes.has('f/sub'), true, 'the first removal captured f/sub');
+
+    await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'user\n');
+
+    const removedAll = await workspace.shell('rm -rf f && mkdir f');
+    assert.equal(removedAll.isError, false, removedAll.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the second removal captured f');
+    assert.equal(workspace.deletionScopes.get('f')?.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+      'the later f scope carries the earlier f/sub truth, not the editor save');
+
+    const wrote = await workspace.write('f/sub/x', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+      'the base is the first removal, never the editor save');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/sub/x');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    const merged = await fs.readFile(path.join(repo, 'f', 'sub', 'x'), 'utf8');
+    assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/, 'the editor bytes are never silently replaced');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an earlier ancestor removal keeps its truth when a later descendant replacement samples the editor save (v0.6.5 N06)', async (t) => {
+  // The Codex N06 repro #2: `rm -rf f && mkdir -p f/sub` captures f's tree, the editor saves
+  // `f/sub/x = user`, and the worker then replaces `f/sub` with a file (`rm -rf f/sub &&
+  // echo A > f/sub`). The later f/sub scope sampled the live editor save and
+  // `replacedDirectoryState('f/sub')` used it — silently wiping `user`.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removedAll = await workspace.shell('rm -rf f && mkdir -p f/sub');
+    assert.equal(removedAll.isError, false, removedAll.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the first removal captured f');
+
+    await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'user\n');
+
+    const replacedSub = await workspace.shell('rm -rf f/sub && echo A > f/sub');
+    assert.equal(replacedSub.isError, false, replacedSub.content);
+    assert.equal(workspace.deletionScopes.get('f/sub')?.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+      'the later f/sub scope carries the earlier f truth, not the editor save');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'f', 'sub'))).isDirectory(), true, 'the editor directory is kept');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'sub', 'x'), 'utf8'), 'user\n', 'the editor file survives');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/sub/x' || entry.rel === 'f/sub');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a write under a removed always-ignored subdirectory keeps the editor save (v0.6.5 N07)', async (t) => {
+  // The Codex N07 repro: seed `f/target/x = old`; the worker runs `rm -rf f`; the editor saves
+  // the live ignored file as `user`; the worker then writes `f/target/x = A`. The always-ignored
+  // subtree used to be one coarse entry, so the write's base fell through to a live sample of
+  // `user` and silently replaced it. The bounded snapshot now records `f/target/x`'s digest, so
+  // the write's base is the pre-removal `old` and the editor save is a conflict.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', 'f/target/x': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removed = await workspace.shell('rm -rf f');
+    assert.equal(removed.isError, false, removed.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the removal captured f');
+
+    await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'user\n');
+
+    const wrote = await workspace.write('f/target/x', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    const base = workspace.baseSnapshots.get('f/target/x');
+    assert.equal(base?.kind, 'file', 'the base came from the removal scope, not a live sample');
+    assert.notEqual(base?.digest, undefined, 'the recorded base carries the pre-removal digest');
+    assert.equal(base?.bytes, undefined, 'the ignored subtree hashes without keeping bytes');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
+      'the editor save is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f/target/x.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x.conflict'), 'utf8'), 'A\n',
+      'the worker version is preserved as a candidate');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a new write under a removed always-ignored subdirectory conflicts with an editor file (v0.6.5 N07)', async (t) => {
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', 'f/target/x': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removed = await workspace.shell('rm -rf f');
+    assert.equal(removed.isError, false, removed.content);
+    await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'target', 'new'), 'user\n');
+
+    const wrote = await workspace.write('f/target/new', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f/target/new')?.kind, 'absent',
+      'the scope verified the editor file absent at the removal');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new'), 'utf8'), 'user\n',
+      'the editor file is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/new');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f/target/new.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new.conflict'), 'utf8'), 'A\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an over-budget ignored subtree records an unknown base and keeps the live entry (v0.6.5 N07)', async (t) => {
+  // 300 files push `f/target` past the 256-entry snapshot budget, so the scope keeps one
+  // coarse marker. A write beneath it must record `kind: 'unknown'` — never fall through to
+  // a live sample of the editor's bytes — and the apply keeps the live entry with a conflict.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const files = { '.gitignore': 'f\n', 'f/target/x': 'old\n' };
+    for (let index = 0; index < 300; index += 1) {
+      files[`f/target/f${String(index).padStart(3, '0')}`] = `b${index}\n`;
+    }
+    await writeFiles(repo, files);
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removed = await workspace.shell('rm -rf f');
+    assert.equal(removed.isError, false, removed.content);
+    assert.equal(workspace.deletionScopes.get('f')?.get('f/target')?.ignoredTree, true,
+      'the over-budget ignored subtree stays one coarse marker');
+
+    await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'user\n');
+    const wrote = await workspace.write('f/target/x', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f/target/x')?.kind, 'unknown',
+      'a path beneath a coarse subtree has an unknown base, never a live sample');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
+      'the live file is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f/target/x.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x.conflict'), 'utf8'), 'A\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('rebuilding an existing ignored build output lands with no false conflict (v0.6.5 N20)', async (t) => {
+  // `snapshotRepositoryTree` skipped `target/` and `node_modules/` as coarse markers, so a
+  // rebuild of an existing ignored output had no pre-command base and every apply reported a
+  // false conflict against an "absent" base. The bounded snapshot enumerates small ignored
+  // trees exactly, so the rebuild sees the real pre-command digest and lands cleanly.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, {
+      '.gitignore': 'target/\nnode_modules/\n',
+      'target/old': 'old\n',
+      'node_modules/pkg/out': 'old\n',
+    });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('echo built > target/old && echo built > node_modules/pkg/out');
+    assert.equal(shelled.isError, false, shelled.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'built\n');
+    assert.equal(await fs.readFile(path.join(repo, 'node_modules', 'pkg', 'out'), 'utf8'), 'built\n');
+    assert.equal(applied.modified_paths.includes('target/old'), false, 'ignored outputs stay out of the change list');
+    assert.equal(applied.modified_paths.includes('node_modules/pkg/out'), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an editor edit to an ignored build output during a rebuild is a conflict (v0.6.5 N20)', async (t) => {
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'target/\n', 'target/old': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('echo built > target/old');
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.baseSnapshots.get('target/old')?.kind, 'file',
+      'the pre-command snapshot recorded the ignored file base');
+
+    await fs.writeFile(path.join(repo, 'target', 'old'), 'user\n');
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'user\n',
+      'the editor save is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'target/old');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['target/old.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'target', 'old.conflict'), 'utf8'), 'built\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored output copy keeps the live mode when the worker only edited content (v0.6.5 N21)', async () => {
+  // `copyAppliedFile` always chmod'ed the destination to the upper file's mode: a live editor
+  // that tightened a file to 0600 while the worker edited its content had the chmod silently
+  // reversed to 0644. The merged mode keeps the live bits unless the worker changed theirs.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    await fs.chmod(path.join(repo, 'f'), 0o644);
+    const workspace = makeWorkspace(repo);
+    const wrote = await workspace.write('f', 'a\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    // The worker's own copy-up keeps the repository's mode: no `chmod` on the worker side.
+    assert.equal((await fs.lstat(path.join(workspace.upper, 'f'))).mode & 0o777, 0o644);
+    // The live editor tightens the file's mode while the worker runs.
+    await fs.chmod(path.join(repo, 'f'), 0o600);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'a\n');
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).mode & 0o777, 0o600,
+      'the live chmod on an ignored file is preserved');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a worker chmod on an ignored output still lands (v0.6.5 N21 control)', async () => {
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    await fs.chmod(path.join(repo, 'f'), 0o644);
+    const workspace = makeWorkspace(repo);
+    const wrote = await workspace.write('f', 'a\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    await fs.chmod(path.join(workspace.upper, 'f'), 0o755);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'a\n');
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).mode & 0o777, 0o755,
+      'the worker chmod lands when it changed the mode from the base');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

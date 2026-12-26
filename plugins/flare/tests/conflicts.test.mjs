@@ -2185,10 +2185,12 @@ test('a re-created directory keeps entries inside an always-ignored subdirectory
     async (repo, applied, mode) => {
       assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
       assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new'), 'utf8'), 'user\n', mode);
-      const conflict = applied.conflicts.find(entry => entry.rel === 'f/target');
+      // A small ignored directory is now enumerated exactly (v0.6.5 N07/N20), so the editor's
+      // added file is the reported entry (the whole directory used to be one coarse marker).
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/target' || entry.rel === 'f/target/new');
       assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(conflict.kind, 'structural', mode);
-      assert.match(conflict.reason, /the repository entry f\/target was changed after this worker replaced f; kept it/, mode);
+      assert.match(conflict.reason, /the repository entry f\/target(\/new)? was (added|changed) after this worker replaced f; kept it/, mode);
       const leaf = applied.conflicts.find(entry => entry.rel === 'f');
       assert.ok(leaf !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(leaf.kind, 'structural', mode);
@@ -2506,4 +2508,211 @@ test('a candidate altered after the apply steps finishes propagates unpreserved 
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
+});
+
+test('an earlier descendant removal keeps its truth when a later ancestor removal samples the editor save (v0.6.5 N06)', async (t) => {
+  // The Codex N06 repro #1 on both apply paths: `rm -rf f/sub` records f/sub's tree, the
+  // editor saves `f/sub/x = user`, and `rm -rf f && mkdir f` then samples the editor save.
+  // The later scope must reconcile against the earlier one and the write's base must be the
+  // first removal's bytes, so `user` is preserved as a conflict.
+  await onBothApplyPaths(
+    'flare-n06-descendant-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'old\n');
+      const removedSub = await workspace.shell('rm -rf f/sub');
+      assert.equal(removedSub.isError, false, removedSub.content);
+      assert.equal(workspace.deletionScopes.has('f/sub'), true, 'the first removal captured f/sub');
+      await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'user\n');
+      const removedAll = await workspace.shell('rm -rf f && mkdir f');
+      assert.equal(removedAll.isError, false, removedAll.content);
+      assert.equal(workspace.deletionScopes.get('f')?.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+        'the later f scope carries the earlier f/sub truth');
+      const wrote = await workspace.write('f/sub/x', 'A\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.baseSnapshots.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+        'the base is the first removal, never the editor save');
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/sub/x');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      const merged = await fs.readFile(path.join(repo, 'f', 'sub', 'x'), 'utf8');
+      assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/,
+        `${mode}: the editor bytes are never silently replaced`);
+    },
+    t,
+  );
+});
+
+test('an earlier ancestor removal keeps its truth when a later descendant replacement samples the editor save (v0.6.5 N06)', async (t) => {
+  // The Codex N06 repro #2 on both apply paths: `rm -rf f && mkdir -p f/sub` records f's
+  // tree, the editor saves `f/sub/x = user`, and `rm -rf f/sub && echo A > f/sub` then samples
+  // that save. The later f/sub scope must reconcile against the earlier f scope so the
+  // replaced-directory classification preserves `f/sub/x`.
+  await onBothApplyPaths(
+    'flare-n06-ancestor-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'old\n');
+      const removedAll = await workspace.shell('rm -rf f && mkdir -p f/sub');
+      assert.equal(removedAll.isError, false, removedAll.content);
+      assert.equal(workspace.deletionScopes.has('f'), true, 'the first removal captured f');
+      await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'sub', 'x'), 'user\n');
+      const replacedSub = await workspace.shell('rm -rf f/sub && echo A > f/sub');
+      assert.equal(replacedSub.isError, false, replacedSub.content);
+      assert.equal(workspace.deletionScopes.get('f/sub')?.get('f/sub/x')?.bytes?.toString('utf8'), 'old\n',
+        'the later f/sub scope carries the earlier f truth');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f', 'sub'))).isDirectory(), true,
+        `${mode}: the editor directory is kept`);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'sub', 'x'), 'utf8'), 'user\n',
+        `${mode}: the editor file survives`);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/sub/x' || entry.rel === 'f/sub');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+    },
+    t,
+  );
+});
+
+/**
+ * Run an ignored-output scenario through both settlement paths (v0.6.5 N07/N20).
+ *
+ * Ignored outputs are not in `changedFiles`, so the single path is `workspace.applyToRepo()`
+ * and the parallel path is the shared merge engine followed by the workspace's own raw walk
+ * (which is where a batch's per-workspace ignored outputs land).
+ */
+async function onBothIgnoredApplyPaths(prefix, arrange, assertApplied, t = undefined) {
+  if (t !== undefined) {
+    const probeRepo = await makeRepo(`${prefix}probe-`);
+    let available = true;
+    try {
+      const probe = makeWorkspace(probeRepo);
+      available = await requireOverlayShell(t, probe);
+      if (available) await probe.dispose().catch(() => {});
+    } finally {
+      await fs.rm(probeRepo, { recursive: true, force: true });
+    }
+    if (!available) return;
+  }
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo(prefix);
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const workspace = makeWorkspace(repo);
+      await arrange(repo, workspace, mode);
+      if (mode === 'parallel') await mergeModifyWorkspaces(repo, [workspace]);
+      const applied = await workspace.applyToRepo();
+      await assertApplied(repo, applied, mode);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+}
+
+test('a write under a removed always-ignored subdirectory keeps the editor save on both apply paths (v0.6.5 N07)', async (t) => {
+  await onBothIgnoredApplyPaths(
+    'flare-n07-ignored-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, '.gitignore'), 'f\n');
+      await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'old\n');
+      const removed = await workspace.shell('rm -rf f');
+      assert.equal(removed.isError, false, removed.content);
+      await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'user\n');
+      const wrote = await workspace.write('f/target/x', 'A\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.baseSnapshots.get('f/target/x')?.kind, 'file',
+        'the base is the pre-removal ignored file, never the editor save');
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
+        `${mode}: the editor save is kept`);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x.conflict'), 'utf8'), 'A\n', mode);
+    },
+    t,
+  );
+});
+
+test('a write beneath an over-budget ignored subtree is unknown and conflicts on both apply paths (v0.6.5 N07)', async (t) => {
+  await onBothIgnoredApplyPaths(
+    'flare-n07-large-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, '.gitignore'), 'f\n');
+      await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'old\n');
+      for (let index = 0; index < 300; index += 1) {
+        await fs.writeFile(path.join(repo, 'f', 'target', `f${index}`), `b${index}\n`);
+      }
+      const removed = await workspace.shell('rm -rf f');
+      assert.equal(removed.isError, false, removed.content);
+      assert.equal(workspace.deletionScopes.get('f')?.get('f/target')?.ignoredTree, true,
+        'the over-budget subtree is recorded coarse');
+      await fs.writeFile(path.join(repo, 'f', 'target', 'x'), 'user\n');
+      const wrote = await workspace.write('f/target/x', 'A\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.baseSnapshots.get('f/target/x')?.kind, 'unknown',
+        'a path under a coarse subtree records an unknown base');
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
+        `${mode}: the editor save is kept`);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x.conflict'), 'utf8'), 'A\n', mode);
+    },
+    t,
+  );
+});
+
+test('rebuilding existing ignored build outputs lands cleanly on both apply paths (v0.6.5 N20)', async (t) => {
+  await onBothIgnoredApplyPaths(
+    'flare-n20-rebuild-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, '.gitignore'), 'target/\nnode_modules/\n');
+      await fs.mkdir(path.join(repo, 'target'), { recursive: true });
+      await fs.mkdir(path.join(repo, 'node_modules', 'pkg'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'target', 'old'), 'old\n');
+      await fs.writeFile(path.join(repo, 'node_modules', 'pkg', 'out'), 'old\n');
+      const shelled = await workspace.shell('echo built > target/old && echo built > node_modules/pkg/out');
+      assert.equal(shelled.isError, false, shelled.content);
+    },
+    async (repo, applied, mode) => {
+      assert.deepEqual(applied.conflicts, [], `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'built\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'node_modules', 'pkg', 'out'), 'utf8'), 'built\n', mode);
+      assert.equal(applied.modified_paths.includes('target/old'), false, mode);
+    },
+    t,
+  );
+});
+
+test('an editor edit to an ignored build output during a rebuild conflicts on both apply paths (v0.6.5 N20)', async (t) => {
+  await onBothIgnoredApplyPaths(
+    'flare-n20-edit-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, '.gitignore'), 'target/\n');
+      await fs.mkdir(path.join(repo, 'target'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'target', 'old'), 'old\n');
+      const shelled = await workspace.shell('echo built > target/old');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.writeFile(path.join(repo, 'target', 'old'), 'user\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'user\n',
+        `${mode}: the editor save is kept`);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'target/old');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'target', 'old.conflict'), 'utf8'), 'built\n', mode);
+    },
+    t,
+  );
 });

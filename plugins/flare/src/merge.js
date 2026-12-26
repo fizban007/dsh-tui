@@ -268,7 +268,7 @@ function modeChanged(a, b) {
  * repository — so a text-only edit by a later sibling never undoes an earlier sibling's
  * `chmod +x`.
  */
-function mergedMode(theirsStat, oursMode, baseMode) {
+export function mergedMode(theirsStat, oursMode, baseMode) {
   if (modeChanged(theirsStat?.mode, baseMode)) return permissionBits(theirsStat?.mode);
   return oursMode ?? permissionBits(theirsStat?.mode);
 }
@@ -1795,6 +1795,23 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         if (state === undefined) return false;
         return (state.preserved ?? []).length === 0;
       };
+
+      // An unverified base (`kind: 'unknown'`, v0.6.5 N07): the recorded path sat beneath a
+      // subtree the snapshot never enumerated (an over-budget always-ignored tree or an
+      // unreadable directory), so nothing proves a live entry is the one the worker started
+      // from. Keep the live entry and preserve the worker's version as a candidate; an
+      // absent destination (a brand-new ignored build output) still lands below.
+      if (recordedKind === 'unknown' && live.kind !== 'absent') {
+        // Identical content converges with no overwrite (e.g. a Git command that rewrote
+        // `.git/config` with the same bytes); anything else keeps the live entry.
+        const identicalFile = live.kind === 'file' && !deleting && theirs !== undefined
+          && live.bytes !== undefined && live.bytes.equals(theirs);
+        const identicalLink = live.kind === 'symlink' && !deleting && theirsLink !== undefined
+          && live.link === theirsLink;
+        if (identicalFile || identicalLink) continue;
+        await keepLive(candidates => `structural conflict — the repository entry ${change.rel} cannot be verified against the base this worker started from; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`);
+        continue;
+      }
 
       // (a) A directory the editor created at a path the worker staged a leaf at (`f` vs
       // `f/saved`) is not the directory the worker replaced (`rm -r d && touch d`, recorded

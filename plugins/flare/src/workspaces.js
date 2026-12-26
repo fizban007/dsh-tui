@@ -8,7 +8,7 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
-import { applyRepoFileMode, atomicReplaceFile, liveEntryChangedFromBase, mergeModifyWorkspaces } from './merge.js';
+import { applyRepoFileMode, atomicReplaceFile, liveEntryChangedFromBase, mergeModifyWorkspaces, mergedMode } from './merge.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
@@ -1340,6 +1340,97 @@ async function deletionEntryDigest(absPath, stat) {
  * @param {string} rel repository-relative path the overlay removed or re-created
  * @returns {Promise<Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>>}
  */
+/**
+ * Per-directory budgets for snapshotting a non-`.git` always-ignored tree (v0.6.5 N07/N20).
+ *
+ * A small `target/` or `node_modules/` is enumerated exactly, so every file inside it gets a
+ * real pre-command digest: an existing ignored build output the worker rebuilds keeps its
+ * base and lands with no false conflict (v0.6.5 N20), while an editor edit under the tree is
+ * still caught accurately. A tree past the budget falls back to one coarse marker, keeping a
+ * giant dependency tree cheap (Round-5 U23) — and a coarse subtree's descendants are then
+ * `kind: 'unknown'` rather than assumed absent (v0.6.5 N07).
+ */
+const IGNORED_DIR_SNAPSHOT_MAX_ENTRIES = 256
+const IGNORED_DIR_SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
+
+/**
+ * Enumerate one always-ignored directory's descendants under a bounded budget.
+ *
+ * Entries use the shape {@link collectDeletionScope} produces (kind, digest, mode, link
+ * target; file bytes only when `keepBytes`). The result is `'complete'` only when every
+ * descendant was read within the entry and byte budgets and no directory failed to list; an
+ * `'over-budget'` or `'unreadable'` result tells the caller to discard the partial map and
+ * record the directory itself coarse instead.
+ *
+ * @param {string} relRoot repository-relative path of the ignored directory
+ * @param {string} absRoot its absolute path
+ * @param {() => boolean} stopped cancellation check (abort signal / snapshot deadline)
+ * @param {boolean} keepBytes whether regular files keep their bytes
+ * @returns {Promise<{ entries: Map<string, { kind: string, digest: string | undefined, mode: number | undefined, bytes?: Buffer, linkTarget?: string }>, status: 'complete' | 'over-budget' | 'unreadable' }>}
+ */
+async function snapshotIgnoredDirectoryChildren(relRoot, absRoot, stopped, keepBytes) {
+  const entries = new Map()
+  let count = 0
+  let hashedBytes = 0
+  let overBudget = false
+  let unreadable = false
+  const walk = async (relPath, absPath) => {
+    if (stopped() || overBudget || unreadable) return
+    let children
+    try {
+      children = await fsp.readdir(absPath)
+    } catch {
+      unreadable = true
+      return
+    }
+    for (const child of children) {
+      if (stopped() || overBudget || unreadable) return
+      count += 1
+      if (count > IGNORED_DIR_SNAPSHOT_MAX_ENTRIES) {
+        overBudget = true
+        return
+      }
+      const childRel = `${relPath}/${child}`
+      const childAbs = path.join(absPath, child)
+      const stat = await lstatOrUndefined(childAbs)
+      if (stat === undefined) {
+        unreadable = true
+        return
+      }
+      const kind = entryKindOf(stat)
+      const mode = stat.mode & 0o777
+      if (kind === 'dir') {
+        entries.set(childRel, { kind: 'dir', digest: '', mode })
+        await walk(childRel, childAbs)
+        continue
+      }
+      if (kind === 'symlink') {
+        const linkTarget = await fsp.readlink(childAbs).catch(() => undefined)
+        entries.set(childRel, { kind: 'symlink', digest: linkTarget, mode, ...(linkTarget === undefined ? {} : { linkTarget }) })
+        continue
+      }
+      if (kind === 'file') {
+        if (hashedBytes + stat.size > IGNORED_DIR_SNAPSHOT_MAX_BYTES) {
+          overBudget = true
+          return
+        }
+        const read = await readFileForSnapshot(childAbs, stat.size, stopped, keepBytes)
+        if (read === undefined) return
+        if (read.digest === undefined) {
+          unreadable = true
+          return
+        }
+        hashedBytes += stat.size
+        entries.set(childRel, { kind: 'file', digest: read.digest, mode, ...(read.bytes === undefined ? {} : { bytes: read.bytes }) })
+        continue
+      }
+      entries.set(childRel, { kind, digest: '', mode })
+    }
+  }
+  await walk(relRoot, absRoot)
+  return { entries, status: unreadable ? 'unreadable' : overBudget ? 'over-budget' : 'complete' }
+}
+
 async function collectDeletionScope(repoRoot, rel) {
   const scope = new Map();
   const walk = async (relPath, absPath) => {
@@ -1358,7 +1449,23 @@ async function collectDeletionScope(repoRoot, rel) {
     }
     const name = relPath.split('/').pop() ?? '';
     if (ALWAYS_IGNORED_DIRS.has(name)) {
-      scope.set(relPath, { kind: 'dir', digest: '', mode, ignoredTree: true });
+      // `.git` stays coarse: its metadata has its own baseline snapshot (v0.6.5 N28). Every
+      // other always-ignored tree is enumerated within the per-directory budget so its files
+      // keep a real digest (v0.6.5 N07/N20); a tree past the budget stays one coarse marker.
+      if (name === '.git') {
+        scope.set(relPath, { kind: 'dir', digest: '', mode, ignoredTree: true });
+        return;
+      }
+      const bounded = await snapshotIgnoredDirectoryChildren(relPath, absPath, () => false, false);
+      if (bounded.status === 'complete') {
+        scope.set(relPath, { kind: 'dir', digest: '', mode });
+        for (const [childRel, entry] of bounded.entries) scope.set(childRel, entry);
+      } else {
+        scope.set(relPath, {
+          kind: 'dir', digest: '', mode,
+          ...(bounded.status === 'unreadable' ? { unreadable: true } : { ignoredTree: true }),
+        });
+      }
       return;
     }
     scope.set(relPath, { kind: 'dir', digest: '', mode });
@@ -1556,7 +1663,34 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
     if (kind === 'dir') {
       const name = relPath.split('/').pop() ?? '';
       if (relPath.length > 0 && ALWAYS_IGNORED_DIRS.has(name)) {
-        snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '', ignoredTree: true });
+        // `.git` is always coarse; every other always-ignored tree is enumerated within the
+        // per-directory budget (v0.6.5 N07/N20), so an existing ignored build output keeps
+        // its pre-command digest and a rebuild lands without a false conflict. A tree past
+        // the budget stays one coarse marker (Round-5 U23), and a coarse subtree's
+        // descendants are recorded `kind: 'unknown'` rather than assumed absent (N07).
+        if (name === '.git') {
+          snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '', ignoredTree: true });
+          return;
+        }
+        const bounded = await snapshotIgnoredDirectoryChildren(relPath, absPath, stopped, false);
+        if (stopped()) return;
+        if (bounded.status === 'complete') {
+          snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
+          for (const [childRel, entry] of bounded.entries) {
+            snapshot.set(childRel, {
+              kind: entry.kind,
+              mode: entry.mode,
+              bytes: undefined,
+              linkTarget: entry.linkTarget,
+              digest: entry.digest,
+            });
+          }
+        } else {
+          snapshot.set(relPath, {
+            kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '',
+            ...(bounded.status === 'unreadable' ? { unreadable: true } : { ignoredTree: true }),
+          });
+        }
         return;
       }
       snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
@@ -1636,6 +1770,76 @@ function deletionScopeFromSnapshot(snapshot, rel) {
     });
   }
   return scope;
+}
+
+/**
+ * Whether an entry inside a deletion scope sits beneath a coarse entry of that same scope
+ * (an always-ignored tree or an unreadable directory, `root` included) — a subtree the scope
+ * never enumerated, so its descendants were not verified absent (v0.6.5 N06).
+ *
+ * @param {Map<string, { kind: string, ignoredTree?: boolean, unreadable?: boolean }>} scope
+ * @param {string} root the scope's own root (its entries are keyed by full repository paths)
+ * @param {string} relPath an entry path at or beneath `root`
+ * @returns {boolean}
+ */
+function hasCoarseAncestorInScope(scope, root, relPath) {
+  const parts = relPath.split('/');
+  const rootDepth = root.split('/').length;
+  for (let length = rootDepth; length < parts.length; length += 1) {
+    const ancestor = parts.slice(0, length).join('/');
+    const recorded = scope.get(ancestor);
+    if (recorded !== undefined && (recorded.ignoredTree === true || recorded.unreadable === true)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a repository snapshot maps `relative` itself to a coarse (unverified-subtree)
+ * entry, or leaves it beneath one (v0.6.5 N07).
+ *
+ * A coarse always-ignored tree (over the snapshot budget) or an unreadable directory never
+ * enumerated its descendants, so a path the snapshot does not name under one was not proven
+ * absent — its recorded base kind is `'unknown'`, never `'absent'` and never a live sample.
+ *
+ * @param {Map<string, { ignoredTree?: boolean, unreadable?: boolean }>} records snapshot or scope map
+ * @param {string} relative repository-relative path
+ * @returns {boolean}
+ */
+function coarseRecordCovers(records, relative) {
+  const parts = relative.split('/');
+  for (let length = 1; length <= parts.length; length += 1) {
+    const entry = records.get(parts.slice(0, length).join('/'));
+    if (entry !== undefined && (entry.ignoredTree === true || entry.unreadable === true)) return true;
+  }
+  return false;
+}
+
+/**
+ * Express one recorded per-path base in the deletion-scope entry shape (v0.6.5 N06), so an
+ * earlier base can be overlaid onto a later removal's scope without losing its content truth.
+ *
+ * @param {{ bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget?: string | undefined, digest?: string | undefined }} record
+ * @returns {{ kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string }}
+ */
+function baseSnapshotScopeEntry(record) {
+  if (record.kind === 'file') {
+    const digest = record.digest
+      ?? (record.bytes === undefined ? undefined : createHash('sha256').update(record.bytes).digest('hex'));
+    return {
+      kind: 'file',
+      digest,
+      ...(record.mode === undefined ? {} : { mode: record.mode }),
+      ...(record.bytes === undefined ? {} : { bytes: record.bytes }),
+    };
+  }
+  if (record.kind === 'symlink') {
+    return {
+      kind: 'symlink',
+      digest: record.linkTarget,
+      ...(record.linkTarget === undefined ? {} : { linkTarget: record.linkTarget }),
+    };
+  }
+  return { kind: record.kind, digest: '' };
 }
 
 function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
@@ -2100,19 +2304,30 @@ function runGitCommand(repoRoot, args) {
  * workspace. Existing objects are left alone, and any other `.git` internal that
  * cannot be written is tolerated rather than failing the whole apply.
  */
-async function copyAppliedFile(upperPath, dest, rel, stat) {
+/**
+ * @param {string} upperPath
+ * @param {string} dest
+ * @param {string} rel
+ * @param {import('node:fs').Stats} stat upper-layer lstat (its mode is the fallback)
+ * @param {number | undefined} [targetMode] the merged mode a live-file update must leave
+ *   behind (v0.6.5 N21): the worker's mode only when it actually changed from the base,
+ *   otherwise the live repository's own mode, so an ignored-file copy never reverses a live
+ *   `chmod`. Omitted for new destinations and `.git` internals, where the upper mode is used.
+ */
+async function copyAppliedFile(upperPath, dest, rel, stat, targetMode = undefined) {
   const existing = await lstatOrUndefined(dest);
   if (isGitObject(rel) && existing !== undefined) return;
+  const mode = targetMode ?? stat.mode;
   try {
     if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
       // A copy in place would rewrite every hard link that shares `dest`'s inode (v0.6.4
       // H14): replace through a fresh sibling temp so only this name takes the new bytes.
       const content = await fsp.readFile(upperPath);
-      await atomicReplaceFile(dest, content, stat.mode & 0o777);
+      await atomicReplaceFile(dest, content, mode & 0o777);
       return;
     }
     await fsp.copyFile(upperPath, dest);
-    await fsp.chmod(dest, stat.mode).catch(() => {});
+    await fsp.chmod(dest, mode).catch(() => {});
   } catch (error) {
     if (!isGitInternal(rel) || !isTolerableGitCopyError(error)) throw error;
   }
@@ -2362,7 +2577,10 @@ export class OverlayWorkspace {
      * Every entry also carries the bytes, permission bits and symlink target the repository
      * held then (v0.6.4 H10), so a base sampled for a path beneath a removed tree comes from
      * that first removal rather than a live repository an editor may have since changed.
-     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>>}
+     * Each scope is reconciled against chronologically earlier scopes and per-path bases
+     * when captured (v0.6.5 N06), so an entry that a later removal observed beneath an
+     * earlier coarse subtree carries `unverified: true` instead of passing as first-seen truth.
+     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean, unverified?: boolean }>>}
      */
     this.deletionScopes = new Map();
     /**
@@ -2425,9 +2643,10 @@ export class OverlayWorkspace {
    * an editor save made in the meantime as "what the worker started from". The covering
    * scope is the tree as it stood at the first removal: a path it names keeps that entry's
    * bytes, mode, kind and link target; a path it does not name under a fully enumerated
-   * scope was absent then. Returns `undefined` when no scope covers the path, or when an
-   * ancestor inside the scope was recorded coarse (an always-ignored tree or an unreadable
-   * directory), so its descendants were never read.
+   * scope was absent then. Returns `undefined` when no scope covers the path; when an
+   * ancestor inside the scope was recorded coarse (an over-budget always-ignored tree or an
+   * unreadable directory) the path's base is `kind: 'unknown'` — never `undefined`, so the
+   * caller never falls through to sampling the live repository (v0.6.5 N07).
    *
    * @param {string} relative repository-relative path
    * @returns {{ bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget: string | undefined, digest: string | undefined } | undefined}
@@ -2435,11 +2654,16 @@ export class OverlayWorkspace {
   baseFromCoveringDeletionScope(relative) {
     const trimmed = String(relative ?? '').replace(/^\/+/, '').replace(/\/+$/, '');
     if (trimmed.length === 0) return undefined;
-    /** The outermost (shortest root) scope covering the path; ties keep the earliest captured. */
+    /**
+     * The chronologically earliest scope covering the path (v0.6.5 N06). Insertion order is
+     * capture order, and a later scope was reconciled against the earlier one, so the first
+     * covering entry is always the first-seen truth regardless of which root is shorter.
+     */
     let covering;
     for (const [root, scope] of this.deletionScopes) {
       if (root !== trimmed && !trimmed.startsWith(`${root}/`)) continue;
-      if (covering === undefined || root.length < covering.root.length) covering = { root, scope };
+      covering = { root, scope };
+      break;
     }
     if (covering === undefined) return undefined;
     const entry = covering.scope.get(trimmed);
@@ -2453,14 +2677,16 @@ export class OverlayWorkspace {
       };
     }
     // Not in the scope's listing: absent at the removal, unless an ancestor inside the scope
-    // was recorded coarse (always-ignored tree or unreadable directory).
+    // was recorded coarse (an over-budget always-ignored tree or an unreadable directory) —
+    // then the subtree was never enumerated, so the base is `unknown`, never a fall-through
+    // to sampling the live repository (v0.6.5 N07), and never assumed absent.
     const parts = trimmed.split('/');
     for (let length = 1; length < parts.length; length += 1) {
       const ancestor = parts.slice(0, length).join('/');
       if (ancestor.length < covering.root.length) continue;
       const recorded = covering.scope.get(ancestor);
       if (recorded !== undefined && (recorded.ignoredTree === true || recorded.unreadable === true)) {
-        return undefined;
+        return { bytes: undefined, mode: undefined, kind: 'unknown', linkTarget: undefined, digest: undefined };
       }
     }
     return { bytes: undefined, mode: undefined, kind: 'absent', linkTarget: undefined, digest: undefined };
@@ -2485,7 +2711,8 @@ export class OverlayWorkspace {
       // (Round-4 T09).
       const kind = preCommand === undefined
         ? await entryKindAt(path.join(this.repoRoot, prefix))
-        : (preCommand.get(prefix)?.kind ?? 'absent');
+        : (preCommand.get(prefix)?.kind
+          ?? (coarseRecordCovers(preCommand, prefix) ? 'unknown' : 'absent'));
       this.ancestorSnapshots.set(prefix, kind);
     }
   }
@@ -2568,12 +2795,84 @@ export class OverlayWorkspace {
     if (trimmed.length === 0 || this.deletionScopes.has(trimmed)) return;
     // Derived from the pre-command snapshot when there is one: an editor save made while the
     // command ran is not part of the tree the worker deleted (Round-4 T09).
-    this.deletionScopes.set(
-      trimmed,
-      preCommand === undefined
-        ? await collectDeletionScope(this.repoRoot, trimmed)
-        : deletionScopeFromSnapshot(preCommand, trimmed),
-    );
+    const scope = preCommand === undefined
+      ? await collectDeletionScope(this.repoRoot, trimmed)
+      : deletionScopeFromSnapshot(preCommand, trimmed);
+    // A later removal (of an ancestor, a descendant, or this path again under another root)
+    // samples a live repository in which an editor may already have saved. Earlier evidence
+    // is the first-seen truth and must win over that later observation (v0.6.5 N06).
+    this.reconcileDeletionScopeEvidence(trimmed, scope);
+    this.deletionScopes.set(trimmed, scope);
+  }
+
+  /**
+   * Reconcile a freshly captured deletion scope with chronologically earlier evidence
+   * (v0.6.5 N06).
+   *
+   * Two removals can overlap in either direction: an ancestor removed first and a descendant
+   * re-created later (`rm -rf f` then `rm -rf f/sub`), or a descendant removed first and the
+   * ancestor re-created later (`rm -rf f/sub` then `rm -rf f && mkdir f`). The later removal
+   * samples the live repository, where the editor may already have saved something — so any
+   * entry an earlier scope (or an earlier per-path base) already recorded as it stood then
+   * overrides that later sample, and a path the earlier scope verified absent is not
+   * re-introduced by the later observation. A path beneath a coarse ancestor (always-ignored
+   * tree or unreadable directory) was never enumerated, so the later entry is kept but marked
+   * unverified rather than treated as earlier truth.
+   *
+   * @param {string} trimmed repository-relative root of the new scope
+   * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean, unverified?: boolean }>} scope the freshly captured scope, mutated in place
+   */
+  reconcileDeletionScopeEvidence(trimmed, scope) {
+    /** Paths inside `scope` already reconciled to earlier scope truth. */
+    const fromEarlierScope = new Set();
+    for (const [earlierRoot, earlierScope] of this.deletionScopes) {
+      // The region of the new scope the earlier scope speaks for: the new root when the
+      // earlier scope covers it, the earlier root when it lies inside the new root.
+      let subRoot;
+      if (earlierRoot === trimmed || trimmed.startsWith(`${earlierRoot}/`)) subRoot = trimmed;
+      else if (earlierRoot.startsWith(`${trimmed}/`)) subRoot = earlierRoot;
+      else continue;
+      const prefix = `${subRoot}/`;
+      const inRegion = relPath => relPath === subRoot || relPath.startsWith(prefix);
+      for (const relPath of [...scope.keys()]) {
+        if (!inRegion(relPath)) continue;
+        if (earlierScope.has(relPath)) continue;
+        if (hasCoarseAncestorInScope(earlierScope, earlierRoot, relPath)) {
+          // The earlier scope never enumerated this subtree, so it cannot claim the path was
+          // absent: keep the later entry, marked unverified.
+          const entry = scope.get(relPath);
+          if (entry !== undefined) scope.set(relPath, { ...entry, unverified: true });
+          continue;
+        }
+        // The earlier scope verified this path absent; a later live sample does not undo that.
+        scope.delete(relPath);
+      }
+      for (const [relPath, entry] of earlierScope) {
+        if (!inRegion(relPath)) continue;
+        scope.set(relPath, { ...entry });
+        fromEarlierScope.add(relPath);
+      }
+    }
+    // Individual per-path bases recorded before this removal are the same first-seen truth:
+    // overlay them onto paths no earlier scope already reconciled.
+    for (const [baseRel, baseRec] of this.baseSnapshots) {
+      if (baseRel !== trimmed && !baseRel.startsWith(`${trimmed}/`)) continue;
+      if (baseRec.kind === 'unknown' || fromEarlierScope.has(baseRel)) continue;
+      if (baseRec.kind === 'absent') {
+        scope.delete(baseRel);
+        continue;
+      }
+      const converted = baseSnapshotScopeEntry(baseRec);
+      const existing = scope.get(baseRel);
+      // A per-path base knows content, not the tree classification: never drop a coarse flag
+      // or a directory's mode the later sample recorded for the same path.
+      scope.set(baseRel, {
+        ...converted,
+        ...(existing?.ignoredTree === true ? { ignoredTree: true } : {}),
+        ...(existing?.unreadable === true ? { unreadable: true } : {}),
+        ...(converted.mode === undefined && existing?.mode !== undefined ? { mode: existing.mode } : {}),
+      });
+    }
   }
 
   /**
@@ -2628,7 +2927,8 @@ export class OverlayWorkspace {
     // and the pre-command snapshot is the tree as it stood before the mutation (T09).
     const recordedKind = preCommand === undefined
       ? await entryKindAt(path.join(this.repoRoot, relative))
-      : (preCommand.get(relative)?.kind ?? 'absent');
+      : (preCommand.get(relative)?.kind
+        ?? (coarseRecordCovers(preCommand, relative) ? 'unknown' : 'absent'));
     if (recordedKind === 'dir') {
       // Only a path the overlay now holds as something other than a directory replaces the
       // tree: a staged directory over an existing one (`rm -rf d && mkdir d`) is handled by
@@ -2643,6 +2943,13 @@ export class OverlayWorkspace {
       // symlink's own target text, so a symlink base can be compared as content too
       // (Round-4 T11).
       const entry = preCommand.get(relative);
+      if (entry === undefined && coarseRecordCovers(preCommand, relative)) {
+        // Beneath a coarse subtree the pre-command snapshot never enumerated (an over-budget
+        // always-ignored tree or an unreadable directory): `unknown`, never a false `absent`
+        // that would let a rebuild overwrite an editor's save (v0.6.5 N07/N20).
+        this.baseSnapshots.set(relative, { bytes: undefined, mode: undefined, kind: 'unknown', linkTarget: undefined, digest: undefined });
+        return;
+      }
       this.baseSnapshots.set(relative, {
         bytes: entry?.bytes,
         // Only a regular file's permission bits are a base this workspace could have edited:
@@ -4758,9 +5065,11 @@ export class OverlayWorkspace {
       if (recovery === undefined) pinFailed = true;
       else recoveryRefs.push(recovery);
     }
-    // Staged work with no commit pinned has no copy other than the overlay's index: keep the
-    // workspace alive for recovery so nothing the worker staged is lost (v0.6.5 N19).
-    const stagedOnly = mutations.hasIndex && workerCommits.size === 0;
+    // Uncommitted work with no commit pinned — staged index changes, worktree edits, or a
+    // deleted ref whose deletion was never applied — has no copy other than the overlay
+    // itself: keep the workspace alive for recovery so nothing the worker did is lost
+    // (v0.6.5 N19).
+    const hasUncommittedWork = workerCommits.size === 0 && (mutations.hasIndex || changes.length > 0);
     const saved = recoveryRefs.length === 0
       ? ''
       : ` and saved the worker's commit${recoveryRefs.length === 1 ? '' : 's'} as ${recoveryRefs.join(', ')}`;
@@ -4773,7 +5082,7 @@ export class OverlayWorkspace {
         reason: `checkout switch — HEAD moved after this worker opened (from ${this.gitHeadBase} to ${liveHead ?? 'unreadable'}) while this worker made Git changes; kept the live checkout untouched${saved}`,
         candidates: recoveryRefs,
       }],
-      ...(pinFailed || stagedOnly ? { unpreserved: true } : {}),
+      ...(pinFailed || hasUncommittedWork ? { unpreserved: true } : {}),
     };
   }
 
@@ -4917,6 +5226,23 @@ export class OverlayWorkspace {
         }
         await copyAppliedFile(upperPath, dest, rel, stat);
       };
+      if (record?.kind === 'unknown' && destStat !== undefined) {
+        // The base sits beneath a subtree the snapshot never enumerated (v0.6.5 N07): nothing
+        // proves the live entry is the one the worker started from, so the live entry is
+        // kept and the worker's output preserved beside it. Identical content converges, and
+        // an absent destination still lands below (a brand-new ignored build output).
+        const liveBytesAtDest = destStat.isFile() === true ? await fsp.readFile(dest).catch(() => undefined) : undefined;
+        const sameFile = !isLink && workerBytes !== undefined && liveBytesAtDest !== undefined && liveBytesAtDest.equals(workerBytes);
+        const sameLink = destStat.isSymbolicLink() === true && isLink && workerLink !== undefined
+          && (await fsp.readlink(dest).catch(() => undefined)) === workerLink;
+        if (!sameFile && !sameLink) {
+          await keepWalkConflict(
+            rel, upperPath, stat,
+            `structural conflict — the repository entry ${rel} cannot be verified against the base this worker started from; kept the repository's entry`,
+          );
+          return;
+        }
+      }
       if (destStat?.isDirectory() === true) {
         // A live directory can only be replaced when the worker replaced that directory AND
         // its deletion scope is captured and verified untouched since (v0.6.4 H09/H12).
@@ -4934,21 +5260,26 @@ export class OverlayWorkspace {
         return;
       }
       if (destStat?.isFile() === true) {
+        // The mode a live-file update leaves behind (v0.6.5 N21): the worker's `chmod` only
+        // when it actually changed the mode from the recorded base, otherwise the live
+        // repository's own mode — an ignored-file copy must never reverse a `chmod` the
+        // editor made while the worker ran.
+        const finalMode = mergedMode(stat, destStat.mode & 0o777, record?.kind === 'file' ? record.mode : undefined);
         const liveBytes = await fsp.readFile(dest).catch(() => undefined);
         if (!isLink) {
           if (liveBytes !== undefined && workerBytes !== undefined && liveBytes.equals(workerBytes)) {
             // Identical content: the worker's mode is still owed (a chmod-only change lands
             // through the hardlink-safe copy), and re-copying keeps apply idempotent.
             if (record?.kind === 'file' && record.mode !== undefined && workerMode !== undefined && workerMode !== record.mode) {
-              await applyRepoFileMode(this.repoRoot, dest, workerMode);
+              await applyRepoFileMode(this.repoRoot, dest, finalMode);
             }
             await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-            await copyAppliedFile(upperPath, dest, rel, stat);
+            await copyAppliedFile(upperPath, dest, rel, stat, finalMode);
             return;
           }
           if (liveIsBase(liveBytes)) {
             await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-            await copyAppliedFile(upperPath, dest, rel, stat);
+            await copyAppliedFile(upperPath, dest, rel, stat, finalMode);
             return;
           }
           await keepWalkConflict(
@@ -5001,7 +5332,9 @@ export class OverlayWorkspace {
         await keepWalkConflict(rel, upperPath, stat, `delete-vs-edit conflict — the repository no longer holds ${rel} (deleted after this worker staged the change); kept it deleted`);
         return;
       }
-      if (record === undefined || record.kind === 'absent') {
+      if (record === undefined || record.kind === 'absent' || record.kind === 'unknown') {
+        // Nothing exists on disk to overwrite: a brand-new ignored build output lands even
+        // when its base could not be verified (v0.6.5 N07).
         await writeWorker();
         return;
       }
