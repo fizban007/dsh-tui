@@ -5648,7 +5648,12 @@ export class OverlayWorkspace {
             // disposal destroy them (v0.6.5 Piece 6 review).
             if (changeAncestors.has(rel) || changeRels.has(rel)) {
               const prefix = `${rel}/`;
-              const unapplied = pendingUpperPaths.filter(entry => entry.startsWith(prefix) && !changeRels.has(entry));
+              // A tracked intermediate directory (`box/sub` for a tracked
+              // `box/sub/tracked.txt`) is in both `pendingUpperPaths` and
+              // `changeAncestors`; it is not an ignored child, so it must not flag the
+              // overlay as unpreserved (v0.6.5 Piece 6 review).
+              const unapplied = pendingUpperPaths.filter(entry =>
+                entry.startsWith(prefix) && !changeRels.has(entry) && !changeAncestors.has(entry));
               if (unapplied.length > 0) {
                 walkUnpreserved = true;
                 const shown = unapplied.slice(0, 3).join(', ');

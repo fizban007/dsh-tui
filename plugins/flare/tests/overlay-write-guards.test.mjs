@@ -2168,6 +2168,39 @@ test('mixed tracked and ignored children under a staged directory over an edited
   }
 });
 
+test('a purely tracked nested child under a staged directory over an edited live file does not retain the overlay (v0.6.5 Piece 6 review)', async (t) => {
+  // `pendingUpperPaths` lists intermediate directories (`box/sub` for a tracked
+  // `box/sub/tracked.txt`), and the walk counted them as unapplied ignored children, so a
+  // pure tracked nested conflict on `box` flagged the overlay `unpreserved: true` and leaked
+  // it. Only entries the change set never saw are ignored children.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { box: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const staged = await workspace.shell(
+      'rm box && mkdir -p box/sub && echo T > box/sub/tracked.txt',
+      '.', 30,
+    );
+    assert.equal(staged.isError, false, staged.content);
+    await fs.writeFile(path.join(repo, 'box'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.notEqual(applied.unpreserved, true,
+      'a tracked intermediate directory is not an unapplied ignored child');
+    assert.equal(
+      applied.conflicts.some(entry => entry.rel === 'box' && /unapplied entries/.test(entry.reason)),
+      false,
+      JSON.stringify(applied.conflicts),
+    );
+    assert.equal(await fs.readFile(path.join(repo, 'box'), 'utf8'), 'user\n', 'the live file stays');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('tightening an existing ignored file to 0600 never exposes the new bytes in the looser inode (v0.6.5 Piece 6 review)', async () => {
   // `copyAppliedFile` copied into the existing 0644 file before `chmod`, so a failed chmod
   // left the new (private) bytes written into the live 0644 file. Tightening now goes
