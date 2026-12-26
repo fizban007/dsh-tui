@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { cleanToolOutput, diffCounts, diffLines, diffsFromMeta, parseArgs, toolArgSummary } from '../src/core/tools.js'
 import { flareToolArgSummary, flareWorkerResult } from '../src/profiles/flare/tools.js'
 
@@ -31,6 +31,30 @@ describe('tool argument summaries', () => {
   it('falls back to raw text when arguments are not JSON', () => {
     expect(parseArgs('not json')).toBeUndefined()
     expect(toolArgSummary('bash', 'not json')).toBe('not json')
+  })
+  it('parseArgs returns undefined for non-object text without attempting JSON.parse (v0.5.6 Phase 1)', () => {
+    const parseSpy = vi.spyOn(JSON, 'parse')
+    try {
+      // Plain prose, an empty string, an array and a bare string literal can never parse to a
+      // JSON object: they return undefined without paying for a throw (a full transcript
+      // rebuild ran this on every worker step summary).
+      expect(parseArgs('plain text summary')).toBeUndefined()
+      expect(parseArgs('')).toBeUndefined()
+      expect(parseArgs('   ')).toBeUndefined()
+      expect(parseArgs('[1,2]')).toBeUndefined()
+      expect(parseArgs('"quoted"')).toBeUndefined()
+      expect(parseArgs('42')).toBeUndefined()
+      expect(parseSpy).not.toHaveBeenCalled()
+
+      // A string that does open with `{` goes through JSON.parse as before: valid objects
+      // parse (leading whitespace included) and malformed ones still yield undefined.
+      expect(parseArgs('{"a":1}')).toEqual({ a: 1 })
+      expect(parseArgs('  {"command":"echo hi"}')).toEqual({ command: 'echo hi' })
+      expect(parseArgs('{oops')).toBeUndefined()
+      expect(parseSpy).toHaveBeenCalledTimes(3)
+    } finally {
+      parseSpy.mockRestore()
+    }
   })
 })
 

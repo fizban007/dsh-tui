@@ -420,74 +420,67 @@ interface RenderState {
   silentTurn: boolean
 }
 
-/** Where a rendered `turn-end` falls in the output, so the prefix it closes can be cached. */
-interface RenderBoundary {
-  index: number
-  /** Line count at the boundary; filled in when the render reaches that item. */
-  lineCount: number | undefined
-  printed: boolean
-  consumed: Set<number>
-  /**
-   * Item id → line offset of the tool group that consumed it, captured at the boundary so a
-   * reused prefix still answers a live-tail split naming a consumed `tool-result` with the
-   * same offset the uncached render records (audit M1).
-   */
-  consumedLines: Map<number, number>
-  /** The kind of the last block emitted before the boundary (composer resume state). */
-  lastBlockKind: TurnBlockKind | undefined
+/**
+ * One fold-map read a cached turn's render performed, with the value it saw.
+ *
+ * Fold state is per turn: toggling one reasoning/tool/worker/turn fold re-renders only the
+ * turn whose recorded reads changed, so every other settled turn's rows stay reusable by
+ * identity (v0.5.6 Phase 1). Recording the exact lookups (through the wrapper
+ * {@link recordingFolds}) means no per-turn fold-key bookkeeping has to duplicate the
+ * renderers' own key conventions.
+ */
+interface FoldRead {
+  map: 'reasoning' | 'tools' | 'turns'
+  key: number | string
+  value: boolean | undefined
 }
 
-/** Line-offset bookkeeping for one render: where each item starts and where the live tail does. */
-interface RenderTrack {
-  /** Item index whose first row marks the still-mutable tail. */
-  splitItem: number
-  /** Filled in with the line offset where `splitItem` begins (its leading gap included). */
-  splitLine: number | undefined
-  /** Line offset per item index (only filled for the items this render walked). */
-  itemLines?: number[]
-  /**
-   * Line offset of the tool group that consumed each tool result, keyed by the result's
-   * item id. A group draws its results out of transcript order (every result of a step
-   * arrives after all its calls), so a result's own rows start where its group does: a
-   * live-tail split naming a consumed result has to point at the group's first row, not
-   * past the rows already emitted for it.
-   */
-  consumedLines?: Map<number, number>
+/**
+ * The render cursor a cached turn depends on entering it: whether any block was emitted
+ * before it (the composer's leading-spacer rule), whether a turn was open and whether the
+ * last emitted block was an assistant reply (continuation tracking).
+ */
+interface UnitCursor {
+  hasPrev: boolean
+  inTurn: boolean
+  inReply: boolean
 }
 
-/** One finalized run of transcript items: everything up to and including a `turn-end`. */
-interface LogPrefixBlock {
+/**
+ * One finalized turn (the items up to and including one `turn-end`) and the rows it drew.
+ *
+ * A turn's rows depend only on its own item slice, its own fold reads, its entering cursor,
+ * whether it read profile state, its open tool calls and the structural render inputs (which
+ * invalidate the whole unit list when they change). Everything about the transcript *before*
+ * or *after* the turn is a line offset the composer adds, which is what lets a fold toggle
+ * re-render one turn while every untouched turn keeps its very `RenderedLine` objects.
+ */
+interface CachedUnit {
+  /** The turn's items, by identity (compared element-wise on reuse). */
   items: Item[]
+  /** Rows the turn contributed, including its own leading spacer when one was emitted. */
   lines: RenderedLine[]
-  consumed: Set<number>
-  /**
-   * Item id → line offset of the tool group that consumed it inside this prefix. A group
-   * draws its results out of transcript order, so a result after the prefix boundary was
-   * consumed by rows the prefix already holds: reusing the prefix has to remember where
-   * that group started, or a live-tail split naming the result would point past the prefix
-   * (audit M1). Copied verbatim with the prefix's rows.
-   */
-  consumedLines: Map<number, number>
-  printed: boolean
-  /** Line offset of each prefix item, so a live-tail split inside the prefix is answerable. */
+  /** Item offset within the turn → line offset relative to the turn's first row. */
   itemLines: number[]
   /**
-   * Tool calls in the prefix that had no result when it was rendered. Their rows show
-   * the call running; once any of them gets a result (a result can land after its
-   * turn closed, e.g. when a cancelled turn's tools settle late) the prefix is stale.
+   * Consumed tool-result item id → line offset relative to the turn's first row. A group
+   * draws its results out of transcript order, so a result after the turn closed was
+   * consumed by rows this unit already holds (audit M1); reuse shifts these by the unit's
+   * own base line.
    */
-  openCalls: string[]
-  /** Where the prefix's user turns start, so a reused prefix still answers `turnOffsets`. */
+  consumedLines: Map<number, number>
+  /** Tool results outside the turn slice that its groups consumed, identity-checked on reuse. */
+  consumedItems: Array<{ index: number; item: Item }>
+  /** User-turn offsets relative to the turn's first row. */
   turnOffsets: TurnOffset[]
-  /**
-   * The kind of the last block the prefix emitted — the composer resumes its inter-block
-   * spacing from it (`composeBlocks`). Absent when the prefix produced no rows.
-   */
-  lastBlockKind?: TurnBlockKind
-  /** Whether a turn was still open at the prefix boundary (always false after a `turn-end`). */
-  inTurn: boolean
-  /** Whether the last emitted block was an assistant reply (continuation tracking). */
-  inReply: boolean
+  enter: UnitCursor
+  exit: UnitCursor
+  /** Tool calls in this turn with no result when it was rendered. */
+  openCalls: string[]
+  /** The fold-map lookups this turn's render performed and the values it saw. */
+  foldReads: FoldRead[]
+  /** Whether the render read `ctx.profileState` (its rows then depend on it). */
+  usedProfileState: boolean
 }
 
 /**
@@ -531,8 +524,12 @@ export interface LogRenderCache {
   liveItem: number | undefined
   /** Where each user turn starts in `lines` (the timeline rail's ticks). */
   turnOffsets: TurnOffset[] | undefined
-  /** The finalized prefix: items up to the last `turn-end` and the rows they produced. */
-  prefix: LogPrefixBlock | undefined
+  /**
+   * The per-turn cache: one entry per finalized turn (items up to and including a
+   * `turn-end`) and the rows it produced, so a fold toggle re-renders only the turn(s) it
+   * touched and every untouched turn keeps its `RenderedLine` objects (v0.5.6 Phase 1).
+   */
+  units: CachedUnit[] | undefined
   /**
    * The clock (`LogContext.now`) the cached rows were rendered with.
    *
@@ -575,7 +572,7 @@ export function createLogRenderCache(): LogRenderCache {
     liveLine: undefined,
     liveItem: undefined,
     turnOffsets: undefined,
-    prefix: undefined,
+    units: undefined,
     now: undefined,
     rail: undefined,
     includeStreaming: false,
@@ -585,10 +582,11 @@ export function createLogRenderCache(): LogRenderCache {
 }
 
 /**
- * Whether the cache was built for this width, folding, thinking mode and palette — the
- * structural key every rendered row depends on. `workerProgress` is checked on its own
- * (see {@link buildLogLinesSplit}): a progress event only affects a running lane, which
- * lives in the open turn, so the finalized prefix stays reusable.
+ * Whether the cache was built for this width, thinking mode, palette, profile, rail and
+ * streaming mode — the structural inputs every rendered row depends on (fold maps are NOT
+ * part of it: each cached turn validates the fold reads it actually made).
+ * `workerProgress` and `profileState` are checked on their own (see
+ * {@link buildLogLinesSplit}).
  */
 function renderKeyMatches(
   cache: LogRenderCache,
@@ -596,7 +594,6 @@ function renderKeyMatches(
   expanded: boolean,
   state: SessionState,
   palette: Palette,
-  folds: FoldOverrides,
   profile: ProfileExtension,
   rail: TurnRail,
   includeStreaming: boolean,
@@ -608,38 +605,78 @@ function renderKeyMatches(
     && cache.profile === profile
     && cache.rail === rail
     && cache.includeStreaming === includeStreaming
-    && cache.reasoning === folds.reasoning
-    && cache.tools === folds.tools
-    && cache.turns === folds.turns
     // File hyperlinks resolve against the session's cwd: a `/cwd` change re-renders them.
     && cache.cwd === state.cwd
 }
 
-/** Index of the last completed turn, or -1 when the transcript has no receipt yet. */
-function lastTurnEndIndex(items: Item[]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    if (items[index]?.kind === 'turn-end') return index
-  }
-  return -1
+/** The fold value a recorded read resolves to in `folds` right now. */
+function foldValue(folds: FoldOverrides, read: FoldRead): boolean | undefined {
+  if (read.map === 'reasoning') return folds.reasoning?.get(read.key as number)
+  if (read.map === 'tools') return folds.tools?.get(read.key as string)
+  return folds.turns?.get(read.key as number)
 }
 
 /**
- * Whether a cached finalized prefix still renders exactly as it did.
+ * Fold overrides whose maps record every lookup made through them.
  *
- * A tool call's rows depend on its result and, while it has none, on live
- * `workerProgress`. So the prefix is reusable when none of the calls that were open
- * when it was rendered has a result now, and — if any is still open — when the
- * progress object is the same one it was rendered with. A prefix whose calls were
- * all answered is independent of progress, so a progress event re-renders only the
- * open turn.
+ * A cached turn stores the reads its render performed (see {@link CachedUnit.foldReads});
+ * reuse compares each recorded read's value against the current fold maps. Renderers only
+ * ever call `.get` on these maps, so the wrapper is a drop-in `ReadonlyMap`.
  */
-function prefixStillValid(
-  prefix: LogPrefixBlock,
+function recordingFolds(folds: FoldOverrides, reads: FoldRead[]): FoldOverrides {
+  const wrap = <K extends number | string>(map: ReadonlyMap<K, boolean> | undefined, name: FoldRead['map']): ReadonlyMap<K, boolean> => ({
+    get: (key: K): boolean | undefined => {
+      const value = map?.get(key)
+      reads.push({ map: name, key, value })
+      return value
+    },
+  } as unknown as ReadonlyMap<K, boolean>)
+  return {
+    reasoning: wrap<number>(folds.reasoning, 'reasoning'),
+    tools: wrap<string>(folds.tools, 'tools'),
+    turns: wrap<number>(folds.turns, 'turns'),
+  }
+}
+
+/**
+ * Whether one cached turn still renders exactly as it did.
+ *
+ * The turn's item slice must be the same objects, its entering cursor (leading spacer,
+ * open turn, continuation) the same, every fold read it made must resolve to the value it
+ * saw, the profile state it read (if any) must be unchanged, and no tool call that was open
+ * when it rendered may have a result now (a result landing changes the group's rows; an
+ * open call that is still open depends on `workerProgress`).
+ */
+function unitReusable(
+  unit: CachedUnit,
+  start: number,
+  items: Item[],
   results: Map<string, Extract<Item, { kind: 'tool-result' }>>,
+  folds: FoldOverrides,
+  enter: UnitCursor,
   progressSame: boolean,
+  profileStateSame: boolean,
+  animatingClock: boolean,
 ): boolean {
-  if (prefix.openCalls.some(callId => results.has(callId))) return false
-  return prefix.openCalls.length === 0 || progressSame
+  if (unit.items.length === 0 || start + unit.items.length > items.length) return false
+  for (let index = 0; index < unit.items.length; index += 1) {
+    if (unit.items[index] !== items[start + index]) return false
+  }
+  if (unit.enter.hasPrev !== enter.hasPrev || unit.enter.inTurn !== enter.inTurn || unit.enter.inReply !== enter.inReply) {
+    return false
+  }
+  for (const read of unit.foldReads) {
+    if (!Object.is(foldValue(folds, read), read.value)) return false
+  }
+  if (unit.openCalls.some(callId => results.has(callId))) return false
+  // A still-open call reads live progress — and an animating lane reads the clock — so a
+  // turn holding one is only reusable while neither moved.
+  if (unit.openCalls.length > 0 && (!progressSame || animatingClock)) return false
+  if (unit.usedProfileState && !profileStateSame) return false
+  for (const consumed of unit.consumedItems) {
+    if (items[consumed.index] !== consumed.item) return false
+  }
+  return true
 }
 
 /**
@@ -920,6 +957,7 @@ function projectBlocks(
   liveItem: number,
   includeStreaming: boolean,
   initial: RenderState,
+  end: number = items.length,
 ): BlockProjection {
   const st: RenderState = { ...initial }
   const profile = ctx.profile
@@ -932,7 +970,7 @@ function projectBlocks(
     skipped = []
   }
   let i = start
-  while (i < items.length) {
+  while (i < end) {
     const item = items[i]
     if (item === undefined) { i += 1; continue }
     if (consumedIndices.has(i)) { i += 1; continue }
@@ -1008,7 +1046,7 @@ function projectBlocks(
           consumed.push(index)
         }
         let j = i
-        while (j < items.length) {
+        while (j < end) {
           const next = items[j]
           if (next === undefined) break
           if (toolGroupClass(next, profile) !== cls) break
@@ -1108,15 +1146,24 @@ function renderThoughtBlock(block: Extract<TurnBlock, { kind: 'reasoning' }>, ct
   const rail = railOf(ctx)
   const rawLines = block.text.split('\n').filter(line => line.trim().length > 0)
   if (rawLines.length === 0) return []
+  // Whether the settled block is open is known BEFORE any body wrapping: a collapsed block
+  // renders its header alone, so wrapping the body only to discard it (which the collapsed
+  // path used to do on every rebuild) is pure wasted work (v0.5.6 Phase 1, deliverable 2).
+  // The live streaming block still wraps because its preview tail is drawn from the rows.
+  const id = block.id ?? -1
+  const open = folds.reasoning?.get(id) ?? ctx.thinking === 'full'
+  const wrapBody = block.live || open
   const bodyWidth = Math.max(4, w - rail.bodyIndentWidth)
   const wrapped: RenderedLine[] = []
-  for (const line of rawLines) {
-    for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
-      wrapped.push({
-        spans: clampRow(mergeSpans([...rail.bodyIndent({ dim: true }), ...row.spans]), w),
-        decor: Math.min(rail.bodyIndentWidth, w),
-        ...(row.softWrap === true ? { softWrap: true } : {}),
-      })
+  if (wrapBody) {
+    for (const line of rawLines) {
+      for (const row of wrapParagraphs([{ text: line, dim: true, italic: true }], bodyWidth)) {
+        wrapped.push({
+          spans: clampRow(mergeSpans([...rail.bodyIndent({ dim: true }), ...row.spans]), w),
+          decor: Math.min(rail.bodyIndentWidth, w),
+          ...(row.softWrap === true ? { softWrap: true } : {}),
+        })
+      }
     }
   }
   if (block.live) {
@@ -1127,8 +1174,6 @@ function renderThoughtBlock(block: Extract<TurnBlock, { kind: 'reasoning' }>, ct
     const shown = ctx.thinking === 'full' ? wrapped : wrapped.slice(-STREAMING_THINKING_LINES)
     return [header, ...shown]
   }
-  const id = block.id ?? -1
-  const open = folds.reasoning?.get(id) ?? ctx.thinking === 'full'
   const target: ClickTarget = { kind: 'reasoning', id, expanded: open }
   const count = rawLines.length
   const body: Span[] = [
@@ -1295,7 +1340,7 @@ function renderTurnBlock(block: TurnBlock, ctx: LogContext, folds: FoldOverrides
  * `  Model x`); every other block pair is separated by one spacer row owned by the block
  * that follows it.
  */
-function needsSpacerBetween(prevKind: TurnBlockKind, next: TurnBlock): boolean {
+function needsSpacerBefore(next: TurnBlock): boolean {
   if (next.kind === 'info') return false
   return true
 }
@@ -1364,7 +1409,14 @@ export function buildLogLinesSplit(
   const liveItem = mutableTailStart(state, activeProfile)
   const liveReasoning = resolveLiveReasoning(state)
   const liveText = resolveLiveText(state)
-  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, folds, activeProfile, rail, includeStreaming)
+  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, activeProfile, rail, includeStreaming)
+  // Fold maps are validated per turn (each cached turn compares the fold reads it made), so
+  // they are not part of the structural key. The whole-render identity fast path still asks
+  // for the very same maps, so a tick with nothing changed costs one check.
+  const foldsSame = cache !== undefined
+    && cache.reasoning === folds.reasoning
+    && cache.tools === folds.tools
+    && cache.turns === folds.turns
   // Live worker progress is compared apart from the structural key: it only ever changes
   // a running lane, which lives in the open turn. The profile's own per-session state
   // (a live subagent lane's steps) rides with it for the same reason.
@@ -1389,7 +1441,7 @@ export function buildLogLinesSplit(
   // pending `user` echo leaves the live tail the moment its prompt is dispatched (the item
   // stays, only `pendingEchoIds` shrinks — Round-4 T17), and a cached render would keep it
   // in the tail, painting the sent prompt twice.
-  if (keyHit && progressSame && profileStateSame && streamingSame && !animatingClock && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
+  if (keyHit && foldsSame && progressSame && profileStateSame && streamingSame && !animatingClock && cache.items === items && cache.liveItem === liveItem && cache.lines !== undefined) {
     return {
       lines: cache.lines,
       liveStart: cache.liveLine ?? cache.lines.length,
@@ -1408,149 +1460,190 @@ export function buildLogLinesSplit(
 
   const out: RenderedLine[] = []
   const turnOffsets: TurnOffset[] = []
-
-  // Everything up to the last completed turn is final, so a render that already did
-  // that work can start from there instead of re-wrapping the whole transcript.
-  let start = 0
-  let prefix: LogPrefixBlock | undefined
   const itemLines: number[] | undefined = cache === undefined ? undefined : []
-  // A worker progress event leaves a finalized prefix untouched (every call in it has
-  // its result, and only a result-less call reads progress), so the open turn is the
-  // only thing re-rendered. A prefix holding a still-running call re-renders whole, as
-  // does one where such a call has since been answered.
-  // On an animating clock tick a prefix that holds a still-running lane (an open call
-  // closed off by a turn receipt) rendered its rows at the previous clock reading, so it
-  // re-renders with the tail. A prefix with no open call is unaffected by the clock and
-  // stays reusable, which keeps every settled turn before the active lane O(1).
-  const prefixProgressSame = progressSame && profileStateSame && !(animatingClock && (cache.prefix?.openCalls.length ?? 0) > 0)
-  const candidate = keyHit && cache.prefix !== undefined && prefixStillValid(cache.prefix, results, prefixProgressSame)
-    ? cache.prefix
-    : undefined
-  if (candidate !== undefined && candidate.items.length > 0 && candidate.items.length <= items.length) {
-    let reusable = true
-    for (let index = 0; index < candidate.items.length; index += 1) {
-      if (candidate.items[index] !== items[index]) { reusable = false; break }
+  /**
+   * Item id → absolute line offset of the tool group that consumed it. A turn reused from
+   * the cache restores its own consumed results here, so an item drawn out of transcript
+   * order (a `tool-result` that landed after its turn closed, audit M1) still resolves to
+   * the group's first row.
+   */
+  const consumedLines = new Map<number, number>()
+  /** Where the still-mutable tail begins, once the walk records the `liveItem` index. */
+  let splitLine: number | undefined
+  /** Whether any block has been emitted yet — the composer's leading-spacer rule. */
+  let hasPrev = false
+  /** Cursor state a following cached turn is validated against. */
+  let cursorInTurn = false
+  let cursorInReply = false
+
+  /**
+   * Render one contiguous item range (`[rangeStart, rangeEnd)`) through the shared projector
+   * and composer. A finalized range (`finalUnit`: one full turn ending at a `turn-end`) is
+   * returned as a {@link CachedUnit} whose offsets are relative to its own first row; a
+   * transient one (the open tail) only appends rows and returns `undefined`.
+   *
+   * The composer state (`hasPrev`, the open-turn and reply cursors) threads through the
+   * outer scope, so the ranges compose exactly as one whole-transcript pass would: the
+   * leading spacer of a block is owned by the block itself (recorded before it is pushed),
+   * and a turn receipt always leaves the cursor closed.
+   */
+  const composeRange = (rangeStart: number, rangeEnd: number, streaming: boolean, finalUnit: boolean): CachedUnit | undefined => {
+    const base = out.length
+    const localItemLines: number[] = []
+    const localConsumed = new Map<number, number>()
+    const consumedItems: Array<{ index: number; item: Item }> = []
+    const localTurns: TurnOffset[] = []
+    const foldReads: FoldRead[] = []
+    let usedProfileState = false
+    // Probe `ctx.profileState` reads: a turn whose render consulted profile state (a worker
+    // record, a DST todo card) is only reusable while that state is untouched.
+    const probeCtx: LogContext = {
+      ...ctx,
+      get profileState() {
+        usedProfileState = true
+        return ctx.profileState
+      },
     }
-    if (reusable) {
-      for (const line of candidate.lines) out.push(line)
-      // The prefix rows are copied verbatim (same `RenderedLine` objects), so its turns keep
-      // the offsets they had and `sanitizeRowCached` keeps its WeakMap hits.
-      for (const turn of candidate.turnOffsets) turnOffsets.push(turn)
-      start = candidate.items.length
-      prefix = candidate
-      for (let index = 0; index < candidate.itemLines.length; index += 1) {
-        itemLines![index] = candidate.itemLines[index]!
+    const rangeFolds = finalUnit ? recordingFolds(folds, foldReads) : folds
+    const enter: UnitCursor = { hasPrev, inTurn: cursorInTurn, inReply: cursorInReply }
+    const openCalls: string[] = []
+    if (finalUnit) {
+      for (let index = rangeStart; index < rangeEnd; index += 1) {
+        const item = items[index]
+        if (item?.kind === 'tool-call' && !results.has(item.callId)) openCalls.push(item.callId)
       }
     }
-  }
-
-  const cut = lastTurnEndIndex(items)
-  const boundary: RenderBoundary | undefined = cache !== undefined && cut >= 0
-    ? { index: cut, lineCount: undefined, printed: false, consumed: new Set<number>(), consumedLines: new Map<number, number>(), lastBlockKind: undefined }
-    : undefined
-  const track: RenderTrack = {
-    splitItem: liveItem,
-    splitLine: undefined,
-    // A reused prefix's consumed tool results keep the group offsets its rows already hold,
-    // so a later boundary captured on top of it stays complete too (audit M1).
-    consumedLines: new Map<number, number>(prefix?.consumedLines ?? []),
-    ...(itemLines === undefined ? {} : { itemLines }),
-  }
-
-  const initial: RenderState = prefix !== undefined
-    ? { printed: prefix.printed, inTurn: prefix.inTurn, inReply: prefix.inReply, silentTurn: false }
-    : { printed: false, inTurn: false, inReply: false, silentTurn: false }
-  const projection = projectBlocks(items, start, results, resultIndexById, state, ctx, folds, liveItem, includeStreaming, initial)
-
-  // The composer: one loop owns ALL inter-block spacing for settled→settled, settled→live
-  // and live→live. Spacer Ownership Invariant: the spacer between two blocks belongs to the
-  // block that FOLLOWS it — offsets (and the `<Static>` split line) are recorded at
-  // `blockStart` BEFORE the spacer is pushed, so a transient block that vanishes on cancel
-  // or retry never leaves a dangling ` │` printed to `<Static>`.
-  let prevKind: TurnBlockKind | undefined = prefix?.lastBlockKind
-  let printed = prefix?.printed ?? false
-  const consumedAll = new Set<number>(prefix?.consumed ?? [])
-  /**
-   * Record an item's line offset. An item the reused prefix already consumed (a
-   * `tool-result` whose group was drawn from the prefix's own rows) keeps the offset that
-   * group started at, so the live-tail split names the same line whether or not the prefix
-   * was cached (audit M1).
-   */
-  const recordItem = (index: number, line: number): void => {
-    const item = items[index]
-    const consumedLine = item === undefined ? undefined : prefix?.consumedLines.get(item.id)
-    const resolved = consumedLine ?? line
-    if (itemLines !== undefined) itemLines[index] = resolved
-    if (track.splitLine === undefined && index === track.splitItem) track.splitLine = resolved
-  }
-  const markBoundary = (line: number): void => {
-    if (boundary === undefined) return
-    boundary.lineCount = line
-    boundary.printed = printed
-    boundary.consumed = new Set(consumedAll)
-    boundary.consumedLines = new Map(track.consumedLines ?? [])
-    boundary.lastBlockKind = prevKind
-  }
-  const recordSkipped = (skipped: number[]): void => {
-    for (const index of skipped) {
-      // A folded turn-end that closes the prefix carries no rows of its own; its boundary
-      // sits where the next block (and its leading spacer) would begin.
-      if (boundary !== undefined && index === boundary.index) markBoundary(out.length)
-      recordItem(index, out.length)
+    const projection = projectBlocks(
+      items, rangeStart, results, resultIndexById, state, probeCtx, rangeFolds, liveItem, streaming,
+      { printed: hasPrev, inTurn: cursorInTurn, inReply: cursorInReply, silentTurn: false },
+      rangeEnd,
+    )
+    /** Record an item's offset: a consumed result keeps its group's line (audit M1). */
+    const record = (index: number, rel: number): void => {
+      const item = items[index]
+      const consumed = item === undefined ? undefined : consumedLines.get(item.id)
+      const resolved = consumed === undefined ? rel : consumed - base
+      if (itemLines !== undefined) itemLines[index] = base + resolved
+      if (splitLine === undefined && index === liveItem) splitLine = base + resolved
+      if (!finalUnit) return
+      if (index >= rangeStart && index < rangeEnd) localItemLines[index - rangeStart] = resolved
+      else if (item !== undefined) consumedItems.push({ index, item })
     }
-  }
-  for (const placement of projection.placements) {
-    const { block } = placement
-    recordSkipped(placement.skipped)
-    const rows = renderTurnBlock(block, ctx, folds)
-    if (rows.length === 0) {
-      // A block that draws nothing emits no spacer and does not advance the composer: a
-      // profiled custom item that declines its item must not leave a blank row behind.
-      recordItem(block.sourceIndex, out.length)
-      if (block.kind === 'tool-group' || block.kind === 'lane-group') {
-        for (const index of block.consumedIndices) {
-          recordItem(index, out.length)
-          const item = items[index]
-          if (item !== undefined) {
-            track.consumedLines?.set(item.id, out.length)
-            consumedAll.add(item.id)
+    for (const placement of projection.placements) {
+      const { block } = placement
+      for (const index of placement.skipped) record(index, out.length - base)
+      const rows = renderTurnBlock(block, probeCtx, rangeFolds)
+      if (rows.length === 0) {
+        // A block that draws nothing emits no spacer and does not advance the composer: a
+        // profiled custom item that declines its item must not leave a blank row behind.
+        record(block.sourceIndex, out.length - base)
+        if (block.kind === 'tool-group' || block.kind === 'lane-group') {
+          for (const index of block.consumedIndices) {
+            const item = items[index]
+            if (item !== undefined && !consumedLines.has(item.id)) consumedLines.set(item.id, out.length)
+            record(index, out.length - base)
+            if (finalUnit && item !== undefined) localConsumed.set(item.id, out.length - base)
           }
         }
+        continue
       }
-      continue
-    }
-    const blockStart = out.length
-    recordItem(block.sourceIndex, blockStart)
-    if (block.kind === 'tool-group' || block.kind === 'lane-group') {
-      for (const index of block.consumedIndices) {
-        recordItem(index, blockStart)
-        const item = items[index]
-        if (item !== undefined) {
-          track.consumedLines?.set(item.id, blockStart)
-          consumedAll.add(item.id)
+      const blockStartRel = out.length - base
+      record(block.sourceIndex, blockStartRel)
+      if (block.kind === 'tool-group' || block.kind === 'lane-group') {
+        for (const index of block.consumedIndices) {
+          const item = items[index]
+          if (item !== undefined && !consumedLines.has(item.id)) consumedLines.set(item.id, out.length)
+          record(index, blockStartRel)
+          if (finalUnit && item !== undefined) localConsumed.set(item.id, blockStartRel)
         }
       }
+      if (hasPrev && needsSpacerBefore(block)) {
+        out.push(rail.spacer(placement.spacerInTurn))
+      }
+      if (block.kind === 'user') {
+        // Recorded after the spacer, so the offset is the row the rail tick and an
+        // `Alt+↑/↓` jump land on (` › ` prompt row).
+        const preview = turnPreview(block.item.text)
+        const line = out.length
+        turnOffsets.push({ id: block.item.id, line, preview })
+        if (finalUnit) localTurns.push({ id: block.item.id, line: line - base, preview })
+      }
+      out.push(...rows)
+      hasPrev = true
     }
-    if (prevKind !== undefined && needsSpacerBetween(prevKind, block)) {
-      out.push(rail.spacer(placement.spacerInTurn))
+    for (const index of projection.trailingSkipped) record(index, out.length - base)
+    // A finalized range ends at a `turn-end`, which closes the turn and clears any pending
+    // reply: the next range enters with both cursors closed.
+    cursorInTurn = false
+    cursorInReply = false
+    if (!finalUnit) return undefined
+    return {
+      items: items.slice(rangeStart, rangeEnd),
+      lines: out.slice(base),
+      itemLines: localItemLines,
+      consumedLines: localConsumed,
+      consumedItems,
+      turnOffsets: localTurns,
+      enter,
+      exit: { hasPrev, inTurn: false, inReply: false },
+      openCalls,
+      foldReads,
+      usedProfileState,
     }
-    if (block.kind === 'user') {
-      // Recorded after the spacer, so the offset is the row the rail tick and an
-      // `Alt+↑/↓` jump land on (` › ` prompt row).
-      turnOffsets.push({ id: block.item.id, line: out.length, preview: turnPreview(block.item.text) })
-    }
-    out.push(...rows)
-    printed = true
-    prevKind = block.kind
-    if (boundary !== undefined && block.sourceIndex === boundary.index) markBoundary(out.length)
   }
-  recordSkipped(projection.trailingSkipped)
 
-  // Where the live tail starts: the offset recorded for the live item in this render, or
-  // one cached inside the reused prefix, else the end of the transcript (all final).
-  const liveStart = track.splitLine
-    ?? (prefix !== undefined && liveItem < start ? prefix.itemLines[liveItem] : undefined)
-    ?? out.length
+  // One cache unit per finalized turn: every item up to and including a `turn-end`.
+  const turnEnds: number[] = []
+  for (let index = 0; index < items.length; index += 1) {
+    if (items[index]?.kind === 'turn-end') turnEnds.push(index)
+  }
+  // A structural change (width, palette, profile, rail, streaming mode, cwd, thinking,
+  // expanded) invalidates every cached turn; a fold change only invalidates the turns whose
+  // recorded fold reads changed.
+  const prevUnits: CachedUnit[] = cache !== undefined && keyHit ? (cache.units ?? []) : []
+  const nextUnits: CachedUnit[] = []
+  let cursor = 0
+  for (let unitIndex = 0; unitIndex < turnEnds.length; unitIndex += 1) {
+    const rangeStart = unitIndex === 0 ? 0 : (turnEnds[unitIndex - 1] ?? -1) + 1
+    const rangeEnd = (turnEnds[unitIndex] ?? -1) + 1
+    // A turn is cacheable unless it holds reasoning/assistant rows inside the mutable tail
+    // (`liveItem`): those render differently while live (streaming header / markdown). A turn
+    // whose only live part is an unresolved tool call is cached and validated by `openCalls`.
+    let finalUnit = true
+    for (let index = Math.max(rangeStart, liveItem); index < rangeEnd; index += 1) {
+      const kind = items[index]?.kind
+      if (kind === 'reasoning' || kind === 'assistant') { finalUnit = false; break }
+    }
+    const enter: UnitCursor = { hasPrev, inTurn: cursorInTurn, inReply: cursorInReply }
+    const cached = prevUnits[unitIndex]
+    if (finalUnit && cached !== undefined && unitReusable(cached, rangeStart, items, results, folds, enter, progressSame, profileStateSame, animatingClock)) {
+      const base = out.length
+      for (const line of cached.lines) out.push(line)
+      for (let index = 0; index < cached.items.length; index += 1) {
+        if (itemLines !== undefined) itemLines[rangeStart + index] = base + (cached.itemLines[index] ?? 0)
+      }
+      for (const [id, rel] of cached.consumedLines) consumedLines.set(id, base + rel)
+      for (const turn of cached.turnOffsets) {
+        turnOffsets.push({ id: turn.id, line: base + turn.line, preview: turn.preview })
+      }
+      hasPrev = cached.exit.hasPrev
+      cursorInTurn = cached.exit.inTurn
+      cursorInReply = cached.exit.inReply
+      nextUnits.push(cached)
+      cursor = rangeEnd
+      continue
+    }
+    const unit = composeRange(rangeStart, rangeEnd, false, finalUnit)
+    if (unit !== undefined) nextUnits.push(unit)
+    cursor = rangeEnd
+  }
+  // The open tail (an unfinished turn) plus, when streaming is included, the transient
+  // live/draft blocks: never cached, composed with the same renderers and spacer rule.
+  if (cursor < items.length || includeStreaming) composeRange(cursor, items.length, includeStreaming, false)
+
+  // Where the live tail starts: the offset recorded for `liveItem` during this render, else
+  // the end of the transcript (every row is final).
+  const liveStart = splitLine ?? out.length
 
   if (cache !== undefined) {
     cache.width = w
@@ -1574,26 +1667,7 @@ export function buildLogLinesSplit(
     cache.liveItem = liveItem
     cache.turnOffsets = turnOffsets
     cache.now = now
-    if (boundary !== undefined && boundary.lineCount !== undefined) {
-      const prefixLines = boundary.lineCount
-      cache.prefix = {
-        items: items.slice(0, cut + 1),
-        lines: out.slice(0, prefixLines),
-        consumed: boundary.consumed,
-        consumedLines: boundary.consumedLines,
-        printed: boundary.printed,
-        itemLines: (itemLines ?? []).slice(0, cut + 1),
-        turnOffsets: turnOffsets.filter(turn => turn.line < prefixLines),
-        lastBlockKind: boundary.lastBlockKind,
-        inTurn: false,
-        inReply: false,
-        openCalls: items.slice(0, cut + 1)
-          .filter((item): item is Extract<Item, { kind: 'tool-call' }> => item.kind === 'tool-call' && !results.has(item.callId))
-          .map(item => item.callId),
-      }
-    } else if (cut < 0) {
-      cache.prefix = undefined
-    }
+    cache.units = nextUnits.length > 0 ? nextUnits : undefined
   }
   return { lines: out, liveStart, turnOffsets }
 }

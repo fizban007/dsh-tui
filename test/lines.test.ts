@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, diffViewLines, duration, fitText,
   inlineSpans, markdownLines, mutableTailStart, pastTense, plainTranscript, reasoningTitle, sanitizeRow,
@@ -2155,5 +2155,41 @@ describe('unified transcript blocks and composer (blueprint §3)', () => {
     const card = textOf(buildLogLinesSplit(withBtw, 80, false, p, {}, undefined, undefined, 0, { rail: SPINELESS_RAIL }).lines)
     expect(card[0]?.startsWith('  ╭─ ')).toBe(true)
     expect(card.join('\n')).toContain('│')
+  })
+})
+
+describe('collapsed Thought blocks skip body wrapping (v0.5.6 Phase 1, deliverable 2)', () => {
+  it('renders the header alone without wrapping, yet counts every non-empty line', async () => {
+    const textModule = await import('../src/ui/text.js')
+    const items: Item[] = [{
+      id: 1, kind: 'reasoning', title: 'notes', body: 'notes',
+      text: [
+        'first thought line that is long enough to wrap at forty columns',
+        '   ',
+        'second thought',
+        'third thought',
+      ].join('\n'),
+    }]
+    const wrap = vi.spyOn(textModule, 'wrapParagraphs')
+    try {
+      wrap.mockClear()
+      const folded = textOf(buildLogLines(stateWith(items, { thinking: 'titles' }), 60, false, p))
+      // The blank line does not count; the count is of the non-empty thought lines.
+      expect(folded).toEqual([' ├─ ▸ Thought (3 lines) · Ctrl-T to expand'])
+      // Collapsed: the body is never wrapped (it would all be discarded).
+      expect(wrap).not.toHaveBeenCalled()
+
+      // Expanded: the same block wraps its body under the indented rail, wrapped to the width.
+      wrap.mockClear()
+      const opened = textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 60, false, p))
+      expect(wrap).toHaveBeenCalled()
+      expect(opened[0]).toBe(' ├─ ▾ Thought (3 lines) · Ctrl-T to collapse')
+      // The 62-cell first thought wraps to two rows at 60 columns; the other two ride under it.
+      expect(opened.length).toBeGreaterThan(3)
+      for (const row of opened) expect(cellWidth(row)).toBeLessThanOrEqual(60)
+      expect(opened.slice(1).every(row => row.startsWith('      '))).toBe(true)
+    } finally {
+      wrap.mockRestore()
+    }
   })
 })

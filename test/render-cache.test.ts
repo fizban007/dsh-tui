@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { buildLogLines, buildLogLinesSplit, createLogRenderCache, mutableTailStart, type RenderedLine } from '../src/ui/lines.js'
+import { buildLogLines, buildLogLinesSplit, createLogRenderCache, mutableTailStart, type FoldOverrides, type LogRenderCache, type RenderedLine } from '../src/ui/lines.js'
+
+/** Total items held in the per-turn cache units (the settled prefix). */
+function cachedItems(cache: LogRenderCache): number {
+  return (cache.units ?? []).reduce((count, unit) => count + unit.items.length, 0)
+}
+
+/** Every row the per-turn cache holds, in transcript order. */
+function cachedRows(cache: LogRenderCache): RenderedLine[] {
+  return (cache.units ?? []).flatMap(unit => unit.lines)
+}
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { PALETTES } from '../src/ui/theme.js'
@@ -90,18 +100,18 @@ describe('log render cache', () => {
     const cache = createLogRenderCache()
     const { items, nextId } = transcript(2)
     buildLogLines(stateWith(items), 100, false, p, {}, cache)
-    expect(cache.prefix?.items.length).toBe(items.length)
+    expect(cachedItems(cache)).toBe(items.length)
 
     // A turn that has not produced its receipt yet is not part of the prefix, so the
     // prefix does not grow while the turn streams.
     const open = [...items, { id: nextId, kind: 'user', text: 'next' } as Item, { id: nextId + 1, kind: 'tool-call', callId: 'x', name: 'bash', args: '{"command":"ls"}', startedAt: 0 } as Item]
     buildLogLines(stateWith(open), 100, false, p, {}, cache)
-    expect(cache.prefix?.items.length).toBe(items.length)
+    expect(cachedItems(cache)).toBe(items.length)
 
     // Its receipt extends the prefix to the whole transcript.
     const closed = [...open, { id: nextId + 2, kind: 'turn-end', outcome: 'completed', durationMs: 10 } as Item]
     buildLogLines(stateWith(closed), 100, false, p, {}, cache)
-    expect(cache.prefix?.items.length).toBe(closed.length)
+    expect(cachedItems(cache)).toBe(closed.length)
   })
 
   it('re-renders a prefix item that changed, and ignores a different transcript', () => {
@@ -232,7 +242,7 @@ describe('log render cache', () => {
     const before = buildLogLines(stateWith(withOpen, { workerProgress: progress(1, 'ls') }), 100, false, p, {}, cache)
     expect(textOf(before).join('\n')).toContain(' │    ⠋ Run ls')
     // The three closed turns are the finalized prefix; the open turn (and its lane) is live.
-    const prefixLines = cache.prefix?.lines.length ?? 0
+    const prefixLines = cachedRows(cache).length
     expect(prefixLines).toBeGreaterThan(0)
     expect(prefixLines).toBeLessThan(before.length)
 
@@ -326,7 +336,7 @@ describe('log render cache', () => {
     }
     const state = stateWith(withOpen, { workerProgress: progress })
     const before = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, 1000)
-    const prefixLines = cache.prefix?.lines.length ?? 0
+    const prefixLines = cachedRows(cache).length
     expect(prefixLines).toBeGreaterThan(0)
     expect(prefixLines).toBeLessThan(before.lines.length)
 
@@ -404,7 +414,7 @@ describe('log render cache', () => {
     const cache = createLogRenderCache()
     // First render builds and caches the prefix up to the receipt.
     buildLogLinesSplit(stateWith(lateItems), 80, false, p, {}, cache, flareProfile, 100, { includeStreaming: true })
-    expect(cache.prefix).toBeDefined()
+    expect(cache.units?.length ?? 0).toBeGreaterThan(0)
 
     const withDraft = stateWith(lateItems, { draft: { attemptId: 'd1', reasoning: '', text: 'after', startedAt: 200 } })
     expect(mutableTailStart(withDraft)).toBe(3)
@@ -418,10 +428,10 @@ describe('log render cache', () => {
     expect(cached.liveStart).toBe(uncached.liveStart)
     expect(textOf(cached.lines)).toEqual(textOf(uncached.lines))
     // The prefix rows are still the very same objects on the second render.
-    const prefixLines = cache.prefix?.lines.length ?? 0
-    expect(prefixLines).toBeGreaterThan(0)
-    for (let index = 0; index < prefixLines; index += 1) {
-      expect(cached.lines[index]).toBe(cache.prefix?.lines[index])
+    const prefixRows = cachedRows(cache)
+    expect(prefixRows.length).toBeGreaterThan(0)
+    for (let index = 0; index < prefixRows.length; index += 1) {
+      expect(cached.lines[index]).toBe(prefixRows[index])
     }
   })
 })
@@ -514,7 +524,7 @@ describe('live-tail split (audit B8)', () => {
     ]
     const opts = { includeStreaming: true }
     const first = buildLogLinesSplit(stateWith(withOpen, { live: { reasoning: 'hmm', text: 'partial', tools: {} } }), 100, false, p, {}, cache, undefined, 1000, opts)
-    const prefixLines = cache.prefix?.lines.length ?? 0
+    const prefixLines = cachedRows(cache).length
     expect(prefixLines).toBeGreaterThan(0)
     expect(prefixLines).toBeLessThan(first.lines.length)
 
@@ -542,5 +552,132 @@ describe('live-tail split (audit B8)', () => {
     const settled = buildLogLinesSplit(stateWith(withOpen), 100, false, p, {}, cache, undefined, 1300, opts)
     const idleTick = buildLogLinesSplit(stateWith(withOpen), 100, false, p, {}, cache, undefined, 1360, opts)
     expect(idleTick.lines).toBe(settled.lines)
+  })
+})
+
+describe('per-turn render cache (v0.5.6 Phase 1)', () => {
+  /**
+   * A transcript of `turns` turns with turn `workerTurn` carrying a finished Flare worker
+   * lane (scout call + recorded result) instead of the plain bash call.
+   */
+  function mixedTranscript(turns: number, workerTurn: number, id = 2): { items: Item[]; nextId: number } {
+    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
+    let next = id
+    for (let turn = 0; turn < turns; turn += 1) {
+      const built = turnItems(turn, next)
+      if (turn === workerTurn) {
+        built.splice(2, 2,
+          { id: next + 2, kind: 'tool-call', callId: `w${turn}`, name: 'scout', args: JSON.stringify({ question: 'where is it?' }), startedAt: 0 },
+          { id: next + 3, kind: 'tool-result', callId: `w${turn}`, name: 'scout', status: 'ok', output: 'success: true\nSummary: done\n' },
+        )
+      }
+      items.push(...built)
+      next += 6
+    }
+    return { items, nextId: next }
+  }
+
+  /** The first line of each cached unit in a flat row list. */
+  function unitOffsets(cache: LogRenderCache): number[] {
+    const offsets: number[] = []
+    let line = 0
+    for (const unit of cache.units ?? []) {
+      offsets.push(line)
+      line += unit.lines.length
+    }
+    return offsets
+  }
+
+  it('re-renders only the toggled turn at the top, middle or bottom and reuses every untouched turn by identity', () => {
+    const { items } = mixedTranscript(5, 2)
+    const user = (turn: number): number => 2 + turn * 6
+    const cases: Array<{ name: string; unit: number; folds: FoldOverrides }> = [
+      { name: 'reasoning fold at the top', unit: 0, folds: { reasoning: new Map([[user(0) + 1, true]]) } },
+      { name: 'reasoning fold in the middle', unit: 2, folds: { reasoning: new Map([[user(2) + 1, true]]) } },
+      { name: 'reasoning fold at the bottom', unit: 4, folds: { reasoning: new Map([[user(4) + 1, true]]) } },
+      { name: 'tool-group fold at the top', unit: 0, folds: { tools: new Map([['c0', true]]) } },
+      { name: 'tool-group fold at the bottom', unit: 4, folds: { tools: new Map([['c4', true]]) } },
+      { name: 'worker lane fold in the middle', unit: 2, folds: { tools: new Map([['w2', true]]) } },
+      { name: 'turn fold in the middle', unit: 2, folds: { turns: new Map([[user(2), false]]) } },
+      { name: 'turn fold at the bottom', unit: 4, folds: { turns: new Map([[user(4), false]]) } },
+    ]
+    for (const { name, unit, folds } of cases) {
+      const cache = createLogRenderCache()
+      const baseline = buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache)
+      const beforeUnits = cache.units ?? []
+      expect(beforeUnits.length, name).toBe(5)
+
+      const after = buildLogLinesSplit(stateWith(items), 100, false, p, folds, cache)
+      const afterUnits = cache.units ?? []
+      const uncached = buildLogLinesSplit(stateWith(items), 100, false, p, folds)
+
+      // Exact cached-vs-uncached parity on rows, the live-tail split and the turn offsets.
+      expect({ name, lines: textOf(after.lines) }).toEqual({ name, lines: textOf(uncached.lines) })
+      expect(after.liveStart, name).toBe(uncached.liveStart)
+      expect(after.turnOffsets, name).toEqual(uncached.turnOffsets)
+
+      // Only the toggled turn re-rendered; every other turn is the very same cached unit and
+      // its rows are the very same `RenderedLine` objects (so `sanitizeRowCached` keeps its
+      // WeakMap hits), shifted only by the line count of the turns before them.
+      expect(afterUnits.length, name).toBe(beforeUnits.length)
+      const beforeOffsets = unitOffsets({ units: beforeUnits } as LogRenderCache)
+      const afterOffsets = unitOffsets(cache)
+      for (let index = 0; index < beforeUnits.length; index += 1) {
+        if (index === unit) {
+          expect(afterUnits[index], `${name}: toggled turn re-rendered`).not.toBe(beforeUnits[index])
+          expect(textOf(afterUnits[index]!.lines), `${name}: toggled turn changed`).not.toEqual(textOf(beforeUnits[index]!.lines))
+          continue
+        }
+        expect(afterUnits[index], `${name}: untouched turn ${index}`).toBe(beforeUnits[index])
+        for (let row = 0; row < beforeUnits[index]!.lines.length; row += 1) {
+          expect(after.lines[afterOffsets[index]! + row], `${name}: row ${row} of turn ${index}`)
+            .toBe(afterUnits[index]!.lines[row])
+          expect(after.lines[afterOffsets[index]! + row], `${name}: row object of turn ${index}`)
+            .toBe(beforeUnits[index]!.lines[row])
+        }
+      }
+      // Untouched turns that came before the toggled one sit at the same absolute lines.
+      for (let index = 0; index < unit; index += 1) {
+        expect(afterOffsets[index], `${name}: offset of turn ${index}`).toBe(beforeOffsets[index])
+      }
+    }
+  })
+
+  it('keeps parity and untouched-turn identity with a late tool-result after turn-end and Flare worker lanes', () => {
+    const { items, nextId } = mixedTranscript(4, 1)
+    const late: Item[] = [
+      ...items,
+      { id: nextId, kind: 'user', text: 'run slow' },
+      { id: nextId + 1, kind: 'tool-call', callId: 'late', name: 'bash', args: JSON.stringify({ command: 'sleep 10' }), startedAt: 0 },
+      { id: nextId + 2, kind: 'turn-end', outcome: 'aborted' },
+      { id: nextId + 3, kind: 'tool-result', callId: 'late', name: 'bash', status: 'error', output: 'killed' },
+    ]
+    const draftState = stateWith(late, { draft: { attemptId: 't1', reasoning: '', text: 'after', startedAt: 200 } })
+    const opts = { includeStreaming: true }
+    const cache = createLogRenderCache()
+    // Cold render: every closed turn (the Flare worker lane included) is cached, and the
+    // streaming draft sits in the live tail behind the late result.
+    const before = buildLogLinesSplit(draftState, 100, false, p, {}, cache, undefined, 200, opts)
+    const beforeUnits = cache.units ?? []
+    expect(beforeUnits.length).toBe(5)
+
+    // Toggling the worker lane's fold re-renders only turn 1; the late-result turn (which
+    // consumed its open call's rows) and the other settled turns stay by identity, and the
+    // live-tail split still names the group's first row (audit M1).
+    const folds: FoldOverrides = { tools: new Map([['w1', true]]) }
+    const after = buildLogLinesSplit(draftState, 100, false, p, folds, cache, undefined, 200, opts)
+    const uncached = buildLogLinesSplit(draftState, 100, false, p, folds, undefined, undefined, 200, opts)
+    expect(textOf(after.lines)).toEqual(textOf(uncached.lines))
+    expect(after.liveStart).toBe(uncached.liveStart)
+    expect(after.turnOffsets).toEqual(uncached.turnOffsets)
+    expect(after.liveStart).toBeLessThan(after.lines.length)
+    const afterUnits = cache.units ?? []
+    expect(afterUnits.length).toBe(beforeUnits.length)
+    for (let index = 0; index < beforeUnits.length; index += 1) {
+      if (index === 1) expect(afterUnits[index]).not.toBe(beforeUnits[index])
+      else expect(afterUnits[index], `turn ${index}`).toBe(beforeUnits[index])
+    }
+    // The streaming draft still produced new rows at the very end of the transcript.
+    expect(after.lines.length).toBeGreaterThan(before.lines.length)
   })
 })

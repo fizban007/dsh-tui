@@ -239,7 +239,11 @@ export async function runTui(options: TuiOptions): Promise<number> {
     ...(detected === undefined ? {} : { initialDetectedTheme: detected }),
     // `/theme` and `/config` change the live palette; the exit transcript follows it.
     onThemeChange: (theme: ThemeName) => { activeTheme = theme },
-  }), { exitOnCtrlC: false })
+    // 60 fps (`maxFps: 60`): Ink's default 30 fps throttles a click to a fresh frame ~34 ms
+    // later, which a click-to-fold on a long transcript pays on every toggle (v0.5.6
+    // Phase 1, deliverable 5). The activity tick still runs at 50 ms — this only removes
+    // the extra frame-queue delay around input.
+  }), { exitOnCtrlC: false, maxFps: 60 })
   try {
     await app.waitUntilExit()
   } finally {

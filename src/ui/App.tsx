@@ -2991,6 +2991,22 @@ export function App({
     setSelection(undefined)
     const point = pointAt(event.x, event.y)
     if (point === undefined) { selectionGesture.current = undefined; return }
+    // A press that lands on a `ClickTarget` row is a click-to-toggle: the click commits on
+    // release, so the mousedown must not arm a word/line selection or advance the
+    // double-click chain. Rapid toggles used to poison `lastTextClick`, turn the next press
+    // into a line selection over every visible row, and stall Ink's frame for it
+    // (v0.5.6 Phase 1, deliverable 5). The char gesture is still recorded, so a drag that
+    // starts on the row selects text as soon as the pointer moves.
+    const pressedLine = visibleLines[point.row]
+    const pressedTarget = pressedLine?.click
+    const pressedInCols = pressedLine?.clickCols === undefined
+      || (event.x >= pressedLine.clickCols[0] && event.x < pressedLine.clickCols[1])
+    if (pressedTarget !== undefined && pressedInCols) {
+      selectionGesture.current = {
+        anchor: point, focus: point, granularity: 'char', moved: false, pressX: event.x, pressY: event.y,
+      }
+      return
+    }
     const text = selectionLine(point.row)
     const decor = selectionDecor(point.row)
     const word = wordRangeAt(text, point.col, decor)

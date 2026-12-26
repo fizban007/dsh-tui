@@ -7063,3 +7063,96 @@ describe('inline Static spacer ownership and streaming settle (unified transcrip
     expect(stdout.text()).not.toContain('MIDMARK')
   }, 20_000)
 })
+
+describe('rapid click-to-fold clicks (v0.5.6 Phase 1, deliverable 5)', () => {
+  function plainFrame(frame: string): string {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+  }
+
+  function mountFold(): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'reasoning', title: 'Checking the logs', body: 'more detail', text: 'Checking the logs\nmore detail' },
+    ]
+    const { controller } = fakeController(baseState(items, { status: 'idle', inFlight: false, thinking: 'titles' }))
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('toggles on rapid consecutive clicks on a fold target without arming word or line selection', async () => {
+    const { app, stdin, stdout } = mountFold()
+    await tick()
+    const firstFrame = plainFrame(stdout.frames().at(-1) ?? '').split('\n').map(row => row.trimEnd())
+    const headerRow = firstFrame.findIndex(row => row.includes('▸ Thought'))
+    expect(headerRow).toBeGreaterThanOrEqual(0)
+    const click = async (): Promise<void> => {
+      stdin.write(`\x1b[<0;6;${headerRow + 1}M`)
+      await tick()
+      stdin.write(`\x1b[<0;6;${headerRow + 1}m`)
+      await tick()
+    }
+    // Two clicks well inside the 500 ms double-click window: the mousedown on a fold target
+    // must not advance the word/line double-click chain, so the fold simply toggles twice
+    // and no selection is armed (the regression turned the second press into a word
+    // selection painted over the transcript).
+    await click()
+    expect(plainFrame(stdout.frames().at(-1) ?? '')).toContain('▾ Thought (2 lines) · Ctrl-T to collapse')
+    await click()
+    expect(plainFrame(stdout.frames().at(-1) ?? '')).toContain('▸ Thought (2 lines) · Ctrl-T to expand')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('drags character-exact from a fold target after a rapid click (no word selection armed)', async () => {
+    const { app, stdin, stdout } = mountFold()
+    await tick()
+    const rows = plainFrame(stdout.frames().at(-1) ?? '').split('\n').map(row => row.trimEnd())
+    const headerRow = rows.findIndex(row => row.includes('▸ Thought'))
+    expect(headerRow).toBeGreaterThanOrEqual(0)
+    // Every copied selection is written as an OSC 52 clipboard sequence on process.stdout.
+    const writes: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+      writes.push(String(chunk))
+      return true
+    }) as never)
+    try {
+      // A first click toggles the block open and arms the double-click chain on its header.
+      stdin.write(`\x1b[<0;6;${headerRow + 1}M`)
+      await tick()
+      stdin.write(`\x1b[<0;6;${headerRow + 1}m`)
+      await tick()
+      // A second press on the same fold cell within the double-click window, then a drag to
+      // column 12 of the next row and release. With the word selection that the mousedown
+      // used to arm (count 2), the copy took the whole next word; the fixed press stays
+      // character-granular and copies exactly the dragged cells.
+      stdin.write(`\x1b[<0;6;${headerRow + 1}M`)
+      await tick()
+      stdin.write(`\x1b[<32;12;${headerRow + 2}M`)
+      await tick()
+      stdin.write(`\x1b[<0;12;${headerRow + 2}m`)
+      await tick()
+      const copied = writes.filter(write => write.includes('\x1b]52;'))
+      expect(copied).toHaveLength(1)
+      const payload = copied[0]!.split('c;', 2)[1]!.split('\x07')[0]!
+      expect(Buffer.from(payload, 'base64').toString('utf8')).toBe(' Thought (2 lines) · Ctrl-T to collapse\nChecki')
+    } finally {
+      spy.mockRestore()
+    }
+    app.unmount()
+    await tick()
+  }, 20_000)
+})

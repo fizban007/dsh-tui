@@ -9,7 +9,19 @@ export interface DiffLine {
   text: string
 }
 
+/**
+ * A tool call's arguments parsed as a JSON object, or `undefined` when the raw string is
+ * not one.
+ *
+ * Only a string that opens with `{` (after any leading whitespace) can be a JSON object, so
+ * anything else — a plain-text step summary, a command line, an empty string — returns
+ * `undefined` without a `JSON.parse` attempt. Every call site runs this on every render,
+ * and `JSON.parse` throwing on plain prose was a measurable share of a full transcript
+ * rebuild (v0.5.6 Phase 1, deliverable 3). A string that does open with `{` goes through
+ * `JSON.parse` as before, so malformed objects still yield `undefined`.
+ */
 export function parseArgs(raw: string): Record<string, unknown> | undefined {
+  if (!raw.trimStart().startsWith('{')) return undefined
   try {
     const parsed: unknown = JSON.parse(raw)
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>

@@ -953,12 +953,6 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
     role, mission, headerSuffix(noteParts, durationSpan), undefined, width, rail,
   ), branchWidth)
 
-  // Only the tool calls that earn a rail row: a succeeded `finish` is already said by the
-  // header's green `✓`, so it neither occupies a tail slot nor counts in the elision row
-  // (v0.5.4 polish). A failed `finish` stays visible.
-  const toolSteps = (record?.steps ?? [])
-    .filter((step): step is Extract<FlareWorkerStep, { kind: 'tool' }> => step.kind === 'tool')
-    .filter(step => !isRedundantFinish(workerCallFactsFromStep(step)))
   if (open) {
     // Expanded: every recorded tool call, then the full result body (or the raw output).
     if (record !== undefined) {
@@ -996,11 +990,24 @@ export function workerLaneLines(entry: ToolEntry, ctx: LogContext, folds: FoldOv
   // Compact (the default for a finished lane too): the newest four tool calls stay visible
   // so a finished worker remains scannable — its full body opens on click or ctrl+o. Any
   // older FAILED call stays pinned in the tail (v0.5.4) and is not counted as elided.
-  if (toolSteps.length > 0) {
-    const windowed = pinnedCallTail(toolSteps, FINISHED_TAIL_CALLS, step => workerCallFailed(workerCallFactsFromStep(step)))
+  //
+  // Each recorded step is turned into its call facts ONCE here (v0.5.6 Phase 1, deliverable
+  // 3): the old shape mapped the same steps through `workerCallFactsFromStep` for the
+  // `finish` filter, again for the failure predicate of the tail window and once more per
+  // rendered row, and each map re-ran `parseArgs` on the step summary.
+  //
+  // Only the tool calls that earn a rail row are kept: a succeeded `finish` is already said
+  // by the header's green `✓`, so it neither occupies a tail slot nor counts in the elision
+  // row (v0.5.4 polish). A failed `finish` stays visible.
+  const toolCalls = (record?.steps ?? [])
+    .filter((step): step is Extract<FlareWorkerStep, { kind: 'tool' }> => step.kind === 'tool')
+    .map(workerCallFactsFromStep)
+    .filter(facts => !isRedundantFinish(facts))
+  if (toolCalls.length > 0) {
+    const windowed = pinnedCallTail(toolCalls, FINISHED_TAIL_CALLS, workerCallFailed)
     const earlier = (record?.stepsDropped ?? 0) + windowed.elided
     if (earlier > 0) push(workerElisionSpans(earlierCallsLabel(earlier), width, rail), railWidth)
-    for (const step of windowed.shown) push(workerCallRowSpans(workerCallFactsFromStep(step), width, rail), railWidth)
+    for (const facts of windowed.shown) push(workerCallRowSpans(facts, width, rail), railWidth)
   }
   if (failed) {
     if (flare !== undefined) {

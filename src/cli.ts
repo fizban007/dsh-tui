@@ -10,7 +10,6 @@ import { runRaw } from './commands/raw.js'
 import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
 import type { SetupProfileName } from './commands/setup.js'
 import { runUpdate } from './commands/update.js'
-import { runTui } from './tui.js'
 import { urlHasCredentials } from './core/redact.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
@@ -428,6 +427,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error('choose either -c/--continue or --resume [id]')
     return 2
   }
+  // React and Ink pick their production or development build from `NODE_ENV` the moment
+  // they are first imported (React's entry point branches on it to pick `react.production.js`
+  // or `react.development.js`, and the reconciler follows). A static `import { runTui } from
+  // './tui.js'` at the top of this file hoists above every line of top-level code in the
+  // module graph, so an assignment written here could never run first — the shipped `dst`
+  // loaded the development builds whenever the user's environment left `NODE_ENV` unset.
+  // Importing the TUI module dynamically on this one entry path puts the assignment ahead
+  // of react/ink: an explicit NODE_ENV the user set still wins, and the non-TUI commands
+  // (`--version`, `probe`, `raw`, `setup`, `update`) never load react or ink at all.
+  process.env.NODE_ENV ??= 'production'
+  const { runTui } = await import('./tui.js')
   return runTui({
     target,
     mode,
