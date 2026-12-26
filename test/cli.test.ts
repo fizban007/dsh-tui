@@ -114,6 +114,47 @@ describe('dst update CLI wiring', () => {
     expect(err).toContain('must not embed credentials')
     expect(err).not.toContain('pw-marker-777')
   })
+
+  it('keeps --branch and --expected-tip attached to their flags and requires --rollback (v0.6.6 A09)', async () => {
+    const abc = 'abc123def4567890abc123def4567890abc123de'
+    const tip = '9999888877776666555544443333222211110000'
+    // Both are value flags: their values are never taken as positional words.
+    expect(parseCliArgs(['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip]).values)
+      .toMatchObject({ rollback: abc, branch: 'main', 'expected-tip': tip })
+    expect(extractResume(['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip]))
+      .toEqual({ args: ['update', '--rollback', abc, '--branch', 'main', '--expected-tip', tip], resumePicker: false })
+    const { code: helpCode, out: helpOut } = await run(['--help'])
+    expect(helpCode).toBe(0)
+    expect(helpOut).toContain('--branch <name>')
+    expect(helpOut).toContain('--expected-tip <rev>')
+
+    // Both refine --rollback: without it they are a usage error (exit 2) naming the flag.
+    const branchOnly = await run(['update', '--branch', 'main'])
+    expect(branchOnly.code).toBe(2)
+    expect(branchOnly.err).toContain('--branch requires --rollback')
+    const tipOnly = await run(['update', '--expected-tip', tip])
+    expect(tipOnly.code).toBe(2)
+    expect(tipOnly.err).toContain('--expected-tip requires --rollback')
+
+    // Empty and flag-like values are refused cleanly, never handed to git.
+    const emptyBranch = await run(['update', '--rollback', abc, '--branch='])
+    expect(emptyBranch.code).toBe(2)
+    expect(emptyBranch.err).toContain('--branch needs a branch name')
+    const dashBranch = await run(['update', '--rollback', abc, '--branch=-bad'])
+    expect(dashBranch.code).toBe(2)
+    expect(dashBranch.err).toContain('must not start with "-"')
+    const emptyTip = await run(['update', '--rollback', abc, '--expected-tip='])
+    expect(emptyTip.code).toBe(2)
+    expect(emptyTip.err).toContain('--expected-tip needs a commit')
+    const dashTip = await run(['update', '--rollback', abc, '--expected-tip=-bad'])
+    expect(dashTip.code).toBe(2)
+    expect(dashTip.err).toContain('must not start with "-"')
+    // The same failure with `--json` is machine-readable on stdout, never a bare exit.
+    const jsonEmpty = await run(['update', '--rollback', abc, '--branch=', '--json'])
+    expect(jsonEmpty.code).toBe(2)
+    expect(JSON.parse(jsonEmpty.out)).toMatchObject({ ok: false })
+    expect(JSON.parse(jsonEmpty.out).error).toContain('--branch needs a branch name')
+  })
 })
 
 describe('CLI argument errors', () => {

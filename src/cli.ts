@@ -63,6 +63,8 @@ Update options (dst update):
   --check               report whether an update is available without changing anything
   --ref <tag|branch>    update to a specific tag or branch (default: the latest vX.Y.Z tag)
   --rollback <rev>      move a linked checkout back to a commit through the collision preflight
+  --branch <name>       rollback: branch to restore and attach HEAD to, even from a detached checkout
+  --expected-tip <rev>  rollback: expected current tip of --branch for the compare-and-swap
   --repo <url>          repository to update from (no user:pass@ on http(s); default: package.json repository)
   --force               reinstall even when already on the latest version
   --json                print the result as JSON
@@ -202,7 +204,7 @@ const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update'])
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
-  '--url', '--flare-url', '--only', '--ref', '--repo', '--rollback',
+  '--url', '--flare-url', '--only', '--ref', '--repo', '--rollback', '--branch', '--expected-tip',
   '--add-dir', '--max-tokens',
   '--prompt-file', '--image', '--permission', '--timeout', '--output-format',
   '--output-schema', '--output-lark',
@@ -246,6 +248,8 @@ const CLI_OPTIONS = {
   ref: { type: 'string' },
   repo: { type: 'string' },
   rollback: { type: 'string' },
+  branch: { type: 'string' },
+  'expected-tip': { type: 'string' },
   'add-dir': { type: 'string', multiple: true },
   'max-tokens': { type: 'string' },
   'prompt-file': { type: 'string' },
@@ -554,6 +558,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values.repo === undefined ? {} : { repo: values.repo }),
       ...(values.ref === undefined ? {} : { ref: values.ref }),
       ...(values.rollback === undefined ? {} : { rollback: values.rollback }),
+      ...(values.branch === undefined ? {} : { branch: values.branch }),
+      ...(values['expected-tip'] === undefined ? {} : { expectedTip: values['expected-tip'] }),
       check: values.check === true,
       force: values.force === true,
       json: values.json === true,
