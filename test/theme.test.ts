@@ -1,26 +1,47 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
+  BANNER_STYLES,
   BRANCH,
+  BUILTIN_THEMES,
   CLOSE,
+  DENSITY_STYLES,
+  FOOTER_STYLES,
   FREEHAND_RAIL,
   INDENT,
   PIPE,
   LOGO_GRADIENT_STOPS,
   PALETTES,
+  PALETTE_TOKEN_KEYS,
   SPINELESS_RAIL,
   THEME_PREFERENCES,
+  TIMELINE_RAIL_MODES,
+  TURN_RAIL_STYLES,
+  WHITE,
+  blend,
   createTurnRail,
+  findTheme,
+  isDark,
+  isHexColor,
   logoRowSpans,
   logoRows,
   detectTheme,
   envThemeOverride,
   isLightRgb,
+  paletteTokensValid,
   parseOsc11Color,
   probeTerminalTheme,
   railOf,
+  ramp,
   resolveTheme,
+  resolveThemeEntry,
+  shimmerColors,
+  spectrum,
+  tint,
+  turnRailById,
+  type Palette,
   type ProbeSignalTarget,
+  type ThemeMeta,
 } from '../src/ui/theme.js'
 import { cellWidth, type RenderedLine, type Span } from '../src/ui/text.js'
 
@@ -635,5 +656,227 @@ describe('logoRowSpans (P6 coalesced wordmark)', () => {
     expect(padding).toEqual([{ text: 'xy', color: dark.s3 }, { text: '  ' }])
     // An empty row draws nothing.
     expect(logoRowSpans([])).toEqual([])
+  })
+})
+
+describe('curated theme catalog (v0.6.3)', () => {
+  const EXPECTED_IDS = [
+    'dark', 'light', 'flare', 'tokyo-night', 'catppuccin-mocha', 'catppuccin-latte', 'gruvbox-dark',
+    'dracula', 'nord', 'rose-pine', 'solarized-dark', 'solarized-light', 'monokai', 'ansi',
+  ]
+
+  /** Every palette token a hex-math helper must never turn into `NaN`. */
+  const hexMathOutputs = (p: Palette): string[] => {
+    const outputs: string[] = [
+      blend(p.text, p.accent, 0.5),
+      blend(p.dim, WHITE, 0.3),
+      blend(p.dim, p.accent, 0.9),
+      tint(p.dim, p.accent, 0.35),
+      tint(p.dim, p.accent, 1),
+      ramp(spectrum(p), 0.15),
+      ramp(spectrum(p), 0.5),
+      ramp(spectrum(p), 0.93),
+      ...shimmerColors(8, 1.25, p),
+    ]
+    for (const row of logoRows(p)) {
+      for (const cell of row) if (cell.color !== undefined) outputs.push(cell.color)
+    }
+    return outputs
+  }
+
+  it('ships the 14 curated palettes with unique ids and valid tokens', () => {
+    expect(BUILTIN_THEMES).toHaveLength(14)
+    expect(BUILTIN_THEMES.map(theme => theme.id)).toEqual(EXPECTED_IDS)
+    expect(new Set(BUILTIN_THEMES.map(theme => theme.id)).size).toBe(14)
+    for (const theme of BUILTIN_THEMES) {
+      expect(typeof theme.name).toBe('string')
+      expect(theme.name.length).toBeGreaterThan(0)
+      expect(typeof theme.description).toBe('string')
+      expect(theme.description.length).toBeGreaterThan(0)
+      expect(['dark', 'light', 'adaptive']).toContain(theme.polarity)
+      expect(PALETTE_TOKEN_KEYS).toHaveLength(26)
+      // Every one of the 26 tokens is present and legal for the palette's kind.
+      expect(paletteTokensValid(theme.palette, theme.ansi === true), theme.id).toBe(true)
+      for (const key of PALETTE_TOKEN_KEYS) {
+        expect(typeof theme.palette[key], `${theme.id}.${key}`).toBe('string')
+        if (theme.ansi === true) expect(theme.palette[key], `${theme.id}.${key}`).not.toMatch(/#|NaN/)
+        else expect(isHexColor(theme.palette[key]), `${theme.id}.${key}=${theme.palette[key]}`).toBe(true)
+      }
+    }
+    // Only the terminal-native palette carries `ansi: true`, and it uses named colours plus
+    // the empty terminal-default token.
+    const ansi = BUILTIN_THEMES.find(theme => theme.id === 'ansi')
+    expect(ansi?.ansi).toBe(true)
+    expect(ansi?.polarity).toBe('adaptive')
+    expect(ansi?.palette.text).toBe('')
+    expect(ansi?.palette.accent).toBe('magenta')
+    expect(ansi?.palette.code).toBe('cyan')
+    expect(ansi?.palette.ok).toBe('green')
+    expect(ansi?.palette.warn).toBe('yellow')
+    expect(ansi?.palette.err).toBe('red')
+    expect(ansi?.palette.dim).toBe('gray')
+    expect(BUILTIN_THEMES.filter(theme => theme.ansi === true)).toHaveLength(1)
+  })
+
+  it('keeps PALETTES.dark and PALETTES.light byte-for-byte unchanged', () => {
+    expect(PALETTES.dark).toEqual({
+      accent: '#A48BFF', text: '#F5F5F2', dim: '#9C9CA1', rule: '#55555C', ok: '#5CC98B',
+      err: '#FF6B6B', warn: '#F2B84B', code: '#8FB6FF', shell: '#FF4D8D', str: '#9AD9AE', num: '#EDC27A',
+      add_bg: '#14361F', del_bg: '#451A20', add_word_bg: '#235C36', del_word_bg: '#732A35',
+      add: '#7EE2A8', del: '#FFA8B4', band: '#26262B',
+      s1: '#FFC42E', s2: '#FF8A2A', s3: '#FF4A4A', s4: '#FF4D8D',
+      s5: '#D43DD0', s6: '#7A4DFF', s7: '#3A78FF', s8: '#22C3F3',
+    })
+    expect(PALETTES.light).toEqual({
+      accent: '#6B3FF2', text: '#0B0B0C', dim: '#66666B', rule: '#B4B4AE', ok: '#1A7F37',
+      err: '#CF222E', warn: '#8F5F00', code: '#2A5FD1', shell: '#D92A5E', str: '#22723F', num: '#8A5300',
+      add_bg: '#DCF3E0', del_bg: '#FBE2E0', add_word_bg: '#AEE5BA', del_word_bg: '#F4B8B4',
+      add: '#1A7F37', del: '#CF222E', band: '#E9E9E4',
+      s1: '#D49400', s2: '#E86A0C', s3: '#EC3B3B', s4: '#EC3A7C',
+      s5: '#C232BE', s6: '#6B3FF2', s7: '#2F6BF0', s8: '#0FA3D6',
+    })
+    // The catalog reuses those very objects for its `dark` and `light` entries.
+    expect(findTheme('dark')?.palette).toBe(PALETTES.dark)
+    expect(findTheme('light')?.palette).toBe(PALETTES.light)
+    expect(findTheme('dark')?.polarity).toBe('dark')
+    expect(findTheme('light')?.polarity).toBe('light')
+  })
+
+  it('never emits NaN from hex-math helpers on any palette, including the ANSI theme', () => {
+    for (const theme of BUILTIN_THEMES) {
+      const outputs = hexMathOutputs(theme.palette)
+      for (const colour of outputs) {
+        expect(typeof colour, theme.id).toBe('string')
+        expect(colour, theme.id).not.toContain('NaN')
+        expect(colour.length, `${theme.id}: ${JSON.stringify(colour)}`).toBeGreaterThan(0)
+      }
+      const dark = isDark(theme.palette)
+      expect(typeof dark, theme.id).toBe('boolean')
+    }
+    // Direct calls with bare ANSI names and the empty terminal-default token stay clean.
+    expect(blend('gray', 'magenta', 0.5)).toBe('gray')
+    expect(blend('', WHITE, 0.5)).toBe(WHITE)
+    expect(tint('gray', 'magenta', 0.2)).toBe('gray')
+    expect(tint('gray', 'magenta', 0.8)).toBe('magenta')
+    expect(ramp(['red', 'yellow', 'green'], 0.5)).toMatch(/^(red|yellow|green)$/)
+    expect(ramp([], 0.5)).toBe('#000000')
+    expect(isHexColor('#A48BFF')).toBe(true)
+    expect(isHexColor('magenta')).toBe(false)
+    expect(isHexColor('')).toBe(false)
+  })
+
+  it('grades an ANSI (adaptive) palette by the terminal background', () => {
+    const ansi = BUILTIN_THEMES.find(theme => theme.id === 'ansi')!
+    const previous = process.env.COLORFGBG
+    try {
+      delete process.env.COLORFGBG
+      expect(isDark(ansi.palette)).toBe(true)
+      process.env.COLORFGBG = '0;15'
+      expect(isDark(ansi.palette)).toBe(false)
+      process.env.COLORFGBG = '15;0'
+      expect(isDark(ansi.palette)).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env.COLORFGBG
+      else process.env.COLORFGBG = previous
+    }
+    // A fixed-polarity dark palette is dark regardless of the terminal, and a light one light.
+    process.env.COLORFGBG = '0;15'
+    try {
+      expect(isDark(PALETTES.dark)).toBe(true)
+      expect(isDark(PALETTES.light)).toBe(false)
+    } finally {
+      if (previous === undefined) delete process.env.COLORFGBG
+      else process.env.COLORFGBG = previous
+    }
+  })
+
+  it('rejects a palette with a malformed token', () => {
+    const broken: Palette = { ...PALETTES.dark, accent: '#12345' }
+    expect(paletteTokensValid(broken)).toBe(false)
+    const ansiBroken: Palette = { ...PALETTES.dark, accent: 'chartreuse' }
+    expect(paletteTokensValid(ansiBroken, true)).toBe(false)
+    expect(paletteTokensValid(PALETTES.dark)).toBe(true)
+  })
+
+  it('finds themes fuzzily by id, display name and the terminal alias', () => {
+    expect(findTheme('tokyo_night')?.id).toBe('tokyo-night')
+    expect(findTheme('Tokyo-Night')?.id).toBe('tokyo-night')
+    expect(findTheme('TokyoNight')?.id).toBe('tokyo-night')
+    expect(findTheme('"Catppuccin Mocha"')?.id).toBe('catppuccin-mocha')
+    expect(findTheme('catppuccin_latte')?.id).toBe('catppuccin-latte')
+    expect(findTheme('gruvboxdark')?.id).toBe('gruvbox-dark')
+    expect(findTheme('  Rose Pine ')?.id).toBe('rose-pine')
+    expect(findTheme('monokai')?.id).toBe('monokai')
+    // `terminal` is the documented alias for the terminal-native ANSI palette.
+    expect(findTheme('terminal')?.id).toBe('ansi')
+    expect(findTheme('TERMINAL')?.id).toBe('ansi')
+    expect(findTheme('Terminal Native')?.id).toBe('ansi')
+    expect(findTheme('ansi')?.id).toBe('ansi')
+    // Every catalog entry is reachable by its own id and display name.
+    for (const theme of BUILTIN_THEMES) {
+      expect(findTheme(theme.id)?.id, theme.id).toBe(theme.id)
+      expect(findTheme(theme.name)?.id, theme.name).toBe(theme.id)
+    }
+    // Unknown or empty queries resolve to nothing rather than guessing.
+    expect(findTheme('')).toBeUndefined()
+    expect(findTheme('   ')).toBeUndefined()
+    expect(findTheme('solarized')).toBeUndefined()
+    // A caller-supplied registry narrows the search.
+    const custom: ThemeMeta[] = [{ ...BUILTIN_THEMES[2]!, id: 'my-theme', name: 'My Theme' }]
+    expect(findTheme('my_theme', custom)?.id).toBe('my-theme')
+    expect(findTheme('tokyo-night', custom)).toBeUndefined()
+  })
+
+  it('resolves auto, explicit and paired preferences to a concrete entry', () => {
+    // Explicit themes pin regardless of the terminal background.
+    expect(resolveThemeEntry('tokyo-night', 'light').id).toBe('tokyo-night')
+    expect(resolveThemeEntry('catppuccin-mocha', 'light').id).toBe('catppuccin-mocha')
+    expect(resolveThemeEntry('terminal', 'dark').id).toBe('ansi')
+    expect(resolveThemeEntry('Tokyo Night', 'dark').id).toBe('tokyo-night')
+    // `auto` without a pairing follows the built-in dark/light palettes.
+    expect(resolveThemeEntry('auto', 'dark').id).toBe('dark')
+    expect(resolveThemeEntry('auto', 'light').id).toBe('light')
+    expect(resolveThemeEntry(undefined, 'light').id).toBe('light')
+    // `auto` with a pairing switches between the user's chosen dark and light themes.
+    const pair = { darkTheme: 'catppuccin-mocha', lightTheme: 'catppuccin-latte' }
+    expect(resolveThemeEntry('auto', 'dark', BUILTIN_THEMES, pair).id).toBe('catppuccin-mocha')
+    expect(resolveThemeEntry('auto', 'light', BUILTIN_THEMES, pair).id).toBe('catppuccin-latte')
+    // An explicit preference still wins over the pairing.
+    expect(resolveThemeEntry('nord', 'light', BUILTIN_THEMES, pair).id).toBe('nord')
+    // A pairing that names an unknown theme falls back to the built-in dark/light palette.
+    expect(resolveThemeEntry('auto', 'dark', BUILTIN_THEMES, { darkTheme: 'nope' }).id).toBe('dark')
+    // An unknown or deleted custom theme id resolves like `auto` instead of failing.
+    expect(resolveThemeEntry('my-deleted-theme', 'dark').id).toBe('dark')
+    expect(resolveThemeEntry('my-deleted-theme', 'light').id).toBe('light')
+    expect(resolveThemeEntry('my-deleted-theme', 'light', BUILTIN_THEMES, pair).id).toBe('catppuccin-latte')
+    // Without a detected background the resolution falls back to COLORFGBG (`dark` when unset).
+    const previous = process.env.COLORFGBG
+    try {
+      delete process.env.COLORFGBG
+      expect(resolveThemeEntry('auto', undefined).id).toBe('dark')
+      process.env.COLORFGBG = '0;15'
+      expect(resolveThemeEntry('auto', undefined).id).toBe('light')
+    } finally {
+      if (previous === undefined) delete process.env.COLORFGBG
+      else process.env.COLORFGBG = previous
+    }
+    // A custom registry entry resolves by id like any built-in.
+    const custom: ThemeMeta[] = [
+      ...BUILTIN_THEMES,
+      { ...findTheme('tokyo-night')!, id: 'my-tokyo', name: 'My Tokyo', polarity: 'dark' },
+    ]
+    expect(resolveThemeEntry('my-tokyo', 'light', custom).id).toBe('my-tokyo')
+  })
+
+  it('maps layout styles to rails and exposes the allowed value lists', () => {
+    expect(turnRailById('freehand')).toBe(FREEHAND_RAIL)
+    expect(turnRailById('spineless')).toBe(SPINELESS_RAIL)
+    expect(turnRailById(undefined)).toBe(FREEHAND_RAIL)
+    expect(turnRailById('bogus')).toBe(FREEHAND_RAIL)
+    expect(TURN_RAIL_STYLES).toEqual(['freehand', 'spineless'])
+    expect(TIMELINE_RAIL_MODES).toEqual(['auto', 'off'])
+    expect(BANNER_STYLES).toEqual(['full', 'compact', 'hidden'])
+    expect(DENSITY_STYLES).toEqual(['comfortable', 'compact'])
+    expect(FOOTER_STYLES).toEqual(['full', 'minimal'])
   })
 })

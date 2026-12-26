@@ -64,13 +64,109 @@ describe('preferences file', () => {
     const { home, env } = fakeEnv()
     const dir = join(home, 'state', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
+    // A theme id is validated structurally (any `[A-Za-z0-9_-]` id up to 64 chars), so
+    // whitespace, punctuation and an over-long id are what fail here.
     writeFileSync(preferencesPath(env), JSON.stringify({
-      theme: 'neon', thinking: 'summary', mouse: 'yes', expanded: 1, extra: 'kept',
+      theme: 'bad theme!', thinking: 'summary', mouse: 'yes', expanded: 1, extra: 'kept',
     }), 'utf8')
     expect(loadPreferences(env)).toEqual({ prefs: {} })
     // A mix: the valid theme survives, the invalid thinking does not.
     writeFileSync(preferencesPath(env), JSON.stringify({ theme: 'auto', thinking: 'loud' }), 'utf8')
     expect(loadPreferences(env)).toEqual({ prefs: { theme: 'auto' } })
+  })
+
+  it('accepts built-in and custom theme ids structurally and rejects malformed ones', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    const longest = 'a'.repeat(64)
+    const accept: Array<[unknown, string]> = [
+      ['auto', 'auto'],
+      ['dark', 'dark'],
+      ['light', 'light'],
+      ['my-tokyo', 'my-tokyo'],
+      ['Solarized_Dark2', 'Solarized_Dark2'],
+      ['x', 'x'],
+      [longest, longest],
+      // Surrounding whitespace is trimmed before the shape is checked.
+      ['  my-tokyo  ', 'my-tokyo'],
+    ]
+    for (const [stored, expected] of accept) {
+      writeFileSync(preferencesPath(env), JSON.stringify({ theme: stored }), 'utf8')
+      expect(loadPreferences(env), JSON.stringify(stored)).toEqual({ prefs: { theme: expected } })
+    }
+    const reject: unknown[] = ['', '   ', 'bad theme', '-leading', 'under_score!', 'a/b', 'a'.repeat(65), 12, null, ['dark']]
+    for (const stored of reject) {
+      writeFileSync(preferencesPath(env), JSON.stringify({ theme: stored }), 'utf8')
+      expect(loadPreferences(env), JSON.stringify(stored)).toEqual({ prefs: {} })
+    }
+  })
+
+  it('round-trips the five layout knobs beside a custom theme id with a private atomic write', () => {
+    process.umask(0o022)
+    const { home, env } = fakeEnv()
+    const prefs = {
+      theme: 'my-tokyo',
+      rail: 'spineless',
+      timelineRail: 'off',
+      banner: 'compact',
+      density: 'compact',
+      footer: 'minimal',
+    } as const
+    expect(savePreferences(prefs, env)).toEqual({ ok: true })
+    const file = preferencesPath(env)
+    expect(statSync(join(home, 'state', 'dsh-tui')).mode & 0o777).toBe(0o700)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(readdirSync(join(home, 'state', 'dsh-tui'))).toEqual(['preferences.json'])
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, ...prefs })
+    expect(loadPreferences(env)).toEqual({ prefs })
+  })
+
+  it('drops invalid layout knob values and keeps the valid siblings', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      rail: 'spidery',
+      timelineRail: 'always',
+      banner: 'huge',
+      density: 'dense',
+      footer: 'tiny',
+      theme: 'tokyo-night',
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: { theme: 'tokyo-night' } })
+    // Only the invalid knobs are dropped; each valid one survives on its own.
+    writeFileSync(preferencesPath(env), JSON.stringify({
+      rail: 'spineless',
+      timelineRail: 'bogus',
+      banner: 'hidden',
+      density: 1,
+      footer: 'full',
+    }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: { rail: 'spineless', banner: 'hidden', footer: 'full' } })
+    // Non-string knob values are ignored rather than fatal.
+    writeFileSync(preferencesPath(env), JSON.stringify({ rail: null, banner: ['full'], density: {} }), 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: {} })
+  })
+
+  it('updatePreferences merges one layout knob without wiping the others or unknown keys', () => {
+    const { home, env } = fakeEnv()
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    writeFileSync(preferencesPath(env), JSON.stringify({ version: 1, futureWave: 'kept' }), 'utf8')
+    expect(updatePreferences({ rail: 'spineless', banner: 'compact', theme: 'custom-theme' }, env)).toEqual({ ok: true })
+    expect(updatePreferences({ density: 'compact', footer: 'minimal' }, env)).toEqual({ ok: true })
+    // A patch value that is not an allowed enum is normalised away on save (never written
+    // verbatim); the other knobs the patch carried still land.
+    expect(updatePreferences({ rail: 'not-a-rail' as never, timelineRail: 'off' }, env)).toEqual({ ok: true })
+    const stored = JSON.parse(readFileSync(preferencesPath(env), 'utf8')) as Record<string, unknown>
+    expect(stored).toEqual({
+      version: 1,
+      futureWave: 'kept',
+      theme: 'custom-theme',
+      timelineRail: 'off',
+      banner: 'compact',
+      density: 'compact',
+      footer: 'minimal',
+    })
+    expect('rail' in stored).toBe(false)
   })
 
   it('writes atomically with a private directory and file under umask 022', () => {

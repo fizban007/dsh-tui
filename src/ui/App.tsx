@@ -854,7 +854,10 @@ export function App({
     }
   }
   const { stdin, internal_eventEmitter } = stdinContext
-  const resolvedTheme: ThemeName = themePref === 'auto' ? detectedTheme : themePref
+  // `themePref` may name a custom `config.toml` theme: the built-in dark/light palettes
+  // apply directly and anything else (`auto`, or a custom id resolved by the theme
+  // registry) falls back to the terminal's detected polarity here.
+  const resolvedTheme: ThemeName = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : detectedTheme
   const palette = PALETTES[resolvedTheme]
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
   // when it is off, a span's `href` is simply never painted.

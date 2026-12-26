@@ -227,6 +227,37 @@ export function railOf(source?: { rail?: TurnRail }): TurnRail {
   return source?.rail ?? FREEHAND_RAIL
 }
 
+/**
+ * The turn-rail styles a user can select (`/config`, `config.toml` `[ui] rail`, `preferences.json`).
+ *
+ * `freehand` is the default threaded `│` spine; `spineless` draws the same grammar with spaces
+ * alone.
+ */
+export type TurnRailStyle = 'freehand' | 'spineless'
+/** Whether the right-edge timeline rail is drawn when the terminal has room for it. */
+export type TimelineRailMode = 'auto' | 'off'
+/** How many rows the startup banner occupies (`full` wordmark, one-line `compact`, or none). */
+export type BannerStyle = 'full' | 'compact' | 'hidden'
+/** Transcript density: `comfortable` keeps inter-block spacer rows, `compact` omits them. */
+export type DensityStyle = 'comfortable' | 'compact'
+/** Footer chrome: `full` shows all telemetry, `minimal` only identity, spinner and warnings. */
+export type FooterStyle = 'full' | 'minimal'
+
+/** Every allowed value of each layout knob, in menu order (default first). */
+export const TURN_RAIL_STYLES: readonly TurnRailStyle[] = ['freehand', 'spineless']
+export const TIMELINE_RAIL_MODES: readonly TimelineRailMode[] = ['auto', 'off']
+export const BANNER_STYLES: readonly BannerStyle[] = ['full', 'compact', 'hidden']
+export const DENSITY_STYLES: readonly DensityStyle[] = ['comfortable', 'compact']
+export const FOOTER_STYLES: readonly FooterStyle[] = ['full', 'minimal']
+
+/**
+ * The {@link TurnRail} a layout style names. An unknown or absent style yields the FreeHand
+ * spine, so a stale preference file can never break a render.
+ */
+export function turnRailById(style: TurnRailStyle | string | undefined): TurnRail {
+  return style === 'spineless' ? SPINELESS_RAIL : FREEHAND_RAIL
+}
+
 /** Dark unless the terminal's background (COLORFGBG) says light — FreeHand's fallback without an OSC 11 reply. */
 export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {
   const fgbg = env.COLORFGBG ?? ''
@@ -553,18 +584,54 @@ export function resolveTheme(
   return automatic('auto')
 }
 
-export function isDark(p: Palette): boolean {
-  return oklch(p.text)[0] > 0.6
+/** Whether `color` is a `#RRGGBB` hex string — the only shape the hex-math helpers can mix. */
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
+
+/**
+ * Whether `color` is a 6-digit `#RRGGBB` hex colour.
+ *
+ * A palette token may also be an ANSI colour name (`'cyan'`) or the empty string (terminal
+ * default foreground) for the terminal-native `ansi` theme; the hex-math helpers test this
+ * first so those tokens never produce `#NaNNaNNaN`.
+ */
+export function isHexColor(color: string): boolean {
+  return typeof color === 'string' && HEX_COLOR.test(color)
 }
 
+/**
+ * Polarity of every curated panel, keyed by its palette object.
+ *
+ * `isDark` cannot grade an ANSI or empty `text` token by luma, so a palette registered here
+ * (every {@link BUILTIN_THEMES} entry) answers from its declared polarity instead; an adaptive
+ * palette and any unregistered non-hex palette fall back to the terminal's own background
+ * (`COLORFGBG`).
+ */
+const palettePolarity = new WeakMap<Palette, ThemeMeta['polarity']>()
+
+/** Whether a palette is dark, for contrast decisions (badge foreground, shimmer peak). */
+export function isDark(p: Palette): boolean {
+  if (isHexColor(p.text)) return oklch(p.text)[0] > 0.6
+  const polarity = palettePolarity.get(p)
+  if (polarity === 'dark') return true
+  if (polarity === 'light') return false
+  return detectTheme() === 'dark'
+}
+
+/**
+ * Mix two `#RRGGBB` colours (`t` = 0 → `a`, 1 → `b`). When either side is a non-hex token
+ * (an ANSI colour name or `''`) the mix falls back to an existing token: `a` when it is
+ * non-empty, else `b` — always a clean colour a terminal understands, never NaN.
+ */
 export function blend(a: string, b: string, t: number): string {
   const u = Math.max(0, Math.min(1, t))
+  if (!isHexColor(a) || !isHexColor(b)) return a.length > 0 ? a : b
   const x = [1, 3, 5].map(i => Number.parseInt(a.slice(i, i + 2), 16))
   const y = [1, 3, 5].map(i => Number.parseInt(b.slice(i, i + 2), 16))
   return '#' + x.map((value, index) => Math.round(value + ((y[index] ?? 0) - value) * u).toString(16).padStart(2, '0')).join('')
 }
 
 function oklch(color: string): [number, number, number] {
+  if (!isHexColor(color)) return [0, 0, 0]
   const [r, g, b] = [1, 3, 5].map(i => {
     const value = Number.parseInt(color.slice(i, i + 2), 16) / 255
     return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
@@ -600,6 +667,14 @@ function hexFromOklch(L: number, C: number, h: number): string | undefined {
 /** From *grey* (lightness only) to *colour* along that colour's own hue, as FreeHand tints the working dot. */
 export function tint(grey: string, colour: string, t: number, lift = 0): string {
   const u = Math.max(0, Math.min(1, t))
+  // Non-hex tokens (an ANSI colour name, or '' for the terminal default) cannot be mixed in
+  // OKLCH: step between the two existing tokens instead, so the result is always a clean
+  // colour a terminal understands (never `#NaNNaNNaN`).
+  if (!isHexColor(grey) || !isHexColor(colour)) {
+    const hot = colour.length > 0 ? colour : WHITE
+    const cold = grey.length > 0 ? grey : hot
+    return u >= 0.5 ? hot : cold
+  }
   const [l1, c1, h] = oklch(colour)
   const l0 = oklch(grey)[0]
   const L = l0 + (l1 + lift - l0) * u
@@ -613,14 +688,21 @@ export function spectrum(p: Palette): string[] {
 }
 
 export function ramp(stops: string[], t: number): string {
+  if (stops.length === 0) return '#000000'
   const u = Math.max(0, Math.min(1, t)) * (stops.length - 1)
-  const i = Math.min(Math.floor(u), stops.length - 2)
-  return blend(stops[i] ?? '#000000', stops[i + 1] ?? '#000000', u - Math.floor(u))
+  const i = Math.min(Math.floor(u), Math.max(0, stops.length - 2))
+  const from = stops[i] ?? stops[0] ?? '#000000'
+  const to = stops[i + 1] ?? from
+  // A non-hex stop list (the ANSI palette's named colours) steps between the two tokens
+  // instead of mixing hex channels, so the gradient never yields NaN.
+  return blend(from, to, u - Math.floor(u))
 }
 
 /** Colours for n letters with FreeHand's slow band of light: grey lit toward white (dark) or the text colour (light). */
 export function shimmerColors(n: number, secs: number, p: Palette): string[] {
-  const peak = isDark(p) ? WHITE : p.text
+  // A light palette whose `text` is the terminal default (`''`, the ANSI theme) still needs a
+  // peak to light toward: fall back to the fixed white token.
+  const peak = isDark(p) ? WHITE : (p.text.length > 0 ? p.text : WHITE)
   const period = Math.max(SWEEP, (n + 8) / 9)
   const centre = ((secs % period) / period) * (n + 8) - 4
   const out: string[] = []
@@ -711,4 +793,291 @@ export function logoRowSpans(cells: readonly LogoCell[], stops: number = LOGO_GR
     spans.push(color === undefined ? { text: ch } : { text: ch, color })
   }
   return spans
+}
+
+// ---- curated theme catalog ------------------------------------------------------------------------ //
+
+/** How a palette reads against the terminal background: explicit dark/light, or `adaptive` (the ANSI theme). */
+export type ThemePolarity = 'dark' | 'light' | 'adaptive'
+
+/**
+ * One selectable theme: its identity, a short description for the `/theme` picker, its
+ * polarity (used by `auto` resolution and by `isDark` for non-hex palettes) and its
+ * {@link Palette}.
+ *
+ * `ansi` marks a terminal-native palette whose tokens are ANSI colour names (and `''` for the
+ * terminal's default foreground) instead of `#RRGGBB` hex.
+ */
+export interface ThemeMeta {
+  id: string
+  name: string
+  description: string
+  polarity: ThemePolarity
+  palette: Palette
+  ansi?: boolean
+}
+
+/** The role tokens of a truecolor palette; `add_word_bg`/`del_word_bg` and `s1..s8` are derived. */
+interface PaletteRoles {
+  accent: string; text: string; dim: string; rule: string; ok: string; err: string; warn: string
+  code: string; shell: string; str: string; num: string
+  add_bg: string; del_bg: string; add: string; del: string; band: string
+}
+
+/**
+ * Build a truecolor palette from its role tokens and 8-stop wordmark gradient.
+ *
+ * The intra-line diff word backgrounds are blended ~20% from the line background toward the
+ * added/removed foreground, matching FreeHand's own `add_bg → add_word_bg` contrast step
+ * (`#14361F → #235C36` dark, `#DCF3E0 → #AEE5BA` light).
+ */
+function curatedPalette(roles: PaletteRoles, stops: string): Palette {
+  return spectrumPalette({
+    ...roles,
+    add_word_bg: blend(roles.add_bg, roles.add, 0.2),
+    del_word_bg: blend(roles.del_bg, roles.del, 0.2),
+  }, stops)
+}
+
+/** The ANSI colour names the terminal-native palette may use, plus `''` (terminal default). */
+const ANSI_COLOR_NAMES = new Set([
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'gray', 'grey',
+  'blackBright', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright',
+  'cyanBright', 'whiteBright', '',
+])
+
+/**
+ * Whether every token of `palette` is a colour `dst` can hand to the terminal: `#RRGGBB` for a
+ * truecolor palette, or an ANSI colour name / `''` for the `ansi` palette.
+ */
+export function paletteTokensValid(palette: Palette, ansi = false): boolean {
+  const allowed = ansi ? ANSI_COLOR_NAMES : undefined
+  for (const key of PALETTE_TOKEN_KEYS) {
+    const value = palette[key]
+    if (typeof value !== 'string') return false
+    if (allowed !== undefined) {
+      if (!allowed.has(value)) return false
+    } else if (!isHexColor(value)) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Every palette token name, in the order {@link Palette} declares them. */
+export const PALETTE_TOKEN_KEYS: readonly (keyof Palette)[] = [
+  'accent', 'text', 'dim', 'rule', 'ok', 'err', 'warn', 'code', 'shell', 'str', 'num',
+  'add_bg', 'del_bg', 'add_word_bg', 'del_word_bg', 'add', 'del', 'band',
+  's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8',
+]
+
+/**
+ * The terminal-native palette: ANSI colour names so `dst` inherits whatever 16-colour theme the
+ * terminal itself is running. `text` and the band/background tokens are `''`, which the renderer
+ * turns into the terminal's default foreground/background; its polarity is adaptive, so
+ * `isDark` answers from the terminal's own background (`COLORGBG`).
+ */
+const ANSI_THEME_PALETTE = curatedPalette({
+  accent: 'magenta', text: '', dim: 'gray', rule: 'gray', ok: 'green', err: 'red', warn: 'yellow',
+  code: 'cyan', shell: 'magenta', str: 'green', num: 'yellow',
+  add_bg: '', del_bg: '', add: 'green', del: 'red', band: '',
+}, 'magenta red yellow green cyan blue magenta cyan')
+
+/**
+ * The curated built-in theme registry, in `/theme` menu order.
+ *
+ * `dark` and `light` are the {@link PALETTES} entries themselves (byte-for-byte the FreeHand
+ * palettes every existing caller and test expects). The other truecolor palettes are ported
+ * from `flare-code/src/theme.rs` with this tool's extra tokens (`shell`, `add_word_bg`,
+ * `del_word_bg`, `s1..s8`) tuned per palette; `solarized-dark` and `monokai` complete the set and
+ * `ansi` is the terminal-native palette.
+ */
+export const BUILTIN_THEMES: readonly ThemeMeta[] = [
+  {
+    id: 'dark', name: 'FreeHand Dark', description: 'Default FreeHand dark palette with violet accent',
+    polarity: 'dark', palette: PALETTES.dark,
+  },
+  {
+    id: 'light', name: 'FreeHand Light', description: 'Default FreeHand light palette with indigo accent',
+    polarity: 'light', palette: PALETTES.light,
+  },
+  {
+    id: 'flare', name: 'Flare Dark', description: 'Flare dark navy with cyan and violet accents',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#BF9DF5', text: '#DDE8F2', dim: '#7E92A6', rule: '#324050', ok: '#91DE8B', err: '#F08080',
+      warn: '#F4C470', code: '#82B8CC', shell: '#F08080', str: '#91DE8B', num: '#F4C470',
+      add_bg: '#142C1E', del_bg: '#34181C', add: '#91DE8B', del: '#F08080', band: '#1A2436',
+    }, '#82B8CC #6FA8D8 #7E9BF0 #9A9AF5 #BF9DF5 #D69AE8 #EE9AD0 #F4C470'),
+  },
+  {
+    id: 'tokyo-night', name: 'Tokyo Night', description: 'Deep indigo night with luminous blue, green and magenta',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#BB9AF7', text: '#C0CAF5', dim: '#7882A8', rule: '#3B4261', ok: '#9ECE6A', err: '#F7768E',
+      warn: '#E0AF68', code: '#7DCFFF', shell: '#F7768E', str: '#9ECE6A', num: '#E0AF68',
+      add_bg: '#1C3026', del_bg: '#381C26', add: '#9ECE6A', del: '#F7768E', band: '#292E42',
+    }, '#4E7DD9 #7AA2F7 #7DCFFF #89DDFF #BB9AF7 #C099FF #F7768E #FF9E64'),
+  },
+  {
+    id: 'catppuccin-mocha', name: 'Catppuccin Mocha', description: 'Soothing pastel dark palette on warm slate',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#CBA6F7', text: '#CDD6F4', dim: '#9399B2', rule: '#45475A', ok: '#A6E3A1', err: '#F38BA8',
+      warn: '#F9E2AF', code: '#89DCEB', shell: '#F5C2E7', str: '#A6E3A1', num: '#F9E2AF',
+      add_bg: '#1E342A', del_bg: '#3A202C', add: '#A6E3A1', del: '#F38BA8', band: '#313244',
+    }, '#89B4FA #74C7EC #89DCEB #B4BEFE #CBA6F7 #F5C2E7 #F5E0DC #F9E2AF'),
+  },
+  {
+    id: 'catppuccin-latte', name: 'Catppuccin Latte', description: 'High-contrast warm light pastel palette',
+    polarity: 'light',
+    palette: curatedPalette({
+      accent: '#8839EF', text: '#4C4F69', dim: '#686C82', rule: '#B0B4C2', ok: '#308A2A', err: '#D20F39',
+      warn: '#D28216', code: '#1082A8', shell: '#EA76CB', str: '#308A2A', num: '#D28216',
+      add_bg: '#DAF0DA', del_bg: '#F8DCE2', add: '#308A2A', del: '#D20F39', band: '#D8DCE5',
+    }, '#1E66F5 #209FB5 #179299 #40A02B #7287FD #8839EF #EA76CB #DF8E1D'),
+  },
+  {
+    id: 'gruvbox-dark', name: 'Gruvbox Dark', description: 'Retro warm charcoal with earthy amber and olive tones',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#D3869B', text: '#EBDBB2', dim: '#A89984', rule: '#544D48', ok: '#B8BB26', err: '#F06654',
+      warn: '#FABD2F', code: '#8BB3A6', shell: '#FE8019', str: '#B8BB26', num: '#FABD2F',
+      add_bg: '#2C3824', del_bg: '#3E2220', add: '#B8BB26', del: '#F06654', band: '#443F3B',
+    }, '#CC241D #D65D0E #FE8019 #FABD2F #B8BB26 #8EC07C #83A598 #458588'),
+  },
+  {
+    id: 'dracula', name: 'Dracula', description: 'Vibrant dark palette with electric cyan, green and violet',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#BD93F9', text: '#F8F8F2', dim: '#96A2C4', rule: '#4E526A', ok: '#50FA7B', err: '#FF6262',
+      warn: '#F1FA8C', code: '#8BE9FD', shell: '#FF79C6', str: '#50FA7B', num: '#F1FA8C',
+      add_bg: '#1C342A', del_bg: '#3E212A', add: '#50FA7B', del: '#FF6262', band: '#44475A',
+    }, '#6272A4 #8BE9FD #50FA7B #F1FA8C #FFB86C #FF79C6 #BD93F9 #FF5555'),
+  },
+  {
+    id: 'nord', name: 'Nord', description: 'Arctic bluish-grey surfaces with frost cyan accents',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#B48EAD', text: '#ECEFF4', dim: '#8F9CB2', rule: '#4C566A', ok: '#A3BE8C', err: '#BF616A',
+      warn: '#EBCB8B', code: '#88C0D0', shell: '#BF616A', str: '#A3BE8C', num: '#EBCB8B',
+      add_bg: '#2E4236', del_bg: '#462E34', add: '#A3BE8C', del: '#BF616A', band: '#434C5E',
+    }, '#5E81AC #81A1C1 #88C0D0 #8FBCBB #A3BE8C #EBCB8B #D08770 #B48EAD'),
+  },
+  {
+    id: 'rose-pine', name: 'Rosé Pine', description: 'Low-glare twilight plum with foam, iris and gold',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#C4A7E7', text: '#E0DEF4', dim: '#908CAA', rule: '#403D52', ok: '#6EBAA8', err: '#EB6F92',
+      warn: '#F6C177', code: '#9CCFD8', shell: '#EB6F92', str: '#6EBAA8', num: '#F6C177',
+      add_bg: '#1C302E', del_bg: '#3A1C2A', add: '#6EBAA8', del: '#EB6F92', band: '#26233A',
+    }, '#F6C177 #F2A65A #EB6F92 #D7827E #C4A7E7 #A78BFA #9CCFD8 #F6C177'),
+  },
+  {
+    id: 'solarized-dark', name: 'Solarized Dark', description: 'Classic deep teal dark palette with balanced accents',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#6C71C4', text: '#93A1A1', dim: '#586E75', rule: '#0F4552', ok: '#859900', err: '#DC322F',
+      warn: '#B58900', code: '#2AA198', shell: '#D33682', str: '#859900', num: '#B58900',
+      add_bg: '#183F2C', del_bg: '#3E2D34', add: '#859900', del: '#DC322F', band: '#073642',
+    }, '#268BD2 #2AA198 #859900 #B58900 #CB4B16 #DC322F #D33682 #6C71C4'),
+  },
+  {
+    id: 'solarized-light', name: 'Solarized Light', description: 'Classic warm cream light palette with balanced accents',
+    polarity: 'light',
+    palette: curatedPalette({
+      accent: '#6C71C4', text: '#586E75', dim: '#6A7C80', rule: '#C4BDA8', ok: '#6A8400', err: '#D6322F',
+      warn: '#B08200', code: '#188882', shell: '#D33682', str: '#6A8400', num: '#B08200',
+      add_bg: '#E9F0D4', del_bg: '#FAE0DA', add: '#6A8400', del: '#D6322F', band: '#E4DDC8',
+    }, '#268BD2 #2AA198 #859900 #B58900 #CB4B16 #D33682 #6C71C4 #268BD2'),
+  },
+  {
+    id: 'monokai', name: 'Monokai', description: 'Classic high-contrast dark palette with vivid pink and lime',
+    polarity: 'dark',
+    palette: curatedPalette({
+      accent: '#AE81FF', text: '#F8F8F2', dim: '#75715E', rule: '#49483E', ok: '#A6E22E', err: '#F92672',
+      warn: '#FD971F', code: '#66D9EF', shell: '#F92672', str: '#E6DB74', num: '#AE81FF',
+      add_bg: '#3E4924', del_bg: '#512932', add: '#A6E22E', del: '#F92672', band: '#3E3D32',
+    }, '#F92672 #FD971F #E6DB74 #A6E22E #66D9EF #AE81FF #F92672 #66D9EF'),
+  },
+  {
+    id: 'ansi', name: 'Terminal Native (ANSI)', description: 'Inherits your terminal theme through standard ANSI colours',
+    polarity: 'adaptive', palette: ANSI_THEME_PALETTE, ansi: true,
+  },
+]
+
+// Register every curated palette's polarity so `isDark` answers for non-hex (ANSI) tokens.
+for (const theme of BUILTIN_THEMES) palettePolarity.set(theme.palette, theme.polarity)
+
+/**
+ * Normalise a theme query for fuzzy lookup: trims, lowercases and drops every non-alphanumeric
+ * character, so `tokyo_night`, `Tokyo-Night`, `"Catppuccin Mocha"` and `gruvboxdark` all match.
+ */
+function normalizeThemeKey(raw: string): string {
+  return String(raw ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+/** Lookup keys the terminal-native palette answers to (`terminal` is its documented alias). */
+const ANSI_LOOKUP_KEYS = new Set(['ansi', 'terminal', 'terminalnative', 'terminalnativeansi', 'ansi16'])
+
+/** Canonicalise a normalised lookup key: the `terminal` family always resolves to `ansi`. */
+function canonicalThemeKey(normalized: string): string {
+  return ANSI_LOOKUP_KEYS.has(normalized) ? 'ansi' : normalized
+}
+
+/**
+ * Find a theme by id, alias or display name (case-insensitive, `-`/`_`/space tolerant), the way
+ * `flare-code::find_theme` does. `terminal` is an alias for the terminal-native `ansi` palette.
+ *
+ * @param query id or display name as a user typed it
+ * @param registry themes to search (default: {@link BUILTIN_THEMES})
+ * @returns the matching entry, or `undefined` when nothing matches (including an empty query)
+ */
+export function findTheme(query: string, registry: readonly ThemeMeta[] = BUILTIN_THEMES): ThemeMeta | undefined {
+  const key = canonicalThemeKey(normalizeThemeKey(query ?? ''))
+  if (key.length === 0) return undefined
+  for (const entry of registry) {
+    if (canonicalThemeKey(normalizeThemeKey(entry.id)) === key) return entry
+    if (canonicalThemeKey(normalizeThemeKey(entry.name)) === key) return entry
+  }
+  return undefined
+}
+
+/** The user's `auto` pairing: which theme to use on a dark terminal and on a light one. */
+export interface AutoThemePair {
+  darkTheme?: string
+  lightTheme?: string
+}
+
+/**
+ * Resolve a theme preference to the concrete theme entry that applies now.
+ *
+ * An explicit preference (built-in id, alias, display name or a custom theme in `registry`)
+ * pins that theme regardless of the terminal background. `auto` — and an unknown or deleted
+ * theme id, so a stale `preferences.json` never breaks startup — resolves from the terminal
+ * polarity: `detected` when the OSC 11 probe answered, else `COLORFGBG` (`detectTheme`).
+ * `autoPair.darkTheme` / `autoPair.lightTheme` pick the palette for each polarity; without
+ * them `auto` falls back to the built-in `dark` / `light` palettes.
+ *
+ * @param pref the saved/selected preference (`auto`, a theme id, or anything parseable)
+ * @param detected the terminal background the startup probe reported, if it answered
+ * @param registry themes to resolve against (default: {@link BUILTIN_THEMES})
+ * @param autoPair optional dark/light pairing for `auto`
+ */
+export function resolveThemeEntry(
+  pref: string | undefined,
+  detected: ThemeName | undefined,
+  registry: readonly ThemeMeta[] = BUILTIN_THEMES,
+  autoPair: AutoThemePair = {},
+): ThemeMeta {
+  const fallback = registry[0] ?? BUILTIN_THEMES[0]!
+  const explicit = pref === undefined || normalizeThemeKey(pref) === 'auto' ? undefined : findTheme(pref, registry)
+  if (explicit !== undefined) return explicit
+  const polarity: ThemeName = detected ?? detectTheme()
+  const paired = findTheme(polarity === 'light' ? (autoPair.lightTheme ?? '') : (autoPair.darkTheme ?? ''), registry)
+  if (paired !== undefined) return paired
+  const standard = findTheme(polarity, registry)
+    ?? registry.find(entry => entry.polarity === polarity)
+    ?? fallback
+  return standard
 }

@@ -1,20 +1,27 @@
 /**
- * Persistent TUI preferences (Wave 1A / 1B).
+ * Persistent TUI preferences (Wave 1A / 1B / v0.6.3).
  *
  * A small, strictly validated JSON file under the user's state directory: the
  * theme preference, reasoning-summary verbosity, mouse capture, expanded tool
- * output, and the remembered server endpoints (saved servers plus the last one
+ * output, the five layout knobs (`rail`, `timelineRail`, `banner`, `density`,
+ * `footer`), and the remembered server endpoints (saved servers plus the last one
  * selected). Like prompt history (`src/state/history.ts`) this is a convenience,
  * never a requirement: every failure is reported instead of thrown, so a
  * read-only or corrupt state path can never stop the TUI from starting.
  *
- * The only imports are type-only (`ThinkingMode`, `ThemeName`) — no runtime
- * dependency on `src/ui/` or `src/core/`, and therefore no import cycle.
+ * `theme` is validated structurally — `auto`, or any id matching
+ * {@link THEME_ID_PATTERN} — because a theme may be a built-in palette or a custom
+ * `[themes.<name>]` entry from `config.toml`; the TUI resolves the id against the
+ * live registry when it loads. The layout knobs are validated against their fixed
+ * enums (mirrored from `src/ui/theme.ts` as local constants).
+ *
+ * The only imports from `src/ui/` and `src/core/` are type-only — no runtime
+ * dependency, and therefore no import cycle.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ThinkingMode } from '../core/session.js'
-import type { ThemeName } from '../ui/theme.js'
+import type { BannerStyle, DensityStyle, FooterStyle, ThemeName, TimelineRailMode, TurnRailStyle } from '../ui/theme.js'
 import { stateDir } from './paths.js'
 
 /** Private directory mode for the preferences folder (owner only). */
@@ -24,8 +31,21 @@ const FILE_MODE = 0o600
 /** Format version written next to the preferences; a later server may read it. */
 const FORMAT_VERSION = 1
 
-/** The theme preference: follow the terminal (`auto`) or pin a palette. */
-export type ThemePreference = 'auto' | ThemeName
+/**
+ * The shape a stored theme id must have: a letter or digit followed by up to 63 of
+ * `[A-Za-z0-9_-]`. It accepts every built-in palette id and any custom
+ * `[themes.<name>]` id from `config.toml`, and rejects paths, whitespace, quotes
+ * and anything over 64 characters — checked structurally, without importing the
+ * theme registry.
+ */
+const THEME_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+
+/**
+ * The theme preference: follow the terminal (`auto`), pin a built-in palette, or name
+ * a custom theme from `config.toml`. Any other string reaching the TUI is resolved
+ * against the live registry by the caller (an unknown id falls back to `auto`).
+ */
+export type ThemePreference = 'auto' | ThemeName | (string & {})
 
 /** One endpoint the user saved from the server picker (`name` is an optional label). */
 export interface SavedServer {
@@ -45,6 +65,16 @@ export interface TuiPreferences {
   thinking?: ThinkingMode
   mouse?: boolean
   expanded?: boolean
+  /** Turn-rail geometry: the FreeHand threaded spine or a spineless layout. */
+  rail?: TurnRailStyle
+  /** Whether the right-edge timeline rail is drawn when the terminal has room. */
+  timelineRail?: TimelineRailMode
+  /** Startup banner size (`full` wordmark, one-line `compact`, or `hidden`). */
+  banner?: BannerStyle
+  /** Transcript density (`comfortable` keeps spacer rows, `compact` omits them). */
+  density?: DensityStyle
+  /** Footer chrome (`full` telemetry or `minimal`). */
+  footer?: FooterStyle
   servers?: SavedServer[]
   lastServer?: LastServerSelection
 }
@@ -61,7 +91,9 @@ export interface SavePreferencesResult {
 }
 
 /** Preference fields this version writes; each is validated before it reaches disk. */
-const FIELD_KEYS = ['theme', 'thinking', 'mouse', 'expanded', 'servers', 'lastServer'] as const
+const FIELD_KEYS = [
+  'theme', 'thinking', 'mouse', 'expanded', 'rail', 'timelineRail', 'banner', 'density', 'footer', 'servers', 'lastServer',
+] as const
 
 /** Keys this version owns; anything else in the file is preserved verbatim on save. */
 const KNOWN_KEYS = ['version', ...FIELD_KEYS] as const
@@ -142,15 +174,53 @@ function normalizeLastServer(raw: unknown): LastServerSelection | undefined {
   return last
 }
 
+/** Every allowed value of each layout knob, mirroring `src/ui/theme.ts` (no runtime import). */
+const RAIL_VALUES: readonly TurnRailStyle[] = ['freehand', 'spineless']
+const TIMELINE_RAIL_VALUES: readonly TimelineRailMode[] = ['auto', 'off']
+const BANNER_VALUES: readonly BannerStyle[] = ['full', 'compact', 'hidden']
+const DENSITY_VALUES: readonly DensityStyle[] = ['comfortable', 'compact']
+const FOOTER_VALUES: readonly FooterStyle[] = ['full', 'minimal']
+
+/** The allowed enum value `raw` names, or `undefined` when it is absent or anything else. */
+function oneOf<T extends string>(raw: unknown, allowed: readonly T[]): T | undefined {
+  if (typeof raw !== 'string') return undefined
+  return (allowed as readonly string[]).includes(raw) ? (raw as T) : undefined
+}
+
+/**
+ * A stored theme preference, or `undefined` when it is unusable: `auto`, or any id
+ * matching {@link THEME_ID_PATTERN} (a built-in palette id or a custom theme id).
+ * Surrounding whitespace is trimmed; the value is not resolved against a registry
+ * here — an id naming a since-deleted custom theme is still stored and falls back
+ * when the TUI resolves it.
+ */
+function cleanThemePreference(raw: unknown): ThemePreference | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed === 'auto') return 'auto'
+  return THEME_ID_PATTERN.test(trimmed) ? trimmed : undefined
+}
+
 /** Keep only the known fields whose values are valid; ignore everything else. */
 function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
   const prefs: TuiPreferences = {}
-  const theme = input.theme
-  if (theme === 'auto' || theme === 'dark' || theme === 'light') prefs.theme = theme
+  const theme = cleanThemePreference(input.theme)
+  if (theme !== undefined) prefs.theme = theme
   const thinking = input.thinking
   if (thinking === 'titles' || thinking === 'full' || thinking === 'off') prefs.thinking = thinking
   if (typeof input.mouse === 'boolean') prefs.mouse = input.mouse
   if (typeof input.expanded === 'boolean') prefs.expanded = input.expanded
+  const rail = oneOf(input.rail, RAIL_VALUES)
+  if (rail !== undefined) prefs.rail = rail
+  const timelineRail = oneOf(input.timelineRail, TIMELINE_RAIL_VALUES)
+  if (timelineRail !== undefined) prefs.timelineRail = timelineRail
+  const banner = oneOf(input.banner, BANNER_VALUES)
+  if (banner !== undefined) prefs.banner = banner
+  const density = oneOf(input.density, DENSITY_VALUES)
+  if (density !== undefined) prefs.density = density
+  const footer = oneOf(input.footer, FOOTER_VALUES)
+  if (footer !== undefined) prefs.footer = footer
   const servers = normalizeServers(input.servers)
   if (servers !== undefined) prefs.servers = servers
   const lastServer = normalizeLastServer(input.lastServer)

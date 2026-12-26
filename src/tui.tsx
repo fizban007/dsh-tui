@@ -315,7 +315,11 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const clearOnExit = (): void => { programStatus.clear() }
   process.once('exit', clearOnExit)
   // The palette the app is showing right now, so the exiting transcript matches it.
-  let activeTheme: ThemeName = resolveTheme(themePreference, detected).resolved
+  // `prefs.theme` may also name a custom `config.toml` theme: `resolveTheme` knows only the
+  // built-in preferences, so any other id resolves from the terminal polarity here.
+  const builtinPreference = (pref: string): 'auto' | 'dark' | 'light' =>
+    (pref === 'dark' || pref === 'light' ? pref : 'auto')
+  let activeTheme: ThemeName = resolveTheme(builtinPreference(themePreference), detected).resolved
   const altScreen = createAltScreenSession(sequence => { process.stdout.write(sequence) })
   if (fullscreen) {
     // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen is
