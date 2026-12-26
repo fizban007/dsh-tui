@@ -619,3 +619,112 @@ describe('startup resume/continue selection failures hold early prompts back (v0
     }
   })
 })
+
+/**
+ * The startup queue across `runTui` (v0.6.5 N03 and N11): a `/permission ...` command
+ * submitted between two early prompts runs in its own place after attach, and a failed
+ * resume keeps the whole parked sequence until the restored head prompt is submitted.
+ */
+describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
+  it('drains a /permission command queued between early prompts in exact order after attach (N03)', async () => {
+    const restoreTty = stubTty()
+    try {
+      const connection = deferred<Connection>()
+      const { mounts, renderApp } = fakeRenderApp()
+      const run = runTui({
+        target, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
+      })
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      await controller.submit('first prompt')
+      await controller.submit('/permission read-only', false)
+      await controller.submit('second prompt')
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['/permission read-only', 'second prompt'])
+      const queries: string[] = []
+      const fake = makeFakeConnection({
+        'session/query': (params: any) => {
+          const text = String(params?.contentBlocks?.[0]?.text ?? '')
+          queries.push(text)
+          return text === '/permission read-only'
+            ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+            : { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { target })
+      connection.resolve(fake.connection)
+      await waitFor(() => controller.getSnapshot().connecting !== true)
+      const sessionId = controller.getSnapshot().sessionId
+      await waitFor(() => queries.length === 1)
+      expect(queries).toEqual(['first prompt'])
+      fake.notify('session.status', { sessionId, status: 'running' })
+      fake.notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+      fake.notify('session.status', { sessionId, status: 'idle' })
+      fake.notify('session.query.completed', { sessionId })
+      await waitFor(() => queries.length === 2)
+      expect(queries).toEqual(['first prompt', '/permission read-only'])
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+      // The native command's own completion releases the next queued prompt.
+      fake.notify('session.query.completed', { sessionId, commandId: 'cmd-perm' })
+      await waitFor(() => queries.length === 3)
+      expect(queries).toEqual(['first prompt', '/permission read-only', 'second prompt'])
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('keeps a failed-resume sequence parked until the restored head prompt is submitted (N11)', async () => {
+    const restoreTty = stubTty()
+    try {
+      const connection = deferred<Connection>()
+      const { mounts, renderApp } = fakeRenderApp()
+      const run = runTui({
+        target, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
+        resumeSessionId: 'missing-session',
+      })
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      await controller.submit('first prompt')
+      await controller.submit('second prompt')
+      const queries: string[] = []
+      const fake = makeFakeConnection({
+        'session/resume': () => { throw new Error('missing') },
+        'session/query': (params: any) => {
+          queries.push(String(params?.contentBlocks?.[0]?.text ?? ''))
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { target })
+      connection.resolve(fake.connection)
+      await waitFor(() => controller.getSnapshot().connecting !== true)
+      await tick()
+      expect(queries).toEqual([])
+      const state = controller.getSnapshot()
+      expect(state.restoredDraft).toBe('first prompt')
+      expect(state.queuedPrompts).toEqual(['second prompt'])
+      const sessionId = state.sessionId
+
+      // An unrelated draft (`three`) does not release the parked follow-up.
+      await controller.submit('three')
+      fake.notify('session.status', { sessionId, status: 'running' })
+      fake.notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+      fake.notify('session.status', { sessionId, status: 'idle' })
+      await tick()
+      expect(queries).toEqual(['three'])
+      expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+
+      // The restored head prompt runs first and only then drains the follow-up.
+      expect(controller.takeRestoredDraft()).toBe('first prompt')
+      await controller.submit('first prompt')
+      fake.notify('session.status', { sessionId, status: 'running' })
+      fake.notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+      fake.notify('session.status', { sessionId, status: 'idle' })
+      await waitFor(() => queries.length === 3)
+      expect(queries).toEqual(['three', 'first prompt', 'second prompt'])
+      expect(controller.getSnapshot().queuedPrompts).toEqual([])
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+})

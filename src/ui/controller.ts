@@ -411,6 +411,36 @@ export class SessionController {
    */
   private startupParked = false
   /**
+   * Whether the draft the failed startup selection handed back has actually been adopted
+   * into the composer (v0.6.5 N11).
+   *
+   * The restored head prompt can sit behind an unrelated draft the user still has to
+   * submit (`three`); the parked follow-ups behind it must not release until the restored
+   * prompt itself has reached the composer and been submitted, or `second` would drain
+   * while `first` was still unsent in the composer.
+   */
+  private startupDraftAdopted = false
+  /**
+   * The ordered follow-up queue with each entry's echo flag (v0.6.5 N03), mirrored 1:1 onto
+   * `state.queuedPrompts`.
+   *
+   * A queued native slash command (`/permission read-only`, submitted with `echo: false`)
+   * drains in order like a prompt, so the plain string list cannot say whether the entry
+   * that drains next appends a user row. `state.queuedPrompts` stays the visible projection
+   * of this list (queue strip, `↑` pop, `Esc` clear).
+   */
+  private queuedEntries: Array<{ text: string; echo: boolean }> = []
+  /**
+   * The native slash command whose `session/query` is in flight (v0.6.5 N03).
+   *
+   * A native command settles through `session.query.completed` — it emits no `turn/end` —
+   * so `settleQueryTurn` uses this to mark the command's outcome and release (or park) the
+   * queue behind it instead of leaving the follow-up stuck forever.
+   */
+  private inFlightCommandText: string | undefined
+  /** Whether the in-flight native command failed (rejects, error completion or error event). */
+  private inFlightCommandFailed = false
+  /**
    * Completed turns in the current session: a rewind checkpoint is keyed by it.
    * Seeded from a replayed log on resume, reset by `/new`.
    */
@@ -707,25 +737,26 @@ export class SessionController {
       this.removeEchoItem(entry.echoId)
       this.untrackPendingEcho(entry.echoId)
     }
-    // Follow-ups that were mirrored into `state.queuedPrompts` while connecting are already
-    // there in order; any unmirrored command queued behind the first prompt joins them.
-    const existing = this.state.queuedPrompts ?? []
-    const followUps: string[] = [...existing]
+    // Follow-ups that were mirrored while connecting are already in `queuedEntries` in
+    // order; any unmirrored one queued behind the first prompt joins them (v0.6.5 N03).
+    const followUps: Array<{ text: string; echo: boolean }> = [...this.currentQueuedEntries()]
     for (let index = 1; index < queue.length; index += 1) {
       const entry = queue[index]
       if (entry === undefined || entry.mirrored === true) continue
-      followUps.push(entry.text)
+      followUps.push({ text: entry.text, echo: entry.echo })
     }
+    const draft = queue[0]?.text
     if (followUps.length > 0) {
       this.queueParked = true
       this.startupParked = true
+      // With a restored head draft waiting for the composer, the parking only releases once
+      // that draft has actually been adopted and submitted (v0.6.5 N11).
+      this.startupDraftAdopted = draft === undefined
+    } else {
+      this.startupDraftAdopted = false
     }
-    const draft = queue[0]?.text
-    this.set({
-      ...(draft === undefined ? {} : { restoredDraft: draft }),
-      ...(followUps.length === existing.length ? {} : { queuedPrompts: followUps }),
-      ...(followUps.length === 0 ? { queuedPrompts: [] } : {}),
-    })
+    this.setQueuedEntries(followUps)
+    if (draft !== undefined) this.set({ restoredDraft: draft })
   }
 
   /**
@@ -735,8 +766,34 @@ export class SessionController {
   takeRestoredDraft(): string | undefined {
     const draft = this.state.restoredDraft
     if (draft === undefined) return undefined
+    this.startupDraftAdopted = true
     this.set({ restoredDraft: undefined })
     return draft
+  }
+
+  /**
+   * The ordered follow-up queue reconciled with `state.queuedPrompts` (v0.6.5 N03).
+   *
+   * `queuedEntries` is the authority; the projection is only consulted to recover the texts
+   * if some caller wrote `queuedPrompts` directly, in which case the entries default to
+   * prompts (`echo: true`).
+   */
+  private currentQueuedEntries(): Array<{ text: string; echo: boolean }> {
+    const queued = this.state.queuedPrompts ?? []
+    if (this.queuedEntries.length === queued.length
+      && this.queuedEntries.every((entry, index) => entry.text === queued[index])) {
+      return this.queuedEntries
+    }
+    return queued.map(text => ({ text, echo: true }))
+  }
+
+  /** Replace the ordered follow-up queue and mirror its texts into `state.queuedPrompts`. */
+  private setQueuedEntries(entries: Array<{ text: string; echo: boolean }>): void {
+    this.queuedEntries = entries
+    const texts = entries.map(entry => entry.text)
+    const current = this.state.queuedPrompts ?? []
+    if (texts.length === current.length && texts.every((text, index) => text === current[index])) return
+    this.set({ queuedPrompts: texts })
   }
 
   /**
@@ -755,33 +812,31 @@ export class SessionController {
       this.removeEchoItem(entry.echoId)
       this.untrackPendingEcho(entry.echoId)
     }
+    // Every follow-up — echoed prompt or native slash command alike — becomes the ordered
+    // queue head-to-tail, carrying its own echo flag so a `/permission ...` queued between
+    // two prompts runs in its exact place instead of being submitted over a running turn
+    // (v0.6.5 N03).
+    this.setQueuedEntries(queue.slice(1).map(entry => ({ text: entry.text, echo: entry.echo })))
     void (async () => {
-      for (let index = 0; index < queue.length; index += 1) {
-        const entry = queue[index]
-        if (entry === undefined) continue
-        if (index > 0 && entry.echo) {
-          // Follow-ups typed while connecting were already mirrored into
-          // `state.queuedPrompts` in order (v0.6.4 M02), so only an unmirrored one still
-          // needs queueing here.
-          if (entry.mirrored !== true) this.enqueuePrompt(entry.text)
-          continue
-        }
-        await this.submit(entry.text, entry.echo)
-      }
+      const first = queue[0]
+      if (first === undefined) return
+      await this.submit(first.text, first.echo)
     })()
   }
 
   /** Hold a prompt or slash command submitted while `state.connecting` was true. */
   private queueConnectingSubmit(clean: string, echo: boolean): void {
-    if (this.connectingQueue.length > 0 && echo) {
-      // A second prompt typed while still connecting becomes a queued follow-up: it runs
-      // after the first turn instead of being refused as "still running" at dispatch time.
-      // It is kept in BOTH the deferred connecting queue (v0.6.4 M02: a session switch
-      // during startup resume wipes `state.queuedPrompts`, but not this list) and the
-      // visible queue strip, so `↑`/`Esc` edit it and a failed startup still holds it.
+    if (this.connectingQueue.length > 0) {
+      // Anything after the first entry is an ordered follow-up, echoed prompt or native
+      // slash command alike (v0.6.5 N03: a `/permission read-only` queued between two
+      // prompts used to be submitted over the running turn and dropped as "still
+      // running"). It is kept in BOTH the deferred connecting queue (v0.6.4 M02: a session
+      // switch during startup resume wipes `state.queuedPrompts`, but not this list) and the
+      // ordered queue behind the visible strip, so `↑`/`Esc` edit it and a failed startup
+      // still holds it.
       this.queueParked = false
       this.connectingQueue.push({ text: clean, echo, mirrored: true })
-      this.set({ queuedPrompts: [...(this.state.queuedPrompts ?? []), clean] })
+      this.setQueuedEntries([...this.currentQueuedEntries(), { text: clean, echo }])
       return
     }
     const echoId = echo ? this.nextId++ : undefined
@@ -854,6 +909,11 @@ export class SessionController {
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
     this.queueParked = false
+    this.queuedEntries = []
+    this.startupParked = false
+    this.startupDraftAdopted = false
+    this.inFlightCommandText = undefined
+    this.inFlightCommandFailed = false
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
@@ -1456,7 +1516,7 @@ export class SessionController {
     }
     // An explicit re-queue releases a parked queue: the user is asking for the drain again.
     this.queueParked = false
-    this.set({ queuedPrompts: [...(this.state.queuedPrompts ?? []), clean] })
+    this.setQueuedEntries([...this.currentQueuedEntries(), { text: clean, echo: true }])
     return true
   }
 
@@ -1465,13 +1525,14 @@ export class SessionController {
    * they just queued. Returns `undefined` when nothing is queued.
    */
   popQueuedPrompt(): string | undefined {
-    const queued = this.state.queuedPrompts ?? []
+    const queued = this.currentQueuedEntries()
     if (queued.length === 0) return undefined
     const next = queued[queued.length - 1]
     // Popping the last parked entry leaves nothing to keep parked.
     if (queued.length <= 1) {
       this.queueParked = false
       this.startupParked = false
+      this.startupDraftAdopted = false
     }
     // A follow-up typed while connecting lives in `connectingQueue` too (v0.6.4 M02):
     // popping it from the strip must remove the deferred copy, or it would still dispatch.
@@ -1481,21 +1542,22 @@ export class SessionController {
         break
       }
     }
-    this.set({ queuedPrompts: queued.slice(0, -1) })
-    return next
+    this.setQueuedEntries(queued.slice(0, -1))
+    return next?.text
   }
 
   /** Drop every parked queued prompt (`Esc` on an idle empty prompt). Returns how many went. */
   clearQueuedPrompts(): number {
-    const queued = this.state.queuedPrompts ?? []
+    const queued = this.currentQueuedEntries()
     if (queued.length === 0) return 0
     this.queueParked = false
     this.startupParked = false
+    this.startupDraftAdopted = false
     // Drop the deferred copies of the connecting-phase follow-ups with the strip (M02).
     if (this.connectingQueue.length > 0) {
       this.connectingQueue = this.connectingQueue.filter(entry => entry.mirrored !== true)
     }
-    this.set({ queuedPrompts: [] })
+    this.setQueuedEntries([])
     return queued.length
   }
 
@@ -1514,10 +1576,12 @@ export class SessionController {
     // A queue parked by an interrupted or failed turn stays parked: a later completed
     // turn of some other prompt must not suddenly fire it.
     if (this.queueParked) return
-    const queued = this.state.queuedPrompts ?? []
+    const queued = this.currentQueuedEntries()
     if (queued.length === 0) return
     const next = queued[0]
     if (next === undefined) return
+    const nextText = next.text
+    const nextEcho = next.echo
     const targetSessionId = this.state.sessionId
     // Nothing is removed from the queue yet: a turn that starts in between (a completed
     // turn, an idle status and a new running status can arrive in one notification chunk)
@@ -1527,14 +1591,16 @@ export class SessionController {
       if (this.queueParked) return
       if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
       if (this.state.sessionId !== targetSessionId) return
-      const current = this.state.queuedPrompts ?? []
+      const current = this.currentQueuedEntries()
       // The queue may have been edited (popped, cleared, re-queued) while the microtask
       // waited: only the exact head this drain was scheduled for may be submitted now.
-      if (current[0] !== next) return
+      if (current[0] === undefined || current[0].text !== nextText || current[0].echo !== nextEcho) return
       // A stale `completed` must never drain a second prompt onto the turn starting here.
       this.lastTurnOutcome = undefined
-      this.set({ queuedPrompts: current.slice(1) })
-      void this.submit(next)
+      this.setQueuedEntries(current.slice(1))
+      // The head carries its own echo flag (v0.6.5 N03): a queued native slash command
+      // runs without appending a user row, exactly as it would if submitted directly.
+      void this.submit(nextText, nextEcho)
     })
   }
 
@@ -1561,9 +1627,13 @@ export class SessionController {
     }
     // An explicit submit is the user acting on the composer — such as re-sending the draft
     // a failed startup selection handed back (v0.6.4 H03): release that parking so the
-    // follow-ups queued behind it drain normally once the turn completes.
-    if (this.startupParked) {
+    // follow-ups queued behind it drain normally once the turn completes. Only once that
+    // restored draft has actually been adopted and submitted (v0.6.5 N11): a submit of some
+    // unrelated draft (`three`) that was still in the composer must not release the
+    // follow-ups while the restored head prompt is still waiting to be edited.
+    if (this.startupParked && this.startupDraftAdopted && this.state.restoredDraft === undefined) {
       this.startupParked = false
+      this.startupDraftAdopted = false
       this.queueParked = false
     }
     // A previous turn's checkpoint capture may still be snapshotting the working tree in
@@ -1621,6 +1691,11 @@ export class SessionController {
     // that arrives before the promise resolves is still attributed to this query (review
     // B01). What it is worth is decided by the receipt itself, in `recordQueryReceipt`.
     const querySessionId = this.state.sessionId
+    // Remember a native slash command (echo: false) that is in flight (v0.6.5 N03): its
+    // lifecycle ends with `session.query.completed` and no `turn/end`, so the command's own
+    // outcome decides whether the queue behind it advances or parks.
+    this.inFlightCommandText = echo ? undefined : clean
+    this.inFlightCommandFailed = false
     this.pendingQueryReceipts += 1
     try {
       const receipt = await this.connection.client.request('session/query', {
@@ -1632,6 +1707,14 @@ export class SessionController {
       const message = error instanceof Error ? error.message : String(error)
       // The query never landed: no receipt and no completion will arrive for it.
       if (querySessionId === this.state.sessionId) this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+      // A native command whose query never landed must park the queue behind it: a queued
+      // prompt would otherwise run under the previous permission preset (v0.6.5 N03).
+      if (querySessionId === this.state.sessionId && this.inFlightCommandText !== undefined) {
+        this.inFlightCommandText = undefined
+        this.inFlightCommandFailed = false
+        this.lastTurnOutcome = 'error'
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      }
       this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
       this.addNotice(`send failed: ${message}`, 'err')
     }
@@ -1699,8 +1782,36 @@ export class SessionController {
    */
   private settleQueryTurn(): void {
     if (this.hasOutstandingQueryCompletion()) return
+    // A native slash command completes through `session.query.completed` and emits no
+    // `turn/end` (v0.6.5 N03): record its outcome so the queue behind it advances on a
+    // clean command and parks on a failed one instead of hanging forever or running a
+    // follow-up prompt under the wrong permission preset.
+    if (this.inFlightCommandText !== undefined) {
+      const failed = this.inFlightCommandFailed
+      this.inFlightCommandText = undefined
+      this.inFlightCommandFailed = false
+      if (failed) {
+        this.lastTurnOutcome = 'error'
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      } else {
+        this.lastTurnOutcome = 'completed'
+      }
+    }
     this.set({ inFlight: false })
     this.maybeDrainQueue()
+  }
+
+  /** Whether a `session.query.completed` payload reports that the command failed. */
+  private completionReportsFailure(payload: Record<string, any>): boolean {
+    const candidates = [payload, payload.result, payload.execution]
+    for (const candidate of candidates) {
+      if (candidate === null || typeof candidate !== 'object') continue
+      if (candidate.ok === false || candidate.success === false || candidate.failed === true) return true
+      if (candidate.error !== undefined && candidate.error !== null) return true
+      const status = typeof candidate.status === 'string' ? candidate.status.toLowerCase() : ''
+      if (status === 'error' || status === 'failed' || status === 'failure') return true
+    }
+    return false
   }
 
   /**
@@ -1829,7 +1940,8 @@ export class SessionController {
       // must not fire after the connection attaches (v0.6.2 Pass 2 P4).
       this.connectingQueue = []
       this.startupParked = false
-      if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
+      this.startupDraftAdopted = false
+      this.setQueuedEntries([])
       this.set({ stopping: false })
       return
     }
@@ -1879,9 +1991,14 @@ export class SessionController {
         queuedPrompts: [],
         restoredDraft: undefined,
       })
+      this.queuedEntries = []
       this.lastTurnOutcome = undefined
       this.resetQueryCompletionTracking()
       this.queueParked = false
+      this.startupParked = false
+      this.startupDraftAdopted = false
+      this.inFlightCommandText = undefined
+      this.inFlightCommandFailed = false
       // A brand-new session has no completed turns: no labels survive the old one.
       this.turnPrompts = []
       this.pendingTurnPrompt = undefined
@@ -2195,7 +2312,9 @@ export class SessionController {
     // Follow-ups typed while the shell was still connecting belong to the startup selection
     // this resume is performing (v0.6.4 M02): they carry onto the selected session instead
     // of being wiped with the session being left, and drain after the first prompt's turn.
-    const deferredFollowUps = this.state.connecting === true ? (this.state.queuedPrompts ?? []) : []
+    // Each keeps its echo flag so a queued native command still runs without a user row
+    // (v0.6.5 N03).
+    const deferredFollowUps = this.state.connecting === true ? this.currentQueuedEntries() : []
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
       usage: undefined, sessionUsage: replayed.sessionUsage, pendingQuestion: undefined, permissionPreset,
@@ -2203,12 +2322,18 @@ export class SessionController {
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
       // Queued follow-ups belong to the session being left, never to the new one — except
       // the startup follow-ups in flight above.
-      queuedPrompts: deferredFollowUps,
+      queuedPrompts: deferredFollowUps.map(entry => entry.text),
       restoredDraft: undefined,
     })
+    this.queuedEntries = deferredFollowUps
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
     this.queueParked = false
+    // A session switch retires a parked startup sequence (v0.6.5 N11).
+    this.startupParked = false
+    this.startupDraftAdopted = false
+    this.inFlightCommandText = undefined
+    this.inFlightCommandFailed = false
     // The replayed log carries each completed turn's own prompt, indexed by the turn's
     // `turn/end` ordinal: the rewind picker and its draft refill use those labels instead
     // of counting user items, which a steered follow-up would shift (review B05).
@@ -3364,6 +3489,11 @@ export class SessionController {
     }
     if (method === 'session.query.completed') {
       if (p.sessionId === this.state.sessionId) {
+        // A failed native command must park the queued follow-ups behind it (v0.6.5 N03):
+        // the payload may name the failure directly instead of the query rejecting.
+        if (this.inFlightCommandText !== undefined && this.completionReportsFailure(p)) {
+          this.inFlightCommandFailed = true
+        }
         // Only a completion this controller is actually waiting for settles the turn: a
         // native command's correlated `commandId`, an anonymous completion for an older
         // server, or one that arrived before its receipt (review B01). A late completion
@@ -3449,6 +3579,11 @@ export class SessionController {
       case 'command/done': {
         const text = typeof data.text === 'string' ? data.text.trim() : ''
         const kind = typeof data.kind === 'string' ? data.kind : 'success'
+        // A command-reported failure marks the in-flight native command failed, so the
+        // queued follow-ups behind it stay parked (v0.6.5 N03).
+        if (kind !== 'success' && kind !== 'ok' && this.inFlightCommandText !== undefined) {
+          this.inFlightCommandFailed = true
+        }
         if (text.length > 0) {
           if (kind === 'success' || kind === 'ok') this.addInfo(text.split('\n').map(line => [{ text: line }]))
           else this.addNotice(text, kind === 'error' || kind === 'failure' ? 'err' : 'dim')
@@ -3578,6 +3713,10 @@ export class SessionController {
         const outcome = kind === 'completed' ? 'completed' : kind === 'aborted' ? 'interrupted' : kind
         // Remembered for the queue: only a completed turn drains the queued follow-ups.
         this.lastTurnOutcome = outcome
+        // A `turn/end` closes whatever command query was open (v0.6.5 N03): its outcome
+        // already came from the turn itself, not from a `session.query.completed`.
+        this.inFlightCommandText = undefined
+        this.inFlightCommandFailed = false
         // A turn that died with prompts queued parks the queue for good: the user has to
         // re-queue, pop or clear it before another completed turn may drain anything.
         if (outcome !== 'completed' && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
@@ -3594,6 +3733,8 @@ export class SessionController {
         break
       }
       case 'error': {
+        // An error event during an in-flight native command marks it failed (v0.6.5 N03).
+        if (this.inFlightCommandText !== undefined) this.inFlightCommandFailed = true
         const message = data.message ?? data.error?.message ?? data.reason ?? JSON.stringify(data)
         this.addNotice(`error: ${typeof message === 'string' ? message : JSON.stringify(message)}`, 'err')
         break
@@ -3619,6 +3760,10 @@ export class SessionController {
     this.connectingQueue = []
     this.startupTask = undefined
     this.startupParked = false
+    this.startupDraftAdopted = false
+    this.queuedEntries = []
+    this.inFlightCommandText = undefined
+    this.inFlightCommandFailed = false
     if (this.state.connecting === true) this.set({ connecting: false, restoredDraft: undefined })
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })

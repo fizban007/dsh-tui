@@ -6085,4 +6085,143 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
     const lateId = controller.appendShell('pwd')
     expect(await controller.awaitShellAdmission(lateId)).toBe(true)
   })
+
+  /** The texts of every `session/query` the controller has sent, in order. */
+  const queryTexts = (calls: unknown[][]): string[] =>
+    calls.filter(call => call[0] === 'session/query')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+
+  it('runs a native slash command queued between two connecting prompts in exact order (v0.6.5 N03)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('first prompt')
+    await controller.submit('/permission read-only', false)
+    await controller.submit('second prompt')
+    // Both follow-ups — the native command included — wait in the ordered queue.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['/permission read-only', 'second prompt'])
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['first prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['/permission read-only', 'second prompt'])
+    expect(controller.getSnapshot().hint).toBe('')
+
+    // The first turn completes: the native command runs next, never `second`.
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['first prompt', '/permission read-only']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    expect(controller.getSnapshot().hint).toBe('')
+
+    // The native command's own `session.query.completed` releases `second` (N03: a command
+    // emits no `turn/end`, so its completion has to drain the queue).
+    notify('session.query.completed', { sessionId, commandId: 'cmd-perm' })
+    await vi.waitFor(() => {
+      expect(queryTexts(calls)).toEqual(['first prompt', '/permission read-only', 'second prompt'])
+    })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(controller.getSnapshot().hint).toBe('')
+  })
+
+  it('drains a prompt queued behind a leading connecting native command (v0.6.5 N03)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('/permission read-only', false)
+    await controller.submit('prompt')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['prompt'])
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['prompt'])
+    // The command settles cleanly: the queued prompt drains right after it.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-perm' })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('parks queued prompts when a connecting native command fails (v0.6.5 N03)', async () => {
+    // A failed completion payload parks the queue: the prompt never runs under a bad preset.
+    const rejected = SessionController.pending(pendingTarget() as never)
+    await rejected.submit('/permission invalid-preset', false)
+    await rejected.submit('prompt')
+    const rejectedFx = fakeConnection({
+      'session/query': () => Promise.reject(new Error('unknown preset invalid-preset')),
+    })
+    await rejected.attach(rejectedFx.connection)
+    await vi.waitFor(() => { expect(rejectedFx.calls.some(call => call[0] === 'session/query')).toBe(true) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(rejectedFx.calls)).toEqual(['/permission invalid-preset'])
+    expect(rejected.getSnapshot().queuedPrompts).toEqual(['prompt'])
+
+    // A completion reporting failure parks it too.
+    const failed = SessionController.pending(pendingTarget() as never)
+    await failed.submit('/permission invalid-preset', false)
+    await failed.submit('prompt')
+    const failedFx = fakeConnection({
+      'session/query': () => ({ kind: 'command', execution: { commandId: 'cmd-bad' } }),
+    })
+    const sessionId = failed.getSnapshot().sessionId
+    await failed.attach(failedFx.connection)
+    await vi.waitFor(() => { expect(queryTexts(failedFx.calls)).toEqual(['/permission invalid-preset']) })
+    failedFx.notify('session.query.completed', { sessionId, commandId: 'cmd-bad', ok: false, error: 'unknown preset' })
+    await new Promise(resolve => { setImmediate(resolve) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(failedFx.calls)).toEqual(['/permission invalid-preset'])
+    expect(failed.getSnapshot().queuedPrompts).toEqual(['prompt'])
+  })
+
+  it('keeps a failed-resume startup sequence parked until the restored head prompt itself is submitted (v0.6.5 N11)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    controller.registerStartupTask(async () => false)
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    await new Promise(resolve => { setImmediate(resolve) })
+    const state = controller.getSnapshot()
+    expect(state.restoredDraft).toBe('first prompt')
+    expect(state.queuedPrompts).toEqual(['second prompt'])
+    const sessionId = state.sessionId
+
+    // The composer still holds an unrelated draft (`three`), so the restored head prompt
+    // has not been adopted yet: submitting `three` must NOT release the parked follow-up.
+    await controller.submit('three')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await new Promise(resolve => { setImmediate(resolve) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(calls)).toEqual(['three'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+
+    // Once the composer is free it adopts `first prompt`; submitting it runs `first` and
+    // only then drains `second`.
+    expect(controller.takeRestoredDraft()).toBe('first prompt')
+    expect(controller.takeRestoredDraft()).toBeUndefined()
+    await controller.submit('first prompt')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await vi.waitFor(() => {
+      expect(queryTexts(calls)).toEqual(['three', 'first prompt', 'second prompt'])
+    })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
 })

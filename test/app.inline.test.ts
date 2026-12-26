@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -8850,5 +8850,116 @@ describe('v0.6.5 Piece 1: synchronous picker and history cursor (N01, N02)', () 
     expect(submitted).toEqual(['one'])
     expect(steered).toEqual(['two'])
     expect(refused).toEqual([])
+  }, 20_000)
+})
+
+/**
+ * Session-specific `/export` while the shell is still connecting (v0.6.5 Piece 2: N12).
+ *
+ * A shell that is still connecting has neither the resumed session's id nor its directory
+ * yet, so an `/export` submitted before attach must wait in the composer instead of writing
+ * the provisional session's transcript into the launch directory.
+ */
+describe('v0.6.5 Piece 2: /export gated while connecting (N12)', () => {
+  /** Strip SGR/OSC so a debug frame reads as plain screen rows. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** The last debug frame that painted anything, as plain text. */
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  /** The target a deferred (still-connecting) controller is constructed with. */
+  const targetAt = (cwd: string): Record<string, unknown> => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+  })
+
+  /** A fullscreen `debug` mount of a controller that may still be connecting. */
+  function mountPending(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: true,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  it('refuses /export while connecting and exports the resumed session once connected (N12)', async () => {
+    const launchDir = mkdtempSync(join(tmpdir(), 'dsh-tui-n12-launch-'))
+    const resumedDir = mkdtempSync(join(tmpdir(), 'dsh-tui-n12-resumed-'))
+    try {
+      const controller = SessionController.pending(targetAt(launchDir) as never)
+      controller.registerStartupTask(async () => {
+        await controller.resumeSession('resumed-session')
+        return true
+      })
+      const { app, stdin, stdout } = mountPending(controller)
+      await tick()
+      // The prompt queues while connecting, then `/export exported.md` arrives before attach:
+      // it must not run against the provisional session in the launch directory.
+      await press(stdin, 'private prompt')
+      await press(stdin, '\r')
+      await press(stdin, '/export exported.md')
+      await press(stdin, '\r')
+      expect(existsSync(join(launchDir, 'exported.md'))).toBe(false)
+      const screen = lastScreen(stdout)
+      expect(screen).toContain('/export exported.md')
+      expect(screen).toContain('/export available once connected')
+      const fake = makeFakeConnection({
+        'session/resume': () => ({}),
+        'session/history': () => ({ sessionId: 'resumed-session', header: { cwd: resumedDir }, total: 0, events: [] }),
+        'session/working-directory/get': () => ({ cwd: resumedDir }),
+        'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+      }, { target: { cwd: resumedDir } })
+      await controller.attach(fake.connection)
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().cwd).toBe(resumedDir)
+      })
+      await tick()
+      expect(existsSync(join(launchDir, 'exported.md'))).toBe(false)
+      // Enter now exports the resumed session's transcript into its own directory.
+      await press(stdin, '\r')
+      await vi.waitFor(() => {
+        expect(existsSync(join(resumedDir, 'exported.md'))).toBe(true)
+      })
+      expect(existsSync(join(launchDir, 'exported.md'))).toBe(false)
+      const markdown = readFileSync(join(resumedDir, 'exported.md'), 'utf8')
+      expect(markdown).toContain('resumed-session')
+      expect(markdown).toContain('private prompt')
+      app.unmount()
+      await tick()
+    } finally {
+      rmSync(launchDir, { recursive: true, force: true })
+      rmSync(resumedDir, { recursive: true, force: true })
+    }
   }, 20_000)
 })

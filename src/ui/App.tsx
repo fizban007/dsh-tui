@@ -2164,11 +2164,16 @@ export function App({
       case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/export': {
+        // Read the live session, not the painted frame: while connecting the provisional
+        // session still names the launch directory and a UUID the startup resume replaces
+        // (v0.6.5 N12). A run that raced the connection writes nothing at all.
+        const liveState = controller.getSnapshot()
+        if (liveState.connecting === true) break
         // A transcript can quote tool output that carries an env secret: redact the finished
         // Markdown with the controller's own env-secret pass before anything touches disk.
         const redact = (text: string): string =>
           typeof controller.redactText === 'function' ? controller.redactText(text) : text
-        const markdown = exportSessionMarkdown(state, { profile, redact })
+        const markdown = exportSessionMarkdown(liveState, { profile, redact })
         // No path: the writer lands the file in the state directory's `exports/` folder, not
         // in `cwd`; an explicit path still resolves against `cwd` (and `~/` against HOME).
         const requested = args.trim()
@@ -2176,8 +2181,8 @@ export function App({
           const result = writeExport(
             markdown,
             requested.length === 0 ? undefined : requested,
-            state.cwd,
-            defaultExportFilename(state),
+            liveState.cwd,
+            defaultExportFilename(liveState),
           )
           if (!result.ok) {
             controller.addNotice(`export failed: ${result.error}`, 'err')
@@ -2393,6 +2398,14 @@ export function App({
       // yet (v0.6.4 M03). Keep the draft and its folded pastes so Enter runs it once the
       // connection settles, the same way a session switch preserves the composer.
       showFlash('Connecting… local shell available once connected', 2)
+      return
+    }
+    if (liveConnecting && command?.name === '/export') {
+      // `/export` is session-specific: while connecting the provisional session still carries
+      // the launch cwd and a UUID the resume is about to replace, so exporting now would write
+      // the transcript into the wrong directory under the wrong id (v0.6.5 N12). Keep the
+      // draft and its folded pastes so Enter exports the settled session once connected.
+      showFlash('Connecting… /export available once connected', 2)
       return
     }
     // The submission goes through: the pills it just expanded are done with.
