@@ -3743,11 +3743,11 @@ export function App({
     // An async picker opener (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) has an
     // RPC in flight (v0.6.6 G01): `livePicker.current` is still empty, so a key coalesced into
     // the same stdin chunk (`Alt+P`, `↓`, `Enter`) must be consumed here — falling through
-    // would hand it to the composer and run an unsent `!shell` draft. Escape cancels the
-    // pending open so a hung RPC can never trap the user; a painted approval modal still owns
-    // its keys.
+    // would hand it to the composer and run an unsent `!shell` draft. Escape or Ctrl+C cancels
+    // the pending open so a hung RPC can never trap the user; a painted approval modal still
+    // owns its keys.
     if (pendingPickerGenRef.current !== null && activePicker?.action !== 'approval') {
-      if (key.escape) cancelPendingPicker()
+      if (key.escape || (key.ctrl && chunk === 'c')) cancelPendingPicker()
       return
     }
     const livePickerNow = livePicker.current

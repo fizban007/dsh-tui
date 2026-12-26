@@ -421,6 +421,15 @@ export class SessionController {
    */
   private startupDraftAdopted = false
   /**
+   * The exact draft text {@link failStartupSelection} handed back (v0.6.6 Piece 1 review).
+   *
+   * Only the startup-restored draft may flip {@link startupDraftAdopted} when the composer
+   * adopts it: a steer that failed and handed its text back through `restoredDraft` is an
+   * unrelated draft, and treating it as the startup draft would unpark the failed-resume
+   * follow-ups while the startup draft was still unsent (the v0.6.5 N11 park).
+   */
+  private startupRestoredDraft: string | undefined
+  /**
    * The ordered follow-up queue with each entry's echo flag (v0.6.5 N03), mirrored 1:1 onto
    * `state.queuedPrompts`.
    *
@@ -785,21 +794,53 @@ export class SessionController {
       this.startupDraftAdopted = draft === undefined
     } else {
       this.startupDraftAdopted = false
+      this.startupRestoredDraft = undefined
     }
     this.setQueuedEntries(followUps)
+    this.startupRestoredDraft = draft
     if (draft !== undefined) this.set({ restoredDraft: draft })
   }
 
   /**
    * Take the prompt a failed startup selection handed back to the composer (v0.6.4 H03),
    * clearing the state field so it is adopted exactly once. `undefined` when there is none.
+   *
+   * Only the draft the failed startup selection actually restored flips
+   * {@link startupDraftAdopted} (v0.6.6 Piece 1 review): a steer-restored draft handed back
+   * through `restoredDraft` is an unrelated prompt, so adopting it must not unpark the
+   * failed-resume follow-ups (v0.6.5 N11).
    */
   takeRestoredDraft(): string | undefined {
     const draft = this.state.restoredDraft
     if (draft === undefined) return undefined
-    this.startupDraftAdopted = true
+    if (this.startupRestoredDraft !== undefined && draft === this.startupRestoredDraft) {
+      this.startupDraftAdopted = true
+      this.startupRestoredDraft = undefined
+    }
     this.set({ restoredDraft: undefined })
     return draft
+  }
+
+  /**
+   * Hand a rejected or abandoned steer's text back so it is never lost (v0.6.6 Residual N13,
+   * Piece 1 review).
+   *
+   * `state.restoredDraft` holds at most one pending draft: when it is free (and no
+   * un-adopted failed-startup draft is competing for it) the text lands there for the
+   * composer to adopt; when another restored draft is already pending the text joins the
+   * ordered queue instead, keeping its parked state when the queue was parked or the last
+   * turn errored — so neither the earlier `restoredDraft` nor this prompt is ever dropped.
+   */
+  private preserveRejectedSteer(clean: string): void {
+    const startupDraftPending = this.startupParked && !this.startupDraftAdopted
+      && this.startupRestoredDraft !== undefined
+    if (this.state.restoredDraft === undefined && !startupDraftPending) {
+      this.set({ restoredDraft: clean })
+      return
+    }
+    const shouldPark = this.queueParked || this.lastTurnOutcome === 'error'
+    this.enqueuePrompt(clean)
+    if (shouldPark) this.queueParked = true
   }
 
   /**
@@ -937,6 +978,7 @@ export class SessionController {
     this.queuedEntries = []
     this.startupParked = false
     this.startupDraftAdopted = false
+    this.startupRestoredDraft = undefined
     this.inFlightCommandText = undefined
     this.inFlightCommandId = undefined
     this.inFlightCommandFailed = false
@@ -1559,6 +1601,7 @@ export class SessionController {
       this.queueParked = false
       this.startupParked = false
       this.startupDraftAdopted = false
+      this.startupRestoredDraft = undefined
     }
     // A follow-up typed while connecting lives in `connectingQueue` too (v0.6.4 M02):
     // popping it from the strip must remove the deferred copy, or it would still dispatch.
@@ -1579,6 +1622,7 @@ export class SessionController {
     this.queueParked = false
     this.startupParked = false
     this.startupDraftAdopted = false
+    this.startupRestoredDraft = undefined
     // Drop the deferred copies of the connecting-phase follow-ups with the strip (M02).
     if (this.connectingQueue.length > 0) {
       this.connectingQueue = this.connectingQueue.filter(entry => entry.mirrored !== true)
@@ -1662,6 +1706,7 @@ export class SessionController {
     if (this.startupParked && this.startupDraftAdopted && this.state.restoredDraft === undefined) {
       this.startupParked = false
       this.startupDraftAdopted = false
+      this.startupRestoredDraft = undefined
       this.queueParked = false
     }
     // A previous turn's checkpoint capture may still be snapshotting the working tree in
@@ -2038,7 +2083,7 @@ export class SessionController {
       if (invalidated) {
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
       } else {
-        this.set({ restoredDraft: clean })
+        this.preserveRejectedSteer(clean)
       }
       this.untrackPendingEcho(echoId)
       return true
@@ -2060,7 +2105,7 @@ export class SessionController {
         this.untrackPendingEcho(echoId)
         if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
         if (this.lastTurnOutcome === 'completed') await this.submit(clean)
-        else this.set({ restoredDraft: clean })
+        else this.preserveRejectedSteer(clean)
         return
       }
     }
@@ -2094,7 +2139,7 @@ export class SessionController {
       if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
       this.addNotice(`steer failed: ${message}`, 'err')
       if (this.state.inFlight || this.state.status === 'running') this.enqueuePrompt(clean)
-      else this.set({ restoredDraft: clean })
+      else this.preserveRejectedSteer(clean)
     }
   }
 
@@ -2105,6 +2150,10 @@ export class SessionController {
     // starts a fresh turn for a prompt the user just stopped (review S06, re-audit H03).
     // A queue waiting behind the cancelled turn is parked too, so no follow-up fires onto it.
     this.admissionGen += 1
+    // Any steer awaiting the first turn's admission wakes up at once and drops its optimistic
+    // echo instead of waiting for the in-flight `session/query` RPC to finish (v0.6.6 Piece 1
+    // review).
+    this.pendingQueryAdmission?.settle(false)
     if ((this.state.inFlight || this.state.status === 'running') && (this.state.queuedPrompts?.length ?? 0) > 0) {
       this.queueParked = true
     }
@@ -2119,6 +2168,7 @@ export class SessionController {
       this.connectingQueue = []
       this.startupParked = false
       this.startupDraftAdopted = false
+      this.startupRestoredDraft = undefined
       this.setQueuedEntries([])
       this.set({ stopping: false })
       return
@@ -2175,6 +2225,7 @@ export class SessionController {
       this.queueParked = false
       this.startupParked = false
       this.startupDraftAdopted = false
+      this.startupRestoredDraft = undefined
       this.inFlightCommandText = undefined
       this.inFlightCommandId = undefined
       this.inFlightCommandFailed = false
@@ -2511,6 +2562,7 @@ export class SessionController {
     // A session switch retires a parked startup sequence (v0.6.5 N11).
     this.startupParked = false
     this.startupDraftAdopted = false
+    this.startupRestoredDraft = undefined
     this.inFlightCommandText = undefined
     this.inFlightCommandId = undefined
     this.inFlightCommandFailed = false
@@ -3943,6 +3995,7 @@ export class SessionController {
     this.startupTask = undefined
     this.startupParked = false
     this.startupDraftAdopted = false
+    this.startupRestoredDraft = undefined
     this.queuedEntries = []
     this.inFlightCommandText = undefined
     this.inFlightCommandId = undefined

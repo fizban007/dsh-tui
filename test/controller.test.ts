@@ -6616,4 +6616,72 @@ describe('v0.6.6 Piece 1: native-command steering, admission and completion corr
     await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
   })
+
+  it('keeps a pending failed-resume restored draft when a steer is rejected (v0.6.6 Piece 1 review)', async () => {
+    const pendingTargetLocal = (): {
+      name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+    } => target()
+    const controller = SessionController.pending(pendingTargetLocal() as never)
+    controller.registerStartupTask(async () => false)
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    let notifyRef: ((method: string, params: unknown) => void) | undefined
+    const { connection, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+      'session/steer': () => {
+        const sessionId = controller.getSnapshot().sessionId
+        notifyRef?.('session.status', { sessionId, status: 'idle' })
+        return Promise.reject(new Error('unknown session'))
+      },
+      'session/cancel': () => ({}),
+    })
+    notifyRef = notify
+    enableSteer(connection)
+    await controller.attach(connection)
+    await new Promise(resolve => { setImmediate(resolve) })
+    let state = controller.getSnapshot()
+    expect(state.restoredDraft).toBe('first prompt')
+    expect(state.queuedPrompts).toEqual(['second prompt'])
+
+    // The user submits the unrelated draft `three`, then a steer fails after the turn ended:
+    // its text must not overwrite the pending startup draft neither flip N11's adoption flag.
+    await controller.submit('three')
+    notify('session.status', { sessionId: state.sessionId, status: 'running' })
+    await controller.steer('four')
+    state = controller.getSnapshot()
+    expect(state.restoredDraft).toBe('first prompt')
+    expect(state.queuedPrompts).toEqual(['second prompt', 'four'])
+    expect(state.items.some(item => item.kind === 'user' && (item as { text?: string }).text === 'four')).toBe(false)
+    // The adopted draft is still the startup prompt, so the parked queue stays parked until
+    // it is actually submitted.
+    expect(controller.takeRestoredDraft()).toBe('first prompt')
+  })
+
+  it('cancel() wakes a steer awaiting first-turn admission at once and drops its echo (v0.6.6 Piece 1 review)', async () => {
+    let releaseQuery: ((value: unknown) => void) | undefined
+    const firstQuery = new Promise((resolve) => { releaseQuery = resolve })
+    const { connection, calls } = fakeConnection({
+      'session/query': () => firstQuery,
+      'session/steer': () => ({ steered: true }),
+      'session/cancel': () => ({}),
+    })
+    enableSteer(connection)
+    const controller = new SessionController(connection)
+    const submitting = controller.submit('one')
+    const steering = controller.steer('two')
+    await settleMicrotasks()
+    // The steer is parked on the first query's admission with its optimistic echo pending.
+    expect(controller.getSnapshot().pendingEchoIds ?? []).toHaveLength(1)
+
+    const cancelling = controller.cancel()
+    // The steer resolves before the in-flight `session/query` ever settles.
+    await steering
+    const state = controller.getSnapshot()
+    expect(state.pendingEchoIds ?? []).toEqual([])
+    expect(state.items.some(item => item.kind === 'user' && (item as { text?: string }).text === 'two')).toBe(false)
+    expect(steerTexts(calls)).toEqual([])
+
+    releaseQuery?.({ kind: 'prompt', messageId: 'm1' })
+    await Promise.all([submitting, cancelling])
+  })
 })
