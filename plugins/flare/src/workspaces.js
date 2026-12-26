@@ -1501,7 +1501,7 @@ async function collectDeletionScope(repoRoot, rel) {
  *   pruned only once it is empty (`dirs`, deepest last);
  * - a coarse always-ignored tree is removed whole, as its content was never hashed.
  *
- * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, ignoredTree?: boolean, unreadable?: boolean }>} scope
+ * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, ignoredTree?: boolean, unreadable?: boolean, unverified?: boolean }>} scope
  * @param {string} rel repository-relative path to classify
  * @param {string} absPath its absolute path in the repository
  * @returns {Promise<{
@@ -1520,6 +1520,13 @@ async function classifyScopedDeletion(scope, rel, absPath) {
     const recorded = scope.get(relPath);
     if (recorded === undefined) {
       preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'added' });
+      return;
+    }
+    // An entry reconciled to an earlier coarse ancestor (`unverified: true`) was never
+    // enumerated by the first-seen snapshot: nothing proves the live entry is the one the
+    // worker removed, so it is preserved whether it is a directory or a leaf (v0.6.5 review).
+    if (recorded.unverified === true) {
+      preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
       return;
     }
     if (stat.isDirectory()) {
@@ -2667,7 +2674,9 @@ export class OverlayWorkspace {
     }
     if (covering === undefined) return undefined;
     const entry = covering.scope.get(trimmed);
-    if (entry !== undefined) {
+    // An unverified entry (kept from a later live sample beneath an earlier coarse ancestor)
+    // is not first-seen truth: its base is `unknown`, never a known record (v0.6.5 review).
+    if (entry !== undefined && entry.unverified !== true) {
       return {
         bytes: entry.kind === 'file' ? entry.bytes : undefined,
         mode: entry.kind === 'file' ? entry.mode : undefined,
@@ -2676,16 +2685,18 @@ export class OverlayWorkspace {
         digest: entry.kind === 'file' ? entry.digest : undefined,
       };
     }
-    // Not in the scope's listing: absent at the removal, unless an ancestor inside the scope
-    // was recorded coarse (an over-budget always-ignored tree or an unreadable directory) —
-    // then the subtree was never enumerated, so the base is `unknown`, never a fall-through
-    // to sampling the live repository (v0.6.5 N07), and never assumed absent.
+    // Not in the scope's listing (or not verified): absent at the removal, unless an ancestor
+    // inside the scope was recorded coarse (an over-budget always-ignored tree or an
+    // unreadable directory) or unverified — then the subtree was never enumerated, so the
+    // base is `unknown`, never a fall-through to sampling the live repository (v0.6.5 N07),
+    // and never assumed absent.
     const parts = trimmed.split('/');
-    for (let length = 1; length < parts.length; length += 1) {
+    for (let length = 1; length <= parts.length; length += 1) {
       const ancestor = parts.slice(0, length).join('/');
       if (ancestor.length < covering.root.length) continue;
       const recorded = covering.scope.get(ancestor);
-      if (recorded !== undefined && (recorded.ignoredTree === true || recorded.unreadable === true)) {
+      if (recorded !== undefined
+        && (recorded.ignoredTree === true || recorded.unreadable === true || recorded.unverified === true)) {
         return { bytes: undefined, mode: undefined, kind: 'unknown', linkTarget: undefined, digest: undefined };
       }
     }
@@ -2823,8 +2834,12 @@ export class OverlayWorkspace {
    * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean, unverified?: boolean }>} scope the freshly captured scope, mutated in place
    */
   reconcileDeletionScopeEvidence(trimmed, scope) {
-    /** Paths inside `scope` already reconciled to earlier scope truth. */
-    const fromEarlierScope = new Set();
+    /**
+     * Paths inside `scope` already settled by a chronologically earlier scope — whether it
+     * supplied the entry, verified the path absent, or left it beneath a coarse ancestor
+     * (`unverified`). Every later pass skips them, so the earliest truth strictly wins.
+     */
+    const reconciledByEarlierScope = new Set();
     for (const [earlierRoot, earlierScope] of this.deletionScopes) {
       // The region of the new scope the earlier scope speaks for: the new root when the
       // earlier scope covers it, the earlier root when it lies inside the new root.
@@ -2836,30 +2851,46 @@ export class OverlayWorkspace {
       const inRegion = relPath => relPath === subRoot || relPath.startsWith(prefix);
       for (const relPath of [...scope.keys()]) {
         if (!inRegion(relPath)) continue;
+        if (reconciledByEarlierScope.has(relPath)) continue;
         if (earlierScope.has(relPath)) continue;
         if (hasCoarseAncestorInScope(earlierScope, earlierRoot, relPath)) {
           // The earlier scope never enumerated this subtree, so it cannot claim the path was
           // absent: keep the later entry, marked unverified.
           const entry = scope.get(relPath);
           if (entry !== undefined) scope.set(relPath, { ...entry, unverified: true });
+          reconciledByEarlierScope.add(relPath);
           continue;
         }
         // The earlier scope verified this path absent; a later live sample does not undo that.
         scope.delete(relPath);
+        reconciledByEarlierScope.add(relPath);
       }
       for (const [relPath, entry] of earlierScope) {
         if (!inRegion(relPath)) continue;
+        if (reconciledByEarlierScope.has(relPath)) continue;
         scope.set(relPath, { ...entry });
-        fromEarlierScope.add(relPath);
+        reconciledByEarlierScope.add(relPath);
       }
     }
+    /** Drop later-observed descendants of a path the earlier base says held no children. */
+    const purgeStaleDescendants = (baseRel) => {
+      const prefix = `${baseRel}/`;
+      for (const relPath of [...scope.keys()]) {
+        if (!relPath.startsWith(prefix)) continue;
+        if (reconciledByEarlierScope.has(relPath)) continue;
+        scope.delete(relPath);
+      }
+    };
     // Individual per-path bases recorded before this removal are the same first-seen truth:
     // overlay them onto paths no earlier scope already reconciled.
     for (const [baseRel, baseRec] of this.baseSnapshots) {
       if (baseRel !== trimmed && !baseRel.startsWith(`${trimmed}/`)) continue;
-      if (baseRec.kind === 'unknown' || fromEarlierScope.has(baseRel)) continue;
+      if (baseRec.kind === 'unknown' || reconciledByEarlierScope.has(baseRel)) continue;
       if (baseRec.kind === 'absent') {
         scope.delete(baseRel);
+        // The path was absent then: any descendants the later sample observed under it
+        // appeared afterwards and are not part of the tree the worker removed.
+        purgeStaleDescendants(baseRel);
         continue;
       }
       const converted = baseSnapshotScopeEntry(baseRec);
@@ -2872,6 +2903,9 @@ export class OverlayWorkspace {
         ...(existing?.unreadable === true ? { unreadable: true } : {}),
         ...(converted.mode === undefined && existing?.mode !== undefined ? { mode: existing.mode } : {}),
       });
+      // A non-directory base replaced the earlier tree: descendants the later sample saw
+      // under it were created after this base and are not first-seen truth.
+      if (baseRec.kind !== 'dir') purgeStaleDescendants(baseRel);
     }
   }
 
@@ -3086,7 +3120,12 @@ export class OverlayWorkspace {
           if (!preexisting) markedOpaque.push(markerPath);
           const relDir = path.relative(this.upper, dir).split(path.sep).join('/');
           if (relDir.length > 0 && !this.deletionScopes.has(relDir)) {
-            this.deletionScopes.set(relDir, await collectDeletionScope(this.repoRoot, relDir));
+            const scope = await collectDeletionScope(this.repoRoot, relDir);
+            // A recreate captured here samples the live repository, where an editor may have
+            // saved since an earlier removal of this path or a descendant: reconcile against
+            // that first-seen evidence before storing the scope (v0.6.5 review).
+            this.reconcileDeletionScopeEvidence(relDir, scope);
+            this.deletionScopes.set(relDir, scope);
             capturedScopes.push(relDir);
           }
         }
@@ -5205,7 +5244,6 @@ export class OverlayWorkspace {
       const isLink = stat.isSymbolicLink();
       const record = this.baseSnapshots.get(rel);
       const destStat = await lstatOrUndefined(dest);
-      const workerMode = stat.isFile() ? (stat.mode & 0o777) : undefined;
       const workerBytes = isLink ? undefined : await fsp.readFile(upperPath).catch(() => undefined);
       const workerLink = isLink ? await fsp.readlink(upperPath).catch(() => undefined) : undefined;
       /** Whether the live bytes are exactly the base this workspace recorded. */
@@ -5268,13 +5306,13 @@ export class OverlayWorkspace {
         const liveBytes = await fsp.readFile(dest).catch(() => undefined);
         if (!isLink) {
           if (liveBytes !== undefined && workerBytes !== undefined && liveBytes.equals(workerBytes)) {
-            // Identical content: the worker's mode is still owed (a chmod-only change lands
-            // through the hardlink-safe copy), and re-copying keeps apply idempotent.
-            if (record?.kind === 'file' && record.mode !== undefined && workerMode !== undefined && workerMode !== record.mode) {
+            // Identical content: no bytes are owed, so re-copying would be both redundant and
+            // fatal on an unwritable live file (a `0444` ignored output answered EACCES).
+            // Only a mode that actually differs from the live entry is applied, through the
+            // hardlink-safe mode path (v0.6.5 review).
+            if (finalMode !== undefined && (destStat.mode & 0o777) !== finalMode) {
               await applyRepoFileMode(this.repoRoot, dest, finalMode);
             }
-            await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-            await copyAppliedFile(upperPath, dest, rel, stat, finalMode);
             return;
           }
           if (liveIsBase(liveBytes)) {

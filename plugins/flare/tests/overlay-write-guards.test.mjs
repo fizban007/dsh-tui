@@ -1722,3 +1722,168 @@ test('a worker chmod on an ignored output still lands (v0.6.5 N21 control)', asy
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('an unverified deletion entry is preserved and never treated as a known base (v0.6.5 Piece 5 review)', async () => {
+  // `reconcileDeletionScopeEvidence` keeps a later live sample beneath an earlier coarse
+  // ancestor marked `unverified`. Nothing read that flag: `classifyScopedDeletion` marked the
+  // editor's entry for deletion, and `baseFromCoveringDeletionScope` handed the later bytes
+  // back as a known base.
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'd/target/sub/keep.bin': 'editor\n', 'u/x': 'v2\n' });
+    const workspace = makeWorkspace(repo);
+    workspace.deletionScopes.set('d', new Map([
+      ['d', { kind: 'dir', digest: '', mode: 0o755 }],
+      ['d/target', { kind: 'dir', digest: '', mode: 0o755, ignoredTree: true }],
+      ['d/target/sub', { kind: 'dir', digest: '', mode: 0o755, unverified: true }],
+      ['d/target/sub/keep.bin', { kind: 'file', digest: 'deadbeef', mode: 0o644, unverified: true }],
+    ]));
+    const conflicts = [];
+    await workspace.removeScopedEntry('d', 'd/target/sub', conflicts);
+    await workspace.removeScopedEntry('d', 'd/target/sub/keep.bin', conflicts);
+    assert.equal(await fs.readFile(path.join(repo, 'd/target/sub/keep.bin'), 'utf8'), 'editor\n',
+      'an unverified entry is never deleted');
+    assert.ok(conflicts.some(entry => entry.rel === 'd/target/sub'), JSON.stringify(conflicts));
+    assert.ok(conflicts.some(entry => entry.rel === 'd/target/sub/keep.bin'), JSON.stringify(conflicts));
+    // An unverified entry has no known base: `kind: 'unknown'`, never its later live bytes.
+    workspace.deletionScopes.set('u', new Map([
+      ['u', { kind: 'dir', digest: '', mode: 0o755 }],
+      ['u/x', { kind: 'file', digest: 'deadbeef', mode: 0o644, bytes: Buffer.from('v2\n'), unverified: true }],
+    ]));
+    assert.equal(workspace.baseFromCoveringDeletionScope('u/x')?.kind, 'unknown');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a recreated directory through a cleared whiteout reconciles against an earlier descendant scope (v0.6.5 Piece 5 review)', async (t) => {
+  // `markOpaque` captured `collectDeletionScope` straight into `deletionScopes`, bypassing
+  // `reconcileDeletionScopeEvidence`: an earlier `f/sub` scope held `v1`, the editor saved
+  // `v2`, and a write through `.wh.f` recorded `v2` as the tree the worker removed, so the
+  // apply deleted the editor's file with zero conflicts.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'a.txt'), 'v1\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removed = await workspace.shell('rm -rf f/sub');
+    assert.equal(removed.isError, false, removed.content);
+    assert.equal(workspace.deletionScopes.get('f/sub')?.get('f/sub/a.txt')?.bytes?.toString('utf8'), 'v1\n');
+
+    // The editor edits the live file the removal hid.
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'a.txt'), 'v2\n');
+    // A hand-made overlay deletion marker for `f`: the write clears it and marks the
+    // recreated `f` opaque, which captures `f`'s scope and must reconcile it.
+    await fs.writeFile(path.join(workspace.upper, '.wh.f'), '');
+    const wrote = await workspace.write('f/new.txt', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.deletionScopes.get('f')?.get('f/sub/a.txt')?.bytes?.toString('utf8'), 'v1\n',
+      'the recreated f scope carries the earlier f/sub truth, not the editor save');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'sub', 'a.txt'), 'utf8'), 'v2\n',
+      'the editor save survives');
+    assert.ok(applied.conflicts.some(entry => entry.rel === 'f/sub/a.txt'), JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'new.txt'), 'utf8'), 'A\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('earlier absent and non-directory bases purge stale descendants and settled paths win (v0.6.5 Piece 5 review)', async () => {
+  // A path recorded absent (or replaced by a leaf) has no descendants: the later scope's
+  // sample of `${baseRel}/...` is not first-seen truth and must be purged. And a path an
+  // even earlier scope settled (verified absent here) is never re-added by a later scope's
+  // entry.
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'f/newdir/sub/editor.txt': 'editor\n' });
+    const workspace = makeWorkspace(repo);
+    workspace.baseSnapshots.set('f/newdir', {
+      bytes: undefined, mode: undefined, kind: 'absent', linkTarget: undefined, digest: undefined,
+    });
+    const scope = new Map([
+      ['f', { kind: 'dir', digest: '' }],
+      ['f/newdir', { kind: 'dir', digest: '' }],
+      ['f/newdir/sub', { kind: 'dir', digest: '' }],
+      ['f/newdir/sub/editor.txt', { kind: 'file', digest: 'deadbeef' }],
+    ]);
+    workspace.reconcileDeletionScopeEvidence('f', scope);
+    assert.equal(scope.has('f/newdir'), false);
+    assert.equal(scope.has('f/newdir/sub'), false, 'an absent base has no descendants');
+    assert.equal(scope.has('f/newdir/sub/editor.txt'), false);
+
+    workspace.baseSnapshots.set('g', {
+      bytes: Buffer.from('A\n'), mode: 0o644, kind: 'file', linkTarget: undefined, digest: 'abc',
+    });
+    const replaced = new Map([
+      ['g', { kind: 'dir', digest: '' }],
+      ['g/inner', { kind: 'dir', digest: '' }],
+      ['g/inner/editor.txt', { kind: 'file', digest: 'deadbeef' }],
+    ]);
+    workspace.reconcileDeletionScopeEvidence('g', replaced);
+    assert.equal(replaced.get('g')?.kind, 'file');
+    assert.equal(replaced.has('g/inner'), false, 'a leaf base has no descendants');
+    assert.equal(replaced.has('g/inner/editor.txt'), false);
+
+    // The earliest scope verified `p/sub/later` absent; a later earlier-scope entry for it
+    // must not re-introduce it into a fresh scope.
+    workspace.deletionScopes.set('p', new Map([
+      ['p', { kind: 'dir', digest: '' }],
+      ['p/sub', { kind: 'dir', digest: '' }],
+    ]));
+    workspace.deletionScopes.set('p/sub', new Map([
+      ['p/sub', { kind: 'dir', digest: '' }],
+      ['p/sub/later', { kind: 'file', digest: 'later' }],
+    ]));
+    const fresh = new Map([
+      ['p/sub', { kind: 'dir', digest: '' }],
+      ['p/sub/later', { kind: 'file', digest: 'live' }],
+    ]);
+    workspace.reconcileDeletionScopeEvidence('p/sub', fresh);
+    assert.equal(fresh.has('p/sub/later'), false, 'an already-settled absent path is not re-added');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an unchanged 0444 ignored output applies without re-copying, and a mode-only change detaches hardlinks (v0.6.5 Piece 5 review)', async () => {
+  // `applyWalkLeaf` re-copied an identical content match through `copyAppliedFile`, which
+  // crashed with EACCES on a read-only (`0444`) ignored destination and duplicated the
+  // mode-only update. The equal-bytes branch now only applies a mode that actually differs.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'ro.bin\nlink.bin\n', 'ro.bin': 'same\n', 'link.bin': 'same\n' });
+    await fs.chmod(path.join(repo, 'ro.bin'), 0o444);
+    await fs.link(path.join(repo, 'link.bin'), path.join(repo, 'backup.bin'));
+    const workspace = makeWorkspace(repo);
+    const wroteRo = await workspace.write('ro.bin', 'same\n');
+    assert.equal(wroteRo.isError, false, wroteRo.content);
+    assert.equal((await fs.lstat(path.join(workspace.upper, 'ro.bin'))).mode & 0o777, 0o444);
+    const wroteLink = await workspace.write('link.bin', 'same\n');
+    assert.equal(wroteLink.isError, false, wroteLink.content);
+    await fs.chmod(path.join(workspace.upper, 'link.bin'), 0o600);
+    // A marker mtime so a rewrite of `ro.bin` (which an identical-content copy would do) is
+    // detectable even when the suite runs as root.
+    const marker = new Date('2001-09-09T01:46:40.000Z');
+    await fs.utimes(path.join(repo, 'ro.bin'), marker, marker);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'ro.bin'), 'utf8'), 'same\n');
+    assert.equal((await fs.lstat(path.join(repo, 'ro.bin'))).mode & 0o777, 0o444);
+    assert.equal((await fs.lstat(path.join(repo, 'ro.bin'))).mtimeMs, marker.getTime(),
+      'identical content is never re-copied over the live file');
+    assert.equal(await fs.readFile(path.join(repo, 'link.bin'), 'utf8'), 'same\n');
+    assert.equal((await fs.lstat(path.join(repo, 'link.bin'))).mode & 0o777, 0o600,
+      'the worker chmod lands');
+    assert.equal((await fs.lstat(path.join(repo, 'backup.bin'))).mode & 0o777, 0o644,
+      'the hardlinked backup keeps its mode');
+    assert.equal((await fs.lstat(path.join(repo, 'backup.bin'))).nlink, 1);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
