@@ -1,5 +1,5 @@
 /** Isolated copy-on-write workspaces over an overlayfs upper/lower pair. */
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -18,6 +18,13 @@ const MAX_SHELL_TIMEOUT_SECS = 600;
 const SHELL_LIVE_HEAD_BUDGET = 24 * 1024;
 const SHELL_SPILL_TAIL_BYTES = 8 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
+/** Largest changed file `workspace.diff()` reads and diffs line-by-line. */
+export const MAX_DIFF_FILE_BYTES = 512 * 1024;
+/** Largest total diff body `workspace.diff()` renders across all changed files. */
+export const MAX_COMBINED_DIFF_BYTES = 2 * 1024 * 1024;
+/** Paths passed to one `getfattr` invocation. */
+const OVERLAY_OPAQUE_BATCH_SIZE = 256;
+const OVERLAY_OPAQUE_XATTR_PATTERN = '^(trusted|user)\\.overlay\\.opaque$';
 const GREP_DEFAULT_MAX_MATCHES = 50;
 const GREP_MAX_MATCHES = 500;
 const GREP_MAX_LINE_CHARS = 500;
@@ -1184,23 +1191,121 @@ function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-async function isOverlayOpaqueDirectory(dir) {
-  // overlayfs on recent kernels may use trusted.overlay.opaque or user.overlay.opaque.
-  // Reading extended attributes without a dependency: parse `getfattr` when present.
-  try {
-    const { execFile } = await import('node:child_process');
-    const out = await new Promise((resolve) => {
-      execFile('getfattr', ['-n', 'trusted.overlay.opaque', '--only-values', dir], (error, stdout) => {
-        if (!error && stdout.trim() === 'y') return resolve(true);
-        execFile('getfattr', ['-n', 'user.overlay.opaque', '--only-values', dir], (error2, stdout2) => {
-          resolve(!error2 && stdout2.trim() === 'y');
-        });
-      });
-    });
-    return out;
-  } catch {
-    return false;
+/**
+ * Decode one path printed by `getfattr`'s `# file: ...` header.
+ *
+ * `getfattr` escapes some pathname bytes (backslash, newline, carriage return) as three-digit
+ * octal sequences such as `\134`, while leaving others raw. Decode octal (and common
+ * backslash escapes) through a byte buffer so UTF-8 pathnames round-trip unchanged.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function decodeGetfattrPath(raw) {
+  if (!raw.includes('\\')) return raw;
+  const simpleEscapes = new Map([
+    ['\\', 0x5c], ['"', 0x22], ['n', 0x0a], ['r', 0x0d],
+    ['t', 0x09], ['a', 0x07], ['b', 0x08], ['f', 0x0c], ['v', 0x0b],
+  ]);
+  const bytes = [];
+  for (let index = 0; index < raw.length;) {
+    const char = raw[index];
+    if (char === '\\' && index + 1 < raw.length) {
+      const octal = /^[0-7]{3}/.exec(raw.slice(index + 1, index + 4));
+      if (octal !== null) {
+        bytes.push(parseInt(octal[0], 8));
+        index += 4;
+        continue;
+      }
+      const next = raw[index + 1];
+      if (simpleEscapes.has(next)) {
+        bytes.push(simpleEscapes.get(next));
+        index += 2;
+        continue;
+      }
+    }
+    const literal = String.fromCodePoint(raw.codePointAt(index));
+    for (const byte of Buffer.from(literal, 'utf8')) bytes.push(byte);
+    index += literal.length;
   }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * Run one `getfattr` dump over a chunk of paths, returning its raw stdout.
+ *
+ * `getfattr -d -m <pattern>` dumps both the `trusted.overlay.opaque` and
+ * `user.overlay.opaque` attributes (when present) in one process, instead of probing the two
+ * names with two sequential spawns per directory. Exit status 1 can mean "no matching
+ * attribute" or "a path vanished": stdout is still returned for the paths it did read. A
+ * host without `getfattr` reports `unavailable` so callers return an empty set gracefully.
+ *
+ * @param {string[]} chunk
+ * @returns {Promise<{ unavailable: boolean, stdout: string }>}
+ */
+function runGetfattrDump(chunk) {
+  return new Promise((resolve) => {
+    execFile(
+      'getfattr',
+      ['-h', '-d', '-m', OVERLAY_OPAQUE_XATTR_PATTERN, '--absolute-names', '--', ...chunk],
+      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
+      (error, stdout) => {
+        if (error?.code === 'ENOENT') {
+          resolve({ unavailable: true, stdout: '' });
+          return;
+        }
+        resolve({ unavailable: false, stdout: typeof stdout === 'string' ? stdout : '' });
+      },
+    );
+  });
+}
+
+/**
+ * Batch-query which directories among `dirs` carry an overlayfs opaque xattr.
+ *
+ * Overlayfs on recent kernels may use `trusted.overlay.opaque` or `user.overlay.opaque`.
+ * Reading extended attributes without a dependency: parse `getfattr -h -d -m ...` output for
+ * chunks of paths. Returns the subset of `dirs` whose `trusted`/`user` opaque attribute is
+ * `y`. An empty set comes back when `getfattr` is unavailable (or no path matched).
+ *
+ * @param {string[]} dirs absolute directory paths
+ * @returns {Promise<Set<string>>}
+ */
+export async function batchOverlayOpaqueDirectories(dirs) {
+  const unique = [];
+  const seen = new Set();
+  for (const dir of Array.isArray(dirs) ? dirs : [dirs]) {
+    if (typeof dir !== 'string' || dir.length === 0 || dir.includes('\u0000') || seen.has(dir)) continue;
+    seen.add(dir);
+    unique.push(dir);
+  }
+  const opaque = new Set();
+  for (let start = 0; start < unique.length; start += OVERLAY_OPAQUE_BATCH_SIZE) {
+    const chunk = unique.slice(start, start + OVERLAY_OPAQUE_BATCH_SIZE);
+    const { unavailable, stdout } = await runGetfattrDump(chunk);
+    if (unavailable) return opaque;
+    let current;
+    for (const rawLine of stdout.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line.startsWith('# file: ')) {
+        current = decodeGetfattrPath(line.slice('# file: '.length));
+        continue;
+      }
+      if (current === undefined) continue;
+      if (/^(?:trusted|user)\.overlay\.opaque=(?:"y"|y)$/.test(line)) opaque.add(current);
+    }
+  }
+  return opaque;
+}
+
+async function isOverlayOpaqueDirectory(dir) {
+  const opaque = await batchOverlayOpaqueDirectories([dir]);
+  return opaque.has(dir);
+}
+
+/** Whether a `readdir` result holds the hand-made opaque marker entry. */
+function hasOpaqueMarkerEntry(entries) {
+  return entries.some(entry => (typeof entry === 'string' ? entry : entry?.name) === '.wh..wh..opq');
 }
 
 /**
@@ -1208,11 +1313,17 @@ async function isOverlayOpaqueDirectory(dir) {
  *
  * Overlayfs records that state as an xattr (`trusted.overlay.opaque` / `user.overlay.opaque`),
  * and an overlay materialised by hand names the same state with a `.wh..wh..opq` marker
- * inside the upper directory. `rm -rf d && mkdir d` is what produces it in a worker.
+ * inside the upper directory. `rm -rf d && mkdir d` is what produces it in a worker. A
+ * directory walk should pass the `entries` it already read so the marker check needs no
+ * second `readdir`; single-path callers get one `getfattr` invocation instead of two.
+ *
+ * @param {string} dir
+ * @param {Array<string | { name: string }>} [entries] already-read directory listing
+ * @returns {Promise<boolean>}
  */
-async function isOpaqueUpperDirectory(dir) {
-  const names = await fsp.readdir(dir).catch(() => []);
-  if (names.includes('.wh..wh..opq')) return true;
+async function isOpaqueUpperDirectory(dir, entries = undefined) {
+  const names = entries === undefined ? await fsp.readdir(dir).catch(() => []) : entries;
+  if (hasOpaqueMarkerEntry(names)) return true;
   return isOverlayOpaqueDirectory(dir);
 }
 
@@ -1229,7 +1340,6 @@ async function isOpaqueUpperDirectory(dir) {
  */
 async function markUpperDirectoryOpaque(dir) {
   try {
-    const { execFile } = await import('node:child_process');
     await new Promise((resolve) => {
       execFile('setfattr', ['-n', 'user.overlay.opaque', '-v', 'y', dir], () => resolve(undefined));
     });
@@ -1682,6 +1792,63 @@ function unifiedDiff(rel, before, after) {
   for (const line of oldChunk) lines.push(`-${line}`);
   for (const line of newChunk) lines.push(`+${line}`);
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Read at most `maxBytes` from the start of a file, for the binary probe. Returns `undefined`
+ * when the file cannot be opened or read.
+ *
+ * @param {string} filePath
+ * @param {number} maxBytes
+ * @returns {Promise<Buffer | undefined>}
+ */
+async function readFilePrefix(filePath, maxBytes) {
+  let handle;
+  try {
+    handle = await fsp.open(filePath, 'r');
+  } catch {
+    return undefined;
+  }
+  try {
+    const length = Math.max(0, maxBytes);
+    const buffer = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await handle.read(buffer, offset, length - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Classify one side of a diff for text rendering without loading giant or binary files.
+ *
+ * Size is checked from the `lstat` before any byte is read. A NUL byte in the first
+ * {@link BINARY_PROBE_BYTES} bytes marks the file binary (git's heuristic); only files that
+ * pass both checks are decoded as UTF-8. Non-regular or unreadable files classify as an
+ * empty text side, matching the previous `readFile` try/catch behaviour.
+ *
+ * @param {string} filePath
+ * @param {import('node:fs').Stats | undefined} stat
+ * @returns {Promise<{ kind: 'text', text: string } | { kind: 'binary', size: number } | { kind: 'too-large', size: number }>}
+ */
+async function classifyDiffSide(filePath, stat) {
+  if (stat === undefined || stat.isFile() !== true) return { kind: 'text', text: '' };
+  if (stat.size > MAX_DIFF_FILE_BYTES) return { kind: 'too-large', size: stat.size };
+  const probe = await readFilePrefix(filePath, Math.min(stat.size, BINARY_PROBE_BYTES));
+  if (probe === undefined) return { kind: 'text', text: '' };
+  if (probe.includes(0)) return { kind: 'binary', size: stat.size };
+  const bytes = await fsp.readFile(filePath).catch(() => undefined);
+  if (bytes === undefined) return { kind: 'text', text: '' };
+  if (bytes.length > MAX_DIFF_FILE_BYTES) return { kind: 'too-large', size: bytes.length };
+  if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) return { kind: 'binary', size: bytes.length };
+  return { kind: 'text', text: bytes.toString('utf8') };
 }
 
 /**
@@ -2385,8 +2552,15 @@ export class OverlayWorkspace {
    * @returns {Promise<void>}
    */
   async recordUpperAncestors(preCommand = undefined) {
+    /** Directories whose opacity still has to be checked, in traversal order. */
+    const opaqueCandidates = new Map();
+    /** Directories known opaque from a `.wh..wh..opq` marker found while reading entries. */
+    const markerDirs = new Set();
     const walk = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+      // The marker names the directory it sits in rather than a path of its own: record the
+      // marker from the listing we already read instead of re-reading the directory later.
+      if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) markerDirs.add(relDir);
       for (const entry of entries) {
         // The opacity marker names the directory it sits in, not a path of its own.
         if (entry.name === '.wh..wh..opq') continue;
@@ -2411,6 +2585,7 @@ export class OverlayWorkspace {
           await this.recordBaseSnapshot(rel, preCommand);
           continue;
         }
+        const ignoredDirectory = stat.isDirectory() && ALWAYS_IGNORED_DIRS.has(entry.name);
         // Both the ancestors and the entry's own base are recorded for a shell-created path,
         // so a command's leaves take part in the same destination checks a file-tool write
         // does (Round-3 R11, R12). The base is the pre-command snapshot, never the live
@@ -2418,14 +2593,49 @@ export class OverlayWorkspace {
         // change to conflict with, not the base the worker wrote from (Round-4 T09).
         await this.recordBaseSnapshot(rel, preCommand);
         if (stat.isDirectory()) {
+          // Only a directory that shadowed a lower directory can hide or delete lower
+          // entries when opaque; a directory that was created where the lower repository
+          // had no directory (or had a leaf) has nothing opaque to delete. A directory whose
+          // deletion scope is already captured needs no second opacity query either.
+          const needsOpacity = this.baseSnapshots.get(rel)?.kind === 'dir'
+            && !this.deletionScopes.has(rel);
+          if (ignoredDirectory) {
+            // Never descend into an always-ignored tree (`.git`, `node_modules`, `target`,
+            // `.venv`, `__pycache__`): its base snapshots are never consulted and walking a
+            // dependency tree's directories used to spawn a getfattr process per directory.
+            // Check only the directory itself for the hand-made marker so a re-created
+            // ignored directory still records its deletion scope.
+            // `.git` changes land through `collectUpperGitMutations`, so its opacity is never
+            // consulted and it needs neither a readdir nor an xattr query here.
+            if (needsOpacity && entry.name !== '.git') {
+              opaqueCandidates.set(rel, upperPath);
+              if (hasOpaqueMarkerEntry(await fsp.readdir(upperPath).catch(() => []))) {
+                markerDirs.add(rel);
+              }
+            }
+            continue;
+          }
+          if (needsOpacity) opaqueCandidates.set(rel, upperPath);
           // `rm -rf d && mkdir d` leaves `d` opaque: the repository tree that stood beneath
           // it at the start of the command is the deletion's whole scope (Round-3 R14).
-          if (await isOpaqueUpperDirectory(upperPath)) await this.captureDeletionScope(rel, preCommand);
           await walk(upperPath, rel);
         }
       }
     };
     await walk(this.upper, '');
+    if (opaqueCandidates.size === 0) return;
+    const xattrCandidates = [];
+    for (const [rel, upperPath] of opaqueCandidates) {
+      if (!markerDirs.has(rel)) xattrCandidates.push(upperPath);
+    }
+    const xattrOpaque = xattrCandidates.length === 0
+      ? new Set()
+      : await batchOverlayOpaqueDirectories(xattrCandidates);
+    for (const [rel, upperPath] of opaqueCandidates) {
+      if (!markerDirs.has(rel) && !xattrOpaque.has(upperPath)) continue;
+      if (this.deletionScopes.has(rel)) continue;
+      await this.captureDeletionScope(rel, preCommand);
+    }
   }
 
   /**
@@ -3901,6 +4111,9 @@ export class OverlayWorkspace {
       reported.add(key);
       changes.push(change);
     };
+    /** Non-ignored upper directories, in traversal order, for one batched opacity query. */
+    const opaqueDirs = [];
+    const markerDirs = new Set();
     const walk = async (dir, relDir) => {
       let entries;
       try {
@@ -3908,6 +4121,7 @@ export class OverlayWorkspace {
       } catch {
         return;
       }
+      if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) markerDirs.add(relDir);
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
         const upperPath = path.join(dir, entry.name);
@@ -3944,9 +4158,7 @@ export class OverlayWorkspace {
           // An opaque upper directory (`rm -rf d && mkdir d`) hides the whole lower tree
           // beneath it: every repository entry it does not re-create is a deletion of this
           // change set, the same one the repository apply performs.
-          if (await isOpaqueUpperDirectory(upperPath)) {
-            await this.reportOpaqueDeletions(upperPath, path.join(this.repoRoot, rel), rel, report);
-          }
+          opaqueDirs.push({ rel, upperPath });
           await walk(upperPath, rel);
           continue;
         }
@@ -3988,6 +4200,23 @@ export class OverlayWorkspace {
       }
     };
     await walk(this.upper, '');
+    if (opaqueDirs.length > 0) {
+      const xattrCandidates = opaqueDirs
+        .filter(candidate => !markerDirs.has(candidate.rel))
+        .map(candidate => candidate.upperPath);
+      const xattrOpaque = xattrCandidates.length === 0
+        ? new Set()
+        : await batchOverlayOpaqueDirectories(xattrCandidates);
+      for (const candidate of opaqueDirs) {
+        if (!markerDirs.has(candidate.rel) && !xattrOpaque.has(candidate.upperPath)) continue;
+        await this.reportOpaqueDeletions(
+          candidate.upperPath,
+          path.join(this.repoRoot, candidate.rel),
+          candidate.rel,
+          report,
+        );
+      }
+    }
     // Always-ignored directory names (node_modules, target, .venv, __pycache__) hold
     // for the whole tree; anything else the repository ignores is asked of git once,
     // in a single batch. Only *ancestor* directories count, so a tracked file named
@@ -4002,31 +4231,81 @@ export class OverlayWorkspace {
   async diff() {
     const changes = await this.changedFiles();
     const files = [];
+    const combinedParts = [];
+    let combinedBytes = 0;
+    let diffBudgetExhausted = false;
     let totalAdded = 0;
     let totalRemoved = 0;
+    const truncationNote = '[truncated: combined diff size cap reached; remaining diffs omitted]\n';
+    const diffBodyBudget = MAX_COMBINED_DIFF_BYTES - Buffer.byteLength(truncationNote, 'utf8');
+    const header = rel => `--- a/${rel}\n+++ b/${rel}\n`;
+    const omitted = rel => `${header(rel)}[diff omitted: combined diff size cap reached]\n`;
     for (const change of changes) {
-      let before = '';
-      let after = '';
+      if (diffBudgetExhausted) {
+        // Remaining paths stay in the file list without reading or rendering their bodies.
+        files.push({
+          rel_path: change.rel,
+          kind: change.kind,
+          diff: omitted(change.rel),
+          added_lines: 0,
+          removed_lines: 0,
+        });
+        continue;
+      }
+      /** @type {{ kind: 'text', text: string } | { kind: 'binary', size: number } | { kind: 'too-large', size: number }} */
+      let before = { kind: 'text', text: '' };
+      /** @type {{ kind: 'text', text: string } | { kind: 'binary', size: number } | { kind: 'too-large', size: number }} */
+      let after = { kind: 'text', text: '' };
       try {
         if (change.kind !== 'created') {
           const lower = path.join(this.repoRoot, change.rel);
           const stat = await lstatOrUndefined(lower);
-          if (stat?.isFile()) before = await fsp.readFile(lower, 'utf8');
+          before = await classifyDiffSide(lower, stat);
         }
         if (change.kind !== 'deleted') {
           const stat = await lstatOrUndefined(change.after);
-          if (stat?.isFile()) after = await fsp.readFile(change.after, 'utf8');
+          after = await classifyDiffSide(change.after, stat);
         }
       } catch {
         /* binary or unreadable changes still appear in the file list */
       }
-      const diffText = change.kind === 'created'
-        ? unifiedDiff(change.rel, '', after)
-        : change.kind === 'deleted'
-          ? unifiedDiff(change.rel, before, '')
-          : unifiedDiff(change.rel, before, after);
+      let diffText;
+      let tooLargeSize;
+      if (after.kind === 'too-large') tooLargeSize = after.size;
+      else if (before.kind === 'too-large') tooLargeSize = before.size;
+      let binarySize;
+      if (after.kind === 'binary') binarySize = after.size;
+      else if (before.kind === 'binary') binarySize = before.size;
+      if (tooLargeSize !== undefined) {
+        diffText = `${header(change.rel)}File too large to diff (${tooLargeSize} bytes)\n`;
+      } else if (binarySize !== undefined) {
+        diffText = `${header(change.rel)}Binary file (${binarySize} bytes)\n`;
+      } else {
+        // Both sides are text here: the union check above ruled out the sized variants.
+        const beforeText = before.kind === 'text' ? before.text : '';
+        const afterText = after.kind === 'text' ? after.text : '';
+        diffText = change.kind === 'created'
+          ? unifiedDiff(change.rel, '', afterText)
+          : change.kind === 'deleted'
+            ? unifiedDiff(change.rel, beforeText, '')
+            : unifiedDiff(change.rel, beforeText, afterText);
+      }
       const added = diffText.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).length;
       const removed = diffText.split('\n').filter(line => line.startsWith('-') && !line.startsWith('---')).length;
+      const diffSize = Buffer.byteLength(diffText, 'utf8');
+      if (combinedBytes + diffSize > diffBodyBudget) {
+        diffBudgetExhausted = true;
+        files.push({
+          rel_path: change.rel,
+          kind: change.kind,
+          diff: omitted(change.rel),
+          added_lines: 0,
+          removed_lines: 0,
+        });
+        continue;
+      }
+      combinedParts.push(diffText);
+      combinedBytes += diffSize;
       files.push({
         rel_path: change.rel,
         kind: change.kind,
@@ -4037,7 +4316,11 @@ export class OverlayWorkspace {
       totalAdded += added;
       totalRemoved += removed;
     }
-    const combined = files.map(file => file.diff).join('');
+    if (diffBudgetExhausted) {
+      // The summary fits because diffs stopped at the budget with room reserved for it.
+      combinedParts.push(truncationNote);
+    }
+    const combined = combinedParts.join('');
     return {
       files,
       combined_diff: combined,
@@ -4566,7 +4849,6 @@ export class OverlayWorkspace {
       const isLink = stat.isSymbolicLink();
       const record = this.baseSnapshots.get(rel);
       const destStat = await lstatOrUndefined(dest);
-      const workerBytes = isLink ? undefined : await fsp.readFile(upperPath).catch(() => undefined);
       const workerLink = isLink ? await fsp.readlink(upperPath).catch(() => undefined) : undefined;
       const writeSymlink = async () => {
         if (workerLink === undefined) {
@@ -4592,6 +4874,7 @@ export class OverlayWorkspace {
         return;
       }
       if (destStat.isFile() === true) {
+        const workerBytes = isLink ? undefined : await fsp.readFile(upperPath).catch(() => undefined);
         const liveBytes = await fsp.readFile(dest).catch(() => undefined);
         if (!isLink && workerBytes !== undefined && liveBytes !== undefined && liveBytes.equals(workerBytes)) return;
         if (liveMatchesBase(record, liveBytes)) {
@@ -4643,8 +4926,12 @@ export class OverlayWorkspace {
      * are skipped; a directory the editor replaced with a non-directory is kept (never
      * `rm`'d) when change-set paths live beneath it, because the engine already decided them.
      */
+    /** Upper directories that shadow a live repository directory, for one batched opacity check. */
+    const opaqueUpperDirs = new Map();
+    const opaqueMarkerDirs = new Set();
     const walkUpper = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+      if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) opaqueMarkerDirs.add(relDir);
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
         if (rel === '.git') continue;
@@ -4703,6 +4990,7 @@ export class OverlayWorkspace {
             continue;
           }
           const destStat = await lstatOrUndefined(dest);
+          const shadowedLiveDirectory = destStat?.isDirectory() === true;
           if (destStat === undefined) {
             await fsp.mkdir(dest, { recursive: true }).catch(() => {});
           } else if (destStat.isDirectory() !== true) {
@@ -4757,28 +5045,10 @@ export class OverlayWorkspace {
             await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
             await fsp.mkdir(dest, { recursive: true }).catch(() => {});
           }
-          if (await isOpaqueUpperDirectory(upperPath)) {
-            const scoped = this.deletionScopes.has(rel);
-            await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel }) => {
-              // The engine already removed (or kept) every hidden entry of the change set.
-              if (changeRels.has(hiddenRel)) return;
-              if (this.writeEscapesRepo(hiddenRel, false)) { block(hiddenRel); return; }
-              if (scoped) {
-                if (await this.removeScopedEntry(rel, hiddenRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
-                return;
-              }
-              // Without a verified deletion scope the hidden live entry cannot be proven to
-              // be the one the worker removed: keep it and report a structural conflict
-              // instead of `rm -rf`-ing it blind (v0.6.4 H12).
-              walkUnpreserved = true;
-              conflicts.push({
-                rel: hiddenRel,
-                kind: 'structural',
-                reason: `structural conflict — the repository entry ${hiddenRel} was hidden by an opaque directory with no verified deletion scope; kept the repository's entry`,
-                candidates: [],
-              });
-            });
-          }
+          // Only a directory that shadowed an existing repository directory can hide lower
+          // entries when opaque (`rm -rf d && mkdir d`); opacity on a directory created where
+          // no lower directory stood deletes nothing.
+          if (shadowedLiveDirectory) opaqueUpperDirs.set(rel, { upperPath, dest });
           await walkUpper(upperPath, rel);
           continue;
         }
@@ -4799,6 +5069,39 @@ export class OverlayWorkspace {
       }
     };
     await walkUpper(this.upper, '');
+    if (opaqueUpperDirs.size > 0) {
+      const xattrCandidates = [];
+      for (const [rel, candidate] of opaqueUpperDirs) {
+        if (!opaqueMarkerDirs.has(rel)) xattrCandidates.push(candidate.upperPath);
+      }
+      const xattrOpaque = xattrCandidates.length === 0
+        ? new Set()
+        : await batchOverlayOpaqueDirectories(xattrCandidates);
+      for (const [rel, candidate] of opaqueUpperDirs) {
+        if (!opaqueMarkerDirs.has(rel) && !xattrOpaque.has(candidate.upperPath)) continue;
+        const { upperPath, dest } = candidate;
+        const scoped = this.deletionScopes.has(rel);
+        await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel }) => {
+          // The engine already removed (or kept) every hidden entry of the change set.
+          if (changeRels.has(hiddenRel)) return;
+          if (this.writeEscapesRepo(hiddenRel, false)) { block(hiddenRel); return; }
+          if (scoped) {
+            if (await this.removeScopedEntry(rel, hiddenRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
+            return;
+          }
+          // Without a verified deletion scope the hidden live entry cannot be proven to
+          // be the one the worker removed: keep it and report a structural conflict
+          // instead of `rm -rf`-ing it blind (v0.6.4 H12).
+          walkUnpreserved = true;
+          conflicts.push({
+            rel: hiddenRel,
+            kind: 'structural',
+            reason: `structural conflict — the repository entry ${hiddenRel} was hidden by an opaque directory with no verified deletion scope; kept the repository's entry`,
+            candidates: [],
+          });
+        });
+      }
+    }
     /** Outcome of the ref/HEAD step: whether `HEAD` conflicted and what it now names. */
     let refsResult = { unpreserved: false, headConflicted: false, appliedHead: this.gitHeadBase };
     if (gitManaged) {
