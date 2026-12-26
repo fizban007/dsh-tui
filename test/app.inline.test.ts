@@ -8472,3 +8472,181 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
     }
   }, 20_000)
 })
+
+describe('v0.6.4 Piece 2B: inline StaticFeed invalidation on thinking mode (M01)', () => {
+  /** How many times `marker` occurs in `text`. */
+  function occurrences(text: string, marker: string): number {
+    return text.split(marker).length - 1
+  }
+
+  /** Mount the App inline at 100x30 with a non-TTY stdout, so Ink prints only committed rows. */
+  function mountInline(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const REASONING = Array.from({ length: 7 }, (_, index) => `REASONLINE${index + 1}`).join('\n')
+
+  /** One settled turn: question, seven-line reasoning block, answer and turn-end. */
+  function oldTurn(): SessionState['items'] {
+    return [
+      { id: 1, kind: 'user', text: 'OLD QUESTION' },
+      { id: 2, kind: 'reasoning', title: 'Old thought', body: REASONING, text: `Old thought\n${REASONING}` },
+      { id: 3, kind: 'assistant', text: 'OLDANSWER' },
+      { id: 4, kind: 'turn-end', outcome: 'completed' },
+    ]
+  }
+
+  it('prints a new panel once and never duplicates the old answer when Ctrl+T folds reasoning (full -> titles)', async () => {
+    const items = oldTurn()
+    const first = baseState(items, { status: 'idle', inFlight: false, thinking: 'full' })
+    const { controller, set } = fakeController(first)
+    const { app, stdin, stdout } = mountInline(controller)
+    await tick()
+    await tick()
+    // `full`: the whole seven-line reasoning block and the answer were committed to <Static>.
+    expect(occurrences(stdout.text(), 'REASONLINE7')).toBe(1)
+    expect(occurrences(stdout.text(), 'OLDANSWER')).toBe(1)
+
+    // Ctrl+T folds reasoning (`full` -> `titles`): the printed items now measure shorter.
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    expect(controller.getSnapshot().thinking).toBe('titles')
+
+    set({
+      ...first,
+      thinking: 'titles',
+      items: [
+        ...items,
+        { id: 5, kind: 'user', text: 'NEWUSER' },
+        { id: 6, kind: 'assistant', text: 'NEWANSWER' },
+        { id: 7, kind: 'turn-end', outcome: 'completed' },
+      ],
+    })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    // The stale prefix count (taken in `full` rows) must not swallow the new turn's rows.
+    expect(occurrences(out, 'NEWUSER')).toBe(1)
+    expect(occurrences(out, 'NEWANSWER')).toBe(1)
+    // And nothing already printed is emitted a second time.
+    expect(occurrences(out, 'OLDANSWER')).toBe(1)
+    expect(occurrences(out, 'REASONLINE1')).toBe(1)
+    expect(occurrences(out, 'REASONLINE7')).toBe(1)
+  }, 20_000)
+
+  it('never reprints the old reasoning block when Ctrl+T expands reasoning (titles -> full)', async () => {
+    const items = oldTurn()
+    const first = baseState(items, { status: 'idle', inFlight: false, thinking: 'titles' })
+    const { controller, set } = fakeController(first)
+    const { app, stdin, stdout } = mountInline(controller)
+    await tick()
+    await tick()
+    expect(occurrences(stdout.text(), 'OLDANSWER')).toBe(1)
+
+    // Ctrl+T expands reasoning (`titles` -> `full`): the printed items now measure taller.
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    expect(controller.getSnapshot().thinking).toBe('full')
+
+    set({
+      ...first,
+      thinking: 'full',
+      items: [
+        ...items,
+        { id: 5, kind: 'user', text: 'NEWUSER' },
+        { id: 6, kind: 'assistant', text: 'NEWANSWER' },
+        { id: 7, kind: 'turn-end', outcome: 'completed' },
+      ],
+    })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    // The stale shorter prefix count must not re-slice the taller layout from inside the
+    // already-printed items: the old answer stays printed once, the reasoning lines that
+    // were folded into one header row are never retroactively emitted, and the new turn
+    // lands once.
+    expect(occurrences(out, 'OLDANSWER')).toBe(1)
+    expect(occurrences(out, 'REASONLINE1')).toBe(0)
+    expect(occurrences(out, 'REASONLINE7')).toBe(0)
+    expect(occurrences(out, 'NEWUSER')).toBe(1)
+    expect(occurrences(out, 'NEWANSWER')).toBe(1)
+  }, 20_000)
+
+  it('advances the printed item boundary across a zero-row commit (reasoning under thinking off)', async () => {
+    const firstItems: SessionState['items'] = [
+      { id: 1, kind: 'user', text: 'FIRST QUESTION' },
+      { id: 2, kind: 'assistant', text: 'FIRSTANSWER' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ]
+    const first = baseState(firstItems, { status: 'idle', inFlight: false, thinking: 'off' })
+    const { controller, set } = fakeController(first)
+    const { app, stdin, stdout } = mountInline(controller)
+    await tick()
+    await tick()
+    const printedFirst = occurrences(stdout.text(), 'FIRSTANSWER')
+    expect(printedFirst).toBe(1)
+
+    // Item 4 is a reasoning block committed while reasoning is off: it renders zero rows, so
+    // nothing may be appended — but the printed item boundary still advances past it.
+    const withZeroRow: SessionState['items'] = [
+      ...firstItems,
+      { id: 4, kind: 'reasoning', title: 'Hidden thought', body: REASONING, text: `Hidden thought\n${REASONING}` },
+    ]
+    set({ ...first, items: withZeroRow })
+    await tick()
+    await tick()
+    // A zero-row commit prints nothing at all.
+    expect(occurrences(stdout.text(), 'FIRSTANSWER')).toBe(printedFirst)
+    expect(occurrences(stdout.text(), 'REASONLINE1')).toBe(0)
+
+    // Expanding reasoning afterwards and committing a new turn must not resurrect the
+    // zero-row item: its boundary was advanced when it committed, so the new commit starts
+    // after it instead of re-slicing the taller layout from the stale item index.
+    stdin.write('\x14')
+    await tick()
+    await tick()
+    expect(controller.getSnapshot().thinking).toBe('full')
+    set({
+      ...first,
+      thinking: 'full',
+      items: [
+        ...withZeroRow,
+        { id: 5, kind: 'user', text: 'SECOND QUESTION' },
+        { id: 6, kind: 'assistant', text: 'SECONDANSWER' },
+        { id: 7, kind: 'turn-end', outcome: 'completed' },
+      ],
+    })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const out = stdout.text()
+    expect(occurrences(out, 'FIRSTANSWER')).toBe(1)
+    expect(occurrences(out, 'SECOND QUESTION')).toBe(1)
+    expect(occurrences(out, 'SECONDANSWER')).toBe(1)
+    expect(occurrences(out, 'REASONLINE1')).toBe(0)
+    expect(occurrences(out, 'REASONLINE7')).toBe(0)
+  }, 20_000)
+})

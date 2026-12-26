@@ -202,6 +202,19 @@ interface StaticFeed {
    * new layout instead of trusting a stale row count.
    */
   layoutKey: string
+  /**
+   * The row-height state the printed items were measured under: the reasoning mode
+   * (`Ctrl+T` toggles `full` <-> `titles`), the expanded-tools flag and the three fold maps.
+   * Any of these changes how tall an already-printed item renders, so a mismatch re-measures
+   * {@link prefixRows} at the current state instead of trusting a stale row count
+   * (v0.6.3 review M01). The fold maps are compared by reference: every toggle replaces the
+   * map it touches, so an unchanged map is an O(1) identity test.
+   */
+  thinking: ThinkingMode
+  expanded: boolean
+  reasoningFolds: ReadonlyMap<number, boolean>
+  toolFolds: ReadonlyMap<string, boolean>
+  turnFolds: ReadonlyMap<number, boolean>
   /** How many leading transcript items have been printed. */
   items: number
   /**
@@ -978,7 +991,11 @@ export function App({
    * The append-only rows Ink's `<Static>` has been given this session (S11): rows already
    * printed stay byte-for-byte as printed and only newly settled items' rows are appended.
    */
-  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, layoutKey: '', items: 0, prefixRows: 0, refs: [], rows: [], generation: 0 })
+  const staticFeed = useRef<StaticFeed>({
+    sessionId: '', width: 0, layoutKey: '', thinking: 'titles', expanded: false,
+    reasoningFolds: new Map(), toolFolds: new Map(), turnFolds: new Map(),
+    items: 0, prefixRows: 0, refs: [], rows: [], generation: 0,
+  })
   /**
    * A private render cache for the one question a resize asks: how many rows the items
    * already printed occupy at the new width. Keeping it apart from `renderCache` means the
@@ -4238,17 +4255,26 @@ export function App({
       // A different session, a replayed transcript or a replaced item: start a fresh feed and
       // let `<Static>` remount with a new key, so its printed-row index starts at zero again.
       staticFeed.current = {
-        sessionId: state.sessionId, width: contentWidth, layoutKey: '', items: 0, prefixRows: 0, refs: [],
-        rows: [], generation: feed.generation + 1,
+        sessionId: state.sessionId, width: contentWidth, layoutKey: '', thinking: state.thinking, expanded,
+        reasoningFolds: reasoningOpen, toolFolds: toolOpen, turnFolds: turnOpen,
+        items: 0, prefixRows: 0, refs: [], rows: [], generation: feed.generation + 1,
       }
     }
     const current = staticFeed.current
     // The layout the committed rows are currently laid out through: a width change OR a
     // rail/banner/density change invalidates the cached `prefixRows` just as a resize does.
     const layoutKey = `${contentWidth}:${turnRail.id}:${bannerStyle}:${density}`
+    // Reasoning mode, the expanded flag and any fold map change how tall an already-printed
+    // item renders, so they invalidate the cached `prefixRows` too (v0.6.3 review M01).
+    const layoutSame = current.layoutKey === layoutKey
+      && current.thinking === state.thinking
+      && current.expanded === expanded
+      && current.reasoningFolds === reasoningOpen
+      && current.toolFolds === toolOpen
+      && current.turnFolds === turnOpen
     if (!connectingShell && liveItem > current.items) {
       let printedRows: number
-      if (current.layoutKey === layoutKey) {
+      if (layoutSame) {
         // Same layout: the items already printed occupy exactly `prefixRows` rows of the
         // committed rows laid out at this layout. `rows.length` is not that number — after
         // a resize or layout change between commits the printed rows were wrapped at the
@@ -4280,14 +4306,23 @@ export function App({
       const fresh = committedLines.slice(Math.min(printedRows, committedLines.length))
       if (fresh.length > 0) {
         current.rows = [...current.rows, ...inlineView(false, fresh, width)]
-        current.width = contentWidth
-        current.layoutKey = layoutKey
-        // The committed rows at this width cover every printed item, so they are the index the
-        // next commit starts from — whatever widths the printed rows themselves carry.
-        current.prefixRows = committedLines.length
-        current.items = liveItem
-        current.refs = state.items.slice(0, liveItem)
       }
+      // The bookkeeping advances whenever the item boundary moves, even when the settled
+      // items rendered no rows at all (reasoning under `thinking: 'off'`, an empty tool
+      // block): an item that produces nothing still has to move the boundary, or it would
+      // be re-examined — and re-measured — on every later commit (v0.6.3 review M01).
+      current.width = contentWidth
+      current.layoutKey = layoutKey
+      current.thinking = state.thinking
+      current.expanded = expanded
+      current.reasoningFolds = reasoningOpen
+      current.toolFolds = toolOpen
+      current.turnFolds = turnOpen
+      // The committed rows at this width cover every printed item, so they are the index the
+      // next commit starts from — whatever widths the printed rows themselves carry.
+      current.prefixRows = committedLines.length
+      current.items = liveItem
+      current.refs = state.items.slice(0, liveItem)
     }
     staticRows = current.rows
   }

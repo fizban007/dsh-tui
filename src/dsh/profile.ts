@@ -89,8 +89,9 @@ export function profileDumpArgs(target: ResolvedTarget, patches: readonly string
 // `dsh --profile <name> --dump-config` boots the whole Cordis graph to print the composed
 // profile, which is the single most expensive step of a launch. Its output only changes
 // when one of its inputs changes, so it is cached under the user cache root keyed by a
-// fingerprint over every such input: the `dsh` binary, its own `package.json`, the DSH home
-// and profile, every file the profile mounts plus the home-level patches, every explicit
+// fingerprint over every such input: the `dsh` binary, its own `package.json`, every config
+// file the profile mounts plus the home-level patches (by content hash, so the profile
+// `cordis.yml` the dump itself rewrites does not invalidate the entry), every explicit
 // target patch, and the config-affecting environment. Any mismatch, missing file, stat
 // error or unreadable/corrupt cache falls back to running `dsh` — a cache directory problem
 // must never fail a launch.
@@ -105,13 +106,20 @@ const PROFILE_DUMP_WALK_MAX_FILES = 2_000
 const PROFILE_DUMP_TIMEOUT_MS = 30_000
 /** Output cap for `--dump-config`, matching the synchronous `maxBuffer`. */
 const PROFILE_DUMP_MAX_BYTES = 32 * 1024 * 1024
+/**
+ * Largest config input fingerprinted by content. Profile and patch files are tiny YAML/JSON
+ * documents, so hashing them costs well under a millisecond; anything bigger than this cap
+ * falls back to its stat identity instead of reading it into memory on every launch.
+ */
+const PROFILE_DUMP_HASH_MAX_BYTES = 256 * 1024
 
-/** One file's identity: its resolved path, modification time and size (or that it is gone). */
+/** One file's identity: its resolved path, content hash, stat identity (or that it is gone). */
 interface FileStamp {
   path: string
   realpath?: string
   mtimeMs?: number
   size?: number
+  sha256?: string
   missing?: true
 }
 
@@ -119,6 +127,28 @@ function stampFile(filePath: string): FileStamp {
   try {
     const real = realpathSync(filePath)
     const stat = statSync(real)
+    return { path: filePath, realpath: real, mtimeMs: stat.mtimeMs, size: stat.size }
+  } catch {
+    return { path: filePath, missing: true }
+  }
+}
+
+/**
+ * Identity of one config input by content.
+ *
+ * `dsh --dump-config` rewrites the profile's generated `cordis.yml` (and the profile
+ * directory's mtime) on every launch, even when the bytes are identical. Hashing the
+ * content means a rewrite with the same bytes is the same input — an edit, by contrast,
+ * invalidates immediately even inside one filesystem timestamp tick.
+ */
+function stampContentFile(filePath: string): FileStamp {
+  try {
+    const real = realpathSync(filePath)
+    const stat = statSync(real)
+    if (stat.isFile() && stat.size <= PROFILE_DUMP_HASH_MAX_BYTES) {
+      const digest = createHash('sha256').update(readFileSync(real)).digest('hex')
+      return { path: filePath, realpath: real, size: stat.size, sha256: digest }
+    }
     return { path: filePath, realpath: real, mtimeMs: stat.mtimeMs, size: stat.size }
   } catch {
     return { path: filePath, missing: true }
@@ -220,10 +250,23 @@ function sha256Hex(text: string): string {
 }
 
 /**
+ * The profile config file `dsh --dump-config` rewrites in place: it is an OUTPUT of the
+ * dump, not a user input, so its own rewrite never invalidates a cache entry.
+ */
+function generatedProfileConfig(target: ResolvedTarget): string {
+  return join(target.dshHome, 'profiles', target.profile, 'cordis.yml')
+}
+
+/**
  * Fingerprint of every input the dump output depends on. Equal fingerprints mean the cached
  * dump is still the one `dsh` would print; any change (or any missing file) yields a new one.
+ *
+ * Config inputs are keyed by content hash (see {@link stampContentFile}) and the profile
+ * directory's own mtime is not part of the fingerprint: `dsh` touches both on every run.
+ * `userOnly` drops the generated profile `cordis.yml` so a mid-dump user edit can be told
+ * apart from the dump's own rewrite.
  */
-function profileDumpFingerprint(target: ResolvedTarget, env: NodeJS.ProcessEnv): string {
+function profileDumpFingerprint(target: ResolvedTarget, env: NodeJS.ProcessEnv, userOnly = false): string {
   const bin = dshBin(env)
   const resolved = resolveBinaryPath(bin, env)
   const binary: FileStamp & { bin: string } = resolved === undefined
@@ -232,6 +275,10 @@ function profileDumpFingerprint(target: ResolvedTarget, env: NodeJS.ProcessEnv):
   const dshPackage = binary.missing === true || binary.realpath === undefined
     ? undefined
     : nearestPackageJson(binary.realpath)
+  const generated = generatedProfileConfig(target)
+  const files = profileDumpInputFiles(target)
+    .filter(file => !userOnly || file !== generated)
+    .map(stampContentFile)
   const input = {
     version: PROFILE_DUMP_CACHE_VERSION,
     profile: target.profile,
@@ -239,8 +286,7 @@ function profileDumpFingerprint(target: ResolvedTarget, env: NodeJS.ProcessEnv):
     patches: [...target.patches],
     binary,
     dshPackage: dshPackage === undefined ? undefined : stampFile(dshPackage),
-    folder: stampFile(join(target.dshHome, 'profiles', target.profile)),
-    files: profileDumpInputFiles(target).map(stampFile),
+    files,
     env: profileDumpEnvDigest(env, target.env),
   }
   return sha256Hex(JSON.stringify(input))
@@ -429,13 +475,35 @@ function profileDumpCacheLookup(target: ResolvedTarget, env: NodeJS.ProcessEnv):
   }
 }
 
+/**
+ * Store a dump under the fingerprint measured AFTER it ran.
+ *
+ * `dsh --dump-config` rewrites the profile's generated `cordis.yml` (and the profile
+ * directory's mtime) while it runs, so the fingerprint taken before the spawn is already
+ * stale. Keying the entry on the post-run inputs makes the very next launch a cache hit.
+ * When a user-owned input changed during the run, the printed rows may describe a config
+ * that no longer exists, so nothing is cached at all.
+ */
+function cacheProfileDumpAfterRun(
+  target: ResolvedTarget,
+  env: NodeJS.ProcessEnv,
+  cacheDir: string,
+  cacheFile: string,
+  userDigestBefore: string,
+  dump: ProfileDump,
+): void {
+  if (profileDumpFingerprint(target, env, true) !== userDigestBefore) return
+  writeCachedProfileDump(cacheDir, cacheFile, profileDumpFingerprint(target, env), dump)
+}
+
 export function readProfileDump(target: ResolvedTarget): ProfileDump {
   const env = dshProcessEnv(target)
   const { cacheDir, cacheFile, fingerprint } = profileDumpCacheLookup(target, env)
   const cached = readCachedProfileDump(cacheFile, fingerprint)
   if (cached !== undefined) return cached
+  const userDigestBefore = profileDumpFingerprint(target, env, true)
   const dump = spawnProfileDumpSync(target, env)
-  writeCachedProfileDump(cacheDir, cacheFile, fingerprint, dump)
+  cacheProfileDumpAfterRun(target, env, cacheDir, cacheFile, userDigestBefore, dump)
   return dump
 }
 
@@ -454,9 +522,10 @@ export async function readProfileDumpAsync(target: ResolvedTarget, signal?: Abor
   const { cacheDir, cacheFile, fingerprint } = profileDumpCacheLookup(target, env)
   const cached = readCachedProfileDump(cacheFile, fingerprint)
   if (cached !== undefined) return cached
+  const userDigestBefore = profileDumpFingerprint(target, env, true)
   const dump = await spawnProfileDumpAsync(target, env, signal)
   if (aborted()) throw profileDumpAbortedError()
-  writeCachedProfileDump(cacheDir, cacheFile, fingerprint, dump)
+  cacheProfileDumpAfterRun(target, env, cacheDir, cacheFile, userDigestBefore, dump)
   return dump
 }
 

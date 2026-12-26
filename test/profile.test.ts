@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -454,6 +454,126 @@ setTimeout(() => {}, 60_000)
       expect(alive).toBe(false)
       // An aborted dump never writes a cache entry.
       expect(cacheFiles(fx.cacheHome)).toHaveLength(0)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  /**
+   * Replace the fixture's stub `dsh` with one that behaves like dsh 0.3.0-rc.5: every run
+   * rewrites the profile's generated `cordis.yml` (with `content`) and pushes the profile
+   * directory's mtime forward, while still logging the invocation.
+   */
+  function useRewritingStub(fx: { dir: string; profileDir: string }, content: string): void {
+    const stub = join(fx.dir, 'rewriting-dsh.mjs')
+    const cordis = join(fx.profileDir, 'cordis.yml')
+    const calls = join(fx.dir, 'calls.log')
+    writeFileSync(stub, `#!/usr/bin/env node
+import { appendFileSync, utimesSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(calls)}, 'x')
+writeFileSync(${JSON.stringify(cordis)}, ${JSON.stringify(content)})
+const future = new Date(Date.now() + 5000)
+utimesSync(${JSON.stringify(fx.profileDir)}, future, future)
+process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
+`, 'utf8')
+    chmodSync(stub, 0o755)
+    process.env.DSH_TUI_DSH_BIN = stub
+  }
+
+  it('reuses the cache when dsh rewrites cordis.yml and the profile dir mtime with identical bytes (M06)', async () => {
+    const fx = makeFixture()
+    try {
+      useRewritingStub(fx, '- id: stub\n  disabled: true\n')
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      const dirMtimeBefore = statSync(fx.profileDir).mtimeMs
+      // Run 1 spawns and normalizes nothing: the bytes stay identical. Runs 2-4 must all be
+      // cache hits even though every run bumped cordis.yml's and the profile dir's mtime.
+      for (let index = 0; index < 4; index += 1) {
+        const dump = await readProfileDumpAsync(target)
+        expect(defaultRouteFromDump(dump.rows)).toEqual({ provider: 'stub', model: 'stub-model' })
+      }
+      expect(spawnCount(fx.dir)).toBe(1)
+      expect(statSync(fx.profileDir).mtimeMs).toBeGreaterThan(dirMtimeBefore)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('stores the entry under the post-dump fingerprint when the first run normalizes cordis.yml (M06)', async () => {
+    const fx = makeFixture()
+    try {
+      // The first boot rewrites cordis.yml to its normalized form; later runs rewrite the
+      // same bytes. The cache entry must be keyed on the post-dump inputs, so run 2 hits.
+      writeFileSync(join(fx.profileDir, 'cordis.yml'), '- id: stub\n  disabled:   true\n', 'utf8')
+      useRewritingStub(fx, '- id: stub\n  disabled: true\n')
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      for (let index = 0; index < 4; index += 1) await readProfileDumpAsync(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      expect(readFileSync(join(fx.profileDir, 'cordis.yml'), 'utf8')).toBe('- id: stub\n  disabled: true\n')
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('invalidates the cache on a same-size byte edit of cordis.patch.yml (M06)', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      // Same byte length, written in the same millisecond: only a content hash sees it.
+      writeFileSync(join(fx.profileDir, 'cordis.patch.yml'), '- id: stub\n  disabled: TRUE\n', 'utf8')
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('invalidates the cache on a same-size byte edit of a user --patch (M06)', () => {
+    const fx = makeFixture()
+    try {
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      writeFileSync(fx.patch, '- id: agent-default-modeL\n', 'utf8')
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it('skips writing the cache when a user patch changes while the dump is running (M06)', () => {
+    const fx = makeFixture()
+    try {
+      const stub = join(fx.dir, 'mid-dump-dsh.mjs')
+      writeFileSync(stub, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(join(fx.dir, 'calls.log'))}, 'x')
+appendFileSync(${JSON.stringify(fx.patch)}, '# edited mid-dump\\n')
+process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
+`, 'utf8')
+      chmodSync(stub, 0o755)
+      process.env.DSH_TUI_DSH_BIN = stub
+      const target: ResolvedTarget = {
+        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      }
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(1)
+      // The rows describe a patch the user already changed, so nothing is stored: the next
+      // read must spawn again instead of trusting a stale entry.
+      expect(cacheFiles(fx.cacheHome)).toHaveLength(0)
+      readProfileDump(target)
+      expect(spawnCount(fx.dir)).toBe(2)
     } finally {
       fx.restore()
     }
