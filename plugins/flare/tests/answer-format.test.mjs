@@ -700,6 +700,39 @@ test('larkGrammarAllowsWhitespaceOnly requires real escapes and accepts blank al
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[^\\s]/'), false);
 });
 
+test('larkGrammarAllowsWhitespaceOnly resolves whitespace literals, locals and imports (v0.6.6 A03/A04)', () => {
+  // A03: quoted whitespace literals (space, tab, several spaces) allow blank output.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: " "'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "\\t"'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly("start: '   '"), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | " "'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: " " " "'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" " "'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" "y"'), false);
+  // A03: a locally defined blank rule resolves through its own definition.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: BLANK\nBLANK: /[ ]+/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: BLANK+\nBLANK: " "'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: (BLANK)\nBLANK: /\\s+/'), true);
+  // A04: a local definition wins over a built-in whitespace name.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS\nWS: "ok"'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS*\nWS: "ok"'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: _NL\n_NL: "x"'), false);
+  // A04: an imported whitespace terminal still allows blank output.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS\n%import common.WS'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: SPACE\n%import common.WS -> SPACE'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS\n%import common (WS, WS_INLINE)'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: OTHER\n%import common (WS, WS_INLINE)'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: INT\n%import common.INT'), false);
+  // Cyclic rules fail closed instead of recursing forever.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: a\na: b\nb: a'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: a\na: a'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: a\na: " " | b\nb: a'), true);
+  // Comments are stripped only outside strings and regexes.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "#" # comment'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: " " # comment'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[#]/ # comment'), false);
+});
+
 test('deferred lark rejects a whitespace-only finalization when the grammar requires tokens (v0.6.5 N30)', async () => {
   const { adapter, starts, deleted } = formatAdapter([
     draftTurn({ continuation_id: 'cont-draft-n30' }),

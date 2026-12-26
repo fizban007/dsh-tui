@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -193,4 +194,64 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
       fx.restore()
     }
   })
+})
+
+describe('connect() process-group cleanup (v0.6.6 A02)', () => {
+  it('reaps a slow server wrapper so the CLI exits at --timeout', async () => {
+    const fx = makeFixture()
+    try {
+      // A wrapper that answers `--dump-config` at once but sleeps 2.5 s before starting the
+      // SDK server, so the inherited stdout/stderr pipes are held by a `sleep` grandchild:
+      // killing only the wrapper left that grandchild holding the pipes, keeping the CLI
+      // process alive past a 600 ms `--timeout` until the sleep exited on its own.
+      const stub = join(fx.dir, 'stub-dsh.mjs')
+      const wrapper = join(fx.dir, 'slow-server.sh')
+      writeFileSync(wrapper, [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--dump-config" ]; then',
+        `    exec ${JSON.stringify(process.execPath)} ${JSON.stringify(stub)} "$@"`,
+        '  fi',
+        'done',
+        'sleep 2.5',
+        `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(stub)} "$@"`,
+        '',
+      ].join('\n'), 'utf8')
+      chmodSync(wrapper, 0o755)
+      const configHome = join(fx.dir, 'config')
+      mkdirSync(configHome, { recursive: true })
+      const cli = join(process.cwd(), 'dist', 'cli.js')
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        DSH_TUI_DSH_BIN: wrapper,
+        XDG_CONFIG_HOME: configHome,
+        XDG_CACHE_HOME: join(fx.dir, 'cache-home'),
+        DSH_HOME: fx.dshHome,
+        DSH_TUI_UPDATE_REPO: 'https://example.invalid/r.git',
+      }
+      delete env.DSH_TUI_THEME
+      const startedAt = Date.now()
+      const child = spawn(process.execPath, [cli, 'exec', '--output-format', 'json', '--timeout', '600ms', 'hi'], {
+        cwd: fx.dir,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+      const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+        child.on('error', rejectExit)
+        child.on('close', exitCode => resolveExit(exitCode))
+      })
+      const elapsed = Date.now() - startedAt
+      expect(code).toBe(124)
+      const record = JSON.parse(out.trim()) as Record<string, any>
+      expect(record.type).toBe('error')
+      expect(record.exitCode).toBe(124)
+      expect(record.code).toBe('timeout')
+      // The 600 ms deadline is honoured, not the wrapper's 2.5 s sleep.
+      expect(elapsed).toBeLessThan(1500)
+    } finally {
+      fx.restore()
+    }
+  }, 20_000)
 })

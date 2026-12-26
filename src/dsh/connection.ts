@@ -104,14 +104,47 @@ function waitForExit(child: ChildProcessWithoutNullStreams, ms: number): Promise
   })
 }
 
-async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return
-  child.kill('SIGTERM')
-  await Promise.race([once(child, 'exit'), delay(2000)])
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill('SIGKILL')
-    await Promise.race([once(child, 'exit'), delay(1000)])
+/**
+ * Kill a spawned child and every descendant that inherited its stdio pipes (v0.6.6 A02).
+ *
+ * The child is spawned as its own process group on POSIX, so signalling `-pid` reaches a
+ * wrapper script's grandchildren (`sleep`, an `exec`'d server) along with the child itself.
+ * Without the group kill a grandchild holding the inherited stdout/stderr pipes keeps the
+ * Node event loop alive past `dst exec --timeout` even after the child itself is gone.
+ */
+function killChildTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
+    try { process.kill(-pid, signal) } catch { /* group already gone */ }
   }
+  try { child.kill(signal) } catch { /* already gone */ }
+}
+
+/**
+ * Release every parent-side handle a child holds (v0.6.6 A02): destroying the stdio pipes and
+ * unref-ing the child means a lingering grandchild that inherited them can never keep the
+ * Node event loop alive past the caller's deadline.
+ */
+function releaseChildStreams(child: ChildProcessWithoutNullStreams): void {
+  try { child.stdin?.destroy() } catch { /* already destroyed */ }
+  try { child.stdout?.destroy() } catch { /* already destroyed */ }
+  try { child.stderr?.destroy() } catch { /* already destroyed */ }
+  try { child.unref() } catch { /* already unrefed */ }
+}
+
+async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+  if (child.exitCode === null && child.signalCode === null) {
+    killChildTree(child, 'SIGTERM')
+    await Promise.race([once(child, 'exit'), delay(2000)])
+    if (child.exitCode === null && child.signalCode === null) {
+      killChildTree(child, 'SIGKILL')
+      await Promise.race([once(child, 'exit'), delay(1000)])
+    }
+  }
+  // Reap any group member that outlived the child, then drop the parent-side pipes: a
+  // grandchild that inherited them must not keep this process alive after shutdown.
+  killChildTree(child, 'SIGKILL')
+  releaseChildStreams(child)
 }
 
 export async function connect(options: ConnectOptions): Promise<Connection> {
@@ -172,7 +205,10 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     if (startupDone) return
     startupDone = true
     detachStartupSignals()
-    try { childRef?.kill('SIGKILL') } catch { /* already gone */ }
+    if (childRef !== undefined) {
+      killChildTree(childRef, 'SIGKILL')
+      releaseChildStreams(childRef)
+    }
     removeOverlay()
     process.exit(startupExitCode(signal))
   }
@@ -210,6 +246,11 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     cwd: target.cwd,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
+    // Own process group on POSIX (v0.6.6 A02): a wrapper script around `dsh` leaves its
+    // grandchildren holding the inherited stdio pipes open after the wrapper is killed, which
+    // kept the CLI alive past `--timeout` until they exited on their own. A process group
+    // lets the whole tree be reaped at once.
+    detached: process.platform !== 'win32',
   })
   childRef = child
   const stderrLines: string[] = []
@@ -259,7 +300,8 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     expectedExit = true
     startupDone = true
     detachStartupSignals()
-    try { child.kill('SIGKILL') } catch { /* already gone */ }
+    killChildTree(child, 'SIGKILL')
+    releaseChildStreams(child)
     removeOverlay()
     rejectAbort?.(connectAbortedError())
   }
@@ -311,6 +353,9 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
       // The abort handler already killed the child and removed the overlay: reject cleanly
       // without waiting for a graceful stop.
       detachCallerAbort()
+      // `onCallerAbort` already killed the tree and dropped the pipes; releasing again is
+      // idempotent and covers an abort that landed before the handler ran (v0.6.6 A02).
+      releaseChildStreams(child)
       removeOverlay()
       throw connectAbortedError()
     }
@@ -331,6 +376,11 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     // Fire the graceful shutdown, then wait for the child to leave; signals are the fallback.
     client.request('shutdown', {}, { signal: AbortSignal.timeout(2000) }).catch(() => { /* exit below */ })
     if (!await waitForExit(child, 2500)) await stopChild(child)
+    else {
+      // A graceful exit can still leave an inherited pipe held by a grandchild (v0.6.6 A02).
+      killChildTree(child, 'SIGKILL')
+      releaseChildStreams(child)
+    }
     removeOverlay()
   }
 

@@ -422,29 +422,102 @@ function larkRegexAllowsWhitespaceOnly(pattern) {
 }
 
 /**
- * Whether one alternative of a `start` rule can match blank (empty or whitespace-only) output.
- * @param {string} alternative
- * @returns {boolean}
+ * Strip a `#` comment from one Lark grammar line, keeping a `#` that sits inside a quoted
+ * string or a regular-expression literal (v0.6.6 A03/A04).
+ * @param {string} line
+ * @returns {string}
  */
-function larkAlternativeAllowsWhitespaceOnly(alternative) {
-  // Drop a trailing rule alias (`-> name`): it names the terminal, it does not constrain it.
-  const text = alternative.replace(/->\s*[A-Za-z_][A-Za-z0-9_]*\s*$/, '').trim();
-  if (text.length === 0) return false;
-  // An explicit empty string literal (`start: ""`).
-  if (text === '""' || text === "''") return true;
-  // A rule reference to a whitespace rule, with an optional repetition quantifier (`WS`,
-  // `WS*`, `_NL+`, `WS?`): the rule itself may already be optional or repeated.
-  const reference = /^([A-Za-z_][A-Za-z0-9_]*)\s*([*+?])?$/.exec(text);
-  if (reference !== null) return LARK_WHITESPACE_RULES.test(reference[1]);
-  // A regular expression literal that can match only whitespace (`/\s+/`, `/[\s]*/`, `/ */`).
-  const regex = /^\/(.+)\/[a-z]*$/.exec(text);
-  if (regex !== null) return larkRegexAllowsWhitespaceOnly(regex[1]);
-  return false;
+function stripLarkComment(line) {
+  let out = '';
+  let quote = '';
+  let inRegex = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (quote.length > 0) {
+      out += ch;
+      if (ch === '\\' && index + 1 < line.length) { out += line[index + 1]; index += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (inRegex) {
+      out += ch;
+      if (ch === '\\' && index + 1 < line.length) { out += line[index + 1]; index += 1; continue; }
+      if (ch === '/') inRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; out += ch; continue; }
+    if (ch === '/') { inRegex = true; out += ch; continue; }
+    if (ch === '#') break;
+    out += ch;
+  }
+  return out;
 }
 
 /**
- * Split one Lark rule's right-hand side on its top-level `|` alternatives, keeping `|`
- * inside a regular-expression literal or a quoted string with the alternative it belongs to.
+ * Parse one grammar into its local rule/terminal definitions plus the local names its
+ * `%import` directives bring in (v0.6.6 A03/A04).
+ *
+ * Continuation lines (a leading `|` alternative or extra indentation) join the rule they
+ * belong to, so a multiline `start` rule is one body. Imported symbols that name a Lark
+ * whitespace terminal (`common.WS`, `common.WS_INLINE`, `common.NEWLINE`, aliased or
+ * grouped forms) are recorded as whitespace, so `start: WS` with `%import common.WS` still
+ * allows blank output while a locally defined `WS: "ok"` does not.
+ * @param {string} grammar
+ * @returns {{ defs: Map<string, string>, importedWhitespace: Set<string> }}
+ */
+function parseLarkDefinitions(grammar) {
+  const defs = new Map();
+  const importedWhitespace = new Set();
+  let currentName;
+  let currentBody;
+  const flush = () => {
+    if (currentName !== undefined && !defs.has(currentName)) defs.set(currentName, (currentBody ?? '').trim());
+    currentName = undefined;
+    currentBody = undefined;
+  };
+  for (const rawLine of grammar.split(/\r?\n/)) {
+    const line = stripLarkComment(rawLine);
+    if (line.trim().length === 0) { flush(); continue; }
+    const importMatch = /^\s*%import\s+(.+)$/.exec(line);
+    if (importMatch !== null) {
+      flush();
+      let spec = importMatch[1].trim();
+      let alias;
+      const aliasMatch = /^(.*?)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(spec);
+      if (aliasMatch !== null) { spec = aliasMatch[1].trim(); alias = aliasMatch[2]; }
+      const group = /^(.*?)\(\s*([^)]*)\s*\)$/.exec(spec);
+      const symbols = group !== null
+        ? group[2].split(',').map(part => part.trim().split('.').pop() ?? '').filter(part => part.length > 0)
+        : [spec.split('.').pop() ?? ''].filter(part => part.length > 0);
+      for (const symbol of symbols) {
+        const localName = alias !== undefined && symbols.length === 1 ? alias : symbol;
+        if (LARK_WHITESPACE_RULES.test(symbol) || LARK_WHITESPACE_RULES.test(localName)) {
+          importedWhitespace.add(localName);
+        }
+      }
+      continue;
+    }
+    if (/^\s*%/.test(line)) { flush(); continue; }
+    const defMatch = /^\s*[?!]?([A-Za-z_][A-Za-z0-9_]*(?:\.\d+)?)\s*:\s*(.*)$/.exec(line);
+    if (defMatch !== null) {
+      flush();
+      currentName = defMatch[1].replace(/\.\d+$/, '');
+      currentBody = defMatch[2];
+      continue;
+    }
+    if (currentName !== undefined && (/^\s*\|/.test(line) || /^\s+\S/.test(line))) {
+      currentBody = `${currentBody ?? ''} ${line.trim()}`;
+      continue;
+    }
+    flush();
+  }
+  flush();
+  return { defs, importedWhitespace };
+}
+
+/**
+ * Split one rule body on its top-level `|` alternatives, keeping `|` inside a quoted string,
+ * a regular-expression literal or a parenthesised group with the alternative it belongs to.
  * @param {string} body
  * @returns {string[]}
  */
@@ -453,6 +526,7 @@ function splitLarkAlternatives(body) {
   let current = '';
   let quote = '';
   let inRegex = false;
+  let depth = 0;
   for (let index = 0; index < body.length; index += 1) {
     const ch = body[index];
     if (quote.length > 0) {
@@ -469,11 +543,209 @@ function splitLarkAlternatives(body) {
     }
     if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
     if (ch === '/') { inRegex = true; current += ch; continue; }
-    if (ch === '|') { out.push(current); current = ''; continue; }
+    if (ch === '(') { depth += 1; current += ch; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); current += ch; continue; }
+    if (ch === '|' && depth === 0) { out.push(current); current = ''; continue; }
     current += ch;
   }
   out.push(current);
   return out;
+}
+
+/**
+ * Unescape one Lark string literal's body (`\t`, `\n`, `\"`, `\\`, …) so a whitespace literal
+ * like `"\t"` is recognised as whitespace (v0.6.6 A03).
+ * @param {string} raw
+ * @returns {string}
+ */
+function unescapeLarkString(raw) {
+  let out = '';
+  for (let index = 0; index < raw.length; index += 1) {
+    const ch = raw[index];
+    if (ch !== '\\' || index + 1 >= raw.length) { out += ch; continue; }
+    const next = raw[index + 1];
+    index += 1;
+    switch (next) {
+      case 't': out += '\t'; break;
+      case 'n': out += '\n'; break;
+      case 'r': out += '\r'; break;
+      case 'f': out += '\f'; break;
+      case 'v': out += '\v'; break;
+      case '0': out += '\0'; break;
+      case '\\': out += '\\'; break;
+      case '"': out += '"'; break;
+      case "'": out += "'"; break;
+      default: out += next; break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Tokenize one alternation's sequence of atoms: quoted literals, regex literals, rule
+ * references with an optional quantifier, and parenthesised groups.
+ * @param {string} text
+ * @returns {Array<{ type: 'string', raw: string } | { type: 'regex', pattern: string } | { type: 'ref', name: string } | { type: 'group', inner: string }> | undefined}
+ */
+function tokenizeLarkSequence(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === ' ' || ch === '\t') { index += 1; continue; }
+    if (ch === '"' || ch === "'") {
+      let end = index + 1;
+      let closed = false;
+      while (end < text.length) {
+        if (text[end] === '\\' && end + 1 < text.length) { end += 2; continue; }
+        if (text[end] === ch) { end += 1; closed = true; break; }
+        end += 1;
+      }
+      if (!closed) return undefined;
+      tokens.push({ type: 'string', raw: text.slice(index + 1, end - 1) });
+      index = end;
+      continue;
+    }
+    if (ch === '/') {
+      let end = index + 1;
+      let closed = false;
+      while (end < text.length) {
+        if (text[end] === '\\' && end + 1 < text.length) { end += 2; continue; }
+        if (text[end] === '/') { closed = end > index + 1; end += 1; break; }
+        end += 1;
+      }
+      if (!closed) return undefined;
+      tokens.push({ type: 'regex', pattern: text.slice(index + 1, end - 1) });
+      while (end < text.length && /[a-z]/i.test(text[end])) end += 1;
+      index = end;
+      continue;
+    }
+    if (ch === '(') {
+      let depth = 0;
+      let end = index;
+      let quote = '';
+      let inRegex = false;
+      for (; end < text.length; end += 1) {
+        const c = text[end];
+        if (quote.length > 0) {
+          if (c === '\\') { end += 1; continue; }
+          if (c === quote) quote = '';
+          continue;
+        }
+        if (inRegex) {
+          if (c === '\\') { end += 1; continue; }
+          if (c === '/') inRegex = false;
+          continue;
+        }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '/') { inRegex = true; continue; }
+        if (c === '(') depth += 1;
+        else if (c === ')') {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+      if (depth !== 0) return undefined;
+      tokens.push({ type: 'group', inner: text.slice(index + 1, end) });
+      index = end + 1;
+      if (text[index] === '*' || text[index] === '+' || text[index] === '?') index += 1;
+      continue;
+    }
+    if (ch === ')') return undefined;
+    const refMatch = /^([A-Za-z_][A-Za-z0-9_]*(?:\.\d+)?)(\s*[*+?])?/.exec(text.slice(index));
+    if (refMatch !== null) {
+      tokens.push({ type: 'ref', name: refMatch[1].replace(/\.\d+$/, '') });
+      index += refMatch[0].length;
+      continue;
+    }
+    // Any other atom (`~ n..m`, `[...]` sets, punctuation) is not a whitespace literal.
+    return undefined;
+  }
+  return tokens;
+}
+
+/**
+ * Whether one rule body (alternatives joined by `|`) can match blank (empty or
+ * whitespace-only) output, resolving local definitions with cycle protection.
+ * @param {string} body
+ * @param {Map<string, string>} defs
+ * @param {Set<string>} importedWhitespace
+ * @param {Set<string>} visited
+ * @param {number} depth
+ * @returns {{ allows: boolean, nonEmpty: boolean }}
+ */
+function evaluateLarkAlternatives(body, defs, importedWhitespace, visited, depth) {
+  if (depth > 32) return { allows: false, nonEmpty: false };
+  let allows = false;
+  let nonEmpty = false;
+  for (const rawAlternative of splitLarkAlternatives(body)) {
+    const result = evaluateLarkAlternative(rawAlternative, defs, importedWhitespace, visited, depth);
+    if (result.allows) allows = true;
+    if (result.nonEmpty) nonEmpty = true;
+  }
+  return { allows, nonEmpty };
+}
+
+/**
+ * Whether one alternative can match blank output.
+ * @param {string} alternative
+ * @param {Map<string, string>} defs
+ * @param {Set<string>} importedWhitespace
+ * @param {Set<string>} visited
+ * @param {number} depth
+ * @returns {{ allows: boolean, nonEmpty: boolean }}
+ */
+function evaluateLarkAlternative(alternative, defs, importedWhitespace, visited, depth) {
+  // Drop a trailing rule alias (`-> name`): it names the terminal, it does not constrain it.
+  const text = alternative.replace(/->\s*[A-Za-z_][A-Za-z0-9_]*\s*$/, '').trim();
+  if (text.length === 0) return { allows: true, nonEmpty: false };
+  const tokens = tokenizeLarkSequence(text);
+  if (tokens === undefined || tokens.length === 0) return { allows: false, nonEmpty: false };
+  const results = tokens.map(token => evaluateLarkAtom(token, defs, importedWhitespace, visited, depth + 1));
+  if (tokens.length === 1) return results[0];
+  // A sequence of whitespace atoms (`" " " "`, `WS WS`) matches a blank answer only when
+  // every atom allows blank output and at least one can produce a non-empty whitespace run.
+  const allAllow = results.every(result => result.allows);
+  const anyNonEmpty = results.some(result => result.nonEmpty);
+  return { allows: allAllow && anyNonEmpty, nonEmpty: allAllow && anyNonEmpty };
+}
+
+/**
+ * Whether one token of an alternative can match blank output.
+ * @param {{ type: string, raw?: string, pattern?: string, name?: string, inner?: string }} token
+ * @param {Map<string, string>} defs
+ * @param {Set<string>} importedWhitespace
+ * @param {Set<string>} visited
+ * @param {number} depth
+ * @returns {{ allows: boolean, nonEmpty: boolean }}
+ */
+function evaluateLarkAtom(token, defs, importedWhitespace, visited, depth) {
+  if (token.type === 'string') {
+    const value = unescapeLarkString(token.raw ?? '');
+    const allows = value.trim().length === 0;
+    return { allows, nonEmpty: allows && value.length > 0 };
+  }
+  if (token.type === 'regex') {
+    const allows = larkRegexAllowsWhitespaceOnly(token.pattern ?? '');
+    return { allows, nonEmpty: allows };
+  }
+  if (token.type === 'group') {
+    return evaluateLarkAlternatives(token.inner ?? '', defs, importedWhitespace, visited, depth + 1);
+  }
+  if (token.type === 'ref') {
+    const name = token.name ?? '';
+    if (defs.has(name)) {
+      if (visited.has(name) || depth > 32) return { allows: false, nonEmpty: false };
+      visited.add(name);
+      const resolved = evaluateLarkAlternatives(defs.get(name) ?? '', defs, importedWhitespace, visited, depth + 1);
+      visited.delete(name);
+      return resolved;
+    }
+    if (importedWhitespace.has(name) || LARK_WHITESPACE_RULES.test(name)) {
+      return { allows: true, nonEmpty: true };
+    }
+  }
+  return { allows: false, nonEmpty: false };
 }
 
 /**
@@ -482,40 +754,22 @@ function splitLarkAlternatives(body) {
  * The adapter's answer checks are structural client-side guards; the server enforces the
  * grammar itself. A `stop` finalization with no visible text is always rejected, and a
  * whitespace-only answer (`'   '`) is rejected too unless the grammar's own `start` rule
- * accepts blank output (`start: ""`, `start: WS*`, `start: /\s+/`): a grammar requiring
- * tokens (`start: "ok"`) must never exit 0 on blanks. Only the `start` rule's alternatives
- * are inspected; every other rule stays the server's business.
+ * accepts blank output: a whitespace literal (`""`, `" "`, `"\t"`), a whitespace regex
+ * (`/\s+/`), a locally defined whitespace rule (`BLANK: /[ ]+/`), an imported Lark
+ * whitespace terminal (`%import common.WS`), or one blank alternative of a `|` rule. A
+ * grammar requiring tokens (`start: "ok"`, or `start: WS` with a local `WS: "ok"`) must
+ * never exit 0 on blanks. Local definitions win over built-in whitespace names, and cyclic
+ * rules resolve to `false` instead of recursing forever.
  * @param {string | undefined} grammar
  * @returns {boolean}
  */
 export function larkGrammarAllowsWhitespaceOnly(grammar) {
   if (typeof grammar !== 'string' || grammar.trim().length === 0) return false;
-  const lines = grammar.split(/\r?\n/);
-  let collecting = false;
-  const parts = [];
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/#.*$/, '');
-    if (!collecting) {
-      const match = /^\s*[?!]?start\s*:\s*(.*)$/.exec(line);
-      if (match === null) continue;
-      collecting = true;
-      parts.push(match[1]);
-      continue;
-    }
-    // A continuation line of the same rule: extra indentation or a leading `|` alternative.
-    if (/^\s*\|/.test(line) || (/^\s+\S/.test(line) && !/^\s*[?!]?[A-Za-z_][A-Za-z0-9_]*\s*:/.test(line))) {
-      parts.push(line);
-      continue;
-    }
-    break;
-  }
-  const body = parts.join(' ').replace(/->\s*[A-Za-z_][A-Za-z0-9_]*/g, '').trim();
-  if (body.length === 0) return false;
-  const alternatives = splitLarkAlternatives(body).map(part => part.trim()).filter(part => part.length > 0);
-  if (alternatives.length === 0) return false;
-  // A grammar that allows EITHER tokens OR blank output (`start: "ok" | ""`) permits a blank
-  // answer: any single whitespace-only alternative is enough (v0.6.5 review).
-  return alternatives.some(larkAlternativeAllowsWhitespaceOnly);
+  const { defs, importedWhitespace } = parseLarkDefinitions(grammar);
+  const startBody = defs.get('start');
+  if (startBody === undefined) return false;
+  const visited = new Set(['start']);
+  return evaluateLarkAlternatives(startBody, defs, importedWhitespace, visited, 0).allows;
 }
 
 /**

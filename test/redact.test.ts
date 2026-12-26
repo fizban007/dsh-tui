@@ -891,6 +891,99 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
     expect(out.includes('[redacted]')).toBe(true)
   })
 
+  it('never splits a configured secret across the bounded lookback cut (v0.6.6 G04)', () => {
+    // The lookback fast path emits ordinary whitespace-free text 64 characters at a time.
+    // A configured secret sitting across that cut used to be sliced so neither half matched
+    // `redactSecrets`. Every offset around the cut — padded to 60 characters on the right so
+    // the cut lands inside the secret — must still redact the whole literal.
+    const secret = 'TESTSECRET0123456789'
+    const secrets = [secret]
+    const fragments = ['TESTSECRET', '0123456789', secret]
+    for (let prefix = 40; prefix <= 64; prefix += 1) {
+      const text = `${'x'.repeat(prefix)}${secret}${'x'.repeat(60)}`
+      const expected = redactSecrets(text, secrets)
+      expect(expected).not.toContain('TESTSECRET')
+      // One push and 1-character pushes both deliver the exact redacted text.
+      const whole = createStreamingSecretRedactor(() => secrets)
+      const single = whole.push(text) + whole.flush()
+      expect(single, `prefix ${prefix} (single push)`).toBe(expected)
+      expect(single, `prefix ${prefix} (single push)`).not.toContain('TESTSECRET')
+      const char = createStreamingSecretRedactor(() => secrets)
+      let out = ''
+      const chunks: string[] = []
+      for (const ch of text) {
+        const piece = char.push(ch)
+        if (piece.length > 0) chunks.push(piece)
+        out += piece
+      }
+      const tail = char.flush()
+      if (tail.length > 0) chunks.push(tail)
+      out += tail
+      expect(out, `prefix ${prefix} (1-char pushes)`).toBe(expected)
+      for (const chunk of chunks) {
+        for (const fragment of fragments) {
+          expect(chunk.includes(fragment), `prefix ${prefix}: ${JSON.stringify(chunk)} leaked ${fragment}`).toBe(false)
+        }
+      }
+    }
+    // The bounded window check keeps the lookback fast path linear: a 16,000-character
+    // single-char stream with a configured secret at the cut still finishes quickly.
+    const long = `${'x'.repeat(50)}${secret}${'x'.repeat(16_000)}`
+    const redactor = createStreamingSecretRedactor(() => secrets)
+    const started = performance.now()
+    let out = ''
+    for (const ch of long) out += redactor.push(ch)
+    out += redactor.flush()
+    const elapsed = performance.now() - started
+    expect(out).toBe(redactSecrets(long, secrets))
+    expect(out).not.toContain('TESTSECRET')
+    expect(elapsed).toBeLessThan(ciBudget(200, 800))
+  })
+
+  it('keeps a URL credential suppressed past a tab after overflow (v0.6.6 G05)', () => {
+    // WHATWG `new URL` strips tabs from a password, so `urlHoldStart` keeps a tab inside a
+    // URL candidate. Overflow suppression used to end at any `\s` (including `\t`) and then
+    // emitted `\tPRIVATE@host` verbatim; URL ambiguity must suppress until non-tab whitespace.
+    const text = `https://u:${'a'.repeat(8_300)}\tPRIVATE@host `
+    const forbidden = ['PRIVATE', '@host', 'PRIVATE@host', 'a'.repeat(50)]
+    const charStream = createStreamingSecretRedactor(() => [])
+    let out = ''
+    const chunks: string[] = []
+    for (const ch of text) {
+      const piece = charStream.push(ch)
+      if (piece.length > 0) chunks.push(piece)
+      out += piece
+    }
+    const tail = charStream.flush()
+    if (tail.length > 0) chunks.push(tail)
+    out += tail
+    for (const chunk of chunks) {
+      for (const leak of forbidden) {
+        expect(chunk.includes(leak), `${JSON.stringify(chunk)} leaked ${JSON.stringify(leak)}`).toBe(false)
+      }
+    }
+    expect(out).toContain('[redacted]')
+    expect(out.endsWith(' ')).toBe(true)
+    // The overflow may land in any single chunk, including one carrying the tab and the
+    // secret suffix: no delivered piece may leak the credential.
+    for (const cut of [8_290, 8_310, 8_315, 8_318, 8_323, text.length - 1]) {
+      const redactor = createStreamingSecretRedactor(() => [])
+      const pieces: string[] = []
+      const head = redactor.push(text.slice(0, cut))
+      if (head.length > 0) pieces.push(head)
+      const rest = redactor.push(text.slice(cut))
+      if (rest.length > 0) pieces.push(rest)
+      const end = redactor.flush()
+      if (end.length > 0) pieces.push(end)
+      for (const piece of pieces) {
+        for (const leak of forbidden) {
+          expect(piece.includes(leak), `cut ${cut}: ${JSON.stringify(piece)} leaked ${JSON.stringify(leak)}`).toBe(false)
+        }
+      }
+      expect(pieces.join('')).toContain('[redacted]')
+    }
+  })
+
   it('keeps long-token continuation context exact across mid-token cuts (v0.6.5 N15)', () => {
     const cases: Array<[string, string[]]> = [
       [`${'x'.repeat(300)}?access_token=SECRETVALUE`, []],

@@ -661,6 +661,38 @@ function avoidMatchSplits(text: string, cut: number, secrets: readonly string[])
 }
 
 /**
+ * Pull `cut` back so it never falls inside a complete configured secret occurrence
+ * (v0.6.6 G04).
+ *
+ * The bounded lookback fast path emits ordinary whitespace-free text 64 characters at a
+ * time; a configured secret sitting right across that cut would be split so neither half
+ * matched `redactSecrets`. Unlike {@link avoidMatchSplits}, this only inspects the bounded
+ * window a straddling match can start in (`[cut - length + 1, cut)`), so the work per push
+ * stays `O(numSecrets * longestSecret)` — independent of the buffer length — and a 16k
+ * single-character stream remains linear. Loops while `bound` lowers in case lowering the
+ * cut exposes an earlier overlapping secret.
+ */
+function avoidLiteralSplits(text: string, cut: number, secrets: readonly string[]): number {
+  let bound = cut
+  for (;;) {
+    let lowered = bound
+    for (const secret of secrets) {
+      const length = secret.length
+      if (length === 0 || lowered === 0) continue
+      const from = Math.max(0, lowered - length + 1)
+      for (let at = from; at < lowered; at += 1) {
+        if (at + length > lowered && text.startsWith(secret, at)) {
+          lowered = at
+          break
+        }
+      }
+    }
+    if (lowered === bound) return bound
+    bound = lowered
+  }
+}
+
+/**
  * Longest ambiguous credential token the streaming redactor buffers before it redacts the
  * token and suppresses the rest of it (v0.6.5 N15): an unresolved `sk-…`, `Bearer …` or URL
  * credential stream never grows the buffer — or the work per push — without bound.
@@ -674,6 +706,13 @@ const ALNUM_START = /^[A-Za-z0-9]/
 const STREAM_DELIMITER = /[\s"']/
 /** The delimiter that ends a suppressed unresolved candidate: whitespace (v0.6.5 review). */
 const STREAM_WHITESPACE = /\s/
+/**
+ * The delimiter that ends a suppressed URL candidate (v0.6.6 G05): the same non-tab
+ * whitespace class {@link urlHoldStart} keeps a URL inside, because WHATWG `new URL`
+ * strips tabs from a password (`https://u:…\tPRIVATE@host`) — stopping suppression at a
+ * tab would release the rest of the credential verbatim.
+ */
+const STREAM_URL_DELIMITER = /[ \n\r\f\v]/
 
 function longestSecret(secrets: readonly string[]): number {
   let longest = 0
@@ -764,7 +803,14 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
    * pattern's own `[^\s"']+` token class.
    */
   const overflowAmbiguous = (out: string): string => {
-    suppressDelimiter = /^["']?authorization/i.test(pending) ? STREAM_DELIMITER : STREAM_WHITESPACE
+    // The delimiter that ends suppression must match the ambiguity that overflowed
+    // (v0.6.6 G05): a quoted `Authorization: Bearer …` header may stop at its closing quote
+    // (the header pattern's own `[^\s"']+` class); a URL keeps tabs inside its userinfo
+    // (WHATWG `new URL` strips them from a password), so only non-tab whitespace ends it;
+    // anything else ends at ordinary whitespace.
+    suppressDelimiter = /^["']?authorization/i.test(pending)
+      ? STREAM_DELIMITER
+      : pending.includes('://') ? STREAM_URL_DELIMITER : STREAM_WHITESPACE
     out += '[redacted]'
     pending = ''
     cont = undefined
@@ -809,16 +855,24 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
         const bearer = bearerHoldStart(pending)
         const rawUrl = urlHoldStart(pending)
         let urlHold = rawUrl
-        let boundedInactive = false
+        let boundedUrl = false
         const token = pending.slice(rawUrl)
         if (token.length > lookback && !tokenCouldBecomeMatch(token)) {
           // Ordinary whitespace-free text: keep only the small lookback tail so the buffer
           // and the work per push stay bounded (v0.6.5 N15).
           urlHold = pending.length - lookback
-          boundedInactive = true
+          boundedUrl = true
         }
         let cut = Math.min(literal, tokenHold, bearer, urlHold)
-        if (cut > 0 && !boundedInactive) cut = avoidMatchSplits(pending, cut, current)
+        // The bounded lookback is only the binding hold when no literal, token-shape or
+        // Bearer hold pulls the cut earlier (v0.6.6 G04). On that fast path the whole-buffer
+        // `avoidMatchSplits` scan is skipped in favour of the bounded literal window check,
+        // so a configured secret sitting across the 64-character cut is never split while
+        // the per-push cost stays independent of the buffer length.
+        const boundedInactive = boundedUrl && cut === urlHold && urlHold === pending.length - lookback
+        if (cut > 0) cut = boundedInactive
+          ? avoidLiteralSplits(pending, cut, current)
+          : avoidMatchSplits(pending, cut, current)
         if (cut <= 0) {
           if (pending.length > STREAM_COARSE_WINDOW) {
             if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out)
