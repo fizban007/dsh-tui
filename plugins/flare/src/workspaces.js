@@ -1896,17 +1896,22 @@ function parsePackedRefs(text) {
  * Only a normal checkout (`.git` is a directory inside the repository) has its refs inside
  * the overlay's upper layer; a linked worktree's refs live in an external gitdir whose
  * mutations never enter the upper layer.
+ * `headOid` is the commit `.git/HEAD` resolved to at open time: the raw OID when `HEAD` was
+ * detached, or the baseline tip of the branch a symbolic `HEAD` named (following loose
+ * symbolic chains), and `undefined` when that branch was unborn (v0.6.5 N05). The apply
+ * compares the live branch tip against it instead of re-reading the live `HEAD`, so a
+ * concurrent user commit on the same branch is a conflict rather than a silent overwrite.
  * @param {string} repoRoot canonical repository root
- * @returns {{ snapshot: boolean, head: string | undefined, refs: Map<string, string> }}
+ * @returns {{ snapshot: boolean, head: string | undefined, headOid: string | undefined, refs: Map<string, string> }}
  */
 function readGitRefBase(repoRoot) {
   const dotGit = path.join(repoRoot, '.git');
   const refs = new Map();
   let head;
   try {
-    if (!fs.lstatSync(dotGit).isDirectory()) return { snapshot: false, head: undefined, refs };
+    if (!fs.lstatSync(dotGit).isDirectory()) return { snapshot: false, head: undefined, headOid: undefined, refs };
   } catch {
-    return { snapshot: false, head: undefined, refs };
+    return { snapshot: false, head: undefined, headOid: undefined, refs };
   }
   try {
     head = fs.readFileSync(path.join(dotGit, 'HEAD'), 'utf8').trim();
@@ -1943,7 +1948,62 @@ function readGitRefBase(repoRoot) {
     }
   };
   walk(path.join(dotGit, 'refs'), '', 0);
-  return { snapshot: true, head, refs };
+  return { snapshot: true, head, headOid: resolveHeadOid(dotGit, head, refs), refs };
+}
+
+/**
+ * Resolve `.git/HEAD`'s baseline commit id from the pure-fs snapshot (v0.6.5 N05).
+ *
+ * A detached `HEAD` names its OID directly; a symbolic `HEAD` names a branch whose tip is
+ * the baseline `refs` entry (a symbolic loose ref chain is followed through `.git/` a few
+ * levels). An unborn branch resolves to `undefined`.
+ * @param {string} dotGit absolute `.git` directory
+ * @param {string | undefined} head trimmed `.git/HEAD` contents
+ * @param {Map<string, string>} refs baseline `refs/...` → OID map
+ * @returns {string | undefined}
+ */
+function resolveHeadOid(dotGit, head, refs) {
+  const direct = normalizeGitOid(head);
+  if (direct !== undefined) return direct;
+  const symbolic = /^ref:\s*(\S+)$/.exec(head ?? '');
+  if (symbolic === null) return undefined;
+  let name = symbolic[1];
+  for (let depth = 0; depth < 8; depth += 1) {
+    const known = refs.get(name);
+    if (known !== undefined) return known;
+    let raw;
+    try {
+      raw = fs.readFileSync(path.join(dotGit, name), 'utf8').trim();
+    } catch {
+      return undefined;
+    }
+    const pointer = /^ref:\s*(\S+)$/.exec(raw);
+    if (pointer !== null) {
+      name = pointer[1];
+      continue;
+    }
+    return normalizeGitOid(raw);
+  }
+  return undefined;
+}
+
+/**
+ * Whether a symbolic `HEAD` target is a safe ref name to write into `.git/HEAD` (v0.6.5 N05).
+ *
+ * The ref must live under `refs/`, use Git's ref alphabet, and have none of the sequences
+ * Git itself refuses (`..`, `//`, a leading/trailing `/`, a `/.` component, a `.lock`
+ * suffix, or whitespace/control characters), so a hostile upper `.git/HEAD` can never write
+ * an arbitrary path or ref expression.
+ * @param {unknown} raw
+ * @returns {string | undefined} the trimmed ref name, or `undefined` when unsafe
+ */
+function normalizeSymbolicHeadRef(raw) {
+  const value = String(raw ?? '').trim();
+  if (!/^refs\/[A-Za-z0-9._/-]+$/.test(value)) return undefined;
+  if (value.includes('..') || value.includes('//')) return undefined;
+  if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return undefined;
+  if (value.split('/').some(part => part.length === 0 || part.startsWith('.'))) return undefined;
+  return value;
 }
 
 /**
@@ -2216,6 +2276,14 @@ export class OverlayWorkspace {
     const gitRefBase = readGitRefBase(this.repoRoot);
     /** @type {string | undefined} */
     this.gitHeadBase = gitRefBase.head;
+    /**
+     * The commit `.git/HEAD` resolved to when this workspace opened (v0.6.5 N05): the OID
+     * itself for a detached `HEAD`, or the baseline tip of the branch a symbolic `HEAD`
+     * named (`undefined` for an unborn branch). Never re-read from the live repository at
+     * apply time — a concurrent user commit must be detected, not adopted as the base.
+     * @type {string | undefined}
+     */
+    this.gitHeadOidBase = gitRefBase.headOid;
     /** @type {Map<string, string>} */
     this.gitRefsBase = gitRefBase.refs;
     /** @type {boolean} */
@@ -4126,7 +4194,27 @@ export class OverlayWorkspace {
       });
       return workerBytes !== undefined && candidate === undefined;
     }
-    let renamed = false;
+    let lockOwned = true;
+    /**
+     * Close the lock handle and unlink `.git/index.lock` — exactly once (v0.6.5 N04).
+     *
+     * Every exit path of this method (rename, conflict, early close, `finally`) calls this
+     * idempotent helper. `lockOwned` is cleared BEFORE the unlink, so the cleanup that runs
+     * after a conflict can never remove a `.git/index.lock` another Git writer acquired in
+     * between (previously the conflict path unlinked the lock and the `finally` block then
+     * unlinked a second time, after `preserveIndexCandidate` had yielded to other writers).
+     */
+    const releaseLock = async () => {
+      if (lockHandle !== undefined) {
+        const handle = lockHandle;
+        lockHandle = undefined;
+        await handle.close().catch(() => {});
+      }
+      if (lockOwned) {
+        lockOwned = false;
+        await fsp.rm(lockPath, { force: true }).catch(() => {});
+      }
+    };
     try {
       if (workerBytes === undefined) {
         // The upper index is not a regular file (a symlink or special entry): fall back to
@@ -4152,15 +4240,14 @@ export class OverlayWorkspace {
         await lockHandle.close();
         lockHandle = undefined;
         await fsp.rename(lockPath, dest);
-        renamed = true;
+        // The rename moved our lock file onto the index: it is no longer ours to unlink.
+        lockOwned = false;
         return false;
       }
       // The repository's index changed while this worker ran: keep the repository's index —
       // overwriting it would revert whatever the user staged — and preserve the worker's index
       // beside it so nothing the worker staged is lost either.
-      await lockHandle.close().catch(() => {});
-      lockHandle = undefined;
-      await fsp.rm(lockPath, { force: true }).catch(() => {});
+      await releaseLock();
       const candidate = await this.preserveIndexCandidate(workerBytes);
       conflicts.push({
         rel: '.git/index',
@@ -4170,8 +4257,7 @@ export class OverlayWorkspace {
       });
       return workerBytes !== undefined && candidate === undefined;
     } finally {
-      if (lockHandle !== undefined) await lockHandle.close().catch(() => {});
-      if (!renamed) await fsp.rm(lockPath, { force: true }).catch(() => {});
+      await releaseLock();
     }
   }
 
@@ -4225,8 +4311,11 @@ export class OverlayWorkspace {
    * a concurrent user commit's tip and reflog survive. Each changed `refs/...` is advanced
    * with `git update-ref <ref> <new> <expected-old>` using the OID the repository held when
    * this workspace opened; on divergence the live ref is kept, the worker's commit is saved
-   * to a recovery ref and a structural conflict is recorded. `HEAD` is updated the same way
-   * (`symbolic-ref` for a branch switch, `update-ref --no-deref` for a detached commit).
+   * to a recovery ref and a structural conflict is recorded. `HEAD` is verified and replaced
+   * under `.git/HEAD.lock` (v0.6.5 N05): the live `HEAD` text and, for a symbolic baseline,
+   * the baseline branch tip (`gitHeadOidBase`) must still match before the new contents are
+   * written and renamed into place; any mismatch, lock contention or invalid target is a
+   * `.git/HEAD` conflict that pins a detached worker commit to a recovery ref (N17).
    *
    * @param {{ refs: Map<string, string>, head: string | undefined }} collected
    * @param {Array<{ rel: string, kind: string, reason: string, candidates: string[] }>} conflicts
@@ -4261,71 +4350,151 @@ export class OverlayWorkspace {
     const headRaw = collected.head;
     if (headRaw !== undefined && headRaw !== this.gitHeadBase) {
       const headPath = path.join(this.repoRoot, '.git', 'HEAD');
+      /** The worker's detached commit, when the worker wrote a raw OID into `.git/HEAD`. */
+      const detachedOid = normalizeGitOid(headRaw);
       let liveRaw;
       try {
         liveRaw = fs.readFileSync(headPath, 'utf8').trim();
       } catch {
         liveRaw = undefined;
       }
-      const recordHeadConflict = (reason, recovery) => {
-        if (recovery === undefined && reason.includes('could not preserve')) unpreserved = true;
+      /**
+       * Record a `.git/HEAD` conflict and pin the worker's detached commit (v0.6.5 N17).
+       *
+       * A detached worker `HEAD` is reachable only through `HEAD` itself: keeping the live
+       * `HEAD` without saving the worker's commit under a recovery ref would leave that commit
+       * unreachable once the overlay is disposed. Whenever the worker wrote an OID, it is
+       * pinned to `refs/flare-conflicts/...` and reported as a candidate; a failed pin sets
+       * `unpreserved` so the caller retains the overlay.
+       */
+      const recordHeadConflict = async (reason, recovery) => {
+        let saved = recovery;
+        let text = reason;
+        if (saved === undefined && detachedOid !== undefined) {
+          saved = await this.saveConflictRecoveryRef('HEAD', detachedOid);
+          text = saved === undefined
+            ? `${reason}; could not preserve this worker's commit ${detachedOid}`
+            : `${reason}; saved this worker's commit ${detachedOid} as ${saved}`;
+        }
+        if (detachedOid !== undefined && saved === undefined) unpreserved = true;
         conflicts.push({
           rel: '.git/HEAD',
           kind: 'structural',
-          reason,
-          candidates: recovery === undefined ? [] : [recovery],
+          reason: text,
+          candidates: saved === undefined ? [] : [saved],
         });
       };
       if (liveRaw !== this.gitHeadBase) {
-        recordHeadConflict(
+        await recordHeadConflict(
           `ref conflict — HEAD moved after this worker opened; kept the live HEAD (${liveRaw ?? 'unreadable'}) and this worker's HEAD (${headRaw})`,
-          undefined,
         );
         return unpreserved;
       }
-      const symbolic = /^ref:\s*(\S+)$/.exec(headRaw);
-      if (symbolic !== null) {
-        const result = await runGitCommand(this.repoRoot, ['symbolic-ref', 'HEAD', symbolic[1]]);
-        if (result.code !== 0) {
-          recordHeadConflict(
-            `ref conflict — could not switch HEAD to ${symbolic[1]} (${result.stderr.trim() || 'git symbolic-ref failed'})`,
-            undefined,
+      // Everything below replaces `.git/HEAD` through `.git/HEAD.lock` (v0.6.5 N05): the
+      // file is re-read, the baseline branch tip is re-verified and the new contents are
+      // written, all while holding the lock, so no concurrent `git checkout`/`commit` can
+      // interleave between the verification and the replacement.
+      if (this.writeEscapesRepo('.git/HEAD') || this.writeEscapesRepo('.git/HEAD.lock')) {
+        await recordHeadConflict('ref conflict — .git/HEAD or .git/HEAD.lock escapes the repository; kept the live HEAD');
+        return unpreserved;
+      }
+      const headLockPath = `${headPath}.lock`;
+      let headLockHandle;
+      try {
+        headLockHandle = await fsp.open(headLockPath, 'wx', 0o600);
+      } catch (error) {
+        if (error?.code !== 'EEXIST') {
+          await recordHeadConflict(
+            `ref conflict — could not lock .git/HEAD (${error?.message ?? String(error)}); kept the live HEAD`,
+          );
+          return unpreserved;
+        }
+        // Another Git process holds `.git/HEAD.lock`: keep the live HEAD and the foreign
+        // lock untouched, and pin any detached worker commit (N17).
+        await recordHeadConflict('ref conflict — .git/HEAD.lock is held by another git process; kept the live HEAD');
+        return unpreserved;
+      }
+      let headLockOwned = true;
+      /** Close the HEAD lock handle and unlink `.git/HEAD.lock` at most once (same pattern as N04). */
+      const releaseHeadLock = async () => {
+        if (headLockHandle !== undefined) {
+          const handle = headLockHandle;
+          headLockHandle = undefined;
+          await handle.close().catch(() => {});
+        }
+        if (headLockOwned) {
+          headLockOwned = false;
+          await fsp.rm(headLockPath, { force: true }).catch(() => {});
+        }
+      };
+      try {
+        let lockedRaw;
+        try {
+          lockedRaw = fs.readFileSync(headPath, 'utf8').trim();
+        } catch {
+          lockedRaw = undefined;
+        }
+        if (lockedRaw !== this.gitHeadBase) {
+          await recordHeadConflict(
+            `ref conflict — HEAD moved after this worker opened; kept the live HEAD (${lockedRaw ?? 'unreadable'}) and this worker's HEAD (${headRaw})`,
+          );
+          return unpreserved;
+        }
+        // A symbolic baseline HEAD names the branch the user was on. `.git/HEAD` text stays
+        // the same when the user commits on that branch (even an empty commit), so the text
+        // comparison cannot see it — the baseline branch tip can. Never derive the expected
+        // old value from the live HEAD at apply time (v0.6.5 N05).
+        const baseSymbolic = /^ref:\s*(\S+)$/.exec(this.gitHeadBase ?? '');
+        if (baseSymbolic !== null) {
+          const baseRef = baseSymbolic[1];
+          const rev = await runGitCommand(this.repoRoot, ['rev-parse', '--verify', '--quiet', baseRef]);
+          const liveBaseOid = rev.code === 0 ? normalizeGitOid(rev.stdout) : undefined;
+          if (this.gitHeadOidBase !== undefined) {
+            if (liveBaseOid !== this.gitHeadOidBase) {
+              await recordHeadConflict(
+                `ref conflict — ${baseRef} moved after this worker opened (was ${this.gitHeadOidBase}, now ${liveBaseOid ?? 'unresolvable'}); kept the live HEAD`,
+              );
+              return unpreserved;
+            }
+          } else if (liveBaseOid !== undefined) {
+            await recordHeadConflict(
+              `ref conflict — ${baseRef} was created after this worker opened (now ${liveBaseOid}); kept the live HEAD`,
+            );
+            return unpreserved;
+          }
+        }
+        // Validate what the worker wrote before any byte reaches `.git/HEAD`.
+        const symbolicTarget = /^ref:\s*(.+)$/.exec(headRaw);
+        let nextHead;
+        if (symbolicTarget !== null) {
+          const safeRef = normalizeSymbolicHeadRef(symbolicTarget[1]);
+          if (safeRef === undefined) {
+            await recordHeadConflict(`ref conflict — this worker wrote an invalid symbolic HEAD (${headRaw}); kept the live HEAD`);
+            return unpreserved;
+          }
+          nextHead = `ref: ${safeRef}`;
+        } else if (detachedOid !== undefined) {
+          nextHead = detachedOid;
+        } else {
+          await recordHeadConflict(`ref conflict — this worker wrote an invalid HEAD (${headRaw}); kept the live HEAD`);
+          return unpreserved;
+        }
+        const baseMode = (await lstatOrUndefined(headPath))?.mode;
+        try {
+          await headLockHandle.writeFile(`${nextHead}\n`);
+          await headLockHandle.chmod((baseMode ?? 0o100644) & 0o777).catch(() => {});
+          await headLockHandle.close();
+          headLockHandle = undefined;
+          await fsp.rename(headLockPath, headPath);
+          // The rename moved our lock file onto HEAD: it is no longer ours to unlink.
+          headLockOwned = false;
+        } catch (error) {
+          await recordHeadConflict(
+            `ref conflict — could not update HEAD (${error?.message ?? String(error)}); kept the live HEAD`,
           );
         }
-        return unpreserved;
-      }
-      const newOid = normalizeGitOid(headRaw);
-      if (newOid === undefined) return unpreserved;
-      let expectedOld = normalizeGitOid(this.gitHeadBase ?? '');
-      if (expectedOld === undefined) {
-        // A symbolic base HEAD was detached by the worker: the expected old value is the
-        // commit the live HEAD resolves to right now (unchanged since the base snapshot).
-        const rev = await runGitCommand(this.repoRoot, ['rev-parse', '--verify', 'HEAD']);
-        expectedOld = rev.code === 0 ? normalizeGitOid(rev.stdout) : undefined;
-      }
-      if (expectedOld === undefined) {
-        const recovery = await this.saveConflictRecoveryRef('HEAD', newOid);
-        if (recovery === undefined) unpreserved = true;
-        recordHeadConflict(
-          recovery === undefined
-            ? `ref conflict — could not resolve the live HEAD to verify a detached update; could not preserve this worker's commit ${newOid}`
-            : `ref conflict — could not resolve the live HEAD to verify a detached update; saved this worker's commit ${newOid} as ${recovery}`,
-          recovery,
-        );
-        return unpreserved;
-      }
-      const result = await runGitCommand(this.repoRoot, [
-        'update-ref', '--no-deref', '-m', 'flare worker apply', 'HEAD', newOid, expectedOld,
-      ]);
-      if (result.code !== 0) {
-        const recovery = await this.saveConflictRecoveryRef('HEAD', newOid);
-        if (recovery === undefined) unpreserved = true;
-        recordHeadConflict(
-          recovery === undefined
-            ? `ref conflict — HEAD moved after this worker opened; kept the live HEAD and could not preserve this worker's commit ${newOid}`
-            : `ref conflict — HEAD moved after this worker opened; kept the live HEAD and saved this worker's commit ${newOid} as ${recovery}`,
-          recovery,
-        );
+      } finally {
+        await releaseHeadLock();
       }
     }
     return unpreserved;
