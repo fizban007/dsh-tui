@@ -8,7 +8,7 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
-import { liveEntryChangedFromBase, mergeModifyWorkspaces } from './merge.js';
+import { applyRepoFileMode, atomicReplaceFile, liveEntryChangedFromBase, mergeModifyWorkspaces } from './merge.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
@@ -1184,6 +1184,11 @@ async function lstatOrUndefined(target) {
   }
 }
 
+/** SHA-256 hex digest of a buffer (the digest a base record and a deletion scope store). */
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
 async function isOverlayOpaqueDirectory(dir) {
   // overlayfs on recent kernels may use trusted.overlay.opaque or user.overlay.opaque.
   // Reading extended attributes without a dependency: parse `getfattr` when present.
@@ -2013,8 +2018,16 @@ function runGitCommand(repoRoot, args) {
  * cannot be written is tolerated rather than failing the whole apply.
  */
 async function copyAppliedFile(upperPath, dest, rel, stat) {
-  if (isGitObject(rel) && (await lstatOrUndefined(dest)) !== undefined) return;
+  const existing = await lstatOrUndefined(dest);
+  if (isGitObject(rel) && existing !== undefined) return;
   try {
+    if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
+      // A copy in place would rewrite every hard link that shares `dest`'s inode (v0.6.4
+      // H14): replace through a fresh sibling temp so only this name takes the new bytes.
+      const content = await fsp.readFile(upperPath);
+      await atomicReplaceFile(dest, content, stat.mode & 0o777);
+      return;
+    }
     await fsp.copyFile(upperPath, dest);
     await fsp.chmod(dest, stat.mode).catch(() => {});
   } catch (error) {
@@ -2125,14 +2138,18 @@ const CANDIDATE_RANDOM_SUFFIX_LIMIT = 16;
  * @param {string} repoRoot
  * @param {string} candidateRel repository-relative candidate name
  * @param {Buffer | undefined} bytes
+ * @param {ReadonlySet<string>} [blocked] repository-relative names a pending upper path
+ *   (or an already-allocated candidate) claims: the candidate skips any name in it instead
+ *   of landing where the walk would immediately copy over it (v0.6.4 H12)
  * @returns {Promise<string | undefined>} the name actually written
  */
-async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes) {
+async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes, blocked = undefined) {
   if (bytes === undefined) return undefined;
+  const freeName = rel => !(blocked?.has?.(rel) === true) && !writeEscapesRepo(repoRoot, rel, true);
   await fsp.mkdir(path.dirname(path.join(repoRoot, candidateRel)), { recursive: true });
   for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
     const rel = attempt === 0 ? candidateRel : `${candidateRel}.${attempt}`;
-    if (writeEscapesRepo(repoRoot, rel, true)) continue;
+    if (!freeName(rel)) continue;
     try {
       await fsp.writeFile(path.join(repoRoot, rel), bytes, { flag: 'wx' });
       return rel;
@@ -2144,7 +2161,7 @@ async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes) {
   // the bytes are still preserved instead of being dropped (v0.6.4 L03).
   for (let attempt = 0; attempt < CANDIDATE_RANDOM_SUFFIX_LIMIT; attempt += 1) {
     const rel = `${candidateRel}.${randomBytes(6).toString('hex')}`;
-    if (writeEscapesRepo(repoRoot, rel, true)) continue;
+    if (!freeName(rel)) continue;
     try {
       await fsp.writeFile(path.join(repoRoot, rel), bytes, { flag: 'wx' });
       return rel;
@@ -2217,7 +2234,10 @@ export class OverlayWorkspace {
      * command ran (Round-4 T09) — and are never re-sampled from the live repository
      * afterwards, so an editor save made while the worker ran is a change to conflict with
      * rather than the base (Round-4 T15).
-     * @type {Map<string, { bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget?: string | undefined }>}
+     * `digest` is the SHA-256 of the file bytes (v0.6.4 H12): a gitignored file's base is
+     * hashed by the pre-command snapshot without keeping its bytes, and the apply's ignored
+     * output checks still compare the live bytes against that digest.
+     * @type {Map<string, { bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget?: string | undefined, digest?: string | undefined }>}
      */
     this.baseSnapshots = new Map();
     /**
@@ -2269,6 +2289,35 @@ export class OverlayWorkspace {
    * @returns {Promise<void>}
    */
   /**
+   * Every repository-relative path the upper layer currently holds (v0.6.4 H12).
+   *
+   * Whiteout markers (`.wh.<name>`, character devices) and `.git/` internals are left out:
+   * what remains are the pending staged paths — the ignored outputs the raw walk will copy —
+   * which conflict-candidate allocation must reserve so a candidate never lands at a name a
+   * pending upper path is about to overwrite.
+   *
+   * @returns {Promise<string[]>} pending upper-layer paths, sorted
+   */
+  async listPendingUpperPaths() {
+    const out = [];
+    const walk = async (dir, relDir) => {
+      const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.name === '.wh..wh..opq' || entry.name.startsWith('.wh.')) continue;
+        const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
+        if (rel === '.git' || rel.startsWith('.git/')) continue;
+        const full = path.join(dir, entry.name);
+        const stat = await lstatOrUndefined(full);
+        if (stat === undefined || stat.isCharacterDevice()) continue;
+        out.push(rel);
+        if (stat.isDirectory()) await walk(full, rel);
+      }
+    };
+    await walk(this.upper, '');
+    return out.sort();
+  }
+
+  /**
    * The pre-mutation base of `relative` derived from the first covering deletion scope
    * (v0.6.4 H10).
    *
@@ -2282,7 +2331,7 @@ export class OverlayWorkspace {
    * directory), so its descendants were never read.
    *
    * @param {string} relative repository-relative path
-   * @returns {{ bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget: string | undefined } | undefined}
+   * @returns {{ bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget: string | undefined, digest: string | undefined } | undefined}
    */
   baseFromCoveringDeletionScope(relative) {
     const trimmed = String(relative ?? '').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -2301,6 +2350,7 @@ export class OverlayWorkspace {
         mode: entry.kind === 'file' ? entry.mode : undefined,
         kind: entry.kind,
         linkTarget: entry.linkTarget,
+        digest: entry.kind === 'file' ? entry.digest : undefined,
       };
     }
     // Not in the scope's listing: absent at the removal, unless an ancestor inside the scope
@@ -2314,7 +2364,7 @@ export class OverlayWorkspace {
         return undefined;
       }
     }
-    return { bytes: undefined, mode: undefined, kind: 'absent', linkTarget: undefined };
+    return { bytes: undefined, mode: undefined, kind: 'absent', linkTarget: undefined, digest: undefined };
   }
 
   async recordAncestorKinds(relative, preCommand = undefined) {
@@ -2501,6 +2551,10 @@ export class OverlayWorkspace {
         mode: entry?.kind === 'file' ? entry.mode : undefined,
         kind: entry?.kind ?? 'absent',
         linkTarget: entry?.linkTarget,
+        // The content digest is recorded alongside the bytes (v0.6.4 H12): a gitignored file
+        // is hashed by the pre-command snapshot without keeping its bytes, and a base check
+        // still has to notice an editor save that changed it.
+        digest: entry?.kind === 'file' ? entry.digest : undefined,
       });
       return;
     }
@@ -2509,11 +2563,12 @@ export class OverlayWorkspace {
     const kind = stat === undefined ? 'absent' : entryKindOf(stat);
     if (stat === undefined || !stat.isFile()) {
       const linkTarget = stat?.isSymbolicLink() === true ? await fsp.readlink(lowerPath).catch(() => undefined) : undefined;
-      this.baseSnapshots.set(relative, { bytes: undefined, mode: undefined, kind, linkTarget });
+      this.baseSnapshots.set(relative, { bytes: undefined, mode: undefined, kind, linkTarget, digest: undefined });
       return;
     }
     const bytes = await fsp.readFile(lowerPath).catch(() => undefined);
-    this.baseSnapshots.set(relative, { bytes, mode: stat.mode & 0o777, kind, linkTarget: undefined });
+    const digest = bytes === undefined ? undefined : sha256Hex(bytes);
+    this.baseSnapshots.set(relative, { bytes, mode: stat.mode & 0o777, kind, linkTarget: undefined, digest });
   }
 
   /**
@@ -4278,9 +4333,22 @@ export class OverlayWorkspace {
 
   async applyToRepo() {
     const changes = await this.changedFiles();
+    /**
+     * Every path this workspace's upper layer still holds (v0.6.4 H13): the raw walk copies
+     * these after the merge engine returns, so they are reserved before the engine allocates
+     * any conflict candidate, and every candidate the engine wrote is verified after the walk.
+     */
+    const pendingUpperPaths = await this.listPendingUpperPaths();
+    /** The bytes each conflict candidate the merge engine wrote carries, by candidate name. */
+    const settledCandidateBytes = new Map();
     // The change set is applied by the shared engine — the same code path the parallel
     // merge runs — so single and parallel apply can no longer drift apart.
-    const settled = await mergeModifyWorkspaces(this.repoRoot, [this], { changes });
+    const settled = await mergeModifyWorkspaces(this.repoRoot, [this], {
+      changes,
+      onCandidateBytes: (written) => {
+        for (const [rel, bytes] of written) settledCandidateBytes.set(rel, bytes);
+      },
+    });
     /** The paths of this apply's change set: the engine owns them, the walk skips them. */
     const changeRels = new Set(changes.map(change => change.rel));
     /** Proper ancestors of change-set paths: the walk descends into them for ignored content. */
@@ -4295,6 +4363,200 @@ export class OverlayWorkspace {
     const conflicts = [...settled.conflicts];
     /** True when a conflicted worker index, ref or commit could not be preserved anywhere. */
     let walkUnpreserved = false;
+    /**
+     * Repository-relative names conflict candidates written by the walk must not take: every
+     * pending upper path is about to be copied by the walk, so a candidate landing on one of
+     * those names would be overwritten in the same pass (v0.6.4 H12). Grows as candidates
+     * are allocated so two candidates never share a name either.
+     */
+    const reservedWalkNames = new Set([...pendingUpperPaths, ...settledCandidateBytes.keys()]);
+    /** The bytes each conflict candidate the raw walk wrote carries, by candidate name. */
+    const walkCandidateBytes = new Map();
+    /**
+     * Whether a conflict candidate was already written at `rel` by the merge engine or the
+     * walk: a later step of this pass must never overwrite, remove or turn it into a
+     * directory (v0.6.4 H13).
+     * @param {string} rel repository-relative path
+     * @returns {boolean}
+     */
+    const candidateOwnsLeaf = (rel) => settledCandidateBytes.has(rel) || walkCandidateBytes.has(rel);
+    /**
+     * Preserve the worker's version of a walk-handled path beside the live entry it could
+     * not replace (v0.6.4 H12), returning the candidate's name (or `undefined` on failure).
+     * @param {string} rel repository-relative path
+     * @param {Buffer | undefined} bytes the worker's content, or its symlink target text
+     * @returns {Promise<string | undefined>}
+     */
+    const preserveWalkCandidate = async (rel, bytes) => {
+      if (bytes === undefined) return undefined;
+      let written;
+      try {
+        written = await writeRepoConflictCandidate(this.repoRoot, `${rel}.conflict`, bytes, reservedWalkNames);
+      } catch {
+        written = undefined;
+      }
+      if (written === undefined) return undefined;
+      reservedWalkNames.add(written);
+      walkCandidateBytes.set(written, bytes);
+      return written;
+    };
+    /**
+     * Keep the live entry, preserve the worker's bytes/link target as a candidate and push a
+     * structural conflict naming it. A failed preservation flags the workspace unpreserved so
+     * the caller retains the overlay (v0.6.4 L03).
+     * @param {string} rel repository-relative path
+     * @param {string} upperPath upper-layer path to read the worker's version from
+     * @param {import('node:fs').Stats} stat upper-layer lstat
+     * @param {string} reason conflict reason without the candidate suffix
+     * @returns {Promise<void>}
+     */
+    const keepWalkConflict = async (rel, upperPath, stat, reason) => {
+      let bytes;
+      if (stat.isSymbolicLink()) {
+        const target = await fsp.readlink(upperPath).catch(() => undefined);
+        bytes = target === undefined ? undefined : Buffer.from(target, 'utf8');
+      } else {
+        bytes = await fsp.readFile(upperPath).catch(() => undefined);
+      }
+      const candidate = await preserveWalkCandidate(rel, bytes);
+      if (candidate === undefined) walkUnpreserved = true;
+      conflicts.push({
+        rel,
+        kind: 'structural',
+        reason: candidate === undefined
+          ? `${reason} (the worker's version could not be preserved)`
+          : `${reason} and preserved the worker's version as ${candidate}`,
+        candidates: candidate === undefined ? [] : [candidate],
+      });
+    };
+    /**
+     * Apply one non-`.git/` regular file or symlink from the upper layer to the repository
+     * with the destination checks the merge engine applies to change-set paths (v0.6.4
+     * H12). An ignored output is not in the change set, so the walk owns its destination:
+     * the live entry may only be replaced when it is unchanged from the base this workspace
+     * recorded (or the worker's content already matches it); otherwise the live entry stays
+     * and the worker's version is preserved as a conflict candidate.
+     * @param {string} rel repository-relative path
+     * @param {string} upperPath upper-layer path
+     * @param {import('node:fs').Stats} stat upper-layer lstat
+     * @param {string} dest absolute destination path
+     * @returns {Promise<void>}
+     */
+    const applyWalkLeaf = async (rel, upperPath, stat, dest) => {
+      const isLink = stat.isSymbolicLink();
+      const record = this.baseSnapshots.get(rel);
+      const destStat = await lstatOrUndefined(dest);
+      const workerMode = stat.isFile() ? (stat.mode & 0o777) : undefined;
+      const workerBytes = isLink ? undefined : await fsp.readFile(upperPath).catch(() => undefined);
+      const workerLink = isLink ? await fsp.readlink(upperPath).catch(() => undefined) : undefined;
+      /** Whether the live bytes are exactly the base this workspace recorded. */
+      const liveIsBase = (liveBytes) => {
+        if (liveBytes === undefined || record?.kind !== 'file') return false;
+        if (record.bytes !== undefined) return liveBytes.equals(record.bytes);
+        if (record.digest !== undefined) return sha256Hex(liveBytes) === record.digest;
+        return false;
+      };
+      /** Land the worker's file or symlink at `dest`. */
+      const writeWorker = async () => {
+        await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
+        if (isLink) {
+          if (workerLink === undefined) return;
+          await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+          await fsp.symlink(workerLink, dest).catch(() => {});
+          return;
+        }
+        await copyAppliedFile(upperPath, dest, rel, stat);
+      };
+      if (destStat?.isDirectory() === true) {
+        // A live directory can only be replaced when the worker replaced that directory AND
+        // its deletion scope is captured and verified untouched since (v0.6.4 H09/H12).
+        let replaceable = record?.kind === 'dir';
+        if (replaceable) {
+          const state = await this.replacedDirectoryState(rel);
+          replaceable = state !== undefined && (state.preserved ?? []).length === 0;
+        }
+        if (!replaceable) {
+          await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a directory at ${rel} that this worker's change cannot replace; kept the repository's directory`);
+          return;
+        }
+        await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+        await writeWorker();
+        return;
+      }
+      if (destStat?.isFile() === true) {
+        const liveBytes = await fsp.readFile(dest).catch(() => undefined);
+        if (!isLink) {
+          if (liveBytes !== undefined && workerBytes !== undefined && liveBytes.equals(workerBytes)) {
+            // Identical content: the worker's mode is still owed (a chmod-only change lands
+            // through the hardlink-safe copy), and re-copying keeps apply idempotent.
+            if (record?.kind === 'file' && record.mode !== undefined && workerMode !== undefined && workerMode !== record.mode) {
+              await applyRepoFileMode(this.repoRoot, dest, workerMode);
+            }
+            await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
+            await copyAppliedFile(upperPath, dest, rel, stat);
+            return;
+          }
+          if (liveIsBase(liveBytes)) {
+            await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
+            await copyAppliedFile(upperPath, dest, rel, stat);
+            return;
+          }
+          await keepWalkConflict(
+            rel, upperPath, stat,
+            record?.kind === 'file'
+              ? `structural conflict — the repository file ${rel} changed after this worker staged its ignored output; kept the repository's file`
+              : `structural conflict — the repository holds a regular file at ${rel} that this worker's change cannot replace; kept the repository's file`,
+          );
+          return;
+        }
+        // The worker staged a symlink over a live regular file.
+        if (liveIsBase(liveBytes)) {
+          await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
+          await fsp.rm(dest, { force: true }).catch(() => {});
+          if (workerLink !== undefined) await fsp.symlink(workerLink, dest).catch(() => {});
+          return;
+        }
+        await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a regular file at ${rel} that this worker's symlink cannot replace; kept the repository's file`);
+        return;
+      }
+      if (destStat?.isSymbolicLink() === true) {
+        const liveLink = await fsp.readlink(dest).catch(() => undefined);
+        if (isLink && workerLink !== undefined && liveLink === workerLink) return;
+        if (record?.kind === 'symlink' && record.linkTarget !== undefined && liveLink === record.linkTarget) {
+          await fsp.rm(dest, { force: true }).catch(() => {});
+          await writeWorker();
+          return;
+        }
+        await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds the symlink ${rel} that this worker's change cannot replace; kept the repository's symlink`);
+        return;
+      }
+      if (destStat !== undefined) {
+        await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a special file at ${rel} that this worker's change cannot replace; kept it`);
+        return;
+      }
+      // The live destination is absent.
+      if (record?.kind === 'file' || record?.kind === 'symlink') {
+        // The editor deleted a path the worker staged an ignored output over.
+        let workerUnchanged;
+        if (record.kind === 'file') {
+          workerUnchanged = !isLink && workerBytes !== undefined && (
+            record.bytes !== undefined
+              ? workerBytes.equals(record.bytes)
+              : (record.digest !== undefined && sha256Hex(workerBytes) === record.digest)
+          );
+        } else {
+          workerUnchanged = isLink && workerLink !== undefined && workerLink === record.linkTarget;
+        }
+        if (workerUnchanged) return;
+        await keepWalkConflict(rel, upperPath, stat, `delete-vs-edit conflict — the repository no longer holds ${rel} (deleted after this worker staged the change); kept it deleted`);
+        return;
+      }
+      if (record === undefined || record.kind === 'absent') {
+        await writeWorker();
+        return;
+      }
+      await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository entry ${rel} changed kind after this worker staged the change; kept the repository's entry`);
+    };
     /**
      * Upper-layer ref and `HEAD` changes collected by the walk and applied AFTER it (v0.6.4
      * H07): the walk copies `.git/objects/**` first, so the objects a ref names already
@@ -4327,6 +4589,15 @@ export class OverlayWorkspace {
           // through `git update-ref` and Git maintains its own reflogs.
           if (isMutableGitRefOrLog(rel)) continue;
           if (changeRels.has(rel)) continue;
+          if (candidateOwnsLeaf(rel)) {
+            conflicts.push({
+              rel,
+              kind: 'structural',
+              reason: `structural conflict — the whiteout for ${rel} cannot remove the conflict candidate already written there; kept the candidate`,
+              candidates: [],
+            });
+            continue;
+          }
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
           await this.removeScopedEntry(rel, rel, conflicts, { reportConflicts: false });
           continue;
@@ -4336,6 +4607,15 @@ export class OverlayWorkspace {
           if (targetRel.length === 0) continue;
           if (isMutableGitRefOrLog(targetRel)) continue;
           if (changeRels.has(targetRel)) continue;
+          if (candidateOwnsLeaf(targetRel)) {
+            conflicts.push({
+              rel: targetRel,
+              kind: 'structural',
+              reason: `structural conflict — the whiteout for ${targetRel} cannot remove the conflict candidate already written there; kept the candidate`,
+              candidates: [],
+            });
+            continue;
+          }
           if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
           await this.removeScopedEntry(targetRel, targetRel, conflicts, { reportConflicts: false });
           continue;
@@ -4343,6 +4623,17 @@ export class OverlayWorkspace {
         if (entry.name === '.wh..wh..opq') continue;
         if (stat.isDirectory()) {
           if (this.writeEscapesRepo(rel)) { block(rel); continue; }
+          if (candidateOwnsLeaf(rel)) {
+            // A conflict candidate already stands at this name as a file: the staged
+            // directory cannot replace it (v0.6.4 H13).
+            conflicts.push({
+              rel,
+              kind: 'structural',
+              reason: `structural conflict — the repository holds a conflict candidate at ${rel} that this worker's directory cannot replace; kept the candidate`,
+              candidates: [],
+            });
+            continue;
+          }
           const destStat = await lstatOrUndefined(dest);
           if (destStat === undefined) {
             await fsp.mkdir(dest, { recursive: true }).catch(() => {});
@@ -4384,7 +4675,7 @@ export class OverlayWorkspace {
           }
           if (await isOpaqueUpperDirectory(upperPath)) {
             const scoped = this.deletionScopes.has(rel);
-            await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel, lowerPath, lowerStat }) => {
+            await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel }) => {
               // The engine already removed (or kept) every hidden entry of the change set.
               if (changeRels.has(hiddenRel)) return;
               if (this.writeEscapesRepo(hiddenRel, false)) { block(hiddenRel); return; }
@@ -4392,7 +4683,15 @@ export class OverlayWorkspace {
                 await this.removeScopedEntry(rel, hiddenRel, conflicts, { reportConflicts: false });
                 return;
               }
-              await fsp.rm(lowerPath, { recursive: lowerStat.isDirectory(), force: true }).catch(() => {});
+              // Without a verified deletion scope the hidden live entry cannot be proven to
+              // be the one the worker removed: keep it and report a structural conflict
+              // instead of `rm -rf`-ing it blind (v0.6.4 H12).
+              conflicts.push({
+                rel: hiddenRel,
+                kind: 'structural',
+                reason: `structural conflict — the repository entry ${hiddenRel} was hidden by an opaque directory with no verified deletion scope; kept the repository's entry`,
+                candidates: [],
+              });
             });
           }
           await walkUpper(upperPath, rel);
@@ -4434,23 +4733,22 @@ export class OverlayWorkspace {
         if (stat.isSymbolicLink()) {
           // The link replaces its destination, so only the destination's parent matters.
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
-          await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-          const link = await fsp.readlink(upperPath);
-          await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-          await fsp.symlink(link, dest).catch(() => {});
+        } else if (this.writeEscapesRepo(rel)) {
+          // A copy follows an existing symlink at the destination, so it must not escape.
+          block(rel);
           continue;
         }
-        // A copy follows an existing symlink at the destination, so it must not escape, and
-        // a symlink the editor saved there is replaced without being followed.
-        if (this.writeEscapesRepo(rel)) { block(rel); continue; }
-        const destStat = await lstatOrUndefined(dest);
-        if (destStat?.isSymbolicLink() === true) {
-          await fsp.rm(dest, { force: true }).catch(() => {});
-        } else if (destStat?.isDirectory() === true) {
-          await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+        if (candidateOwnsLeaf(rel)) {
+          // A conflict candidate was already written at this name (v0.6.4 H13): the staged
+          // output never overwrites it — it is preserved beside it instead.
+          await keepWalkConflict(rel, upperPath, stat, `structural conflict — a conflict candidate was already written at ${rel} and this worker's output cannot overwrite it; kept the candidate`);
+          continue;
         }
-        await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-        await copyAppliedFile(upperPath, dest, rel, stat);
+        // A non-`.git/` leaf the change set leaves out (an ignored output) still gets the
+        // merge engine's destination checks: live entries are only replaced when unchanged
+        // from the recorded base, otherwise they are kept and the worker's version is
+        // preserved as a conflict candidate (v0.6.4 H12).
+        await applyWalkLeaf(rel, upperPath, stat, dest);
       }
     };
     await walkUpper(this.upper, '');
@@ -4461,6 +4759,33 @@ export class OverlayWorkspace {
       const refsUnpreserved = await this.applyGitRefs(collectedGitRefs, conflicts);
       if (refsUnpreserved) walkUnpreserved = true;
     }
+    /**
+     * Every conflict candidate this apply wrote — from the merge engine or the raw walk —
+     * must still exist on disk with exactly the bytes it was written for (v0.6.4 H13). A
+     * candidate that was overwritten or removed leaves the overlay's upper layer as the only
+     * copy of that content, so the settlement is flagged unpreserved and the batch keeps this
+     * workspace alive for recovery.
+     * @param {Map<string, Buffer>} expected candidate name → bytes it was written with
+     * @returns {Promise<void>}
+     */
+    const verifyCandidateBytes = async (expected) => {
+      for (const [rel, bytes] of expected) {
+        if (writeEscapesRepo(this.repoRoot, rel, true)) {
+          walkUnpreserved = true;
+          continue;
+        }
+        const candidatePath = path.join(this.repoRoot, rel);
+        const candidateStat = await lstatOrUndefined(candidatePath);
+        if (candidateStat?.isFile() !== true) {
+          walkUnpreserved = true;
+          continue;
+        }
+        const liveBytes = await fsp.readFile(candidatePath).catch(() => undefined);
+        if (liveBytes === undefined || !liveBytes.equals(bytes)) walkUnpreserved = true;
+      }
+    };
+    await verifyCandidateBytes(settledCandidateBytes);
+    await verifyCandidateBytes(walkCandidateBytes);
     const seen = new Set();
     const uniqueConflicts = [];
     for (const conflict of conflicts) {

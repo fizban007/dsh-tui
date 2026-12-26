@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -2262,5 +2263,247 @@ test('an unreadable live subdirectory under a replaced tree is preserved, not de
       await fs.chmod(locked, 0o755).catch(() => {});
       await fs.rm(repo, { recursive: true, force: true });
     }
+  }
+});
+
+test('a 250-character leaf with a hardlinked backup lands through a short sibling temp (v0.6.4 L02)', async () => {
+  // The old temp name prefixed the destination basename, so a legal 250-byte leaf made the
+  // sibling temp exceed NAME_MAX and the apply failed with ENAMETOOLONG instead of landing.
+  const long = 'a'.repeat(250);
+  await onBothApplyPaths(
+    'flare-l02-',
+    async (repo, workspace) => {
+      await fs.writeFile(path.join(repo, long), 'old\n');
+      const wrote = await workspace.write(long, 'worker\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      // The editor saved `f` and linked it as a backup: both names share one inode.
+      await fs.writeFile(path.join(repo, 'backup'), 'old\n');
+      await fs.rm(path.join(repo, long));
+      await fs.link(path.join(repo, 'backup'), path.join(repo, long));
+      assert.equal((await fs.lstat(path.join(repo, long))).nlink, 2);
+    },
+    async (repo, applied, mode) => {
+      assert.equal(await fs.readFile(path.join(repo, long), 'utf8'), 'worker\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'backup'), 'utf8'), 'old\n', mode);
+      assert.equal((await fs.lstat(path.join(repo, long))).nlink, 1, mode);
+      assert.equal(applied.conflicts.some(conflict => conflict.rel === long), false, mode);
+    },
+  );
+});
+
+test('a mode-only chmod detaches a hardlinked destination instead of mutating the backup (v0.6.4 M08)', async (t) => {
+  await onBothApplyPaths(
+    'flare-m08-mode-',
+    async (repo, workspace) => {
+      const f = path.join(repo, 'f');
+      await fs.writeFile(f, 'old\n');
+      await fs.chmod(f, 0o600);
+      const chmod = await workspace.shell('chmod 644 f');
+      assert.equal(chmod.isError, false, chmod.content);
+      // The editor replaced `f` with a hard link to a private backup (both 0600).
+      await fs.writeFile(path.join(repo, 'backup'), 'user\n');
+      await fs.chmod(path.join(repo, 'backup'), 0o600);
+      await fs.rm(f);
+      await fs.link(path.join(repo, 'backup'), f);
+      assert.equal((await fs.lstat(f)).nlink, 2);
+    },
+    async (repo, applied, mode) => {
+      const f = path.join(repo, 'f');
+      const backup = path.join(repo, 'backup');
+      assert.equal((await fs.lstat(f)).mode & 0o777, 0o644, mode);
+      assert.equal((await fs.lstat(backup)).mode & 0o777, 0o600, `${mode}: the backup kept its mode`);
+      assert.equal((await fs.lstat(backup)).nlink, 1, `${mode}: the write landed on a fresh inode`);
+      assert.equal(await fs.readFile(f, 'utf8'), 'user\n', mode);
+      assert.equal(await fs.readFile(backup, 'utf8'), 'user\n', mode);
+      assert.equal(applied.conflicts.some(conflict => conflict.rel === 'f'), false, mode);
+    },
+    t,
+  );
+});
+
+test('a binary conflict plus chmod detaches a hardlinked destination (v0.6.4 M08)', async () => {
+  const base = Buffer.from([0, 1, 2, 3, 0, 255, 0, 7]);
+  const ours = Buffer.from([0, 9, 9, 9, 0, 255, 0, 8]);
+  const theirs = Buffer.from([0, 4, 4, 4, 0, 255, 0, 9]);
+  await onBothApplyPaths(
+    'flare-m08-binary-',
+    async (repo, workspace) => {
+      const f = path.join(repo, 'f');
+      await fs.writeFile(f, base);
+      await fs.chmod(f, 0o600);
+      await fs.writeFile(path.join(workspace.upper, 'f'), theirs);
+      await fs.chmod(path.join(workspace.upper, 'f'), 0o644);
+      await workspace.recordBaseSnapshot('f');
+      await fs.writeFile(path.join(repo, 'backup'), ours);
+      await fs.chmod(path.join(repo, 'backup'), 0o600);
+      await fs.rm(f);
+      await fs.link(path.join(repo, 'backup'), f);
+      assert.equal((await fs.lstat(f)).nlink, 2);
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'binary', mode);
+      assert.equal((await fs.readFile(path.join(repo, 'f'))).equals(ours), true, mode);
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).mode & 0o777, 0o644, mode);
+      assert.equal((await fs.lstat(path.join(repo, 'backup'))).mode & 0o777, 0o600,
+        `${mode}: the binary conflict chmod must not touch the shared inode`);
+      assert.equal((await fs.lstat(path.join(repo, 'backup'))).nlink, 1, mode);
+    },
+  );
+});
+
+test('an ignored output over a live edited file keeps the editor bytes and preserves the worker output (v0.6.4 H12)', async () => {
+  // The raw walk copies ignored outputs straight over the repository: a live edit to the
+  // ignored file the worker had staged used to be overwritten with no conflict. Both apply
+  // paths must keep the editor's bytes; the single-apply walk reports the conflict and
+  // preserves the worker output as a candidate.
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo('flare-h12-edit-');
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      await fs.writeFile(path.join(repo, '.gitignore'), 'f\n');
+      await fs.writeFile(path.join(repo, 'f'), 'old\n');
+      const workspace = makeWorkspace(repo);
+      assert.equal((await workspace.write('f', 'worker\n')).isError, false);
+      await fs.writeFile(path.join(repo, 'f'), 'user\n');
+      const applied = mode === 'single'
+        ? await workspace.applyToRepo()
+        : await mergeModifyWorkspaces(repo, [workspace]);
+      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', `${mode}: the editor file is kept`);
+      if (mode === 'single') {
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.equal(conflict.kind, 'structural');
+        assert.deepEqual(conflict.candidates, ['f.conflict']);
+        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
+          'the worker output is preserved as a candidate');
+        assert.equal(applied.modified_paths.includes('f'), false, 'ignored outputs stay out of the change list');
+      }
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('an ignored output never replaces a live directory the editor created after it was staged (v0.6.4 H12)', async () => {
+  // The worker staged ignored `f` over an absent path; the editor created a directory
+  // `f/new` meanwhile. The single-apply walk used to `rm -rf` the directory to write its
+  // file, silently destroying `f/new`.
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo('flare-h12-absent-');
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      await fs.writeFile(path.join(repo, '.gitignore'), 'f\n');
+      const workspace = makeWorkspace(repo);
+      assert.equal((await workspace.write('f', 'worker\n')).isError, false);
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'user\n');
+      const applied = mode === 'single'
+        ? await workspace.applyToRepo()
+        : await mergeModifyWorkspaces(repo, [workspace]);
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, `${mode}: the editor directory is kept`);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'user\n', `${mode}: the editor file survives`);
+      if (mode === 'single') {
+        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.equal(conflict.kind, 'structural');
+        assert.deepEqual(conflict.candidates, ['f.conflict']);
+        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
+          'the worker output is preserved as a candidate');
+      }
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('an ignored output detects a live change through the recorded digest when bytes were omitted (v0.6.4 H12)', async () => {
+  const repo = await makeRepo('flare-h12-digest-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, '.gitignore'), 'f\n');
+    await fs.writeFile(path.join(repo, 'f'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'worker\n')).isError, false);
+    const record = workspace.baseSnapshots.get('f');
+    assert.equal(typeof record?.digest, 'string', 'the base records the content digest');
+    // Simulate a base recorded from a pre-command snapshot of an ignored file: digest only.
+    workspace.baseSnapshots.set('f', { bytes: undefined, mode: record.mode, kind: 'file', digest: record.digest });
+    await fs.writeFile(path.join(repo, 'f'), 'user\n');
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', 'the live edit is detected by digest');
+    assert.ok(applied.conflicts.some(conflict => conflict.rel === 'f'), JSON.stringify(applied.conflicts));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a conflict candidate never lands where a pending upper path will be copied (v0.6.4 H13)', async () => {
+  // The Codex H13 repro: the repository ignores `*.conflict`, and one workspace stages both
+  // `f=A` and the ignored `f.conflict=B` while the live repository holds `f/old`. The merge
+  // allocated the structural conflict's candidate at `f.conflict`, wrote A there, and the raw
+  // walk then copied the upper `f.conflict` (B) straight over it — silently destroying A.
+  const repo = await makeRepo('flare-h13-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, '.gitignore'), '*.conflict\n');
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'A\n')).isError, false);
+    assert.equal((await workspace.write('f.conflict', 'B\n')).isError, false);
+    // The editor's live directory appears after both staged writes.
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    const applied = await workspace.applyToRepo();
+    // The live directory is kept and the structural conflict names a candidate elsewhere.
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n', 'the live directory is preserved');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.equal(conflict.candidates.length, 1, JSON.stringify(conflict));
+    const candidate = conflict.candidates[0];
+    assert.notEqual(candidate, 'f.conflict', 'the candidate is allocated away from the pending upper path');
+    assert.equal(await fs.readFile(path.join(repo, candidate), 'utf8'), 'A\n',
+      'the candidate still holds the worker bytes after the walk finishes');
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'B\n',
+      'the pending upper path lands at its own name');
+    assert.equal(applied.unpreserved, undefined, 'every candidate survived the walk');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a candidate altered after the apply steps finishes propagates unpreserved (v0.6.4 H13)', async () => {
+  // Defence in depth for the post-walk candidate verification: if a later step of the same
+  // apply pass removes or alters a written candidate, the workspace is flagged unpreserved so
+  // the batch keeps its overlay instead of disposing the only remaining copy.
+  const repo = await makeRepo('flare-h13-verify-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, 'seed.txt'), 'seed\n');
+    await fs.writeFile(path.join(repo, 'target'), 'target\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'seed'], { cwd: repo });
+    const headOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim();
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'worker\n')).isError, false);
+    // A live symlink at `f` blocks the write and preserves the worker bytes at `f.conflict`.
+    await fs.symlink('target', path.join(repo, 'f'));
+    // A staged ref change makes the apply run its ref step after the walk.
+    await fs.mkdir(path.join(workspace.upper, '.git', 'refs', 'heads'), { recursive: true });
+    await fs.writeFile(path.join(workspace.upper, '.git', 'refs', 'heads', 'other'), `${headOid}\n`);
+    const originalApplyGitRefs = workspace.applyGitRefs;
+    workspace.applyGitRefs = async function applyAndTamper(collected, conflictList) {
+      const result = await originalApplyGitRefs.call(this, collected, conflictList);
+      await fs.rm(path.join(repo, 'f.conflict'), { force: true });
+      return result;
+    };
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    assert.equal(applied.unpreserved, true, 'the missing candidate flags the apply unpreserved');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
   }
 });

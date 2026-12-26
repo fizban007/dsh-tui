@@ -92,7 +92,7 @@ async function liveEntryInfo(canonicalRoot, rel) {
  * A record with no content for its kind (a kind-only record) cannot be compared and counts
  * as unchanged, so the kind rule alone decides those.
  *
- * @param {{ kind?: string, bytes?: Buffer, linkTarget?: string } | undefined} record recorded base
+ * @param {{ kind?: string, bytes?: Buffer, linkTarget?: string, digest?: string } | undefined} record recorded base
  * @param {{ kind: string, bytes?: Buffer, link?: string }} live current repository entry
  * @returns {boolean}
  */
@@ -101,8 +101,14 @@ export function liveEntryChangedFromBase(record, live) {
   const kind = record.kind;
   if (kind === undefined) return false;
   if (live.kind !== kind) return true;
-  if (kind === 'file' && record.bytes !== undefined && live.bytes !== undefined) {
-    return !record.bytes.equals(live.bytes);
+  if (kind === 'file') {
+    if (record.bytes !== undefined && live.bytes !== undefined) return !record.bytes.equals(live.bytes);
+    // A base recorded from a pre-command snapshot may carry only the content digest (an
+    // ignored file's bytes are hashed without being kept, v0.6.4 H12): the live bytes are
+    // hashed and compared instead.
+    if (record.bytes === undefined && record.digest !== undefined && live.bytes !== undefined) {
+      return createHash('sha256').update(live.bytes).digest('hex') !== record.digest;
+    }
   }
   if (kind === 'symlink' && record.linkTarget !== undefined && live.link !== undefined) {
     return record.linkTarget !== live.link;
@@ -589,6 +595,73 @@ async function createCandidateDirs(canonicalRoot, dir) {
  * Every removal and write is allowed to throw (Round-5 U21): the callers report the refusal
  * as a conflict instead of claiming the change landed.
  */
+/**
+ * Atomically replace `dest` with `content` through a short randomized sibling temp file.
+ *
+ * The temp name is `.dsh-apply-<16 hex>`: 27 bytes, independent of the destination's
+ * basename, so a legal 255-byte leaf name still has room for the sibling (v0.6.4 L02) —
+ * prefixing the destination name produced a temp file past `NAME_MAX` (`ENAMETOOLONG`).
+ * The temp is created exclusively (`wx`, retrying bounded on collision), gets `mode` when
+ * given, and is renamed over `dest`: only the named path takes the new bytes, and any
+ * other hard link to the old inode keeps its own bytes and permissions.
+ *
+ * @param {string} dest absolute path inside the repository
+ * @param {Buffer | string} content bytes to write
+ * @param {number | undefined} mode permission bits for the new inode
+ * @returns {Promise<void>}
+ */
+export async function atomicReplaceFile(dest, content, mode) {
+  const dir = path.dirname(dest);
+  let lastError;
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const tmp = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
+    try {
+      await fs.writeFile(tmp, content, { flag: 'wx' });
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        lastError = error;
+        continue;
+      }
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+    try {
+      if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
+      await fs.rename(tmp, dest);
+      return;
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+  throw lastError ?? new Error(`could not allocate a temporary file beside ${dest}`);
+}
+
+/**
+ * Apply a permission-only change to one repository file without touching any hard link
+ * that shares its inode (v0.6.4 M08).
+ *
+ * A plain `chmod` mutates the inode, so an unrelated backup linked to `dest` would lose
+ * its permissions too. A multiply linked destination is detached through
+ * {@link atomicReplaceFile} — the live bytes move to a private inode that gets `mode` —
+ * while a single-link file takes the cheaper in-place `chmod`.
+ *
+ * @param {string} canonicalRoot canonical repository root (unused by the write itself)
+ * @param {string} dest absolute path inside the repository
+ * @param {number} mode permission bits to set
+ * @returns {Promise<void>}
+ */
+export async function applyRepoFileMode(canonicalRoot, dest, mode) {
+  void canonicalRoot;
+  const existing = await lstatOrUndefined(dest);
+  if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
+    const liveBytes = await fs.readFile(dest);
+    await atomicReplaceFile(dest, liveBytes, mode);
+    return;
+  }
+  await fs.chmod(dest, mode);
+}
+
 async function writeRepoFile(canonicalRoot, dest, content, mode) {
   await ensureRepoDir(canonicalRoot, path.dirname(dest));
   const existing = await lstatOrUndefined(dest);
@@ -600,15 +673,7 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
   if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
     // `rename` keeps the mode of the temp file and replaces only `dest`'s directory entry:
     // the other names for the old inode keep their bytes (Round-5 U14).
-    const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.apply-${randomBytes(6).toString('hex')}`);
-    try {
-      await fs.writeFile(tmp, content);
-      if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
-      await fs.rename(tmp, dest);
-    } catch (error) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw error;
-    }
+    await atomicReplaceFile(dest, content, mode);
     return;
   }
   await fs.writeFile(dest, content);
@@ -966,6 +1031,42 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     }
   }
   for (const rel of landedLeaves.keys()) reserveProposal(rel);
+  // Every path a workspace's upper layer still holds is about to be copied by the single
+  // workspace's raw walk (v0.6.4 H13): reserving those paths and their ancestor prefixes
+  // keeps a conflict candidate from landing at a name the walk then overwrites, and from
+  // claiming a directory a pending upper path needs.
+  if (options?.reservedPaths !== undefined && options?.reservedPaths !== null) {
+    for (const rel of options.reservedPaths) reserveProposal(rel);
+  }
+  /**
+   * Reserve one pending upper-layer path. A staged directory owns its name as a directory
+   * (the walk creates or keeps a directory there), so it is reserved as a directory — not as
+   * a leaf, which would make every candidate beneath it fall back to the flattened root-level
+   * name. A staged leaf claims its name as an entry (v0.6.4 H13).
+   * @param {any} workspace
+   * @param {string} rel repository-relative path
+   */
+  const reserveUpperPath = async (workspace, rel) => {
+    if (typeof rel !== 'string' || rel.length === 0) return;
+    let isDir = false;
+    if (typeof workspace?.upper === 'string') {
+      const stat = await lstatOrUndefined(path.join(workspace.upper, rel));
+      isDir = stat?.isDirectory() === true;
+    }
+    if (!isDir) {
+      reserveProposal(rel);
+      return;
+    }
+    proposedDirs.add(rel);
+    const parts = rel.split('/');
+    for (let length = 1; length < parts.length; length += 1) proposedDirs.add(parts.slice(0, length).join('/'));
+  };
+  for (const workspace of workspaces) {
+    if (typeof workspace?.listPendingUpperPaths !== 'function') continue;
+    const pending = await workspace.listPendingUpperPaths();
+    if (!Array.isArray(pending)) continue;
+    for (const rel of pending) await reserveUpperPath(workspace, rel);
+  }
   /** Whether a sibling's own proposal already claims `rel` as an entry, a needed dir, or an ancestor leaf. */
   const candidateNameReserved = (rel) => {
     if (proposedEntries.has(rel) || proposedDirs.has(rel)) return true;
@@ -1963,7 +2064,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // state — but a `chmod` this worker made is a real change of its own and must land.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           const landed = await mutateOrConflict(
-            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
+            () => applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)),
             'apply the mode to',
           );
           if (landed) addModified(change.rel, owner);
@@ -1976,7 +2077,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // mode still has to follow the incoming sibling's `chmod`.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           const landed = await mutateOrConflict(
-            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
+            () => applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)),
             'apply the mode to',
           );
           if (landed) addModified(change.rel, owner);
@@ -1996,7 +2097,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // A `chmod` this sibling made still belongs to the file, even when its bytes
         // conflict: the modes are independent of the content merge.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
-          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
+          await applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)).catch(() => {});
         }
         conflicts.push({
           rel: change.rel,
@@ -2071,6 +2172,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const replacement = await allocateCandidate(candidate, bytes);
       if (replacement === undefined || replacement === candidate) continue;
       displacedCandidates.set(candidate, replacement);
+      // The displaced name no longer holds this candidate: the map handed to the single
+      // workspace's apply names only candidates that are expected on disk (v0.6.4 H13).
+      candidateBytes.delete(candidate);
       // The replacement preserves the same content, so it keeps the candidate's owner.
       addModified(replacement, modifiedOwners.get(candidate));
     }
@@ -2112,6 +2216,16 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   const unpreserved = conflicts.some(conflict =>
     Array.isArray(conflict.candidates) && conflict.candidates.length === 0
     && typeof conflict.reason === 'string' && conflict.reason.includes('could not preserve'));
+  // The single workspace's apply keeps walking its raw upper layer after this merge returns
+  // and verifies every candidate it wrote still holds the expected bytes (v0.6.4 H13). The
+  // map is handed out through an opt-in observer so the public return shape is unchanged.
+  if (typeof options?.onCandidateBytes === 'function') {
+    try {
+      options.onCandidateBytes(candidateBytes);
+    } catch {
+      /* an observer never breaks the merge */
+    }
+  }
   return {
     modified_paths: landedPaths,
     conflicts,

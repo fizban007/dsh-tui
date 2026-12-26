@@ -1316,3 +1316,114 @@ test('a live subdirectory that cannot be listed is preserved instead of treated 
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('an ignored output copied by the raw walk detaches a hardlinked destination (v0.6.4 H14)', async () => {
+  // `copyAppliedFile` used `copyFile` + `chmod` in place: an ignored build output landing on a
+  // destination the editor had hardlinked to a backup rewrote the backup's bytes too.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    const wrote = await workspace.write('f', 'worker\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    await fs.writeFile(path.join(repo, 'backup'), 'old\n');
+    await fs.rm(path.join(repo, 'f'));
+    await fs.link(path.join(repo, 'backup'), path.join(repo, 'f'));
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).nlink, 2);
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
+    assert.equal(await fs.readFile(path.join(repo, 'backup'), 'utf8'), 'old\n',
+      'the unreported backup kept its bytes');
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).nlink, 1, 'the write landed on a fresh inode');
+    assert.equal(applied.modified_paths.includes('f'), false, 'ignored outputs stay out of the change list');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored output over a live unchanged file lands while a live edit is a conflict (v0.6.4 H12)', async () => {
+  // The walk copied ignored regular files straight over the repository: an editor save to
+  // an ignored file the worker had staged used to be overwritten with no conflict.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    const wrote = await workspace.write('f', 'worker\n');
+    assert.equal(wrote.isError, false, wrote.content);
+
+    // Uncontested: the live file is still the recorded base, so the worker output lands.
+    const first = await workspace.applyToRepo();
+    assert.deepEqual(first.conflicts, []);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
+    assert.equal(first.modified_paths.includes('f'), false, 'ignored outputs stay out of the change list');
+
+    // Now the editor edits the ignored file after a fresh worker overwrite.
+    const second = makeWorkspace(repo);
+    assert.equal((await second.write('f', 'worker two\n')).isError, false);
+    await fs.writeFile(path.join(repo, 'f'), 'user\n');
+    const applied = await second.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', 'the editor file is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker two\n',
+      'the worker output is preserved as a candidate');
+    assert.equal(applied.modified_paths.includes('f'), false);
+    assert.equal(applied.modified_paths.includes('f.conflict'), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored output over an absent path keeps a live directory the editor created (v0.6.4 H12)', async () => {
+  // The worker staged an ignored file `f` where the repository held nothing; the editor
+  // created a directory `f/new` meanwhile. The walk `rm -rf`'d the directory to write its
+  // file, silently destroying `f/new`.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n' });
+    const workspace = makeWorkspace(repo);
+    const wrote = await workspace.write('f', 'worker\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'new'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'user\n', 'the editor file survives');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
+      'the worker output is preserved as a candidate');
+    assert.equal(applied.modified_paths.includes('f'), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('uncontested ignored build outputs still land with zero conflicts (v0.6.4 H12)', async () => {
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\ndist/\n', f: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'worker\n')).isError, false);
+    assert.equal((await workspace.write('dist/out.js', 'built\n')).isError, false);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
+    assert.equal(await fs.readFile(path.join(repo, 'dist', 'out.js'), 'utf8'), 'built\n');
+    assert.equal(applied.modified_paths.includes('f'), false);
+    assert.equal(applied.modified_paths.includes('dist/out.js'), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
