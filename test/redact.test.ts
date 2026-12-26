@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { effectiveSecretValues, environmentSecretValues, redactSecrets, redactUrlCredentials, secretValues, urlHasCredentials } from '../src/core/redact.js'
+import {
+  createStreamingSecretRedactor, effectiveSecretValues, environmentSecretValues, redactSecrets,
+  redactUrlCredentials, secretValues, urlHasCredentials,
+} from '../src/core/redact.js'
 import { dshProcessEnv } from '../src/dsh/spawn.js'
 import type { ResolvedTarget } from '../src/types.js'
 import { ciBudget } from './support/timing.js'
@@ -673,5 +676,118 @@ describe('the environment the child is spawned with', () => {
 
   it('does not re-merge process.env into an explicit child env', () => {
     expect(environmentSecretValues({ API_KEY: 'only-marker-4444' })).toEqual(['only-marker-4444'])
+  })
+})
+
+describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
+  /** Every chunk sequence one string can produce: 1-char streaming plus every 2-chunk split. */
+  function streamings(text: string, secrets: readonly string[]): string[][] {
+    const runs: string[][] = []
+    const oneChar = createStreamingSecretRedactor(() => secrets)
+    const charChunks: string[] = []
+    for (const ch of text) {
+      const out = oneChar.push(ch)
+      if (out.length > 0) charChunks.push(out)
+    }
+    const charTail = oneChar.flush()
+    if (charTail.length > 0) charChunks.push(charTail)
+    runs.push(charChunks)
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const redactor = createStreamingSecretRedactor(() => secrets)
+      const chunks: string[] = []
+      const head = redactor.push(text.slice(0, cut))
+      if (head.length > 0) chunks.push(head)
+      const rest = redactor.push(text.slice(cut))
+      if (rest.length > 0) chunks.push(rest)
+      const tail = redactor.flush()
+      if (tail.length > 0) chunks.push(tail)
+      runs.push(chunks)
+    }
+    return runs
+  }
+
+  /** Assert every streaming split yields the exact redacted text and never leaks a fragment. */
+  function expectStreamSafe(text: string, secrets: readonly string[], forbidden: readonly string[] = []): void {
+    const expected = redactSecrets(text, secrets)
+    const leaks = [...secrets, ...forbidden]
+    for (const chunks of streamings(text, secrets)) {
+      expect(chunks.join('')).toBe(expected)
+      for (const chunk of chunks) {
+        for (const leak of leaks) {
+          expect(chunk.includes(leak), `${JSON.stringify(chunk)} leaked ${JSON.stringify(leak)}`).toBe(false)
+        }
+      }
+    }
+  }
+
+  it('never leaks an env secret split across any chunk boundary', () => {
+    expectStreamSafe('prefix TESTSECRET0123456789 suffix', ['TESTSECRET0123456789'])
+    expectStreamSafe('TEST_API_KEY=TESTSECRET0123456789', ['TESTSECRET0123456789'])
+    expectStreamSafe('end TESTSECRET0123456789', ['TESTSECRET0123456789'])
+    expectStreamSafe('start TESTSECRET0123456789', ['TESTSECRET0123456789'])
+    expectStreamSafe('TESSECRET', ['TESSECRET'])
+  })
+
+  it('holds a secret containing spaces or punctuation across every boundary', () => {
+    const secret = 'ab cd ef gh'
+    expectStreamSafe(`x ${secret} y`, [secret])
+    expectStreamSafe(`before ${secret}`, [secret])
+    expectStreamSafe(`${secret} after`, [secret])
+    const punctuated = 'p@ss:w0rd! #1'
+    expectStreamSafe(`url=u:${punctuated}@host/x`, [punctuated])
+  })
+
+  it('handles overlapping secrets and prefix-related values', () => {
+    expectStreamSafe('x abcd1234 y', ['abcd', 'abcd1234'])
+    expectStreamSafe('x abcd1234 y', ['abcdef', 'abcd'])
+    expectStreamSafe('x abcdefgh y', ['abcd', 'abcdefgh'])
+    // A complete secret that another hold would cut through stays whole.
+    expectStreamSafe('x ab cdX y', ['ab cd'])
+  })
+
+  it('neutralises split token shapes at every boundary', () => {
+    const cases: Array<[string, string[]]> = [
+      ['use sk-abcdefghijk here', ['sk-abcdefghijk', 'abcdefghijk', 'sk-abc']],
+      ['pk-abcdefghijk', ['pk-abcdefghijk', 'abcdefghijk']],
+      ['ghp_abcdefgh12345678 end', ['ghp_abcdefgh12345678', 'abcdefgh12345678']],
+      ['github_pat_abcdefgh12345678 end', ['github_pat_abcdefgh12345678', 'abcdefgh12345678']],
+      ['foo-sk-abcdefghijk end', ['sk-abcdefghijk', 'abcdefghijk']],
+      ['xoxb-1234567890abc tail', ['xoxb-1234567890abc', '1234567890abc']],
+    ]
+    for (const [text, forbidden] of cases) expectStreamSafe(text, [], forbidden)
+  })
+
+  it('neutralises a split Authorization: Bearer header, plain and JSON-quoted', () => {
+    expectStreamSafe('headers: Authorization: Bearer SECRETTOKEN123 end', [], ['SECRETTOKEN123', 'Bearer SECRET'])
+    expectStreamSafe('{"Authorization": "Bearer SECRETTOKEN123"}', [], ['SECRETTOKEN123'])
+    expectStreamSafe('Authorization: Bearer tokenwith spaces', [], ['tokenwith'])
+    expectStreamSafe("'Authorization': 'Bearer secretTOKEN999'", [], ['secretTOKEN999'])
+  })
+
+  it('neutralises split URL credentials, loose userinfo and sensitive query params', () => {
+    expectStreamSafe('see https://user:pass@host/path ok', [], ['user:pass', 'pass@host'])
+    expectStreamSafe('https:user:pass@host', [], ['user:pass'])
+    expectStreamSafe('https://u:SE\tCRET@host', [], ['CRET', 'SE\tCRET'])
+    expectStreamSafe('https://h/x?access_token=SECRETVALUE more', [], ['SECRETVALUE'])
+    expectStreamSafe('x?token=QUERYVALUE&y=1', [], ['QUERYVALUE'])
+    expectStreamSafe('open https://h/x?api_key=KEY', [], ['api_key=KEY'])
+  })
+
+  it('flush emits the held tail once, redacted, and clears the buffer', () => {
+    const redactor = createStreamingSecretRedactor(() => ['SECRET0123456789'])
+    expect(redactor.push('hello SECRET')).toBe('hello ')
+    expect(redactor.push('0123456789')).toBe('')
+    expect(redactor.flush()).toBe('[redacted]')
+    expect(redactor.flush()).toBe('')
+    expect(redactor.push('')).toBe('')
+  })
+
+  it('reads the secret list lazily on every push and flush', () => {
+    let secrets: readonly string[] = []
+    const redactor = createStreamingSecretRedactor(() => secrets)
+    expect(redactor.push('plain SECRETVALUE tail')).toBe('plain SECRETVALUE ')
+    secrets = ['SECRETVALUE']
+    expect(redactor.push('SECRETVALUE')).toBe('')
+    expect(redactor.flush()).toBe('tail[redacted]')
   })
 })

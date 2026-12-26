@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, resolve as resolvePath } from 'node:path'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
-import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
+import { createStreamingSecretRedactor, effectiveSecretValues, redactSecrets, type StreamingSecretRedactor } from '../core/redact.js'
 import { connect, connectAbortedError } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
 import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
@@ -1164,6 +1164,28 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     lastReason: undefined,
     completed: undefined,
   }
+  /**
+   * Per-stream secret redactors for `--include-deltas` (v0.6.4 H05): a credential split across
+   * two delta chunks (`TESTSECRET` then `0123456789`, or `sk-` then the rest, or a `Bearer`
+   * token) is invisible to a per-chunk pass, so each stream holds its unsafe tail until the
+   * match settles and only emits redacted prefixes. `turnState.streamedText` keeps the raw
+   * chunks so the final answer stays lossless.
+   */
+  const reasoningDeltaRedactor: StreamingSecretRedactor = createStreamingSecretRedactor(scope.secrets)
+  const textDeltaRedactor: StreamingSecretRedactor = createStreamingSecretRedactor(scope.secrets)
+  const emitDelta = (type: 'reasoning_delta' | 'text_delta', text: string): void => {
+    if (text.length > 0) emitEvent({ type, text })
+  }
+  /**
+   * Flush both delta streams before a block that supersedes them (`thinking`/`text`), on
+   * `turn/end` and on every exit path: buffered safe text is never dropped because a stream
+   * ended, and the flushed deltas always precede the committed `thinking`/`text` events.
+   */
+  const flushDeltaRedactors = (): void => {
+    if (!ndjson || !includeDeltas) return
+    emitDelta('reasoning_delta', reasoningDeltaRedactor.flush())
+    emitDelta('text_delta', textDeltaRedactor.flush())
+  }
   let sawRunning = false
   let idleAfterRunning = false
   let sawStreamReasoning = false
@@ -1411,10 +1433,10 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
         sawStreamReasoning = true
         if (showThinking) writeReasoning(chunk.text)
-        if (ndjson && includeDeltas) emitEvent({ type: 'reasoning_delta', text: chunk.text })
+        if (ndjson && includeDeltas) emitDelta('reasoning_delta', reasoningDeltaRedactor.push(chunk.text))
       } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
         turnState.streamedText += chunk.text
-        if (ndjson && includeDeltas) emitEvent({ type: 'text_delta', text: chunk.text })
+        if (ndjson && includeDeltas) emitDelta('text_delta', textDeltaRedactor.push(chunk.text))
       }
       return
     }
@@ -1473,6 +1495,9 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
             accumulateUsage(usageTotals, step)
             sawUsage = true
           }
+          // Flush the delta streams before the committed blocks supersede them: whatever the
+          // redactors still held is emitted (redacted) ahead of `thinking`/`text`.
+          flushDeltaRedactors()
           if (ndjson) {
             if (reasoning.trim().length > 0) emitEvent({ type: 'thinking', text: reasoning })
             if (turnState.lastText.length > 0) emitEvent({ type: 'text', text: turnState.lastText })
@@ -1528,6 +1553,8 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
         case 'turn/end': {
           turnState.lastReason = reasonKind(data.reason)
           const turn = numberField(data.turn)
+          // The turn is over: flush any delta text still held back before the bookend.
+          flushDeltaRedactors()
           emitEvent({
             type: 'turn_completed',
             ...(turn === undefined ? {} : { turn }),
@@ -1745,6 +1772,9 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     say(message)
     return baseOutcome({ exitCode: 1, status: 'error', ...finished(), error: message, errorCode: 'incomplete' })
   } finally {
+    // Every exit path from here — success, timeout, signal, child exit, denied, incomplete —
+    // emits whatever safe delta text the redactors still hold before `final`/`error`.
+    flushDeltaRedactors()
     detachSignals()
     if (cancelRequest === undefined) await closeQuietly(connection)
   }

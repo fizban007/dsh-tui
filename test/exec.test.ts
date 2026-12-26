@@ -842,11 +842,93 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
     const commit = await runWith(false)
     expect(commit.some(line => line.type === 'reasoning_delta' || line.type === 'text_delta')).toBe(false)
     const streamed = await runWith(true)
+    // The streaming redactor holds the trailing word until it is safe (v0.6.4 H05), so the
+    // text deltas flush as one safe chunk instead of `hel` + `lo`; both still land before
+    // the committed `thinking`/`text` events.
     expect(streamed.filter(line => line.type === 'reasoning_delta' || line.type === 'text_delta')).toEqual([
       { type: 'reasoning_delta', version: 1, text: 'hmm' },
-      { type: 'text_delta', version: 1, text: 'hel' },
-      { type: 'text_delta', version: 1, text: 'lo' },
+      { type: 'text_delta', version: 1, text: 'hello' },
     ])
+    const types = streamed.map(line => line.type)
+    expect(types.indexOf('reasoning_delta')).toBeLessThan(types.indexOf('text'))
+    expect(types.indexOf('text_delta')).toBeLessThan(types.indexOf('text'))
+  })
+
+  it('redacts credentials split across --include-deltas chunks (H05)', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = makeFakeConnection({
+      'session/query': (params: any) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        // Codex's repro: the env secret arrives in two halves on both streams, and a token
+        // shape is split mid-body across further chunks.
+        e.stream({ type: 'reasoning-delta', text: 'TESTSECRET' })
+        e.stream({ type: 'reasoning-delta', text: '0123456789' })
+        e.stream({ type: 'text-delta', text: 'TESTSECRET' })
+        e.stream({ type: 'text-delta', text: '0123456789' })
+        e.stream({ type: 'text-delta', text: ' sk-abcdefghij' })
+        e.stream({ type: 'text-delta', text: 'klmnop' })
+        e.assistant('TESTSECRET0123456789 sk-abcdefghijklmnop', 'TESTSECRET0123456789')
+        e.turnEnd('completed')
+        return {}
+      },
+    }, { target: { cwd: '/work', env: { TEST_API_KEY: 'TESTSECRET0123456789' } } })
+    const result = await captureRun(() => runExec({
+      target: target('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
+      connect: async () => fake.connection, outputFormat: 'ndjson', includeDeltas: true,
+    }))
+    expect(result.code).toBe(0)
+    const lines = parseLines(result.out)
+    const deltas = lines.filter(line => line.type === 'reasoning_delta' || line.type === 'text_delta')
+    expect(deltas.length).toBeGreaterThan(0)
+    for (const line of deltas) {
+      const raw = JSON.stringify(line)
+      for (const fragment of ['TESTSECRET', '0123456789', 'sk-abcdefgh', 'klmnop']) {
+        expect(raw.includes(fragment), `${raw} leaked ${fragment}`).toBe(false)
+      }
+    }
+    // Every held chunk flushes before the committed blocks supersede it.
+    const types = lines.map(line => line.type)
+    const lastDelta = types.reduce((last, type, index) => (
+      type === 'reasoning_delta' || type === 'text_delta' ? index : last
+    ), -1)
+    expect(lastDelta).toBeGreaterThanOrEqual(0)
+    expect(lastDelta).toBeLessThan(types.indexOf('thinking'))
+    expect(lastDelta).toBeLessThan(types.indexOf('text'))
+    expect(lastDelta).toBeLessThan(types.indexOf('step_completed'))
+    // The streamed deltas carry the redacted text; the final answer stays lossless.
+    const reasoning = deltas.filter(line => line.type === 'reasoning_delta').map(line => line.text).join('')
+    const text = deltas.filter(line => line.type === 'text_delta').map(line => line.text).join('')
+    expect(reasoning).toBe('[redacted]')
+    expect(text).toBe('[redacted] [redacted]')
+    const final = lines.find(line => line.type === 'final')!
+    expect(final.text).toBe('TESTSECRET0123456789 sk-abcdefghijklmnop')
+  })
+
+  it('flushes buffered delta text on a timeout instead of dropping it (H05)', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/cancel': () => ({}),
+      'session/wait': () => new Promise(() => {}),
+    })
+    const started = Date.now()
+    const result = await captureRun(async () => {
+      const run = runExec({
+        target: target('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
+        connect: async () => fake.connection, outputFormat: 'ndjson', includeDeltas: true, timeoutMs: 120,
+      })
+      await vi.waitFor(() => { expect(sid).not.toBe('') }, { timeout: 2000 })
+      events(fake, () => sid).stream({ type: 'text-delta', text: 'plain tail' })
+      return await run
+    })
+    expect(result.code).toBe(124)
+    expect(Date.now() - started).toBeLessThan(2000)
+    const lines = parseLines(result.out)
+    const textDeltas = lines.filter(line => line.type === 'text_delta')
+    expect(textDeltas.map(line => line.text).join('')).toBe('plain tail')
   })
 
   it('bounds non-final fields at 8 KiB and lines at 32 KiB while final.text stays lossless', async () => {

@@ -395,6 +395,122 @@ describe('--add-dir, --max-tokens and --repo flags (Wave 4A)', () => {
   })
 })
 
+describe('CLI error redaction (v0.6.4 M07)', () => {
+  /** Run `main` with console.error and stdout captured, under an optional env overlay. */
+  async function runCaptured(
+    argv: string[],
+    env: Record<string, string | undefined> = {},
+  ): Promise<{ code: number; err: string; out: string }> {
+    const saved: Array<[string, string | undefined]> = []
+    for (const [key, value] of Object.entries(env)) {
+      saved.push([key, process.env[key]])
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const chunks: string[] = []
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as unknown as typeof process.stdout.write)
+    try {
+      const code = await main(argv)
+      return { code, err: error.mock.calls.flat().join('\n'), out: chunks.join('') }
+    } finally {
+      error.mockRestore()
+      write.mockRestore()
+      for (const [key, value] of saved.reverse()) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+
+  const SECRET = 'TESTSECRET0123456789'
+  const ENV = { TEST_API_KEY: SECRET }
+
+  it('redacts an inherited env secret from a rejected --timeout on stderr AND stdout JSON', async () => {
+    // Codex repro: stderr used to print the rejected flag value verbatim while stdout JSON
+    // was already redacted.
+    const result = await runCaptured(['exec', '--json', '--timeout', SECRET, 'hi'], ENV)
+    expect(result.code).toBe(2)
+    expect(result.err).toContain('[redacted]')
+    expect(result.err).not.toContain(SECRET)
+    expect(result.out).toContain('[redacted]')
+    expect(result.out).not.toContain(SECRET)
+    const record = JSON.parse(result.out.trim()) as { type: string; code: string; exitCode: number; message: string }
+    expect(record.type).toBe('error')
+    expect(record.code).toBe('usage')
+    expect(record.exitCode).toBe(2)
+    expect(record.message).toContain('[redacted]')
+    expect(record.message).not.toContain(SECRET)
+  })
+
+  it('redacts a parseCliArgs failure on both streams', async () => {
+    // Node's parseArgs echoes an unknown long flag whole: the secret would reach stderr
+    // (and the exec JSON error on stdout) verbatim without redaction.
+    const result = await runCaptured(['exec', '--json', `--${SECRET}`], ENV)
+    expect(result.code).toBe(2)
+    expect(result.err).toContain('Unknown option')
+    expect(result.err).toContain('[redacted]')
+    expect(result.err).not.toContain(SECRET)
+    expect(result.out).toContain('[redacted]')
+    expect(result.out).not.toContain(SECRET)
+    // A `--bogus=<secret>` token is reported by flag name only, and still never leaks.
+    const named = await runCaptured(['exec', '--json', `--bogus=${SECRET}`], ENV)
+    expect(named.code).toBe(2)
+    expect(named.err).toContain('--bogus')
+    expect(named.err).not.toContain(SECRET)
+    expect(named.out).not.toContain(SECRET)
+    // Without a JSON format request the failure is stderr-only, still redacted.
+    const textOnly = await runCaptured([`--${SECRET}`], ENV)
+    expect(textOnly.code).toBe(2)
+    expect(textOnly.err).toContain('[redacted]')
+    expect(textOnly.err).not.toContain(SECRET)
+  })
+
+  it('redacts an unknown command carrying a secret', async () => {
+    const result = await runCaptured([SECRET], ENV)
+    expect(result.code).toBe(2)
+    expect(result.err).toContain('unknown command')
+    expect(result.err).toContain('[redacted]')
+    expect(result.err).not.toContain(SECRET)
+  })
+
+  it('redacts a setup --only profile carrying a secret', async () => {
+    const result = await runCaptured(['setup', '--only', SECRET], ENV)
+    expect(result.code).toBe(2)
+    expect(result.err).toContain('unknown --only profile')
+    expect(result.err).toContain('[redacted]')
+    expect(result.err).not.toContain(SECRET)
+  })
+
+  it('redacts a secret configured in the resolved target env after resolveTarget', async () => {
+    // A `[targets.*.env]` secret lives only in config.toml, not in process.env: it joins
+    // the redaction list once `resolveTarget` succeeds, before the exec validation runs.
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-env-'))
+    const xdg = join(root, 'xdg')
+    mkdirSync(join(xdg, 'dsh-tui'), { recursive: true })
+    const targetSecret = 'TARGETSECRET9876543210'
+    writeFileSync(
+      join(xdg, 'dsh-tui', 'config.toml'),
+      `[targets.secret-target]\nprofile = "dsh-tui"\nenv = { TARGET_API_KEY = "${targetSecret}" }\n`,
+    )
+    const result = await runCaptured(
+      ['-p', 'secret-target', 'exec', '--json', '--timeout', targetSecret, 'hi'],
+      { XDG_CONFIG_HOME: xdg },
+    )
+    expect(result.code).toBe(2)
+    expect(result.err).toContain('[redacted]')
+    expect(result.err).not.toContain(targetSecret)
+    expect(result.out).toContain('[redacted]')
+    expect(result.out).not.toContain(targetSecret)
+    const record = JSON.parse(result.out.trim()) as { message: string; code: string }
+    expect(record.code).toBe('usage')
+    expect(record.message).not.toContain(targetSecret)
+  })
+})
+
 describe('dst exec argument parsing', () => {
   it('parses the exec option table: repeatable --image, --prompt-file, --timeout, --permission and the exec booleans', () => {
     const parsed = parseCliArgs([

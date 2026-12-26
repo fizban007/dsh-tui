@@ -436,3 +436,214 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   out = redactUrlCredentials(out)
   return out
 }
+
+// ---- streaming redaction ----------------------------------------------------------------------- //
+
+/**
+ * The literal token families {@link TOKEN_SHAPE} recognises. Kept in one list so the streaming
+ * redactor can hold a trailing run that could still grow into one of them.
+ */
+const TOKEN_SHAPE_PREFIXES: readonly string[] = [
+  'sk-', 'pk-', 'xoxa-', 'xoxb-', 'xoxp-', 'xoxr-', 'xoxs-',
+  'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_',
+]
+
+const AUTHORIZATION_WORD = 'authorization'
+const BEARER_WORD = 'bearer'
+const TOKEN_BODY_CHAR = /[A-Za-z0-9_-]/
+const SPACE_CHAR = /\s/
+const WORD_CHAR = /[A-Za-z0-9_]/
+
+/**
+ * A redactor for text that arrives in arbitrary chunks (`dst exec --include-deltas`).
+ *
+ * {@link redactSecrets} needs complete matches: a credential split across two chunks
+ * (`TESTSECRET` then `0123456789`, or `sk-` then the rest, or `Bearer ` then the token) is
+ * invisible to a per-chunk pass, so every chunk leaks the piece it carries. This redactor
+ * holds back the smallest tail that could still grow into a match — an in-progress env
+ * secret, token shape, `Authorization: Bearer` header or URL/query token — and emits the safe
+ * prefix redacted. Concatenating everything {@link push} returns and the final {@link flush}
+ * yields the same redacted text {@link redactSecrets} would produce on the whole string for
+ * every possible split point.
+ */
+export interface StreamingSecretRedactor {
+  /** Feed the next chunk; returns the redacted safe prefix (possibly empty). */
+  push(chunk: string): string
+  /** Emit everything still held back, redacted (empty when nothing is pending). */
+  flush(): string
+}
+
+/** True when `text` ends with a non-empty prefix (proper or whole) of one of `secrets`. */
+function literalHoldStart(text: string, secrets: readonly string[]): number {
+  let longest = 0
+  for (const secret of secrets) if (secret.length > longest) longest = secret.length
+  if (longest === 0) return text.length
+  const first = Math.max(0, text.length - longest)
+  for (let index = first; index < text.length; index += 1) {
+    const length = text.length - index
+    for (const secret of secrets) {
+      if (length > secret.length || length === 0) continue
+      if (text[index] !== secret[0]) continue
+      let matches = true
+      for (let offset = 1; offset < length; offset += 1) {
+        if (text[index + offset] !== secret[offset]) { matches = false; break }
+      }
+      if (matches) return index
+    }
+  }
+  return text.length
+}
+
+/** Earliest position in the trailing `[A-Za-z0-9_-]` run that could still become a token. */
+function tokenHoldStart(text: string): number {
+  let runStart = text.length
+  while (runStart > 0 && TOKEN_BODY_CHAR.test(text[runStart - 1] ?? '')) runStart -= 1
+  if (runStart >= text.length) return text.length
+  for (let index = runStart; index < text.length; index += 1) {
+    if (index !== runStart && text[index - 1] !== '-') continue
+    const tail = text.slice(index)
+    for (const prefix of TOKEN_SHAPE_PREFIXES) {
+      if (prefix.startsWith(tail) || tail.startsWith(prefix)) return index
+    }
+  }
+  return text.length
+}
+
+/** Whether an `Authorization … Bearer …` header starting at `start` is still unfinished. */
+function bearerIncomplete(text: string, start: number): boolean {
+  let index = start
+  if (text[index] === '"' || text[index] === "'") index += 1
+  // The `\b` before `Authorization` needs a non-word character (or text start) in front.
+  if (index > 0 && WORD_CHAR.test(text[index - 1] ?? '')) return false
+  const literalLength = Math.min(text.length - index, AUTHORIZATION_WORD.length)
+  if (literalLength === 0) return true
+  const literal = text.slice(index, index + literalLength).toLowerCase()
+  if (!AUTHORIZATION_WORD.startsWith(literal)) return false
+  if (literalLength < AUTHORIZATION_WORD.length) return true
+  index += AUTHORIZATION_WORD.length
+  if (text[index] === '"' || text[index] === "'") index += 1
+  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) index += 1
+  if (index >= text.length) return true
+  if (text[index] !== ':' && text[index] !== '=') return false
+  index += 1
+  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) index += 1
+  if (index >= text.length) return true
+  if (text[index] === '"' || text[index] === "'") index += 1
+  const wordLength = Math.min(text.length - index, BEARER_WORD.length)
+  if (wordLength === 0) return true
+  const word = text.slice(index, index + wordLength).toLowerCase()
+  if (!BEARER_WORD.startsWith(word)) return false
+  if (wordLength < BEARER_WORD.length) return true
+  index += BEARER_WORD.length
+  let spaces = 0
+  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) { index += 1; spaces += 1 }
+  if (spaces === 0) return index >= text.length
+  if (index >= text.length) return true
+  if (text[index] === '"' || text[index] === "'") return false
+  // The token run `[^\s"']+` must have at least one character before its delimiter.
+  if (index >= text.length) return true
+  while (index < text.length && !/[\s"']/.test(text[index] ?? '')) index += 1
+  return index >= text.length
+}
+
+/** Earliest position of an unfinished `Authorization: Bearer …` header. */
+function bearerHoldStart(text: string): number {
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index] ?? ''
+    if (ch !== '"' && ch !== "'" && ch !== 'a' && ch !== 'A') continue
+    if (bearerIncomplete(text, index)) return index
+  }
+  return text.length
+}
+
+/**
+ * Start of the trailing token that could still become a URL credential or a sensitive query
+ * parameter. A URL's userinfo (and its `@`, `://` or query `=`) lives inside one
+ * whitespace-delimited token — and a tab stays inside it once a `://` appeared on the line,
+ * because WHATWG `new URL` strips tabs from a password (`https://u:SE\tCRET@host`).
+ */
+function urlHoldStart(text: string): number {
+  let regionStart = text.length
+  while (regionStart > 0) {
+    const ch = text[regionStart - 1] ?? ''
+    if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') break
+    regionStart -= 1
+  }
+  if (text.slice(regionStart).includes('://')) return regionStart
+  let start = text.length
+  while (start > 0 && !SPACE_CHAR.test(text[start - 1] ?? '')) start -= 1
+  return start
+}
+
+/**
+ * Pull `cut` back so it never falls strictly inside a complete credential occurrence: a match
+ * that straddled the chunk boundary would be invisible to the redaction of either half.
+ * Repeats until nothing more overlaps (lowering the cut can expose an earlier overlapping
+ * match, e.g. a secret containing a token shape).
+ */
+const SPLIT_TOKEN_SHAPE = new RegExp(TOKEN_SHAPE.source, 'g')
+const SPLIT_BEARER_HEADER = new RegExp(BEARER_HEADER.source, 'gi')
+const SPLIT_URL_USERINFO = new RegExp(URL_USERINFO_SOURCE, 'gi')
+const SPLIT_URL_USERINFO_LOOSE = new RegExp(URL_USERINFO_LOOSE_SOURCE, 'gi')
+const SPLIT_SENSITIVE_QUERY = new RegExp(SENSITIVE_QUERY_PARAM.source, 'gi')
+
+function avoidMatchSplits(text: string, cut: number, secrets: readonly string[]): number {
+  let bound = cut
+  for (;;) {
+    let lowered = bound
+    for (const secret of secrets) {
+      const length = secret.length
+      if (length === 0 || lowered === 0) continue
+      const from = Math.max(0, lowered - length + 1)
+      let search = from
+      while (search < lowered) {
+        const at = text.indexOf(secret, search)
+        if (at < 0 || at >= lowered) break
+        if (at + length > lowered) lowered = at
+        search = at + 1
+      }
+    }
+    for (const pattern of [SPLIT_TOKEN_SHAPE, SPLIT_BEARER_HEADER, SPLIT_URL_USERINFO, SPLIT_URL_USERINFO_LOOSE, SPLIT_SENSITIVE_QUERY]) {
+      if (lowered === 0) break
+      pattern.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = pattern.exec(text)) !== null) {
+        if (match.index >= lowered) break
+        if (match.index < lowered && match.index + match[0].length > lowered) lowered = match.index
+        if (match[0].length === 0) pattern.lastIndex += 1
+      }
+      pattern.lastIndex = 0
+    }
+    if (lowered === bound) return bound
+    bound = lowered
+  }
+}
+
+export function createStreamingSecretRedactor(secrets: () => readonly string[]): StreamingSecretRedactor {
+  let pending = ''
+  return {
+    push(chunk: string): string {
+      if (chunk.length === 0) return ''
+      pending += chunk
+      const current = secrets()
+      let cut = Math.min(
+        literalHoldStart(pending, current),
+        tokenHoldStart(pending),
+        bearerHoldStart(pending),
+        urlHoldStart(pending),
+      )
+      if (cut > 0) cut = avoidMatchSplits(pending, cut, current)
+      if (cut <= 0) return ''
+      const safe = redactSecrets(pending.slice(0, cut), current)
+      pending = pending.slice(cut)
+      return safe
+    },
+    flush(): string {
+      if (pending.length === 0) return ''
+      const current = secrets()
+      const out = redactSecrets(pending, current)
+      pending = ''
+      return out
+    },
+  }
+}

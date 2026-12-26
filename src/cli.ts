@@ -10,7 +10,7 @@ import { VERSION } from './version.js'
 // `setup` / `update` load no dsh connection code, and `exec` never reaches the TUI stack.
 import type { ExecAnswerFormat, ExecAnswerFormatFlags, ExecImageBlock, ExecOutputFormat } from './commands/exec.js'
 import type { SetupProfileName } from './commands/setup.js'
-import { urlHasCredentials } from './core/redact.js'
+import { effectiveSecretValues, redactSecrets, urlHasCredentials } from './core/redact.js'
 import { enableCompileCache } from './dsh/spawn.js'
 import type { ConnectionMode } from './dsh/connection.js'
 import type { ConfigOverrides } from './types.js'
@@ -456,6 +456,20 @@ function valuesWantExecJsonErrors(values: { json?: boolean; 'output-format'?: st
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  /**
+   * The resolved target's own environment, once `resolveTarget` succeeded: a secret
+   * configured there (`config.toml` `[targets.*.env]`) must be redacted from CLI errors
+   * just like one inherited from `process.env` (v0.6.4 M07).
+   */
+  let targetEnv: Record<string, string> = {}
+  /**
+   * Redact one CLI error message against the effective child environment (inherited env +
+   * the resolved target's env). Every CLI error path runs its message through this ONCE
+   * before writing it to stderr OR the structured stdout JSON, so a value echoed in a
+   * rejected flag (`--timeout <secret>`, an unknown command, a bad `--only` profile) never
+   * leaks verbatim on either stream.
+   */
+  const redactCliError = (message: string): string => redactSecrets(message, effectiveSecretValues(targetEnv))
   // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
   // with an uncaught stack trace is unusable, so report the first line of the problem
   // plus the usage and exit 2.
@@ -463,10 +477,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   try {
     parsed = parseCliArgs(argv)
   } catch (error) {
-    const first = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
+    const raw = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
+    const first = redactCliError(raw)
     if (argvWantsExecJsonError(argv)) {
       const { writeExecJsonError } = await import('./commands/exec.js')
-      writeExecJsonError(first, 2, 'usage')
+      writeExecJsonError(first, 2, 'usage', { ...process.env, ...targetEnv })
     }
     console.error(`${first}\n\n${USAGE}`)
     return 2
@@ -487,7 +502,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
     && command !== 'setup' && command !== 'update') {
-    console.error(`unknown command "${command}"\n\n${USAGE}`)
+    console.error(`unknown command "${redactCliError(command)}"\n\n${USAGE}`)
     return 2
   }
   // When `dst exec` asked for a structured stream, every failure — including the argument
@@ -496,10 +511,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const execJsonErrors = command === 'exec' && valuesWantExecJsonErrors(values)
   /** Report one usage error (stderr + optional exec JSON error on stdout) and answer exit 2. */
   const usageFail = async (message: string): Promise<number> => {
-    console.error(message)
+    // Redact ONCE, before either stream sees the text: a rejected flag value is as likely
+    // to carry a secret as a runtime failure, and stderr is a stream too (v0.6.4 M07).
+    const safe = redactCliError(message)
+    console.error(safe)
     if (execJsonErrors) {
       const { writeExecJsonError } = await import('./commands/exec.js')
-      writeExecJsonError(message, 2, 'usage')
+      writeExecJsonError(safe, 2, 'usage', { ...process.env, ...targetEnv })
     }
     return 2
   }
@@ -511,7 +529,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     let profiles: SetupProfileName[] | undefined
     if (only !== undefined) {
       if (!SETUP_PROFILE_NAMES.includes(only as SetupProfileName)) {
-        console.error(`unknown --only profile "${only}" (choose from: ${SETUP_PROFILE_NAMES.join(', ')})`)
+        console.error(`unknown --only profile "${redactCliError(only)}" (choose from: ${SETUP_PROFILE_NAMES.join(', ')})`)
         return 2
       }
       profiles = [only as SetupProfileName]
@@ -587,6 +605,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   } catch (error) {
     return usageFail(error instanceof Error ? error.message : String(error))
   }
+  // A secret configured in the target's own environment (`config.toml` `[targets.*.env]`)
+  // must be redacted from every later CLI error, not just an inherited one (v0.6.4 M07).
+  targetEnv = target.env
   const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
   const configOverrides = configOverridesFromFlags(values)
   const overrides = {
