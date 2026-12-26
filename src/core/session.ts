@@ -415,4 +415,12 @@ export interface SessionState<P = unknown> {
    * turn the queue stays parked until the user pops (`↑`) or clears (`Esc`) it.
    */
   queuedPrompts?: readonly string[]
+  /**
+   * An unsent prompt handed back to the composer (v0.6.4 H03): the prompt was typed while
+   * the shell was connecting and the startup `--resume`/`-c` did not select a session, so
+   * nothing was dispatched onto a fresh session the user never chose. The composer adopts
+   * the text into the draft once (when its own draft is empty) and clears the field; the
+   * prompt reaches dsh only when the user submits it explicitly.
+   */
+  restoredDraft?: string
 }

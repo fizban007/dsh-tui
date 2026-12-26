@@ -5982,4 +5982,107 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
     expect(controller.nativeCommandNames()?.has('/permission')).toBe(true)
     expect(controller.getSnapshot().bridgeMethods).toContain('flare/btw')
   })
+
+  it('carries connecting-phase follow-ups onto the resumed session while keeping pop and clear live (v0.6.4 M02)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    controller.registerStartupTask(async () => { await controller.resumeSession('old-session'); return true })
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    // The strip shows the follow-up while connecting; ↑ pops it and drops the deferred copy.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    expect(controller.popQueuedPrompt()).toBe('second prompt')
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    await controller.submit('second prompt')
+    await controller.submit('third prompt')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt', 'third prompt'])
+
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    const queries = (): unknown[] => calls.filter(call => call[0] === 'session/query').map(call => call[1])
+    await controller.attach(connection)
+    expect(controller.getSnapshot().sessionId).toBe('old-session')
+    await vi.waitFor(() => {
+      expect(queries()).toEqual([{ sessionId: 'old-session', contentBlocks: [{ type: 'text', text: 'first prompt' }] }])
+    })
+    // The follow-ups survived the session switch, in order.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt', 'third prompt'])
+
+    // The first turn completes: `second` drains, `third` stays queued behind it.
+    notify('session.status', { sessionId: 'old-session', status: 'running' })
+    notify('session.event', { sessionId: 'old-session', event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId: 'old-session', status: 'idle' })
+    notify('session.query.completed', { sessionId: 'old-session' })
+    await vi.waitFor(() => {
+      expect(queries()).toEqual([
+        { sessionId: 'old-session', contentBlocks: [{ type: 'text', text: 'first prompt' }] },
+        { sessionId: 'old-session', contentBlocks: [{ type: 'text', text: 'second prompt' }] },
+      ])
+    })
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['third prompt'])
+  })
+
+  it('clears connecting-phase follow-ups with clearQueuedPrompts while connecting (v0.6.4 M02)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    expect(controller.clearQueuedPrompts()).toBe(1)
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    const { connection, calls } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    await vi.waitFor(() => {
+      expect(calls.filter(call => call[0] === 'session/query')).toHaveLength(1)
+    })
+    // The cleared follow-up was dropped from the deferred queue too, so it never dispatches.
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('holds connecting prompts back and restores the draft when startup selection fails (v0.6.4 H03)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    controller.registerStartupTask(async () => false)
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    await new Promise(resolve => { setImmediate(resolve) })
+    // Nothing was dispatched onto the provisional session the startup selection never chose.
+    expect(calls.filter(call => call[0] === 'session/query')).toEqual([])
+    const state = controller.getSnapshot()
+    expect(state.connecting).toBe(false)
+    expect(state.sessionId).toBe(controller.getSnapshot().sessionId)
+    expect(state.restoredDraft).toBe('first prompt')
+    expect(state.queuedPrompts).toEqual(['second prompt'])
+    expect(state.items.some(item => item.kind === 'user')).toBe(false)
+    expect(state.pendingEchoIds ?? []).toEqual([])
+    // The draft is handed back exactly once.
+    expect(controller.takeRestoredDraft()).toBe('first prompt')
+    expect(controller.takeRestoredDraft()).toBeUndefined()
+
+    // An explicit submit releases the parking: the follow-up drains after its own turn.
+    const sessionId = state.sessionId
+    await controller.submit('first prompt')
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await vi.waitFor(() => {
+      expect(calls.filter(call => call[0] === 'session/query')).toHaveLength(2)
+    })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('refuses local shell admission while the shell is still connecting (v0.6.4 M03)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const shellId = controller.appendShell('pwd > startup-cwd')
+    expect(await controller.awaitShellAdmission(shellId)).toBe(false)
+    const { connection } = fakeConnection()
+    await controller.attach(connection)
+    const lateId = controller.appendShell('pwd')
+    expect(await controller.awaitShellAdmission(lateId)).toBe(true)
+  })
 })

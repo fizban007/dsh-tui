@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -8262,5 +8262,213 @@ describe('v0.6.4 Piece 1: synchronous approval inspect, panel and preference ref
     app.unmount()
     await tick()
     expect(saved.map(entry => entry.rail)).toEqual(['spineless', 'freehand'])
+  }, 20_000)
+})
+
+/**
+ * Startup selection, connecting follow-ups and local shell (v0.6.4 Piece 2A: H03, M02, M03).
+ *
+ * A shell that is still connecting has not chosen the session it will run in yet, so the
+ * three findings share one invariant the App-level tests pin down: nothing the user types
+ * while connecting may reach a session the startup `--resume <id>` / `-c` did not select,
+ * must survive the selection, and a local `!<command>` (which runs at once in the current
+ * `cwd`) must wait until the resumed session's directory is known.
+ */
+describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and local shell (H03, M02, M03)', () => {
+  /** Strip SGR/OSC so a debug frame reads as plain screen rows. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** The last debug frame that painted anything, as plain text. */
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  /** The target a deferred (still-connecting) controller is constructed with. */
+  const targetAt = (cwd: string): Record<string, unknown> => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+  })
+
+  /** A fullscreen `debug` mount of a controller that may still be connecting. */
+  function mountPending(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: true,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  it('restores the early prompt to the composer and sends nothing when --resume fails (H03)', async () => {
+    const controller = SessionController.pending(targetAt('/tmp') as never)
+    controller.registerStartupTask(async () => {
+      try {
+        await controller.resumeSession('missing-session')
+        return true
+      } catch (error) {
+        controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+        return false
+      }
+    })
+    const { app, stdin, stdout } = mountPending(controller)
+    await tick()
+    // The user types a prompt and submits while the shell is still connecting.
+    await press(stdin, 'early prompt')
+    await press(stdin, '\r')
+    expect(controller.getSnapshot().connecting).toBe(true)
+    const fake = makeFakeConnection({
+      'session/resume': () => { throw new Error('missing') },
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    }, { target: { cwd: '/tmp' } })
+    await controller.attach(fake.connection)
+    await tick()
+    await tick()
+    // Nothing was dispatched onto the fresh session nobody chose.
+    expect(fake.calls.filter(call => call[0] === 'session/query')).toEqual([])
+    const state = controller.getSnapshot()
+    expect(state.items.some(item => item.kind === 'notice' && item.text.includes('resume failed: missing'))).toBe(true)
+    // The prompt was handed back to the composer, where it can still be edited.
+    expect(state.restoredDraft).toBeUndefined()
+    expect(lastScreen(stdout)).toContain('early prompt')
+    await press(stdin, ' edited')
+    await press(stdin, '\r')
+    await tick()
+    app.unmount()
+    await tick()
+    const queries = fake.calls.filter(call => call[0] === 'session/query').map(call => JSON.stringify(call[1]))
+    expect(queries).toHaveLength(1)
+    expect(queries[0]).toContain('early prompt edited')
+  }, 20_000)
+
+  it('keeps connecting follow-ups queued and drains them onto the resumed session (M02)', async () => {
+    const controller = SessionController.pending(targetAt('/tmp') as never)
+    controller.registerStartupTask(async () => {
+      await controller.resumeSession('old-session')
+      return true
+    })
+    const { app, stdin, stdout } = mountPending(controller)
+    await tick()
+    await press(stdin, 'first prompt')
+    await press(stdin, '\r')
+    await press(stdin, 'second prompt')
+    await press(stdin, '\r')
+    // The queue strip shows the follow-up while the shell is still connecting.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    expect(lastScreen(stdout)).toContain('Queued (1)')
+    const fake = makeFakeConnection({
+      'session/resume': () => ({}),
+      'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: 0, events: [] }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    }, { target: { cwd: '/work' } })
+    const queries = (): Array<{ sessionId: string; contentBlocks: Array<{ text: string }> }> =>
+      fake.calls.filter(call => call[0] === 'session/query').map(call => call[1] as { sessionId: string; contentBlocks: Array<{ text: string }> })
+    await controller.attach(fake.connection)
+    await vi.waitFor(() => {
+      expect(queries()).toEqual([{ sessionId: 'old-session', contentBlocks: [{ type: 'text', text: 'first prompt' }] }])
+    })
+    // The follow-up survived the resumed session's replay in the queue.
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    // The first turn completes and `second` drains onto the resumed session.
+    fake.notify('session.status', { sessionId: 'old-session', status: 'running' })
+    fake.notify('session.event', { sessionId: 'old-session', event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    fake.notify('session.status', { sessionId: 'old-session', status: 'idle' })
+    fake.notify('session.query.completed', { sessionId: 'old-session' })
+    await vi.waitFor(() => {
+      expect(queries().map(query => query.contentBlocks[0]?.text)).toEqual(['first prompt', 'second prompt'])
+    })
+    expect(queries()[1]?.sessionId).toBe('old-session')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('pops a connecting follow-up back into the composer with Up (M02)', async () => {
+    const controller = SessionController.pending(targetAt('/tmp') as never)
+    const { app, stdin, stdout } = mountPending(controller)
+    await tick()
+    await press(stdin, 'first prompt')
+    await press(stdin, '\r')
+    await press(stdin, 'second prompt')
+    await press(stdin, '\r')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    // ↑ on an empty prompt pops the newest queued follow-up, even while connecting.
+    await press(stdin, '\x1b[A')
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(controller.getSnapshot().connecting).toBe(true)
+    expect(lastScreen(stdout)).toContain('second prompt')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('refuses a local shell while connecting and runs it in the resumed cwd afterwards (M03)', async () => {
+    const launchDir = mkdtempSync(join(tmpdir(), 'dsh-tui-launch-'))
+    const resumedDir = mkdtempSync(join(tmpdir(), 'dsh-tui-resumed-'))
+    try {
+      const controller = SessionController.pending(targetAt(launchDir) as never)
+      controller.registerStartupTask(async () => {
+        await controller.resumeSession('resumed-session')
+        return true
+      })
+      const { app, stdin, stdout } = mountPending(controller)
+      await tick()
+      await press(stdin, '!pwd > startup-cwd')
+      await press(stdin, '\r')
+      // Nothing ran in the launch directory: the shell card never appeared and the draft
+      // — with its `!` — is still in the composer.
+      expect(existsSync(join(launchDir, 'startup-cwd'))).toBe(false)
+      expect(controller.getSnapshot().items.some(item => item.kind === 'shell')).toBe(false)
+      const screen = lastScreen(stdout)
+      expect(screen).toContain('!pwd > startup-cwd')
+      expect(screen).toContain('local shell available once connected')
+      const fake = makeFakeConnection({
+        'session/resume': () => ({}),
+        'session/history': () => ({ sessionId: 'resumed-session', header: { cwd: resumedDir }, total: 0, events: [] }),
+        'session/working-directory/get': () => ({ cwd: resumedDir }),
+      }, { target: { cwd: resumedDir } })
+      await controller.attach(fake.connection)
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().cwd).toBe(resumedDir)
+      })
+      await tick()
+      // Enter now runs the retained draft in the resumed session's directory.
+      await press(stdin, '\r')
+      await vi.waitFor(() => {
+        expect(existsSync(join(resumedDir, 'startup-cwd'))).toBe(true)
+      })
+      expect(existsSync(join(launchDir, 'startup-cwd'))).toBe(false)
+      app.unmount()
+      await tick()
+    } finally {
+      rmSync(launchDir, { recursive: true, force: true })
+      rmSync(resumedDir, { recursive: true, force: true })
+    }
   }, 20_000)
 })

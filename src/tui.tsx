@@ -346,19 +346,28 @@ export async function runTui(options: TuiOptions): Promise<number> {
     if (options.resumeSessionId !== undefined) {
       try {
         await controller.resumeSession(options.resumeSessionId)
+        return true
       } catch (error) {
         controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+        return false
       }
-    } else if (options.continueSession === true) {
+    }
+    if (options.continueSession === true) {
       try {
         const sessions = await controller.listSessions({ cwd: options.target.cwd, limit: 1 })
         const latest = sessions[0]
-        if (latest === undefined) controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
-        else await controller.resumeSession(latest.sessionId)
+        if (latest === undefined) {
+          controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
+          return false
+        }
+        await controller.resumeSession(latest.sessionId)
+        return true
       } catch (error) {
         controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+        return false
       }
     }
+    return true
   })
   const programStatus = new ProgramStatusReporter({
     enabled: process.stdout.isTTY === true && process.env.DSH_TUI_PROGRAM_STATUS !== '0',

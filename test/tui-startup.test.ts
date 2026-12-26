@@ -518,3 +518,104 @@ describe('v0.6.3 audit fixes: DSH_TUI_THEME registry and OSC 11 probe gating', (
     }
   })
 })
+
+/**
+ * A failed startup session selection (v0.6.4 H03): when `--resume <id>` or `-c` cannot
+ * select the session the user asked for, an early prompt typed while connecting must not
+ * be dispatched onto the fresh session nobody chose — it is handed back as a draft.
+ */
+describe('startup resume/continue selection failures hold early prompts back (v0.6.4 H03)', () => {
+  /** Boot `runTui` against a fake connection with the given startup options and handlers. */
+  async function bootWithEarlyPrompt(
+    options: { resumeSessionId?: string; continueSession?: boolean },
+    handlers: Record<string, (params: any) => unknown>,
+  ): Promise<{ controller: SessionController; queries: unknown[]; finish: () => Promise<number> }> {
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      ...options,
+    })
+    await waitFor(() => mounts.length === 1)
+    const controller = mounts[0]!.controller
+    // The user submits a prompt while the shell is still connecting.
+    await controller.submit('early prompt')
+    const queries: unknown[] = []
+    const fake = makeFakeConnection({
+      ...handlers,
+      'session/query': (params: unknown) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: 'm1' }
+      },
+    }, { target })
+    connection.resolve(fake.connection)
+    await waitFor(() => controller.getSnapshot().connecting !== true)
+    await tick()
+    return {
+      controller,
+      queries,
+      finish: async () => {
+        mounts[0]!.handle.unmount?.()
+        return await run
+      },
+    }
+  }
+
+  it('dispatches nothing and restores the draft when --resume fails', async () => {
+    const restoreTty = stubTty()
+    try {
+      const { controller, queries, finish } = await bootWithEarlyPrompt(
+        { resumeSessionId: 'missing-session' },
+        { 'session/resume': () => { throw new Error('missing') } },
+      )
+      expect(queries).toEqual([])
+      const state = controller.getSnapshot()
+      expect(state.items.some(item => item.kind === 'notice' && item.text.includes('resume failed: missing'))).toBe(true)
+      expect(state.restoredDraft).toBe('early prompt')
+      expect(state.queuedPrompts ?? []).toEqual([])
+      expect(state.items.some(item => item.kind === 'user')).toBe(false)
+      expect(state.pendingEchoIds ?? []).toEqual([])
+      await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('dispatches nothing when -c finds no session to continue', async () => {
+    const restoreTty = stubTty()
+    try {
+      const { controller, queries, finish } = await bootWithEarlyPrompt(
+        { continueSession: true },
+        { 'session/list': () => ({ sessions: [] }) },
+      )
+      expect(queries).toEqual([])
+      const state = controller.getSnapshot()
+      expect(state.items.some(item => item.kind === 'notice' && item.text.includes('no session to continue'))).toBe(true)
+      expect(state.restoredDraft).toBe('early prompt')
+      await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('dispatches nothing when -c cannot list sessions', async () => {
+    const restoreTty = stubTty()
+    try {
+      const { controller, queries, finish } = await bootWithEarlyPrompt(
+        { continueSession: true },
+        { 'session/list': () => { throw new Error('list boom') } },
+      )
+      expect(queries).toEqual([])
+      const state = controller.getSnapshot()
+      expect(state.items.some(item => item.kind === 'notice' && item.text.includes('continue failed: list boom'))).toBe(true)
+      expect(state.restoredDraft).toBe('early prompt')
+      await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+})

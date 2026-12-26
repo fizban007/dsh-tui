@@ -393,13 +393,23 @@ export class SessionController {
    * resume/continue has finished; while they wait, an echoed prompt is a pending echo
    * (`pendingEchoIds`), so no renderer commits it to an append-only `<Static>`.
    */
-  private connectingQueue: Array<{ text: string; echo: boolean; echoId?: number }> = []
+  private connectingQueue: Array<{ text: string; echo: boolean; echoId?: number; mirrored?: boolean }> = []
   /**
    * Startup work registered before the connection attaches (a `--resume <id>` or
    * `-c`/`--continue` resume): `attach()` awaits it before releasing the connecting
    * queue, so an early prompt lands in the resumed session.
+   *
+   * The task returns `false` when it could not select the session the user asked for
+   * (v0.6.4 H03): the connecting queue is then held back instead of being dispatched onto
+   * a fresh session nobody chose.
    */
-  private startupTask: (() => Promise<void>) | undefined
+  private startupTask: (() => Promise<boolean | void>) | undefined
+  /**
+   * Whether the parked follow-up queue was parked by a failed startup selection
+   * (v0.6.4 H03). An explicit submit — the user pressing Enter on the restored draft they
+   * edited — releases that parking so the follow-ups drain normally again.
+   */
+  private startupParked = false
   /**
    * Completed turns in the current session: a rewind checkpoint is keyed by it.
    * Seeded from a replayed log on resume, reset by `/new`.
@@ -607,11 +617,14 @@ export class SessionController {
    * resumed session instead of a fresh one. On an already-attached controller the task
    * runs at once.
    */
-  registerStartupTask(task: () => Promise<void>): void {
+  registerStartupTask(task: () => Promise<boolean | void>): void {
     if (this.deferredProxy === undefined) {
-      void task().catch((error: unknown) => {
+      void task().then((outcome) => {
+        if (outcome === false) this.failStartupSelection()
+      }).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error)
         if (!this.closing) this.addNotice(`startup failed: ${message}`, 'err')
+        this.failStartupSelection()
       })
       return
     }
@@ -661,17 +674,69 @@ export class SessionController {
     this.afterConnectionBound(facts.capabilities)
     const task = this.startupTask
     this.startupTask = undefined
+    let startupSelected = true
     if (task !== undefined) {
       try {
-        await task()
+        startupSelected = (await task()) !== false
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
+        startupSelected = false
         if (!this.closing) this.addNotice(`startup failed: ${message}`, 'err')
       }
     }
     if (this.closing || this.childTerminated) return
     this.set({ connecting: false })
-    this.flushConnectingQueue()
+    if (startupSelected) this.flushConnectingQueue()
+    else this.failStartupSelection()
+  }
+
+  /**
+   * The startup resume/continue did not select a session (v0.6.4 H03).
+   *
+   * Nothing the user typed while connecting may be dispatched onto the provisional session
+   * they never chose, so the connecting queue is held back: the pending echoes leave the
+   * transcript (they were never sent), the first prompt is handed back to the composer as
+   * an editable draft, and every follow-up stays in the parked queue so nothing auto-sends
+   * until the user submits the draft explicitly (or picks a session themselves).
+   */
+  private failStartupSelection(): void {
+    const queue = this.connectingQueue
+    this.connectingQueue = []
+    for (const entry of queue) {
+      if (entry.echoId === undefined) continue
+      this.removeEchoItem(entry.echoId)
+      this.untrackPendingEcho(entry.echoId)
+    }
+    // Follow-ups that were mirrored into `state.queuedPrompts` while connecting are already
+    // there in order; any unmirrored command queued behind the first prompt joins them.
+    const existing = this.state.queuedPrompts ?? []
+    const followUps: string[] = [...existing]
+    for (let index = 1; index < queue.length; index += 1) {
+      const entry = queue[index]
+      if (entry === undefined || entry.mirrored === true) continue
+      followUps.push(entry.text)
+    }
+    if (followUps.length > 0) {
+      this.queueParked = true
+      this.startupParked = true
+    }
+    const draft = queue[0]?.text
+    this.set({
+      ...(draft === undefined ? {} : { restoredDraft: draft }),
+      ...(followUps.length === existing.length ? {} : { queuedPrompts: followUps }),
+      ...(followUps.length === 0 ? { queuedPrompts: [] } : {}),
+    })
+  }
+
+  /**
+   * Take the prompt a failed startup selection handed back to the composer (v0.6.4 H03),
+   * clearing the state field so it is adopted exactly once. `undefined` when there is none.
+   */
+  takeRestoredDraft(): string | undefined {
+    const draft = this.state.restoredDraft
+    if (draft === undefined) return undefined
+    this.set({ restoredDraft: undefined })
+    return draft
   }
 
   /**
@@ -695,7 +760,10 @@ export class SessionController {
         const entry = queue[index]
         if (entry === undefined) continue
         if (index > 0 && entry.echo) {
-          this.enqueuePrompt(entry.text)
+          // Follow-ups typed while connecting were already mirrored into
+          // `state.queuedPrompts` in order (v0.6.4 M02), so only an unmirrored one still
+          // needs queueing here.
+          if (entry.mirrored !== true) this.enqueuePrompt(entry.text)
           continue
         }
         await this.submit(entry.text, entry.echo)
@@ -708,7 +776,12 @@ export class SessionController {
     if (this.connectingQueue.length > 0 && echo) {
       // A second prompt typed while still connecting becomes a queued follow-up: it runs
       // after the first turn instead of being refused as "still running" at dispatch time.
-      this.enqueuePrompt(clean)
+      // It is kept in BOTH the deferred connecting queue (v0.6.4 M02: a session switch
+      // during startup resume wipes `state.queuedPrompts`, but not this list) and the
+      // visible queue strip, so `↑`/`Esc` edit it and a failed startup still holds it.
+      this.queueParked = false
+      this.connectingQueue.push({ text: clean, echo, mirrored: true })
+      this.set({ queuedPrompts: [...(this.state.queuedPrompts ?? []), clean] })
       return
     }
     const echoId = echo ? this.nextId++ : undefined
@@ -897,7 +970,8 @@ export class SessionController {
       || this.state.sessionId !== sessionId
       || admission !== this.admissionGen
       || this.state.switching
-      || this.switchDepth > 0) {
+      || this.switchDepth > 0
+      || this.state.connecting === true) {
       return false
     }
     this.activeShells.add(id)
@@ -1395,7 +1469,18 @@ export class SessionController {
     if (queued.length === 0) return undefined
     const next = queued[queued.length - 1]
     // Popping the last parked entry leaves nothing to keep parked.
-    if (queued.length <= 1) this.queueParked = false
+    if (queued.length <= 1) {
+      this.queueParked = false
+      this.startupParked = false
+    }
+    // A follow-up typed while connecting lives in `connectingQueue` too (v0.6.4 M02):
+    // popping it from the strip must remove the deferred copy, or it would still dispatch.
+    for (let index = this.connectingQueue.length - 1; index >= 0; index -= 1) {
+      if (this.connectingQueue[index]?.mirrored === true) {
+        this.connectingQueue.splice(index, 1)
+        break
+      }
+    }
     this.set({ queuedPrompts: queued.slice(0, -1) })
     return next
   }
@@ -1405,6 +1490,11 @@ export class SessionController {
     const queued = this.state.queuedPrompts ?? []
     if (queued.length === 0) return 0
     this.queueParked = false
+    this.startupParked = false
+    // Drop the deferred copies of the connecting-phase follow-ups with the strip (M02).
+    if (this.connectingQueue.length > 0) {
+      this.connectingQueue = this.connectingQueue.filter(entry => entry.mirrored !== true)
+    }
     this.set({ queuedPrompts: [] })
     return queued.length
   }
@@ -1468,6 +1558,13 @@ export class SessionController {
     if (this.state.inFlight || this.state.status === 'running') {
       this.set({ hint: 'still running' })
       return
+    }
+    // An explicit submit is the user acting on the composer — such as re-sending the draft
+    // a failed startup selection handed back (v0.6.4 H03): release that parking so the
+    // follow-ups queued behind it drain normally once the turn completes.
+    if (this.startupParked) {
+      this.startupParked = false
+      this.queueParked = false
     }
     // A previous turn's checkpoint capture may still be snapshotting the working tree in
     // the background: a prompt that reaches dsh before it finishes can mutate the tree and
@@ -1731,6 +1828,7 @@ export class SessionController {
       // connecting" — its echoes are already gone (`invalidatePendingEchoes`) and the queue
       // must not fire after the connection attaches (v0.6.2 Pass 2 P4).
       this.connectingQueue = []
+      this.startupParked = false
       if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
       this.set({ stopping: false })
       return
@@ -1779,6 +1877,7 @@ export class SessionController {
         runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, stopping: false, tokensPerSec: undefined,
         // Queued follow-ups belonged to the session that just closed.
         queuedPrompts: [],
+        restoredDraft: undefined,
       })
       this.lastTurnOutcome = undefined
       this.resetQueryCompletionTracking()
@@ -2093,13 +2192,19 @@ export class SessionController {
     // so no approval or question can ever leak across the session boundary.
     this.cancelApprovals()
     this.cancelQuestions()
+    // Follow-ups typed while the shell was still connecting belong to the startup selection
+    // this resume is performing (v0.6.4 M02): they carry onto the selected session instead
+    // of being wiped with the session being left, and drain after the first prompt's turn.
+    const deferredFollowUps = this.state.connecting === true ? (this.state.queuedPrompts ?? []) : []
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
       usage: undefined, sessionUsage: replayed.sessionUsage, pendingQuestion: undefined, permissionPreset,
       ...(preset === undefined ? {} : { preset }), stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
-      // Queued follow-ups belong to the session being left, never to the new one.
-      queuedPrompts: [],
+      // Queued follow-ups belong to the session being left, never to the new one — except
+      // the startup follow-ups in flight above.
+      queuedPrompts: deferredFollowUps,
+      restoredDraft: undefined,
     })
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
@@ -3513,7 +3618,8 @@ export class SessionController {
     // them with it (their echoes go with `abandonPendingEchoes` below).
     this.connectingQueue = []
     this.startupTask = undefined
-    if (this.state.connecting === true) this.set({ connecting: false })
+    this.startupParked = false
+    if (this.state.connecting === true) this.set({ connecting: false, restoredDraft: undefined })
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
     // A prompt still waiting on a checkpoint capture belongs to a session that is closing:

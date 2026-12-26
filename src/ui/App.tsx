@@ -1138,6 +1138,19 @@ export function App({
     setApprovalInspectScroll(0)
   }, [state.pendingApproval])
   useEffect(() => {
+    // A failed startup `--resume <id>` or `-c` hands the prompt typed while connecting back
+    // to the composer (v0.6.4 H03): nothing reached a session the user never chose. Adopt it
+    // once the composer is free so it can be edited and submitted explicitly.
+    if (state.restoredDraft === undefined) return
+    if (liveDraft.current.value.length > 0) return
+    const take = controller.takeRestoredDraft
+    if (typeof take !== 'function') return
+    const restored = take.call(controller)
+    if (restored === undefined || restored.length === 0) return
+    clearHint()
+    setDraft(restored)
+  }, [state.restoredDraft, input])
+  useEffect(() => {
     if (flash === undefined) return
     const timer = setTimeout(() => {
       setFlash(current => current === flash && current.until <= Date.now() ? undefined : current)
@@ -2329,6 +2342,14 @@ export function App({
       // is being closed, forked or rewinded. Keep what the user typed so it can go out
       // once the switch is over — and keep the folded pastes it still names.
       showFlash('Switching session…', 2)
+      return
+    }
+    if (state.connecting && trimmed.startsWith('!')) {
+      // A local shell runs at once in `state.cwd`, which while connecting is still the launch
+      // directory — the startup `--resume`/`-c` has not selected the session (and its cwd)
+      // yet (v0.6.4 M03). Keep the draft and its folded pastes so Enter runs it once the
+      // connection settles, the same way a session switch preserves the composer.
+      showFlash('Connecting… local shell available once connected', 2)
       return
     }
     // The submission goes through: the pills it just expanded are done with.
