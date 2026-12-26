@@ -790,4 +790,72 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
     expect(redactor.push('SECRETVALUE')).toBe('')
     expect(redactor.flush()).toBe('tail[redacted]')
   })
+
+  it('streams a 16,000-character whitespace-free run incrementally in linear time (v0.6.5 N15)', () => {
+    const text = 'x'.repeat(16_000)
+    for (const secrets of [[], ['SECRET0123456789']]) {
+      const redactor = createStreamingSecretRedactor(() => secrets)
+      let out = ''
+      let emittedDuringPush = 0
+      const started = performance.now()
+      for (const ch of text) {
+        const piece = redactor.push(ch)
+        emittedDuringPush += piece.length
+        out += piece
+      }
+      out += redactor.flush()
+      const elapsed = performance.now() - started
+      expect(out).toBe(text)
+      // The tail is only the bounded lookback: nearly all of it leaves during push.
+      expect(emittedDuringPush).toBeGreaterThan(15_000)
+      expect(elapsed).toBeLessThan(ciBudget(150, 600))
+    }
+  })
+
+  it('bounds an unresolved ambiguous credential stream and leaks none of it (v0.6.5 N15)', () => {
+    const cases: Array<[string, string]> = [
+      [`sk-${'a'.repeat(16_000)}`, 'a'.repeat(50)],
+      [`Authorization: Bearer ${'q'.repeat(16_000)}`, 'q'.repeat(50)],
+      [`https://user:${'p'.repeat(16_000)}`, 'p'.repeat(50)],
+      [`https://h/x?access_token=${'z'.repeat(16_000)}`, 'z'.repeat(50)],
+    ]
+    for (const [stream, forbidden] of cases) {
+      const redactor = createStreamingSecretRedactor(() => [])
+      let out = ''
+      const started = performance.now()
+      for (const ch of stream) out += redactor.push(ch)
+      out += redactor.flush()
+      const elapsed = performance.now() - started
+      expect(out.includes(forbidden), `${stream.slice(0, 32)} leaked its token body`).toBe(false)
+      expect(out.length).toBeLessThan(stream.length)
+      expect(elapsed).toBeLessThan(ciBudget(300, 1_000))
+    }
+  })
+
+  it('resumes cleanly after a delimiter ends a suppressed ambiguous token (v0.6.5 N15)', () => {
+    const redactor = createStreamingSecretRedactor(() => [])
+    let out = ''
+    for (const ch of `sk-${'a'.repeat(8_300)} tail here`) out += redactor.push(ch)
+    out += redactor.flush()
+    expect(out.includes('a'.repeat(50))).toBe(false)
+    expect(out.endsWith(' tail here')).toBe(true)
+  })
+
+  it('keeps long-token continuation context exact across mid-token cuts (v0.6.5 N15)', () => {
+    const cases: Array<[string, string[]]> = [
+      [`${'x'.repeat(300)}?access_token=SECRETVALUE`, []],
+      [`(${'x'.repeat(300)}?access_token=SECRETVALUE`, []],
+      [`${'x'.repeat(300)}-sk-abcdefghijk tail`, []],
+      [`${'x'.repeat(300)}://user:pass@host tail`, []],
+      [`${'x'.repeat(300)} SECRETVALUE tail`, ['SECRETVALUE']],
+    ]
+    for (const [text, secrets] of cases) {
+      const expected = redactSecrets(text, secrets)
+      const redactor = createStreamingSecretRedactor(() => secrets)
+      let out = ''
+      for (const ch of text) out += redactor.push(ch)
+      out += redactor.flush()
+      expect(out, JSON.stringify(text.slice(0, 40))).toBe(expected)
+    }
+  })
 })

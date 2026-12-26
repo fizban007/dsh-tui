@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -458,6 +459,52 @@ setTimeout(() => {}, 60_000)
       fx.restore()
     }
   })
+
+  it('reaps the whole --dump-config process tree so the CLI exits at --timeout (v0.6.5 Residual M04)', async () => {
+    const fx = makeFixture()
+    try {
+      // A shell wrapper whose grandchild `sleep 3` inherits the dump's stdout/stderr pipes:
+      // killing only the wrapper left `sleep` holding the pipes open, so the CLI process
+      // stayed alive ~3 s past a 400 ms `--timeout` deadline.
+      const wrapper = join(fx.dir, 'slow-dsh.sh')
+      writeFileSync(wrapper, `#!/bin/sh\nsleep 3\nexec ${JSON.stringify(join(fx.dir, 'stub-dsh.mjs'))} "$@"\n`, 'utf8')
+      chmodSync(wrapper, 0o755)
+      const configHome = join(fx.dir, 'config')
+      mkdirSync(configHome, { recursive: true })
+      const cli = join(process.cwd(), 'dist', 'cli.js')
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        DSH_TUI_DSH_BIN: wrapper,
+        XDG_CONFIG_HOME: configHome,
+        XDG_CACHE_HOME: fx.cacheHome,
+        DSH_HOME: fx.dshHome,
+        DSH_TUI_UPDATE_REPO: 'https://example.invalid/r.git',
+      }
+      delete env.DSH_TUI_THEME
+      const startedAt = Date.now()
+      const child = spawn(process.execPath, [cli, 'exec', '--output-format', 'json', '--timeout', '400ms', 'hi'], {
+        cwd: fx.dir,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+      const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+        child.on('error', rejectExit)
+        child.on('close', exitCode => resolveExit(exitCode))
+      })
+      const elapsed = Date.now() - startedAt
+      expect(code).toBe(124)
+      const record = JSON.parse(out.trim()) as Record<string, any>
+      expect(record.type).toBe('error')
+      expect(record.exitCode).toBe(124)
+      expect(record.code).toBe('timeout')
+      // The 400 ms deadline is honoured, not the wrapper's 3 s `sleep`.
+      expect(elapsed).toBeLessThan(1500)
+    } finally {
+      fx.restore()
+    }
+  }, 20_000)
 
   /**
    * Replace the fixture's stub `dsh` with one that behaves like dsh 0.3.0-rc.5: every run

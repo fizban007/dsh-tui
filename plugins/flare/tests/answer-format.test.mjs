@@ -5,6 +5,7 @@ import {
   FlareAdapter,
   answerConstraintFor,
   answerFormatInstruction,
+  larkGrammarAllowsWhitespaceOnly,
   normalizeAnswerFormat,
 } from '../src/adapter.js';
 import { getTrunkLeaf } from '../src/state.js';
@@ -627,5 +628,95 @@ test('the flare service exposes setAnswerFormat, answerFormat and clearAnswerFor
     assert.throws(() => service.setAnswerFormat('sess-z', { kind: 'bogus' }), /format must be a valid answer format/);
   } finally {
     service.adapter.close();
+  }
+});
+
+test('deferred lark rejects a draft that reuses the trunk parent as its continuation (v0.6.5 N16)', async () => {
+  // The server echoes the parent the draft forked from (`root-1`) instead of minting a new
+  // leaf: finalizing on it would run the constrained turn against the pre-draft trunk, which
+  // holds neither the user prompt delta nor the draft answer.
+  const { adapter, starts, deleted } = formatAdapter([
+    draftTurn({ continuation_id: 'root-1' }),
+    textTurn('"ok"', 'cont-final-n16'),
+  ], STRICT_CAPS);
+  adapter.setAnswerFormat('sess-n16', { kind: 'lark', grammar: LARK_GRAMMAR });
+
+  await assert.rejects(
+    collect(adapter.generate({ ...BASE_INPUT, sessionId: 'sess-n16' })),
+    (error) => {
+      assert.equal(error.code, 'DEFERRED_LARK_REUSED_PARENT');
+      assert.match(error.message, /trunk parent/);
+      return true;
+    },
+  );
+  assert.equal(starts.length, 1, 'no second StartTurn is issued against the trunk parent');
+  assert.equal(starts[0].parent_continuation_id, 'root-1');
+  assert.equal('answer_constraint' in starts[0], false, 'the draft itself stays unconstrained');
+  assert.deepEqual(deleted, [], 'nothing is retired when the draft leaf is the trunk parent');
+  assert.equal(getTrunkLeaf('sess-n16'), undefined, 'no trunk leaf is recorded');
+  adapter.close();
+});
+
+test('larkGrammarAllowsWhitespaceOnly reads only the start rule (v0.6.5 N30)', () => {
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok"'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok"\n'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | "yes"'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | WS*'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: ""'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: \'\''), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS*\nWS: /\\s+/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /\\s+/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[\\s]*/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /x+/'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: ""\nother: "ok"'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('other: "ok"\n'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly(undefined), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('   '), false);
+});
+
+test('deferred lark rejects a whitespace-only finalization when the grammar requires tokens (v0.6.5 N30)', async () => {
+  const { adapter, starts, deleted } = formatAdapter([
+    draftTurn({ continuation_id: 'cont-draft-n30' }),
+    finishTurn([{ text_delta: { text: '   ' } }], 'stop', 'cont-final-n30'),
+  ], STRICT_CAPS);
+  adapter.setAnswerFormat('sess-n30', { kind: 'lark', grammar: LARK_GRAMMAR });
+
+  const emitted = [];
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of adapter.generate({ ...BASE_INPUT, sessionId: 'sess-n30' })) emitted.push(chunk);
+    })(),
+    (error) => {
+      assert.equal(error.code, 'EMPTY_CONSTRAINED_ANSWER');
+      assert.match(error.message, /no answer text/);
+      return true;
+    },
+  );
+  assert.equal(starts.length, 2, 'the constrained finalization did run');
+  assert.equal(emitted.filter(chunk => chunk.type === 'text-delta').length, 0, 'the blanks were not surfaced');
+  assert.deepEqual(deleted, [], 'the draft continuation is NOT retired');
+  assert.equal(getTrunkLeaf('sess-n30'), undefined, 'no trunk leaf is recorded');
+  adapter.close();
+});
+
+test('deferred lark accepts a whitespace-only finalization when the grammar explicitly allows blank output (v0.6.5 N30)', async () => {
+  const grammars = ['start: /\\s+/\n', 'start: WS*\nWS: /\\s+/\n', 'start: ""\n'];
+  for (const [index, grammar] of grammars.entries()) {
+    const sessionId = `sess-n30-allow-${index}`;
+    const { adapter, starts, deleted } = formatAdapter([
+      draftTurn({ continuation_id: 'cont-draft-allow' }),
+      finishTurn([{ text_delta: { text: '   ' } }], 'stop', 'cont-final-allow'),
+    ], STRICT_CAPS);
+    adapter.setAnswerFormat(sessionId, { kind: 'lark', grammar });
+
+    const chunks = await collect(adapter.generate({ ...BASE_INPUT, sessionId }));
+    assert.equal(starts.length, 2, `${grammar}: the finalization ran`);
+    assert.equal(
+      chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''),
+      '   ',
+      `${grammar}: the blank answer is surfaced`,
+    );
+    assert.deepEqual(deleted, ['cont-draft-allow'], `${grammar}: the draft is retired for the accepted answer`);
+    adapter.close();
   }
 });

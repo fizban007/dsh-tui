@@ -430,9 +430,14 @@ const BEARER_HEADER = /(["']?\bAuthorization["']?\s*[:=]\s*["']?Bearer\s+)[^\s"'
 /** Redact configured credential values and common token shapes (sk-…, Bearer …, URL userinfo). */
 export function redactSecrets(text: string, secrets: readonly string[]): string {
   let out = text
-  for (const secret of secrets) out = out.split(secret).join('[redacted]')
-  out = out.replace(TOKEN_SHAPE, '[redacted]')
-  out = out.replace(BEARER_HEADER, '$1[redacted]')
+  for (const secret of secrets) {
+    if (secret.length === 0 || out.includes(secret)) out = out.split(secret).join('[redacted]')
+  }
+  // Every token shape carries a `-` or `_` prefix marker; the Bearer header spells
+  // `Authorization`. Skipping the scans when neither is present keeps per-chunk streaming
+  // redaction cheap on ordinary text (v0.6.5 N15).
+  if (out.includes('-') || out.includes('_')) out = out.replace(TOKEN_SHAPE, '[redacted]')
+  if (/authoriz/i.test(out)) out = out.replace(BEARER_HEADER, '$1[redacted]')
   out = redactUrlCredentials(out)
   return out
 }
@@ -450,9 +455,28 @@ const TOKEN_SHAPE_PREFIXES: readonly string[] = [
 
 const AUTHORIZATION_WORD = 'authorization'
 const BEARER_WORD = 'bearer'
-const TOKEN_BODY_CHAR = /[A-Za-z0-9_-]/
 const SPACE_CHAR = /\s/
-const WORD_CHAR = /[A-Za-z0-9_]/
+
+/** ASCII whitespace test by code unit (Unicode whitespace falls back to {@link SPACE_CHAR}). */
+function isSpaceCode(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13)
+}
+
+function isSpaceAtIndex(text: string, index: number): boolean {
+  const code = text.charCodeAt(index)
+  return code < 128 ? isSpaceCode(code) : SPACE_CHAR.test(text[index] ?? '')
+}
+
+/** `[A-Za-z0-9_-]` by code unit. */
+function isTokenBodyCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    || code === 95 || code === 45
+}
+
+/** `[A-Za-z0-9_]` by code unit. */
+function isWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
+}
 
 /**
  * A redactor for text that arrives in arbitrary chunks (`dst exec --include-deltas`).
@@ -478,35 +502,46 @@ function literalHoldStart(text: string, secrets: readonly string[]): number {
   let longest = 0
   for (const secret of secrets) if (secret.length > longest) longest = secret.length
   if (longest === 0) return text.length
-  const first = Math.max(0, text.length - longest)
-  for (let index = first; index < text.length; index += 1) {
-    const length = text.length - index
+  const end = text.length
+  const first = Math.max(0, end - longest)
+  for (let index = first; index < end; index += 1) {
+    const length = end - index
     for (const secret of secrets) {
       if (length > secret.length || length === 0) continue
-      if (text[index] !== secret[0]) continue
+      if (text.charCodeAt(index) !== secret.charCodeAt(0)) continue
       let matches = true
       for (let offset = 1; offset < length; offset += 1) {
-        if (text[index + offset] !== secret[offset]) { matches = false; break }
+        if (text.charCodeAt(index + offset) !== secret.charCodeAt(offset)) { matches = false; break }
       }
       if (matches) return index
     }
   }
-  return text.length
+  return end
 }
 
 /** Earliest position in the trailing `[A-Za-z0-9_-]` run that could still become a token. */
 function tokenHoldStart(text: string): number {
-  let runStart = text.length
-  while (runStart > 0 && TOKEN_BODY_CHAR.test(text[runStart - 1] ?? '')) runStart -= 1
-  if (runStart >= text.length) return text.length
-  for (let index = runStart; index < text.length; index += 1) {
-    if (index !== runStart && text[index - 1] !== '-') continue
-    const tail = text.slice(index)
+  const end = text.length
+  let runStart = end
+  while (runStart > 0 && isTokenBodyCode(text.charCodeAt(runStart - 1))) runStart -= 1
+  if (runStart >= end) return end
+  // Candidate starts are the run start and every index right after a `-`.
+  let index = runStart
+  for (;;) {
+    const remaining = end - index
     for (const prefix of TOKEN_SHAPE_PREFIXES) {
-      if (prefix.startsWith(tail) || tail.startsWith(prefix)) return index
+      // `tail.startsWith(prefix)` and `prefix.startsWith(tail)`, without slicing the whole
+      // remaining run for every index: the prefix check is bounded by the prefix lengths.
+      if (remaining >= prefix.length) {
+        if (text.startsWith(prefix, index)) return index
+      } else if (prefix.startsWith(text.slice(index))) {
+        return index
+      }
     }
+    const dash = text.indexOf('-', index + 1)
+    if (dash < 0 || dash + 1 >= end) return end
+    index = dash + 1
   }
-  return text.length
 }
 
 /** Whether an `Authorization … Bearer …` header starting at `start` is still unfinished. */
@@ -514,7 +549,7 @@ function bearerIncomplete(text: string, start: number): boolean {
   let index = start
   if (text[index] === '"' || text[index] === "'") index += 1
   // The `\b` before `Authorization` needs a non-word character (or text start) in front.
-  if (index > 0 && WORD_CHAR.test(text[index - 1] ?? '')) return false
+  if (index > 0 && isWordCode(text.charCodeAt(index - 1))) return false
   const literalLength = Math.min(text.length - index, AUTHORIZATION_WORD.length)
   if (literalLength === 0) return true
   const literal = text.slice(index, index + literalLength).toLowerCase()
@@ -522,11 +557,11 @@ function bearerIncomplete(text: string, start: number): boolean {
   if (literalLength < AUTHORIZATION_WORD.length) return true
   index += AUTHORIZATION_WORD.length
   if (text[index] === '"' || text[index] === "'") index += 1
-  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) index += 1
+  while (index < text.length && isSpaceAtIndex(text, index)) index += 1
   if (index >= text.length) return true
   if (text[index] !== ':' && text[index] !== '=') return false
   index += 1
-  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) index += 1
+  while (index < text.length && isSpaceAtIndex(text, index)) index += 1
   if (index >= text.length) return true
   if (text[index] === '"' || text[index] === "'") index += 1
   const wordLength = Math.min(text.length - index, BEARER_WORD.length)
@@ -536,24 +571,29 @@ function bearerIncomplete(text: string, start: number): boolean {
   if (wordLength < BEARER_WORD.length) return true
   index += BEARER_WORD.length
   let spaces = 0
-  while (index < text.length && SPACE_CHAR.test(text[index] ?? '')) { index += 1; spaces += 1 }
+  while (index < text.length && isSpaceAtIndex(text, index)) { index += 1; spaces += 1 }
   if (spaces === 0) return index >= text.length
   if (index >= text.length) return true
   if (text[index] === '"' || text[index] === "'") return false
   // The token run `[^\s"']+` must have at least one character before its delimiter.
   if (index >= text.length) return true
-  while (index < text.length && !/[\s"']/.test(text[index] ?? '')) index += 1
+  while (index < text.length) {
+    const code = text.charCodeAt(index)
+    if (code === 34 || code === 39 || isSpaceAtIndex(text, index)) break
+    index += 1
+  }
   return index >= text.length
 }
 
 /** Earliest position of an unfinished `Authorization: Bearer …` header. */
 function bearerHoldStart(text: string): number {
-  for (let index = 0; index < text.length; index += 1) {
-    const ch = text[index] ?? ''
-    if (ch !== '"' && ch !== "'" && ch !== 'a' && ch !== 'A') continue
+  const end = text.length
+  for (let index = 0; index < end; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code !== 34 && code !== 39 && code !== 97 && code !== 65) continue
     if (bearerIncomplete(text, index)) return index
   }
-  return text.length
+  return end
 }
 
 /**
@@ -563,15 +603,16 @@ function bearerHoldStart(text: string): number {
  * because WHATWG `new URL` strips tabs from a password (`https://u:SE\tCRET@host`).
  */
 function urlHoldStart(text: string): number {
-  let regionStart = text.length
+  const end = text.length
+  let regionStart = end
   while (regionStart > 0) {
-    const ch = text[regionStart - 1] ?? ''
-    if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') break
+    const code = text.charCodeAt(regionStart - 1)
+    if (code === 32 || code === 10 || code === 13 || code === 12 || code === 11) break
     regionStart -= 1
   }
   if (text.slice(regionStart).includes('://')) return regionStart
-  let start = text.length
-  while (start > 0 && !SPACE_CHAR.test(text[start - 1] ?? '')) start -= 1
+  let start = end
+  while (start > 0 && !isSpaceAtIndex(text, start - 1)) start -= 1
   return start
 }
 
@@ -619,30 +660,181 @@ function avoidMatchSplits(text: string, cut: number, secrets: readonly string[])
   }
 }
 
+/**
+ * Longest ambiguous credential token the streaming redactor buffers before it redacts the
+ * token and suppresses the rest of it (v0.6.5 N15): an unresolved `sk-…`, `Bearer …` or URL
+ * credential stream never grows the buffer — or the work per push — without bound.
+ */
+export const MAX_STREAM_AMBIGUOUS_BYTES = 8192
+/** Smallest lookback tail kept while no credential, token shape, Bearer header or URL is in progress. */
+const STREAM_LOOKBACK_FLOOR = 64
+/** Pending length above which a held candidate switches to coarse `O(chunk)` accumulation. */
+const STREAM_COARSE_WINDOW = 256
+const ALNUM_START = /^[A-Za-z0-9]/
+const STREAM_DELIMITER = /[\s"']/
+
+function longestSecret(secrets: readonly string[]): number {
+  let longest = 0
+  for (const secret of secrets) if (secret.length > longest) longest = secret.length
+  return longest
+}
+
+/** Whether a whitespace-delimited token could still grow into a credential, URL or query. */
+function tokenCouldBecomeMatch(token: string): boolean {
+  const length = token.length
+  if (length === 0) return false
+  for (let index = 0; index < length; index += 1) {
+    const code = token.charCodeAt(index)
+    // `: @ ? & = # ; % / \` — every character a URL credential, query or path prefix needs.
+    if (code === 58 || code === 64 || code === 63 || code === 38 || code === 61 || code === 35
+      || code === 59 || code === 37 || code === 47 || code === 92) return true
+  }
+  if (token.charCodeAt(0) === 46 || token.charCodeAt(0) === 91) return true // `.`/`[` path or link prefixes
+  let index = 0
+  for (;;) {
+    for (const prefix of TOKEN_SHAPE_PREFIXES) {
+      if (token.startsWith(prefix, index)) return true
+    }
+    const dash = token.indexOf('-', index + 1)
+    if (dash < 0 || dash + 1 >= length) return false
+    index = dash + 1
+  }
+}
+
+/**
+ * The context a pending buffer needs when a long token was split across emitted chunks: the
+ * character that precedes `pending` in the real stream (for `\b`/lookbehind boundaries) and
+ * whether the token started alphanumeric (for the query-shaped/identifier rules).
+ */
+interface StreamContinuation {
+  prevChar: string
+  tokenStartsAlnum: boolean
+}
+
+/** The first character of the token that ends just before `cut` inside `text`. */
+function tokenStartCharBefore(text: string, cut: number): string {
+  let index = cut
+  while (index > 0 && !SPACE_CHAR.test(text[index - 1] ?? '')) index -= 1
+  return text[index] ?? ''
+}
+
+/**
+ * Redact one emitted piece of the stream, simulating the continuation context of a token
+ * whose start was already emitted with a tiny synthetic prefix (stripped from the output).
+ */
+function redactStreamPiece(text: string, secrets: readonly string[], cont: StreamContinuation | undefined): string {
+  if (text.length === 0) return ''
+  if (cont === undefined) return redactSecrets(text, secrets)
+  let synth = ''
+  if (/[A-Za-z0-9]/.test(cont.prevChar) !== cont.tokenStartsAlnum) {
+    synth = cont.tokenStartsAlnum ? 'a' : '('
+  }
+  const withPrev = `${synth}${cont.prevChar}`
+  const out = redactSecrets(`${withPrev}${text}`, secrets)
+  if (out.startsWith(withPrev)) return out.slice(withPrev.length)
+  const prevOnly = redactSecrets(`${cont.prevChar}${text}`, secrets)
+  if (prevOnly.startsWith(cont.prevChar)) return prevOnly.slice(cont.prevChar.length)
+  return redactSecrets(text, secrets)
+}
+
 export function createStreamingSecretRedactor(secrets: () => readonly string[]): StreamingSecretRedactor {
   let pending = ''
+  let cont: StreamContinuation | undefined
+  let activeHold = false
+  let suppress = false
+
+  /** Redact an over-long unresolved candidate, emit its safe form once and suppress the rest. */
+  const overflowAmbiguous = (out: string, current: readonly string[]): string => {
+    const redacted = redactSecrets(pending, current)
+    out += redacted === pending ? '[redacted]' : redacted
+    pending = ''
+    cont = undefined
+    activeHold = false
+    suppress = true
+    return out
+  }
+
   return {
     push(chunk: string): string {
       if (chunk.length === 0) return ''
       pending += chunk
-      const current = secrets()
-      let cut = Math.min(
-        literalHoldStart(pending, current),
-        tokenHoldStart(pending),
-        bearerHoldStart(pending),
-        urlHoldStart(pending),
-      )
-      if (cut > 0) cut = avoidMatchSplits(pending, cut, current)
-      if (cut <= 0) return ''
-      const safe = redactSecrets(pending.slice(0, cut), current)
-      pending = pending.slice(cut)
-      return safe
+      let out = ''
+      if (activeHold) {
+        // Coarse accumulation while an active candidate is unfinished: the only character
+        // that can end or resolve it is a delimiter, and the only other exit is the cap.
+        if (!STREAM_DELIMITER.test(chunk)) {
+          if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out, secrets())
+          return out
+        }
+        activeHold = false
+      }
+      for (;;) {
+        if (suppress) {
+          const delimiter = STREAM_DELIMITER.exec(pending)
+          if (delimiter === null) {
+            pending = ''
+            return out
+          }
+          pending = pending.slice(delimiter.index)
+          suppress = false
+          activeHold = false
+          cont = undefined
+          continue
+        }
+        if (pending.length === 0) return out
+        const current = secrets()
+        const lookback = Math.max(STREAM_LOOKBACK_FLOOR, longestSecret(current))
+        const literal = literalHoldStart(pending, current)
+        const tokenHold = tokenHoldStart(pending)
+        const bearer = bearerHoldStart(pending)
+        const rawUrl = urlHoldStart(pending)
+        let urlHold = rawUrl
+        let boundedInactive = false
+        const token = pending.slice(rawUrl)
+        if (token.length > lookback && !tokenCouldBecomeMatch(token)) {
+          // Ordinary whitespace-free text: keep only the small lookback tail so the buffer
+          // and the work per push stay bounded (v0.6.5 N15).
+          urlHold = pending.length - lookback
+          boundedInactive = true
+        }
+        let cut = Math.min(literal, tokenHold, bearer, urlHold)
+        if (cut > 0 && !boundedInactive) cut = avoidMatchSplits(pending, cut, current)
+        if (cut <= 0) {
+          if (pending.length > STREAM_COARSE_WINDOW) {
+            if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out, current)
+            activeHold = true
+          }
+          return out
+        }
+        const piece = pending.slice(0, cut)
+        const remainder = pending.slice(cut)
+        out += redactStreamPiece(piece, current, cont)
+        if (remainder.length === 0) {
+          pending = ''
+          cont = undefined
+          continue
+        }
+        const charBefore = pending[cut - 1] ?? ''
+        if (!SPACE_CHAR.test(charBefore) && !SPACE_CHAR.test(remainder[0] ?? '')) {
+          cont = {
+            prevChar: charBefore,
+            tokenStartsAlnum: cont !== undefined
+              ? cont.tokenStartsAlnum
+              : ALNUM_START.test(tokenStartCharBefore(pending, cut)),
+          }
+        } else {
+          cont = undefined
+        }
+        pending = remainder
+      }
     },
     flush(): string {
-      if (pending.length === 0) return ''
       const current = secrets()
-      const out = redactSecrets(pending, current)
+      const out = pending.length === 0 || suppress ? '' : redactStreamPiece(pending, current, cont)
       pending = ''
+      cont = undefined
+      suppress = false
+      activeHold = false
       return out
     },
   }

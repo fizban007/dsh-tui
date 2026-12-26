@@ -1312,14 +1312,15 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       effectiveCwd = actual
       return undefined
     }
-    let switched: string | undefined
     try {
-      const result = await client.request('session/working-directory/set', { sessionId, path: targetCwd }, { signal: setupAbort.signal }) as { cwd?: unknown }
-      if (typeof result?.cwd === 'string' && result.cwd.length > 0) switched = result.cwd
+      await client.request('session/working-directory/set', { sessionId, path: targetCwd }, { signal: setupAbort.signal })
     } catch { /* unsupported or refused: verified (and failed closed) below */ }
     const afterSet = await abortedSetupOutcome()
     if (afterSet !== undefined) return afterSet
-    const verified = switched ?? await readSessionCwd()
+    // The `set` response's echoed path is never trusted as proof of the move (v0.6.5 N14):
+    // the session's directory is always re-read independently, so a server that answers
+    // `{ cwd: <requested> }` without switching the session still fails closed.
+    const verified = await readSessionCwd()
     const afterVerify = await abortedSetupOutcome()
     if (afterVerify !== undefined) return afterVerify
     if (verified !== undefined && sameDirectory(verified, targetCwd)) {

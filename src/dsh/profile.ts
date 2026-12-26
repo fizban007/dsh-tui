@@ -405,7 +405,15 @@ function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv, s
   return new Promise((resolvePromise, reject) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(dshBin(env), profileDumpArgs(target), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+      child = spawn(dshBin(env), profileDumpArgs(target), {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // Own process group on POSIX (v0.6.5 Residual M04): a shell wrapper around `dsh`
+        // leaves its grandchildren (`sleep`, node) holding the inherited stdout/stderr pipes
+        // open after the wrapper is killed, which kept the CLI alive past `--timeout` until
+        // they exited on their own. A process group lets the whole tree be reaped at once.
+        detached: process.platform !== 'win32',
+      })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       reject(new Error(`dsh --dump-config failed: ${redactSecrets(message, secrets)}`))
@@ -416,8 +424,27 @@ function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv, s
     let received = 0
     let settled = false
     let timedOut = false
+    /** Reap the dump's whole process tree: its group on POSIX, plus the child itself. */
+    const killDumpProcessTree = (sig: NodeJS.Signals): void => {
+      const pid = child.pid
+      if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
+        try { process.kill(-pid, sig) } catch { /* group already gone */ }
+      }
+      try { child.kill(sig) } catch { /* already gone */ }
+    }
+    /**
+     * Release every parent-side handle the child holds (v0.6.5 Residual M04): destroying the
+     * pipes and unref-ing the child means a lingering grandchild that inherited them can no
+     * longer keep the Node event loop (and the CLI process) alive past the deadline.
+     */
+    const releaseChildHandles = (): void => {
+      try { child.stdout?.destroy() } catch { /* already destroyed */ }
+      try { child.stderr?.destroy() } catch { /* already destroyed */ }
+      try { child.unref() } catch { /* already unrefed */ }
+    }
     const onAbort = (): void => {
-      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      killDumpProcessTree('SIGKILL')
+      releaseChildHandles()
       finish(() => { reject(profileDumpAbortedError()) })
     }
     const finish = (settle: () => void): void => {
@@ -430,12 +457,19 @@ function spawnProfileDumpAsync(target: ResolvedTarget, env: NodeJS.ProcessEnv, s
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
+      killDumpProcessTree('SIGTERM')
+      // A wrapper that ignores SIGTERM is killed hard shortly after; unref'd so the fallback
+      // never keeps the process alive on its own.
+      const hard = setTimeout(() => { killDumpProcessTree('SIGKILL') }, 50)
+      hard.unref?.()
+      releaseChildHandles()
+      finish(() => { reject(new Error(`dsh --dump-config failed: timed out after ${PROFILE_DUMP_TIMEOUT_MS}ms`)) })
     }, PROFILE_DUMP_TIMEOUT_MS)
     child.stdout?.on('data', (chunk: Buffer) => {
       received += chunk.length
       if (received > PROFILE_DUMP_MAX_BYTES) {
-        child.kill('SIGKILL')
+        killDumpProcessTree('SIGKILL')
+        releaseChildHandles()
         finish(() => { reject(new Error(`dsh --dump-config failed: output exceeded ${PROFILE_DUMP_MAX_BYTES} bytes`)) })
         return
       }

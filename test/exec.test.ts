@@ -1833,6 +1833,35 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
     expect(result.out).toBe('done\n')
     expect(fake.calls.some(([method]) => method === 'session/working-directory/set')).toBe(false)
   })
+
+  it('always re-reads the session directory after set and fails closed when the echo is a lie (v0.6.5 N14)', async () => {
+    // The fake echoes the requested path from `session/working-directory/set` without ever
+    // moving the session: `get` keeps answering `/checkout-a`. Trusting the `set` response
+    // would dispatch the prompt in A while reporting B.
+    const fake = resumedFake({
+      'session/working-directory/get': () => ({ cwd: '/checkout-a' }),
+      'session/working-directory/set': (params: any) => ({
+        sessionId: params.sessionId, previousCwd: '/checkout-a', cwd: params.path,
+      }),
+    }, { cwd: '/checkout-b' })
+    const result = await captureRun(() => runExec({
+      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(1)
+    const record = JSON.parse(result.out.trim()) as Record<string, any>
+    expect(record.type).toBe('error')
+    expect(record.exitCode).toBe(1)
+    expect(record.code).toBe('cwd')
+    expect(record.message).toContain('/checkout-a')
+    expect(record.message).toContain('/checkout-b')
+    // The independent post-set read happened and nothing was dispatched.
+    const methods = fake.calls.map(([method]) => method)
+    const setIndex = methods.indexOf('session/working-directory/set')
+    expect(setIndex).toBeGreaterThan(-1)
+    expect(methods.lastIndexOf('session/working-directory/get')).toBeGreaterThan(setIndex)
+    expect(methods).not.toContain('session/query')
+  })
 })
 
 // ---- boot deadline, signals and query abort (v0.6.4 M04/M05/L04) ------------------------------- //

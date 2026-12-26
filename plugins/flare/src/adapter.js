@@ -360,6 +360,119 @@ export function answerConstraintFor(format) {
   }
 }
 
+/** Rule names that denote whitespace in the Lark grammars flare deployments use. */
+const LARK_WHITESPACE_RULES = /^_?(?:WS|WS_INLINE|WHITESPACE|SPACE|NL|NEWLINE)$/i;
+
+/** Every character a whitespace-only regular expression literal may contain. */
+const LARK_WHITESPACE_REGEX_CHARS = new Set([
+  '\\', 's', 't', 'n', 'r', 'f', 'v', ' ', '\t', '[', ']', '*', '+', '?', '{', '}', ',',
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '^', '$', '(',
+]);
+
+/**
+ * Whether one alternative of a `start` rule can match blank (empty or whitespace-only) output.
+ * @param {string} alternative
+ * @returns {boolean}
+ */
+function larkAlternativeAllowsWhitespaceOnly(alternative) {
+  // Drop a trailing rule alias (`-> name`): it names the terminal, it does not constrain it.
+  const text = alternative.replace(/->\s*[A-Za-z_][A-Za-z0-9_]*\s*$/, '').trim();
+  if (text.length === 0) return false;
+  // An explicit empty string literal (`start: ""`).
+  if (text === '""' || text === "''") return true;
+  // A rule reference with a repetition quantifier over a whitespace rule (`WS*`, `_NL+`, `WS?`).
+  const reference = /^([A-Za-z_][A-Za-z0-9_]*)\s*([*+?])$/.exec(text);
+  if (reference !== null) return LARK_WHITESPACE_RULES.test(reference[1]);
+  // A regular expression literal that can match only whitespace (`/\s+/`, `/[\s]*/`, `/ */`).
+  const regex = /^\/(.+)\/[a-z]*$/.exec(text);
+  if (regex !== null) {
+    const pattern = regex[1];
+    let sawWhitespace = false;
+    for (const ch of pattern) {
+      if (!LARK_WHITESPACE_REGEX_CHARS.has(ch)) return false;
+      if (ch === ' ' || ch === 's' || ch === 't' || ch === 'n' || ch === 'r' || ch === 'f' || ch === 'v') {
+        sawWhitespace = true;
+      }
+    }
+    return sawWhitespace;
+  }
+  return false;
+}
+
+/**
+ * Split one Lark rule's right-hand side on its top-level `|` alternatives, keeping `|`
+ * inside a regular-expression literal or a quoted string with the alternative it belongs to.
+ * @param {string} body
+ * @returns {string[]}
+ */
+function splitLarkAlternatives(body) {
+  const out = [];
+  let current = '';
+  let quote = '';
+  let inRegex = false;
+  for (let index = 0; index < body.length; index += 1) {
+    const ch = body[index];
+    if (quote.length > 0) {
+      current += ch;
+      if (ch === '\\' && index + 1 < body.length) { current += body[index + 1]; index += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (inRegex) {
+      current += ch;
+      if (ch === '\\' && index + 1 < body.length) { current += body[index + 1]; index += 1; continue; }
+      if (ch === '/') inRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+    if (ch === '/') { inRegex = true; current += ch; continue; }
+    if (ch === '|') { out.push(current); current = ''; continue; }
+    current += ch;
+  }
+  out.push(current);
+  return out;
+}
+
+/**
+ * Whether a Lark grammar's `start` rule explicitly permits empty or whitespace-only output.
+ *
+ * The adapter's answer checks are structural client-side guards; the server enforces the
+ * grammar itself. A `stop` finalization with no visible text is always rejected, and a
+ * whitespace-only answer (`'   '`) is rejected too unless the grammar's own `start` rule
+ * accepts blank output (`start: ""`, `start: WS*`, `start: /\s+/`): a grammar requiring
+ * tokens (`start: "ok"`) must never exit 0 on blanks. Only the `start` rule's alternatives
+ * are inspected; every other rule stays the server's business.
+ * @param {string | undefined} grammar
+ * @returns {boolean}
+ */
+export function larkGrammarAllowsWhitespaceOnly(grammar) {
+  if (typeof grammar !== 'string' || grammar.trim().length === 0) return false;
+  const lines = grammar.split(/\r?\n/);
+  let collecting = false;
+  const parts = [];
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/#.*$/, '');
+    if (!collecting) {
+      const match = /^\s*[?!]?start\s*:\s*(.*)$/.exec(line);
+      if (match === null) continue;
+      collecting = true;
+      parts.push(match[1]);
+      continue;
+    }
+    // A continuation line of the same rule: extra indentation or a leading `|` alternative.
+    if (/^\s*\|/.test(line) || (/^\s+\S/.test(line) && !/^\s*[?!]?[A-Za-z_][A-Za-z0-9_]*\s*:/.test(line))) {
+      parts.push(line);
+      continue;
+    }
+    break;
+  }
+  const body = parts.join(' ').replace(/->\s*[A-Za-z_][A-Za-z0-9_]*/g, '').trim();
+  if (body.length === 0) return false;
+  const alternatives = splitLarkAlternatives(body).map(part => part.trim()).filter(part => part.length > 0);
+  if (alternatives.length === 0) return false;
+  return alternatives.every(larkAlternativeAllowsWhitespaceOnly);
+}
+
 /**
  * Append the `[OUTPUT FORMAT]` instruction to the user message a delta carries.
  *
@@ -1292,6 +1405,15 @@ export class FlareAdapter extends LlmAdapter {
           'DEFERRED_LARK_MISSING_CONTINUATION',
         );
       }
+      // A server that answers the draft with the trunk parent it forked from (instead of a
+      // new leaf) would run the constrained finalization against the pre-draft trunk — which
+      // holds neither the user prompt delta nor the draft answer (v0.6.5 N16).
+      if (draftContId === turn.parentId) {
+        throw new LlmError(
+          'Flare deferred-lark finalization cannot fork from the indistinguishable trunk parent',
+          'DEFERRED_LARK_REUSED_PARENT',
+        );
+      }
       const larkPrompt = answerFormatInstruction(activeFormat) ?? '';
       const finalStart = {
         parent_continuation_id: draftContId,
@@ -1315,10 +1437,16 @@ export class FlareAdapter extends LlmAdapter {
         throw new LlmError('Flare constrained finalization returned unexpected tool calls', 'CONSTRAINED_TOOL_CALL');
       }
       if (secondReason.kind === 'stop') {
-        const hasAnswerText = second.blocks.some(
-          block => block.type === 'text' && typeof block.text === 'string' && block.text.length > 0,
-        );
-        if (!hasAnswerText) {
+        // The whole visible answer is every text block joined: a reasoning-only turn has no
+        // answer, and a whitespace-only answer is blank unless the grammar's own `start` rule
+        // explicitly accepts blanks (v0.6.5 N30 — the server still enforces the grammar; this
+        // is only the client's structural guard against a successful-looking empty answer).
+        const answerText = second.blocks
+          .filter(block => block.type === 'text' && typeof block.text === 'string')
+          .map(block => block.text)
+          .join('');
+        const allowsBlank = larkGrammarAllowsWhitespaceOnly(activeFormat?.grammar);
+        if (answerText.length === 0 || (answerText.trim().length === 0 && !allowsBlank)) {
           throw new LlmError('Flare constrained finalization returned no answer text', 'EMPTY_CONSTRAINED_ANSWER');
         }
       }
