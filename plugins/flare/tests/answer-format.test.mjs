@@ -37,6 +37,8 @@ function formatAdapter(turns, capabilities = PLAIN_CAPS) {
   const real = adapter.client;
   const starts = [];
   const continuations = [];
+  /** Continuation ids the adapter retired (best-effort deleteContinuation calls). */
+  const deleted = [];
   adapter.client = {
     baseURL: 'http://127.0.0.1:8001',
     getCapabilities: async () => capabilities,
@@ -44,7 +46,7 @@ function formatAdapter(turns, capabilities = PLAIN_CAPS) {
       continuations.push(request);
       return { continuation_id: 'root-1' };
     },
-    deleteContinuation: async () => {},
+    deleteContinuation: async (id) => { deleted.push(id); },
     async *sessionTurn(start) {
       starts.push(start);
       for (const event of turns[starts.length - 1] ?? []) yield event;
@@ -52,7 +54,7 @@ function formatAdapter(turns, capabilities = PLAIN_CAPS) {
     close() {},
   };
   real.close();
-  return { adapter, starts, continuations };
+  return { adapter, starts, continuations, deleted };
 }
 
 function textTurn(text, continuationId, { prompt = 10, reused = 0, output = 2 } = {}) {
@@ -191,6 +193,64 @@ test('lark with strict tools defers the grammar to one tools-disabled finalizati
   assert.equal(usage.cacheReadTokens, 4);
   assert.equal(usage.outputTokens, 8);
   adapter.close();
+});
+
+test('a truncated unconstrained draft is not finalized: its max-tokens finish surfaces (kahawai audit M1)', async () => {
+  const grammar = 'start: "{" "ok" ":" boolean "}"\n';
+  for (const rawFinish of ['length', 'max_tokens']) {
+    const draft = textTurn('unconstrained draft', 'cont-1', { prompt: 10, reused: 0, output: 900 });
+    const completed = draft[draft.length - 1].completed;
+    completed.finish_reason = rawFinish;
+    const finalization = textTurn('{"ok":true}', 'cont-2', { prompt: 12, reused: 4, output: 3 });
+    const { adapter, starts, deleted } = formatAdapter([draft, finalization], STRICT_CAPS);
+    adapter.setAnswerFormat('sess-af', { kind: 'lark', grammar });
+    const chunks = await collect(adapter.generate({ ...BASE_INPUT }));
+
+    // The constrained finalization never runs, so its clean `stop` cannot mask the truncation.
+    assert.equal(starts.length, 1, `${rawFinish}: the draft is not finalized`);
+    assert.equal('answer_constraint' in starts[0], false, `${rawFinish}: the draft stays unconstrained`);
+    const finish = chunks.find(chunk => chunk.type === 'finish');
+    assert.equal(finish.reason.kind, 'max-tokens', `${rawFinish}: the truncated finish surfaces`);
+    assert.equal(finish.replayState.response.continuationId, 'cont-1');
+    assert.equal(
+      chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''),
+      'unconstrained draft',
+      `${rawFinish}: the draft text is what the caller sees`,
+    );
+    assert.deepEqual(deleted, [], `${rawFinish}: no continuation is retired when nothing was replaced`);
+    adapter.close();
+  }
+});
+
+test('deferred lark retires the draft continuation once the finalization mints its replacement (kahawai audit M1)', async () => {
+  const grammar = 'start: "ok"\n';
+  const draft = textTurn('draft answer', 'cont-draft', { prompt: 10, reused: 0, output: 5 });
+  const finalization = textTurn('"ok"', 'cont-final', { prompt: 12, reused: 4, output: 3 });
+  const { adapter, starts, deleted } = formatAdapter([draft, finalization], STRICT_CAPS);
+  adapter.setAnswerFormat('sess-af', { kind: 'lark', grammar });
+  const chunks = await collect(adapter.generate({ ...BASE_INPUT }));
+
+  assert.equal(starts.length, 2);
+  // The intermediate continuation the unconstrained draft ran on is superseded and retired;
+  // the trunk parent it forked from (`root-1`) is left alone.
+  assert.deepEqual(deleted, ['cont-draft']);
+  const finish = chunks.find(chunk => chunk.type === 'finish');
+  assert.equal(finish.replayState.response.continuationId, 'cont-final');
+  adapter.close();
+});
+
+test('normalizeAnswerFormat enforces the 256 KiB UTF-8 ceiling on schema and grammar (kahawai audit M4)', () => {
+  const limit = 256 * 1024;
+  const oversized = 'g'.repeat(limit + 1);
+  assert.equal(normalizeAnswerFormat({ kind: 'lark', grammar: oversized }), undefined);
+  const oversizedSchema = `{"type":"object","description":"${'s'.repeat(limit)}"}`
+  assert.equal(normalizeAnswerFormat({ kind: 'json_schema', schema: oversizedSchema }), undefined);
+  // A multi-byte grammar is measured in UTF-8 bytes, not code units.
+  assert.equal(normalizeAnswerFormat({ kind: 'lark', grammar: 'é'.repeat(limit / 2 + 1) }), undefined);
+  // Exactly at the ceiling is still accepted.
+  const exact = 'g'.repeat(limit);
+  assert.deepEqual(normalizeAnswerFormat({ kind: 'lark', grammar: exact }), { kind: 'lark', grammar: exact });
+  assert.deepEqual(normalizeAnswerFormat({ kind: 'lark', grammar: 'start: "ok"' }), { kind: 'lark', grammar: 'start: "ok"' });
 });
 
 test('deferred lark keeps tool-calling rounds unconstrained and emits their tool calls', async () => {

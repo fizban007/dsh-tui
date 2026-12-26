@@ -287,6 +287,25 @@ describe('dst exec --output-format CLI wiring (Wave 4B)', () => {
     }
   })
 
+  it('does not write an exec-shaped JSON error when another command merely mentions exec (L1)', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const stdout = captureStdout()
+    try {
+      // The first positional is `raw`: the word `exec` in its prompt is not the subcommand.
+      const code = await main(['raw', '--json', '--definitely-not-a-flag', 'explain', 'exec'])
+      expect(code).toBe(2)
+      expect(stdout.out()).toBe('')
+      expect(error.mock.calls.flat().map(String).join('\n')).toMatch(/--definitely-not-a-flag|Unknown option/i)
+      // A value-taking flag before the subcommand is skipped, not read as the subcommand.
+      const second = await main(['--repo', 'exec', 'raw', '--json', '--definitely-not-a-flag', 'explain'])
+      expect(second).toBe(2)
+      expect(stdout.out()).toBe('')
+    } finally {
+      stdout.restore()
+      error.mockRestore()
+    }
+  })
+
   it('documents the output formats in --help', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {

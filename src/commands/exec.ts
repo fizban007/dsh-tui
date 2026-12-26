@@ -576,8 +576,11 @@ function sanitizeExecValue(value: unknown, secrets: readonly string[], depth: nu
   const out: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
     const clean = sanitizeExecValue(item, secrets, depth + 1)
-    if (clean.truncated) truncated = true
-    if (clean.value !== undefined) out[key] = clean.value
+    // Keys are attacker-adjacent text too (a tool's structured output can key a map by a
+    // secret): redact and cap them like values.
+    const boundedKey = truncateExecString(redactSecrets(key, secrets), MAX_EXEC_FIELD_BYTES)
+    if (clean.truncated || boundedKey.truncated) truncated = true
+    if (clean.value !== undefined) out[boundedKey.text] = clean.value
   }
   return { value: out, truncated }
 }
@@ -605,14 +608,18 @@ export function encodeExecEventLine(record: { type?: unknown; [key: string]: unk
   const fields = (sanitized.value ?? {}) as Record<string, unknown>
   const ordered: Record<string, unknown> = { type: eventType, version: EXEC_EVENT_VERSION, ...fields }
   if (sanitized.truncated) ordered.truncated = true
+  // The cap covers the trailing `\n` the caller writes after the line: a wire line is
+  // `line + '\n'`, and a 32 KiB cap that ignored the newline let a record land at 32769
+  // bytes on the wire.
+  const fitsLine = (candidate: string): boolean => Buffer.byteLength(candidate, 'utf8') + 1 <= MAX_EXEC_LINE_BYTES
   let line = JSON.stringify(ordered)
-  if (Buffer.byteLength(line, 'utf8') <= MAX_EXEC_LINE_BYTES) return line
+  if (fitsLine(line)) return line
   // Over the whole-line cap even with every field bounded: shrink hard, mark truncated.
   const reduced: Record<string, unknown> = { type: eventType, version: EXEC_EVENT_VERSION }
   for (const [key, item] of Object.entries(fields)) reduced[key] = shrinkForLine(item, 0)
   reduced.truncated = true
   line = JSON.stringify(reduced)
-  if (Buffer.byteLength(line, 'utf8') <= MAX_EXEC_LINE_BYTES) return line
+  if (fitsLine(line)) return line
   return JSON.stringify({ type: eventType, version: EXEC_EVENT_VERSION, truncated: true })
 }
 
@@ -654,6 +661,20 @@ function accumulateUsage(totals: Record<string, number>, step: Record<string, nu
 
 /** What a denial in the transcript looks like, from the Flare worker or any other tool. */
 const UNSAFE_ACTION_DENIED = /unsafe action denied/i
+
+/**
+ * A producer appends its structured approval action to the reason as a JSON line behind a
+ * leading `⚑` marker (`\n⚑flare-action:v1 {...}`): wire payload for the interactive modal,
+ * never prose. The human line for a stderr notice is the reason without that line, clipped
+ * at its first newline.
+ */
+const APPROVAL_PAYLOAD_LINE = /\n⚑[\s\S]*$/
+
+function approvalReasonForDisplay(rawReason: string): string {
+  const withoutPayload = rawReason.replace(APPROVAL_PAYLOAD_LINE, '')
+  const nl = withoutPayload.indexOf('\n')
+  return (nl < 0 ? withoutPayload : withoutPayload.slice(0, nl)).trim()
+}
 
 export interface ExecOptions {
   target: ResolvedTarget
@@ -840,7 +861,10 @@ export async function runExec(options: ExecOptions): Promise<number> {
       }
       writeOut(`${JSON.stringify(record)}\n`)
     } else {
-      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...options.target.env }))}\n`)
+      // Merge `process.env` under the target's env: `execErrorRecord` derives its secret
+      // values from the env it is handed, and inherited variables (`DEEPSEEK_API_KEY`,
+      // `GITHUB_TOKEN`, …) live in `process.env`, not in the target patch.
+      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...process.env, ...options.target.env }))}\n`)
     }
     return outcome.exitCode
   }
@@ -926,6 +950,94 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   const verbose = options.verbose === true
   const showThinking = options.showThinking === true || verbose
 
+  // ---- signals & timeout (registered before ANY session setup) ------------------------------ //
+  // `connect()` detaches its temporary startup handlers the moment `initialize` answers, and
+  // Node does not run `process.on('exit')` on an uncaught SIGINT/SIGTERM/SIGHUP. Registering
+  // ours here — before the answer-format probe, `session/list`, `session/resume`,
+  // `session/set-permission`, `flare/set-answer-format` and the prompt — means a signal in any
+  // of those awaits aborts the in-flight setup request and closes the connection (stopping the
+  // dsh child and removing its /tmp/dsh-tui-* overlay) instead of stranding both.
+  let interruptedSignal: NodeJS.Signals | undefined
+  let timedOut = false
+  let sessionId: string | undefined
+  const currentSessionId = (): string => sessionId ?? ''
+  let cancelRequest: Promise<unknown> | undefined
+  const cancelTurn = (): void => {
+    if (cancelRequest !== undefined) return
+    cancelRequest = client.request(BRIDGE_METHODS.sessionCancel, { sessionId: currentSessionId() }, { signal: AbortSignal.timeout(1500) })
+      .catch(() => {
+        try { connection.child?.kill?.('SIGTERM') } catch { /* already gone */ }
+      })
+  }
+  const settledTurn = Promise.withResolvers<void>()
+  let turnSettled = false
+  const finishTurn = (): void => {
+    if (turnSettled) return
+    turnSettled = true
+    settledTurn.resolve()
+  }
+  /** Cancels the in-flight session-setup RPCs when a signal or the timeout lands pre-query. */
+  const setupAbort = new AbortController()
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (interruptedSignal !== undefined || timedOut) return
+    interruptedSignal = signal
+    setupAbort.abort()
+    cancelTurn()
+    finishTurn()
+  }
+  const onSigint = (): void => { onSignal('SIGINT') }
+  const onSigterm = (): void => { onSignal('SIGTERM') }
+  const onSighup = (): void => { onSignal('SIGHUP') }
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
+  process.on('SIGHUP', onSighup)
+  let timeoutTimer: NodeJS.Timeout | undefined
+  if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+    timeoutTimer = setTimeout(() => {
+      timedOut = true
+      setupAbort.abort()
+      cancelTurn()
+      finishTurn()
+    }, options.timeoutMs)
+  }
+  /** Remove this run's signal listeners and timeout timer (every exit path calls this). */
+  const detachSignals = (): void => {
+    process.off('SIGINT', onSigint)
+    process.off('SIGTERM', onSigterm)
+    process.off('SIGHUP', onSighup)
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer)
+      timeoutTimer = undefined
+    }
+  }
+  /**
+   * Outcome for a run interrupted by a signal or the timeout while session setup was still
+   * running: detach the handlers, cancel (bounded) and close the connection, and return the
+   * deterministic exit code (129/130/143 or 124). `undefined` when neither happened.
+   */
+  const abortedSetupOutcome = async (): Promise<ExecOutcome | undefined> => {
+    if (interruptedSignal === undefined && !timedOut) return undefined
+    detachSignals()
+    await finishCancel(cancelRequest, connection)
+    if (interruptedSignal !== undefined) {
+      const signal = interruptedSignal
+      const message = `exec: turn cancelled (${signal})`
+      say(message)
+      return baseOutcome({
+        exitCode: signalExitCode(signal), status: 'aborted', hadTurn: false,
+        ...(sessionId === undefined ? {} : { sessionId }),
+        error: message, errorCode: 'aborted',
+      })
+    }
+    const message = 'exec: timed out — the turn was cancelled'
+    say(message)
+    return baseOutcome({
+      exitCode: 124, status: 'timeout', hadTurn: false,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      error: message, errorCode: 'timeout',
+    })
+  }
+
   // ---- native answer format availability ---------------------------------------------------- //
   // A structured answer needs native server-side constraints, carried by the capability-gated
   // `flare/set-answer-format` verb. A profile whose bridge does not advertise it (the dst
@@ -938,6 +1050,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     if (!methods.includes(FLARE_ANSWER_FORMAT_METHOD)) {
       const message = 'exec: --output-json / --output-schema / --output-lark require a profile supporting native answer constraints (for example, -p flare)'
       say(message)
+      detachSignals()
       await closeQuietly(connection)
       return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'answer_format' })
     }
@@ -992,8 +1105,6 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   let waitUnknownMethod = false
   let waitFailure: Error | undefined
   let childExited: string | undefined
-  let interruptedSignal: NodeJS.Signals | undefined
-  let timedOut = false
   let deniedApprovals = 0
   let deniedWorkerActions = 0
   let toolCalls = 0
@@ -1001,55 +1112,57 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   let sawUsage = false
   const seenDeniedResults = new Set<string>()
   /**
-   * The first tool result that reports `unsafe action denied` per tool/result identity: the
-   * same denial is mentioned both in an approval rejection (counted above) and in the tool
-   * result the worker returns, so the exit decision only needs to know at least one denial
-   * happened — never to double-fail.
+   * The call ids of approvals this run rejected. A rejected `approval/request` is itself
+   * counted in {@link deniedApprovals}, and the tool result the worker returns for that same
+   * call is a second mention of the one denial — never a second denied action.
    */
-  const noteWorkerDenial = (key: string, detail: string): void => {
+  const deniedCallIds = new Set<string>()
+  /**
+   * Remember the call ids one approval request names, so its denial is not counted twice.
+   */
+  const recordDeniedCallIds = (params: Record<string, any>): void => {
+    for (const key of ['callId', 'toolCallId', 'id'] as const) {
+      const value = params[key]
+      if (typeof value === 'string' && value.length > 0) deniedCallIds.add(value)
+    }
+  }
+  /**
+   * Count one worker-side denial (a failed tool result or a progress notice reporting
+   * `unsafe action denied`), unless the same denial was already counted as a rejected
+   * approval for that call id (`counted: false` still notes it on stderr/NDJSON without
+   * touching {@link deniedWorkerActions}).
+   */
+  const noteWorkerDenial = (key: string, detail: string, counted = true): void => {
     if (seenDeniedResults.has(key)) return
     seenDeniedResults.add(key)
-    deniedWorkerActions += 1
+    if (counted) deniedWorkerActions += 1
     say(`exec: ${preview(detail, 160)}`)
     emitEvent({ type: 'warning', source: 'worker_denial', message: detail })
   }
-
-  const settledTurn = Promise.withResolvers<void>()
-  let turnSettled = false
-  const finishTurn = (): void => {
-    if (turnSettled) return
-    turnSettled = true
-    settledTurn.resolve()
-  }
-
-  let cancelRequest: Promise<unknown> | undefined
-  const cancelTurn = (): void => {
-    if (cancelRequest !== undefined) return
-    cancelRequest = client.request(BRIDGE_METHODS.sessionCancel, { sessionId: currentSessionId() }, { signal: AbortSignal.timeout(1500) })
-      .catch(() => {
-        try { connection.child?.kill?.('SIGTERM') } catch { /* already gone */ }
-      })
-  }
-  let sessionId: string | undefined
-  const currentSessionId = (): string => sessionId ?? ''
 
   // ---- session resolution ------------------------------------------------------------------ //
   let resumed = false
   if (options.continueLatest === true) {
     let listing: any
     try {
-      listing = await client.request('session/list', { cwd: connection.target.cwd, limit: 1 })
+      listing = await client.request('session/list', { cwd: connection.target.cwd, limit: 1 }, { signal: setupAbort.signal })
     } catch (error) {
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
       const message = `exec failed: cannot list sessions: ${errorMessage(error)}`
       say(message)
+      detachSignals()
       await closeQuietly(connection)
       return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'session_list' })
     }
+    const listedAborted = await abortedSetupOutcome()
+    if (listedAborted !== undefined) return listedAborted
     const latest = Array.isArray(listing?.sessions) ? listing.sessions[0] as Record<string, any> | undefined : undefined
     const id = latest !== undefined && typeof latest.sessionId === 'string' && latest.sessionId.length > 0 ? latest.sessionId : undefined
     if (id === undefined) {
       const message = `exec: no previous session for ${connection.target.cwd}`
       say(message)
+      detachSignals()
       await closeQuietly(connection)
       return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'no_session' })
     }
@@ -1072,42 +1185,54 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     resumed,
   })
 
-  const startSession = async (): Promise<{ code: number; error: string; errorCode: string } | undefined> => {
+  const startSession = async (): Promise<ExecOutcome | undefined> => {
+    const failWith = async (message: string, errorCode: string): Promise<ExecOutcome> => {
+      detachSignals()
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode })
+    }
     if (resumed) {
       try {
         await client.request('session/resume', {
           sessionId,
           ...(options.permission === undefined ? {} : { permissionMode: options.permission }),
-        })
-        return undefined
+        }, { signal: setupAbort.signal })
+        const aborted = await abortedSetupOutcome()
+        if (aborted !== undefined) return aborted
       } catch (error) {
+        const aborted = await abortedSetupOutcome()
+        if (aborted !== undefined) return aborted
         if (options.permission !== undefined && isUnknownMethodError(error)) {
           const message = `exec: --permission on a resumed session needs session/resume permissionMode support: ${errorMessage(error)}`
           say(message)
-          return { code: 1, error: message, errorCode: 'resume' }
+          return await failWith(message, 'resume')
         }
         const message = `exec failed: cannot resume session ${String(sessionId)}: ${errorMessage(error)}`
         say(message)
-        return { code: 1, error: message, errorCode: 'resume' }
+        return await failWith(message, 'resume')
       }
+      // A resumed session already carries `--permission` through `permissionMode` above; it
+      // never calls `session/set-permission`.
+      return undefined
     }
     if (options.permission === undefined) return undefined
     try {
-      await client.request(BRIDGE_METHODS.sessionSetPermission, { sessionId, preset: options.permission })
+      await client.request(BRIDGE_METHODS.sessionSetPermission, { sessionId, preset: options.permission }, { signal: setupAbort.signal })
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
       return undefined
     } catch (error) {
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
       const message = isUnknownMethodError(error)
         ? `exec: --permission needs the dsh-tui bridge (this server does not implement session/set-permission): ${errorMessage(error)}`
         : `exec failed: cannot apply --permission ${JSON.stringify(options.permission)}: ${errorMessage(error)}`
       say(message)
-      return { code: 1, error: message, errorCode: 'permission' }
+      return await failWith(message, 'permission')
     }
   }
-  const startFailure = await startSession()
-  if (startFailure !== undefined) {
-    await closeQuietly(connection)
-    return baseOutcome({ exitCode: startFailure.code, status: 'error', ...startedFields(), error: startFailure.error, errorCode: startFailure.errorCode })
-  }
+  const startOutcome = await startSession()
+  if (startOutcome !== undefined) return startOutcome
 
   // Apply the native answer format before prompt 1: the capability was checked right after
   // connecting, so this verb is advertised and the provider stores the format for the session
@@ -1115,14 +1240,21 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   // FORMAT]` user-delta instruction, and is dropped when the session closes).
   if (options.answerFormat !== undefined) {
     try {
-      await client.request(FLARE_ANSWER_FORMAT_METHOD, { sessionId, format: options.answerFormat })
+      await client.request(FLARE_ANSWER_FORMAT_METHOD, { sessionId, format: options.answerFormat }, { signal: setupAbort.signal })
     } catch (error) {
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
       const message = `exec failed: cannot apply the answer format (${options.answerFormat.kind}): ${errorMessage(error)}`
       say(message)
+      detachSignals()
       await closeQuietly(connection)
       return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode: 'answer_format' })
     }
+    const formatAborted = await abortedSetupOutcome()
+    if (formatAborted !== undefined) return formatAborted
   }
+  const setupAborted = await abortedSetupOutcome()
+  if (setupAborted !== undefined) return setupAborted
 
   if (textMode && options.printSessionId === true) say(`session_id: ${sessionId}`)
 
@@ -1157,10 +1289,23 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       return
     }
     if (method === 'dsh-tui/worker-progress') {
-      const texts = [p.summary, p.message, p.text]
-        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+      // Only a worker's own notice/nudge/error message can report a safety denial: `output`
+      // carries a `Run` command's stdout, `reasoning`/`thinking` the model's streamed prose,
+      // and `tool`/`tool-done` the call's argument summary — all arbitrary text where the
+      // phrase `unsafe action denied` is content, not a denial.
+      const phase = typeof p.phase === 'string' ? p.phase : ''
+      const noticePhase = phase === 'notice' || phase === 'nudge' || phase === 'error'
+      const texts = noticePhase
+        ? [p.summary, p.message, p.text].filter((value): value is string => typeof value === 'string' && value.length > 0)
+        : []
       if (texts.some(text => UNSAFE_ACTION_DENIED.test(text))) {
-        noteWorkerDenial(`notice:${String(p.toolId ?? '')}:${String(p.tool ?? '')}:${texts.join(' ').slice(0, 80)}`, texts.find(text => UNSAFE_ACTION_DENIED.test(text)) ?? 'unsafe action denied')
+        const callId = typeof p.callId === 'string' ? p.callId : ''
+        const counted = callId.length === 0 || !deniedCallIds.has(callId)
+        noteWorkerDenial(
+          `notice:${callId}:${String(p.toolId ?? '')}:${String(p.tool ?? '')}:${texts.join(' ').slice(0, 80)}`,
+          texts.find(text => UNSAFE_ACTION_DENIED.test(text)) ?? 'unsafe action denied',
+          counted,
+        )
       }
       if (verbose && p.phase === 'tool' && typeof p.tool === 'string') {
         say(`exec: worker ${String(p.kind ?? 'worker')} ${p.tool} ${preview(String(p.summary ?? ''), 100)}`)
@@ -1238,9 +1383,15 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
             output: text,
           })
           if (verbose) say(`exec: result ${failed ? 'error' : 'ok'} ${String(data.name ?? 'tool')} ${preview(text, 120)}`)
-          if (UNSAFE_ACTION_DENIED.test(text)) {
-            const key = `result:${String(data.callId ?? data.callID ?? data.id ?? '')}:${preview(text, 60)}`
-            noteWorkerDenial(key, text)
+          // A worker safety denial is a FAILED tool result whose text reports it: a successful
+          // result (a read of a file that happens to contain the prose phrase, a scout's pin)
+          // is content, never a denial. And a call whose approval this run already rejected is
+          // the same denial again — noted once, counted once.
+          if (failed && UNSAFE_ACTION_DENIED.test(text)) {
+            const callId = String(message.toolCallId ?? data.callId ?? data.callID ?? '')
+            const counted = callId.length === 0 || !deniedCallIds.has(callId)
+            const key = `result:${callId}:${preview(text, 60)}`
+            noteWorkerDenial(key, text, counted)
           }
           break
         }
@@ -1298,9 +1449,12 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
         return { outcome: 'allowed-once' }
       }
       deniedApprovals += 1
+      // The tool result of this same call reports the denial a second time; remember the call
+      // id so it is noted once and counted once.
+      recordDeniedCallIds(p)
       const name = typeof p.toolName === 'string' && p.toolName.length > 0 ? p.toolName : 'action'
       const rawReason = typeof p.reason === 'string' ? p.reason : undefined
-      const reason = rawReason === undefined ? '' : preview(rawReason, 140)
+      const reason = rawReason === undefined ? '' : preview(approvalReasonForDisplay(rawReason), 140)
       say(`exec: approval denied: ${name}${reason.length === 0 ? '' : ` — ${reason}`}`)
       emitEvent({
         type: 'approval_denied',
@@ -1319,27 +1473,9 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     throw new Error(`unhandled server request ${method}`)
   })
 
-  // ---- signals & timeout ------------------------------------------------------------------- //
-  const onSignal = (signal: NodeJS.Signals): void => {
-    if (interruptedSignal !== undefined || timedOut) return
-    interruptedSignal = signal
-    cancelTurn()
-    finishTurn()
-  }
-  const onSigint = (): void => { onSignal('SIGINT') }
-  const onSigterm = (): void => { onSignal('SIGTERM') }
-  const onSighup = (): void => { onSignal('SIGHUP') }
-  process.on('SIGINT', onSigint)
-  process.on('SIGTERM', onSigterm)
-  process.on('SIGHUP', onSighup)
-  let timeoutTimer: NodeJS.Timeout | undefined
-  if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
-    timeoutTimer = setTimeout(() => {
-      timedOut = true
-      cancelTurn()
-      finishTurn()
-    }, options.timeoutMs)
-  }
+  // (signal handlers and the timeout timer were registered right after `connect()`, before
+  // session setup: a signal in that window still cancels the setup request and closes the
+  // connection instead of orphaning the dsh child and its overlay.)
 
   const outcomeFields = (): Partial<ExecOutcome> => ({
     ...startedFields(),
@@ -1348,6 +1484,11 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     usage: sawUsage ? { ...usageTotals } : {},
     durationMs: Math.max(0, Date.now() - scope.startedAt),
   })
+
+  // A signal (or the timeout) that landed during the last setup awaits must stop the run
+  // before the prompt ever reaches the server.
+  const preQueryAborted = await abortedSetupOutcome()
+  if (preQueryAborted !== undefined) return preQueryAborted
 
   try {
     let querySent = false
@@ -1471,10 +1612,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     say(message)
     return baseOutcome({ exitCode: 1, status: 'error', ...finished(), error: message, errorCode: 'incomplete' })
   } finally {
-    process.off('SIGINT', onSigint)
-    process.off('SIGTERM', onSigterm)
-    process.off('SIGHUP', onSighup)
-    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+    detachSignals()
     if (cancelRequest === undefined) await closeQuietly(connection)
   }
 }

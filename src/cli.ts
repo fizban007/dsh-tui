@@ -403,8 +403,25 @@ export function parseCliArgs(argv: string[]) {
  * `--output-format json|ndjson`). Used before `parseArgs` has run, so a parse failure still
  * answers with a JSON `error` object on stdout when the caller expected a JSON stream.
  */
+/** The first positional token of raw argv — the subcommand — skipping flags and their values. */
+function argvSubcommand(argv: readonly string[]): string | undefined {
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index] ?? ''
+    if (token === '--') return argv[index + 1]
+    if (token.startsWith('-')) {
+      // A value-taking flag's argument belongs to the flag, not the subcommand position.
+      if (VALUE_FLAGS.has(token)) index += 1
+      continue
+    }
+    return token
+  }
+  return undefined
+}
+
 function argvWantsExecJsonError(argv: readonly string[]): boolean {
-  if (!argv.includes('exec')) return false
+  // The subcommand, not a stray word: `dst raw --json --bogus explain exec` is a `raw` run
+  // whose prompt happens to contain `exec`.
+  if (argvSubcommand(argv) !== 'exec') return false
   if (argv.includes('--json')) return true
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? ''

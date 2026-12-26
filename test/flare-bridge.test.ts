@@ -364,6 +364,19 @@ describe('flare/set-answer-format (Wave 4B native structured outputs)', () => {
     expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '"text"' })).toThrow('must be a JSON object')
     expect(() => parseFlareAnswerFormat({ kind: 'lark' })).toThrow('requires a non-empty grammar string')
     expect(() => parseFlareAnswerFormat({ kind: 'lark', grammar: ' ' })).toThrow('requires a non-empty grammar string')
+    // Schema and grammar payloads are capped at 256 KiB UTF-8 (kahawai audit M4).
+    const limit = 256 * 1024
+    expect(() => parseFlareAnswerFormat({ kind: 'lark', grammar: 'g'.repeat(limit + 1) }))
+      .toThrow(`format "lark" grammar exceeds ${limit} bytes`)
+    expect(() => parseFlareAnswerFormat({
+      kind: 'json_schema', schema: `{"type":"object","description":"${'s'.repeat(limit)}"}`,
+    })).toThrow(`format "json_schema" schema exceeds ${limit} bytes`)
+    // Multi-byte content is measured in UTF-8 bytes, not characters.
+    expect(() => parseFlareAnswerFormat({ kind: 'lark', grammar: 'é'.repeat(limit / 2 + 1) }))
+      .toThrow(`format "lark" grammar exceeds ${limit} bytes`)
+    // Exactly at the ceiling still passes.
+    expect(parseFlareAnswerFormat({ kind: 'lark', grammar: 'g'.repeat(limit) }))
+      .toEqual({ kind: 'lark', grammar: 'g'.repeat(limit) })
   })
 
   it('applies the format to the provider without provisioning a session', async () => {
@@ -395,6 +408,10 @@ describe('flare/set-answer-format (Wave 4B native structured outputs)', () => {
     await expect(setAnswerFormat(h, { sessionId: 's', format: { kind: 'bogus' } }))
       .rejects.toThrow('unknown answer format kind')
     await expect(setAnswerFormat(h, { sessionId: 's' })).rejects.toThrow('format must be an object')
+    // An oversized grammar (kahawai audit M4) is refused at the boundary before the provider.
+    await expect(setAnswerFormat(h, {
+      sessionId: 's', format: { kind: 'lark', grammar: 'g'.repeat(256 * 1024 + 1) },
+    })).rejects.toThrow('format "lark" grammar exceeds 262144 bytes')
     expect(spy).not.toHaveBeenCalled()
     // No provider, or a provider without the hook: a clear error naming what the verb needs.
     await expect(setAnswerFormat(sessionlessHost(undefined), { sessionId: 's', format: { kind: 'json_object' } }))

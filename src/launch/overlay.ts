@@ -190,10 +190,17 @@ function withWritableRoots(rows: DshRow[], options: OverlayOptions): ConfigOverr
   if (hasInline && (!Array.isArray(inlineRoots) || !inlineRoots.every(item => typeof item === 'string' && item.length > 0))) {
     throw new Error(`config override ${SANDBOX_POLICY_ROW_ID}.${WRITABLE_ROOTS_KEY} must be an array of directory paths`)
   }
-  const row = rows.find(candidate => candidate.id === SANDBOX_POLICY_ROW_ID)
+  const subject = extra.length > 0 ? '--add-dir' : `${SANDBOX_POLICY_ROW_ID}.${WRITABLE_ROOTS_KEY}`
+  // A disabled row is not mounted: the config patch carries no `disabled: false`, so the
+  // grant would be reported as applied while the sandbox ignores it (kahawai audit M3).
+  // Matching `appRunnerRows` / `hasSdkStartup` in `src/dsh/profile.ts`, only an enabled
+  // row can honour the grant.
+  const row = rows.find(candidate => candidate.id === SANDBOX_POLICY_ROW_ID && !candidate.disabled)
   if (row === undefined) {
-    const subject = extra.length > 0 ? '--add-dir' : `${SANDBOX_POLICY_ROW_ID}.${WRITABLE_ROOTS_KEY}`
-    throw new Error(`${subject} needs the ${SANDBOX_POLICY_ROW_ID} row in this profile, and the profile does not mount it`)
+    const disabled = rows.some(candidate => candidate.id === SANDBOX_POLICY_ROW_ID && candidate.disabled)
+    throw new Error(disabled
+      ? `${subject} needs the ${SANDBOX_POLICY_ROW_ID} row, and the profile has it disabled`
+      : `${subject} needs the ${SANDBOX_POLICY_ROW_ID} row in this profile, and the profile does not mount it`)
   }
   const roots: string[] = []
   for (const value of [...existingWritableRoots(row), ...(hasInline ? inlineRoots as string[] : []), ...extra]) {

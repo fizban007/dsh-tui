@@ -159,6 +159,16 @@ export type FlareAnswerFormat =
   | { kind: 'lark'; grammar: string }
 
 /**
+ * Ceiling on one answer format's `schema` / `grammar` payload, in UTF-8 bytes (256 KiB).
+ *
+ * The CLI's `--output-schema` / `--output-lark` flags cap their input at
+ * `MAX_EXEC_ANSWER_FORMAT_BYTES`; the bridge boundary enforces the same ceiling so a
+ * direct JSON-RPC call cannot store a payload the adapter would then send with every
+ * following `StartTurn` (kahawai audit M4).
+ */
+export const MAX_FLARE_ANSWER_FORMAT_BYTES = 256 * 1024
+
+/**
  * Read and validate the `format` payload of a `flare/set-answer-format` request.
  *
  * The bridge boundary is the one place a malformed format is refused, so the Flare adapter
@@ -188,6 +198,9 @@ export function parseFlareAnswerFormat(raw: unknown): FlareAnswerFormat {
     if (typeof schema !== 'string' || schema.trim().length === 0) {
       throw new TypeError('format "json_schema" requires a non-empty schema string')
     }
+    if (Buffer.byteLength(schema, 'utf8') > MAX_FLARE_ANSWER_FORMAT_BYTES) {
+      throw new TypeError(`format "json_schema" schema exceeds ${MAX_FLARE_ANSWER_FORMAT_BYTES} bytes`)
+    }
     let parsed: unknown
     try {
       parsed = JSON.parse(schema)
@@ -206,6 +219,9 @@ export function parseFlareAnswerFormat(raw: unknown): FlareAnswerFormat {
     const grammar = record.grammar
     if (typeof grammar !== 'string' || grammar.trim().length === 0) {
       throw new TypeError('format "lark" requires a non-empty grammar string')
+    }
+    if (Buffer.byteLength(grammar, 'utf8') > MAX_FLARE_ANSWER_FORMAT_BYTES) {
+      throw new TypeError(`format "lark" grammar exceeds ${MAX_FLARE_ANSWER_FORMAT_BYTES} bytes`)
     }
     return { kind: 'lark', grammar }
   }

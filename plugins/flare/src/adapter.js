@@ -20,6 +20,13 @@ import {
 } from './state.js';
 
 const MAX_LOOP_BREAKS_PER_TURN = 2;
+/**
+ * Ceiling on one native answer format payload (`schema` / `grammar`), in UTF-8 bytes —
+ * the same 256 KiB limit the CLI's `--output-schema` / `--output-lark` flags enforce
+ * (`MAX_EXEC_ANSWER_FORMAT_BYTES`). Rejected here as well so an oversized JSON-RPC
+ * payload never reaches the per-session format store (kahawai audit M4).
+ */
+export const MAX_ANSWER_FORMAT_BYTES = 256 * 1024;
 
 class LoopDetectedError extends Error {
   constructor(detection) {
@@ -217,6 +224,10 @@ export function normalizeAnswerFormat(format) {
   if (kind === 'json_schema') {
     if (!keys.every(key => key === 'kind' || key === 'schema')) return undefined;
     if (typeof record.schema !== 'string' || record.schema.trim().length === 0) return undefined;
+    // Same 256 KiB UTF-8 ceiling the CLI applies (`--output-schema`): an oversized schema
+    // would otherwise be stored by the adapter and sent with every following StartTurn
+    // (kahawai audit M4).
+    if (Buffer.byteLength(record.schema, 'utf8') > MAX_ANSWER_FORMAT_BYTES) return undefined;
     let parsed;
     try {
       parsed = JSON.parse(record.schema);
@@ -229,6 +240,7 @@ export function normalizeAnswerFormat(format) {
   if (kind === 'lark') {
     if (!keys.every(key => key === 'kind' || key === 'grammar')) return undefined;
     if (typeof record.grammar !== 'string' || record.grammar.trim().length === 0) return undefined;
+    if (Buffer.byteLength(record.grammar, 'utf8') > MAX_ANSWER_FORMAT_BYTES) return undefined;
     return { kind: 'lark', grammar: record.grammar };
   }
   return undefined;
@@ -1036,7 +1048,13 @@ export class FlareAdapter extends LlmAdapter {
 
     const first = await collectTurn(start);
     const firstHasCalls = first.blocks.some(block => block.type === 'tool-call');
-    if (deferLark && !firstHasCalls) {
+    // A draft the token budget cut short (`finish_reason: length|max_tokens`) is not a
+    // tool-free answer to constrain: finalizing it would replace the truncation with the
+    // finalization turn's clean `stop`, reporting a truncated run as a successful one
+    // (kahawai audit M1). The draft's `max-tokens` finish is surfaced as-is instead, so
+    // `dst exec` still fails closed as truncated.
+    const firstTruncated = finishReason(first.completed.finish_reason, firstHasCalls).kind === 'max-tokens';
+    if (deferLark && !firstHasCalls && !firstTruncated) {
       // Tool-free unconstrained answer: run one constrained finalization turn with tools
       // disabled (an empty allowed list under strict tools) and emit that answer instead —
       // the unconstrained draft is replaced, and only the finalization's text/replay is
@@ -1057,6 +1075,15 @@ export class FlareAdapter extends LlmAdapter {
       if (typeof options.temperature === 'number') finalStart.sampling = { temperature: options.temperature };
       const second = await collectTurn(finalStart);
       if (second.blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
+      // The draft's intermediate continuation is superseded by the finalization's own:
+      // retire it best-effort once the replacement exists (flare-code retires its
+      // `ephemeral_trunk_cont` the same way), never touching the trunk parent it forked from.
+      const replacedId = first.completed.continuation?.continuation_id;
+      const replacementId = second.completed.continuation?.continuation_id;
+      if (typeof replacedId === 'string' && replacedId.length > 0
+        && replacedId !== turn.parentId && replacedId !== replacementId) {
+        this.retireContinuation(replacedId);
+      }
       const totalOutput = Number(first.completed.output_tokens ?? 0) + Number(second.completed.output_tokens ?? 0);
       for (const chunk of finalChunks(second, totalOutput)) yield chunk;
       return;

@@ -347,6 +347,31 @@ describe('--add-dir writable roots', () => {
     expect(() => summarizeOverlay(rows, options)).toThrow(/--add-dir needs the sandbox-policy row in this profile/)
   })
 
+  it('refuses the grant when the sandbox-policy row is disabled (kahawai audit M3)', () => {
+    const rows = parseDump(`- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  disabled: true
+  config:
+    mode: workspace-write
+`)
+    expect(rows.find(row => row.id === 'sandbox-policy')?.disabled).toBe(true)
+    const options = { mode: 'stock' as const, additionalWritableRoots: ['/grant/a'] }
+    // A disabled row is not mounted: the config patch carries no `disabled: false`, so the
+    // grant would be reported as applied while the sandbox ignored it.
+    expect(() => resolveConfigOverrides(rows, options))
+      .toThrow(/--add-dir needs the sandbox-policy row, and the profile has it disabled/)
+    expect(() => buildOverlayText(target, rows, options)).toThrow(/has it disabled/)
+    expect(() => summarizeOverlay(rows, options)).toThrow(/has it disabled/)
+    // The inline override form is refused with the same message shape.
+    expect(() => resolveConfigOverrides(rows, {
+      mode: 'stock',
+      configOverrides: { 'sandbox-policy': { additionalWritableRoots: ['/inline/a'] } },
+    })).toThrow(/sandbox-policy\.additionalWritableRoots needs the sandbox-policy row, and the profile has it disabled/)
+    // A disabled row with no grant request is left alone: the override path only checks
+    // the row when writable roots are actually being folded in.
+    expect(resolveConfigOverrides(rows, { mode: 'stock' }).applied).toEqual([])
+  })
+
   it('merges an inline sandbox-policy additionalWritableRoots override the same way and refuses a non-array', () => {
     const rows = parseDump(SANDBOX_ROW)
     const options = {

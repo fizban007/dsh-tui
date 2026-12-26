@@ -35,6 +35,12 @@ function numberField(value: unknown): number | undefined {
 export function createFlareExecEvents(): ExecEventTranslator {
   /** Fork id → the worker kind its `start` event named, so its tool result can close it. */
   const forks = new Map<string, { kind: string }>()
+  /**
+   * Fork id → whether its worker was last reported thinking. The worker flushes a
+   * `phase: 'thinking'` snapshot every ~100 ms while it reasons; only a change of the active
+   * state is an event (`worker_reasoning` carries the throttled tails).
+   */
+  const thinkingActive = new Map<string, boolean>()
 
   const translateProgress = (params: Record<string, any>): ExecProfileEvent[] => {
     const phase = textField(params.phase)
@@ -51,8 +57,15 @@ export function createFlareExecEvents(): ExecEventTranslator {
           ...(params.overlayfs === true ? { overlayfs: true } : {}),
         }]
       }
-      case 'thinking':
-        return [{ type: 'worker_thinking', ...base, active: params.thinking === true }]
+      case 'thinking': {
+        // Transition-only: the 100 ms tail flush repeats the same `thinking: true` snapshot
+        // many times per reasoning phase, and only entering/leaving the phase is an event.
+        const forkId = typeof base.forkId === 'string' ? base.forkId : ''
+        const active = params.thinking === true
+        if (thinkingActive.get(forkId) === active) return []
+        thinkingActive.set(forkId, active)
+        return [{ type: 'worker_thinking', ...base, active }]
+      }
       case 'reasoning': {
         const tail = textField(params.text) ?? textField(params.reasoningTail) ?? ''
         return [{ type: 'worker_reasoning', ...base, tail }]

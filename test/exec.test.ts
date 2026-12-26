@@ -1359,3 +1359,226 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
     expect(failing.calls.some(([method]) => method === 'session/query')).toBe(false)
   })
 })
+
+// ---- kahawai audit follow-ups (exec/CLI group) ---------------------------------------------------- //
+
+describe('dst exec audit follow-ups (exec/CLI group)', () => {
+  const parseLines = (out: string): Array<Record<string, any>> =>
+    out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+
+  it('never treats a successful tool result or content phase mentioning "unsafe action denied" as a denial (H1)', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.toolCall('read', '{"path":"safety.js"}')
+        // A successful read of a file whose prose happens to contain the phrase.
+        e.toolResult('read', 'const message = "unsafe action denied (low confidence)"', false, 'c1')
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'start', round: 0 })
+        // A worker shell's stdout (phase `output`) and the model's own reasoning are content.
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell', text: 'unsafe action denied' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: true, reasoningTail: 'unsafe action denied' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'unsafe action denied' })
+        e.assistant('all good')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'read it', outputFormat: 'json', connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    const summary = parseLines(result.out)[0]!
+    expect(summary).toMatchObject({ type: 'result', status: 'ok', deniedApprovals: 0, text: 'all good' })
+    expect(result.err).not.toContain('unsafe action denied (pass')
+  })
+
+  it('counts one denied approval and its failed worker tool result once (H1)', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': async () => {
+        const answer = await fake.request('approval/request', {
+          toolName: 'flare_shell', callId: 'w1', reason: 'low score · command: rm -rf build',
+        })
+        expect(answer).toEqual({ outcome: 'rejected' })
+        const e = events(fake, () => sid)
+        e.toolCall('shell', '{"command":"rm -rf build"}')
+        e.toolResult('shell', 'unsafe action denied (low confidence score) — Run rm -rf build', true, 'w1')
+        e.assistant('stopped')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'clean', outputFormat: 'json', connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(1)
+    const summary = parseLines(result.out)[0]!
+    expect(summary).toMatchObject({ type: 'result', status: 'denied', deniedApprovals: 1 })
+    expect(String(summary.error)).toContain('unsafe action denied (pass --yes')
+  })
+
+  it('redacts inherited process.env secrets in a pre-turn json error record (H2)', async () => {
+    const secret = 'RAW_UNPREFIXED_SECRET_XYZ_99887766'
+    const previous = process.env.DEEPSEEK_API_KEY
+    process.env.DEEPSEEK_API_KEY = secret
+    try {
+      const fake = fakeFor({
+        'session/resume': (params: any) => { throw new Error(`no session ${params.sessionId}`) },
+        'session/query': () => ({ kind: 'prompt' }),
+      })
+      const result = await captureRun(() => runExec({
+        target: { ...target(), env: {} }, mode: 'bridge', prompt: 'hi', resumeId: `bad-${secret}`,
+        outputFormat: 'json', connect: async () => fake.connection,
+      }))
+      expect(result.code).toBe(1)
+      expect(result.out).not.toContain(secret)
+      const record = parseLines(result.out)[0]!
+      expect(record).toMatchObject({ type: 'error', version: 1, exitCode: 1 })
+      expect(String(record.message)).toContain('[redacted]')
+      expect(result.err).not.toContain(secret)
+    } finally {
+      if (previous === undefined) delete process.env.DEEPSEEK_API_KEY
+      else process.env.DEEPSEEK_API_KEY = previous
+    }
+  })
+
+  it('registers signal handlers before session setup and aborts cleanly on a signal during --resume (M2)', async () => {
+    const intBaseline = new Set(process.listeners('SIGINT'))
+    let listenersDuringResume = -1
+    let fake!: Fake
+    fake = fakeFor({
+      'session/resume': () => {
+        listenersDuringResume = [...process.listeners('SIGINT')].filter(listener => !intBaseline.has(listener)).length
+        return {}
+      },
+      'session/query': () => ({ kind: 'prompt' }),
+      'session/wait': () => {
+        fake.notify('session.event', { sessionId: 'sess-1', event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        return {}
+      },
+    })
+    const ok = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-1', connect: async () => fake.connection,
+    }))
+    expect(ok.code).toBe(0)
+    // The handler was installed while `session/resume` was in flight, and removed after.
+    expect(listenersDuringResume).toBe(1)
+    expect([...process.listeners('SIGINT')].filter(listener => !intBaseline.has(listener))).toHaveLength(0)
+
+    // A SIGTERM during the pending `session/resume` aborts setup: exit 143, no session/query,
+    // and the connection is closed (which stops the child and removes the overlay).
+    const termBaseline = new Set(process.listeners('SIGTERM'))
+    let wake!: () => void
+    const resumePending = new Promise<void>(resolve => { wake = resolve })
+    let resumeRequested = false
+    let fake2!: Fake
+    fake2 = fakeFor({
+      'session/resume': async () => { resumeRequested = true; await resumePending; return {} },
+      'session/query': () => ({ kind: 'prompt' }),
+    })
+    let closed = false
+    const connection2 = fake2.connection as unknown as { close: () => Promise<void> }
+    const originalClose = connection2.close
+    connection2.close = async () => { closed = true; await originalClose() }
+    const run = captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-2', connect: async () => fake2.connection,
+    }))
+    await vi.waitFor(() => { expect(resumeRequested).toBe(true) })
+    for (const listener of process.listeners('SIGTERM')) {
+      if (!termBaseline.has(listener)) (listener as () => void)()
+    }
+    wake()
+    const aborted = await run
+    expect(aborted.code).toBe(143)
+    expect(aborted.err).toContain('exec: turn cancelled (SIGTERM)')
+    expect(fake2.calls.some(([method]) => method === 'session/query')).toBe(false)
+    expect(closed).toBe(true)
+    expect([...process.listeners('SIGTERM')].filter(listener => !termBaseline.has(listener))).toHaveLength(0)
+  })
+
+  it('strips the internal approval payload marker from the stderr denial notice (L2)', async () => {
+    const reason = 'low score · command: rm -rf build\n⚑flare-action:v1 {"kind":"shell_command","command":"rm -rf build","cwd":"/work"}'
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': async () => {
+        await fake.request('approval/request', { toolName: 'flare_shell', callId: 'w1', reason })
+        const e = events(fake, () => sid)
+        e.assistant('stopped')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'clean', allowDenied: true, connect: async () => fake.connection,
+    }))
+    expect(result.err).toContain('exec: approval denied: flare_shell — low score · command: rm -rf build')
+    expect(result.err).not.toContain('⚑flare-action')
+    expect(result.err).not.toContain('"cwd"')
+  })
+
+  it('redacts object keys and keeps encoded lines within 32 KiB including the newline (L3)', () => {
+    const keyed = JSON.parse(encodeExecEventLine({ type: 'probe', map: { 'sk-secret-12345678': 'value' } }, ['sk-secret-12345678'])) as Record<string, any>
+    expect(keyed.map).toEqual({ '[redacted]': 'value' })
+    expect(keyed.truncated).toBeUndefined()
+
+    /** A record whose encoded JSON is exactly `total` ASCII bytes (fields kept under the 8 KiB cap). */
+    const recordOfSize = (total: number): Record<string, unknown> => {
+      const names = ['a', 'b', 'c', 'd', 'e']
+      const empty: Record<string, unknown> = { type: 'probe', version: 1 }
+      for (const name of names) empty[name] = ''
+      let remaining = total - JSON.stringify(empty).length
+      const fields: Record<string, unknown> = { type: 'probe' }
+      for (const name of names) {
+        const take = Math.max(0, Math.min(remaining, 7000))
+        fields[name] = 'a'.repeat(take)
+        remaining -= take
+      }
+      expect(remaining).toBe(0)
+      return fields
+    }
+    // Exactly 32 KiB before the newline: one byte over the wire cap, so it must give way.
+    const atCap = encodeExecEventLine(recordOfSize(MAX_EXEC_LINE_BYTES), [])
+    expect(Buffer.byteLength(atCap, 'utf8') + 1).toBeLessThanOrEqual(MAX_EXEC_LINE_BYTES)
+    expect(JSON.parse(atCap).truncated).toBe(true)
+    // One byte under: the line plus its newline is exactly the cap and passes untouched.
+    const underCap = encodeExecEventLine(recordOfSize(MAX_EXEC_LINE_BYTES - 1), [])
+    expect(Buffer.byteLength(underCap, 'utf8') + 1).toBe(MAX_EXEC_LINE_BYTES)
+    expect(JSON.parse(underCap).truncated).toBeUndefined()
+  })
+
+  it('emits worker_thinking only on active-state transitions while keeping throttled reasoning tails (L3)', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'start', round: 0 })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: true, reasoningTail: 'pondering' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: true, reasoningTail: 'pondering more' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'more thought' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: false, reasoningTail: '' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: false, reasoningTail: '' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 2, thinking: true, reasoningTail: 'again' })
+        e.toolCall('scout', '{"question":"q"}')
+        e.toolResult('scout', 'success: true\nSummary: done', false, 'w1')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson', connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    const lines = parseLines(result.out)
+    expect(lines.filter(line => line.type === 'worker_thinking').map(line => line.active)).toEqual([true, false, true])
+    expect(lines.filter(line => line.type === 'worker_reasoning')).toHaveLength(1)
+  })
+})
