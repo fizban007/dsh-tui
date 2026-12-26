@@ -266,8 +266,13 @@ export function detectTheme(env: NodeJS.ProcessEnv = process.env): ThemeName {
   return background === 7 || background === 15 ? 'light' : 'dark'
 }
 
-/** A user's theme choice: an explicit palette, or `auto` to follow the terminal background. */
-export type ThemePreference = 'auto' | ThemeName
+/**
+ * A user's theme choice: `auto` to follow the terminal background, or any theme id the
+ * active registry knows (the two legacy palettes, a curated built-in, an alias, or a custom
+ * theme from `config.toml`). Widened structurally so `DSH_TUI_THEME` and `preferences.json`
+ * can name every selectable theme.
+ */
+export type ThemePreference = 'auto' | ThemeName | (string & {})
 
 /** Every valid theme preference, in `/theme` and `/config` cycling order. */
 export const THEME_PREFERENCES = ['auto', 'dark', 'light'] as const
@@ -544,10 +549,21 @@ export function probeTerminalTheme(opts: ProbeThemeOptions = {}): Promise<ThemeN
   })
 }
 
-/** `DSH_TUI_THEME` (case-insensitive `auto` | `dark` | `light`), or `undefined` when unset/invalid. */
-export function envThemeOverride(env: NodeJS.ProcessEnv = process.env): ThemePreference | undefined {
-  const raw = (env.DSH_TUI_THEME ?? '').trim().toLowerCase()
-  return raw === 'auto' || raw === 'dark' || raw === 'light' ? raw : undefined
+/**
+ * `DSH_TUI_THEME` as a canonical theme preference: `auto`, or the id of the theme the value
+ * names in `registry` (built-ins and aliases by default; pass `themeConfig.registry` so a
+ * custom `config.toml` theme can be selected from the environment too). Returns `undefined`
+ * when the variable is unset or names nothing the registry knows.
+ */
+export function envThemeOverride(
+  env: NodeJS.ProcessEnv = process.env,
+  registry: readonly ThemeMeta[] = BUILTIN_THEMES,
+): ThemePreference | undefined {
+  const raw = (env.DSH_TUI_THEME ?? '').trim()
+  if (raw.length === 0) return undefined
+  if (raw.toLowerCase() === 'auto') return 'auto'
+  const match = findTheme(raw, registry)
+  return match === undefined ? undefined : match.id
 }
 
 export interface ResolvedTheme {
@@ -573,13 +589,20 @@ export function resolveTheme(
   })
   const override = envThemeOverride(env)
   if (override !== undefined) {
-    return override === 'auto'
-      ? { ...automatic('auto'), preference: 'auto', source: 'env' }
-      : { preference: override, resolved: override, source: 'env' }
+    if (override === 'auto') return { ...automatic('auto'), preference: 'auto', source: 'env' }
+    // Only the two legacy palettes resolve to a `ThemeName`; any curated or custom id keeps
+    // its own preference and falls back to the detected background for the resolved name.
+    if (override === 'light' || override === 'dark') {
+      return { preference: override, resolved: override === 'light' ? 'light' : 'dark', source: 'env' }
+    }
+    const named: ThemeName = detected ?? detectTheme(env)
+    return { preference: override, resolved: named, source: 'env' }
   }
   const saved = pref === 'auto' || pref === 'dark' || pref === 'light' ? pref : undefined
   if (saved !== undefined) {
-    return saved === 'auto' ? automatic('auto') : { preference: saved, resolved: saved, source: 'saved' }
+    return saved === 'auto'
+      ? automatic('auto')
+      : { preference: saved, resolved: saved === 'light' ? 'light' : 'dark', source: 'saved' }
   }
   return automatic('auto')
 }
@@ -607,6 +630,15 @@ export function isHexColor(color: string): boolean {
  * (`COLORFGBG`).
  */
 const palettePolarity = new WeakMap<Palette, ThemeMeta['polarity']>()
+
+/**
+ * Declare a palette's polarity so {@link isDark} answers for it even when its tokens are ANSI
+ * colour names or `''` rather than `#RRGGBB` hex. {@link BUILTIN_THEMES} registers itself, and
+ * the custom-theme loader registers every theme it builds from `config.toml`.
+ */
+export function registerPalettePolarity(palette: Palette, polarity: ThemeMeta['polarity']): void {
+  palettePolarity.set(palette, polarity)
+}
 
 /** Whether a palette is dark, for contrast decisions (badge foreground, shimmer peak). */
 export function isDark(p: Palette): boolean {
@@ -877,10 +909,13 @@ export const PALETTE_TOKEN_KEYS: readonly (keyof Palette)[] = [
  * turns into the terminal's default foreground/background; its polarity is adaptive, so
  * `isDark` answers from the terminal's own background (`COLORGBG`).
  */
-const ANSI_THEME_PALETTE = curatedPalette({
+const ANSI_THEME_PALETTE = spectrumPalette({
   accent: 'magenta', text: '', dim: 'gray', rule: 'gray', ok: 'green', err: 'red', warn: 'yellow',
   code: 'cyan', shell: 'magenta', str: 'green', num: 'yellow',
-  add_bg: '', del_bg: '', add: 'green', del: 'red', band: '',
+  // Built directly rather than through `curatedPalette`: blending an empty ANSI base would
+  // fall back to `green`/`red`, giving changed words a green-on-green / red-on-red diff row.
+  // The words already stand out through `bold` in `renderDiffTextSpans`.
+  add_bg: '', del_bg: '', add_word_bg: '', del_word_bg: '', add: 'green', del: 'red', band: '',
 }, 'magenta red yellow green cyan blue magenta cyan')
 
 /**
@@ -1007,7 +1042,7 @@ export const BUILTIN_THEMES: readonly ThemeMeta[] = [
 ]
 
 // Register every curated palette's polarity so `isDark` answers for non-hex (ANSI) tokens.
-for (const theme of BUILTIN_THEMES) palettePolarity.set(theme.palette, theme.polarity)
+for (const theme of BUILTIN_THEMES) registerPalettePolarity(theme.palette, theme.polarity)
 
 /**
  * Normalise a theme query for fuzzy lookup: trims, lowercases and drops every non-alphanumeric
@@ -1036,8 +1071,12 @@ function canonicalThemeKey(normalized: string): string {
 export function findTheme(query: string, registry: readonly ThemeMeta[] = BUILTIN_THEMES): ThemeMeta | undefined {
   const key = canonicalThemeKey(normalizeThemeKey(query ?? ''))
   if (key.length === 0) return undefined
+  // Every exact id match wins over any display-name match, so a custom theme whose name
+  // resembles an earlier entry's id cannot shadow the theme that id actually names.
   for (const entry of registry) {
     if (canonicalThemeKey(normalizeThemeKey(entry.id)) === key) return entry
+  }
+  for (const entry of registry) {
     if (canonicalThemeKey(normalizeThemeKey(entry.name)) === key) return entry
   }
   return undefined

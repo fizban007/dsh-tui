@@ -7,6 +7,7 @@ import {
   BUILTIN_THEMES,
   PALETTE_TOKEN_KEYS,
   findTheme,
+  isDark,
   isHexColor,
   resolveThemeEntry,
 } from '../src/ui/theme.js'
@@ -426,6 +427,32 @@ describe('lazy config.toml theme loader (v0.6.3)', () => {
       // the theme registry: only `src/tui.tsx` (the interactive startup) may load them.
       expect(source, `${relative} imports ui/custom-themes`).not.toMatch(/from ['"][^'"]*ui\/custom-themes\.js['"]/)
       expect(source, `${relative} imports ui/theme`).not.toMatch(/from ['"][^'"]*ui\/theme\.js['"]/)
+    }
+  })
+
+  it('registers a custom theme polarity so isDark answers for ANSI-token palettes (M4)', () => {
+    const { env, dir, file } = scratch()
+    writeConfig(dir, file, '[themes.my-ansi-light]\nextends = "ansi"\npolarity = "light"\n')
+    const result = loadThemeConfig(env)
+    const custom = result.custom.get('my-ansi-light')
+    expect(custom).toBeDefined()
+    // The extended palette still carries the ANSI theme's empty (terminal default) foreground.
+    expect(isHexColor(custom!.palette.text)).toBe(false)
+    const previous = process.env.COLORFGBG
+    try {
+      process.env.COLORFGBG = '0;0' // a dark terminal background
+      // Without the polarity registration this fell back to the terminal and said `true`.
+      expect(isDark(custom!.palette)).toBe(false)
+      process.env.COLORFGBG = '0;15' // a light terminal background
+      const darkResult = loadThemeConfig(env)
+      writeConfig(dir, file, '[themes.my-ansi-dark]\nextends = "ansi"\npolarity = "dark"\n')
+      const darkCustom = loadThemeConfig(env).custom.get('my-ansi-dark')
+      expect(darkCustom).toBeDefined()
+      expect(darkResult.custom.get('my-ansi-light')).toBeDefined()
+      expect(isDark(darkCustom!.palette)).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env.COLORFGBG
+      else process.env.COLORFGBG = previous
     }
   })
 

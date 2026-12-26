@@ -6,8 +6,8 @@ import type { Connection, ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
-import { envThemeOverride, probeTerminalTheme, resolveThemeEntry, turnRailById } from './ui/theme.js'
-import type { BannerStyle, DensityStyle, Palette, TurnRail, TurnRailStyle, TimelineRailMode, FooterStyle } from './ui/theme.js'
+import { BUILTIN_THEMES, envThemeOverride, findTheme, probeTerminalTheme, resolveThemeEntry, turnRailById } from './ui/theme.js'
+import type { BannerStyle, DensityStyle, FooterStyle, Palette, ThemeMeta, TimelineRailMode, TurnRail, TurnRailStyle } from './ui/theme.js'
 import { loadThemeConfig } from './ui/custom-themes.js'
 import type { UiDefaults } from './ui/custom-themes.js'
 import { cleanupExternalEditorTempDirs, isExternalEditorOpen, terminateExternalEditors } from './core/editor.js'
@@ -181,10 +181,12 @@ export function resolveStartupPreferences(
   prefs: TuiPreferences,
   ui: UiDefaults,
   env: NodeJS.ProcessEnv = process.env,
+  /** The registry `DSH_TUI_THEME` resolves against (built-ins, plus any custom themes). */
+  registry: readonly ThemeMeta[] = BUILTIN_THEMES,
 ): TuiPreferences {
   return {
     ...prefs,
-    theme: envThemeOverride(env) ?? prefs.theme ?? ui.theme ?? 'auto',
+    theme: envThemeOverride(env, registry) ?? prefs.theme ?? ui.theme ?? 'auto',
     rail: prefs.rail ?? ui.rail ?? LAYOUT_DEFAULTS.rail,
     timelineRail: prefs.timelineRail ?? ui.timelineRail ?? LAYOUT_DEFAULTS.timelineRail,
     banner: prefs.banner ?? ui.banner ?? LAYOUT_DEFAULTS.banner,
@@ -204,7 +206,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // paths never import it), and its `[ui]` defaults fill whatever preferences.json omits.
   const { prefs: storedPrefs } = loadPreferences()
   const themeConfig = loadThemeConfig()
-  const prefs = resolveStartupPreferences(storedPrefs, themeConfig.ui)
+  const prefs = resolveStartupPreferences(storedPrefs, themeConfig.ui, process.env, themeConfig.registry)
   const fullscreen = options.fullscreen === true
   const themePreference: ThemePreference = prefs.theme ?? 'auto'
   const connectFn = options.connect ?? connect
@@ -304,7 +306,15 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Theme: `DSH_TUI_THEME` > saved preference > auto. The probe holds raw mode until the DA1
   // sentinel lands (or its timeout expires), so it must settle before Ink attaches stdin; it
   // runs in parallel with the connection started above.
-  const detected = themePreference === 'auto'
+  // The OSC 11 probe runs whenever the delivered palette depends on the terminal
+  // background: `auto`, a preference the registry does not know (a deleted custom theme,
+  // which falls back to `auto`), or an adaptive palette (`ansi`), which must know whether
+  // the terminal is light or dark.
+  const wantedEntry = findTheme(themePreference, themeConfig.registry)
+  const needsProbe = themePreference.trim().toLowerCase() === 'auto'
+    || wantedEntry === undefined
+    || wantedEntry.polarity === 'adaptive'
+  const detected = needsProbe
     ? await probeFn({ timeoutMs: 400 })
     : undefined
   if (bootExiting) {

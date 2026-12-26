@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream'
 import React from 'react'
 import { render } from 'ink'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { App, stripLateTerminalReplies } from '../src/ui/App.js'
+import { App, effectiveThemePreference, resolveColor, stripLateTerminalReplies } from '../src/ui/App.js'
 import { SessionController } from '../src/ui/controller.js'
 import type { QuestionAnswer, QuestionItem, SessionState, ShellItem } from '../src/ui/controller.js'
 import * as checkpointState from '../src/state/checkpoints.js'
@@ -3242,7 +3242,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     }
   })
 
-  it('previews the highlighted /theme row live and Esc reverts with zero disk writes', async () => {
+  it('previews the highlighted /theme row live while the exit hook stays committed and Esc reverts with zero disk writes', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const { saved, persist } = captureSaves()
     const themes: ThemeName[] = []
@@ -3256,19 +3256,19 @@ describe('Wave 1A: /theme and /config preferences', () => {
     // `auto` on a dark terminal resolves to the dark palette.
     expect(themes).toEqual(['dark'])
     await runCommand(stdin, '/theme')
-    // Auto -> FreeHand Dark (still dark) -> FreeHand Light: the palette repaints on every
-    // highlight move while nothing is written.
+    // Auto -> FreeHand Dark (still dark) -> FreeHand Light: the highlight moves across
+    // palettes live, while the committed-theme hook and the disk stay untouched.
     stdin.write('\x1b[B')
     await tick()
     stdin.write('\x1b[B')
     await tick()
-    expect(themes.at(-1)).toBe('light')
+    expect(themes).toEqual(['dark'])
     expect(saved).toEqual([])
     // Esc drops the preview: the committed `auto` palette returns, still with zero I/O.
     stdin.write('\x1b')
     await escSettle()
     await tick()
-    expect(themes.at(-1)).toBe('dark')
+    expect(themes).toEqual(['dark'])
     expect(saved).toEqual([])
     app.unmount()
     await tick()
@@ -3293,12 +3293,15 @@ describe('Wave 1A: /theme and /config preferences', () => {
       stdin.write(ch)
       await tick()
     }
-    // Catppuccin Latte is a light palette: narrowing the filter moved the preview to it.
-    expect(themes.at(-1)).toBe('light')
+    // Catppuccin Latte is a light palette: narrowing the filter moved the preview to it
+    // without touching the committed-theme hook or the disk.
+    expect(themes).toEqual(['dark'])
     expect(saved).toEqual([])
     stdin.write('\r')
     await tick()
     expect(saved.at(-1)?.theme).toBe('catppuccin-latte')
+    // Committing the light palette is what finally moves the exit hook.
+    expect(themes).toEqual(['dark', 'light'])
     app.unmount()
     await tick()
   })
@@ -7779,4 +7782,220 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     // The earlier rows really were printed under the FreeHand spine.
     expect(final.slice(0, before.length).join('\n')).toMatch(SPINE_GLYPHS)
   }, 30_000)
+})
+
+describe('v0.6.3 audit fixes: env theme override, preview gating, canonical marker and ANSI resolution', () => {
+  interface MountProps {
+    initialPreferences?: TuiPreferences
+    initialDetectedTheme?: ThemeName
+    onThemeChange?: (theme: ThemeName) => void
+    persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+    themeRegistry?: readonly ThemeMeta[]
+  }
+
+  function mountWith(controller: SessionController, props: MountProps = {}): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
+      ...(props.initialDetectedTheme === undefined ? {} : { initialDetectedTheme: props.initialDetectedTheme }),
+      ...(props.onThemeChange === undefined ? {} : { onThemeChange: props.onThemeChange }),
+      ...(props.themeRegistry === undefined ? {} : { themeRegistry: props.themeRegistry }),
+      persistPreferences: props.persistPreferences ?? (() => ({ ok: true })),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  async function runCommand(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  function captureSaves(): { saved: TuiPreferences[]; persist: (prefs: TuiPreferences) => { ok: boolean } } {
+    const saved: TuiPreferences[] = []
+    return { saved, persist: prefs => { saved.push(prefs); return { ok: true } } }
+  }
+
+  const approval = (toolName: string, callId: string, reason?: string): NonNullable<SessionState['pendingApproval']> => ({
+    id: 'a1', callId, toolName,
+    ...(reason === undefined ? {} : { reason }),
+    resolve: () => {},
+  })
+
+  /** `DSH_TUI_THEME` overrides every saved preference: keep it out of unrelated mounts. */
+  let savedThemeEnv: string | undefined
+  beforeEach(() => {
+    savedThemeEnv = process.env.DSH_TUI_THEME
+    delete process.env.DSH_TUI_THEME
+  })
+  afterEach(() => {
+    if (savedThemeEnv === undefined) delete process.env.DSH_TUI_THEME
+    else process.env.DSH_TUI_THEME = savedThemeEnv
+  })
+
+  it('resolveColor maps empty and empty-resolving palette tokens to undefined', () => {
+    const ansi = BUILTIN_THEMES.find(entry => entry.id === 'ansi')!
+    const dark = BUILTIN_THEMES.find(entry => entry.id === 'dark')!
+    // The ANSI palette's terminal-default tokens are `''`: no colour attribute is painted.
+    expect(resolveColor(ansi.palette, 'text')).toBeUndefined()
+    expect(resolveColor(ansi.palette, 'band')).toBeUndefined()
+    expect(resolveColor(ansi.palette, '')).toBeUndefined()
+    expect(resolveColor(ansi.palette, undefined)).toBeUndefined()
+    expect(resolveColor(ansi.palette, 'accent')).toBe('magenta')
+    // Truecolor tokens resolve through the palette; unknown literals pass through.
+    expect(resolveColor(dark.palette, 'accent')).toMatch(/^#[0-9a-fA-F]{6}$/)
+    expect(resolveColor(dark.palette, '#123456')).toBe('#123456')
+  })
+
+  it('DSH_TUI_THEME accepts curated ids, aliases and custom themes and marks themeFromEnv', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+
+    // A curated id beats the saved `dark` preference and marks its own row active.
+    process.env.DSH_TUI_THEME = 'tokyo-night'
+    const curated = mountWith(controller, {
+      initialPreferences: { theme: 'dark' }, initialDetectedTheme: 'dark', persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(curated.stdin, '/theme')
+    curated.app.unmount()
+    await tick()
+    expect(curated.stdout.lastFrame()).toContain('❯ Tokyo Night')
+    expect(curated.stdout.lastFrame()).toContain('active · tokyo-night')
+
+    // themeFromEnv is true: cycling another knob in `/config` never copies the env theme
+    // into the saved file behind the user's back.
+    const cycling = mountWith(controller, {
+      initialPreferences: { theme: 'dark' }, initialDetectedTheme: 'dark', persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(cycling.stdin, '/config')
+    // Row 1 is Theme; row 2 is Turn rail.
+    cycling.stdin.write('\x1b[B')
+    await tick()
+    cycling.stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)?.rail).toBe('spineless')
+    expect('theme' in (saved.at(-1) ?? {})).toBe(false)
+    cycling.app.unmount()
+    await tick()
+
+    // The `terminal` alias normalises to the ANSI theme.
+    process.env.DSH_TUI_THEME = 'terminal'
+    const aliased = mountWith(controller, { initialPreferences: { theme: 'dark' }, initialDetectedTheme: 'dark' })
+    await tick()
+    await runCommand(aliased.stdin, '/theme')
+    aliased.app.unmount()
+    await tick()
+    expect(aliased.stdout.lastFrame()).toContain('❯ Terminal Native (ANSI)')
+    expect(aliased.stdout.lastFrame()).toContain('active · ansi')
+
+    // A custom `config.toml` theme resolves against the registry the TUI loaded.
+    process.env.DSH_TUI_THEME = 'my-custom'
+    const custom: ThemeMeta = {
+      id: 'my-custom', name: 'My Custom', description: 'custom test palette', polarity: 'dark',
+      palette: BUILTIN_THEMES[0]!.palette,
+    }
+    const customMount = mountWith(controller, {
+      initialPreferences: { theme: 'dark' },
+      initialDetectedTheme: 'dark',
+      themeRegistry: [...BUILTIN_THEMES, custom],
+    })
+    await tick()
+    await runCommand(customMount.stdin, '/theme')
+    customMount.app.unmount()
+    await tick()
+    expect(customMount.stdout.lastFrame()).toContain('❯ My Custom')
+    expect(customMount.stdout.lastFrame()).toContain('active · my-custom')
+  })
+
+  it('marks and selects the canonical row for stored aliases and non-canonical casing', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+
+    const aliased = mountWith(controller, { initialPreferences: { theme: 'terminal' }, initialDetectedTheme: 'dark' })
+    await tick()
+    await runCommand(aliased.stdin, '/theme')
+    aliased.app.unmount()
+    await tick()
+    expect(aliased.stdout.lastFrame()).toContain('❯ Terminal Native (ANSI)')
+    expect(aliased.stdout.lastFrame()).toContain('active · ansi')
+    expect(aliased.stdout.lastFrame()).not.toContain('active · terminal')
+
+    const shouted = mountWith(controller, { initialPreferences: { theme: 'TOKYO-NIGHT' }, initialDetectedTheme: 'dark' })
+    await tick()
+    await runCommand(shouted.stdin, '/theme')
+    shouted.app.unmount()
+    await tick()
+    expect(shouted.stdout.lastFrame()).toContain('❯ Tokyo Night')
+    expect(shouted.stdout.lastFrame()).toContain('active · tokyo-night')
+  })
+
+  it('never paints or reports an uncommitted /theme preview when an approval modal preempts the picker', async () => {
+    const { controller, set } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    expect(themes).toEqual(['dark'])
+    await runCommand(stdin, '/theme')
+    // Auto -> FreeHand Dark -> FreeHand Light: highlight moves without committing or writing.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    expect(saved).toEqual([])
+    expect(themes).toEqual(['dark'])
+
+    // The preview preference only applies while the `/theme` picker owns the screen.
+    expect(effectiveThemePreference(true, 'light', 'auto')).toBe('light')
+    expect(effectiveThemePreference(false, 'light', 'auto')).toBe('auto')
+    expect(effectiveThemePreference(true, undefined, 'dark')).toBe('dark')
+
+    // An approval request preempts the picker: the modal owns the screen and the committed
+    // theme still governs the exit hook.
+    set(baseState([], { status: 'idle', inFlight: false, pendingApproval: approval('bash', 'c1', 'wants to run a command') }))
+    await tick()
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('Allow bash?')
+    expect(frame).toContain('Allow once')
+    // The picker — and with it the live preview — is off screen behind the modal.
+    expect(frame).not.toContain('the transcript previews the highlighted palette')
+    expect(themes).toEqual(['dark'])
+    expect(saved).toEqual([])
+  })
+
+  it('reports the detected polarity for the adaptive ANSI palette on a light terminal', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const themes: ThemeName[] = []
+    const { app } = mountWith(controller, {
+      initialPreferences: { theme: 'ansi' },
+      initialDetectedTheme: 'light',
+      onThemeChange: theme => themes.push(theme),
+    })
+    await tick()
+    expect(themes).toEqual(['light'])
+    app.unmount()
+    await tick()
+  })
 })

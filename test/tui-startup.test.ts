@@ -8,7 +8,8 @@ import { footerLine } from '../src/ui/chrome.js'
 import { SessionController } from '../src/ui/controller.js'
 import { plain } from '../src/ui/lines.js'
 import { resetTuiExiting } from '../src/ui/shutdown.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { BUILTIN_THEMES, PALETTES, type ThemeMeta } from '../src/ui/theme.js'
+import { savePreferences, type TuiPreferences } from '../src/state/preferences.js'
 import type { Connection } from '../src/dsh/connection.js'
 import type { ResolvedTarget } from '../src/types.js'
 import { makeFakeConnection } from './support/fixtures.js'
@@ -404,5 +405,116 @@ describe('resolveStartupPreferences', () => {
     expect(merged.rail).toBe('spineless')
     // An env value the theme registry does not accept is ignored.
     expect(resolveStartupPreferences({ theme: 'dark' }, {}, { DSH_TUI_THEME: 'solarized' } as NodeJS.ProcessEnv).theme).toBe('dark')
+  })
+})
+
+describe('v0.6.3 audit fixes: DSH_TUI_THEME registry and OSC 11 probe gating', () => {
+  const custom: ThemeMeta = {
+    id: 'my-custom', name: 'My Custom', description: 'custom test palette', polarity: 'dark',
+    palette: BUILTIN_THEMES[0]!.palette,
+  }
+
+  it('accepts curated ids, the terminal alias and custom registry themes in DSH_TUI_THEME', () => {
+    // Curated ids beat the saved preference.
+    expect(resolveStartupPreferences(
+      { theme: 'dark' }, {}, { DSH_TUI_THEME: 'tokyo-night' } as NodeJS.ProcessEnv,
+    ).theme).toBe('tokyo-night')
+    // The `terminal` alias normalises to the ANSI theme id.
+    expect(resolveStartupPreferences(
+      { theme: 'dark' }, {}, { DSH_TUI_THEME: 'terminal' } as NodeJS.ProcessEnv,
+    ).theme).toBe('ansi')
+    // A custom theme resolves against the registry the TUI loaded from config.toml.
+    expect(resolveStartupPreferences(
+      { theme: 'dark' }, {}, { DSH_TUI_THEME: 'my-custom' } as NodeJS.ProcessEnv, [...BUILTIN_THEMES, custom],
+    ).theme).toBe('my-custom')
+    // Without that registry the same id is still ignored.
+    expect(resolveStartupPreferences(
+      { theme: 'dark' }, {}, { DSH_TUI_THEME: 'my-custom' } as NodeJS.ProcessEnv,
+    ).theme).toBe('dark')
+  })
+
+  /** Write `preferences.json` into the temp state dir `runTui` reads, returning a restore hook. */
+  function writePrefs(prefs: TuiPreferences): () => void {
+    const previous = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = join(configHome, 'state')
+    savePreferences(prefs, process.env)
+    return () => {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previous
+    }
+  }
+
+  /** Mount `runTui` once against a fake connection, recording the probe and the App props. */
+  async function bootOnce(probe: ReturnType<typeof vi.fn>): Promise<{
+    probeCalls: number
+    props: Record<string, unknown>
+  }> {
+    const connection = deferred<Connection>()
+    const props: Array<Record<string, unknown>> = []
+    let finish: () => void = () => {}
+    let unmount: (() => void) | undefined
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: probe as unknown as Parameters<typeof runTui>[0]['probeTheme'],
+      renderApp: (element) => {
+        props.push(element.props as Record<string, unknown>)
+        const exit = new Promise<unknown>((resolve) => { finish = () => resolve(undefined) })
+        unmount = () => { finish() }
+        return { waitUntilExit: () => exit, unmount }
+      },
+    })
+    await waitFor(() => props.length === 1)
+    const fake = makeFakeConnection({}, { target })
+    connection.resolve(fake.connection)
+    const controller = props[0]!.controller as SessionController
+    await waitFor(() => controller.getSnapshot().connecting !== true)
+    unmount?.()
+    await expect(run).resolves.toBe(0)
+    return { probeCalls: probe.mock.calls.length, props: props[0]! }
+  }
+
+  it('probes the terminal background when preferences.json names a deleted custom theme', async () => {
+    const restoreTty = stubTty()
+    const restoreState = writePrefs({ theme: 'deleted-custom-theme' })
+    try {
+      const probe = vi.fn(async () => 'light' as const)
+      const { probeCalls } = await bootOnce(probe)
+      // The unknown id falls back to `auto`, which needs the terminal background.
+      expect(probeCalls).toBe(1)
+    } finally {
+      restoreState()
+      restoreTty()
+    }
+  })
+
+  it('probes the terminal background for the adaptive ansi palette and passes the detection to the app', async () => {
+    const restoreTty = stubTty()
+    const restoreState = writePrefs({ theme: 'ansi' })
+    try {
+      const probe = vi.fn(async () => 'light' as const)
+      const { probeCalls, props } = await bootOnce(probe)
+      // `ansi` is adaptive: its polarity is whatever the terminal reports.
+      expect(probeCalls).toBe(1)
+      expect(props.initialDetectedTheme).toBe('light')
+    } finally {
+      restoreState()
+      restoreTty()
+    }
+  })
+
+  it('skips the terminal probe for a theme with a fixed polarity', async () => {
+    const restoreTty = stubTty()
+    const restoreState = writePrefs({ theme: 'tokyo-night' })
+    try {
+      const probe = vi.fn(async () => 'light' as const)
+      const { probeCalls, props } = await bootOnce(probe)
+      expect(probeCalls).toBe(0)
+      expect(props.initialDetectedTheme).toBeUndefined()
+    } finally {
+      restoreState()
+      restoreTty()
+    }
   })
 })

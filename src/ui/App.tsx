@@ -53,11 +53,26 @@ function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function resolveColor(palette: Palette, value: string | undefined): string | undefined {
-  // `''` is the terminal-native (`ansi`) palette's way of saying "terminal default": pass
-  // `undefined` through so Ink paints no colour attribute at all instead of `color=""`.
-  if (value === undefined || value === '') return undefined
-  return (palette as unknown as Record<string, string>)[value] ?? value
+export function resolveColor(palette: Palette, value: string | undefined): string | undefined {
+  // `''` is the terminal-native (`ansi`) palette's way of saying "terminal default": a span
+  // that names a token resolving to `''` (or carries an empty colour already) paints no
+  // colour attribute at all, instead of `color=""`.
+  if (value === undefined) return undefined
+  const resolved = (palette as unknown as Record<string, string>)[value] ?? value
+  return resolved === '' ? undefined : resolved
+}
+
+/**
+ * The preference a frame paints with: a `/theme` picker's live preview only applies while
+ * that picker actually owns the screen, so a modal preempting it (an approval request)
+ * paints the committed palette instead of an uncommitted highlight.
+ */
+export function effectiveThemePreference(
+  previewActive: boolean,
+  previewTheme: ThemePreference | undefined,
+  themePref: ThemePreference,
+): ThemePreference {
+  return previewActive ? (previewTheme ?? themePref) : themePref
 }
 
 /** The next value of a fixed enum layout knob (wraps around from the last value). */
@@ -756,7 +771,8 @@ export function App({
   /** `/diff`: the working-tree diff overlay, the tab it is showing and its scroll offset. */
   const [diffOverlay, setDiffOverlay] = useState<{ data: WorkingTreeDiffOk; tab: DiffTab; scroll: number } | undefined>(undefined)
   /** Theme choice (`auto` follows the terminal); `DSH_TUI_THEME` wins over the saved file. */
-  const [themePref, setThemePref] = useState<ThemePreference>(() => envThemeOverride() ?? initialPreferences?.theme ?? 'auto')
+  const [themePref, setThemePref] = useState<ThemePreference>(() =>
+    envThemeOverride(process.env, themeRegistry ?? DEFAULT_THEME_REGISTRY) ?? initialPreferences?.theme ?? 'auto')
   /** What the terminal said its background is; fixed for the mount, probed before Ink. */
   const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
   // ---- layout knobs (`/config`, `config.toml [ui]`, `preferences.json`) -------------------- //
@@ -943,19 +959,26 @@ export function App({
   // (`auto` follows the terminal, an unknown or deleted id falls back to `auto` so a stale
   // preferences file never breaks startup).
   const registry = themeRegistry ?? DEFAULT_THEME_REGISTRY
-  const effectiveThemePref: ThemePreference = previewTheme ?? themePref
+  // The live preview only paints while a `/theme` picker actually owns the screen: a modal
+  // preempting the picker (an approval request) renders the committed palette, never an
+  // uncommitted highlight left behind by the hidden picker.
+  const previewActive = state.pendingApproval === undefined && picker?.action === 'theme'
+  const effectiveThemePref = effectiveThemePreference(previewActive, previewTheme, themePref)
   const themeEntry = resolveThemeEntry(effectiveThemePref, detectedTheme, registry, themeAutoPair ?? DEFAULT_AUTO_PAIR)
   const palette = themeEntry.palette
-  // The polarity the exit transcript (and the `/theme` picker's active marker) reports.
-  const resolvedTheme: ThemeName = themeEntry.polarity === 'light' ? 'light' : 'dark'
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
   // when it is off, a span's `href` is simply never painted.
   const linksEnabled = enableHyperlinks ?? hyperlinksSupported()
-  // The exit-time transcript (plainTranscript in tui.tsx) follows the theme that was live
-  // when the app left, not just what the terminal said at startup.
+  // The exit-time transcript (plainTranscript in tui.tsx) follows the COMMITTED theme — an
+  // uncommitted `/theme` preview never reaches it — and an adaptive palette (`ansi`) reports
+  // the polarity the startup probe detected rather than a hardcoded one.
+  const committedEntry = previewActive
+    ? resolveThemeEntry(themePref, detectedTheme, registry, themeAutoPair ?? DEFAULT_AUTO_PAIR)
+    : themeEntry
+  const committedTheme: ThemeName = committedEntry.polarity === 'adaptive' ? detectedTheme : committedEntry.polarity
   const onThemeChangeRef = useRef(onThemeChange)
   onThemeChangeRef.current = onThemeChange
-  useEffect(() => { onThemeChangeRef.current?.(resolvedTheme, palette) }, [resolvedTheme, palette])
+  useEffect(() => { onThemeChangeRef.current?.(committedTheme, committedEntry.palette) }, [committedTheme, committedEntry.palette])
   // The exit transcript follows the live layout knobs too (`plainTranscript` in tui.tsx).
   const onLayoutChangeRef = useRef(onLayoutChange)
   onLayoutChangeRef.current = onLayoutChange
@@ -1368,7 +1391,7 @@ export function App({
    * override is a per-invocation choice, not a preference, so toggling another field in
    * `/config` must not copy it into the saved file behind the user's back.
    */
-  const themeFromEnv = useRef(envThemeOverride() !== undefined).current
+  const themeFromEnv = useRef(envThemeOverride(process.env, registry) !== undefined).current
   /** Persist the live values plus one change; a write failure warns once and never interrupts. */
   const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
     const result = persistPreferences({
@@ -1408,13 +1431,24 @@ export function App({
    * description, polarity and an `active` marker on the committed preference. The marker
    * leads the detail so a narrow terminal's clamp can never cut it off.
    */
+  /**
+   * The committed preference as a canonical registry id: `auto` stays `auto`, an alias
+   * (`terminal`) or a differently-cased or spacey spelling (`TOKYO-NIGHT`) resolves to the
+   * id it names, and a deleted/unknown id settles on `auto` the way the palette does.
+   */
+  const committedThemeId = (): string => {
+    if (themePref.trim().toLowerCase() === 'auto') return 'auto'
+    return findTheme(themePref, registry)?.id ?? 'auto'
+  }
+
   const themeRows = (): PickerRow[] => {
-    const autoDetail = themePref === 'auto' ? 'active · follow the terminal background' : 'follow the terminal background'
+    const committed = committedThemeId()
+    const autoDetail = committed === 'auto' ? 'active · follow the terminal background' : 'follow the terminal background'
     const rows: PickerRow[] = [
       { label: `Auto (terminal: ${detectedTheme})`, detail: autoDetail, value: 'auto' },
     ]
     for (const entry of registry) {
-      const active = themePref === entry.id ? 'active · ' : ''
+      const active = committed === entry.id ? 'active · ' : ''
       rows.push({
         label: entry.name,
         detail: `${active}${entry.id} · ${entry.description} · ${entry.polarity}`,
@@ -1426,7 +1460,8 @@ export function App({
 
   const openThemePicker = (): void => {
     const rows = themeRows()
-    const current = rows.findIndex(row => row.value === themePref)
+    const committed = committedThemeId()
+    const current = rows.findIndex(row => row.value === committed)
     setPicker({
       action: 'theme', title: 'Theme',
       subtitle: 'the transcript previews the highlighted palette · enter saves · esc reverts',

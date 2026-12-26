@@ -428,6 +428,63 @@ describe('envThemeOverride', () => {
     expect(envThemeOverride({ DSH_TUI_THEME: '' } as NodeJS.ProcessEnv)).toBeUndefined()
     expect(envThemeOverride({} as NodeJS.ProcessEnv)).toBeUndefined()
   })
+
+  it('accepts every curated theme, alias and custom registry entry, returning the canonical id', () => {
+    // Curated built-ins and their fuzzy spellings.
+    expect(envThemeOverride({ DSH_TUI_THEME: 'tokyo-night' } as NodeJS.ProcessEnv)).toBe('tokyo-night')
+    expect(envThemeOverride({ DSH_TUI_THEME: 'TOKYO_NIGHT' } as NodeJS.ProcessEnv)).toBe('tokyo-night')
+    expect(envThemeOverride({ DSH_TUI_THEME: 'Catppuccin Mocha' } as NodeJS.ProcessEnv)).toBe('catppuccin-mocha')
+    // Documented alias normalises to the palette id.
+    expect(envThemeOverride({ DSH_TUI_THEME: 'terminal' } as NodeJS.ProcessEnv)).toBe('ansi')
+    expect(envThemeOverride({ DSH_TUI_THEME: 'ANSI' } as NodeJS.ProcessEnv)).toBe('ansi')
+    // A value nothing in the registry names stays ignored.
+    expect(envThemeOverride({ DSH_TUI_THEME: 'bogus-theme' } as NodeJS.ProcessEnv)).toBeUndefined()
+    // Custom config.toml themes are only selectable when the caller passes their registry.
+    const custom: ThemeMeta[] = [
+      ...BUILTIN_THEMES,
+      { id: 'my-custom', name: 'My Custom', description: 'test theme', polarity: 'dark', palette: PALETTES.dark },
+    ]
+    expect(envThemeOverride({ DSH_TUI_THEME: 'my-custom' } as NodeJS.ProcessEnv, custom)).toBe('my-custom')
+    expect(envThemeOverride({ DSH_TUI_THEME: 'my-custom' } as NodeJS.ProcessEnv)).toBeUndefined()
+    // Every curated id round-trips through the default registry.
+    for (const theme of BUILTIN_THEMES) {
+      expect(envThemeOverride({ DSH_TUI_THEME: theme.id } as NodeJS.ProcessEnv)).toBe(theme.id)
+    }
+  })
+})
+
+describe('terminal-native ANSI palette (H2)', () => {
+  it('keeps intra-line word backgrounds empty so word diffs are never green-on-green or red-on-red', () => {
+    const ansi = findTheme('ansi')
+    expect(ansi).toBeDefined()
+    const palette = ansi!.palette
+    expect(palette.add_word_bg).toBe('')
+    expect(palette.del_word_bg).toBe('')
+    expect(palette.add_word_bg).not.toBe(palette.add)
+    expect(palette.del_word_bg).not.toBe(palette.del)
+    expect(palette.add).toBe('green')
+    expect(palette.del).toBe('red')
+    // The palette is still a valid ANSI token set (empty defaults included).
+    expect(paletteTokensValid(palette, true)).toBe(true)
+  })
+})
+
+describe('findTheme id precedence (L2)', () => {
+  it('scans every theme id before falling back to display names', () => {
+    const registry: ThemeMeta[] = [
+      { id: 'alpha', name: 'beta', description: 'names a later id', polarity: 'dark', palette: PALETTES.dark },
+      { id: 'beta', name: 'Beta Theme', description: 'the real beta', polarity: 'light', palette: PALETTES.light },
+    ]
+    // The earlier entry's display name must not shadow the later entry's exact id.
+    expect(findTheme('beta', registry)?.id).toBe('beta')
+    // Display names still resolve once no id matches.
+    expect(findTheme('Beta Theme', registry)?.id).toBe('beta')
+    expect(findTheme('beta theme', registry)?.id).toBe('beta')
+    // Built-in display-name and alias lookups are unchanged.
+    expect(findTheme('Catppuccin Mocha')?.id).toBe('catppuccin-mocha')
+    expect(findTheme('terminal')?.id).toBe('ansi')
+    expect(findTheme('solarized')?.id).toBeUndefined()
+  })
 })
 
 describe('resolveTheme', () => {

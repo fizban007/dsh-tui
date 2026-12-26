@@ -41,6 +41,7 @@ import {
   PALETTE_TOKEN_KEYS,
   findTheme,
   isHexColor,
+  registerPalettePolarity,
   type AutoThemePair,
   type BannerStyle,
   type DensityStyle,
@@ -286,6 +287,9 @@ function buildCustomThemes(
       palette,
       ...(ansi ? { ansi: true } : {}),
     }
+    // A custom theme extending `ansi` carries ANSI tokens (and `''` for terminal default), so
+    // `isDark` cannot grade it by luma: declare its polarity the way BUILTIN_THEMES does.
+    registerPalettePolarity(meta.palette, meta.polarity)
     resolved.set(key, meta)
     return meta
   }

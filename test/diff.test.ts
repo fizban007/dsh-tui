@@ -12,7 +12,7 @@ import {
 } from '../src/ui/diff.js'
 import type { WorkingTreeDiffOk } from '../src/core/gitDiff.js'
 import { cellWidth } from '../src/ui/text.js'
-import { INDENT, PALETTES } from '../src/ui/theme.js'
+import { INDENT, PALETTES, findTheme } from '../src/ui/theme.js'
 import type { RenderedLine } from '../src/ui/lines.js'
 
 function textOf(row: RenderedLine): string {
@@ -374,6 +374,49 @@ describe('diff palette entries', () => {
     expect(PALETTES.dark.del_word_bg).toBe('#732A35')
     expect(PALETTES.light.add_word_bg).toBe('#AEE5BA')
     expect(PALETTES.light.del_word_bg).toBe('#F4B8B4')
+  })
+})
+
+describe('terminal-native ANSI diff colours (H2)', () => {
+  /** Resolve a colour token the way the renderer does: empty means terminal default (painted as none). */
+  function resolveToken(palette: Record<string, string>, value: string | undefined): string | undefined {
+    if (value === undefined) return undefined
+    const resolved = palette[value] ?? value
+    return resolved === '' ? undefined : resolved
+  }
+
+  it('never resolves a changed word to the same foreground and background colour under the ansi palette', () => {
+    const ansi = findTheme('ansi')
+    expect(ansi).toBeDefined()
+    const palette = ansi!.palette as unknown as Record<string, string>
+    const diff = ['--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1,1 +1,1 @@', '-  const sum = 1', '+  const add = 1'].join('\n')
+    const rows = renderUnifiedDiff(diff, 80)
+    let sawAddWord = false
+    let sawDelWord = false
+    for (const row of rows) {
+      for (const span of row.spans) {
+        if (span.bg === 'add_word_bg') sawAddWord = true
+        if (span.bg === 'del_word_bg') sawDelWord = true
+        const fg = resolveToken(palette, span.color)
+        const bg = resolveToken(palette, span.bg)
+        // The old `blend('', 'green', 0.2)` fallback produced green text on a green band here.
+        if (fg !== undefined && bg !== undefined) {
+          expect(fg, `span ${JSON.stringify(span.text)} (${span.color} on ${span.bg})`).not.toBe(bg)
+        }
+      }
+    }
+    // The paired line really did produce changed-word spans, so the sweep covered them.
+    expect(sawAddWord).toBe(true)
+    expect(sawDelWord).toBe(true)
+    // The word spans keep their bold emphasis; only the background token is empty (terminal default).
+    const wordSpan = rows.flatMap(row => row.spans).find(span => span.bg === 'add_word_bg')
+    expect(wordSpan).toMatchObject({ color: 'add', bg: 'add_word_bg', bold: true })
+    expect(resolveToken(palette, 'add_word_bg')).toBeUndefined()
+    expect(resolveToken(palette, 'del_word_bg')).toBeUndefined()
+    // Truecolor palettes still keep a distinct, non-empty word background.
+    for (const name of ['dark', 'light'] as const) {
+      expect(resolveToken(PALETTES[name] as unknown as Record<string, string>, 'add_word_bg')).not.toBeUndefined()
+    }
   })
 })
 
