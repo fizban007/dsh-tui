@@ -1,8 +1,8 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { configPath, loadTargets, resolveTarget } from '../src/config.js'
+import { configPath, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
 
 describe('targets', () => {
   it('has the two built-ins and a default target', () => {
@@ -63,5 +63,46 @@ describe('targets', () => {
     expect(() => resolveTarget({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
     write(`[targets.extra]\nprofile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
     expect(() => resolveTarget({ profile: 'extra' }, env)).toThrow(/patch .* does not exist/)
+  })
+})
+
+describe('resolveAddDirs (--add-dir)', () => {
+  it('resolves existing directories to canonical physical paths and dedupes in order', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-adddir-'))
+    const a = join(root, 'a')
+    const b = join(root, 'b')
+    mkdirSync(a)
+    mkdirSync(b)
+    expect(resolveAddDirs([a, b, `${a}/.`])).toEqual([realpathSync(a), realpathSync(b)])
+  })
+
+  it('canonicalises a symlinked directory to its real path', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-adddir-link-'))
+    const real = join(root, 'real')
+    mkdirSync(real)
+    const link = join(root, 'link')
+    symlinkSync(real, link)
+    expect(resolveAddDirs([link])).toEqual([realpathSync(real)])
+  })
+
+  it('expands ~ against the given environment', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-adddir-home-'))
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const env = { HOME: home } as NodeJS.ProcessEnv
+    expect(resolveAddDirs(['~/work'], env)).toEqual([realpathSync(work)])
+  })
+
+  it('rejects a missing path, a plain file and an empty value with clear errors', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-adddir-bad-'))
+    const file = join(root, 'file.txt')
+    writeFileSync(file, 'not a directory\n')
+    expect(() => resolveAddDirs([join(root, 'missing')])).toThrow(/--add-dir .* does not exist or is not a directory/)
+    expect(() => resolveAddDirs([file])).toThrow(/--add-dir .* does not exist or is not a directory/)
+    expect(() => resolveAddDirs(['   '])).toThrow(/--add-dir needs a directory path/)
+  })
+
+  it('yields an empty list when nothing was asked for', () => {
+    expect(resolveAddDirs([])).toEqual([])
   })
 })

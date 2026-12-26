@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { envHome, expandHome, resolveTarget } from './config.js'
+import { envHome, expandHome, resolveAddDirs, resolveTarget } from './config.js'
 import { VERSION } from './version.js'
 import { runProbe } from './commands/probe.js'
+import {
+  ExecUsageError, loadExecImages, parseExecPermission, parseExecTimeout, readStdinText, resolveExecPrompt, runExec,
+} from './commands/exec.js'
+import type { ExecImageBlock } from './commands/exec.js'
 import { runRaw } from './commands/raw.js'
 import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
 import type { SetupProfileName } from './commands/setup.js'
@@ -20,6 +24,7 @@ Usage:
   dst [tui] [options]                 interactive UI
   dst probe [options]                 connect, report route/capabilities/diagnostics, exit
   dst raw [options] <prompt...>       send one prompt and print raw notifications
+  dst exec [options] [prompt...]      headless one-shot: final answer on stdout, diagnostics on stderr
   dst setup [options]                 install the dsh-tui and flare profiles into DSH_HOME
   dst update [options]                upgrade dsh-tui to the latest release
 
@@ -29,6 +34,9 @@ Options:
   --model <name>        override model
   --effort <name>       override reasoning effort
   --cwd <dir>           workspace directory (default: current directory)
+  --repo <dir>          alias for --cwd (not with dst update, which uses --repo as a URL)
+  --add-dir <dir>       grant an extra writable directory to the sandbox (repeatable)
+  --max-tokens <n>      per-turn generation budget forwarded to dsh (positive integer)
   --dsh-home <dir>      DSH_HOME for the child (default: $DSH_HOME or ~/.dsh)
   --stock               use the stock sdk-jsonrpc-server instead of the dsh-tui bridge
   --json                machine-readable output
@@ -55,6 +63,22 @@ Update options (dst update):
   --repo <url>          repository to update from (no user:pass@ on http(s); default: package.json repository)
   --force               reinstall even when already on the latest version
   --json                print the result as JSON
+
+Exec options (dst exec):
+  --prompt-file <path>  read the prompt from a file (not with positional words or "-")
+  -                     as the prompt: read stdin verbatim (piped stdin is also read when no words are given)
+  --image <path>        attach an image (PNG, JPEG, WebP or GIF; repeatable; max 16 MiB each)
+  --resume <id>         resume a stored session (mutually exclusive with -c/--continue)
+  -c, --continue        continue the most recent session for this workspace directory
+  --permission <preset> permission preset applied before prompt 1 (read-only, workspace-write, danger-full-access)
+  --yes                 auto-approve every approval request (allowed-once); distinct from --allow-unsafe
+  --allow-denied        exit 0 even when an action was denied during the turn
+  --allow-truncated     exit 0 when the answer was truncated (length/max-tokens)
+  --timeout <duration>  cancel the turn after 30s / 2m / 5000ms / plain seconds (exit 124)
+  --verbose             stream tool and reasoning progress to stderr
+  --show-thinking       stream reasoning to stderr
+  --print-session-id    write "session_id: <id>" to stderr so scripts can resume it
+  Exit codes: 0 success, 1 runtime/turn/denial/incomplete, 2 usage, 124 timeout, 129/130/143 signals
 
 Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
@@ -108,13 +132,58 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
   return Object.keys(overrides).length === 0 ? undefined : overrides
 }
 
+/**
+ * Parse a `--max-tokens <n>` value: a positive safe integer, the same rule the SDK server
+ * enforces on `initialize` (`maxTokens must be a positive safe integer`). Rejecting it here
+ * turns a typo into exit 2 before `dsh` is spawned instead of a protocol error mid-handshake.
+ */
+export function parseMaxTokens(raw: string): number {
+  const trimmed = String(raw ?? '').trim()
+  const value = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`--max-tokens needs a positive integer (got ${JSON.stringify(String(raw ?? ''))})`)
+  }
+  return value
+}
+
+export interface CwdFlagValues {
+  cwd?: string
+  repo?: string
+}
+
+/**
+ * Resolve the workspace-directory flags for one command.
+ *
+ * `--repo <dir>` is a clean alias for `--cwd <dir>` everywhere except `dst update`, where
+ * `--repo` names the update source URL. Giving both `--cwd` and `--repo` is a usage error
+ * rather than a silent last-one-wins, and the aliased directory is checked to exist before
+ * `dsh` spawns so `resolveTarget` never fails with a confusing "cwd" message for `--repo`.
+ *
+ * @param values the parsed `--cwd` / `--repo` values
+ * @param command the resolved subcommand (`'update'` keeps `--repo` as its URL)
+ * @returns the directory to use, or `undefined` for the default
+ */
+export function resolveCwdFlag(values: CwdFlagValues, command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (command === 'update') return values.cwd
+  if (values.repo === undefined) return values.cwd
+  if (values.repo.trim().length === 0) throw new Error('--repo needs a directory path')
+  if (values.cwd !== undefined) throw new Error('choose either --cwd or --repo (they name the same workspace directory)')
+  const dir = resolve(expandHome(values.repo, env))
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new Error(`--repo ${JSON.stringify(values.repo)} does not exist or is not a directory`)
+  }
+  return dir
+}
+
 /** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
-const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'setup', 'update'])
+const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update'])
 
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
   '--url', '--flare-url', '--only', '--ref', '--repo', '--rollback',
+  '--add-dir', '--max-tokens',
+  '--prompt-file', '--image', '--permission', '--timeout',
 ])
 
 /**
@@ -124,7 +193,7 @@ const VALUE_FLAGS = new Set([
 const BOOLEAN_FLAGS = new Set([
   '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
   '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force', '--check',
-  '--allow-truncated',
+  '--allow-truncated', '--allow-denied', '--verbose', '--show-thinking', '--print-session-id',
 ])
 
 /** The option table `parseArgs` parses. */
@@ -154,6 +223,16 @@ const CLI_OPTIONS = {
   ref: { type: 'string' },
   repo: { type: 'string' },
   rollback: { type: 'string' },
+  'add-dir': { type: 'string', multiple: true },
+  'max-tokens': { type: 'string' },
+  'prompt-file': { type: 'string' },
+  image: { type: 'string', multiple: true },
+  permission: { type: 'string' },
+  timeout: { type: 'string' },
+  verbose: { type: 'boolean', default: false },
+  'show-thinking': { type: 'boolean', default: false },
+  'print-session-id': { type: 'boolean', default: false },
+  'allow-denied': { type: 'boolean', default: false },
 } as const
 
 /**
@@ -198,11 +277,11 @@ function partitionRawTail(tokens: string[]): { options: string[]; prompt: string
 }
 
 /**
- * Where a `raw` prompt begins in the extracted `args`: the first non-flag word after the
- * `raw` subcommand and its options (`args.length` when the command is not `raw` or no
- * prompt word has appeared). Everything from there on is prompt text — a flag-shaped word
- * in the prompt (`raw explain the --resume flag`) has to reach the prompt, not the option
- * parser.
+ * Where a prompt region begins in the extracted `args`: the first non-flag word after the
+ * `raw` or `exec` subcommand and its options (`args.length` when the command is neither or
+ * no prompt word has appeared). Everything from there on is prompt text — a flag-shaped
+ * word in the prompt (`raw explain the --resume flag`, `exec explain the --timeout flag`)
+ * has to reach the prompt, not the option parser.
  */
 function rawPromptStart(args: string[]): number {
   let command: string | undefined
@@ -216,7 +295,7 @@ function rawPromptStart(args: string[]): number {
     }
     if (command === undefined) {
       command = arg
-      if (command !== 'raw') return args.length
+      if (command !== 'raw' && command !== 'exec') return args.length
       continue
     }
     return index
@@ -243,9 +322,10 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
       args.push(...argv.slice(index))
       break
     }
-    // The `raw` prompt has begun: every remaining token is prompt text, even one that looks
-    // like one of our flags.
-    if (subcommand === 'raw' && !arg.startsWith('-')) {
+    // A `raw` or `exec` prompt has begun: every remaining token is prompt text, even one
+    // that looks like one of our flags (`exec explain the --resume flag`). An explicit `-`
+    // stdin marker starts the prompt region the same way.
+    if ((subcommand === 'raw' || subcommand === 'exec') && (arg === '-' || !arg.startsWith('-'))) {
       args.push(...argv.slice(index))
       break
     }
@@ -328,7 +408,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.log(USAGE)
     return 0
   }
-  if (command !== 'probe' && command !== 'raw' && command !== 'tui' && command !== 'setup' && command !== 'update') {
+  if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
+    && command !== 'setup' && command !== 'update') {
     console.error(`unknown command "${command}"\n\n${USAGE}`)
     return 2
   }
@@ -378,6 +459,34 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error('--url must not embed credentials (scheme://user:pass@host): pass them through the target environment instead')
     return 2
   }
+  // Flag validation before anything spawns `dsh`: a mistyped grant, budget or directory is a
+  // usage error (exit 2), never a half-launched run in a different sandbox or budget.
+  let addDirs: string[] = []
+  try {
+    addDirs = resolveAddDirs(values['add-dir'] ?? [])
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 2
+  }
+  let maxTokens: number | undefined
+  if (values['max-tokens'] !== undefined) {
+    try {
+      maxTokens = parseMaxTokens(values['max-tokens'])
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error))
+      return 2
+    }
+  }
+  let cwd: string | undefined
+  try {
+    cwd = resolveCwdFlag({
+      ...(values.cwd === undefined ? {} : { cwd: values.cwd }),
+      ...(values.repo === undefined ? {} : { repo: values.repo }),
+    }, command)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 2
+  }
   let target
   try {
     target = resolveTarget({
@@ -385,7 +494,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values.provider === undefined ? {} : { provider: values.provider }),
       ...(values.model === undefined ? {} : { model: values.model }),
       ...(values.effort === undefined ? {} : { effort: values.effort }),
-      ...(values.cwd === undefined ? {} : { cwd: values.cwd }),
+      ...(cwd === undefined ? {} : { cwd }),
       ...(values['dsh-home'] === undefined ? {} : { dshHome: values['dsh-home'] }),
     })
   } catch (error) {
@@ -394,7 +503,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
   const configOverrides = configOverridesFromFlags(values)
-  const overrides = configOverrides === undefined ? {} : { configOverrides }
+  const overrides = {
+    ...(configOverrides === undefined ? {} : { configOverrides }),
+    ...(addDirs.length === 0 ? {} : { additionalWritableRoots: addDirs }),
+    ...(maxTokens === undefined ? {} : { maxTokens }),
+  }
 
   if (command === 'probe') {
     return runProbe({
@@ -421,6 +534,55 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       json: values.json === true,
       yes: values.yes === true,
       allowTruncated: values['allow-truncated'] === true,
+    })
+  }
+  if (command === 'exec') {
+    // Every input problem is a usage error raised BEFORE `dsh` spawns: a prompt that cannot
+    // be resolved, an unreadable/oversized/non-image `--image`, a bad `--timeout`.
+    if (resume.resumePicker && resume.resumeId === undefined) {
+      console.error('exec --resume needs a session id: dst exec --resume <id> [prompt...]')
+      return 2
+    }
+    if (values.continue === true && resume.resumeId !== undefined) {
+      console.error('choose either -c/--continue or --resume <id>')
+      return 2
+    }
+    let prompt: string
+    let images: ExecImageBlock[]
+    let timeoutMs: number | undefined
+    let permission: string | undefined
+    try {
+      prompt = await resolveExecPrompt({
+        words: positionals.slice(1),
+        ...(values['prompt-file'] === undefined ? {} : { promptFile: values['prompt-file'] }),
+        stdinTty: process.stdin.isTTY === true,
+        readStdin: () => readStdinText(),
+      })
+      images = loadExecImages(values.image ?? [])
+      if (values.timeout !== undefined) timeoutMs = parseExecTimeout(values.timeout)
+      if (values.permission !== undefined) permission = parseExecPermission(values.permission)
+    } catch (error) {
+      if (!(error instanceof ExecUsageError)) throw error
+      console.error(error.message)
+      return 2
+    }
+    return runExec({
+      target,
+      mode,
+      ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      ...overrides,
+      prompt,
+      ...(images.length === 0 ? {} : { images }),
+      ...(resume.resumeId === undefined ? {} : { resumeId: resume.resumeId }),
+      ...(values.continue === true ? { continueLatest: true } : {}),
+      ...(permission === undefined ? {} : { permission }),
+      yes: values.yes === true,
+      ...(values['allow-denied'] === true ? { allowDenied: true } : {}),
+      ...(values['allow-truncated'] === true ? { allowTruncated: true } : {}),
+      ...(values.verbose === true ? { verbose: true } : {}),
+      ...(values['show-thinking'] === true ? { showThinking: true } : {}),
+      ...(values['print-session-id'] === true ? { printSessionId: true } : {}),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
     })
   }
   if (values['continue'] === true && (resume.resumeId !== undefined || resume.resumePicker)) {

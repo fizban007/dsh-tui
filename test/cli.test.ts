@@ -1,5 +1,10 @@
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { configOverridesFromFlags, extractResume, main, parseCliArgs } from '../src/cli.js'
+import {
+  configOverridesFromFlags, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
+} from '../src/cli.js'
 
 describe('--resume argument parsing', () => {
   it('treats a bare --resume as a picker request', () => {
@@ -260,5 +265,158 @@ describe('raw prompt and trailing flags', () => {
     expect(withFlag.resume.resumePicker).toBe(true)
     expect(withFlag.values.json).toBe(true)
     expect(promptOf(withFlag.positionals)).toBe('hi')
+  })
+})
+
+describe('--add-dir, --max-tokens and --repo flags (Wave 4A)', () => {
+  /** Run `main` with console output captured into strings. */
+  async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const code = await main(argv)
+      return { code, out: log.mock.calls.flat().join('\n'), err: error.mock.calls.flat().join('\n') }
+    } finally {
+      log.mockRestore()
+      error.mockRestore()
+    }
+  }
+
+  it('parses repeatable --add-dir values and keeps them attached to their flag', () => {
+    const parsed = parseCliArgs(['--add-dir', '/a', '--add-dir=/b', 'probe'])
+    expect(parsed.values['add-dir']).toEqual(['/a', '/b'])
+    expect(parsed.positionals).toEqual(['probe'])
+    // A value-taking flag's argument is never read as the subcommand or a prompt word.
+    expect(parseCliArgs(['raw', '--add-dir', '/a', 'hi']).positionals).toEqual(['raw', 'hi'])
+    expect(parseCliArgs(['raw', 'hi', '--add-dir', '/a']).positionals).toEqual(['raw', 'hi'])
+    expect(parseCliArgs(['raw', '--add-dir', '/a', 'hi']).values['add-dir']).toEqual(['/a'])
+  })
+
+  it('parses --max-tokens as a value flag and validates it as a positive integer', () => {
+    const parsed = parseCliArgs(['--max-tokens', '4096', 'probe'])
+    expect(parsed.values['max-tokens']).toBe('4096')
+    expect(parsed.positionals).toEqual(['probe'])
+    expect(parseMaxTokens('4096')).toBe(4096)
+    expect(parseMaxTokens(' 1 ')).toBe(1)
+    for (const bad of ['0', '-5', '1.5', 'abc', '', '99999999999999999999']) {
+      expect(() => parseMaxTokens(bad), bad).toThrow(/--max-tokens needs a positive integer/)
+    }
+  })
+
+  it('keeps --repo and --cwd values attached to their flags', () => {
+    const parsed = parseCliArgs(['probe', '--repo', '/work', '--profile', 'flare'])
+    expect(parsed.values.repo).toBe('/work')
+    expect(parsed.values.profile).toBe('flare')
+    expect(parsed.positionals).toEqual(['probe'])
+    // `raw --repo /work hi`: the directory is not the prompt word.
+    expect(parseCliArgs(['raw', '--repo', '/work', 'hi']).positionals).toEqual(['raw', 'hi'])
+  })
+
+  it('exits 2 for a bad --max-tokens before anything spawns', async () => {
+    for (const value of ['0', 'abc', '1.5', '0x10']) {
+      const bad = await run(['--max-tokens', value, 'probe'])
+      expect(bad.code, value).toBe(2)
+      expect(bad.err).toContain('--max-tokens needs a positive integer')
+    }
+    // `--max-tokens -3` is refused by the option parser itself (a flag-like value), also exit 2.
+    const dashed = await run(['--max-tokens', '-3', 'probe'])
+    expect(dashed.code).toBe(2)
+    expect(dashed.err).toContain('--max-tokens')
+  })
+
+  it('exits 2 for a missing or non-directory --add-dir before anything spawns', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-adddir-'))
+    const file = join(root, 'file.txt')
+    writeFileSync(file, 'x\n')
+    const missing = await run(['--add-dir', join(root, 'missing'), 'probe'])
+    expect(missing.code).toBe(2)
+    expect(missing.err).toContain('--add-dir')
+    expect(missing.err).toContain('does not exist or is not a directory')
+    const notDir = await run(['--add-dir', file, 'probe'])
+    expect(notDir.code).toBe(2)
+    expect(notDir.err).toContain('does not exist or is not a directory')
+    const blank = await run(['--add-dir', '  ', 'probe'])
+    expect(blank.code).toBe(2)
+    expect(blank.err).toContain('--add-dir needs a directory path')
+  })
+
+  it('resolves --repo as a --cwd alias and refuses a conflicting or invalid pair', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-repo-'))
+    const work = join(root, 'work')
+    mkdirSync(work)
+    expect(resolveCwdFlag({ repo: work }, 'probe')).toBe(work)
+    expect(resolveCwdFlag({ cwd: work }, 'probe')).toBe(work)
+    expect(resolveCwdFlag({}, 'probe')).toBeUndefined()
+    // `dst update --repo <url>` keeps the flag as its update URL, never a directory.
+    expect(resolveCwdFlag({ repo: 'https://example.invalid/r.git' }, 'update')).toBeUndefined()
+    expect(() => resolveCwdFlag({ cwd: work, repo: work }, 'probe')).toThrow(/choose either --cwd or --repo/)
+    expect(() => resolveCwdFlag({ repo: root }, 'probe')).not.toThrow()
+    expect(() => resolveCwdFlag({ repo: join(root, 'missing') }, 'probe')).toThrow(/--repo .* does not exist or is not a directory/)
+    expect(() => resolveCwdFlag({ repo: work, cwd: work }, 'exec')).toThrow(/choose either --cwd or --repo/)
+  })
+
+  it('exits 2 on conflicting --cwd and --repo, and on a bad --repo directory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-repo-bad-'))
+    const work = join(root, 'work')
+    mkdirSync(work)
+    const conflict = await run(['--cwd', work, '--repo', work, 'probe'])
+    expect(conflict.code).toBe(2)
+    expect(conflict.err).toContain('choose either --cwd or --repo')
+    const missing = await run(['--repo', join(root, 'missing'), 'probe'])
+    expect(missing.code).toBe(2)
+    expect(missing.err).toContain('--repo')
+    expect(missing.err).toContain('does not exist or is not a directory')
+  })
+
+  it('advertises the new flags in --help', async () => {
+    const help = await run(['--help'])
+    expect(help.code).toBe(0)
+    expect(help.out).toContain('--repo <dir>')
+    expect(help.out).toContain('--add-dir <dir>')
+    expect(help.out).toContain('--max-tokens <n>')
+  })
+})
+
+describe('dst exec argument parsing', () => {
+  it('parses the exec option table: repeatable --image, --prompt-file, --timeout, --permission and the exec booleans', () => {
+    const parsed = parseCliArgs([
+      'exec', '--image', 'a.png', '--image', 'b.jpg', '--prompt-file', 'p.txt', '--timeout', '2m',
+      '--permission', 'read-only', '--yes', '--allow-denied', '--allow-truncated', '--verbose',
+      '--show-thinking', '--print-session-id', '-c',
+    ])
+    expect(parsed.positionals).toEqual(['exec'])
+    expect(parsed.values.image).toEqual(['a.png', 'b.jpg'])
+    expect(parsed.values['prompt-file']).toBe('p.txt')
+    expect(parsed.values.timeout).toBe('2m')
+    expect(parsed.values.permission).toBe('read-only')
+    expect(parsed.values.yes).toBe(true)
+    expect(parsed.values['allow-denied']).toBe(true)
+    expect(parsed.values['allow-truncated']).toBe(true)
+    expect(parsed.values.verbose).toBe(true)
+    expect(parsed.values['show-thinking']).toBe(true)
+    expect(parsed.values['print-session-id']).toBe(true)
+    expect(parsed.values.continue).toBe(true)
+  })
+
+  it('keeps exec prompt words whole: a flag-shaped word after the prompt is prompt text', () => {
+    // The prompt region starts at the first non-flag word; from there only KNOWN flags are
+    // still parsed (`--verbose`, `--yes`), while unknown words — and even `--resume`, which
+    // extractResume already stopped scanning for — stay prompt text.
+    const parsed = parseCliArgs(['exec', 'explain', 'the', '--resume', 'flag', '--verbose'])
+    expect(parsed.positionals).toEqual(['exec', 'explain', 'the', '--resume', 'flag'])
+    expect(parsed.values.verbose).toBe(true)
+    expect(parsed.resume.resumeId).toBeUndefined()
+  })
+
+  it('extracts --resume <id> before the exec prompt and stops scanning at the prompt', () => {
+    expect(extractResume(['exec', '--resume', 'abc123', 'hello']))
+      .toEqual({ args: ['exec', 'hello'], resumeId: 'abc123', resumePicker: false })
+    expect(extractResume(['exec', 'hello', '--resume', 'abc123']))
+      .toEqual({ args: ['exec', 'hello', '--resume', 'abc123'], resumePicker: false })
+    // The `-` stdin marker starts the prompt region too.
+    expect(extractResume(['exec', '-', '--resume', 'abc123']))
+      .toEqual({ args: ['exec', '-', '--resume', 'abc123'], resumePicker: false })
+    // A bare `--resume` is still the picker request (exec turns that into exit 2).
+    expect(extractResume(['exec', '--resume'])).toEqual({ args: ['exec'], resumePicker: true })
   })
 })

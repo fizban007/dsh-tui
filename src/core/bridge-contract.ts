@@ -47,6 +47,8 @@ export const BRIDGE_METHODS = {
   llmModel: 'llm/model',
   /** List the permission presets the profile offers. */
   permissionCatalog: 'permission/catalog',
+  /** Switch a session's permission preset (sandbox mode + approval policy). */
+  sessionSetPermission: 'session/set-permission',
   /** List the agent presets the profile offers. */
   presetList: 'preset/list',
   /** Select an agent preset for a session. */
@@ -68,6 +70,7 @@ export const CORE_BRIDGE_METHODS: readonly BridgeMethod[] = [
   BRIDGE_METHODS.llmCatalog,
   BRIDGE_METHODS.llmModel,
   BRIDGE_METHODS.permissionCatalog,
+  BRIDGE_METHODS.sessionSetPermission,
   BRIDGE_METHODS.presetList,
   BRIDGE_METHODS.presetSelect,
 ]

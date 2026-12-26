@@ -1,6 +1,7 @@
 /**
  * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
- * session/cancel, session/close, session/list, session/set-config, session/history, session/fork.
+ * session/cancel, session/close, session/list, session/set-config, session/history, session/fork,
+ * session/set-permission.
  * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
@@ -22,6 +23,7 @@ import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailab
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
 import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
+import { resolveSetPermissionRequest, setSessionPermission } from './permission.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
@@ -182,6 +184,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
       case BRIDGE_METHODS.permissionCatalog: return this.permissionCatalog()
+      case BRIDGE_METHODS.sessionSetPermission: return this.setPermission(params)
       case BRIDGE_METHODS.presetList: return this.presetList(params)
       case BRIDGE_METHODS.presetSelect: return this.presetSelect(params)
       default: return super.handleRequest(method, params)
@@ -377,6 +380,25 @@ class BridgeServer extends BaseServer {
       })),
       ...(catalog?.defaultPreset === undefined ? {} : { defaultPreset: String(catalog.defaultPreset) }),
     }
+  }
+
+  /**
+   * Switch one session's permission preset (`{ sessionId, preset }`).
+   *
+   * The decision and the switch live in ./permission.ts (pure, tested with a fake service):
+   * the request is validated, the service and the preset are checked before a session is
+   * provisioned, then the service's own `set(session, preset)` appends the durable
+   * `permission/preset` event and moves the sandbox-mode and approval-policy knobs — the
+   * same path the `/permission` slash command takes, reachable before the first prompt (a
+   * headless `dst exec --permission <preset>`).
+   */
+  private async setPermission(params: any): Promise<any> {
+    const request = resolveSetPermissionRequest(params)
+    return await setSessionPermission(
+      this.service('permissionPresets'),
+      request,
+      async () => (await this.ensureRecord(request.sessionId)).handle.agent.session,
+    )
   }
 
   private async presetList(params: any): Promise<any> {

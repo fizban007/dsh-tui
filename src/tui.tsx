@@ -19,6 +19,10 @@ export interface TuiOptions {
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
+  /** Extra writable roots (`--add-dir`) merged into the overlay's sandbox policy. */
+  additionalWritableRoots?: readonly string[]
+  /** Generation budget forwarded to `initialize` (`--max-tokens`). */
+  maxTokens?: number
   fullscreen?: boolean
   continueSession?: boolean
   resumeSessionId?: string
@@ -138,6 +142,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
     })
   } catch (error) {
     console.error(`could not connect to ${options.target.name}: ${error instanceof Error ? error.message : String(error)}`)

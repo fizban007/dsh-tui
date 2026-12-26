@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -77,6 +77,40 @@ export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string
     }
   }
   return targets
+}
+
+/**
+ * Validate the repeatable `--add-dir <path>` values into canonical physical directories.
+ *
+ * Each value is expanded (`~`), resolved and checked to be an existing directory, then
+ * canonicalised with `realpathSync`: the sandbox policy compares roots as physical paths, so
+ * a symlinked checkout must be granted by its real path (and the user sees the same path the
+ * policy stores). Duplicates collapse onto the first occurrence, preserving order. Any bad
+ * value throws — `dst` turns that into a usage error (exit 2) before `dsh` is spawned, so a
+ * mistyped grant never silently narrows or widens the sandbox.
+ *
+ * @param values raw `--add-dir` values, in the order given
+ * @param env environment for `~` expansion
+ * @returns the canonical directory paths, deduplicated, in the order given
+ */
+export function resolveAddDirs(values: readonly string[], env: NodeJS.ProcessEnv = process.env): string[] {
+  const out: string[] = []
+  for (const value of values) {
+    const raw = String(value ?? '').trim()
+    if (raw.length === 0) throw new Error('--add-dir needs a directory path')
+    const expanded = resolve(expandHome(raw, env))
+    if (!existsSync(expanded) || !statSync(expanded).isDirectory()) {
+      throw new Error(`--add-dir ${JSON.stringify(raw)} does not exist or is not a directory`)
+    }
+    let real: string
+    try {
+      real = realpathSync(expanded)
+    } catch {
+      throw new Error(`--add-dir ${JSON.stringify(raw)} could not be resolved to a real path`)
+    }
+    if (!out.includes(real)) out.push(real)
+  }
+  return out
 }
 
 export interface TargetArgs {

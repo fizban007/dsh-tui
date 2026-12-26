@@ -249,3 +249,136 @@ describe('config overrides', () => {
     expect(overridden).toEqual(['flare-agent (apiKey=[redacted])'])
   })
 })
+
+// A `dsh-tui`-shaped sandbox-policy row (the base profile's shape, with `!!js` mode/root).
+const SANDBOX_ROW = `- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+`
+// The headless profile's shape: it passes the headlessStartup grant list through `!!js`.
+const FLARE_SANDBOX_ROW = `- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: !!js ctx.headlessStartup.additionalWritableRoots
+  inject:
+    - headlessStartup
+`
+
+describe('--add-dir writable roots', () => {
+  it('injects additionalWritableRoots as a block sequence on the sandbox-policy row, keeping its other config', () => {
+    const text = buildOverlayText(target, parseDump(SANDBOX_ROW), {
+      mode: 'bridge',
+      bridgePath: '/x',
+      additionalWritableRoots: ['/grant/a', '/grant/b'],
+    })
+    expect(text).toContain([
+      "- id: 'sandbox-policy'",
+      '  config:',
+      "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'",
+      '    workspaceRoot: !!js process.cwd()',
+      '    additionalWritableRoots:',
+      "      - '/grant/a'",
+      "      - '/grant/b'",
+    ].join('\n'))
+    // The row's own row fields survive: one entry, no duplicate id.
+    expect(text.match(/sandbox-policy/g)?.length).toBe(1)
+  })
+
+  it('merges with literal roots the profile row already lists, deduplicated in order', () => {
+    const rows = parseDump(`- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: workspace-write
+    additionalWritableRoots:
+      - /existing/one
+      - /existing/two
+`)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      additionalWritableRoots: ['/existing/two', '/grant/a'],
+    })
+    expect(text).toContain([
+      "- id: 'sandbox-policy'",
+      '  config:',
+      '    mode: workspace-write',
+      '    additionalWritableRoots:',
+      "      - '/existing/one'",
+      "      - '/existing/two'",
+      "      - '/grant/a'",
+    ].join('\n'))
+  })
+
+  it('replaces the headless !!js grant expression with the explicit merged list on the Flare row', () => {
+    const text = buildOverlayText(target, parseDump(FLARE_SANDBOX_ROW), {
+      mode: 'bridge',
+      bridgePath: '/x',
+      additionalWritableRoots: ['/grant/a'],
+    })
+    expect(text).not.toContain('ctx.headlessStartup.additionalWritableRoots')
+    expect(text).toContain([
+      "- id: 'sandbox-policy'",
+      '  config:',
+      "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'",
+      '    workspaceRoot: !!js process.cwd()',
+      '    additionalWritableRoots:',
+      "      - '/grant/a'",
+    ].join('\n'))
+  })
+
+  it('reads a flow-style literal root list from the profile row too', () => {
+    const rows = parseDump(`- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    additionalWritableRoots: ['/flow/a', "/flow/b"]
+`)
+    const text = buildOverlayText(target, rows, { mode: 'stock', additionalWritableRoots: ['/grant/a'] })
+    expect(text).toContain("      - '/flow/a'\n      - '/flow/b'\n      - '/grant/a'")
+  })
+
+  it('refuses the grant when the profile does not mount the sandbox-policy row, instead of ignoring it', () => {
+    const rows = parseDump(ROWS)
+    const options = { mode: 'stock' as const, additionalWritableRoots: ['/grant/a'] }
+    expect(() => resolveConfigOverrides(rows, options)).toThrow(/--add-dir needs the sandbox-policy row in this profile/)
+    expect(() => buildOverlayText(target, rows, options)).toThrow(/--add-dir needs the sandbox-policy row in this profile/)
+    expect(() => summarizeOverlay(rows, options)).toThrow(/--add-dir needs the sandbox-policy row in this profile/)
+  })
+
+  it('merges an inline sandbox-policy additionalWritableRoots override the same way and refuses a non-array', () => {
+    const rows = parseDump(SANDBOX_ROW)
+    const options = {
+      mode: 'stock' as const,
+      configOverrides: { 'sandbox-policy': { additionalWritableRoots: ['/inline/a'] } },
+    }
+    expect(buildOverlayText(target, rows, options)).toContain('    additionalWritableRoots:\n      - \'/inline/a\'')
+    // Both sources combine; the explicit option is merged with the inline override.
+    const both = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'sandbox-policy': { additionalWritableRoots: ['/inline/a'] } },
+      additionalWritableRoots: ['/grant/b'],
+    })
+    expect(both).toContain("      - '/inline/a'\n      - '/grant/b'")
+    expect(() => resolveConfigOverrides(rows, {
+      mode: 'stock',
+      configOverrides: { 'sandbox-policy': { additionalWritableRoots: '/not-a-list' } },
+    })).toThrow(/must be an array of directory paths/)
+  })
+
+  it('writes an empty inline roots list as []', () => {
+    const rows = parseDump(SANDBOX_ROW)
+    const text = buildOverlayText(target, rows, {
+      mode: 'stock',
+      configOverrides: { 'sandbox-policy': { additionalWritableRoots: [] } },
+    })
+    expect(text).toContain('    additionalWritableRoots: []')
+  })
+
+  it('reports the granted roots in the override summary', () => {
+    const rows = parseDump(SANDBOX_ROW)
+    const overridden = summarizeOverlay(rows, { mode: 'stock', additionalWritableRoots: ['/grant/a', '/grant/b'] }).overridden
+    expect(overridden).toEqual(['sandbox-policy (additionalWritableRoots=/grant/a,/grant/b)'])
+  })
+})

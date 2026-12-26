@@ -7,6 +7,10 @@ export interface ProbeOptions {
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
+  /** Extra writable roots (`--add-dir`) merged into the overlay's sandbox policy. */
+  additionalWritableRoots?: readonly string[]
+  /** Generation budget forwarded to `initialize` (`--max-tokens`). */
+  maxTokens?: number
   json: boolean
   showOverlay: boolean
 }
@@ -19,6 +23,8 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
     })
   } catch (error) {
     console.error(`probe failed: ${error instanceof Error ? error.message : String(error)}`)

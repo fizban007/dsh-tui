@@ -18,6 +18,33 @@ export interface ConnectOptions {
   bridgePath?: string
   /** Per-row config overrides the overlay applies (row id → config values). */
   configOverrides?: ConfigOverrides
+  /** Extra writable roots (`--add-dir`) merged into the overlay's sandbox policy. */
+  additionalWritableRoots?: readonly string[]
+  /** Generation budget forwarded to `initialize` (`--max-tokens`). */
+  maxTokens?: number
+}
+
+/**
+ * The `initialize` request parameters for one connection.
+ *
+ * `maxTokens` (`--max-tokens`) rides here: the SDK server accepts it as a positive safe
+ * integer and applies it to every turn's generation budget. Absent when the flag was not
+ * given, so the server's own default stands.
+ */
+export function initializeParams(
+  target: ResolvedTarget,
+  route: ModelRoute,
+  options: { maxTokens?: number } = {},
+): Record<string, unknown> {
+  return {
+    cwd: target.cwd,
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+    ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+    approvalRequests: true,
+    capabilities: { userQuestions: true },
+  }
 }
 
 export interface ConnectionExit {
@@ -90,6 +117,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     mode,
     ...(mode === 'bridge' && options.bridgePath !== undefined ? { bridgePath: options.bridgePath } : {}),
     ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+    ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
   }
   const overlay = writeOverlay(target, rows, overlayOptions)
   const overlaySummary = summarizeOverlay(rows, overlayOptions)
@@ -212,14 +240,9 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   let init: { serverInfo?: ServerInfo; capabilities?: unknown }
   try {
     const signal = AbortSignal.timeout(60_000)
-    init = await client.request('initialize', {
-      cwd: target.cwd,
-      provider: route.provider,
-      model: route.model,
-      ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-      approvalRequests: true,
-      capabilities: { userQuestions: true },
-    }, { signal }) as typeof init
+    init = await client.request('initialize', initializeParams(target, route, {
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+    }), { signal }) as typeof init
   } catch (error) {
     // distinguish spawn failure and aborts
     const reason = spawnError !== undefined ? spawnError : error

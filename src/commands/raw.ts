@@ -9,6 +9,10 @@ export interface RawOptions {
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
+  /** Extra writable roots (`--add-dir`) merged into the overlay's sandbox policy. */
+  additionalWritableRoots?: readonly string[]
+  /** Generation budget forwarded to `initialize` (`--max-tokens`). */
+  maxTokens?: number
   prompt: string
   json: boolean
   yes: boolean
@@ -138,6 +142,8 @@ export async function runRaw(options: RawOptions): Promise<number> {
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
     })
   } catch (error) {
     console.error(`raw failed: ${error instanceof Error ? error.message : String(error)}`)

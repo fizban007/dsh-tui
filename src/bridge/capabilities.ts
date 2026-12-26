@@ -120,6 +120,11 @@ const METHODS: readonly MethodEntry[] = [
   { method: BRIDGE_METHODS.llmCatalog },
   { method: BRIDGE_METHODS.llmModel },
   { method: BRIDGE_METHODS.permissionCatalog, needs: 'permissionPresets' },
+  // Needs the same `permissionPresets` service as the catalog: a headless run
+  // (`dst exec --permission <preset>`) applies its preset before the first prompt, when the
+  // session has no slash command to call. Unadvertised without the service, so the caller
+  // never applies a preset the profile cannot honour.
+  { method: BRIDGE_METHODS.sessionSetPermission, needs: 'permissionPresets' },
   { method: BRIDGE_METHODS.presetList, needs: 'agentPresets' },
   { method: BRIDGE_METHODS.presetSelect, needs: 'agentPresets' },
   // `dst/btw` forks the parent transcript into an in-memory ephemeral child agent: it needs

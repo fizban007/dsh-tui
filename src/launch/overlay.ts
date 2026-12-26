@@ -87,6 +87,19 @@ function rawConfigEntries(block: readonly string[] | undefined): RawConfigEntry[
  * (`--url` would drop `catalog: flare`, `--no-agents-md` would drop
  * `progressUpdates: false`). An override value of `undefined` removes the key.
  */
+/** One overridden config key as YAML lines: scalars inline, a list of scalars as a block sequence. */
+function overrideEntryLines(key: string, value: unknown, indent: string): string[] {
+  const name = PLAIN_KEY.test(key) ? key : quote(key)
+  if (Array.isArray(value)) {
+    const items = value.filter(item => item !== undefined)
+    if (items.length === 0) return [`${indent}${name}: []`]
+    if (items.every(item => typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item)))) {
+      return [`${indent}${name}:`, ...items.map(item => `${indent}  - ${scalar(item)}`)]
+    }
+  }
+  return [`${indent}${name}: ${scalar(value)}`]
+}
+
 function mergedConfigLines(row: DshRow | undefined, override: Record<string, unknown>, indent: string): string[] {
   const pending = new Map(Object.entries(override))
   const out: string[] = []
@@ -99,11 +112,11 @@ function mergedConfigLines(row: DshRow | undefined, override: Record<string, unk
     const value = pending.get(entry.key)
     pending.delete(entry.key)
     if (value === undefined) continue
-    out.push(`${indent}${PLAIN_KEY.test(entry.key) ? entry.key : quote(entry.key)}: ${scalar(value)}`)
+    out.push(...overrideEntryLines(entry.key, value, indent))
   }
   for (const [key, value] of pending) {
     if (value === undefined) continue
-    out.push(`${indent}${PLAIN_KEY.test(key) ? key : quote(key)}: ${scalar(value)}`)
+    out.push(...overrideEntryLines(key, value, indent))
   }
   return out
 }
@@ -114,6 +127,81 @@ export interface OverlayOptions {
   bridgePath?: string
   /** Per-row config overrides keyed by row id; only rows the profile has are applied. */
   configOverrides?: ConfigOverrides
+  /**
+   * Extra writable roots from repeatable `--add-dir <dir>` flags, merged into the
+   * `sandbox-policy` row's `additionalWritableRoots` (see {@link resolveConfigOverrides}).
+   */
+  additionalWritableRoots?: readonly string[]
+}
+
+/** The row that owns the sandbox's writable roots (`@deepseek-ai/dsh-sandbox-policy`). */
+export const SANDBOX_POLICY_ROW_ID = 'sandbox-policy'
+/** The policy config key holding the granted directories. */
+const WRITABLE_ROOTS_KEY = 'additionalWritableRoots'
+
+/**
+ * The writable roots a row's own dumped config already names, as plain strings.
+ *
+ * A profile (or an earlier `--patch`) may list `additionalWritableRoots` as a block sequence
+ * or a flow sequence; those literals are merged with `--add-dir` so neither set is lost. A
+ * `!!js` expression (the headless profile passes `ctx.headlessStartup.additionalWritableRoots`,
+ * which only reflects `dsh --add-dir` flags that `dst` never passes) is not statically
+ * mergeable and contributes no literals — the override replaces it with the explicit list.
+ */
+function existingWritableRoots(row: DshRow | undefined): string[] {
+  const entry = rawConfigEntries(row?.configBlock).find(candidate => candidate.key === WRITABLE_ROOTS_KEY)
+  if (entry === undefined) return []
+  const first = entry.lines[0] ?? ''
+  const rest = first.slice(first.indexOf(':') + 1).trim()
+  if (rest.length > 0) {
+    if (!(rest.startsWith('[') && rest.endsWith(']'))) return []
+    const inner = rest.slice(1, -1).trim()
+    if (inner.length === 0) return []
+    return inner.split(',').map(item => unquote(item.trim())).filter(item => item.length > 0)
+  }
+  const roots: string[] = []
+  for (const line of entry.lines.slice(1)) {
+    const match = /^\s*-\s+(.*)$/.exec(line)
+    if (match === null) continue
+    const raw = (match[1] ?? '').trim()
+    if (raw.length === 0 || raw.startsWith('!!js')) continue
+    const value = unquote(raw)
+    if (value.length > 0) roots.push(value)
+  }
+  return roots
+}
+
+/**
+ * Fold `additionalWritableRoots` overrides (and `--add-dir` grants) into the sandbox-policy
+ * row's config, merged with the row's own literal roots.
+ *
+ * A profile that does not mount the `sandbox-policy` row cannot honour the grant, so the
+ * override is refused rather than silently dropped (the generic row-missing path would only
+ * report it as ignored). An inline `additionalWritableRoots` override that is not an array of
+ * strings is refused for the same reason: it must not corrupt the row's config.
+ */
+function withWritableRoots(rows: DshRow[], options: OverlayOptions): ConfigOverrides | undefined {
+  const requested: ConfigOverrides = { ...(options.configOverrides ?? {}) }
+  const extra = options.additionalWritableRoots ?? []
+  const sandboxRequested = requested[SANDBOX_POLICY_ROW_ID]
+  const inlineRoots = sandboxRequested?.[WRITABLE_ROOTS_KEY]
+  const hasInline = inlineRoots !== undefined
+  if (extra.length === 0 && !hasInline) return options.configOverrides
+  if (hasInline && (!Array.isArray(inlineRoots) || !inlineRoots.every(item => typeof item === 'string' && item.length > 0))) {
+    throw new Error(`config override ${SANDBOX_POLICY_ROW_ID}.${WRITABLE_ROOTS_KEY} must be an array of directory paths`)
+  }
+  const row = rows.find(candidate => candidate.id === SANDBOX_POLICY_ROW_ID)
+  if (row === undefined) {
+    const subject = extra.length > 0 ? '--add-dir' : `${SANDBOX_POLICY_ROW_ID}.${WRITABLE_ROOTS_KEY}`
+    throw new Error(`${subject} needs the ${SANDBOX_POLICY_ROW_ID} row in this profile, and the profile does not mount it`)
+  }
+  const roots: string[] = []
+  for (const value of [...existingWritableRoots(row), ...(hasInline ? inlineRoots as string[] : []), ...extra]) {
+    if (typeof value !== 'string' || value.length === 0) continue
+    if (!roots.includes(value)) roots.push(value)
+  }
+  requested[SANDBOX_POLICY_ROW_ID] = { ...(sandboxRequested ?? {}), [WRITABLE_ROOTS_KEY]: roots }
+  return requested
 }
 
 export interface OverlaySummary {
@@ -137,7 +225,7 @@ export interface ResolvedConfigOverride {
  * dropped and reported instead.
  */
 export function resolveConfigOverrides(rows: DshRow[], options: OverlayOptions): { applied: ResolvedConfigOverride[]; ignored: string[] } {
-  const requested = options.configOverrides ?? {}
+  const requested = withWritableRoots(rows, options) ?? {}
   const ids = new Set(rows.map(row => row.id))
   const applied: ResolvedConfigOverride[] = []
   const ignored: string[] = []

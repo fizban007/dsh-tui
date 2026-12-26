@@ -33,7 +33,7 @@ const ALWAYS_AVAILABLE = [
  */
 const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   sessionData: ['session/fork'],
-  permissionPresets: ['permission/catalog'],
+  permissionPresets: ['permission/catalog', 'session/set-permission'],
   agentPresets: ['preset/list', 'preset/select'],
   flare: ['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint'],
   flareBtw: [],
@@ -66,6 +66,7 @@ const ALL_METHODS = [
   'llm/catalog',
   'llm/model',
   'permission/catalog',
+  'session/set-permission',
   'preset/list',
   'preset/select',
   'dst/btw',
@@ -127,7 +128,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(19)
+    expect(advertisedMethods(all)).toHaveLength(20)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
