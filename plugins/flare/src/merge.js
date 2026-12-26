@@ -402,19 +402,48 @@ async function gitMergeFile(base, ours, theirs) {
  * file `f2` into a directory, and a plain `mkdir -p` fails on the file with EEXIST / ENOTDIR.
  * Every component is inside `canonicalRoot`, which the caller has already proved.
  */
-async function ensureRepoDir(canonicalRoot, dir) {
+async function ensureRepoDir(canonicalRoot, dir, dirOptions = {}) {
+  const { dirModeResolver, pendingDirModes } = dirOptions;
+  /**
+   * Create one missing component `0700` and give it its intended final mode.
+   *
+   * A directory is born private (`0700`), never the umask-derived `0755`, so a worker that
+   * created it `0700` (`mkdir -m 0700 d`) has no window in which its children are visible
+   * under a looser mode (v0.6.6 A06). The intended mode comes from the originating
+   * workspace's staged upper directory (falling back to `0755`). A staged mode that is not
+   * owner-writable (`0500`) is applied after the children land, so populating it never
+   * fails with `EACCES`.
+   */
+  const createComponent = async (target, relDir) => {
+    try {
+      await fs.mkdir(target, { mode: 0o700 });
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      return;
+    }
+    const intended = await dirModeResolver?.(relDir);
+    const finalMode = intended === undefined ? 0o755 : intended;
+    if ((finalMode & 0o200) !== 0) {
+      await fs.chmod(target, finalMode);
+      return;
+    }
+    pendingDirModes?.push({ path: target, rel: relDir, mode: finalMode });
+  };
   const rel = path.relative(canonicalRoot, dir);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
-    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     return;
   }
   let current = canonicalRoot;
-  for (const part of rel.split(path.sep)) {
+  const parts = rel.split(path.sep);
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
     if (part.length === 0 || part === '.') continue;
     current = path.join(current, part);
+    const relDir = parts.slice(0, index + 1).join('/');
     const stat = await lstatOrUndefined(current);
     if (stat === undefined) {
-      await fs.mkdir(current).catch(() => {});
+      await createComponent(current, relDir);
       continue;
     }
     if (stat.isDirectory()) continue;
@@ -424,7 +453,7 @@ async function ensureRepoDir(canonicalRoot, dir) {
       if (target?.isDirectory() === true) continue;
     }
     await fs.rm(current, { recursive: true, force: true }).catch(() => {});
-    await fs.mkdir(current).catch(() => {});
+    await createComponent(current, relDir);
   }
 }
 
@@ -611,13 +640,33 @@ export async function createCandidateDirs(canonicalRoot, dir) {
  * @returns {Promise<void>}
  */
 export async function atomicReplaceFile(dest, content, mode) {
-  const dir = path.dirname(dest);
+  const tmp = await createApplyTempFile(path.dirname(dest), content, mode);
+  try {
+    await fs.rename(tmp, dest);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/**
+ * Create the short randomized replacement temp file beside a destination (v0.6.6 G11).
+ *
+ * The temp name is `.dsh-apply-<16 hex>` — 27 bytes, independent of the destination — born
+ * private `0600` (v0.6.5 N22) and `chmod`ed to `mode` when one is given, with the `chmod`
+ * failure cleaning the temp up and rejecting rather than publishing a wrong-mode entry.
+ * A failure to create or prepare the temp throws before `dest` is touched at all, so a
+ * late `ENOSPC` can never delete what the replacement was meant to supersede.
+ *
+ * @param {string} dir absolute directory the temp is created in
+ * @param {Buffer | string} content bytes to write
+ * @param {number | undefined} mode permission bits on the temp (null/undefined leaves 0600)
+ * @returns {Promise<string>} the temp path
+ */
+async function createApplyTempFile(dir, content, mode) {
   let lastError;
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const tmp = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
-    // Born private (`0600`), never the umask-derived `0666 & ~umask`: the temp exists before
-    // the final mode lands, and a tight destination (0600) must not have a world-readable
-    // window (v0.6.5 N22).
     try {
       await fs.writeFile(tmp, content, { flag: 'wx', mode: 0o600 });
     } catch (error) {
@@ -629,17 +678,138 @@ export async function atomicReplaceFile(dest, content, mode) {
       throw error;
     }
     try {
-      // The final mode is mandatory: a failed `chmod` (EACCES/EPERM) must clean the temp up
-      // and reject instead of publishing a wrong-mode file over `dest` (v0.6.5 N22).
       if (mode !== undefined) await fs.chmod(tmp, mode);
-      await fs.rename(tmp, dest);
-      return;
+      return tmp;
     } catch (error) {
       await fs.rm(tmp, { force: true }).catch(() => {});
       throw error;
     }
   }
-  throw lastError ?? new Error(`could not allocate a temporary file beside ${dest}`);
+  throw lastError ?? new Error(`could not allocate a temporary file in ${dir}`);
+}
+
+/**
+ * Park the directory at `dest` beside it, install the already-prepared replacement, and
+ * remove the parked copy on success — restoring the original directory intact when the
+ * install fails (v0.6.6 G11).
+ *
+ * POSIX `rename` cannot replace a directory with a symlink or a regular file, and removing
+ * the directory first would lose the editor's files if the following install failed (a late
+ * `ENOSPC`). The backup name is `.dsh-backup-<16 hex>` beside `dest`; the restore rename is
+ * same-filesystem so it succeeds even when the disk is full (directory entries only).
+ *
+ * @param {string} dest absolute destination path currently holding a directory
+ * @param {() => Promise<void>} install moves the prepared replacement into `dest`
+ * @returns {Promise<void>}
+ */
+async function replaceDirectoryReversibly(dest, install) {
+  const dir = path.dirname(dest);
+  let backup;
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidate = path.join(dir, `.dsh-backup-${randomBytes(8).toString('hex')}`);
+    if ((await lstatOrUndefined(candidate)) === undefined) {
+      backup = candidate;
+      break;
+    }
+  }
+  if (backup === undefined) throw new Error(`could not allocate a backup name beside ${dest}`);
+  await fs.rename(dest, backup);
+  try {
+    await install();
+  } catch (error) {
+    try {
+      await fs.rename(backup, dest);
+    } catch (restoreError) {
+      const reason = restoreError instanceof Error ? restoreError.message : String(restoreError);
+      throw new Error(`replacing the directory at ${dest} failed (${describeFsError(error)}) and restoring it failed (${reason}); the original is kept at ${backup}`);
+    }
+    throw error;
+  }
+  await fs.rm(backup, { recursive: true, force: true }).catch(() => {});
+}
+
+/**
+ * Atomically replace `dest` with a symlink to `target` (v0.6.6 G11).
+ *
+ * The replacement link is created first as a short randomized sibling temp
+ * (`.dsh-apply-<16 hex>`), so a refused or out-of-space `symlink` (ENOSPC/EACCES) throws
+ * before `dest` is touched: the live file or directory survives intact. A non-directory
+ * `dest` is then replaced with one atomic `rename`; a live directory is parked beside it
+ * and restored if the rename fails, since POSIX `rename` cannot replace a directory with a
+ * link. The result is verified (`lstat` + `readlink`) before returning.
+ *
+ * Shared by the merge engine and the overlay walk so neither ever does `rm(dest)` followed
+ * by `symlink(target, dest)`.
+ *
+ * @param {string} dest absolute destination path inside the repository
+ * @param {string} target the symlink's target text
+ * @returns {Promise<void>}
+ */
+export async function atomicReplaceSymlink(dest, target) {
+  const dir = path.dirname(dest);
+  // Non-destructive parent creation: a non-directory ancestor throws and the caller reports
+  // the refusal instead of destroying it.
+  await fs.mkdir(dir, { recursive: true });
+  let tmp;
+  let lastError;
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidate = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
+    try {
+      await fs.symlink(target, candidate);
+      tmp = candidate;
+      break;
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        lastError = error;
+        continue;
+      }
+      // Nothing was created: `dest` is untouched (v0.6.6 G11).
+      throw error;
+    }
+  }
+  if (tmp === undefined) throw lastError ?? new Error(`could not allocate a temporary symlink beside ${dest}`);
+  try {
+    const existing = await lstatOrUndefined(dest);
+    if (existing?.isDirectory() === true) {
+      await replaceDirectoryReversibly(dest, async () => { await fs.rename(tmp, dest); });
+    } else {
+      await fs.rename(tmp, dest);
+    }
+    tmp = undefined;
+  } catch (error) {
+    if (tmp !== undefined) await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+  const after = await lstatOrUndefined(dest);
+  const liveTarget = after?.isSymbolicLink() === true ? await fs.readlink(dest).catch(() => undefined) : undefined;
+  if (after?.isSymbolicLink() !== true || liveTarget !== target) {
+    throw new Error(`the symlink at ${dest} did not read back with the expected target`);
+  }
+}
+
+/**
+ * Atomically replace the live directory at `dest` with a regular file (v0.6.6 G11).
+ *
+ * The replacement file is created and `chmod`ed as a sibling temp BEFORE the directory is
+ * parked, so a failure while preparing it (ENOSPC/EACCES) leaves the directory and every
+ * file under it untouched; the parked directory is restored when the install rename fails.
+ *
+ * @param {string} dest absolute destination path currently holding a directory
+ * @param {Buffer | string} content bytes to write
+ * @param {number | undefined} mode permission bits for the new file
+ * @returns {Promise<void>}
+ */
+export async function atomicReplaceDirectoryWithFile(dest, content, mode) {
+  const dir = path.dirname(dest);
+  await fs.mkdir(dir, { recursive: true });
+  let tmp = await createApplyTempFile(dir, content, mode);
+  try {
+    await replaceDirectoryReversibly(dest, async () => { await fs.rename(tmp, dest); });
+    tmp = undefined;
+  } catch (error) {
+    if (tmp !== undefined) await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -667,13 +837,20 @@ export async function applyRepoFileMode(canonicalRoot, dest, mode) {
   await fs.chmod(dest, mode);
 }
 
-async function writeRepoFile(canonicalRoot, dest, content, mode) {
-  await ensureRepoDir(canonicalRoot, path.dirname(dest));
+async function writeRepoFile(canonicalRoot, dest, content, mode, dirOptions = {}) {
+  await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptions);
   const existing = await lstatOrUndefined(dest);
+  if (existing?.isDirectory() === true) {
+    // Prepare and chmod the replacement file BEFORE parking the directory, and restore the
+    // directory if the install fails (v0.6.6 G11): a late `ENOSPC` must never delete it.
+    await atomicReplaceDirectoryWithFile(dest, content, mode);
+    return;
+  }
   if (existing?.isSymbolicLink() === true) {
-    await fs.rm(dest, { force: true });
-  } else if (existing?.isDirectory() === true) {
-    await fs.rm(dest, { recursive: true, force: true });
+    // `rename` replaces the link itself (never writing through it into its target), and the
+    // original link survives a failed replacement write (v0.6.6 G11).
+    await atomicReplaceFile(dest, content, mode);
+    return;
   }
   if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
     // `rename` keeps the mode of the temp file and replaces only `dest`'s directory entry:
@@ -690,10 +867,9 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
     await atomicReplaceFile(dest, content, mode);
     return;
   }
-  // A brand-new file (nothing in place after any rm above) with an explicit mode is born
-  // private `0600`, so a tight mode never has a world-readable window before `chmod`
-  // (v0.6.5 N22).
-  const fresh = existing === undefined || existing.isSymbolicLink() === true || existing.isDirectory() === true;
+  // A brand-new file with an explicit mode is born private `0600`, so a tight mode never has
+  // a world-readable window before `chmod` (v0.6.5 N22).
+  const fresh = existing === undefined;
   if (fresh && mode !== undefined) await fs.writeFile(dest, content, { mode: 0o600 });
   else await fs.writeFile(dest, content);
   // The final mode is mandatory on every path: a silently swallowed `chmod` failure would
@@ -904,6 +1080,28 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const base = new Map();
   const baseModes = new Map();
+  /**
+   * Directory modes deferred until every child has landed (v0.6.6 A06): a staged directory
+   * the worker made read-only (`0500`) is created `0700`, populated, and tightened after the
+   * merge finishes so writing inside it never fails with `EACCES`.
+   * @type {Array<{ path: string, rel: string, mode: number }>}
+   */
+  const pendingDirModes = [];
+  /**
+   * How `ensureRepoDir` resolves a newly created directory's final mode (v0.6.6 A06): the
+   * originating workspace's staged upper directory when it holds one (so `mkdir -m 0700 d`
+   * lands `0700`, never `0755`), else `undefined` (the helper's `0755` fallback).
+   * @param {any} workspace
+   */
+  const dirOptionsFor = (workspace) => ({
+    pendingDirModes,
+    dirModeResolver: async (relDir) => {
+      const upper = workspace?.upper;
+      if (typeof upper !== 'string' || upper.length === 0) return undefined;
+      const staged = await lstatOrUndefined(path.join(upper, relDir));
+      return staged?.isDirectory() === true ? staged.mode & 0o777 : undefined;
+    },
+  });
   // A pre-batch base handed in by the batch coordinator wins over the live repository: by
   // the time a straggler merges, an earlier sibling's edit is already on disk, so reading
   // the live file would make `base === ours` and let the straggler overwrite it silently.
@@ -1450,7 +1648,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             });
             // The landed entry is gone: write this sibling's file at the freed path, with no
             // base merge against an entry it never was.
-            await writeRepoFile(canonicalRoot, path.join(canonicalRoot, change.rel), await fs.readFile(change.after), permissionBits(stat.mode));
+            await writeRepoFile(canonicalRoot, path.join(canonicalRoot, change.rel), await fs.readFile(change.after), permissionBits(stat.mode), dirOptionsFor(workspaces[index]));
             addModified(change.rel, owner);
             continue;
           }
@@ -1858,9 +2056,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             // The editor has not touched the link the worker started from: the worker's
             // target replaces it, removing the link itself (never its target).
             const landed = await mutateOrConflict(async () => {
-              await fs.rm(dest, { force: true });
-              await ensureRepoDir(canonicalRoot, path.dirname(dest));
-              await fs.symlink(theirsLink, dest);
+              await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+              await atomicReplaceSymlink(dest, theirsLink);
             }, 'replace the symlink');
             if (landed) addModified(change.rel, owner);
             continue;
@@ -1880,9 +2077,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const state = await liveDirectoryScope();
           if (mayReplaceLiveDirectory(state)) {
             const landed = await mutateOrConflict(async () => {
-              await fs.rm(dest, { recursive: true, force: true });
-              await ensureRepoDir(canonicalRoot, path.dirname(dest));
-              await fs.symlink(theirsLink, dest);
+              await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+              await atomicReplaceSymlink(dest, theirsLink);
             }, 'replace the directory with the symlink');
             if (landed) addModified(change.rel, owner);
             continue;
@@ -1899,9 +2095,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           if (liveUnchanged && recordedKind === 'file') {
             // The worker replaced an unchanged file with a link: unlink, never write through.
             const landed = await mutateOrConflict(async () => {
-              await fs.rm(dest, { force: true });
-              await ensureRepoDir(canonicalRoot, path.dirname(dest));
-              await fs.symlink(theirsLink, dest);
+              await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+              await atomicReplaceSymlink(dest, theirsLink);
             }, 'replace the file with the symlink');
             if (landed) addModified(change.rel, owner);
             continue;
@@ -1923,8 +2118,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           continue;
         }
         const landed = await mutateOrConflict(async () => {
-          await ensureRepoDir(canonicalRoot, path.dirname(dest));
-          await fs.symlink(theirsLink, dest);
+          await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+          await atomicReplaceSymlink(dest, theirsLink);
         }, 'create the symlink');
         if (landed) addModified(change.rel, owner);
         continue;
@@ -1995,8 +2190,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const state = await liveDirectoryScope();
           if (mayReplaceLiveDirectory(state)) {
             const landed = await mutateOrConflict(async () => {
-              await fs.rm(dest, { recursive: true, force: true });
-              await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode));
+              await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+              await atomicReplaceDirectoryWithFile(dest, theirs, mergedMode(theirsStat, undefined, baseMode));
             }, 'replace the directory with a file');
             if (landed) addModified(change.rel, owner);
             continue;
@@ -2009,7 +2204,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             // The worker replaced an unchanged link with a regular file: `writeRepoFile`
             // unlinks the link first, so the file never lands in the link's target.
             const landed = await mutateOrConflict(
-              () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode)),
+              () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode), dirOptionsFor(workspace)),
               'replace the symlink with a file',
             );
             if (landed) addModified(change.rel, owner);
@@ -2069,8 +2264,14 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // own changes of the set and land on their own.
         const landed = await mutateOrConflict(async () => {
           await fs.rm(dest, { recursive: true, force: true });
-          await ensureRepoDir(canonicalRoot, path.dirname(dest));
-          await fs.mkdir(dest, { recursive: true });
+          await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
+          // Born private (`0700`) and given the staged directory's own mode (v0.6.6 A06): a
+          // worker that created `d` `0700` must not land it `0755` under `umask 022`. A
+          // read-only staged mode is applied after the children have landed.
+          const stagedDirMode = theirsStat.mode & 0o777;
+          await fs.mkdir(dest, { mode: 0o700 });
+          if ((stagedDirMode & 0o200) !== 0) await fs.chmod(dest, stagedDirMode);
+          else pendingDirModes.push({ path: dest, rel: change.rel, mode: stagedDirMode });
         }, 'replace the entry with a directory');
         if (landed) addModified(change.rel, owner);
         continue;
@@ -2085,7 +2286,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // Non-file entry with no supported merge semantics: copy it directly.
         const landed = await mutateOrConflict(async () => {
           await fs.rm(dest, { recursive: true, force: true });
-          await ensureRepoDir(canonicalRoot, path.dirname(dest));
+          await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
           if (theirsStat?.isDirectory()) await fs.cp(change.after, dest, { recursive: true });
         }, 'replace with');
         if (landed) addModified(change.rel, owner);
@@ -2093,7 +2294,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       }
       if (bytesEqual(ours, baseBytes)) {
         const landed = await mutateOrConflict(
-          () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode)),
+          () => writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, oursMode, baseMode), dirOptionsFor(workspace)),
           'write',
         );
         if (landed) addModified(change.rel, owner);
@@ -2177,7 +2378,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       // The merged text keeps the mode already in the repository unless this sibling
       // changed it from the base — a text-only edit must not clear an earlier `chmod +x`.
       const mergedLanded = await mutateOrConflict(
-        () => writeRepoFile(canonicalRoot, dest, result.content, mergedMode(theirsStat, oursMode, baseMode)),
+        () => writeRepoFile(canonicalRoot, dest, result.content, mergedMode(theirsStat, oursMode, baseMode), dirOptionsFor(workspace)),
         'write the merged text of',
       );
       if (mergedLanded) {
@@ -2193,6 +2394,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         addModified(change.rel, owner);
       }
     }
+  }
+  // Directories created `0700` that the worker had staged read-only (`0500`, `0555`): apply
+  // their staged mode now that every child has landed, deepest first so tightening a parent
+  // never blocks a child's own `chmod` (v0.6.6 A06).
+  for (const entry of [...pendingDirModes].sort((left, right) => right.rel.length - left.rel.length)) {
+    await fs.chmod(entry.path, entry.mode).catch(() => {});
   }
   // Every candidate a conflict reports has to be on disk, byte-for-byte, when the merge
   // returns (re-audit H11, v0.6.5 N25): the reservation above keeps the siblings' own

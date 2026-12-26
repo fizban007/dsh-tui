@@ -1872,8 +1872,10 @@ test('a refused link creation or removal is a conflict, not a modification (U21)
         await fs.symlink('target.txt', path.join(workspace.upper, 'f', 'link'));
         await workspace.recordBaseSnapshot('f/link');
         const blocked = path.join(repo, 'f', 'link');
+        // The replacement link is created as a `.dsh-apply-*` sibling inside `f` before
+        // touching `f/link` (v0.6.6 G11): a `0555` directory refuses that temp creation.
         fs.symlink = async function refusingSymlink(target, dest, ...rest) {
-          if (String(dest) === blocked) {
+          if (String(dest) === blocked || String(dest).startsWith(`${path.join(repo, 'f')}${path.sep}`)) {
             throw Object.assign(new Error(`EACCES: permission denied, symlink '${blocked}'`), { code: 'EACCES' });
           }
           return await originalSymlink.call(this, target, dest, ...rest);
@@ -2578,11 +2580,31 @@ test('an earlier ancestor removal keeps its truth when a later descendant replac
 });
 
 /**
- * Run an ignored-output scenario through both settlement paths (v0.6.5 N07/N20).
+ * The contract a parallel merge has for a gitignored output (v0.6.6 L02).
+ *
+ * `mergeModifyWorkspaces` merges only the tracked change set — "parallel modify merge
+ * discards gitignored outputs from every sibling" (agent.test.mjs) — and the raw upper walk
+ * that lands ignored outputs runs on the single `applyToRepo()` path alone. So the parallel
+ * branch of an ignored scenario asserts the merge result as the merge left it: no
+ * ignored-output conflict, no candidate, and only the sibling's tracked file in
+ * `modified_paths`.
+ */
+function assertParallelIgnoredDiscard(applied, ignoredRel, mode = 'parallel') {
+  assert.deepEqual(applied.conflicts, [], `${mode}: ${ignoredRel} is not a merge conflict — ${JSON.stringify(applied.conflicts)}`);
+  assert.deepEqual(applied.modified_paths.filter(rel => rel !== 'other.txt'), [],
+    `${mode}: only the sibling's tracked file merged (${ignoredRel})`);
+  assert.equal(applied.unpreserved, undefined, `${mode}: the ignored output never entered the merge`);
+}
+
+/**
+ * Run an ignored-output scenario through both settlement paths (v0.6.5 N07/N20, v0.6.6 L02).
  *
  * Ignored outputs are not in `changedFiles`, so the single path is `workspace.applyToRepo()`
- * and the parallel path is the shared merge engine followed by the workspace's own raw walk
- * (which is where a batch's per-workspace ignored outputs land).
+ * and the parallel path is a real two-worker batch: an unrelated sibling editing `other.txt`
+ * merges alongside the workspace through `mergeModifyWorkspaces`, and the merge's own result
+ * and the repository on disk are asserted immediately — no `applyToRepo()` follows the merge.
+ * A parallel merge discards gitignored outputs (`assertParallelIgnoredDiscard`), so each
+ * caller branches its parallel assertions on that contract.
  */
 async function onBothIgnoredApplyPaths(prefix, arrange, assertApplied, t = undefined) {
   if (t !== undefined) {
@@ -2601,10 +2623,22 @@ async function onBothIgnoredApplyPaths(prefix, arrange, assertApplied, t = undef
     const repo = await makeRepo(prefix);
     try {
       execFileSync('git', ['init', '-q'], { cwd: repo });
+      await fs.writeFile(path.join(repo, 'other.txt'), 'base\n');
       const workspace = makeWorkspace(repo);
       await arrange(repo, workspace, mode);
-      if (mode === 'parallel') await mergeModifyWorkspaces(repo, [workspace]);
-      const applied = await workspace.applyToRepo();
+      let applied;
+      if (mode === 'parallel') {
+        // A real second sibling edits an unrelated file so the merge engine runs a genuine
+        // parallel batch (two workspaces), not a single-workspace apply.
+        const sibling = makeWorkspace(repo);
+        const wrote = await sibling.write('other.txt', 'sibling\n');
+        assert.equal(wrote.isError, false, wrote.content);
+        applied = await mergeModifyWorkspaces(repo, [workspace, sibling]);
+        assert.equal(await fs.readFile(path.join(repo, 'other.txt'), 'utf8'), 'sibling\n',
+          'parallel: the sibling change landed in the same merge');
+      } else {
+        applied = await workspace.applyToRepo();
+      }
       await assertApplied(repo, applied, mode);
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -2631,6 +2665,10 @@ test('a write under a removed always-ignored subdirectory keeps the editor save 
     async (repo, applied, mode) => {
       assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
         `${mode}: the editor save is kept`);
+      if (mode === 'parallel') {
+        assertParallelIgnoredDiscard(applied, 'f/target/x');
+        return;
+      }
       const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
       assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(conflict.kind, 'structural', mode);
@@ -2663,6 +2701,17 @@ test('a write beneath an over-budget ignored subtree is unknown and conflicts on
     async (repo, applied, mode) => {
       assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'x'), 'utf8'), 'user\n',
         `${mode}: the editor save is kept`);
+      if (mode === 'parallel') {
+        // The merge engine keeps every editor entry its scoped deletion of the over-budget
+        // tree cannot prove unchanged; the ignored-output walk that conflicts on
+        // `f/target/x` runs on the single apply path alone (v0.6.6 L02).
+        assert.equal(applied.conflicts.some(entry => entry.rel === 'f/target/x'), false, mode);
+        assert.ok(applied.conflicts.length > 0, 'the over-budget deletion keeps the editor entries');
+        assert.ok(applied.conflicts.every(entry => /kept it|kept the/.test(entry.reason)),
+          'every merge conflict keeps the editor entry');
+        assert.equal(applied.modified_paths.includes('f/target/x'), false, mode);
+        return;
+      }
       const conflict = applied.conflicts.find(entry => entry.rel === 'f/target/x');
       assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(conflict.kind, 'structural', mode);
@@ -2685,6 +2734,14 @@ test('rebuilding existing ignored build outputs lands cleanly on both apply path
       assert.equal(shelled.isError, false, shelled.content);
     },
     async (repo, applied, mode) => {
+      if (mode === 'parallel') {
+        // The merge discards ignored outputs, so the untouched build outputs keep their old
+        // bytes and no ignored path enters `modified_paths`.
+        assertParallelIgnoredDiscard(applied, 'target/old');
+        assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'old\n', mode);
+        assert.equal(await fs.readFile(path.join(repo, 'node_modules', 'pkg', 'out'), 'utf8'), 'old\n', mode);
+        return;
+      }
       assert.deepEqual(applied.conflicts, [], `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'built\n', mode);
       assert.equal(await fs.readFile(path.join(repo, 'node_modules', 'pkg', 'out'), 'utf8'), 'built\n', mode);
@@ -2708,6 +2765,10 @@ test('an editor edit to an ignored build output during a rebuild conflicts on bo
     async (repo, applied, mode) => {
       assert.equal(await fs.readFile(path.join(repo, 'target', 'old'), 'utf8'), 'user\n',
         `${mode}: the editor save is kept`);
+      if (mode === 'parallel') {
+        assertParallelIgnoredDiscard(applied, 'target/old');
+        return;
+      }
       const conflict = applied.conflicts.find(entry => entry.rel === 'target/old');
       assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
       assert.equal(conflict.kind, 'structural', mode);
@@ -2972,6 +3033,194 @@ test('tightening an existing file through the merge engine never exposes the new
       fs.chmod = originalChmod;
     }
   } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ENOSPC on symlink creation leaves the tracked file or directory intact on both apply paths (v0.6.6 G11)', async (t) => {
+  // Symlink replacement used to `rm` the live target before calling `symlink`: a late
+  // `ENOSPC` then destroyed the original file or directory. The replacement link is now
+  // prepared as a `.dsh-apply-*` sibling first, so the refusal lands before `dest` is
+  // touched, the conflict is reported and the proposed target is preserved as a candidate.
+  const originalSymlink = fs.symlink;
+  try {
+    await onBothApplyPaths(
+      'flare-g11-file-',
+      async (repo, workspace) => {
+        await fs.writeFile(path.join(repo, 'a'), 'old\n');
+        await fs.writeFile(path.join(repo, 'b'), 'target\n');
+        const shelled = await workspace.shell('rm a && ln -s b a');
+        assert.equal(shelled.isError, false, shelled.content);
+        const inside = `${repo}${path.sep}`;
+        fs.symlink = async (target, dest, ...rest) => {
+          if (String(dest).startsWith(inside)) {
+            throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+          }
+          return await originalSymlink.call(fs, target, dest, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.symlink = originalSymlink;
+        assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'old\n',
+          `${mode}: the live file survives a late ENOSPC`);
+        assert.equal((await fs.lstat(path.join(repo, 'a'))).isFile(), true, mode);
+        const conflict = applied.conflicts.find(entry => entry.rel === 'a');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /ENOSPC/, mode);
+        assert.deepEqual(conflict.candidates, ['a.conflict'], mode);
+        assert.equal(await fs.readFile(path.join(repo, 'a.conflict'), 'utf8'), 'b', mode);
+        assert.equal(applied.modified_paths.includes('a'), false, mode);
+      },
+      t,
+    );
+
+    await onBothApplyPaths(
+      'flare-g11-dir-',
+      async (repo, workspace) => {
+        await fs.mkdir(path.join(repo, 'a'), { recursive: true });
+        await fs.writeFile(path.join(repo, 'a', 'x'), 'old\n');
+        await fs.writeFile(path.join(repo, 'b'), 'target\n');
+        const shelled = await workspace.shell('rm -rf a && ln -s b a');
+        assert.equal(shelled.isError, false, shelled.content);
+        const inside = `${repo}${path.sep}`;
+        fs.symlink = async (target, dest, ...rest) => {
+          if (String(dest).startsWith(inside)) {
+            throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+          }
+          return await originalSymlink.call(fs, target, dest, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.symlink = originalSymlink;
+        const live = await fs.lstat(path.join(repo, 'a'));
+        assert.equal(live.isDirectory(), true, `${mode}: the live directory survives a late ENOSPC`);
+        assert.equal(await fs.readFile(path.join(repo, 'a', 'x'), 'utf8'), 'old\n', mode);
+        const conflict = applied.conflicts.find(entry => entry.rel === 'a');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /ENOSPC/, mode);
+        assert.ok(conflict.candidates.length >= 1, `${mode}: ${JSON.stringify(conflict)}`);
+        assert.equal(await fs.readFile(path.join(repo, conflict.candidates[0]), 'utf8'), 'b', mode);
+        const backups = (await fs.readdir(repo)).filter(name => name.startsWith('.dsh-backup-'));
+        assert.deepEqual(backups, [], `${mode}: the parked backup is cleaned up`);
+      },
+      t,
+    );
+  } finally {
+    fs.symlink = originalSymlink;
+  }
+});
+
+/** Write a map of repo-relative path -> contents under `root`. */
+async function seedFiles(root, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const target = path.join(root, rel);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content);
+  }
+}
+
+test('an ENOSPC on ignored symlink replacement keeps the live ignored file or directory on both ignored apply paths (v0.6.6 G11)', async (t) => {
+  const originalSymlink = fs.symlink;
+  try {
+    await onBothIgnoredApplyPaths(
+      'flare-g11-ignored-file-',
+      async (repo, workspace) => {
+        await seedFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n', 'd/a': 'old\n' });
+        assert.equal((await workspace.write('d/a', 'old\n')).isError, false);
+        const workspaceLeaf = path.join(workspace.upper, 'd', 'a');
+        await fs.rm(workspaceLeaf);
+        await fs.symlink('b', workspaceLeaf);
+        const inside = `${path.join(repo, 'd')}${path.sep}`;
+        fs.symlink = async (target, dest, ...rest) => {
+          if (String(dest).startsWith(inside)) {
+            throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+          }
+          return await originalSymlink.call(fs, target, dest, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.symlink = originalSymlink;
+        assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'old\n',
+          `${mode}: the live ignored file survives a late ENOSPC`);
+        assert.equal((await fs.lstat(path.join(repo, 'd', 'a'))).isFile(), true, mode);
+        if (mode === 'parallel') {
+          assertParallelIgnoredDiscard(applied, 'd/a');
+          return;
+        }
+        const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /ENOSPC/, mode);
+        assert.deepEqual(conflict.candidates, ['d/a.conflict'], mode);
+        assert.equal(await fs.readFile(path.join(repo, 'd', 'a.conflict'), 'utf8'), 'b', mode);
+      },
+      t,
+    );
+
+    await onBothIgnoredApplyPaths(
+      'flare-g11-ignored-dir-',
+      async (repo, workspace) => {
+        await seedFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n', 'd/a/x': 'old\n' });
+        const shelled = await workspace.shell('rm -rf d/a && ln -s ../b d/a');
+        assert.equal(shelled.isError, false, shelled.content);
+        const inside = `${path.join(repo, 'd')}${path.sep}`;
+        fs.symlink = async (target, dest, ...rest) => {
+          if (String(dest).startsWith(inside)) {
+            throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+          }
+          return await originalSymlink.call(fs, target, dest, ...rest);
+        };
+      },
+      async (repo, applied, mode) => {
+        fs.symlink = originalSymlink;
+        const live = await fs.lstat(path.join(repo, 'd', 'a'));
+        assert.equal(live.isDirectory(), true, `${mode}: the live ignored directory survives a late ENOSPC`);
+        assert.equal(await fs.readFile(path.join(repo, 'd', 'a', 'x'), 'utf8'), 'old\n', mode);
+        if (mode === 'parallel') {
+          assertParallelIgnoredDiscard(applied, 'd/a');
+          return;
+        }
+        const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+        assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+        assert.equal(conflict.kind, 'structural', mode);
+        assert.match(conflict.reason, /ENOSPC/, mode);
+        assert.ok(conflict.candidates.length >= 1, `${mode}: ${JSON.stringify(conflict)}`);
+        assert.equal(await fs.readFile(path.join(repo, conflict.candidates[0]), 'utf8'), '../b', mode);
+        const backups = (await fs.readdir(path.join(repo, 'd'))).filter(name => name.startsWith('.dsh-backup-'));
+        assert.deepEqual(backups, [], `${mode}: the parked backup is cleaned up`);
+      },
+      t,
+    );
+  } finally {
+    fs.symlink = originalSymlink;
+  }
+});
+
+test('a private directory created by a sibling lands 0700 through the parallel merge (v0.6.6 A06)', async (t) => {
+  // The merge engine created missing directories with the umask default (`0755`), so a
+  // worker's `mkdir -m 0700 d && echo private > d/x` lost its mode in a parallel batch too.
+  const repo = await makeRepo('flare-a06-');
+  const previousUmask = process.umask(0o022);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, 'other.txt'), 'base\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const sibling = makeWorkspace(repo);
+    const staged = await workspace.shell('mkdir -m 0700 d && echo private > d/x', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+    assert.equal((await sibling.write('other.txt', 'sibling\n')).isError, false);
+
+    const applied = await mergeModifyWorkspaces(repo, [workspace, sibling]);
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'd'))).mode & 0o777, 0o700,
+      'the staged private directory keeps 0700 in the parallel merge');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'x'), 'utf8'), 'private\n');
+    assert.equal(await fs.readFile(path.join(repo, 'other.txt'), 'utf8'), 'sibling\n');
+  } finally {
+    process.umask(previousUmask);
     await fs.rm(repo, { recursive: true, force: true });
   }
 });

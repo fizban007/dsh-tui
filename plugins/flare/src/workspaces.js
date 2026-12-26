@@ -9,8 +9,9 @@ import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
 import {
-  CANDIDATE_UNIQUE_ATTEMPTS, applyRepoFileMode, atomicReplaceFile, boundedCandidateName, candidateParentObstructed,
-  createCandidateDirs, flattenedCandidateName, liveEntryChangedFromBase, mergeModifyWorkspaces, mergedMode,
+  CANDIDATE_UNIQUE_ATTEMPTS, applyRepoFileMode, atomicReplaceDirectoryWithFile, atomicReplaceFile, atomicReplaceSymlink,
+  boundedCandidateName, candidateParentObstructed, createCandidateDirs, flattenedCandidateName,
+  liveEntryChangedFromBase, mergeModifyWorkspaces, mergedMode,
 } from './merge.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
@@ -1414,8 +1415,13 @@ async function snapshotIgnoredDirectoryChildren(relRoot, absRoot, stopped, keepB
       }
       if (kind === 'file') {
         if (hashedBytes + stat.size > IGNORED_DIR_SNAPSHOT_MAX_BYTES) {
-          overBudget = true
-          return
+          // One oversized file (a 17 MiB `target/big` beside ordinary build outputs) must
+          // not discard the whole directory's snapshot (v0.6.6 A08): its content is left
+          // unhashed (digest undefined, so any edit to it is still fail-closed), while its
+          // mode is kept and its normal siblings keep their full digests. Only the entry
+          // count pushes a directory coarse.
+          entries.set(childRel, { kind: 'file', digest: undefined, mode })
+          continue
         }
         const read = await readFileForSnapshot(childAbs, stat.size, stopped, keepBytes)
         if (read === undefined) return
@@ -2516,6 +2522,17 @@ async function copyAppliedFile(upperPath, dest, rel, stat, targetMode = undefine
       // (potentially private) bytes at the looser mode until the `chmod` lands, or for good
       // when it fails (v0.6.5 Piece 6 review). The private temp is born `0600` and `chmod`ed
       // before the rename, so the live file is untouched if the `chmod` fails.
+      const content = await fsp.readFile(upperPath);
+      await atomicReplaceFile(dest, content, mode);
+      return;
+    }
+    if (existing?.isFile() === true && (((stat.mode & 0o777) & ~mode & 0o777) !== 0)) {
+      // The upper source file itself is looser than the mode this write must leave behind
+      // (for example an editor tightened the live `0600` file while the worker's staged copy
+      // is `0644`, v0.6.6 A07): `copyFile` would carry the source's `0644` onto `dest` before
+      // the `chmod`, transiently exposing the private bytes and leaving them exposed for good
+      // when the `chmod` fails. Replacing through the private temp publishes the final mode
+      // atomically.
       const content = await fsp.readFile(upperPath);
       await atomicReplaceFile(dest, content, mode);
       return;
@@ -5824,6 +5841,7 @@ export class OverlayWorkspace {
         for (const [rel, bytes] of written) settledCandidateBytes.set(rel, bytes);
       },
     });
+    const conflicts = [...settled.conflicts];
     /** The paths of this apply's change set: the engine owns them, the walk skips them. */
     const changeRels = new Set(changes.map(change => change.rel));
     /** Proper ancestors of change-set paths: the walk descends into them for ignored content. */
@@ -5835,9 +5853,14 @@ export class OverlayWorkspace {
         index = rel.indexOf('/', index + 1);
       }
     }
-    const conflicts = [...settled.conflicts];
     /** True when a conflicted worker index, ref or commit could not be preserved anywhere. */
     let walkUnpreserved = false;
+    /**
+     * Newly created upper directories whose staged mode is not owner-writable (v0.6.6 A06):
+     * they are born `0700` so their children can land, then tightened after the walk.
+     * @type {Array<{ path: string, rel: string, mode: number }>}
+     */
+    const pendingWalkDirModes = [];
     /**
      * True when `.git/index.lock` is held by another Git process so checkout ownership could
      * not be taken and the worker's ref/HEAD changes must not be applied (v0.6.6 G10).
@@ -5995,19 +6018,13 @@ export class OverlayWorkspace {
           return false;
         }
         try {
-          await fsp.mkdir(path.dirname(dest), { recursive: true });
-          try {
-            await fsp.rm(dest, { force: true });
-          } catch (error) {
-            // Absent destination is the only benign failure; a directory or permission error
-            // must surface as a conflict, never as a silent skip.
-            if (error?.code !== 'ENOENT') throw error;
-          }
-          await fsp.symlink(workerLink, dest);
-          const after = await lstatOrUndefined(dest);
-          const landed = after?.isSymbolicLink() === true && (await fsp.readlink(dest)) === workerLink;
-          if (landed) return true;
-          throw new Error('the link did not read back with the worker target');
+          // `atomicReplaceSymlink` creates the replacement link beside `dest` before touching
+          // it: a refused or out-of-space `symlink` (ENOSPC/EACCES) leaves the live file or
+          // directory intact, a non-directory destination is replaced with one `rename`, and
+          // a live directory is parked and restored if the install fails (v0.6.6 G11). The
+          // helper verifies the link reads back with the worker target.
+          await atomicReplaceSymlink(dest, workerLink);
+          return true;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           await keepWalkConflict(
@@ -6042,6 +6059,16 @@ export class OverlayWorkspace {
           );
           return;
         }
+        if (sameFile && (destStat.mode & 0o777) !== (stat.mode & 0o777)) {
+          // Identical bytes but a mode the worker changed: with no verified base there is no
+          // way to tell the worker's `chmod` from an editor's, so the conflict is reported
+          // instead of silently dropping the mode change with zero conflicts (v0.6.6 A08).
+          await keepWalkConflict(
+            rel, upperPath, stat,
+            `structural conflict — the mode change on ${rel} cannot be reconciled without a verified base; kept the repository's mode`,
+          );
+          return;
+        }
       }
       if (destStat?.isDirectory() === true) {
         // A live directory can only be replaced when the worker replaced that directory AND
@@ -6055,8 +6082,24 @@ export class OverlayWorkspace {
           await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a directory at ${rel} that this worker's change cannot replace; kept the repository's directory`);
           return;
         }
-        await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-        await writeWorker();
+        if (isLink) {
+          // `atomicReplaceSymlink` prepares the link before parking the directory and
+          // restores it when the install fails (v0.6.6 G11); a refusal is a conflict.
+          await writeWalkSymlink(rel, upperPath, stat, dest, workerLink);
+          return;
+        }
+        try {
+          // Create the replacement file before parking the directory and restore the
+          // directory if the install fails (v0.6.6 G11): a late `ENOSPC` never deletes it.
+          if (workerBytes === undefined) throw new Error('the worker file could not be read');
+          await atomicReplaceDirectoryWithFile(dest, workerBytes, stat.mode & 0o777);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await keepWalkConflict(
+            rel, upperPath, stat,
+            `structural conflict — the worker's file at ${rel} could not replace the repository's directory (${message}); kept the repository's directory`,
+          );
+        }
         return;
       }
       if (destStat?.isFile() === true) {
@@ -6309,8 +6352,37 @@ export class OverlayWorkspace {
             continue;
           }
           const destStat = await lstatOrUndefined(dest);
+          /**
+           * Whether this walk created `dest` (so its staged mode is applied here, v0.6.6 A06).
+           * A brand-new directory is born private (`0700`) while its children land, then given
+           * the worker's own mode; an existing live directory keeps its mode unless the worker
+           * actually changed it from the recorded base directory mode.
+           */
+          let createdDir = destStat === undefined;
           if (destStat === undefined) {
-            await fsp.mkdir(dest, { recursive: true }).catch(() => {});
+            await fsp.mkdir(dest, { recursive: true, mode: 0o700 }).catch(() => {});
+          } else if (destStat.isDirectory()) {
+            const dirRecord = this.baseSnapshots.get(rel);
+            const dirFinalMode = mergedMode(
+              stat,
+              destStat.mode & 0o777,
+              dirRecord?.kind === 'dir' ? dirRecord.mode : undefined,
+            );
+            if (dirFinalMode !== undefined && (destStat.mode & 0o777) !== dirFinalMode) {
+              try {
+                await fsp.chmod(dest, dirFinalMode);
+              } catch (error) {
+                if (!isGitInternal(rel)) {
+                  const message = error instanceof Error ? error.message : String(error);
+                  conflicts.push({
+                    rel,
+                    kind: 'structural',
+                    reason: `structural conflict — the directory mode on ${rel} could not be applied (${message}); kept the repository's directory mode`,
+                    candidates: [],
+                  });
+                }
+              }
+            }
           } else if (!destStat.isDirectory()) {
             // A non-directory the editor saved where the upper layer holds a directory:
             // when the change set owns paths beneath it the engine kept that entry and
@@ -6373,7 +6445,10 @@ export class OverlayWorkspace {
               }
             }
             await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-            await fsp.mkdir(dest, { recursive: true }).catch(() => {});
+            // Born private (`0700`) while the children land; the staged mode is applied after
+            // the descent (v0.6.6 A06).
+            await fsp.mkdir(dest, { recursive: true, mode: 0o700 }).catch(() => {});
+            createdDir = true;
           }
           if (await isOpaqueUpperDirectory(upperPath)) {
             const scoped = this.deletionScopes.has(rel);
@@ -6397,6 +6472,29 @@ export class OverlayWorkspace {
             });
           }
           await walkUpper(upperPath, rel);
+          if (createdDir) {
+            // Apply the staged directory's own mode now that its children have landed
+            // (v0.6.6 A06). A read-only staged mode (`0500`) is deferred until the whole
+            // walk finishes, so tightening a parent never blocks a nested child's chmod.
+            const stagedMode = stat.mode & 0o777;
+            if ((stagedMode & 0o200) !== 0) {
+              try {
+                await fsp.chmod(dest, stagedMode);
+              } catch (error) {
+                if (!isGitInternal(rel)) {
+                  const message = error instanceof Error ? error.message : String(error);
+                  conflicts.push({
+                    rel,
+                    kind: 'structural',
+                    reason: `structural conflict — the directory mode on ${rel} could not be applied (${message}); kept 0700`,
+                    candidates: [],
+                  });
+                }
+              }
+            } else {
+              pendingWalkDirModes.push({ path: dest, rel, mode: stagedMode });
+            }
+          }
           continue;
         }
         if (rel === '.git/HEAD') {
@@ -6468,6 +6566,11 @@ export class OverlayWorkspace {
       }
     };
     await walkUpper(this.upper, '');
+    // Directories created `0700` whose staged mode was read-only (`0500`): tighten them now
+    // that every child has landed, deepest first (v0.6.6 A06).
+    for (const entry of [...pendingWalkDirModes].sort((left, right) => right.rel.length - left.rel.length)) {
+      await fsp.chmod(entry.path, entry.mode).catch(() => {});
+    }
     /** Outcome of the ref/HEAD step: whether `HEAD` conflicted and what it now names (G10). */
     let refsResult = { unpreserved: false, headConflicted: false, appliedHead: this.gitHeadBase };
     // Ref/HEAD changes land AFTER the walk (v0.6.4 H07): every loose object the worker

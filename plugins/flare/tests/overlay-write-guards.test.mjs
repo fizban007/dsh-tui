@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { ancestorObstruction, resolveEffectiveEntry, writeRepoConflictCandidate } from '../src/workspaces.js';
-import { atomicReplaceFile } from '../src/merge.js';
+import { atomicReplaceDirectoryWithFile, atomicReplaceFile, atomicReplaceSymlink } from '../src/merge.js';
 
 /**
  * F01, F07, F08, F09 of the v0.5.3 review, H07 of the re-audit, M07/M08 of the second one and
@@ -2038,17 +2038,19 @@ test('a failed ignored symlink write reports a conflict and preserves the target
     await fs.rm(upperLeaf);
     await fs.symlink('b', upperLeaf);
 
-    // A `0555` parent refuses both the unlink and a candidate write inside it (the tests run
-    // as root, which ignores mode bits, so the two refused operations are stubbed).
-    const originalRm = fs.rm;
+    // A `0555` parent refuses both the temp symlink creation inside it and a candidate write
+    // there (the tests run as root, which ignores mode bits, so the two refused operations
+    // are stubbed). `atomicReplaceSymlink` creates the replacement link as a `.dsh-apply-*`
+    // sibling in `d` before touching `d/a` (v0.6.6 G11), so the refusal lands on the temp.
+    const originalSymlink = fs.symlink;
     const originalWriteFile = fs.writeFile;
-    fs.rm = async (target, options) => {
-      if (String(target) === path.join(repo, 'd', 'a')) {
+    fs.symlink = async (target, targetPath, ...rest) => {
+      if (String(targetPath).startsWith(`${path.join(repo, 'd')}${path.sep}`)) {
         const error = new Error('permission denied');
         error.code = 'EACCES';
         throw error;
       }
-      return originalRm.call(fs, target, options);
+      return originalSymlink.call(fs, target, targetPath, ...rest);
     };
     fs.writeFile = async (target, data, options) => {
       if (String(target).startsWith(`${path.join(repo, 'd')}${path.sep}`)) {
@@ -2071,8 +2073,10 @@ test('a failed ignored symlink write reports a conflict and preserves the target
       const live = await fs.lstat(path.join(repo, 'd', 'a'));
       assert.equal(live.isFile(), true, 'the live entry stays');
       assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'old\n');
+      const leftovers = (await fs.readdir(path.join(repo, 'd'))).filter(name => name.startsWith('.dsh-'));
+      assert.deepEqual(leftovers, [], 'no temp or backup entry is left behind');
     } finally {
-      fs.rm = originalRm;
+      fs.symlink = originalSymlink;
       fs.writeFile = originalWriteFile;
     }
   } finally {
@@ -2240,6 +2244,316 @@ test('tightening an existing ignored file to 0600 never exposes the new bytes in
     assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
     assert.equal(await fs.readFile(dest, 'utf8'), 'secret\n');
     assert.equal((await fs.lstat(dest)).mode & 0o777, 0o600);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('atomicReplaceSymlink never loses the destination on a failed link creation or install (v0.6.6 G11)', async () => {
+  const repo = await makeRepo();
+  const originalSymlink = fs.symlink;
+  const originalRename = fs.rename;
+  try {
+    await writeFiles(repo, { 'a': 'old\n', 'dir/x': 'inside\n' });
+    const fileDest = path.join(repo, 'a');
+    const dirDest = path.join(repo, 'dir');
+
+    // ENOSPC while creating the replacement link's temp: no temp exists, dest is untouched.
+    fs.symlink = async (target, dest, ...rest) => {
+      if (String(dest).startsWith(`${repo}${path.sep}`) && path.basename(String(dest)).startsWith('.dsh-apply-')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+      }
+      return await originalSymlink.call(fs, target, dest, ...rest);
+    };
+    await assert.rejects(atomicReplaceSymlink(fileDest, 'b'), /ENOSPC/);
+    await assert.rejects(atomicReplaceSymlink(dirDest, 'b'), /ENOSPC/);
+    assert.equal(await fs.readFile(fileDest, 'utf8'), 'old\n', 'the live file is untouched');
+    assert.equal(await fs.readFile(path.join(dirDest, 'x'), 'utf8'), 'inside\n', 'the live directory is untouched');
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), [],
+      'no temp is left behind after a refused symlink creation');
+    fs.symlink = originalSymlink;
+
+    // A rename failure after the directory was parked restores the original directory.
+    fs.rename = async (from, to) => {
+      if (path.basename(String(from)).startsWith('.dsh-apply-') && String(to) === dirDest) {
+        throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' });
+      }
+      return await originalRename.call(fs, from, to);
+    };
+    await assert.rejects(atomicReplaceSymlink(dirDest, 'b'), /EIO/);
+    fs.rename = originalRename;
+    assert.equal((await fs.lstat(dirDest)).isDirectory(), true, 'the parked directory is restored');
+    assert.equal(await fs.readFile(path.join(dirDest, 'x'), 'utf8'), 'inside\n');
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), [],
+      'the temp and the parked backup are cleaned up');
+
+    // Control: a directory is replaced by the link cleanly, with no backup left behind.
+    await atomicReplaceSymlink(dirDest, 'b');
+    assert.equal((await fs.lstat(dirDest)).isSymbolicLink(), true);
+    assert.equal(await fs.readlink(dirDest), 'b');
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), []);
+  } finally {
+    fs.symlink = originalSymlink;
+    fs.rename = originalRename;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('atomicReplaceDirectoryWithFile prepares the replacement before parking the directory (v0.6.6 G11)', async () => {
+  const repo = await makeRepo();
+  const originalWriteFile = fs.writeFile;
+  const originalRename = fs.rename;
+  try {
+    await writeFiles(repo, { 'd/x': 'inside\n', 'd/y/z': 'deep\n' });
+    const dest = path.join(repo, 'd');
+    // ENOSPC while preparing the replacement file: the directory is never parked.
+    fs.writeFile = async (target, data, options) => {
+      if (String(target).startsWith(`${repo}${path.sep}`) && path.basename(String(target)).startsWith('.dsh-apply-')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+      }
+      return await originalWriteFile.call(fs, target, data, options);
+    };
+    await assert.rejects(atomicReplaceDirectoryWithFile(dest, 'new\n', 0o644), /ENOSPC/);
+    fs.writeFile = originalWriteFile;
+    assert.equal((await fs.lstat(dest)).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(dest, 'x'), 'utf8'), 'inside\n');
+    assert.equal(await fs.readFile(path.join(dest, 'y', 'z'), 'utf8'), 'deep\n');
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), []);
+
+    // A rename failure after parking restores the directory intact.
+    fs.rename = async (from, to) => {
+      if (path.basename(String(from)).startsWith('.dsh-apply-') && String(to) === dest) {
+        throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' });
+      }
+      return await originalRename.call(fs, from, to);
+    };
+    await assert.rejects(atomicReplaceDirectoryWithFile(dest, 'new\n', 0o600), /EIO/);
+    fs.rename = originalRename;
+    assert.equal((await fs.lstat(dest)).isDirectory(), true, 'the parked directory is restored');
+    assert.equal(await fs.readFile(path.join(dest, 'y', 'z'), 'utf8'), 'deep\n');
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), []);
+
+    // Control: the directory is replaced by the file with the requested mode.
+    await atomicReplaceDirectoryWithFile(dest, 'new\n', 0o600);
+    assert.equal((await fs.lstat(dest)).isFile(), true);
+    assert.equal(await fs.readFile(dest, 'utf8'), 'new\n');
+    assert.equal((await fs.lstat(dest)).mode & 0o777, 0o600);
+    assert.deepEqual((await fs.readdir(repo)).filter(name => name.startsWith('.dsh-')), []);
+  } finally {
+    fs.writeFile = originalWriteFile;
+    fs.rename = originalRename;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored directory replaced by a symlink or file survives a late ENOSPC during apply (v0.6.6 G11)', async () => {
+  const originalSymlink = fs.symlink;
+  const originalWriteFile = fs.writeFile;
+  try {
+    // Symlink replacement of an ignored directory: the destination directory stays intact.
+    const repo = await makeRepo();
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      await writeFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n', 'd/a/x': 'old\n' });
+      const workspace = makeWorkspace(repo);
+      const shelled = await workspace.shell('rm -rf d/a && ln -s ../b d/a');
+      assert.equal(shelled.isError, false, shelled.content);
+      const inside = `${path.join(repo, 'd')}${path.sep}`;
+      fs.symlink = async (target, dest, ...rest) => {
+        if (String(dest).startsWith(inside)) {
+          throw Object.assign(new Error('ENOSPC: no space left on device, symlink'), { code: 'ENOSPC' });
+        }
+        return await originalSymlink.call(fs, target, dest, ...rest);
+      };
+      const applied = await workspace.applyToRepo();
+      fs.symlink = originalSymlink;
+      const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+      assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+      assert.match(conflict.reason, /could not be written .*ENOSPC|ENOSPC/);
+      assert.equal((await fs.lstat(path.join(repo, 'd', 'a'))).isDirectory(), true,
+        'the live ignored directory survives a late ENOSPC');
+      assert.equal(await fs.readFile(path.join(repo, 'd', 'a', 'x'), 'utf8'), 'old\n');
+      assert.ok(conflict.candidates.length >= 1, JSON.stringify(conflict));
+      assert.equal(await fs.readFile(path.join(repo, conflict.candidates[0]), 'utf8'), '../b');
+      assert.deepEqual((await fs.readdir(path.join(repo, 'd'))).filter(name => name.startsWith('.dsh-')), []);
+    } finally {
+      fs.symlink = originalSymlink;
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+
+    // Regular-file replacement of an ignored directory: a failed temp write leaves it intact.
+    const repo2 = await makeRepo();
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo2 });
+      await writeFiles(repo2, { '.gitignore': 'd/a\n', 'd/a/x': 'old\n' });
+      const workspace = makeWorkspace(repo2);
+      const shelled = await workspace.shell('rm -rf d/a && echo NEW > d/a');
+      assert.equal(shelled.isError, false, shelled.content);
+      const inside = `${path.join(repo2, 'd')}${path.sep}`;
+      fs.writeFile = async (target, data, options) => {
+        if (String(target).startsWith(inside) && path.basename(String(target)).startsWith('.dsh-apply-')) {
+          throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+        }
+        return await originalWriteFile.call(fs, target, data, options);
+      };
+      const applied = await workspace.applyToRepo();
+      fs.writeFile = originalWriteFile;
+      const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+      assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+      assert.match(conflict.reason, /ENOSPC/);
+      assert.equal((await fs.lstat(path.join(repo2, 'd', 'a'))).isDirectory(), true,
+        'the live ignored directory survives a refused replacement file');
+      assert.equal(await fs.readFile(path.join(repo2, 'd', 'a', 'x'), 'utf8'), 'old\n');
+      assert.ok(conflict.candidates.length >= 1, JSON.stringify(conflict));
+      assert.equal(await fs.readFile(path.join(repo2, conflict.candidates[0]), 'utf8'), 'NEW\n');
+    } finally {
+      fs.writeFile = originalWriteFile;
+      await fs.rm(repo2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.symlink = originalSymlink;
+    fs.writeFile = originalWriteFile;
+  }
+});
+
+test('a directory the worker created 0700 lands 0700 after its children are written (v0.6.6 A06)', async (t) => {
+  // Under `umask 022`, `mkdir d` in the merge engine used `0755` (and the walk did too), so
+  // a worker's `mkdir -m 0700 d && echo private > d/x` landed `d` world-readable. New
+  // directories are born `0700` and given the staged mode once their children exist.
+  const repo = await makeRepo();
+  const previousUmask = process.umask(0o022);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { 'keep.txt': 'k\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const staged = await workspace.shell('mkdir -m 0700 d && echo private > d/x', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'd'))).mode & 0o777, 0o700,
+      'the worker private directory keeps its 0700 mode');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'x'), 'utf8'), 'private\n');
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored directory created 0700 by the worker lands 0700 through the raw walk (v0.6.6 A06)', async (t) => {
+  const repo = await makeRepo();
+  const previousUmask = process.umask(0o022);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/\n', 'keep.txt': 'k\n' });
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const staged = await workspace.shell('mkdir -m 0700 d && echo private > d/x', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'd'))).mode & 0o777, 0o700,
+      'an ignored private directory is never created world-readable');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'x'), 'utf8'), 'private\n');
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an ignored copy never widens a live 0600 file when the upper copy is 0644 (v0.6.6 A07)', async () => {
+  // The live file was tightened to 0600 by the editor while the worker's staged copy is
+  // 0644. `copyFile` carried the source's `0644` onto the destination BEFORE the `chmod`, so
+  // a refused `chmod` left the new bytes exposed at 0644. The private temp publishes the
+  // final mode atomically.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'f\n', f: 'old\n' });
+    await fs.chmod(path.join(repo, 'f'), 0o644);
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('f', 'new\n')).isError, false);
+    await fs.chmod(path.join(workspace.upper, 'f'), 0o644);
+    await fs.chmod(path.join(repo, 'f'), 0o600);
+
+    const originalChmod = fs.chmod;
+    fs.chmod = async (target, mode) => {
+      if (String(target) === path.join(repo, 'f')) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalChmod.call(fs, target, mode);
+    };
+    let applied;
+    try {
+      applied = await workspace.applyToRepo();
+    } finally {
+      fs.chmod = originalChmod;
+    }
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'new\n');
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).mode & 0o777, 0o600,
+      'the live file is never widened to the upper copy mode');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an oversized ignored sibling keeps its mode without discarding the directory snapshot (v0.6.6 A08)', async (t) => {
+  // A 17 MiB sibling used to exceed the byte budget and discard the whole directory's
+  // snapshot, so `target/x` lost its pre-command base and a mode-only `chmod 600` was
+  // silently dropped with zero conflicts. The oversized file is now recorded with its mode
+  // (digest unknown, still fail-closed on content) while normal siblings keep their digests.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { 'keep.txt': 'k\n' });
+    await fs.mkdir(path.join(repo, 'target'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'target', 'x'), 'x\n');
+    await fs.chmod(path.join(repo, 'target', 'x'), 0o644);
+    await fs.writeFile(path.join(repo, 'target', 'big'), Buffer.alloc(17 * 1024 * 1024, 0x62));
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const staged = await workspace.shell('chmod 600 target/x', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, []);
+    assert.equal((await fs.lstat(path.join(repo, 'target', 'x'))).mode & 0o777, 0o600,
+      'the mode-only chmod beside an oversized sibling lands');
+    assert.equal(await fs.readFile(path.join(repo, 'target', 'x'), 'utf8'), 'x\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a mode-only chmod inside an over-256-entry ignored tree reports a conflict (v0.6.6 A08)', async (t) => {
+  // Past the entry cap the directory snapshot is coarse (`kind: 'unknown'`): identical bytes
+  // with a different mode cannot be reconciled without a verified base, so the worker's
+  // `chmod` must be reported instead of silently dropped.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { 'keep.txt': 'k\n' });
+    await fs.mkdir(path.join(repo, 'target'), { recursive: true });
+    for (let index = 0; index < 260; index += 1) {
+      await fs.writeFile(path.join(repo, 'target', `f${String(index).padStart(3, '0')}`), 'x\n');
+    }
+    await fs.chmod(path.join(repo, 'target', 'f000'), 0o644);
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const staged = await workspace.shell('chmod 600 target/f000', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'target/f000');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.match(conflict.reason, /mode change/);
+    assert.equal((await fs.lstat(path.join(repo, 'target', 'f000'))).mode & 0o777, 0o644,
+      'the live mode stays when the base is unverified');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
