@@ -2130,6 +2130,9 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
   const mode = stat.mode & 0o777;
   try {
     if ((existing?.isFile() === true && (existing.nlink ?? 1) > 1)
+      // Replacing a symlink with a regular file must replace the link itself: a plain
+      // `copyFile` follows the link and overwrites its target (v0.7.0 Pass 4B review).
+      || existing?.isSymbolicLink() === true
       || (existing === undefined && (mode & 0o077) === 0)) {
       await atomicReplaceFile(dest, await fsp.readFile(upperPath), mode);
       return;

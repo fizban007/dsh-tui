@@ -2139,3 +2139,36 @@ test('a conflict whose candidates cannot be written reports unpreserved and clai
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('a conflict candidate skips a path another sibling claims in the same batch (v0.7.0 Pass 4B review)', async () => {
+  // Sibling A edits `a.txt` while the editor deletes it (a delete-vs-edit conflict whose
+  // proposal is preserved beside it); sibling B creates `a.txt.conflict` itself. The
+  // candidate must not take the name sibling B is about to land, so it moves to
+  // `a.txt.conflict.1` and sibling B's file survives intact.
+  const repo = await makeRepo('flare-4b-candidate-blocked-');
+  try {
+    await fs.writeFile(path.join(repo, 'a.txt'), 'old\n');
+    const editor = makeWorkspace(repo);
+    const claim = makeWorkspace(repo);
+    const edited = await editor.write('a.txt', 'worker\n');
+    assert.equal(edited.isError, false, edited.content);
+    const claimed = await claim.write('a.txt.conflict', 'sibling claims this name\n');
+    assert.equal(claimed.isError, false, claimed.content);
+    // The editor deletes the file the worker edited.
+    await fs.rm(path.join(repo, 'a.txt'));
+
+    const merged = await mergeModifyWorkspaces(repo, [editor, claim]);
+
+    const conflict = merged.conflicts.find(entry => entry.rel === 'a.txt');
+    assert.ok(conflict !== undefined, JSON.stringify(merged.conflicts));
+    assert.equal(conflict.kind, 'text');
+    assert.deepEqual(conflict.candidates, ['a.txt.conflict.1'],
+      'the candidate skips the sibling-claimed name');
+    assert.equal(await fs.readFile(path.join(repo, 'a.txt.conflict'), 'utf8'), 'sibling claims this name\n');
+    assert.equal(await fs.readFile(path.join(repo, 'a.txt.conflict.1'), 'utf8'), 'worker\n');
+    assert.ok(merged.modified_paths.includes('a.txt.conflict'), 'the sibling file landed');
+    assert.ok(merged.modified_paths.includes('a.txt.conflict.1'), 'the candidate is reported');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

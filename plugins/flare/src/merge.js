@@ -820,12 +820,27 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // sides are reported.
   const landedLeaves = await landedLeafEntries(canonicalRoot, options?.landed);
   /**
+   * Every path a sibling in this merge proposes: a conflict candidate never takes one of
+   * these names, because a sibling's change still has to land there (v0.7.0 Pass 4B review).
+   * Each candidate written is added too, so two conflicts never pick the same free name.
+   */
+  const blockedCandidateNames = new Set(changedByWorkspace.flat().map(change => change.rel));
+  /**
    * Write a conflict candidate that no sibling's proposal claims and that destroys nothing
    * already in the repository: `firstRel`, then `.1` … `.20`, each `wx` `0600`. Returns the
-   * name actually written, or `undefined` when no name could be allocated.
+   * name actually written, or `undefined` when no name could be allocated — including when
+   * the write itself fails (a full disk or read-only mount leaves the content unpreserved
+   * instead of aborting the whole merge mid-way).
    */
-  const allocateCandidate = async (firstRel, bytes) =>
-    await writeConflictCandidate(canonicalRoot, firstRel, bytes);
+  const allocateCandidate = async (firstRel, bytes) => {
+    try {
+      const written = await writeConflictCandidate(canonicalRoot, firstRel, bytes, blockedCandidateNames);
+      if (written !== undefined) blockedCandidateNames.add(written);
+      return written;
+    } catch {
+      return undefined;
+    }
+  };
   // A leaf-vs-directory conflict across siblings — a regular file or a symlink against a
   // path beneath it (re-audit H09) — is resolved before any layer is applied: applying `f`
   // and `f/child` one after the other silently converts (and destroys) the first result.

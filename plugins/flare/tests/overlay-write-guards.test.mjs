@@ -1600,3 +1600,34 @@ test('a directory the worker created 0700 lands 0700 after its children are writ
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('replacing an ignored in-repo symlink with a regular file leaves the link target untouched (v0.7.0 Pass 4B review)', async (t) => {
+  // The ignored-output copy used `copyFile` over a live symlink: that follows the link and
+  // overwrites its target instead of replacing the link itself. It now goes through
+  // `atomicReplaceFile`, so the symlink becomes the worker's regular file and the target
+  // keeps its own bytes.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n' });
+    await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+    await fs.symlink('../b', path.join(repo, 'd', 'a'));
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const staged = await workspace.shell('rm d/a && echo NEW > d/a', '.', 30);
+    assert.equal(staged.isError, false, staged.content);
+    assert.equal(workspace.baseSnapshots.get('d/a')?.kind, 'symlink', 'the base records the live symlink');
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    const live = await fs.lstat(path.join(repo, 'd', 'a'));
+    assert.equal(live.isSymbolicLink(), false, 'the link itself was replaced');
+    assert.equal(live.isFile(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'NEW\n');
+    assert.equal(await fs.readFile(path.join(repo, 'b'), 'utf8'), 'target\n',
+      'the symlink target keeps its own bytes');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
