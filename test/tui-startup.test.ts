@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { runTui, type TuiRenderHandle } from '../src/tui.js'
+import { LAYOUT_DEFAULTS, resolveStartupPreferences, runTui, type TuiRenderHandle } from '../src/tui.js'
 import { footerLine } from '../src/ui/chrome.js'
 import { SessionController } from '../src/ui/controller.js'
 import { plain } from '../src/ui/lines.js'
@@ -356,5 +356,53 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     } finally {
       restoreTty()
     }
+  })
+})
+
+describe('resolveStartupPreferences', () => {
+  const empty = {} as NodeJS.ProcessEnv
+
+  it('falls back to the built-in layout defaults when nothing is set anywhere', () => {
+    const merged = resolveStartupPreferences({}, {}, empty)
+    expect(merged.theme).toBe('auto')
+    expect(merged.rail).toBe(LAYOUT_DEFAULTS.rail)
+    expect(merged.timelineRail).toBe(LAYOUT_DEFAULTS.timelineRail)
+    expect(merged.banner).toBe(LAYOUT_DEFAULTS.banner)
+    expect(merged.density).toBe(LAYOUT_DEFAULTS.density)
+    expect(merged.footer).toBe(LAYOUT_DEFAULTS.footer)
+    expect(LAYOUT_DEFAULTS).toEqual({
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
+  })
+
+  it('fills missing knobs from config.toml [ui] defaults and lets preferences.json win', () => {
+    const ui = { theme: 'tokyo-night', rail: 'spineless', timelineRail: 'off', banner: 'compact', density: 'compact', footer: 'minimal' } as const
+    const fromConfig = resolveStartupPreferences({}, ui, empty)
+    expect(fromConfig).toMatchObject(ui)
+    const fromPrefs = resolveStartupPreferences(
+      { theme: 'light', rail: 'freehand', banner: 'hidden', density: 'comfortable', footer: 'full' },
+      ui,
+      empty,
+    )
+    expect(fromPrefs.theme).toBe('light')
+    expect(fromPrefs.rail).toBe('freehand')
+    expect(fromPrefs.banner).toBe('hidden')
+    expect(fromPrefs.density).toBe('comfortable')
+    expect(fromPrefs.footer).toBe('full')
+    // The knob preferences.json omits still falls back to the config default.
+    expect(fromPrefs.timelineRail).toBe('off')
+  })
+
+  it('lets DSH_TUI_THEME win over both the saved file and the config default', () => {
+    const merged = resolveStartupPreferences(
+      { theme: 'dark', rail: 'spineless' },
+      { theme: 'tokyo-night', rail: 'freehand' },
+      { DSH_TUI_THEME: ' Light ' } as NodeJS.ProcessEnv,
+    )
+    expect(merged.theme).toBe('light')
+    // The env override only covers the theme: layout knobs stay saved/config choices.
+    expect(merged.rail).toBe('spineless')
+    // An env value the theme registry does not accept is ignored.
+    expect(resolveStartupPreferences({ theme: 'dark' }, {}, { DSH_TUI_THEME: 'solarized' } as NodeJS.ProcessEnv).theme).toBe('dark')
   })
 })

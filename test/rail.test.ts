@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyRail, computeRail, railEligible, RAIL_WIDTH, type RailCell, type RailTurn } from '../src/ui/rail.js'
+import { applyRail, computeRail, railColumns, railEligible, RAIL_WIDTH, type RailCell, type RailTurn } from '../src/ui/rail.js'
 import { cellWidth, plain, sanitizeRow, type RenderedLine, type Span } from '../src/ui/lines.js'
 import { safeRows } from '../src/ui/App.js'
 
@@ -24,6 +24,20 @@ describe('railEligible', () => {
   it('refuses a one-turn session', () => {
     expect(railEligible({ ...base, turnCount: 1 })).toBe(false)
     expect(railEligible({ ...base, turnCount: 0 })).toBe(false)
+  })
+
+  it('never draws a rail when the timelineRail knob is off', () => {
+    expect(railEligible({ ...base, timelineRail: 'off' })).toBe(false)
+    expect(railEligible({ ...base, timelineRail: 'auto' })).toBe(true)
+  })
+
+  it('reclaims the two rail columns when timelineRail is off or the mode is not fullscreen', () => {
+    expect(railColumns(120, true, 'auto')).toBe(RAIL_WIDTH)
+    expect(railColumns(120, true, 'off')).toBe(0)
+    expect(railColumns(120, false, 'auto')).toBe(0)
+    expect(railColumns(59, true, 'auto')).toBe(0)
+    // A missing mode keeps the `auto` default.
+    expect(railColumns(60, true)).toBe(RAIL_WIDTH)
   })
 
   it('refuses a viewport too short for chevrons and a tick', () => {

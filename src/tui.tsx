@@ -6,11 +6,14 @@ import type { Connection, ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
-import { PALETTES, envThemeOverride, probeTerminalTheme, resolveTheme } from './ui/theme.js'
-import type { ThemeName } from './ui/theme.js'
+import { envThemeOverride, probeTerminalTheme, resolveThemeEntry, turnRailById } from './ui/theme.js'
+import type { BannerStyle, DensityStyle, Palette, TurnRail, TurnRailStyle, TimelineRailMode, FooterStyle } from './ui/theme.js'
+import { loadThemeConfig } from './ui/custom-themes.js'
+import type { UiDefaults } from './ui/custom-themes.js'
 import { cleanupExternalEditorTempDirs, isExternalEditorOpen, terminateExternalEditors } from './core/editor.js'
 import { markTuiExiting } from './ui/shutdown.js'
 import { loadPreferences } from './state/preferences.js'
+import type { ThemePreference, TuiPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import { effectiveSecretValues, redactSecrets } from './core/redact.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
@@ -152,6 +155,44 @@ export function applyTuiSignal(
   return 'shutdown'
 }
 
+/** The built-in layout defaults every knob falls back to: `/config` menu order, defaults first. */
+export const LAYOUT_DEFAULTS: Readonly<{
+  rail: TurnRailStyle
+  timelineRail: TimelineRailMode
+  banner: BannerStyle
+  density: DensityStyle
+  footer: FooterStyle
+}> = {
+  rail: 'freehand',
+  timelineRail: 'auto',
+  banner: 'full',
+  density: 'comfortable',
+  footer: 'full',
+}
+
+/**
+ * Merge the saved `preferences.json` with the `config.toml [ui]` defaults at TUI start.
+ *
+ * Precedence, highest first: `DSH_TUI_THEME` env > `preferences.json` > `config.toml [ui]`
+ * > the built-in defaults (`auto`, `freehand`, `auto`, `full`, `comfortable`, `full`). The
+ * env override only covers the theme: layout knobs are a saved/config choice.
+ */
+export function resolveStartupPreferences(
+  prefs: TuiPreferences,
+  ui: UiDefaults,
+  env: NodeJS.ProcessEnv = process.env,
+): TuiPreferences {
+  return {
+    ...prefs,
+    theme: envThemeOverride(env) ?? prefs.theme ?? ui.theme ?? 'auto',
+    rail: prefs.rail ?? ui.rail ?? LAYOUT_DEFAULTS.rail,
+    timelineRail: prefs.timelineRail ?? ui.timelineRail ?? LAYOUT_DEFAULTS.timelineRail,
+    banner: prefs.banner ?? ui.banner ?? LAYOUT_DEFAULTS.banner,
+    density: prefs.density ?? ui.density ?? LAYOUT_DEFAULTS.density,
+    footer: prefs.footer ?? ui.footer ?? LAYOUT_DEFAULTS.footer,
+  }
+}
+
 export async function runTui(options: TuiOptions): Promise<number> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
     console.error('the interactive UI needs a TTY (try `dst raw <prompt>`)')
@@ -159,9 +200,13 @@ export async function runTui(options: TuiOptions): Promise<number> {
   }
   // Preferences are a convenience like history: a missing, corrupt or unwritable
   // file yields defaults here and is reported only when the user changes something.
-  const { prefs } = loadPreferences()
+  // The config.toml theme configuration is read here, on the TUI-only path (the CLI fast
+  // paths never import it), and its `[ui]` defaults fill whatever preferences.json omits.
+  const { prefs: storedPrefs } = loadPreferences()
+  const themeConfig = loadThemeConfig()
+  const prefs = resolveStartupPreferences(storedPrefs, themeConfig.ui)
   const fullscreen = options.fullscreen === true
-  const themePreference = envThemeOverride() ?? prefs.theme ?? 'auto'
+  const themePreference: ThemePreference = prefs.theme ?? 'auto'
   const connectFn = options.connect ?? connect
   const probeFn = options.probeTheme ?? probeTerminalTheme
   const renderApp = options.renderApp
@@ -279,6 +324,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // once (`Connecting to <profile>…`), the composer is editable, and input submitted now is
   // queued by the controller and dispatched when `attach()` adopts the connection.
   const controller = SessionController.pending(options.target)
+  // Non-fatal `config.toml` theme warnings (a skipped malformed custom theme, an invalid
+  // `[ui]` value) surface once as startup notices instead of being swallowed silently.
+  for (const warning of themeConfig.warnings) controller.addNotice(warning, 'warn')
   // The saved reasoning-summary verbosity applies from the first frame, so a resumed session
   // and a fresh one start folded the way the user left them.
   if (prefs.thinking !== undefined) controller.setThinking(prefs.thinking)
@@ -314,12 +362,17 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const stopProgramStatus = controller.subscribe(syncProgramStatus)
   const clearOnExit = (): void => { programStatus.clear() }
   process.once('exit', clearOnExit)
-  // The palette the app is showing right now, so the exiting transcript matches it.
-  // `prefs.theme` may also name a custom `config.toml` theme: `resolveTheme` knows only the
-  // built-in preferences, so any other id resolves from the terminal polarity here.
-  const builtinPreference = (pref: string): 'auto' | 'dark' | 'light' =>
-    (pref === 'dark' || pref === 'light' ? pref : 'auto')
-  let activeTheme: ThemeName = resolveTheme(builtinPreference(themePreference), detected).resolved
+  // The palette and layout the app is showing right now, so the exiting transcript matches
+  // it. The preference may name any curated built-in palette or a custom `config.toml`
+  // theme: it resolves against the config's registry (`auto` follows the probed terminal,
+  // an unknown or deleted id falls back to `auto`).
+  const themeEntry = resolveThemeEntry(themePreference, detected, themeConfig.registry, themeConfig.autoPair)
+  let activePalette: Palette = themeEntry.palette
+  let activeLayout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle } = {
+    rail: turnRailById(prefs.rail),
+    banner: prefs.banner ?? LAYOUT_DEFAULTS.banner,
+    density: prefs.density ?? LAYOUT_DEFAULTS.density,
+  }
   const altScreen = createAltScreenSession(sequence => { process.stdout.write(sequence) })
   if (fullscreen) {
     // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen is
@@ -377,9 +430,13 @@ export async function runTui(options: TuiOptions): Promise<number> {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
     initialPreferences: prefs,
+    themeRegistry: themeConfig.registry,
+    themeAutoPair: themeConfig.autoPair,
     ...(detected === undefined ? {} : { initialDetectedTheme: detected }),
     // `/theme` and `/config` change the live palette; the exit transcript follows it.
-    onThemeChange: (theme: ThemeName) => { activeTheme = theme },
+    onThemeChange: (_theme, palette) => { activePalette = palette },
+    // The exit transcript follows the live rail/banner/density knobs too.
+    onLayoutChange: layout => { activeLayout = layout },
     // 60 fps (`maxFps: 60`): Ink's default 30 fps throttles a click to a fresh frame ~34 ms
     // later, which a click-to-fold on a long transcript pays on every toggle (v0.5.6
     // Phase 1, deliverable 5). The activity tick still runs at 50 ms — this only removes
@@ -452,7 +509,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
       process.off('exit', altScreen.leaveOnExit)
       altScreen.leave()
       if (connectFailure === undefined) {
-        const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[activeTheme])
+        const dump = plainTranscript(
+          controller.getSnapshot(), process.stdout.columns ?? 100, activePalette, 1000, activeLayout,
+        )
         if (dump.length > 0) process.stdout.write(dump + '\n')
       }
     }

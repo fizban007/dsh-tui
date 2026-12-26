@@ -75,6 +75,8 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
   const quiet: { dim?: boolean } = dim ? { dim: true } : {}
   const out: RenderedLine[] = []
   const indentWidth = cellWidth(indent)
+  // A whitespace-only gutter (the spineless rail) stays plain cells: no rule colour.
+  const indentSpan: Span = indent.trim().length === 0 ? { text: indent } : { text: indent, color: 'rule' }
   const push = (spans: Span[], click: ClickTarget | undefined = target, softWrap = false): void => {
     out.push({
       spans: mergeSpans(spans),
@@ -90,12 +92,12 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
     const room = Math.max(4, width - indentWidth - prefixWidth)
     const lead: Span[] = prefix.length === 0 ? [] : [{ text: prefix }]
     for (const row of wrapParagraphs(body, room)) {
-      push([{ text: indent, color: 'rule' }, ...lead.map(span => ({ ...span })), ...row.spans], click, row.softWrap === true)
+      push([indentSpan, ...lead.map(span => ({ ...span })), ...row.spans], click, row.softWrap === true)
     }
   }
   for (const line of markdownLines(flare.summary, bodyWidth)) {
     const styled = line.spans.map(span => failed ? { ...span, color: 'err' } : { ...span, ...quiet })
-    push([{ text: indent, color: 'rule' }, ...styled], target, line.softWrap === true)
+    push([indentSpan, ...styled], target, line.softWrap === true)
   }
   const pinsFold = style.pinsFold
   const hasPinBlock = flare.pins.length > 0 || flare.droppedPins > 0 || flare.imagePins.length > 0
@@ -130,7 +132,7 @@ export function flareResultLines(flare: FlareWorkerResult, width: number, failed
         // fold toggle the snippet is dimmed, so the answer above stays the card's voice.
         const snippet: Span = pinsFold === undefined ? { text: pin.snippet, ...quiet } : { text: pin.snippet, dim: true }
         for (const row of wrapParagraphs([snippet], Math.max(4, width - indentWidth - 2))) {
-          push([{ text: indent, color: 'rule' }, { text: '  ' }, ...row.spans], pinClick, row.softWrap === true)
+          push([indentSpan, { text: '  ' }, ...row.spans], pinClick, row.softWrap === true)
         }
       }
       if (flare.imagePins.length > 0) {

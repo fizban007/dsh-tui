@@ -349,7 +349,8 @@ export function renderUnifiedDiff(
     }
 
     const spans: Span[] = [
-      { text: indent, color: 'rule', ...(bg === undefined ? {} : { bg }) },
+      // A whitespace-only indent (the spineless rail) stays plain cells: no rule colour.
+      { text: indent, ...(indent.trim().length === 0 ? {} : { color: 'rule' as const }), ...(bg === undefined ? {} : { bg }) },
       { text: sign, color: color ?? 'dim', bold: true, ...(bg === undefined ? {} : { bg }) },
       { text: ' ', ...(bg === undefined ? {} : { bg }) },
       ...body,

@@ -5,6 +5,7 @@
  * returns the cells plus the click targets App routes.
  */
 import { cellWidth, fitText, mergeSpans, type RenderedLine, type Span } from './text.js'
+import type { TimelineRailMode } from './theme.js'
 
 /** A user turn as the rail sees it: the transcript row its prompt starts on. */
 export interface RailTurn {
@@ -35,19 +36,33 @@ const BLANK = '  '
 
 /**
  * Whether a transcript is worth a rail at all: a narrow terminal spends too much of its
- * width on it, a one-turn session has nothing to jump between, and a transcript that
- * fits the viewport never scrolls.
+ * width on it, a one-turn session has nothing to jump between, a transcript that fits the
+ * viewport never scrolls, and the `timelineRail: 'off'` layout knob disables it outright
+ * (the two reserved columns are then reclaimed by the transcript).
  */
 export function railEligible(geometry: {
   turnCount: number
   width: number
   viewportHeight: number
   contentHeight: number
+  /** The `timelineRail` layout knob: `'off'` never draws a rail. */
+  timelineRail?: TimelineRailMode
 }): boolean {
+  if (geometry.timelineRail === 'off') return false
   return geometry.width >= 60
     && geometry.turnCount >= 2
     && geometry.viewportHeight >= 3
     && geometry.contentHeight > geometry.viewportHeight
+}
+
+/**
+ * The columns the transcript reserves for the rail: `RAIL_WIDTH` when a fullscreen
+ * terminal is wide enough and the `timelineRail` knob is not `'off'`, else zero.
+ * {@link railEligible} decides whether a rail is actually drawn inside those columns.
+ */
+export function railColumns(width: number, fullscreen: boolean, timelineRail: TimelineRailMode = 'auto'): number {
+  if (!fullscreen || timelineRail === 'off' || width < 60) return 0
+  return RAIL_WIDTH
 }
 
 /**

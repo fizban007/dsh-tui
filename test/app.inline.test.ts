@@ -16,7 +16,7 @@ import { editInExternalEditor } from '../src/core/editor.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../src/core/gitDiff.js'
 import { writeSessionExport } from '../src/core/export.js'
 import type { TuiPreferences } from '../src/state/preferences.js'
-import type { ThemeName } from '../src/ui/theme.js'
+import { BUILTIN_THEMES, type ThemeMeta, type ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { markTuiExiting, resetTuiExiting } from '../src/ui/shutdown.js'
@@ -2747,6 +2747,8 @@ describe('Wave 1A: /theme and /config preferences', () => {
     initialDetectedTheme?: ThemeName
     onThemeChange?: (theme: ThemeName) => void
     persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+    /** A custom registry (`config.toml [themes.*]`); defaults to the built-ins alone. */
+    themeRegistry?: readonly ThemeMeta[]
   }
 
   /**
@@ -2765,6 +2767,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
       ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
       ...(props.initialDetectedTheme === undefined ? {} : { initialDetectedTheme: props.initialDetectedTheme }),
       ...(props.onThemeChange === undefined ? {} : { onThemeChange: props.onThemeChange }),
+      ...(props.themeRegistry === undefined ? {} : { themeRegistry: props.themeRegistry }),
       persistPreferences: props.persistPreferences ?? (() => ({ ok: true })),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -2813,7 +2816,10 @@ describe('Wave 1A: /theme and /config preferences', () => {
     // `auto` follows the background the probe reported before Ink took over stdin.
     expect(themes).toEqual(['light'])
     await runCommand(stdin, '/theme dark')
-    expect(saved).toEqual([{ theme: 'dark', thinking: 'titles', mouse: true, expanded: false }])
+    expect(saved).toEqual([{
+      theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    }])
     // The exit-time transcript palette follows the theme that was live, not the probe.
     expect(themes).toEqual(['light', 'dark'])
     app.unmount()
@@ -2855,7 +2861,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     })
     await tick()
     await runCommand(stdin, '/theme sepia')
-    expect(notices).toContainEqual(['Usage: /theme [auto|dark|light]', 'dim'])
+    expect(notices).toContainEqual(['Unknown theme: sepia · run /theme to pick one from the list', 'dim'])
     expect(saved).toEqual([])
     expect(themes).toEqual(['light'])
     app.unmount()
@@ -2874,10 +2880,14 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     const frame = stdout.lastFrame()
     expect(frame).toContain('Auto (terminal: light)')
-    expect(frame).toContain('Dark')
-    expect(frame).toContain('Light')
-    // The row on the band is the one the saved preference already picks.
-    expect(frame).toContain('❯ Dark')
+    expect(frame).toContain('FreeHand Dark')
+    expect(frame).toContain('FreeHand Light')
+    // The row on the band is the one the saved preference already picks, and its detail
+    // carries the committed-theme marker.
+    expect(frame).toContain('❯ FreeHand Dark')
+    expect(frame).toContain('active · dark')
+    // The picker is filterable, so the hint advertises typing to filter.
+    expect(frame).toContain('type to filter')
     expect(frame).toContain('esc cancel')
   })
 
@@ -2933,7 +2943,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     expect(frame).toContain('fullscreen only')
   })
 
-  it('/config toggles Theme live, persists it and keeps the panel open', async () => {
+  it('/config opens the live-preview theme picker from its Theme row and commits the choice', async () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const { saved, persist } = captureSaves()
     const { app, stdin, stdout } = mountWith(controller, {
@@ -2943,16 +2953,26 @@ describe('Wave 1A: /theme and /config preferences', () => {
     })
     await tick()
     await runCommand(stdin, '/config')
-    // Row 1 — Theme cycles auto -> dark.
+    // Row 1 — Theme replaces the panel with the live-preview `/theme` picker.
     stdin.write('\r')
     await tick()
-    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'titles', mouse: true, expanded: false })
+    // Nothing has been written while the picker is merely open.
+    expect(saved).toEqual([])
+    // ↓ to FreeHand Dark and Enter commits it.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)).toEqual({
+      theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
     app.unmount()
     await tick()
-    // The panel was still open on the Theme row, now showing the new value.
     const frame = stdout.lastFrame()
-    expect(frame).toContain('Preferences')
-    expect(frame).toMatch(/❯ Theme\s+dark\b/)
+    expect(frame).toContain('Theme: dark')
+    // The theme picker replaced the panel rather than layering over it.
+    expect(frame).not.toContain('Preferences')
   })
 
   it('/config toggles Thinking and Tool output live inside one open panel', async () => {
@@ -2966,20 +2986,29 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     await runCommand(stdin, '/config')
 
-    // Row 2 — Thinking cycles titles -> full through the controller.
-    stdin.write('\x1b[B')
-    await tick()
+    // Row 7 — Thinking cycles titles -> full through the controller (six layout rows sit
+    // between Theme and Thinking).
+    for (let i = 0; i < 6; i += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
     stdin.write('\r')
     await tick()
     expect(thinking).toEqual(['full'])
-    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: false })
+    expect(saved.at(-1)).toEqual({
+      theme: 'dark', thinking: 'full', mouse: true, expanded: false,
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
 
-    // Row 3 — Tool output toggles compact -> expanded in the same panel.
+    // Row 8 — Tool output toggles compact -> expanded in the same panel.
     stdin.write('\x1b[B')
     await tick()
     stdin.write('\r')
     await tick()
-    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: true })
+    expect(saved.at(-1)).toEqual({
+      theme: 'dark', thinking: 'full', mouse: true, expanded: true,
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
 
     app.unmount()
     await tick()
@@ -3007,12 +3036,11 @@ describe('Wave 1A: /theme and /config preferences', () => {
       })
       await tick()
       await runCommand(stdin, '/config')
-      stdin.write('\x1b[B')
-      await tick()
-      stdin.write('\x1b[B')
-      await tick()
-      stdin.write('\x1b[B')
-      await tick()
+      // Down past the six layout rows to Mouse capture (last row).
+      for (let i = 0; i < 8; i += 1) {
+        stdin.write('\x1b[B')
+        await tick()
+      }
       stdin.write('\r')
       await tick()
       // Inline mode never entered the alternate screen: the row refuses to toggle.
@@ -3050,12 +3078,11 @@ describe('Wave 1A: /theme and /config preferences', () => {
       })
       await tick()
       await runCommand(stdin, '/config')
-      stdin.write('\x1b[B')
-      await tick()
-      stdin.write('\x1b[B')
-      await tick()
-      stdin.write('\x1b[B')
-      await tick()
+      // Down past the six layout rows to Mouse capture (last row).
+      for (let i = 0; i < 8; i += 1) {
+        stdin.write('\x1b[B')
+        await tick()
+      }
       written.length = 0
       stdin.write('\r')
       await tick()
@@ -3091,17 +3118,26 @@ describe('Wave 1A: /theme and /config preferences', () => {
     })
     await tick()
     await runCommand(stdin, '/config')
-    stdin.write('\r')
-    await tick()
+    // Row 2 — Turn rail cycles freehand -> spineless and attempts the first save.
     stdin.write('\x1b[B')
     await tick()
+    stdin.write('\r')
+    await tick()
+    // Down past the remaining layout rows to Thinking (row 7).
+    for (let i = 0; i < 5; i += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
     stdin.write('\r')
     await tick()
     app.unmount()
     await tick()
     // Both saves were attempted; the live state still moved on.
     expect(saved.length).toBe(2)
-    expect(saved.at(-1)).toEqual({ theme: 'dark', thinking: 'full', mouse: true, expanded: false })
+    expect(saved.at(-1)).toEqual({
+      theme: 'auto', thinking: 'full', mouse: true, expanded: false,
+      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
     expect(thinking).toEqual(['full'])
     expect(notices.filter(([text]) => text.startsWith('preferences not saved:')))
       .toEqual([['preferences not saved: EACCES: permission denied', 'warn']])
@@ -3138,9 +3174,12 @@ describe('Wave 1A: /theme and /config preferences', () => {
     })
     await tick()
     await runCommand(stdin, '/config')
-    // Down past the Theme row to Thinking, toggle it; then Tool output; then Mouse capture.
-    stdin.write('\x1b[B')
-    await tick()
+    // Down past the Theme and layout rows to Thinking (row 7), toggle it; then Tool output;
+    // then Mouse capture.
+    for (let i = 0; i < 6; i += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
     stdin.write('\r')
     await tick()
     stdin.write('\x1b[B')
@@ -3202,6 +3241,131 @@ describe('Wave 1A: /theme and /config preferences', () => {
       spy.mockRestore()
     }
   })
+
+  it('previews the highlighted /theme row live and Esc reverts with zero disk writes', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    // `auto` on a dark terminal resolves to the dark palette.
+    expect(themes).toEqual(['dark'])
+    await runCommand(stdin, '/theme')
+    // Auto -> FreeHand Dark (still dark) -> FreeHand Light: the palette repaints on every
+    // highlight move while nothing is written.
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    expect(themes.at(-1)).toBe('light')
+    expect(saved).toEqual([])
+    // Esc drops the preview: the committed `auto` palette returns, still with zero I/O.
+    stdin.write('\x1b')
+    await escSettle()
+    await tick()
+    expect(themes.at(-1)).toBe('dark')
+    expect(saved).toEqual([])
+    app.unmount()
+    await tick()
+    // The picker closed on Esc rather than staying painted.
+    expect(stdout.lastFrame()).not.toContain('the transcript previews the highlighted palette')
+  })
+
+  it('previews the first row a /theme filter leaves visible and Enter commits it', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const themes: ThemeName[] = []
+    const { app, stdin } = mountWith(controller, {
+      initialPreferences: { theme: 'dark' },
+      initialDetectedTheme: 'dark',
+      onThemeChange: theme => themes.push(theme),
+      persistPreferences: persist,
+    })
+    await tick()
+    expect(themes).toEqual(['dark'])
+    await runCommand(stdin, '/theme')
+    for (const ch of 'latte') {
+      stdin.write(ch)
+      await tick()
+    }
+    // Catppuccin Latte is a light palette: narrowing the filter moved the preview to it.
+    expect(themes.at(-1)).toBe('light')
+    expect(saved).toEqual([])
+    stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)?.theme).toBe('catppuccin-latte')
+    app.unmount()
+    await tick()
+  })
+
+  it('/theme <name> resolves ids, display names, aliases and quoted names through findTheme', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const { app, stdin } = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/theme tokyo_night')
+    expect(saved.at(-1)?.theme).toBe('tokyo-night')
+    await runCommand(stdin, '/theme "Catppuccin Mocha"')
+    expect(saved.at(-1)?.theme).toBe('catppuccin-mocha')
+    await runCommand(stdin, '/theme gruvboxdark')
+    expect(saved.at(-1)?.theme).toBe('gruvbox-dark')
+    // `terminal` is the documented alias for the terminal-native `ansi` palette.
+    await runCommand(stdin, '/theme terminal')
+    expect(saved.at(-1)?.theme).toBe('ansi')
+    app.unmount()
+    await tick()
+  })
+
+  it('lists custom config.toml themes in the /theme picker and commits them by id', async () => {
+    const base = BUILTIN_THEMES[0]!
+    const custom: ThemeMeta = {
+      id: 'my-theme', name: 'My Theme', description: 'custom test palette', polarity: 'dark', palette: base.palette,
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { saved, persist } = captureSaves()
+    const { app, stdin, stdout } = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+      themeRegistry: [...BUILTIN_THEMES, custom],
+    })
+    await tick()
+    await runCommand(stdin, '/theme')
+    // The picker lists the curated catalog; filtering narrows it to the custom theme.
+    for (const ch of 'my-th') {
+      stdin.write(ch)
+      await tick()
+    }
+    // Filtering never writes a preference.
+    expect(saved).toEqual([])
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    expect(frame).toContain('My Theme')
+    expect(frame).toContain('custom test palette')
+
+    // A direct `/theme <id>` resolves the custom theme too and persists it.
+    const second = mountWith(controller, {
+      initialPreferences: { theme: 'auto' },
+      initialDetectedTheme: 'dark',
+      persistPreferences: persist,
+      themeRegistry: [...BUILTIN_THEMES, custom],
+    })
+    await tick()
+    await runCommand(second.stdin, '/theme my-theme')
+    expect(saved.at(-1)?.theme).toBe('my-theme')
+    second.app.unmount()
+    await tick()
+  }, 20_000)
 })
 
 describe('local shell passthrough ! (Wave 2A)', () => {
@@ -7212,4 +7376,407 @@ describe('rapid click-to-fold clicks (v0.5.6 Phase 1, deliverable 5)', () => {
     app.unmount()
     await tick()
   }, 20_000)
+})
+
+describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline StaticFeed layoutKey', () => {
+  /** Ink buffers a lone ESC until its escape-sequence timeout flushes it. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 60) })
+
+  /** Every visible glyph the FreeHand spine draws; none may appear under `rail: 'spineless'`. */
+  const SPINE_GLYPHS = /[│┆├╰]/
+
+  const plainFrame = (frame: string): string => frame
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+
+  /**
+   * The last fullscreen frame that painted anything: a repaint can be followed by an
+   * escape-only write (cursor bookkeeping), which `lastFrame()` would hand back as ''.
+   */
+  function lastScreen(stdout: Capture): string {
+    const frames = stdout.frames()
+    for (let index = frames.length - 1; index >= 0; index -= 1) {
+      const plain = plainFrame(frames[index] ?? '')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  /** Whether a row is a bare rail spacer row (a rule-coloured `│` with nothing else on it). */
+  const isRailSpacerRow = (row: string): boolean => /^\s*│\s*$/.test(row)
+
+  /** Plain rows a frame printed: escapes stripped, blanks dropped. */
+  function printedLines(text: string): string[] {
+    return plainFrame(text)
+      .split('\n')
+      .map(row => row.trimEnd())
+      .filter(row => row.length > 0)
+  }
+
+  /**
+   * The committed (`<Static>`) rows as of the last frame Ink wrote: non-TTY Ink re-emits the
+   * whole committed row list with every frame, and the final unmount frame appends the bottom
+   * chrome (rules, composer, footer), so the transcript is the suffix before that chrome.
+   */
+  function lastCommittedRows(text: string): string[] {
+    const rows = printedLines(text)
+    const chromeAt = rows.findIndex(row => /^─{8,}$/.test(row) || row.startsWith(' DSH '))
+    const content = chromeAt === -1 ? rows : rows.slice(0, chromeAt)
+    const first = content[0]
+    if (first === undefined) return content
+    let start = 0
+    for (let index = content.length - 1; index > 0; index -= 1) {
+      if (content[index] === first) { start = index; break }
+    }
+    return content.slice(start)
+  }
+
+  /** `DSH_TUI_THEME` overrides every saved preference: keep it out of these tests. */
+  let savedThemeEnv: string | undefined
+  beforeEach(() => {
+    savedThemeEnv = process.env.DSH_TUI_THEME
+    delete process.env.DSH_TUI_THEME
+  })
+  afterEach(() => {
+    if (savedThemeEnv === undefined) delete process.env.DSH_TUI_THEME
+    else process.env.DSH_TUI_THEME = savedThemeEnv
+  })
+
+  /** Mount the App at an explicit geometry with preference props and a save-capture stub. */
+  function mountLayout(
+    controller: SessionController,
+    props: {
+      fullscreen?: boolean
+      columns?: number
+      rows?: number
+      initialPreferences?: TuiPreferences
+      persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+    } = {},
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = props.columns ?? 100
+    stdout.rows = props.rows ?? 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: props.fullscreen === true,
+      ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
+      persistPreferences: props.persistPreferences ?? (() => ({ ok: true })),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  const runCommand = async (stdin: PassThrough, command: string): Promise<void> => {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+  }
+
+  const down = async (stdin: PassThrough, times = 1): Promise<void> => {
+    for (let i = 0; i < times; i += 1) {
+      stdin.write('\x1b[B')
+      await tick()
+    }
+  }
+
+  it('/config cycles all five layout knobs and persists each change atomically', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const saved: TuiPreferences[] = []
+    const { app, stdin, stdout } = mountLayout(controller, {
+      initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
+      persistPreferences: prefs => { saved.push(prefs); return { ok: true } },
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+
+    // Row 1 — Turn rail: freehand -> spineless -> freehand.
+    await down(stdin)
+    await press(stdin, '\r')
+    expect(saved.at(-1)).toEqual({
+      theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
+      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+    })
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.rail).toBe('freehand')
+
+    // Row 2 — Timeline rail: auto -> off -> auto.
+    await down(stdin)
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.timelineRail).toBe('off')
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.timelineRail).toBe('auto')
+
+    // Row 3 — Header banner: full -> compact -> hidden -> full.
+    await down(stdin)
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.banner).toBe('compact')
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.banner).toBe('hidden')
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.banner).toBe('full')
+
+    // Row 4 — Density: comfortable -> compact -> comfortable.
+    await down(stdin)
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.density).toBe('compact')
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.density).toBe('comfortable')
+
+    // Row 5 — Footer: full -> minimal -> full.
+    await down(stdin)
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.footer).toBe('minimal')
+    await press(stdin, '\r')
+    expect(saved.at(-1)?.footer).toBe('full')
+
+    // Each of the eleven clicks wrote one complete preference set and touched no other knob.
+    expect(saved).toHaveLength(11)
+    for (const entry of saved) {
+      expect(entry).toMatchObject({ theme: 'auto', thinking: 'titles', mouse: true, expanded: false })
+    }
+    app.unmount()
+    await tick()
+    const frame = stdout.lastFrame()
+    // The panel stayed on the Footer row rather than closing, its rows reading their live values.
+    expect(frame).toContain('Preferences')
+    expect(frame).toMatch(/❯ Footer\s+full\b/)
+    expect(frame).toMatch(/Turn rail\s+freehand\b/)
+    expect(frame).toMatch(/Timeline rail\s+auto\b/)
+    expect(frame).toMatch(/Header banner\s+full\b/)
+    expect(frame).toMatch(/Density\s+comfortable\b/)
+  }, 20_000)
+
+  it('/config layout toggles repaint the fullscreen frame (compact and hidden banner, compact density, minimal footer)', async () => {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 2, kind: 'user', text: 'first prompt' },
+      { id: 3, kind: 'assistant', text: 'first answer' },
+      { id: 4, kind: 'turn-end', outcome: 'completed' },
+    ]
+    const state = baseState(items, {
+      status: 'idle', inFlight: false, tokensPerSec: 12.3,
+      usage: { inputTokens: 100, cacheReadTokens: 50 }, contextWindow: 1000,
+    })
+
+    /**
+     * Mount fullscreen, optionally toggle layout knobs through `/config` and close the panel
+     * with Esc, then unmount so Ink flushes the frame the transcript was painted in.
+     */
+    const frameAfter = async (keys?: (stdin: PassThrough) => Promise<void>): Promise<string> => {
+      const { controller } = fakeController(state)
+      const mounted = mountLayout(controller, { fullscreen: true, columns: 100, rows: 30 })
+      await tick()
+      await tick()
+      if (keys !== undefined) {
+        await keys(mounted.stdin)
+        mounted.stdin.write('\x1b')
+        await escSettle()
+        await tick()
+      }
+      mounted.app.unmount()
+      await tick()
+      return mounted.stdout.text()
+    }
+
+    // Default layout: the full wordmark block, rail spacers between the turn's blocks and the
+    // full footer telemetry.
+    const defaults = printedLines(await frameAfter())
+    const defaultsText = defaults.join('\n')
+    expect(defaultsText).toContain('v0.0.0')
+    expect(defaultsText).toContain('12.3 tok/s')
+    expect(defaultsText).toContain('hit 33%')
+    const defaultsPromptAt = defaults.findIndex(row => row.includes('first prompt'))
+    expect(defaultsPromptAt).toBeGreaterThanOrEqual(0)
+    expect(isRailSpacerRow(defaults[defaultsPromptAt + 1] ?? '')).toBe(true)
+
+    // Row 3 — Header banner -> compact: one metadata row replaces the whole wordmark block.
+    const compact = printedLines(await frameAfter(async (stdin) => {
+      await runCommand(stdin, '/config')
+      await down(stdin, 3)
+      await press(stdin, '\r')
+    })).join('\n')
+    expect(compact).toContain('dsh-tui · test · /tmp/proj')
+    expect(compact).not.toContain('v0.0.0')
+    expect(compact).toContain('12.3 tok/s')
+
+    // Row 3 twice -> hidden, Row 4 — Density -> compact, Row 5 — Footer -> minimal.
+    const trimmed = printedLines(await frameAfter(async (stdin) => {
+      await runCommand(stdin, '/config')
+      await down(stdin, 3)
+      await press(stdin, '\r') // compact
+      await press(stdin, '\r') // hidden
+      await down(stdin) // Density
+      await press(stdin, '\r') // compact
+      await down(stdin) // Footer
+      await press(stdin, '\r') // minimal
+    }))
+    const trimmedText = trimmed.join('\n')
+    expect(trimmedText).not.toContain('dsh-tui · test · /tmp/proj')
+    expect(trimmedText).not.toContain('v0.0.0')
+    // Compact density: no bare rail spacer row anywhere in the transcript.
+    expect(trimmed.filter(isRailSpacerRow)).toEqual([])
+    const trimmedPromptAt = trimmed.findIndex(row => row.includes('first prompt'))
+    expect(trimmedPromptAt).toBeGreaterThanOrEqual(0)
+    expect(trimmed.slice(trimmedPromptAt + 1).find(row => row.includes('first answer'))).toBeDefined()
+    // Minimal footer: identity badge stays, tok/s and cache hit % drop.
+    expect(trimmedText).toContain(' DSH ')
+    expect(trimmedText).not.toContain('tok/s')
+    expect(trimmedText).not.toContain('hit 33%')
+  }, 30_000)
+
+  it('timelineRail off reclaims the rail two columns in fullscreen and draws no rail glyphs', async () => {
+    // 76 cells is the widest run an assistant row fits at 80 columns with `timelineRail: 'off'`
+    // (80 - the 4-cell ` ├─ ` branch); with the rail's two columns reserved it wraps at 74.
+    const token = 'X'.repeat(76)
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 2, kind: 'user', text: 'alpha prompt' },
+      { id: 3, kind: 'assistant', text: Array.from({ length: 14 }, (_, index) => `answer line ${index + 1}`).join('\n') },
+      { id: 4, kind: 'turn-end', outcome: 'completed' },
+      { id: 5, kind: 'user', text: 'beta prompt' },
+      { id: 6, kind: 'assistant', text: token },
+      { id: 7, kind: 'turn-end', outcome: 'completed' },
+    ]
+    const { controller } = fakeController(baseState(items, { status: 'idle', inFlight: false }))
+
+    const rowsFor = async (timelineRail: 'auto' | 'off'): Promise<string[]> => {
+      const mounted = mountLayout(controller, {
+        fullscreen: true, columns: 80, rows: 16, initialPreferences: { timelineRail },
+      })
+      await tick()
+      await tick()
+      mounted.app.unmount()
+      await tick()
+      return printedLines(mounted.stdout.text())
+    }
+    const xCells = (rows: string[]): number[] =>
+      rows.filter(row => row.includes('X')).map(row => row.replace(/[^X]/g, '').length)
+
+    // `auto`: the rail owns the 2 rightmost columns, so the transcript is laid out at 78 cells
+    // and the 76-cell token wraps after 74 (78 - the 4-cell branch), with the chevrons painted.
+    const autoRows = await rowsFor('auto')
+    expect(autoRows.join('\n')).toContain('▴')
+    expect(xCells(autoRows)).toEqual([74, 2])
+    expect(autoRows.some(row => row.endsWith('▴'))).toBe(true)
+
+    // `off`: no rail glyphs, the transcript reclaims the two columns (80 cells) so the token
+    // fits on one row, and the frame still never exceeds the terminal width.
+    const offRows = await rowsFor('off')
+    const offText = offRows.join('\n')
+    expect(offText).not.toContain('▴')
+    expect(offText).not.toContain('▾')
+    expect(xCells(offRows)).toEqual([76])
+    const tokenRow = offRows.find(row => row.includes('X')) ?? ''
+    expect(cellWidth(tokenRow)).toBe(80)
+    for (const row of offRows) expect(cellWidth(row)).toBeLessThanOrEqual(80)
+  }, 30_000)
+
+  it('inline StaticFeed survives mid-session banner, density and rail changes without duplicating or skipping rows', async () => {
+    const items: SessionState['items'] = [
+      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 2, kind: 'user', text: 'TURN1 PROMPT' },
+      { id: 3, kind: 'assistant', text: 'TURN1 ANSWER' },
+      { id: 4, kind: 'turn-end', outcome: 'completed' },
+      { id: 5, kind: 'user', text: 'TURN2 PROMPT' },
+      { id: 6, kind: 'assistant', text: 'TURN2 ANSWER' },
+      { id: 7, kind: 'turn-end', outcome: 'completed' },
+    ]
+    const first = baseState(items, { status: 'idle', inFlight: false })
+    const { controller, set } = fakeController(first)
+    const { app, stdin, stdout } = mountLayout(controller)
+    await tick()
+    await tick()
+    const before = lastCommittedRows(stdout.text())
+    const joined = before.join('\n')
+    expect(joined).toContain('TURN1 PROMPT')
+    expect(joined).toContain('TURN2 PROMPT')
+    expect(before.filter(row => row === ' │').length).toBeGreaterThan(0)
+
+    // Mid-session: hide the banner (6 rows fewer in the layout of the printed items) and switch
+    // to compact density (intra-turn spacers gone). Neither change re-emits or drops rows.
+    await runCommand(stdin, '/config')
+    await down(stdin, 3)
+    await press(stdin, '\r') // Header banner -> compact
+    await press(stdin, '\r') // Header banner -> hidden
+    await down(stdin) // Density
+    await press(stdin, '\r') // Density -> compact
+    stdin.write('\x1b')
+    await escSettle()
+    await tick()
+    expect(lastCommittedRows(stdout.text())).toEqual(before)
+
+    // The next turn settles in the new layout: its whole block is appended once, with no
+    // re-measure slip skipping the first rows (stale prefix count) and no duplicate emission.
+    const withTurn3: SessionState['items'] = [
+      ...items,
+      { id: 8, kind: 'user', text: 'TURN3 PROMPT' },
+      { id: 9, kind: 'assistant', text: 'FRESH3 ANSWER' },
+      { id: 10, kind: 'turn-end', outcome: 'completed' },
+    ]
+    set({ ...first, items: withTurn3 })
+    await tick()
+    await tick()
+    const grown = lastCommittedRows(stdout.text())
+    expect(grown.slice(0, before.length)).toEqual(before)
+    const fresh = grown.slice(before.length)
+    const freshText = fresh.join('\n')
+    expect(freshText).toContain(' › TURN3 PROMPT')
+    expect(freshText).toContain('FRESH3 ANSWER')
+    // Compact density: the intra-turn rail spacer row is gone, so the new turn commits as its
+    // three content rows alone (the blank inter-turn separator is not a ` │` rail row).
+    expect(fresh.filter(isRailSpacerRow)).toEqual([])
+    expect(fresh).toEqual([' › TURN3 PROMPT', ' ├─ FRESH3 ANSWER', ' ╰─ ✓ Worked for 0s'])
+    expect(fresh.findIndex(row => row.includes('TURN3 PROMPT')))
+      .toBeLessThan(fresh.findIndex(row => row.includes('FRESH3 ANSWER')))
+    expect(grown.filter(row => row.includes('TURN3 PROMPT'))).toHaveLength(1)
+    expect(grown.filter(row => row.includes('FRESH3 ANSWER'))).toHaveLength(1)
+    expect(grown.filter(row => row.includes('TURN1 PROMPT'))).toHaveLength(1)
+    expect(grown.filter(row => row.includes('TURN2 PROMPT'))).toHaveLength(1)
+
+    // Mid-session again: drop the spine entirely (Turn rail -> spineless). The next turn's rows
+    // carry no spine glyph at all, while the rows already printed keep theirs.
+    await runCommand(stdin, '/config')
+    await down(stdin) // Turn rail
+    await press(stdin, '\r') // freehand -> spineless
+    stdin.write('\x1b')
+    await escSettle()
+    await tick()
+    expect(lastCommittedRows(stdout.text())).toEqual(grown)
+
+    const withTurn4: SessionState['items'] = [
+      ...withTurn3,
+      { id: 11, kind: 'user', text: 'TURN4 PROMPT' },
+      { id: 12, kind: 'assistant', text: 'FRESH4 ANSWER' },
+      { id: 13, kind: 'turn-end', outcome: 'completed' },
+    ]
+    set({ ...first, items: withTurn4 })
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const final = lastCommittedRows(stdout.text())
+    expect(final.slice(0, grown.length)).toEqual(grown)
+    const latest = final.slice(grown.length)
+    expect(latest.join('\n')).toContain('TURN4 PROMPT')
+    expect(latest.join('\n')).toContain('FRESH4 ANSWER')
+    for (const row of latest) expect(row).not.toMatch(SPINE_GLYPHS)
+    expect(final.filter(row => row.includes('TURN4 PROMPT'))).toHaveLength(1)
+    expect(final.filter(row => row.includes('FRESH4 ANSWER'))).toHaveLength(1)
+    expect(final.filter(row => row.includes('TURN3 PROMPT'))).toHaveLength(1)
+    expect(final.filter(row => row.includes('TURN1 PROMPT'))).toHaveLength(1)
+    // The earlier rows really were printed under the FreeHand spine.
+    expect(final.slice(0, before.length).join('\n')).toMatch(SPINE_GLYPHS)
+  }, 30_000)
 })

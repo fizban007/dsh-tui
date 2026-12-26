@@ -13,7 +13,7 @@ import {
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { cellWidth } from '../src/ui/lines.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { BUILTIN_THEMES, FREEHAND_RAIL, PALETTES, SPINELESS_RAIL, type Palette } from '../src/ui/theme.js'
 import type { FileCandidate } from '../src/core/files.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
@@ -572,6 +572,172 @@ describe('footer badges through the profile seam (review fix)', () => {
     // Badges count toward the left group's width, so a narrow footer clips instead of overflowing.
     const narrow = footerLine(stateWith(), p, 40, hint, 0, profile).spans.map(span => span.text).join('')
     for (const line of narrow.split('\n')) expect([...line].length).toBeLessThanOrEqual(40)
+  })
+})
+
+describe('layout knobs: turn rail, density, footer chrome and the ANSI badge (v0.6.3 Pass 2)', () => {
+  const showsActivity: ProfileExtension = { id: 'test' }
+  const ansi = BUILTIN_THEMES.find(theme => theme.id === 'ansi')!.palette
+  const now = 5000
+  const hint = { text: '? for shortcuts', flash: false }
+  const SPINE_GLYPHS = ['│', '┆', '├─', '╰─']
+  const hasSpineGlyph = (rows: string[]): boolean => rows.some(row => SPINE_GLYPHS.some(glyph => row.includes(glyph)))
+  const bashState = (): SessionState => stateWith({
+    status: 'running', inFlight: true, runStartedAt: now - 1000,
+    items: [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: now - 1000 }],
+  })
+  const busyState = (): SessionState => stateWith({ status: 'running', inFlight: true, runStartedAt: now - 2000, streamChars: 40 })
+  const telemetryState = (extra: Partial<SessionState> = {}): SessionState => stateWith({
+    usage: { inputTokens: 50_000, outputTokens: 300, cacheReadTokens: 20_000 },
+    contextWindow: 200_000,
+    tokensPerSec: 12.3,
+    ...extra,
+  })
+
+  it('keeps the activity block row accounting while a spineless rail paints no spine anywhere', () => {
+    const state = bashState()
+    const freehand = text(activityLines(state, p, 100, now, showsActivity))
+    expect(freehand[0]).toBe(' ┆')
+    expect(freehand).toHaveLength(4)
+    expect(freehand[2]?.startsWith(' │  $ sleep 3')).toBe(true)
+    expect(freehand[3]).toBe('')
+
+    const spineless = text(activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL))
+    // Same block height (callers size rows from `activityLines().length`), but the cap row is blank.
+    expect(spineless).toHaveLength(4)
+    expect(spineless[0]).toBe('')
+    expect(spineless[2]?.startsWith('  $ sleep 3')).toBe(true)
+    expect(hasSpineGlyph(spineless)).toBe(false)
+    // No zero-content rule-coloured gutter spans survive under the spineless rail.
+    const spinelessLines = activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL)
+    expect(spinelessLines[0]?.spans).toEqual([])
+    expect(spinelessLines[2]?.spans.some(span => span.color === 'rule')).toBe(false)
+
+    // Default rail stays FreeHand; compact density drops only the trailing blank row.
+    expect(text(activityLines(state, p, 100, now, showsActivity))).toEqual(freehand)
+    const compact = text(activityLines(state, p, 100, now, showsActivity, FREEHAND_RAIL, 'compact'))
+    expect(compact).toHaveLength(3)
+    expect(compact[0]).toBe(' ┆')
+    expect(compact.at(-1)).toContain('$ sleep 3')
+    const compactSpineless = text(activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL, 'compact'))
+    expect(compactSpineless).toHaveLength(3)
+    expect(hasSpineGlyph(compactSpineless)).toBe(false)
+  })
+
+  it('sweeps the activity block across 4..120 columns and every rail/density combination without a spine under spineless', () => {
+    const cases: Array<{ state: SessionState; rows: number }> = [
+      { state: bashState(), rows: 1 },
+      { state: busyState(), rows: 0 },
+    ]
+    for (const { state, rows: extraRows } of cases) {
+      for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+        for (const density of ['comfortable', 'compact'] as const) {
+          for (let width = 4; width <= 120; width += 1) {
+            const lines = activityLines(state, p, width, now, showsActivity, rail, density)
+            const rendered = text(lines)
+            // Cap row + activity row (+ the running bash row), plus the trailing blank unless compact.
+            expect(rendered).toHaveLength(2 + extraRows + (density === 'compact' ? 0 : 1))
+            expect(rendered.every(row => !row.includes('\n'))).toBe(true)
+            if (!rail.hasSpine) expect(hasSpineGlyph(rendered), `@${width} ${rail.id} ${density}: ${rendered.join('|')}`).toBe(false)
+            if (width >= 40) {
+              for (const row of rendered) expect(cellWidth(row), `@${width}: ${row}`).toBeLessThanOrEqual(width)
+            }
+          }
+        }
+      }
+    }
+  })
+
+  it('hides tok/s and hit % in a minimal footer while keeping identity, spinner, badges and context pressure', () => {
+    const state = telemetryState()
+    const full = footerLine(state, p, 120, hint, now).spans.map(span => span.text).join('')
+    expect(full).toContain('12.3 tok/s')
+    expect(full).toContain('context 35% 70.0K/200.0K')
+    expect(full).toContain('hit 29%')
+
+    const minimal = footerLine(state, p, 120, hint, now, undefined, 'minimal')
+    const minimalText = minimal.spans.map(span => span.text).join('')
+    expect(minimalText.startsWith(' DSH  / flare local-model · tmp')).toBe(true)
+    expect(minimalText).toContain('? for shortcuts')
+    expect(minimalText).not.toContain('tok/s')
+    expect(minimalText).not.toContain('hit ')
+    expect(minimalText).not.toContain('context 35%')
+    expect(cellWidth(minimalText)).toBe(120)
+
+    // Busy: spinner, clock and Esc hint stay.
+    const working = stateWith({ status: 'running', inFlight: true, runStartedAt: now - 5000 })
+    const busyMinimal = footerLine(working, p, 120, hint, now, undefined, 'minimal').spans.map(span => span.text).join('')
+    expect(busyMinimal).toMatch(/Working… 5s/)
+    expect(busyMinimal).toContain('Esc abort')
+
+    // Profile badges survive the minimal footer.
+    const badgeProfile = {
+      id: 'probe',
+      chrome: { footerBadges: () => [{ text: ' · plan', color: 'warn' as const }] },
+    } as unknown as ProfileExtension
+    const withBadges = footerLine(state, p, 120, hint, now, badgeProfile, 'minimal').spans.map(span => span.text).join('')
+    expect(withBadges).toContain(' · plan')
+    expect(withBadges).not.toContain('tok/s')
+  })
+
+  it('keeps the >=80% and >=95% context pressure warnings in a minimal footer at every width', () => {
+    const warn = telemetryState({ usage: { inputTokens: 170_000, outputTokens: 0, cacheReadTokens: 0 } })
+    const crit = telemetryState({ usage: { inputTokens: 192_000, outputTokens: 0, cacheReadTokens: 0 } })
+    const warnWide = footerLine(warn, p, 120, hint, now, undefined, 'minimal')
+    expect(warnWide.spans.find(span => span.text.includes('context 85%'))).toMatchObject({ color: 'warn' })
+    expect(warnWide.spans.map(span => span.text).join('')).not.toContain('tok/s')
+    const critWide = footerLine(crit, p, 120, hint, now, undefined, 'minimal')
+    expect(critWide.spans.find(span => span.text.includes('context 96%'))).toMatchObject({ color: 'err', bold: true })
+    // Phone widths compact the readout but never drop the warning.
+    for (const width of [40, 32, 24]) {
+      const rows = footerLine(warn, p, width, hint, now, undefined, 'minimal')
+      const row = rows.spans.map(span => span.text).join('')
+      expect(row, `@${width}: ${row}`).toContain('⚠ ctx 85%')
+      expect(rows.spans.find(span => span.text.includes('ctx 85%'))).toMatchObject({ color: 'warn' })
+      expect(cellWidth(row), `@${width}: ${row}`).toBeLessThanOrEqual(width)
+      const criticalRow = footerLine(crit, p, width, hint, now, undefined, 'minimal').spans.map(span => span.text).join('')
+      expect(criticalRow, `@${width}: ${criticalRow}`).toContain('⚠ ctx 96%')
+    }
+  })
+
+  it('inks the badge from the 16-colour palette on an ANSI/adaptive background and keeps hex ink for truecolor', () => {
+    const darkBadge = footerLine(stateWith(), PALETTES.dark, 100, hint, now).spans[0]
+    expect(darkBadge).toMatchObject({ text: ' DSH ', bg: 'code', color: '#0B0B0C', bold: true })
+    const lightBadge = footerLine(stateWith(), PALETTES.light, 100, hint, now).spans[0]
+    expect(lightBadge).toMatchObject({ text: ' DSH ', bg: 'code', color: '#F5F5F2', bold: true })
+
+    const ansiBadge = footerLine(stateWith(), ansi, 100, hint, now).spans[0]
+    expect(ansiBadge).toMatchObject({ text: ' DSH ', bg: 'code', bold: true })
+    // Never a truecolor hex ink over an ANSI background: the ink follows the terminal's own palette.
+    expect(ansiBadge?.color).toBe('black')
+    expect(ansiBadge?.color?.startsWith('#')).toBe(false)
+    // Over the terminal-default background there is no ink to pick: the badge keeps the default fg.
+    const defaultBg = { ...ansi, code: '' }
+    const defaultBadge = footerLine(stateWith(), defaultBg, 100, hint, now).spans[0]
+    expect(defaultBadge).toMatchObject({ text: ' DSH ', bg: 'code', bold: true })
+    expect(defaultBadge?.color).toBeUndefined()
+  })
+
+  it('holds the one-row invariant across every curated palette and width for both footer levels', () => {
+    const state = telemetryState()
+    const pressure = telemetryState({ usage: { inputTokens: 192_000, outputTokens: 0, cacheReadTokens: 1000 } })
+    for (const { id, palette } of BUILTIN_THEMES) {
+      for (const footer of ['full', 'minimal'] as const) {
+        for (const one of [state, pressure]) {
+          for (let width = 4; width <= 120; width += 1) {
+            const line = footerLine(one, palette as Palette, width, hint, now, undefined, footer)
+            const row = line.spans.map(span => span.text).join('')
+            expect(cellWidth(row), `${id} ${footer} @${width}: ${row}`).toBeLessThanOrEqual(width)
+            expect(row).not.toContain('\n')
+            expect(line.spans.every(span => !String(span.color ?? '').includes('NaN'))).toBe(true)
+            if (footer === 'minimal') {
+              expect(row).not.toContain('tok/s')
+              expect(row).not.toContain('hit ')
+            }
+          }
+        }
+      }
+    }
   })
 })
 

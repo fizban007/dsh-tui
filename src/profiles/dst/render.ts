@@ -128,7 +128,7 @@ export function todoListLines(todos: readonly DstTodo[], width: number, indent =
     const body: Span = { text: todo.content, ...(todo.status === 'completed' ? { dim: true } : {}) }
     wrapParagraphs([body], room).forEach((row, rowIndex) => {
       const spans: Span[] = [
-        ...(indent.length === 0 ? [] : [{ text: indent, color: 'rule' }]),
+        ...(indent.length === 0 ? [] : [indent.trim().length === 0 ? { text: indent } : { text: indent, color: 'rule' as const }]),
         rowIndex === 0 ? { text: mark.text, color: mark.color } : { text: '  ' },
         ...row.spans,
       ]

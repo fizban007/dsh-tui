@@ -31,14 +31,19 @@ import {
   pickerShown, PREVIEW_MAX_ROWS,
   profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
-import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
+import { applyRail, computeRail, railColumns, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine, type SearchMatch } from './search.js'
 import type { ApprovalCustomization, ProfileController, ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
 } from './selection.js'
-import { PALETTES, THEME_PREFERENCES, detectTheme, envThemeOverride, type Palette, type ThemeName } from './theme.js'
+import {
+  BANNER_STYLES, BUILTIN_THEMES, DENSITY_STYLES, FOOTER_STYLES, TIMELINE_RAIL_MODES,
+  TURN_RAIL_STYLES, detectTheme, envThemeOverride, findTheme, resolveThemeEntry, turnRailById,
+  type AutoThemePair, type BannerStyle, type DensityStyle, type FooterStyle, type Palette, type ThemeMeta,
+  type ThemeName, type TimelineRailMode, type TurnRail, type TurnRailStyle,
+} from './theme.js'
 import { formatOsc8, hyperlinksSupported, safeHref } from './text.js'
 import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
@@ -49,9 +54,21 @@ function typeError(error: unknown): string {
 }
 
 function resolveColor(palette: Palette, value: string | undefined): string | undefined {
-  if (value === undefined) return undefined
+  // `''` is the terminal-native (`ansi`) palette's way of saying "terminal default": pass
+  // `undefined` through so Ink paints no colour attribute at all instead of `color=""`.
+  if (value === undefined || value === '') return undefined
   return (palette as unknown as Record<string, string>)[value] ?? value
 }
+
+/** The next value of a fixed enum layout knob (wraps around from the last value). */
+function cycleValue<T extends string>(values: readonly T[], current: T): T {
+  const index = values.indexOf(current)
+  return values[(index + 1) % values.length] ?? values[0]!
+}
+
+/** The default theme registry and `auto` pairing when the caller supplies no config.toml. */
+const DEFAULT_THEME_REGISTRY: readonly ThemeMeta[] = BUILTIN_THEMES
+const DEFAULT_AUTO_PAIR: AutoThemePair = {}
 
 /**
  * Paint one row. Hyperlinks are the only escape bytes this component ever adds, and they
@@ -163,6 +180,13 @@ interface StaticFeed {
    * at the current width.
    */
   width: number
+  /**
+   * The layout the printed items' rows were measured through:
+   * `${contentWidth}:${rail.id}:${banner}:${density}`. A change to the terminal width or
+   * to the rail, banner or density knobs mid-session re-measures {@link prefixRows} at the
+   * new layout instead of trusting a stale row count.
+   */
+  layoutKey: string
   /** How many leading transcript items have been printed. */
   items: number
   /**
@@ -428,7 +452,8 @@ interface QuestionFlow {
 
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
-  initialPreferences, initialDetectedTheme, onThemeChange,
+  initialPreferences, initialDetectedTheme, onThemeChange, onLayoutChange,
+  themeRegistry, themeAutoPair,
   persistPreferences = updatePreferences, enableHyperlinks,
   runShell = runLocalShell,
   editExternal = editInExternalEditor,
@@ -443,8 +468,18 @@ export function App({
   initialPreferences?: TuiPreferences
   /** The terminal background probed before Ink took over stdin; `COLORFGBG` when absent. */
   initialDetectedTheme?: ThemeName
-  /** The active palette after a `/theme` or `/config` change, so the exit transcript matches. */
-  onThemeChange?: (theme: ThemeName) => void
+  /**
+   * The active theme after a `/theme` or `/config` change, so the exit transcript matches:
+   * the resolved polarity and the concrete palette (a custom `config.toml` theme's palette
+   * is not one of the built-in ones).
+   */
+  onThemeChange?: (theme: ThemeName, palette: Palette) => void
+  /** The live transcript layout knobs, so the exit transcript matches what the user saw. */
+  onLayoutChange?: (layout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle }) => void
+  /** The theme registry to resolve against (built-ins, plus any custom `config.toml` themes). */
+  themeRegistry?: readonly ThemeMeta[]
+  /** The `auto` dark/light pairing from `config.toml [ui]`. */
+  themeAutoPair?: AutoThemePair
   /**
    * Where `/theme` and `/config` persist. Defaults to `updatePreferences`, which merges
    * the patch into the file, so toggling a preference never wipes a profile's saved
@@ -581,6 +616,35 @@ export function App({
   const livePanel = useRef<BottomPanel | undefined>(undefined)
   const [picker, setPickerState] = useState<PickerInstance | undefined>(undefined)
   /**
+   * The palette the open `/theme` picker highlights, previewed live on the next frame
+   * without ever reaching disk: `Enter` commits it through `applyTheme` (which writes
+   * `preferences.json`), while `Esc`, closing or replacing the picker, or a session switch
+   * drops it so the committed `themePref` applies again with zero I/O.
+   */
+  const [previewTheme, setPreviewThemeState] = useState<ThemePreference | undefined>(undefined)
+  /**
+   * Synchronous mirror of {@link previewTheme}. The picker's highlight moves through
+   * {@link setPicker} before React repaints, so the preview resolves in that same tick: a
+   * coalesced `↓` + `Enter` commits the palette the arrow reached, and a filter edit's
+   * renumbering never leaves a stale preview on screen.
+   */
+  const previewThemeRef = useRef<ThemePreference | undefined>(undefined)
+  const setPreviewTheme = (next: ThemePreference | undefined): void => {
+    if (previewThemeRef.current === next) return
+    previewThemeRef.current = next
+    setPreviewThemeState(next)
+  }
+  /**
+   * The palette value a highlighted theme-picker row stands for, resolved through the
+   * filter exactly the way Enter resolves it: a row the filter hid, or a filter that matches
+   * nothing, previews the committed theme instead of a row the user cannot see.
+   */
+  const previewValueOf = (pickerInstance: Picker): ThemePreference | undefined => {
+    const index = visiblePickerIndex(pickerInstance, pickerInstance.index)
+    const row = index === undefined ? undefined : effectiveRows(pickerInstance)[index]
+    return row?.value as ThemePreference | undefined
+  }
+  /**
    * Open, replace, move, edit or close the active picker.
    *
    * A plain `Picker` value (no `gen`) is a new instance: the generation advances and the
@@ -603,6 +667,8 @@ export function App({
       // bottom-row hit-testing stays off until then (Round-4 T04).
       pickerPress.current = undefined
       livePanel.current = undefined
+      // A closing `/theme` picker drops its live preview: the committed palette repaints.
+      setPreviewTheme(undefined)
       setPickerState(undefined)
       return
     }
@@ -626,6 +692,11 @@ export function App({
       pickerPress.current = undefined
     }
     livePicker.current = { ...resolved, gen }
+    // Only an open `/theme` picker previews a palette: every highlight move (arrow, wheel,
+    // filter edit, click, hover) comes through here, so the preview tracks the row the
+    // picker bands in the same tick. Any other view — or a replacement of the theme picker —
+    // drops the preview so its palette never outlives the picker that showed it.
+    setPreviewTheme(livePicker.current.action === 'theme' ? previewValueOf(livePicker.current) : undefined)
     setPickerState(livePicker.current)
   }
   // The painted mirror of the flow: `liveQuestion` is the authority (see below), this state
@@ -688,6 +759,18 @@ export function App({
   const [themePref, setThemePref] = useState<ThemePreference>(() => envThemeOverride() ?? initialPreferences?.theme ?? 'auto')
   /** What the terminal said its background is; fixed for the mount, probed before Ink. */
   const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
+  // ---- layout knobs (`/config`, `config.toml [ui]`, `preferences.json`) -------------------- //
+  /** Turn-rail geometry: the FreeHand threaded spine or the spineless layout. */
+  const [railStyle, setRailStyle] = useState<TurnRailStyle>(initialPreferences?.rail ?? 'freehand')
+  /** Whether the right-edge timeline rail is drawn when the terminal has room. */
+  const [timelineRailMode, setTimelineRailMode] = useState<TimelineRailMode>(initialPreferences?.timelineRail ?? 'auto')
+  /** Startup banner size: full wordmark, one-line compact metadata or hidden. */
+  const [bannerStyle, setBannerStyle] = useState<BannerStyle>(initialPreferences?.banner ?? 'full')
+  /** Transcript density: `comfortable` keeps spacer rows, `compact` omits intra-turn ones. */
+  const [density, setDensity] = useState<DensityStyle>(initialPreferences?.density ?? 'comfortable')
+  /** Footer chrome: full telemetry or the minimal identity/spinner/warnings row. */
+  const [footerStyle, setFooterStyle] = useState<FooterStyle>(initialPreferences?.footer ?? 'full')
+  const turnRail: TurnRail = turnRailById(railStyle)
   const [expanded, setExpanded] = useState(initialPreferences?.expanded ?? false)
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
@@ -821,7 +904,7 @@ export function App({
    * The append-only rows Ink's `<Static>` has been given this session (S11): rows already
    * printed stay byte-for-byte as printed and only newly settled items' rows are appended.
    */
-  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, items: 0, prefixRows: 0, refs: [], rows: [], generation: 0 })
+  const staticFeed = useRef<StaticFeed>({ sessionId: '', width: 0, layoutKey: '', items: 0, prefixRows: 0, refs: [], rows: [], generation: 0 })
   /**
    * A private render cache for the one question a resize asks: how many rows the items
    * already printed occupy at the new width. Keeping it apart from `renderCache` means the
@@ -854,11 +937,17 @@ export function App({
     }
   }
   const { stdin, internal_eventEmitter } = stdinContext
-  // `themePref` may name a custom `config.toml` theme: the built-in dark/light palettes
-  // apply directly and anything else (`auto`, or a custom id resolved by the theme
-  // registry) falls back to the terminal's detected polarity here.
-  const resolvedTheme: ThemeName = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : detectedTheme
-  const palette = PALETTES[resolvedTheme]
+  // The palette that applies right now: the highlighted `/theme` row while the picker is
+  // previewing, else the committed preference. `themePref` may name any built-in curated
+  // palette or a custom `config.toml` theme, so it resolves against the live registry
+  // (`auto` follows the terminal, an unknown or deleted id falls back to `auto` so a stale
+  // preferences file never breaks startup).
+  const registry = themeRegistry ?? DEFAULT_THEME_REGISTRY
+  const effectiveThemePref: ThemePreference = previewTheme ?? themePref
+  const themeEntry = resolveThemeEntry(effectiveThemePref, detectedTheme, registry, themeAutoPair ?? DEFAULT_AUTO_PAIR)
+  const palette = themeEntry.palette
+  // The polarity the exit transcript (and the `/theme` picker's active marker) reports.
+  const resolvedTheme: ThemeName = themeEntry.polarity === 'light' ? 'light' : 'dark'
   // OSC 8 is opt-out (DSH_TUI_HYPERLINKS=0) and off on terminals that would not open a link:
   // when it is off, a span's `href` is simply never painted.
   const linksEnabled = enableHyperlinks ?? hyperlinksSupported()
@@ -866,7 +955,11 @@ export function App({
   // when the app left, not just what the terminal said at startup.
   const onThemeChangeRef = useRef(onThemeChange)
   onThemeChangeRef.current = onThemeChange
-  useEffect(() => { onThemeChangeRef.current?.(resolvedTheme) }, [resolvedTheme])
+  useEffect(() => { onThemeChangeRef.current?.(resolvedTheme, palette) }, [resolvedTheme, palette])
+  // The exit transcript follows the live layout knobs too (`plainTranscript` in tui.tsx).
+  const onLayoutChangeRef = useRef(onLayoutChange)
+  onLayoutChangeRef.current = onLayoutChange
+  useEffect(() => { onLayoutChangeRef.current?.({ rail: turnRail, banner: bannerStyle, density }) }, [turnRail, bannerStyle, density])
   // An open approval modal re-renders on every timer tick and keypress with the SAME request:
   // the profile's customization is memoised by request identity (id, tool, reason, profile,
   // bridge methods) so a 1 MB Flare reason is not re-split into preview rows every frame.
@@ -920,6 +1013,10 @@ export function App({
     // bottom-row hit-testing stays off until the new session's first frame paints
     // (Round-4 T04).
     livePanel.current = undefined
+    // A `/theme` preview belongs to the session it was opened in: the picker closes and
+    // the preview drops, so the new session paints the committed palette with no write.
+    setPreviewTheme(undefined)
+    if (livePicker.current?.action === 'theme') setPicker(undefined)
     setRewindChoice(undefined); lastEsc.current = undefined
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
@@ -1281,6 +1378,11 @@ export function App({
       thinking: state.thinking,
       mouse: mousePref,
       expanded,
+      rail: railStyle,
+      timelineRail: timelineRailMode,
+      banner: bannerStyle,
+      density,
+      footer: footerStyle,
       ...overrides,
     })
     if (result?.ok !== true && !prefsWarned.current) {
@@ -1292,28 +1394,56 @@ export function App({
   const themeLabel = (pref: ThemePreference): string => (pref === 'auto' ? `auto (${detectedTheme})` : pref)
 
   const applyTheme = (next: ThemePreference): void => {
+    // Committing ends any live preview: the saved choice is now the effective one, so the
+    // repaint that follows the flash paints the committed palette, not the highlighted row.
+    setPreviewTheme(undefined)
     setThemePref(next)
     persistPrefs({ theme: next })
     showFlash(`Theme: ${themeLabel(next)}`, 2)
   }
 
+  /**
+   * The `/theme` picker's rows: `auto`, then the whole registry in catalog order (the 14
+   * curated built-ins plus any custom `config.toml` themes) with display name, id,
+   * description, polarity and an `active` marker on the committed preference. The marker
+   * leads the detail so a narrow terminal's clamp can never cut it off.
+   */
+  const themeRows = (): PickerRow[] => {
+    const autoDetail = themePref === 'auto' ? 'active · follow the terminal background' : 'follow the terminal background'
+    const rows: PickerRow[] = [
+      { label: `Auto (terminal: ${detectedTheme})`, detail: autoDetail, value: 'auto' },
+    ]
+    for (const entry of registry) {
+      const active = themePref === entry.id ? 'active · ' : ''
+      rows.push({
+        label: entry.name,
+        detail: `${active}${entry.id} · ${entry.description} · ${entry.polarity}`,
+        value: entry.id,
+      })
+    }
+    return rows
+  }
+
   const openThemePicker = (): void => {
-    const order: ThemePreference[] = [...THEME_PREFERENCES]
+    const rows = themeRows()
+    const current = rows.findIndex(row => row.value === themePref)
     setPicker({
       action: 'theme', title: 'Theme',
-      rows: [
-        { label: `Auto (terminal: ${detectedTheme})`, detail: 'follow the terminal background', value: 'auto' },
-        { label: 'Dark', detail: 'dark palette', value: 'dark' },
-        { label: 'Light', detail: 'light palette', value: 'light' },
-      ],
-      index: Math.max(0, order.indexOf(themePref)),
-      filter: '', filterable: false,
+      subtitle: 'the transcript previews the highlighted palette · enter saves · esc reverts',
+      rows,
+      index: Math.max(0, current),
+      filter: '', filterable: true,
     })
   }
 
   /** The `/config` panel's rows, read fresh on every render so a toggle shows up immediately. */
   const configRows = (): PickerRow[] => [
     { label: 'Theme', detail: themeLabel(themePref), value: 'theme' },
+    { label: 'Turn rail', detail: railStyle, value: 'rail' },
+    { label: 'Timeline rail', detail: timelineRailMode, value: 'timelineRail' },
+    { label: 'Header banner', detail: bannerStyle, value: 'banner' },
+    { label: 'Density', detail: density, value: 'density' },
+    { label: 'Footer', detail: footerStyle, value: 'footer' },
     { label: 'Thinking', detail: state.thinking, value: 'thinking' },
     { label: 'Tool output', detail: expanded ? 'expanded' : 'compact', value: 'expanded' },
     {
@@ -1686,8 +1816,34 @@ export function App({
       // The panel stays open: every row toggles its value live, shows the new value in its
       // detail and persists, so the next row can be changed without reopening `/config`.
       if (row.value === 'theme') {
-        const next = THEME_PREFERENCES[(THEME_PREFERENCES.indexOf(themePref as typeof THEME_PREFERENCES[number]) + 1) % THEME_PREFERENCES.length] ?? 'auto'
-        applyTheme(next)
+        // The Theme row replaces the panel with the live-preview `/theme` picker: choosing a
+        // palette from a list of 14+ beats cycling blind through the old three-value ring.
+        openThemePicker()
+      } else if (row.value === 'rail') {
+        const next = cycleValue(TURN_RAIL_STYLES, railStyle)
+        setRailStyle(next)
+        persistPrefs({ rail: next })
+        showFlash(`Turn rail: ${next}`, 2)
+      } else if (row.value === 'timelineRail') {
+        const next = cycleValue(TIMELINE_RAIL_MODES, timelineRailMode)
+        setTimelineRailMode(next)
+        persistPrefs({ timelineRail: next })
+        showFlash(`Timeline rail: ${next}`, 2)
+      } else if (row.value === 'banner') {
+        const next = cycleValue(BANNER_STYLES, bannerStyle)
+        setBannerStyle(next)
+        persistPrefs({ banner: next })
+        showFlash(`Header banner: ${next}`, 2)
+      } else if (row.value === 'density') {
+        const next = cycleValue(DENSITY_STYLES, density)
+        setDensity(next)
+        persistPrefs({ density: next })
+        showFlash(`Density: ${next}`, 2)
+      } else if (row.value === 'footer') {
+        const next = cycleValue(FOOTER_STYLES, footerStyle)
+        setFooterStyle(next)
+        persistPrefs({ footer: next })
+        showFlash(`Footer: ${next}`, 2)
       } else if (row.value === 'thinking') {
         const modes: ThinkingMode[] = ['titles', 'full', 'off']
         const next = modes[(modes.indexOf(state.thinking) + 1) % modes.length] ?? 'titles'
@@ -1891,13 +2047,18 @@ export function App({
         break
       }
       case '/theme': {
-        const arg = args.trim().toLowerCase()
+        // Surrounding quotes are stripped so `/theme "Catppuccin Mocha"` resolves like
+        // `/theme catppuccin-mocha`; `findTheme` then matches by id, display name or alias,
+        // case- and separator-insensitively (`terminal` is the `ansi` palette).
+        const arg = args.trim().replace(/^["']|["']$/g, '').trim()
         if (arg.length === 0) { openThemePicker(); break }
-        if (arg !== 'auto' && arg !== 'dark' && arg !== 'light') {
-          controller.addNotice('Usage: /theme [auto|dark|light]', 'dim')
+        if (arg.toLowerCase() === 'auto') { applyTheme('auto'); break }
+        const match = findTheme(arg, registry)
+        if (match === undefined) {
+          controller.addNotice(`Unknown theme: ${arg} · run /theme to pick one from the list`, 'dim')
           break
         }
-        applyTheme(arg)
+        applyTheme(match.id)
         break
       }
       case '/config': openConfigPicker(); break
@@ -2313,7 +2474,9 @@ export function App({
   const folds = { reasoning: reasoningOpen, tools: toolOpen, turns: turnOpen }
   // The fullscreen timeline rail owns the two rightmost columns: the transcript is laid
   // out one narrower so a rail cell can never push a row onto a second screen line.
-  const contentWidth = fullscreen && width >= 60 ? width - RAIL_WIDTH : width
+  // With `timelineRail: 'off'` (or a narrow terminal) the columns are reclaimed instead.
+  const railWidth = railColumns(width, fullscreen, timelineRailMode)
+  const contentWidth = width - railWidth
   // One transcript, one renderer: `buildLogLinesSplit` with `includeStreaming` projects the
   // settled items AND the transient streaming tail (`state.live` / `state.draft`) through
   // the same `TurnBlock` projection, the same block renderers and the same inter-block
@@ -2330,7 +2493,7 @@ export function App({
   const clockNow = Date.now()
   const transcript = buildLogLinesSplit(
     state, contentWidth, expanded, palette, folds, renderCache.current, profile, clockNow,
-    { includeStreaming: true },
+    { includeStreaming: true, rail: turnRail, banner: bannerStyle, density },
   )
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
@@ -2365,7 +2528,9 @@ export function App({
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
-  const activity = activePicker === undefined && !activeTurnCollapsed ? activityLines(state, palette, width, clockNow, profile) : []
+  const activity = activePicker === undefined && !activeTurnCollapsed
+    ? activityLines(state, palette, width, clockNow, profile, turnRail, density)
+    : []
   // Follow-up prompts queued while a turn was busy (Tab): shown above the input so the
   // queue is never a hidden secret, until the turn drains it or the user pops/clears it.
   const queueView = queuedPromptLines(state.queuedPrompts ?? [], width)
@@ -2476,7 +2641,7 @@ export function App({
     : state.hint.length > 0
       ? { text: state.hint, flash: true }
       : { text: '? for shortcuts', flash: false }
-  const footerView = [footerLine(state, palette, width, hint, Date.now(), profile)]
+  const footerView = [footerLine(state, palette, width, hint, Date.now(), profile, footerStyle)]
 
   const rule: RenderedLine = { spans: [{ text: '─'.repeat(width), color: input.startsWith('!') ? 'shell' : 'rule' }] }
   /**
@@ -2589,12 +2754,14 @@ export function App({
   const slice = sliceViewport(logLines, viewportHeight, anchor)
 
   // The timeline rail: only worth its two columns on a terminal wide enough to spare
-  // them, with more than one turn and a transcript that actually scrolls.
-  const rail = fullscreen && railEligible({
+  // them, with more than one turn and a transcript that actually scrolls. With
+  // `timelineRail: 'off'` no columns were reserved and no rail (or mouse hit-test) exists.
+  const rail = fullscreen && railWidth > 0 && railEligible({
     turnCount: transcript.turnOffsets.length,
     width,
     viewportHeight,
     contentHeight: logLines.length,
+    timelineRail: timelineRailMode,
   })
     ? computeRail(transcript.turnOffsets.map(turn => ({ line: turn.line })), slice.above, viewportHeight, slice.maxTop)
     : undefined
@@ -2945,7 +3112,21 @@ export function App({
     }
     if (isMotion(event)) {
       const gesture = selectionGesture.current
-      if (gesture === undefined) return
+      if (gesture === undefined) {
+        // Hovering a row of the open theme picker moves its highlight there, so a pointer
+        // over the list previews each palette live. The row is read off the frame's own
+        // line mapping, and only while the painted picker is still the live instance.
+        const live = livePicker.current
+        if (panelHit && live?.action === 'theme' && pickerView !== undefined && activePicker?.action === 'theme'
+          && live.gen === activePicker.gen && pickerPress.current === undefined) {
+          const lineIndex = event.y - pickerTop
+          const row = lineIndex >= 0 ? pickerView.lineRows[lineIndex] : undefined
+          if (row !== undefined && row >= 0 && row !== live.index && effectiveRows(live)[row] !== undefined) {
+            setPicker({ ...live, index: row })
+          }
+        }
+        return
+      }
       if (event.x !== gesture.pressX || event.y !== gesture.pressY) gesture.moved = true
       if (gesture.moved) {
         lastTextClick.current = undefined
@@ -3861,31 +4042,34 @@ export function App({
       // A different session, a replayed transcript or a replaced item: start a fresh feed and
       // let `<Static>` remount with a new key, so its printed-row index starts at zero again.
       staticFeed.current = {
-        sessionId: state.sessionId, width: contentWidth, items: 0, prefixRows: 0, refs: [],
+        sessionId: state.sessionId, width: contentWidth, layoutKey: '', items: 0, prefixRows: 0, refs: [],
         rows: [], generation: feed.generation + 1,
       }
     }
     const current = staticFeed.current
+    // The layout the committed rows are currently laid out through: a width change OR a
+    // rail/banner/density change invalidates the cached `prefixRows` just as a resize does.
+    const layoutKey = `${contentWidth}:${turnRail.id}:${bannerStyle}:${density}`
     if (!connectingShell && liveItem > current.items) {
       let printedRows: number
-      if (current.width === contentWidth) {
-        // Same width: the items already printed occupy exactly `prefixRows` rows of the
-        // committed rows laid out at this width. `rows.length` is not that number — after a
-        // resize between commits the printed rows are wrapped at an older width, so a shrink
-        // makes it larger than the printed items' share of the new layout (item rows that
-        // settle next were skipped) and a widen makes it smaller (rows already printed were
-        // emitted a second time) (re-audit M04).
+      if (current.layoutKey === layoutKey) {
+        // Same layout: the items already printed occupy exactly `prefixRows` rows of the
+        // committed rows laid out at this layout. `rows.length` is not that number — after
+        // a resize or layout change between commits the printed rows were wrapped at the
+        // older layout, so a narrower layout makes it larger than the printed items' share
+        // of the new layout (item rows that settle next were skipped) and a wider one makes
+        // it smaller (rows already printed were emitted a second time) (re-audit M04).
         printedRows = current.prefixRows
       } else if (current.items === 0) {
         printedRows = 0
       } else {
-        // A resize landed between commits: measure where the already-printed items end at the
-        // new width (through a private cache, so the live render's cache is untouched) and
-        // append only the rows of the items that settled since.
+        // The layout changed between commits: measure where the already-printed items end
+        // at the current layout (through a private cache, so the live render's cache is
+        // untouched) and append only the rows of the items that settled since.
         // The prefix measurement stays `includeStreaming: false` — and clears the live/draft
         // tail defensively — so it measures strictly `state.items.slice(0, current.items)` at
-        // the new width: no trailing spacer and no live rows, so the slice boundary where the
-        // rows that settled since begin is exact (re-audit M04).
+        // the current layout: no trailing spacer and no live rows, so the slice boundary
+        // where the rows that settled since begin is exact (re-audit M04).
         const prefixState: SessionState = {
           ...state,
           items: state.items.slice(0, current.items),
@@ -3894,13 +4078,14 @@ export function App({
         }
         printedRows = buildLogLinesSplit(
           prefixState, contentWidth, expanded, palette, folds, staticPrefixCache.current, profile,
-          undefined, { includeStreaming: false },
+          undefined, { includeStreaming: false, rail: turnRail, banner: bannerStyle, density },
         ).lines.length
       }
       const fresh = committedLines.slice(Math.min(printedRows, committedLines.length))
       if (fresh.length > 0) {
         current.rows = [...current.rows, ...inlineView(false, fresh, width)]
         current.width = contentWidth
+        current.layoutKey = layoutKey
         // The committed rows at this width cover every printed item, so they are the index the
         // next commit starts from — whatever widths the printed rows themselves carry.
         current.prefixRows = committedLines.length

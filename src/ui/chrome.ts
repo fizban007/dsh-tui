@@ -5,7 +5,10 @@ import {
   cellWidth, clampRow, duration, fitText, kfmt, mergeSpans, padText, plain, reasoningTitle, wrapParagraphs, wrapSpans,
   type RenderedLine, type Span,
 } from './text.js'
-import { BREATH, DOT, PIPE, isDark, shimmerColors, tint, type Palette } from './theme.js'
+import {
+  BREATH, DOT, FREEHAND_RAIL, isDark, isHexColor, shimmerColors, tint,
+  type DensityStyle, type FooterStyle, type Palette, type TurnRail,
+} from './theme.js'
 import type { Item, PendingApproval, SessionState } from '../core/session.js'
 import type { ProfileExtension } from '../profiles/types.js'
 
@@ -191,6 +194,8 @@ export function activityLines(
   width: number,
   nowMs: number,
   profile?: ProfileExtension,
+  rail: TurnRail = FREEHAND_RAIL,
+  density?: DensityStyle,
 ): RenderedLine[] {
   const activeProfile = profile ?? (state.profileExtension as ProfileExtension | undefined) ?? EMPTY_PROFILE
   // A profile may hide the row completely when its transcript already carries live activity
@@ -205,7 +210,10 @@ export function activityLines(
   const status = activeProfile.chrome?.activityStatus?.(state, tool, nowMs)
   if (!mainBusy && status === undefined) return []
   const now = nowMs / 1000
-  const out: RenderedLine[] = [{ spans: [{ text: ' ┆', color: 'rule' }] }]
+  // The block always keeps its leading cap row so every caller's row accounting (viewport,
+  // inline live region, mouse offsets) stays in lockstep; a spineless rail paints the cap empty
+  // rather than drawing a spine glyph the rail asked to drop.
+  const out: RenderedLine[] = [rail.hasSpine ? { spans: [{ text: ' ┆', color: 'rule' }] } : { spans: [] }]
   const liveReasoning = state.live.reasoning.length > 0 ? state.live.reasoning : (state.draft?.reasoning ?? '')
   const liveText = state.live.text.length > 0 ? state.live.text : (state.draft?.text ?? '')
   const liveTitle = liveReasoning.length > 0 && liveText.length === 0 ? reasoningTitle(liveReasoning).title : ''
@@ -250,13 +258,15 @@ export function activityLines(
     const clock = ` · ${duration(Math.max(0, (nowMs - tool.startedAt) / 1000))}`
     const first = command.trim().split('\n')[0] ?? ''
     out.push({ spans: [
-      { text: `${PIPE}  `, color: 'rule' },
+      ...rail.bar(),
       { text: '$ ', color: 'shell' },
       { text: fitText(first, Math.max(width - 8 - cellWidth(clock), 12)) },
       { text: clock, dim: true },
     ] })
   }
-  out.push({ spans: [] })
+  // Compact density drops the trailing blank row that separates the activity block from the
+  // prompt; the block still ends where the rail's own spacing puts it.
+  if (density !== 'compact') out.push({ spans: [] })
   return out
 }
 
@@ -294,9 +304,28 @@ function pathBase(path: string): string {
 }
 
 /**
+ * Ink the ` DSH ` badge's lettering so it contrasts with its own `code` background.
+ *
+ * A truecolor `code` token takes a fixed hex ink chosen from the palette's polarity (FreeHand's
+ * dark-ink-on-light-code / light-ink-on-dark-code). An ANSI or adaptive `code` token (`'cyan'`
+ * for the terminal-native theme, or `''` for the terminal default) is painted by the terminal's
+ * own 16-colour theme, so the ink must be an ANSI name too: `'black'` over a named ANSI
+ * background, and the terminal's default foreground (no ink at all) over the default background.
+ * Mixing a hex ink onto an ANSI background is what broke contrast on light and adaptive themes.
+ */
+function badgeFgFor(p: Palette): string | undefined {
+  if (!isHexColor(p.code)) return p.code.length > 0 ? 'black' : undefined
+  return isDark(p) ? '#0B0B0C' : '#F5F5F2'
+}
+
+/**
  * The footer, following flare-code's render_footer: a badge, the model and effort, the repo, a working spinner
  * with the Esc hint, and a muted telemetry block (tokens/s, context use, cache hit), degrading by width the way
  * flare's does. FreeHand's flash and `? for shortcuts` hint are kept.
+ *
+ * `footer` selects the chrome level: `'full'` (default) shows the telemetry block, `'minimal'`
+ * hides the `tok/s` rate and the cache `hit %` while keeping identity, spinner, profile badges and
+ * every context-pressure warning at or above 80% — the footer stays one row at every width.
  */
 export function footerLine(
   state: SessionState,
@@ -305,9 +334,11 @@ export function footerLine(
   hint: FooterHint,
   nowMs: number = Date.now(),
   profile?: ProfileExtension,
+  footer: FooterStyle = 'full',
 ): RenderedLine {
   const busy = busyState(state)
-  const badgeFg = isDark(p) ? '#0B0B0C' : '#F5F5F2'
+  const minimal = footer === 'minimal'
+  const badgeFg = badgeFgFor(p)
   const effort = state.route.reasoningEffort
   const effortText = effort !== undefined && effort.length > 0 ? effort : undefined
   const repo = pathBase(state.cwd)
@@ -329,12 +360,12 @@ export function footerLine(
 
   // The readout in both widths: full carries the token counts, compact is just the percentage.
   // The pressure colour belongs to the readout, never to the layout: a narrow footer keeps it.
-  const contextReadout = ((): { full: Span[]; compact: Span[] } | undefined => {
+  const contextReadout = ((): { full: Span[]; compact: Span[]; pressure: boolean } | undefined => {
     if (contextTokens === undefined) return undefined
     const ctxWindow = state.contextWindow
     if (ctxWindow === undefined || ctxWindow <= 0) {
       const text = `ctx ${kfmt(contextTokens)}`
-      return { full: [{ text }], compact: [{ text }] }
+      return { full: [{ text }], compact: [{ text }], pressure: false }
     }
     const level = Math.min(1, contextTokens / ctxWindow)
     const pct = Math.round(level * 100)
@@ -348,6 +379,7 @@ export function footerLine(
     return {
       full: label(`context ${pct}% ${kfmt(contextTokens)}/${kfmt(ctxWindow)}`),
       compact: label(`ctx ${pct}%`),
+      pressure: level >= CONTEXT_WARN_LEVEL,
     }
   })()
   const hitPart: Span[] | undefined = cache > 0 && contextTokens !== undefined && contextTokens > 0
@@ -377,7 +409,11 @@ export function footerLine(
   }
 
   const build = (): { left: Span[]; right: Span[] } => {
-    const left: Span[] = [{ text: ' DSH ', bg: 'code', color: badgeFg, bold: true }]
+    const left: Span[] = [
+      badgeFg === undefined
+        ? { text: ' DSH ', bg: 'code', bold: true }
+        : { text: ' DSH ', bg: 'code', color: badgeFg, bold: true },
+    ]
     if (cfg.showTarget) left.push({ text: ` / ${fitText(state.target, cfg.targetWidth)} `, color: 'code' })
     if (cfg.showModel) left.push({ text: fitText(state.route.model, cfg.modelWidth), color: 'text' })
     if (cfg.showEffort && effortText !== undefined) {
@@ -420,9 +456,13 @@ export function footerLine(
     }
 
     const telemetry: Span[][] = []
-    if (cfg.rate && rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
-    if (contextReadout !== undefined) telemetry.push(cfg.compactContext ? contextReadout.compact : contextReadout.full)
-    if (cfg.hit && hitPart !== undefined) telemetry.push(hitPart)
+    if (!minimal && cfg.rate && rate !== undefined && rate > 0) telemetry.push([{ text: `${rate.toFixed(1)} tok/s` }])
+    // `minimal` keeps the context readout only while it is a pressure warning: the percentage is
+    // the one number that can still change what the user must do (compact the conversation).
+    if (contextReadout !== undefined && (!minimal || contextReadout.pressure)) {
+      telemetry.push(cfg.compactContext ? contextReadout.compact : contextReadout.full)
+    }
+    if (!minimal && cfg.hit && hitPart !== undefined) telemetry.push(hitPart)
     if (telemetry.length > 0) {
       if (right.length > 0) right.push({ text: cfg.compactDivider ? ' │ ' : '  │  ', color: 'rule' })
       telemetry.forEach((part, index) => {

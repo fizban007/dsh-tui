@@ -12,7 +12,7 @@ function cachedRows(cache: LogRenderCache): RenderedLine[] {
 }
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
-import { PALETTES } from '../src/ui/theme.js'
+import { FREEHAND_RAIL, PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import { stateWith } from './support/fixtures.js'
 import { ciBudget } from './support/timing.js'
@@ -180,6 +180,51 @@ describe('log render cache', () => {
     for (const [name, cached, fresh] of cases) {
       expect({ name, lines: cached() }).toEqual({ name, lines: fresh() })
     }
+  })
+
+  it('invalidates the whole cache on rail, banner and density changes while keeping the layout identity fast path', () => {
+    const cache = createLogRenderCache()
+    const { items } = transcript(2)
+    const state = stateWith(items)
+    const layouts = [
+      ['default', {}],
+      ['spineless rail', { rail: SPINELESS_RAIL }],
+      ['compact banner', { banner: 'compact' as const }],
+      ['hidden banner', { banner: 'hidden' as const }],
+      ['compact density', { density: 'compact' as const }],
+      ['spineless + compact + compact banner', { rail: SPINELESS_RAIL, banner: 'compact' as const, density: 'compact' as const }],
+    ] as const
+    const rendered: Record<string, string[]> = {}
+    for (const [name, options] of layouts) {
+      // Cached render must equal the uncached render for this layout: a stale layout must
+      // never leak through the cache.
+      const first = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, undefined, options)
+      const fresh = buildLogLinesSplit(state, 100, false, p, {}, undefined, undefined, undefined, options)
+      expect({ name, lines: textOf(first.lines) }).toEqual({ name, lines: textOf(fresh.lines) })
+      rendered[name] = textOf(first.lines)
+      // The structural layout fields are recorded on the cache.
+      expect(cache.rail).toBe(options.rail ?? FREEHAND_RAIL)
+      expect(cache.banner).toBe(options.banner ?? 'full')
+      expect(cache.density).toBe(options.density ?? 'comfortable')
+      // Same layout again on a fresh state object (same items array): the whole render
+      // answers on the O(1) identity fast path and hands back the very same array.
+      const again = buildLogLinesSplit(stateWith(items), 100, false, p, {}, cache, undefined, undefined, options)
+      expect(again.lines).toBe(first.lines)
+    }
+    // Each layout really produced different rows (so the equality above was not vacuous).
+    // The transcript's markdown code fence keeps its own `│` rail in either mode, so the
+    // spineless assertion is on the turn grammar's own gutter (` │`, ` ├─ `, ` ╰─ `).
+    expect(rendered['spineless rail']).not.toEqual(rendered['default'])
+    expect(rendered['spineless rail'].some(line => /^ [├╰│]/.test(line))).toBe(false)
+    expect(rendered['default'].some(line => line.startsWith(' ├─ '))).toBe(true)
+    expect(rendered['compact banner'].length).toBeLessThan(rendered['default'].length)
+    expect(rendered['hidden banner'].length).toBeLessThan(rendered['compact banner'].length)
+    expect(rendered['compact density'].length).toBeLessThan(rendered['default'].length)
+
+    // Switching back to a previously used layout re-renders (the cache holds the last one).
+    const back = buildLogLinesSplit(state, 100, false, p, {}, cache, undefined, undefined, {})
+    expect(textOf(back.lines)).toEqual(rendered['default'])
+    expect(back.lines).not.toBe(buildLogLinesSplit(state, 100, false, p, {}, undefined, undefined, undefined, {}).lines)
   })
 
   it('keeps a 2 000-turn transcript far below the tick budget once cached', () => {

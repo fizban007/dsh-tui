@@ -1,7 +1,8 @@
 /** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type DiffLine, type FileDiff } from '../core/tools.js'
 import {
-  BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRowSpans, logoRows, railOf, type Palette, type TurnRail,
+  BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRowSpans, logoRows, railOf,
+  type BannerStyle, type DensityStyle, type Palette, type TurnRail,
 } from './theme.js'
 import type { Item, SessionState, ShellItem, WorkerProgress } from '../core/session.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../core/shell.js'
@@ -124,7 +125,34 @@ export function toolSummarySpans(names: string[], active: boolean): Span[] {
 // profile's renderers take it as their argument; re-exported here for existing importers.
 export type { LogContext } from '../profiles/types.js'
 
-function bannerLines(item: Extract<Item, { kind: 'banner' }>, width: number, p: Palette): RenderedLine[] {
+/**
+ * The startup banner in the requested {@link BannerStyle}.
+ *
+ * `full` draws the logo wordmark beside the metadata block, `compact` is one clamped
+ * metadata row (`dsh-tui` · target/profile · cwd) for short terminals, and `hidden` emits
+ * no rows at all — the composer then leaves no spacer behind for a block that drew nothing.
+ */
+function bannerLines(
+  item: Extract<Item, { kind: 'banner' }>,
+  width: number,
+  p: Palette,
+  banner: BannerStyle = 'full',
+): RenderedLine[] {
+  if (banner === 'hidden') return []
+  if (banner === 'compact') {
+    const spans: Span[] = [
+      { text: '  ' },
+      { text: BRAND_NAME, bold: true },
+      { text: ' · ', dim: true },
+      { text: item.target, bold: true, color: 'accent' },
+      // An alias target that points at another dsh profile names it, as on the full banner.
+      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · dsh profile ${item.profile}`, dim: true }] : []),
+      { text: ' · ', dim: true },
+      { text: shortPath(item.cwd), dim: true },
+    ]
+    // One row always: only the first wrapped row of the bar is kept, clamped to the width.
+    return [sanitizeRow(wrapSpans(spans, width)[0] ?? { spans: [] }, width)]
+  }
   const beside: Span[][] = [
     [],
     [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
@@ -570,6 +598,10 @@ export interface LogRenderCache {
   now: number | undefined
   /** The turn rail the cached rows were rendered with (a theme swap re-renders). */
   rail: TurnRail | undefined
+  /** The startup banner style the cached rows were rendered with. */
+  banner: BannerStyle | undefined
+  /** The transcript density the cached rows were rendered with. */
+  density: DensityStyle | undefined
   /** Whether the cached rows included the transient streaming tail. */
   includeStreaming: boolean
   /**
@@ -604,6 +636,8 @@ export function createLogRenderCache(): LogRenderCache {
     units: undefined,
     now: undefined,
     rail: undefined,
+    banner: undefined,
+    density: undefined,
     includeStreaming: false,
     liveReasoning: '',
     liveText: '',
@@ -625,6 +659,8 @@ function renderKeyMatches(
   palette: Palette,
   profile: ProfileExtension,
   rail: TurnRail,
+  banner: BannerStyle,
+  density: DensityStyle,
   includeStreaming: boolean,
 ): boolean {
   return cache.width === width
@@ -633,6 +669,8 @@ function renderKeyMatches(
     && cache.palette === palette
     && cache.profile === profile
     && cache.rail === rail
+    && cache.banner === banner
+    && cache.density === density
     && cache.includeStreaming === includeStreaming
     // File hyperlinks resolve against the session's cwd: a `/cwd` change re-renders them.
     && cache.cwd === state.cwd
@@ -1279,13 +1317,18 @@ function renderUserBlock(block: Extract<TurnBlock, { kind: 'user' }>, ctx: LogCo
 }
 
 /** One block's content rows — strictly its own rows, never a leading or trailing spacer. */
-function renderTurnBlock(block: TurnBlock, ctx: LogContext, folds: FoldOverrides): RenderedLine[] {
+function renderTurnBlock(
+  block: TurnBlock,
+  ctx: LogContext,
+  folds: FoldOverrides,
+  banner: BannerStyle = 'full',
+): RenderedLine[] {
   const w = ctx.width
   const palette = ctx.palette
   const rail = railOf(ctx)
   switch (block.kind) {
     case 'banner':
-      return bannerLines(block.item, w, palette)
+      return bannerLines(block.item, w, palette, banner)
     case 'user':
       return renderUserBlock(block, ctx)
     case 'command':
@@ -1370,9 +1413,15 @@ function renderTurnBlock(block: TurnBlock, ctx: LogContext, folds: FoldOverrides
  * Command output (`info`) attaches directly beneath its command echo (` › /status` →
  * `  Model x`); every other block pair is separated by one spacer row owned by the block
  * that follows it.
+ *
+ * Under `compact` density the spacer is dropped between blocks of one open turn
+ * (`spacerInTurn`): the rail already separates them. A turn boundary keeps its single
+ * spacer — a prompt always opens on its own row, and the block after a `turn-end`
+ * (or anything outside a turn) is one row clear of the previous turn.
  */
-function needsSpacerBefore(next: TurnBlock): boolean {
+function needsSpacerBefore(next: TurnBlock, spacerInTurn: boolean, density: DensityStyle): boolean {
   if (next.kind === 'info') return false
+  if (density === 'compact' && spacerInTurn && next.kind !== 'user') return false
   return true
 }
 
@@ -1399,6 +1448,10 @@ export interface LogRenderOptions {
   includeStreaming?: boolean
   /** The turn rail every row's spine is drawn through (defaults to the FreeHand rail). */
   rail?: TurnRail
+  /** Startup banner style: the full wordmark, one `compact` metadata row, or `hidden`. */
+  banner?: BannerStyle
+  /** Transcript density: `comfortable` keeps inter-block spacers, `compact` drops intra-turn ones. */
+  density?: DensityStyle
 }
 
 /**
@@ -1424,6 +1477,8 @@ export function buildLogLinesSplit(
 ): LogRender {
   const activeProfile = activeProfileOf(state, profile)
   const rail = options.rail ?? FREEHAND_RAIL
+  const banner = options.banner ?? 'full'
+  const density = options.density ?? 'comfortable'
   const includeStreaming = options.includeStreaming === true
   // The real terminal width decides the wrap: a 24-cell floor wrapped rows wider than a
   // narrow terminal, and the paint gate (clamp/sanitize) then silently dropped the tail of
@@ -1440,7 +1495,7 @@ export function buildLogLinesSplit(
   const liveItem = mutableTailStart(state, activeProfile)
   const liveReasoning = resolveLiveReasoning(state)
   const liveText = resolveLiveText(state)
-  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, activeProfile, rail, includeStreaming)
+  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, activeProfile, rail, banner, density, includeStreaming)
   // Fold maps are validated per turn (each cached turn compares the fold reads it made), so
   // they are not part of the structural key. The whole-render identity fast path still asks
   // for the very same maps, so a tick with nothing changed costs one check.
@@ -1563,7 +1618,7 @@ export function buildLogLinesSplit(
     for (const placement of projection.placements) {
       const { block } = placement
       for (const index of placement.skipped) record(index, out.length - base)
-      const rows = renderTurnBlock(block, probeCtx, rangeFolds)
+      const rows = renderTurnBlock(block, probeCtx, rangeFolds, banner)
       if (rows.length === 0) {
         // A block that draws nothing emits no spacer and does not advance the composer: a
         // profiled custom item that declines its item must not leave a blank row behind.
@@ -1588,7 +1643,7 @@ export function buildLogLinesSplit(
           if (finalUnit && item !== undefined) localConsumed.set(item.id, blockStartRel)
         }
       }
-      if (hasPrev && needsSpacerBefore(block)) {
+      if (hasPrev && needsSpacerBefore(block, placement.spacerInTurn, density)) {
         out.push(rail.spacer(placement.spacerInTurn))
       }
       if (block.kind === 'user') {
@@ -1706,6 +1761,8 @@ export function buildLogLinesSplit(
     cache.palette = palette
     cache.profile = activeProfile
     cache.rail = rail
+    cache.banner = banner
+    cache.density = density
     cache.includeStreaming = includeStreaming
     cache.liveReasoning = liveReasoning
     cache.liveText = liveText
@@ -1841,12 +1898,18 @@ export function sliceViewport(lines: RenderedLine[], height: number, anchor: num
   return { lines: lines.slice(start, start + h), above: start, below: Math.max(0, lines.length - (start + h)), maxTop }
 }
 
-export function plainTranscript(state: SessionState, width: number, palette: Palette, limit = 1000): string {
+export function plainTranscript(
+  state: SessionState,
+  width: number,
+  palette: Palette,
+  limit = 1000,
+  options: Pick<LogRenderOptions, 'rail' | 'banner' | 'density'> = {},
+): string {
   // The scrollback dump is a snapshot, not a feed, so it carries the provisional tail too:
   // a still-streaming answer should not vanish from the transcript when the TUI exits.
   // Composing it through the same projector gives it the same inter-block spacers the
-  // settled transcript uses.
-  const lines = buildLogLines(state, width, false, palette, {}, undefined, undefined, undefined, { includeStreaming: true })
+  // settled transcript uses, drawn through the active rail, banner style and density.
+  const lines = buildLogLines(state, width, false, palette, {}, undefined, undefined, undefined, { includeStreaming: true, ...options })
   return lines.slice(-limit).map(line => plain(line.spans).trimEnd()).join('\n').trimEnd()
 }
 

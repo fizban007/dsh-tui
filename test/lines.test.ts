@@ -6,8 +6,10 @@ import {
   type RenderedLine, type Span,
 } from '../src/ui/lines.js'
 import {
-  FREEHAND_RAIL, LOGO_GRADIENT_STOPS, LOGO_MARK, LOGO_WIDTH, PALETTES, SPINELESS_RAIL, logoRowSpans, logoRows,
+  BUILTIN_THEMES, FREEHAND_RAIL, LOGO_GRADIENT_STOPS, LOGO_MARK, LOGO_WIDTH, PALETTES, SPINELESS_RAIL, logoRowSpans, logoRows,
 } from '../src/ui/theme.js'
+import { renderUnifiedDiff } from '../src/ui/diff.js'
+import { todoListLines } from '../src/profiles/dst/render.js'
 import { selectionText } from '../src/ui/selection.js'
 import type { Item, ShellItem } from '../src/ui/controller.js'
 import { LOCAL_SHELL_MAX_BYTES, LOCAL_SHELL_TAIL_LINES } from '../src/core/shell.js'
@@ -2353,4 +2355,227 @@ describe('collapsed Thought blocks skip body wrapping (v0.5.6 Phase 1, deliverab
       wrap.mockRestore()
     }
   })
+})
+
+describe('banner styles, density and spineless whitespace (v0.6.3 Pass 2)', () => {
+  const banner = (): Item => ({
+    id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high',
+    provider: 'flare', cwd: '/home/x/project', version: '0.6.2',
+  })
+
+  const turn = (n: number, firstId: number): Item[] => [
+    { id: firstId, kind: 'user', text: `Turn ${n}` },
+    { id: firstId + 1, kind: 'reasoning', title: 'plan', body: '', text: `planning turn ${n}` },
+    { id: firstId + 2, kind: 'tool-call', callId: `c${n}`, name: 'bash', args: JSON.stringify({ command: `ls ${n}` }), startedAt: 0 },
+    { id: firstId + 3, kind: 'tool-result', callId: `c${n}`, name: 'bash', status: 'ok', output: `out-${n}-a\nout-${n}-b\n`, durationMs: 10 },
+    { id: firstId + 4, kind: 'assistant', text: `Done with turn ${n}.` },
+    { id: firstId + 5, kind: 'turn-end', outcome: 'completed', durationMs: 100 },
+  ]
+
+  const ansi = BUILTIN_THEMES.find(theme => theme.id === 'ansi')?.palette ?? p
+
+  it('compact banner is one clamped metadata row across widths 4..120', () => {
+    const full = buildLogLines(stateWith([banner()]), 100, false, p)
+    expect(full.length).toBeGreaterThan(1)
+    const compact = buildLogLines(stateWith([banner()]), 100, false, p, {}, undefined, undefined, undefined, { banner: 'compact' })
+    expect(compact).toHaveLength(1)
+    const row = textOf(compact)[0] ?? ''
+    expect(row).toContain('dsh-tui')
+    expect(row).toContain('flare')
+    expect(row).toContain('project')
+    expect(row).not.toContain('local-model')
+    for (let width = 4; width <= 120; width += 1) {
+      const rows = buildLogLines(stateWith([banner()]), width, false, p, {}, undefined, undefined, undefined, { banner: 'compact' })
+      expect(rows).toHaveLength(1)
+      expectCleanRows(rows, width)
+    }
+  })
+
+  it('hidden banner emits no rows and leaves no orphan leading spacer', () => {
+    const items: Item[] = [banner(), { id: 2, kind: 'user', text: 'hello' }]
+    const hidden = buildLogLines(stateWith(items), 80, false, p, {}, undefined, undefined, undefined, { banner: 'hidden' })
+    const withoutBanner = buildLogLines(stateWith(items.slice(1)), 80, false, p)
+    expect(textOf(hidden)).toEqual(textOf(withoutBanner))
+    // The prompt is the first row: no blank row and no spacer where the banner used to be.
+    expect(textOf(hidden)[0]?.startsWith(' › hello')).toBe(true)
+    expect(hidden[0]?.spans[0]?.text).toBe(' › ')
+
+    // Banner alone: nothing drawn at all.
+    expect(buildLogLines(stateWith([banner()]), 80, false, p, {}, undefined, undefined, undefined, { banner: 'hidden' })).toEqual([])
+    // A hidden banner still lets the rest of the transcript keep its normal spacers.
+    const two: Item[] = [...items, { id: 3, kind: 'assistant', text: 'hi' }]
+    const compactHidden = buildLogLines(stateWith(two), 80, false, p, {}, undefined, undefined, undefined, { banner: 'hidden', density: 'compact' })
+    expect((textOf(compactHidden)[0] ?? '').startsWith(' › hello')).toBe(true)
+    for (let width = 4; width <= 120; width += 1) {
+      const rows = buildLogLines(stateWith([banner(), ...turn(1, 10)]), width, false, p, {}, undefined, undefined, undefined, { banner: 'hidden' })
+      for (const line of rows) {
+        const rowText = textOf([line])[0] ?? ''
+        expect(rowText.includes('\n')).toBe(false)
+        expect(rowText.includes('dsh-tui')).toBe(false)
+        if (width >= 14) expect(cellWidth(rowText)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+
+  it('compact density drops intra-turn spacers but keeps one spacer between turns', () => {
+    const items: Item[] = [...turn(1, 10), ...turn(2, 20)]
+    const render = (options: { density?: 'comfortable' | 'compact'; rail?: typeof FREEHAND_RAIL }): string[] =>
+      textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 80, false, p, {}, undefined, undefined, undefined, options))
+    const full = render({})
+    const compact = render({ density: 'compact' })
+    // FreeHand spacer rows inside a turn draw the ` │` spine; the inter-turn separator is a
+    // blank row (spacerInTurn is false there), so comfortable density has both.
+    const intraTurn = (rows: string[]): number => rows.filter(line => line.trimEnd() === ' │').length
+    const blank = (rows: string[]): number => rows.filter(line => line === '').length
+    expect(intraTurn(full)).toBeGreaterThan(0)
+    expect(intraTurn(compact)).toBe(0)
+    expect(compact.length).toBeLessThan(full.length)
+
+    // Exactly one blank row survives: the boundary between the two turns, immediately
+    // before the second prompt.
+    expect(blank(compact)).toBe(1)
+    const secondPrompt = compact.findIndex(line => line.startsWith(' › Turn 2'))
+    expect(secondPrompt).toBeGreaterThan(1)
+    expect(compact[secondPrompt - 1]).toBe('')
+    expect(compact[secondPrompt + 1]).not.toBe('')
+
+    // The first turn runs from its prompt to its receipt with no spacer between blocks:
+    // prompt, thought, shell card, reply, receipt.
+    const firstPrompt = compact.findIndex(line => line.startsWith(' › Turn 1'))
+    const firstTurn = compact.slice(firstPrompt, secondPrompt - 1)
+    expect(firstTurn.some(line => line === ' │')).toBe(false)
+    expect(firstTurn[0]?.startsWith(' › Turn 1')).toBe(true)
+    expect(firstTurn[firstTurn.length - 1]).toContain('Worked for')
+    // Every content block of turn 1 is present, in order, with no empty row between them.
+    const order = [' › Turn 1', 'planning turn 1', 'Listed 1 directory', 'Done with turn 1.', 'Worked for']
+    let cursor = 0
+    for (const needle of order) {
+      const found = firstTurn.findIndex((line, index) => index >= cursor && line.includes(needle))
+      expect({ needle, found: found >= 0 }).toEqual({ needle, found: true })
+      cursor = found + 1
+    }
+
+    // Comfortable density keeps the same content and adds the intra-turn spacers back.
+    for (const needle of [' › Turn 1', 'Done with turn 1.', ' › Turn 2', 'Done with turn 2.']) {
+      expect(full.some(line => line.includes(needle))).toBe(true)
+    }
+
+    // The spineless rail under compact density draws no spine glyph and keeps the same
+    // single blank inter-turn row (its intra-turn spacers are empty rows too, so they vanish).
+    const spinelessRows = buildLogLines(stateWith(items, { thinking: 'full' }), 80, false, p, {}, undefined, undefined, undefined, { rail: SPINELESS_RAIL, density: 'compact' })
+    const spineless = textOf(spinelessRows)
+    expect(blank(spineless)).toBe(1)
+    expect(spineless.filter(line => line.trimEnd() === ' │')).toHaveLength(0)
+    expect(spineless.findIndex(line => line.startsWith(' › Turn 2')) - 1).toBe(spineless.findIndex(line => line === ''))
+    for (const line of spineless) expect(line).not.toMatch(/[│┆├╰]/)
+    // Comfortable spineless density draws its intra-turn spacers as blank rows, so it has more.
+    const spinelessFull = textOf(buildLogLines(stateWith(items, { thinking: 'full' }), 80, false, p, {}, undefined, undefined, undefined, { rail: SPINELESS_RAIL }))
+    expect(blank(spinelessFull)).toBeGreaterThan(blank(spineless))
+    for (const line of spinelessFull) expect(line).not.toMatch(/[│┆├╰]/)
+  })
+
+  it('omits color rule on space-only indents (diff, Flare result cards, DST todo list)', () => {
+    const diff = '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,2 @@\n-old line\n+new line\n'
+    for (const indent of ['    ', '      ', '']) {
+      for (const line of renderUnifiedDiff(diff, 80, { indent })) {
+        for (const span of line.spans) {
+          if (span.text.trim().length > 0) continue
+          expect(span.color).not.toBe('rule')
+        }
+        expect(textOf([line])[0] ?? '').not.toContain('\n')
+      }
+    }
+    // A real spine indent (containing `│`) keeps its rule colour.
+    const spine = renderUnifiedDiff(diff, 80, { indent: FREEHAND_RAIL.subrowText })
+    expect(spine.some(line => line.spans.some(span => span.color === 'rule' && span.text.includes('│')))).toBe(true)
+
+    const raw = 'success: true\nSummary: Found the parser in src/parser.ts.\n\n- `retry()` lives in src/a.ts:12\n- tests in test/a.test.ts\n'
+    const flare = flareWorkerResult('scout', raw)
+    expect(flare).toBeDefined()
+    if (flare === undefined) return
+    const spineless = flareResultLines(flare, 60, false, undefined, { rail: SPINELESS_RAIL })
+    expect(spineless.length).toBeGreaterThan(0)
+    for (const line of spineless) {
+      expect(cellWidth(textOf([line])[0] ?? '')).toBeLessThanOrEqual(60)
+      expect(textOf([line])[0] ?? '').not.toMatch(/[│┆├╰]/)
+      for (const span of line.spans) {
+        if (span.text.trim().length > 0) continue
+        expect(span.color).not.toBe('rule')
+      }
+    }
+    const withSpine = flareResultLines(flare, 60, false, undefined, { rail: FREEHAND_RAIL })
+    expect(withSpine.some(line => line.spans[0]?.color === 'rule' && (line.spans[0]?.text ?? '').includes('│'))).toBe(true)
+
+    const todos = [{ content: 'first task', status: 'completed' as const }, { content: 'second task', status: 'pending' as const }]
+    const todoSpace = todoListLines(todos, 60, '    ')
+    for (const line of todoSpace) {
+      for (const span of line.spans) {
+        if (span.text.trim().length > 0) continue
+        expect(span.color).not.toBe('rule')
+      }
+    }
+    const todoSpine = todoListLines(todos, 60, ' │    ')
+    expect(todoSpine.some(line => line.spans.some(span => span.color === 'rule' && span.text.includes('│')))).toBe(true)
+  })
+
+  it('plainTranscript forwards rail, banner and density', () => {
+    const items: Item[] = [banner(), ...turn(1, 10), ...turn(2, 20)]
+    const state = stateWith(items, { thinking: 'full' })
+    const options = { rail: SPINELESS_RAIL, banner: 'hidden' as const, density: 'compact' as const }
+    const text = plainTranscript(state, 80, p, 1000, options)
+    const expected = textOf(buildLogLines(state, 80, false, p, {}, undefined, undefined, undefined, { ...options, includeStreaming: true }))
+      .map(line => line.trimEnd()).join('\n').trimEnd()
+    expect(text).toEqual(expected)
+    expect(text).not.toContain('dsh-tui')
+    expect(text).not.toMatch(/[│┆├╰]/)
+    // Default options keep the banner and the FreeHand spine.
+    const plainDefault = plainTranscript(state, 80, p)
+    expect(plainDefault).toContain('dsh-tui')
+    expect(plainDefault).toContain('│')
+  })
+
+  it('keeps the one-row width invariant across every rail/banner/density combination and the ansi palette', () => {
+    const state = stateWith([banner(), ...turn(1, 10), ...turn(2, 20)], { thinking: 'full' })
+    const failures: string[] = []
+    for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+      for (const bannerStyle of ['full', 'compact', 'hidden'] as const) {
+        for (const density of ['comfortable', 'compact'] as const) {
+          for (let width = 4; width <= 120; width += 1) {
+            const rows = buildLogLines(state, width, false, p, {}, undefined, undefined, undefined, { rail, banner: bannerStyle, density })
+            for (const line of rows) {
+              const rowText = textOf([line])[0] ?? ''
+              if (rowText.includes('\n')) failures.push(`${rail.id}/${bannerStyle}/${density}@${width}: newline`)
+              // Below 14 columns a prompt band (9 cells of lead + text) cannot fit on one
+              // row; the fullscreen clamp in `sanitizeRow` owns those widths.
+              if (width >= 14 && cellWidth(rowText) > width) failures.push(`${rail.id}/${bannerStyle}/${density}@${width}: ${cellWidth(rowText)} > ${width}`)
+              if (rail === SPINELESS_RAIL && /[│┆├╰]/.test(rowText)) failures.push(`${rail.id}/${bannerStyle}/${density}@${width}: spine in ${JSON.stringify(rowText)}`)
+              for (const span of line.spans) {
+                if (span.text.trim().length === 0 && span.color === 'rule') {
+                  failures.push(`${rail.id}/${bannerStyle}/${density}@${width}: rule on whitespace`)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+      for (const bannerStyle of ['full', 'compact', 'hidden'] as const) {
+        for (const density of ['comfortable', 'compact'] as const) {
+          for (const width of [4, 5, 7, 10, 20, 32, 40, 60, 80, 100, 120]) {
+            for (const palette of [p, ansi]) {
+              const rows = buildLogLines(state, width, false, palette, {}, undefined, undefined, undefined, { rail, banner: bannerStyle, density })
+              for (const line of rows) {
+                const rowText = textOf([line])[0] ?? ''
+                if (rowText.includes('NaN')) failures.push(`NaN @${width} ${rail.id}/${bannerStyle}/${density}`)
+                if (rowText.includes('\n')) failures.push(`ansi newline @${width}`)
+                if (width >= 14 && cellWidth(rowText) > width) failures.push(`ansi ${rail.id}/${bannerStyle}/${density}@${width}: ${cellWidth(rowText)} > ${width}`)
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([])
+  }, 60000)
 })
