@@ -24,7 +24,7 @@ Requirements:
 # Install globally from GitHub (npm 12+ requires --allow-git=root for git specs):
 npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git
 # Or pin a release tag:
-npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.6.0
+npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.6.1
 
 # Or install from a local checkout:
 pnpm install && pnpm build && npm link
@@ -156,9 +156,11 @@ Key `dst exec` flags:
 
 ## Configuration
 
-User configuration lives at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected). Built-in targets are `dsh-tui` (default) and `flare`; any other `-p <name>` attaches ad-hoc to `$DSH_HOME/profiles/<name>`.
+User configuration lives at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected). Built-in targets are `dsh-tui` (default) and `flare`; any other `-p <name>` attaches ad-hoc to `$DSH_HOME/profiles/<name>`. Set top-level `default` (or `DSH_TUI_PROFILE`) to change the default target when `-p` is omitted.
 
 ```toml
+default = "flare"                   # optional default target (CLI -p > DSH_TUI_PROFILE > default > dsh-tui)
+
 [targets.flare]
 profile = "flare"
 dshHome = "~/.dsh"                  # optional; default $DSH_HOME or ~/.dsh
@@ -172,10 +174,11 @@ patches = ["~/patches/extra.yml"]   # optional extra --patch overlays
 SOME_FLAG = "1"
 ```
 
-Precedence: CLI flags > `[targets.<name>]` > profile `agent-default-model` > built-in defaults.
+Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults.
 
 Environment variables:
 - `DSH_HOME` — `dsh` home / session store (default `~/.dsh`)
+- `DSH_TUI_PROFILE` — override default target/profile when `-p`/`--profile` is omitted
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the `dsh` installation the bridge resolves from
 - `DSH_TUI_THEME` — override theme (`auto`, `dark`, `light`)
