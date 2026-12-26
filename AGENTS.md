@@ -7,7 +7,7 @@
 1. A personalized, security-hardened terminal UI for any `dsh` profile (`dsh-tui` default profile: slight customization based on `@deepseek-ai/dsh-base`).
 2. A customizable, `flare-code`-compatible harness (`flare` profile in `plugins/flare/`) decoupled from the Flare monorepo, taking advantage of `dsh`'s Cordis plugin architecture as a modular substrate.
 
-The target experience is a responsive coding workflow—fullscreen and inline modes, git-backed `/rewind` checkpoints with crash recovery, `/btw` read-only side questions on both profiles, `/diff`, `/export`, `/config`, `/theme`, `/servers`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing (`Enter` steers, `Tab` queues), Flare `scout`/`audit`/`modify` workers (with `grep`, visual `image_pins`, and fixed-height live thinking previews), and `dst update` self-upgrades—while keeping core `src/` strictly profile-agnostic.
+The target experience is a responsive coding workflow—fullscreen and inline modes, first-class headless automation (`dst exec` with JSON/NDJSON streaming and Flare native `--output-schema`/`--output-lark`), git-backed `/rewind` checkpoints with crash recovery, `/btw` read-only side questions on both profiles, `/diff`, `/export`, `/config`, `/theme`, `/servers`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing (`Enter` steers, `Tab` queues), Flare `scout`/`audit`/`modify` workers (with `grep`, visual `image_pins`, and fixed-height live thinking previews), and `dst update` self-upgrades—while keeping core `src/` strictly profile-agnostic.
 
 ## Architecture seams & invariants
 

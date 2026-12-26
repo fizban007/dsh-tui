@@ -24,7 +24,7 @@ Requirements:
 # Install globally from GitHub (npm 12+ requires --allow-git=root for git specs):
 npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git
 # Or pin a release tag:
-npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.5.6
+npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.6.0
 
 # Or install from a local checkout:
 pnpm install && pnpm build && npm link
@@ -77,14 +77,44 @@ dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
 dst --resume [session-id]         # resume a specific session or open the picker
+dst exec "Summarize src/cli.ts"   # run one headless turn (final answer on stdout only)
 dst probe [-p <name>]             # inspect route, capabilities, overlay, and diagnostics
-dst raw [--yes] "prompt"          # send one prompt and print raw JSON-RPC notifications
+dst raw [--yes] "prompt"          # protocol debugger: print raw JSON-RPC notifications
 dst --version                     # print version
 ```
 
-CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>`, `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
 Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (`flare-agent.allowUnsafe`), `--no-agents-md` (`flare-agent.loadAgentsMd: false`).
+
+### Headless Automation (`dst exec`)
+
+`dst exec` runs non-interactive turns across both `dsh-tui` and `flare` profiles with clean stdout/stderr separation and deterministic exit codes:
+
+```sh
+# Clean text output (stdout = final answer only, quiet stderr on success):
+dst exec "Summarize the recent changes"
+cat prompt.txt | dst exec -p flare -
+dst exec --prompt-file task.md --image screenshot.png "Explain the UI issue"
+
+# Single JSON result or bounded, redacted NDJSON event stream:
+dst exec --output-format json "List failing tests"
+dst exec -p flare --json --include-deltas "Audit src/ui/lines.ts"
+
+# Resume / continue headless sessions with explicit permissions and guardrails:
+dst exec -c --permission workspace-write --add-dir /path/to/shared --timeout 2m "Finish the refactor"
+
+# Flare native structured outputs (enforced via Helios AnswerConstraint; fails closed with exit 2 on non-Flare profiles):
+dst exec -p flare --output-json "Return {ok, summary}"
+dst exec -p flare --output-schema schema.json "Extract findings"
+dst exec -p flare --output-lark grammar.lark "Emit structured report"
+```
+
+Key `dst exec` flags:
+- **Inputs:** positional `<prompt...>`, piped stdin or `-`, `--prompt-file <path>`, repeatable `--image <path>` (PNG/JPEG/WebP/GIF magic-byte verified).
+- **Sessions & permissions:** `--resume <id>`, `-c`/`--continue`, `--permission <preset>`, repeatable `--add-dir <dir>` (merged into `sandbox-policy` writable roots), `--max-tokens <n>`, `--timeout <duration>`, `--allow-truncated`, `--yes` (auto-approve SDK `approval/request`), `--allow-unsafe` (Flare safety bypass), `--allow-denied` (do not fail on denied approvals).
+- **Output:** `--output-format text|json|ndjson` (`--json` aliases `ndjson`), `--include-deltas` (stream `reasoning_delta`/`text_delta` in `ndjson`), `--verbose` / `--show-thinking` / `--print-session-id` (stderr diagnostics in `text` mode). In `ndjson`, non-`final` events are secret-redacted and bounded (8 KiB/field, 32 KiB/line) while terminal `final.text` stays lossless; `json`/`ndjson` emit structured `{ type: "error" }` JSON on stdout even for CLI or pre-connect failures.
+- **Exit codes:** `0` clean completion · `1` runtime/turn error, truncated output, or denied approval · `2` usage/validation error or unsupported profile constraint · `124` timeout · `129` `SIGHUP` · `130` `SIGINT` · `143` `SIGTERM`.
 
 ## Features
 
