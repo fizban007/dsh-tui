@@ -24,7 +24,7 @@ Requirements:
 # Install globally from GitHub (npm 12+ requires --allow-git=root for git specs):
 npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git
 # Or pin a release tag:
-npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.6.2
+npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.6.3
 
 # Or install from a local checkout:
 pnpm install && pnpm build && npm link
@@ -118,7 +118,7 @@ Key `dst exec` flags:
 
 ## Features
 
-- **Fullscreen & `--inline` modes** with full CommonMark/GFM streaming Markdown, clickable OSC 8 links, dark/light/auto themes (startup `OSC 11 + DA1` terminal background detection via `/theme`), persisted `/config` toggles, and responsive narrow-terminal footer degradation.
+- **Fullscreen & `--inline` modes** with full CommonMark/GFM streaming Markdown, clickable OSC 8 links, 14 built-in themes + `ansi` terminal-native mode + custom `[themes.<name>]` overrides (filterable live-preview `/theme` picker with startup `OSC 11 + DA1` background detection), configurable layout knobs in `/config` (`freehand` vs `spineless` rail, timeline rail, banner, density, minimal footer), and responsive narrow-terminal footer degradation.
 - **Coding-loop ergonomics:**
   - `!cmd` local shell passthrough (foldable transcript card, `Esc` cancel, never sent to the model)
   - `Ctrl+G` external `$VISUAL`/`$EDITOR` composer with clean TTY suspend/restore
@@ -140,7 +140,7 @@ Key `dst exec` flags:
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
 - **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rewind [n]`, `/status`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
-- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|dark|light]`, `/mouse`, `/diag`, `/help`
+- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/help`
 - **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos` (`dsh-tui` profile); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
@@ -161,6 +161,21 @@ User configuration lives at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` 
 ```toml
 default = "flare"                   # optional default target (CLI -p > DSH_TUI_PROFILE > default > dsh-tui)
 
+[ui]
+theme = "auto"                      # auto, dark, light, flare, tokyo-night, catppuccin-mocha, ansi, ...
+darkTheme = "catppuccin-mocha"      # optional dark palette when theme = "auto"
+lightTheme = "catppuccin-latte"     # optional light palette when theme = "auto"
+rail = "freehand"                   # freehand | spineless
+timelineRail = "auto"               # auto | off
+banner = "full"                     # full | compact | hidden
+density = "comfortable"             # comfortable | compact
+footer = "full"                     # full | minimal
+
+[themes.my-tokyo]
+name = "My Tokyo"
+extends = "tokyo-night"
+accent = "#FF9E64"
+
 [targets.flare]
 profile = "flare"
 dshHome = "~/.dsh"                  # optional; default $DSH_HOME or ~/.dsh
@@ -174,14 +189,14 @@ patches = ["~/patches/extra.yml"]   # optional extra --patch overlays
 SOME_FLAG = "1"
 ```
 
-Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults.
+Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`) > `[ui]` defaults > built-in defaults.
 
 Environment variables:
 - `DSH_HOME` — `dsh` home / session store (default `~/.dsh`)
 - `DSH_TUI_PROFILE` — override default target/profile when `-p`/`--profile` is omitted
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the `dsh` installation the bridge resolves from
-- `DSH_TUI_THEME` — override theme (`auto`, `dark`, `light`)
+- `DSH_TUI_THEME` — override theme (`auto`, any built-in theme ID/alias such as `tokyo-night` or `ansi`/`terminal`, or a custom theme ID)
 - `DSH_TUI_UPDATE_REPO` — override default repository URL for `dst update`
 - `DSH_TUI_PROGRAM_STATUS` — set to `0` to disable OSC 7501 status reports
 - `DSH_TUI_DEBUG_LAYOUT` / `DSH_TUI_WORKER_TRACE` — opt-in dev/test layout and worker-progress trace files
