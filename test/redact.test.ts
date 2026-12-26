@@ -773,11 +773,13 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
     expectStreamSafe('open https://h/x?api_key=KEY', [], ['api_key=KEY'])
   })
 
-  it('flush emits the held tail once, redacted, and clears the buffer', () => {
+  it('flush emits the held line once, redacted, and clears the buffer', () => {
+    // Line-buffered: a partial line is held until its newline or flush, so no half secret is
+    // ever emitted (v0.7.0 Pass 1).
     const redactor = createStreamingSecretRedactor(() => ['SECRET0123456789'])
-    expect(redactor.push('hello SECRET')).toBe('hello ')
+    expect(redactor.push('hello SECRET')).toBe('')
     expect(redactor.push('0123456789')).toBe('')
-    expect(redactor.flush()).toBe('[redacted]')
+    expect(redactor.flush()).toBe('hello [redacted]')
     expect(redactor.flush()).toBe('')
     expect(redactor.push('')).toBe('')
   })
@@ -785,10 +787,10 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
   it('reads the secret list lazily on every push and flush', () => {
     let secrets: readonly string[] = []
     const redactor = createStreamingSecretRedactor(() => secrets)
-    expect(redactor.push('plain SECRETVALUE tail')).toBe('plain SECRETVALUE ')
+    expect(redactor.push('plain SECRETVALUE tail')).toBe('')
     secrets = ['SECRETVALUE']
     expect(redactor.push('SECRETVALUE')).toBe('')
-    expect(redactor.flush()).toBe('tail[redacted]')
+    expect(redactor.flush()).toBe('plain [redacted] tail[redacted]')
   })
 
   it('streams a 16,000-character whitespace-free run incrementally in linear time (v0.6.5 N15)', () => {
@@ -806,8 +808,9 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
       out += redactor.flush()
       const elapsed = performance.now() - started
       expect(out).toBe(text)
-      // The tail is only the bounded lookback: nearly all of it leaves during push.
-      expect(emittedDuringPush).toBeGreaterThan(15_000)
+      // Line-buffered: the over-8 KiB ordinary line is flushed during push down to its bounded
+      // tail, so most of the run leaves before flush while the remainder is only the tail.
+      expect(emittedDuringPush).toBeGreaterThan(8_000)
       expect(elapsed).toBeLessThan(ciBudget(150, 600))
     }
   })

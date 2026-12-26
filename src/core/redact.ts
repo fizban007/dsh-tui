@@ -442,277 +442,47 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return out
 }
 
+
 // ---- streaming redaction ----------------------------------------------------------------------- //
 
 /**
- * The literal token families {@link TOKEN_SHAPE} recognises. Kept in one list so the streaming
- * redactor can hold a trailing run that could still grow into one of them.
+ * Longest single ambiguous line the streaming redactor buffers before it redacts the line and
+ * suppresses the rest of it: an unresolved `sk-…`, `Bearer …` or URL credential stream never
+ * grows the buffer — or the work per push — without bound.
  */
-const TOKEN_SHAPE_PREFIXES: readonly string[] = [
-  'sk-', 'pk-', 'xoxa-', 'xoxb-', 'xoxp-', 'xoxr-', 'xoxs-',
-  'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_',
-]
-
-const AUTHORIZATION_WORD = 'authorization'
-const BEARER_WORD = 'bearer'
-const SPACE_CHAR = /\s/
-
-/** ASCII whitespace test by code unit (Unicode whitespace falls back to {@link SPACE_CHAR}). */
-function isSpaceCode(code: number): boolean {
-  return code === 32 || (code >= 9 && code <= 13)
-}
-
-function isSpaceAtIndex(text: string, index: number): boolean {
-  const code = text.charCodeAt(index)
-  return code < 128 ? isSpaceCode(code) : SPACE_CHAR.test(text[index] ?? '')
-}
-
-/** `[A-Za-z0-9_-]` by code unit. */
-function isTokenBodyCode(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    || code === 95 || code === 45
-}
-
-/** `[A-Za-z0-9_]` by code unit. */
-function isWordCode(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
-}
+export const MAX_STREAM_AMBIGUOUS_BYTES = 8192
+/** Smallest tail kept when an over-long ordinary line is flushed mid-line. */
+const STREAM_LOOKBACK_FLOOR = 64
+/**
+ * What ends a suppressed overflowing candidate: a line break or a non-tab space. A tab stays
+ * inside the suppressed region because WHATWG `new URL` strips tabs from a URL password
+ * (`https://u:…\tPRIVATE@host`), so stopping at a tab would release the rest of the credential.
+ */
+const STREAM_SUPPRESS_DELIMITER = /[\n\r \f\v]/
+/** Token-shape prefixes that make an over-long line ambiguous (a credential is in progress). */
+const STREAM_TOKEN_PREFIX = /\b(?:(?:sk|pk|xox[baprs])-|(?:ghp|gho|ghu|ghs|ghr)_|github_pat_)/
 
 /**
  * A redactor for text that arrives in arbitrary chunks (`dst exec --include-deltas`).
  *
  * {@link redactSecrets} needs complete matches: a credential split across two chunks
  * (`TESTSECRET` then `0123456789`, or `sk-` then the rest, or `Bearer ` then the token) is
- * invisible to a per-chunk pass, so every chunk leaks the piece it carries. This redactor
- * holds back the smallest tail that could still grow into a match — an in-progress env
- * secret, token shape, `Authorization: Bearer` header or URL/query token — and emits the safe
- * prefix redacted. Concatenating everything {@link push} returns and the final {@link flush}
- * yields the same redacted text {@link redactSecrets} would produce on the whole string for
- * every possible split point.
+ * invisible to a per-chunk pass, so every chunk would leak the piece it carries. This redactor
+ * buffers text until a line is complete (`\n`), then emits the line redacted as one piece, so
+ * every split point — inside a secret, a token shape, a Bearer header, a URL userinfo or a
+ * query parameter — is redacted as a whole. A single line longer than
+ * {@link MAX_STREAM_AMBIGUOUS_BYTES} without a newline is either an ordinary long token (kept
+ * to a small tail and flushed redacted) or an unresolved credential: it is replaced by one
+ * `[redacted]` and the rest of that line is suppressed until the next line break or non-tab
+ * space. Concatenating everything {@link push} returns and the final {@link flush} therefore
+ * never leaks a credential, and ordinary text stays linear in the input length.
  */
 export interface StreamingSecretRedactor {
-  /** Feed the next chunk; returns the redacted safe prefix (possibly empty). */
+  /** Feed the next chunk; returns the redacted text that is safe to emit (possibly empty). */
   push(chunk: string): string
   /** Emit everything still held back, redacted (empty when nothing is pending). */
   flush(): string
 }
-
-/** True when `text` ends with a non-empty prefix (proper or whole) of one of `secrets`. */
-function literalHoldStart(text: string, secrets: readonly string[]): number {
-  let longest = 0
-  for (const secret of secrets) if (secret.length > longest) longest = secret.length
-  if (longest === 0) return text.length
-  const end = text.length
-  const first = Math.max(0, end - longest)
-  for (let index = first; index < end; index += 1) {
-    const length = end - index
-    for (const secret of secrets) {
-      if (length > secret.length || length === 0) continue
-      if (text.charCodeAt(index) !== secret.charCodeAt(0)) continue
-      let matches = true
-      for (let offset = 1; offset < length; offset += 1) {
-        if (text.charCodeAt(index + offset) !== secret.charCodeAt(offset)) { matches = false; break }
-      }
-      if (matches) return index
-    }
-  }
-  return end
-}
-
-/** Earliest position in the trailing `[A-Za-z0-9_-]` run that could still become a token. */
-function tokenHoldStart(text: string): number {
-  const end = text.length
-  let runStart = end
-  while (runStart > 0 && isTokenBodyCode(text.charCodeAt(runStart - 1))) runStart -= 1
-  if (runStart >= end) return end
-  // Candidate starts are the run start and every index right after a `-`.
-  let index = runStart
-  for (;;) {
-    const remaining = end - index
-    for (const prefix of TOKEN_SHAPE_PREFIXES) {
-      // `tail.startsWith(prefix)` and `prefix.startsWith(tail)`, without slicing the whole
-      // remaining run for every index: the prefix check is bounded by the prefix lengths.
-      if (remaining >= prefix.length) {
-        if (text.startsWith(prefix, index)) return index
-      } else if (prefix.startsWith(text.slice(index))) {
-        return index
-      }
-    }
-    const dash = text.indexOf('-', index + 1)
-    if (dash < 0 || dash + 1 >= end) return end
-    index = dash + 1
-  }
-}
-
-/** Whether an `Authorization … Bearer …` header starting at `start` is still unfinished. */
-function bearerIncomplete(text: string, start: number): boolean {
-  let index = start
-  if (text[index] === '"' || text[index] === "'") index += 1
-  // The `\b` before `Authorization` needs a non-word character (or text start) in front.
-  if (index > 0 && isWordCode(text.charCodeAt(index - 1))) return false
-  const literalLength = Math.min(text.length - index, AUTHORIZATION_WORD.length)
-  if (literalLength === 0) return true
-  const literal = text.slice(index, index + literalLength).toLowerCase()
-  if (!AUTHORIZATION_WORD.startsWith(literal)) return false
-  if (literalLength < AUTHORIZATION_WORD.length) return true
-  index += AUTHORIZATION_WORD.length
-  if (text[index] === '"' || text[index] === "'") index += 1
-  while (index < text.length && isSpaceAtIndex(text, index)) index += 1
-  if (index >= text.length) return true
-  if (text[index] !== ':' && text[index] !== '=') return false
-  index += 1
-  while (index < text.length && isSpaceAtIndex(text, index)) index += 1
-  if (index >= text.length) return true
-  if (text[index] === '"' || text[index] === "'") index += 1
-  const wordLength = Math.min(text.length - index, BEARER_WORD.length)
-  if (wordLength === 0) return true
-  const word = text.slice(index, index + wordLength).toLowerCase()
-  if (!BEARER_WORD.startsWith(word)) return false
-  if (wordLength < BEARER_WORD.length) return true
-  index += BEARER_WORD.length
-  let spaces = 0
-  while (index < text.length && isSpaceAtIndex(text, index)) { index += 1; spaces += 1 }
-  if (spaces === 0) return index >= text.length
-  if (index >= text.length) return true
-  if (text[index] === '"' || text[index] === "'") return false
-  // The token run `[^\s"']+` must have at least one character before its delimiter.
-  if (index >= text.length) return true
-  while (index < text.length) {
-    const code = text.charCodeAt(index)
-    if (code === 34 || code === 39 || isSpaceAtIndex(text, index)) break
-    index += 1
-  }
-  return index >= text.length
-}
-
-/** Earliest position of an unfinished `Authorization: Bearer …` header. */
-function bearerHoldStart(text: string): number {
-  const end = text.length
-  for (let index = 0; index < end; index += 1) {
-    const code = text.charCodeAt(index)
-    if (code !== 34 && code !== 39 && code !== 97 && code !== 65) continue
-    if (bearerIncomplete(text, index)) return index
-  }
-  return end
-}
-
-/**
- * Start of the trailing token that could still become a URL credential or a sensitive query
- * parameter. A URL's userinfo (and its `@`, `://` or query `=`) lives inside one
- * whitespace-delimited token — and a tab stays inside it once a `://` appeared on the line,
- * because WHATWG `new URL` strips tabs from a password (`https://u:SE\tCRET@host`).
- */
-function urlHoldStart(text: string): number {
-  const end = text.length
-  let regionStart = end
-  while (regionStart > 0) {
-    const code = text.charCodeAt(regionStart - 1)
-    if (code === 32 || code === 10 || code === 13 || code === 12 || code === 11) break
-    regionStart -= 1
-  }
-  if (text.slice(regionStart).includes('://')) return regionStart
-  let start = end
-  while (start > 0 && !isSpaceAtIndex(text, start - 1)) start -= 1
-  return start
-}
-
-/**
- * Pull `cut` back so it never falls strictly inside a complete credential occurrence: a match
- * that straddled the chunk boundary would be invisible to the redaction of either half.
- * Repeats until nothing more overlaps (lowering the cut can expose an earlier overlapping
- * match, e.g. a secret containing a token shape).
- */
-const SPLIT_TOKEN_SHAPE = new RegExp(TOKEN_SHAPE.source, 'g')
-const SPLIT_BEARER_HEADER = new RegExp(BEARER_HEADER.source, 'gi')
-const SPLIT_URL_USERINFO = new RegExp(URL_USERINFO_SOURCE, 'gi')
-const SPLIT_URL_USERINFO_LOOSE = new RegExp(URL_USERINFO_LOOSE_SOURCE, 'gi')
-const SPLIT_SENSITIVE_QUERY = new RegExp(SENSITIVE_QUERY_PARAM.source, 'gi')
-
-function avoidMatchSplits(text: string, cut: number, secrets: readonly string[]): number {
-  let bound = cut
-  for (;;) {
-    let lowered = bound
-    for (const secret of secrets) {
-      const length = secret.length
-      if (length === 0 || lowered === 0) continue
-      const from = Math.max(0, lowered - length + 1)
-      let search = from
-      while (search < lowered) {
-        const at = text.indexOf(secret, search)
-        if (at < 0 || at >= lowered) break
-        if (at + length > lowered) lowered = at
-        search = at + 1
-      }
-    }
-    for (const pattern of [SPLIT_TOKEN_SHAPE, SPLIT_BEARER_HEADER, SPLIT_URL_USERINFO, SPLIT_URL_USERINFO_LOOSE, SPLIT_SENSITIVE_QUERY]) {
-      if (lowered === 0) break
-      pattern.lastIndex = 0
-      let match: RegExpExecArray | null
-      while ((match = pattern.exec(text)) !== null) {
-        if (match.index >= lowered) break
-        if (match.index < lowered && match.index + match[0].length > lowered) lowered = match.index
-        if (match[0].length === 0) pattern.lastIndex += 1
-      }
-      pattern.lastIndex = 0
-    }
-    if (lowered === bound) return bound
-    bound = lowered
-  }
-}
-
-/**
- * Pull `cut` back so it never falls inside a complete configured secret occurrence
- * (v0.6.6 G04).
- *
- * The bounded lookback fast path emits ordinary whitespace-free text 64 characters at a
- * time; a configured secret sitting right across that cut would be split so neither half
- * matched `redactSecrets`. Unlike {@link avoidMatchSplits}, this only inspects the bounded
- * window a straddling match can start in (`[cut - length + 1, cut)`), so the work per push
- * stays `O(numSecrets * longestSecret)` — independent of the buffer length — and a 16k
- * single-character stream remains linear. Loops while `bound` lowers in case lowering the
- * cut exposes an earlier overlapping secret.
- */
-function avoidLiteralSplits(text: string, cut: number, secrets: readonly string[]): number {
-  let bound = cut
-  for (;;) {
-    let lowered = bound
-    for (const secret of secrets) {
-      const length = secret.length
-      if (length === 0 || lowered === 0) continue
-      const from = Math.max(0, lowered - length + 1)
-      for (let at = from; at < lowered; at += 1) {
-        if (at + length > lowered && text.startsWith(secret, at)) {
-          lowered = at
-          break
-        }
-      }
-    }
-    if (lowered === bound) return bound
-    bound = lowered
-  }
-}
-
-/**
- * Longest ambiguous credential token the streaming redactor buffers before it redacts the
- * token and suppresses the rest of it (v0.6.5 N15): an unresolved `sk-…`, `Bearer …` or URL
- * credential stream never grows the buffer — or the work per push — without bound.
- */
-export const MAX_STREAM_AMBIGUOUS_BYTES = 8192
-/** Smallest lookback tail kept while no credential, token shape, Bearer header or URL is in progress. */
-const STREAM_LOOKBACK_FLOOR = 64
-/** Pending length above which a held candidate switches to coarse `O(chunk)` accumulation. */
-const STREAM_COARSE_WINDOW = 256
-const ALNUM_START = /^[A-Za-z0-9]/
-const STREAM_DELIMITER = /[\s"']/
-/** The delimiter that ends a suppressed unresolved candidate: whitespace (v0.6.5 review). */
-const STREAM_WHITESPACE = /\s/
-/**
- * The delimiter that ends a suppressed URL candidate (v0.6.6 G05): the same non-tab
- * whitespace class {@link urlHoldStart} keeps a URL inside, because WHATWG `new URL`
- * strips tabs from a password (`https://u:…\tPRIVATE@host`) — stopping suppression at a
- * tab would release the rest of the credential verbatim.
- */
-const STREAM_URL_DELIMITER = /[ \n\r\f\v]/
 
 function longestSecret(secrets: readonly string[]): number {
   let longest = 0
@@ -720,196 +490,111 @@ function longestSecret(secrets: readonly string[]): number {
   return longest
 }
 
-/** Whether a whitespace-delimited token could still grow into a credential, URL or query. */
-function tokenCouldBecomeMatch(token: string): boolean {
-  const length = token.length
-  if (length === 0) return false
-  for (let index = 0; index < length; index += 1) {
-    const code = token.charCodeAt(index)
-    // `: @ ? & = # ; % / \` — every character a URL credential, query or path prefix needs.
-    if (code === 58 || code === 64 || code === 63 || code === 38 || code === 61 || code === 35
-      || code === 59 || code === 37 || code === 47 || code === 92) return true
-  }
-  if (token.charCodeAt(0) === 46 || token.charCodeAt(0) === 91) return true // `.`/`[` path or link prefixes
-  // A scheme-less `www.` host is a path-like prefix (`www.h.com/cb?code=…`, see
-  // {@link PATH_PREFIX}): its query names are redacted only while that prefix is intact, so
-  // the token cannot be cut down to a lookback tail mid-host (v0.6.5 review).
-  if (length >= 4 && /^www\./i.test(token)) return true
-  let index = 0
+/**
+ * Pull `cut` back so it never falls inside a configured secret: neither a complete occurrence
+ * straddling the cut nor a proper prefix of a secret at the buffer end (the rest arrives in a
+ * later chunk). Only the bounded window a straddling secret can start in is scanned, so the
+ * work per push stays independent of the buffer length.
+ */
+function safeLiteralCut(text: string, cut: number, secrets: readonly string[]): number {
+  let bound = Math.min(cut, text.length)
+  if (bound <= 0) return 0
+  const end = text.length
   for (;;) {
-    for (const prefix of TOKEN_SHAPE_PREFIXES) {
-      if (token.startsWith(prefix, index)) return true
+    let lowered = bound
+    for (const secret of secrets) {
+      const length = secret.length
+      if (length < 2 || lowered === 0) continue
+      const from = Math.max(0, lowered - length + 1)
+      for (let at = from; at < lowered; at += 1) {
+        if (at + length > lowered && text.startsWith(secret, at)) { lowered = at; break }
+      }
+      if (lowered === 0) break
+      const suffixFrom = Math.max(0, end - length + 1)
+      for (let at = suffixFrom; at < Math.min(lowered, end); at += 1) {
+        if (at + length > end && secret.startsWith(text.slice(at))) { lowered = at; break }
+      }
     }
-    const dash = token.indexOf('-', index + 1)
-    if (dash < 0 || dash + 1 >= length) return false
-    index = dash + 1
+    if (lowered === bound) return bound
+    bound = lowered
   }
 }
 
 /**
- * The context a pending buffer needs when a long token was split across emitted chunks: the
- * character that precedes `pending` in the real stream (for `\b`/lookbehind boundaries) and
- * whether the token started alphanumeric (for the query-shaped/identifier rules).
+ * Whether an over-long line carries an unresolved credential, URL, Bearer header or query.
+ * A line that opens with a scheme-less `www.` host is a path-like token whose query names are
+ * redacted only while that prefix is intact, so it is treated as ambiguous too.
  */
-interface StreamContinuation {
-  prevChar: string
-  tokenStartsAlnum: boolean
-}
-
-/** The first character of the token that ends just before `cut` inside `text`. */
-function tokenStartCharBefore(text: string, cut: number): string {
-  let index = cut
-  while (index > 0 && !SPACE_CHAR.test(text[index - 1] ?? '')) index -= 1
-  return text[index] ?? ''
-}
-
-/**
- * Redact one emitted piece of the stream, simulating the continuation context of a token
- * whose start was already emitted with a tiny synthetic prefix (stripped from the output).
- */
-function redactStreamPiece(text: string, secrets: readonly string[], cont: StreamContinuation | undefined): string {
-  if (text.length === 0) return ''
-  if (cont === undefined) return redactSecrets(text, secrets)
-  let synth = ''
-  if (/[A-Za-z0-9]/.test(cont.prevChar) !== cont.tokenStartsAlnum) {
-    synth = cont.tokenStartsAlnum ? 'a' : '('
-  }
-  const withPrev = `${synth}${cont.prevChar}`
-  const out = redactSecrets(`${withPrev}${text}`, secrets)
-  if (out.startsWith(withPrev)) return out.slice(withPrev.length)
-  const prevOnly = redactSecrets(`${cont.prevChar}${text}`, secrets)
-  if (prevOnly.startsWith(cont.prevChar)) return prevOnly.slice(cont.prevChar.length)
-  return redactSecrets(text, secrets)
+function hasCredentialMarker(text: string): boolean {
+  return text.includes('://') || /^www\./i.test(text) || /authoriz/i.test(text)
+    || /[?&=]/.test(text) || STREAM_TOKEN_PREFIX.test(text)
 }
 
 export function createStreamingSecretRedactor(secrets: () => readonly string[]): StreamingSecretRedactor {
   let pending = ''
-  let cont: StreamContinuation | undefined
-  let activeHold = false
+  let pendingHasNewline = false
   let suppress = false
-  /** What ends the current suppression: whitespace, or quotes too for a quoted Bearer header. */
-  let suppressDelimiter = STREAM_WHITESPACE
-
-  /**
-   * Redact an over-long unresolved candidate: emit one `[redacted]` for the whole ambiguous
-   * region and suppress the rest of the token until its delimiter (v0.6.5 N15 review).
-   *
-   * The marker is unconditional: `redactSecrets(pending)` can leave the unresolved tail
-   * verbatim when an earlier substring matched (`https://user:sk-1234567890.MY_REAL_PASS_…`
-   * redacts only `sk-…`), which would emit the rest of the candidate unredacted. And
-   * suppression ends at whitespace, never at a quote: a `"` inside a URL userinfo
-   * (`https://user:…"SECRET@host`) is part of the authority, not a boundary. Only a quoted
-   * `Authorization: Bearer …` header may stop at its closing quote, matching the header
-   * pattern's own `[^\s"']+` token class.
-   */
-  const overflowAmbiguous = (out: string): string => {
-    // The delimiter that ends suppression must match the ambiguity that overflowed
-    // (v0.6.6 G05): a quoted `Authorization: Bearer …` header may stop at its closing quote
-    // (the header pattern's own `[^\s"']+` class); a URL keeps tabs inside its userinfo
-    // (WHATWG `new URL` strips them from a password), so only non-tab whitespace ends it;
-    // anything else ends at ordinary whitespace.
-    suppressDelimiter = /^["']?authorization/i.test(pending)
-      ? STREAM_DELIMITER
-      : pending.includes('://') ? STREAM_URL_DELIMITER : STREAM_WHITESPACE
-    out += '[redacted]'
-    pending = ''
-    cont = undefined
-    activeHold = false
-    suppress = true
-    return out
-  }
 
   return {
     push(chunk: string): string {
       if (chunk.length === 0) return ''
-      pending += chunk
-      let out = ''
-      if (activeHold) {
-        // Coarse accumulation while an active candidate is unfinished: the only character
-        // that can end or resolve it is a delimiter, and the only other exit is the cap.
-        if (!STREAM_DELIMITER.test(chunk)) {
-          if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out)
-          return out
-        }
-        activeHold = false
+      let rest = chunk
+      if (suppress) {
+        const delimiter = STREAM_SUPPRESS_DELIMITER.exec(rest)
+        if (delimiter === null) return ''
+        rest = rest.slice(delimiter.index)
+        suppress = false
       }
+      if (!pendingHasNewline && rest.includes('\n')) pendingHasNewline = true
+      pending += rest
+      let out = ''
       for (;;) {
-        if (suppress) {
-          const delimiter = suppressDelimiter.exec(pending)
-          if (delimiter === null) {
+        if (pendingHasNewline) {
+          const newline = pending.indexOf('\n')
+          if (newline < 0) {
+            pendingHasNewline = false
+          } else {
+            const current = secrets()
+            const cut = safeLiteralCut(pending, newline + 1, current)
+            if (cut > 0) {
+              out += redactSecrets(pending.slice(0, cut), current)
+              pending = pending.slice(cut)
+              continue
+            }
+          }
+        }
+        if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) {
+          const current = secrets()
+          if (hasCredentialMarker(pending)) {
+            out += '[redacted]'
             pending = ''
+            pendingHasNewline = false
+            suppress = true
             return out
           }
-          pending = pending.slice(delimiter.index)
-          suppress = false
-          suppressDelimiter = STREAM_WHITESPACE
-          activeHold = false
-          cont = undefined
-          continue
-        }
-        if (pending.length === 0) return out
-        const current = secrets()
-        const lookback = Math.max(STREAM_LOOKBACK_FLOOR, longestSecret(current))
-        const literal = literalHoldStart(pending, current)
-        const tokenHold = tokenHoldStart(pending)
-        const bearer = bearerHoldStart(pending)
-        const rawUrl = urlHoldStart(pending)
-        let urlHold = rawUrl
-        let boundedUrl = false
-        const token = pending.slice(rawUrl)
-        if (token.length > lookback && !tokenCouldBecomeMatch(token)) {
-          // Ordinary whitespace-free text: keep only the small lookback tail so the buffer
-          // and the work per push stay bounded (v0.6.5 N15).
-          urlHold = pending.length - lookback
-          boundedUrl = true
-        }
-        let cut = Math.min(literal, tokenHold, bearer, urlHold)
-        // The bounded lookback is only the binding hold when no literal, token-shape or
-        // Bearer hold pulls the cut earlier (v0.6.6 G04). On that fast path the whole-buffer
-        // `avoidMatchSplits` scan is skipped in favour of the bounded literal window check,
-        // so a configured secret sitting across the 64-character cut is never split while
-        // the per-push cost stays independent of the buffer length.
-        const boundedInactive = boundedUrl && cut === urlHold && urlHold === pending.length - lookback
-        if (cut > 0) cut = boundedInactive
-          ? avoidLiteralSplits(pending, cut, current)
-          : avoidMatchSplits(pending, cut, current)
-        if (cut <= 0) {
-          if (pending.length > STREAM_COARSE_WINDOW) {
-            if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out)
-            activeHold = true
+          const tail = Math.max(STREAM_LOOKBACK_FLOOR, longestSecret(current))
+          const cut = safeLiteralCut(pending, pending.length - tail, current)
+          if (cut > 0) {
+            out += redactSecrets(pending.slice(0, cut), current)
+            pending = pending.slice(cut)
+            if (!pendingHasNewline && pending.includes('\n')) pendingHasNewline = true
+            continue
           }
-          return out
         }
-        const piece = pending.slice(0, cut)
-        const remainder = pending.slice(cut)
-        out += redactStreamPiece(piece, current, cont)
-        if (remainder.length === 0) {
-          pending = ''
-          cont = undefined
-          continue
-        }
-        const charBefore = pending[cut - 1] ?? ''
-        if (!SPACE_CHAR.test(charBefore) && !SPACE_CHAR.test(remainder[0] ?? '')) {
-          cont = {
-            prevChar: charBefore,
-            tokenStartsAlnum: cont !== undefined
-              ? cont.tokenStartsAlnum
-              : ALNUM_START.test(tokenStartCharBefore(pending, cut)),
-          }
-        } else {
-          cont = undefined
-        }
-        pending = remainder
+        return out
       }
     },
     flush(): string {
-      const current = secrets()
-      const out = pending.length === 0 || suppress ? '' : redactStreamPiece(pending, current, cont)
+      if (suppress) {
+        suppress = false
+        pending = ''
+        pendingHasNewline = false
+        return ''
+      }
+      if (pending.length === 0) return ''
+      const out = redactSecrets(pending, secrets())
       pending = ''
-      cont = undefined
-      suppress = false
-      suppressDelimiter = STREAM_WHITESPACE
-      activeHold = false
+      pendingHasNewline = false
       return out
     },
   }
