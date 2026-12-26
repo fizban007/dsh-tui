@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -434,6 +434,25 @@ describe('update lock', () => {
     const corrupt = acquireUpdateLock(dir)
     expect(corrupt.ok).toBe(true)
     if (corrupt.ok) releaseUpdateLock(corrupt)
+  })
+
+  it('leaves a freshly created empty lock file alone but reclaims an old or corrupt one', () => {
+    const dir = temp('dsh-tui-lock-empty-')
+    const lockPath = join(dir, 'dsh-tui-update.lock')
+    // `writeFileSync(..., { flag: 'wx' })` opens then writes: a concurrent reader can see an
+    // empty file that is a live holder, so a fresh empty lock must not be reclaimed.
+    writeFileSync(lockPath, '', { flag: 'wx', mode: 0o600 })
+    const fresh = acquireUpdateLock(dir)
+    expect(fresh.ok).toBe(false)
+    if (!fresh.ok) expect(fresh.error).toContain('Another update holds')
+    expect(existsSync(lockPath)).toBe(true)
+
+    // An empty lock older than the freshness window is stale and reclaims.
+    const old = new Date(Date.now() - 10_000)
+    utimesSync(lockPath, old, old)
+    const reclaimed = acquireUpdateLock(dir)
+    expect(reclaimed.ok).toBe(true)
+    if (reclaimed.ok) releaseUpdateLock(reclaimed)
   })
 
   it('never releases a lock holding another process token', () => {
@@ -1082,6 +1101,9 @@ describe('linked checkout mode (real git)', () => {
     expect(message).toContain('your changes were kept')
     expect(message).toContain(`HEAD is at ${userCommit.slice(0, 12)} on main`)
     expect(message).toContain(`the previous commit is ${previous.slice(0, 12)}`)
+    // The recovery recipe must never reset a branch the user advanced onto their own commit.
+    expect(message).not.toContain('git update-ref')
+    expect(message).toContain(`git checkout --no-overwrite-ignore --detach ${previous}`)
     expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(userCommit)
     expect(git(['rev-parse', 'HEAD'], checkout)).toBe(userCommit)
   }, 30_000)
@@ -1111,10 +1133,13 @@ describe('linked checkout mode (real git)', () => {
     const message = io.errors.join('\n')
     expect(message).toContain(`branch main is at ${userCommit.slice(0, 12)} instead of ${previous.slice(0, 12)}`)
     expect(message).toContain('left untouched')
+    // `main` was never moved by this update, so the recovery recipe only detaches: the
+    // command it prints must never reset `main` off the user's commit.
+    expect(message).not.toContain('git update-ref')
+    expect(message).toContain(`git checkout --no-overwrite-ignore --detach ${previous}`)
     expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(userCommit)
     expect(git(['rev-parse', 'HEAD'], checkout)).toBe(tagCommit)
     expect(calls.some(key => key.startsWith('git update-ref -m dst update rollback'))).toBe(false)
-    void previous
   }, 30_000)
 
   it('detaches for an explicit tag ref and reports JSON on failure', async () => {
@@ -1138,5 +1163,32 @@ describe('linked checkout mode (real git)', () => {
     expect(git(['symbolic-ref', '--short', 'HEAD'], checkout)).toBe('main')
     expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
     void tagCommit
+  }, 30_000)
+
+  it('prints a CAS update-ref recipe only while the branch still stands at the commit this update moved it to', async () => {
+    const { source, checkout, previous, env, git } = realFixture()
+    const movedTo = git(['rev-parse', 'HEAD'], source)
+    // The rollback's own detached checkout fails while `main` is still at `movedTo`, so the
+    // failure report carries a recovery recipe and the branch was NOT moved by the rollback.
+    const runner: UpdateRunner = (cmd, args, opts) => {
+      if (cmd === 'npm' && args[0] === 'run' && args[1] === 'build') {
+        return { ok: false, status: 1, stdout: '', stderr: 'tsc exploded' }
+      }
+      if (cmd === 'git' && args[0] === 'checkout' && args.includes('--detach') && args.includes(previous)) {
+        return { ok: false, status: 1, stdout: '', stderr: 'ignored file in the way' }
+      }
+      return defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.5.2', repo: source, env, runner, stdout: io.stdout, stderr: io.stderr,
+    })).toBe(1)
+    const message = io.errors.join('\n')
+    expect(message).toContain('rollback failed')
+    // The branch is still at the commit the update advanced it to, so the recipe may reset
+    // it back with the CAS-guarded `git update-ref refs/heads/main <previous> <movedTo>`.
+    expect(message).toContain(`git update-ref refs/heads/main ${previous} ${movedTo}`)
+    expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(movedTo)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(movedTo)
   }, 30_000)
 })

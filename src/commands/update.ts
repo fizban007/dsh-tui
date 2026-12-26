@@ -768,17 +768,33 @@ function installRecoveryCommand(packageRoot: string): string {
   return `cd ${shellQuote(packageRoot)} && ${install} && npm run build`
 }
 
-/** Manual recovery recipe: CAS-guarded against `liveTip`, `--no-overwrite-ignore` writes. */
-function guardedRecovery(packageRoot: string, branch: string | null, previousHead: string, liveTip: string): string {
+/**
+ * Manual recovery recipe: `--no-overwrite-ignore` writes, and a `git update-ref` ONLY
+ * against the commit this update itself moved `branch` to (`canResetBranchFrom`).
+ *
+ * A branch the user advanced (or one this update never moved, or a ref tip that could not
+ * be read) is never reset by the printed command: the recipe detaches at `previousHead`
+ * and leaves the branch alone, so a personal commit can never be dropped.
+ */
+function guardedRecovery(
+  packageRoot: string,
+  branch: string | null,
+  previousHead: string,
+  liveTip: string,
+  canResetBranchFrom: string,
+): string {
   const root = `cd ${shellQuote(packageRoot)}`
   const at = shellQuote(previousHead)
   const build = 'npm run build'
-  if (branch === null) return `${root} && git checkout --no-overwrite-ignore --detach ${at} && ${build}`
+  const detachOnly = `${root} && git checkout --no-overwrite-ignore --detach ${at} && ${build}`
+  if (branch === null) return detachOnly
   const name = shellQuote(branch)
-  if (liveTip.length === 0 || liveTip === previousHead) {
-    return `${root} && git checkout --no-overwrite-ignore ${name} && ${build}`
+  if (liveTip === previousHead) return `${root} && git checkout --no-overwrite-ignore ${name} && ${build}`
+  // Only a branch still standing at the commit this update moved it to may be reset back.
+  if (canResetBranchFrom.length > 0 && liveTip === canResetBranchFrom) {
+    return `${root} && git checkout --no-overwrite-ignore --detach ${at} && git update-ref refs/heads/${name} ${at} ${shellQuote(liveTip)} && git checkout --no-overwrite-ignore ${name} && ${build}`
   }
-  return `${root} && git checkout --no-overwrite-ignore --detach ${at} && git update-ref refs/heads/${name} ${at} ${shellQuote(liveTip)} && git checkout --no-overwrite-ignore ${name} && ${build}`
+  return detachOnly
 }
 
 /** Lock file name kept inside the checkout's git directory while an update runs. */
@@ -853,6 +869,19 @@ export function acquireUpdateLock(gitDir: string): ({ ok: true } & UpdateLockHan
       ok: false,
       path,
       error: `Another update (PID ${holder}) holds ${path}; if stale after PID reuse, remove ${path}`,
+    }
+  }
+  // `writeFileSync(..., { flag: 'wx' })` is `open(O_EXCL)` followed by `write()`: a reader
+  // arriving between the two sees an empty file that is a LIVE holder, not a stale one. An
+  // empty lock younger than five seconds is therefore left alone; an older empty file (or
+  // non-empty corrupt content) still reclaims as stale.
+  if (holder === undefined && holderText.length === 0) {
+    try {
+      if (Date.now() - statSync(path).mtimeMs < 5_000) {
+        return { ok: false, path, error: `Another update holds ${path}` }
+      }
+    } catch {
+      /* vanished: the retry below reports whatever is still in the way */
     }
   }
   // Stale (dead holder, or unreadable/corrupt content): remove it once and retry the create.
@@ -1000,7 +1029,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       tip.length > 0 && tip !== previousHead ? ` and refs/heads/${previousBranch} is at ${tip.slice(0, 12)}` : ''
     if (reasons.length > 0) {
       const tip = await liveTipOf(previousBranch)
-      return report(`${label}; rollback stopped before touching git: ${reasons.join('; ')} — your changes were kept. HEAD is at ${describeHead(state)}${tipNote(tip)} and the previous commit is ${at}; reconcile the checkout, then recover with: ${guardedRecovery(packageRoot, previousBranch, previousHead, tip)}${distNote()}`)
+      return report(`${label}; rollback stopped before touching git: ${reasons.join('; ')} — your changes were kept. HEAD is at ${describeHead(state)}${tipNote(tip)} and the previous commit is ${at}; reconcile the checkout, then recover with: ${guardedRecovery(packageRoot, previousBranch, previousHead, tip, branchMovedByUpdate ? movedTo : '')}${distNote()}`)
     }
     // Roll Git back: one protected checkout for a detached update, or a protected detach +
     // CAS branch move + protected re-attach when this run fast-forwarded the branch.
@@ -1045,7 +1074,7 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
     if (failure !== '') {
       const live = await readCheckoutState()
       const tip = await liveTipOf(previousBranch)
-      return report(`${label}; rollback failed (${failure}) — HEAD is at ${describeHead(live)}${tipNote(tip)} and the previous commit is ${at}; recover with: ${guardedRecovery(packageRoot, previousBranch, previousHead, tip)}${distNote()}`)
+      return report(`${label}; rollback failed (${failure}) — HEAD is at ${describeHead(live)}${tipNote(tip)} and the previous commit is ${at}; recover with: ${guardedRecovery(packageRoot, previousBranch, previousHead, tip, branchMovedByUpdate ? movedTo : '')}${distNote()}`)
     }
     const moved = movedHead || branchChanged
     const atLabel = moved ? `rolled back to ${at}` : `the checkout was already at ${at}`
