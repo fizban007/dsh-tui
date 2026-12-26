@@ -1898,9 +1898,11 @@ export function App({
     if (current.action === 'permission') {
       setPicker(undefined)
       const command = `/permission ${row.value}`
-      controller.addCommand(command)
       remember(command)
-      void controller.submit(command, false)
+      // The controller logs the command row when it actually dispatches onto the session
+      // (v0.6.5 review): logging here double-counted the row on an attached session and left
+      // a phantom row behind when a connecting submit was parked by a failed startup resume.
+      void controller.submit(command, false, command)
       return
     }
     if (current.action === 'preset') {
@@ -2408,6 +2410,22 @@ export function App({
       showFlash('Connecting… /export available once connected', 2)
       return
     }
+    // The canonical name a native slash command dispatches under: an alias resolves to the
+    // command it stands for, so a profile that hides `/compact` hides its alias too and
+    // `/compact`'s argument rule still applies to what the user actually typed.
+    const canonical = parsed === undefined ? undefined : (resolveCommand(parsed.name)?.name ?? parsed.name)
+    // A native slash command goes out through `controller.submit`, which refuses while a turn
+    // is running (`still running`). Gate it here — BEFORE the composer is cleared and before
+    // anything is logged — so a coalesced `Enter` + `/permission …` + `Enter` keeps the
+    // command (and its folded pastes) in the draft instead of wiping it (v0.6.5 review).
+    // `/permission` with no arguments only opens the local picker, so the busy turn does not
+    // gate it.
+    const nativeSubmit = parsed !== undefined && isNativeCommand(parsed.name)
+      && !(canonical === '/permission' && parsed.args.length === 0)
+    if (liveBusy && nativeSubmit) {
+      showFlash('Still running — wait for the turn to finish', 2)
+      return
+    }
     // The submission goes through: the pills it just expanded are done with.
     clearPasteStore()
     clearHint()
@@ -2424,31 +2442,31 @@ export function App({
           return
         }
         if (isNativeCommand(parsed.name)) {
-          // The profile row and the per-command rules are keyed by the canonical name: an
-          // alias resolves to the command it stands for, so a profile that hides `/compact`
-          // hides its alias too and `/compact`'s argument rule still applies to what the
-          // user actually typed. The notice names the spelling the user typed.
-          const canonical = resolveCommand(parsed.name)?.name ?? parsed.name
-          controller.addCommand(trimmed)
-          if (nativeCommands !== undefined && !nativeCommands.has(canonical)) {
+          // The profile row and the per-command rules are keyed by the canonical name (see
+          // above). The notice names the spelling the user typed.
+          const canonicalName = canonical ?? parsed.name
+          if (nativeCommands !== undefined && !nativeCommands.has(canonicalName)) {
             controller.addNotice(`${parsed.name} is not available in this profile`, 'warn')
             return
           }
-          if (canonical === '/compact' && parsed.args.length > 0) {
+          if (canonicalName === '/compact' && parsed.args.length > 0) {
             controller.addNotice('Usage: /compact (no arguments)', 'dim')
             return
           }
           remember(trimmed)
-          if (canonical === '/permission' && parsed.args.length === 0) {
+          if (canonicalName === '/permission' && parsed.args.length === 0) {
             void openPermissionPicker()
             return
           }
           // dsh resolves its builtin command tokens by their canonical lowercase name, so
           // the canonical slash is what reaches the backend: a mixed-case `/Permission …`
           // or a CJK `/权限 …` executes as the command it names instead of leaking through
-          // as a hidden user prompt.
-          const submission = `/${canonical.slice(1)}${parsed.args.length > 0 ? ` ${parsed.args}` : ''}`
-          void controller.submit(submission, false)
+          // as a hidden user prompt. The typed text rides along as the display text: the
+          // controller logs the command row only when it actually dispatches onto an attached
+          // session, so a queued connecting command leaves no phantom row if the startup
+          // resume fails and logs on the resumed session when it succeeds (v0.6.5 review).
+          const submission = `/${canonicalName.slice(1)}${parsed.args.length > 0 ? ` ${parsed.args}` : ''}`
+          void controller.submit(submission, false, trimmed)
           return
         }
       }

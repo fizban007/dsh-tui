@@ -8963,3 +8963,183 @@ describe('v0.6.5 Piece 2: /export gated while connecting (N12)', () => {
     }
   }, 20_000)
 })
+
+/**
+ * Native slash commands during a busy turn and while the shell is connecting (v0.6.5 review).
+ *
+ * A native command goes out through `controller.submit`, which refuses with `still running`
+ * while a turn runs and holds a command submitted before the connection attaches. The
+ * composer must neither clear the draft nor log a command row until the command actually
+ * dispatches onto the attached session.
+ */
+describe('v0.6.5 review: busy native commands and connecting command rows', () => {
+  /** Strip SGR/OSC so a debug frame reads as plain screen rows. */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** The last debug frame that painted anything, as plain text. */
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  /** The target a deferred (still-connecting) controller is constructed with. */
+  const targetAt = (cwd: string): Record<string, unknown> => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+  })
+
+  /** A fullscreen `debug` mount of a controller that may still be connecting. */
+  function mountDebug(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: true,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  const commandRows = (controller: SessionController): string[] =>
+    controller.getSnapshot().items
+      .filter(item => item.kind === 'command')
+      .map(item => (item as { text: string }).text)
+
+  it('keeps a native command in the draft when a coalesced chunk arrives during a running turn', async () => {
+    const { controller, set } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, switching: false,
+    }))
+    const submitted: Array<{ text: string; echo: boolean | undefined; display: string | undefined }> = []
+    const refused: string[] = []
+    const logged: string[] = []
+    const stub = controller as unknown as {
+      submit: (text: string, echo?: boolean, display?: string) => Promise<void>
+      addCommand: (text: string) => void
+    }
+    // Model the real controller's synchronous admission: the first Enter marks the turn in
+    // flight before the next key in the same stdin write is handled, so `/permission` meets a
+    // running turn and `submit` refuses it with `still running`.
+    stub.submit = async (text, echo, display) => {
+      const current = controller.getSnapshot()
+      if (current.inFlight === true || current.status === 'running') {
+        refused.push(text)
+        return
+      }
+      submitted.push({ text, echo, display })
+      if (echo === false) logged.push(display ?? text)
+      set({ ...current, inFlight: true, status: 'running' })
+    }
+    // Any App-level `addCommand` before dispatch would land here: the controller now logs the
+    // row itself on dispatch, so the App must call it zero times.
+    stub.addCommand = (text: string) => { logged.push(text) }
+
+    const { app, stdin, stdout } = mountDebug(controller)
+    await tick()
+    await press(stdin, 'one')
+    // Enter on `one`, a bracketed paste of the command and a second Enter in one write.
+    await press(stdin, '\r\x1b[200~/permission read-only\x1b[201~\r')
+    await tick()
+    await tick()
+    expect(submitted.map(entry => entry.text)).toEqual(['one'])
+    expect(refused).toEqual([])
+    expect(logged).toEqual([])
+    const screen = lastScreen(stdout)
+    expect(screen).toContain('/permission read-only')
+    expect(screen).toContain('Still running — wait for the turn to finish')
+
+    // Once the turn finishes, Enter dispatches the preserved command exactly once — with the
+    // typed text as its display row and no second App-level log.
+    set({ ...controller.getSnapshot(), inFlight: false, status: 'idle' })
+    await press(stdin, '\r')
+    await tick()
+    expect(submitted.map(entry => entry.text)).toEqual(['one', '/permission read-only'])
+    expect(submitted.at(-1)).toEqual({ text: '/permission read-only', echo: false, display: '/permission read-only' })
+    expect(logged).toEqual(['/permission read-only'])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('logs a connecting /permission command only when it dispatches on the resumed session', async () => {
+    const launchDir = mkdtempSync(join(tmpdir(), 'dsh-tui-review-cmd-launch-'))
+    const resumedDir = mkdtempSync(join(tmpdir(), 'dsh-tui-review-cmd-resumed-'))
+    try {
+      // Failed startup selection: the command is parked back into the composer and leaves no
+      // phantom command row in the provisional transcript.
+      const failed = SessionController.pending(targetAt(launchDir) as never)
+      failed.registerStartupTask(async () => false)
+      const first = mountDebug(failed)
+      await tick()
+      await press(first.stdin, '/permission read-only')
+      await press(first.stdin, '\r')
+      expect(commandRows(failed)).toEqual([])
+      await failed.attach(makeFakeConnection({}, { target: { cwd: launchDir } }).connection)
+      await tick()
+      await tick()
+      expect(commandRows(failed)).toEqual([])
+      expect(lastScreen(first.stdout)).toContain('/permission read-only')
+      first.app.unmount()
+      await tick()
+
+      // Successful resume: the queued command dispatches on the resumed session and its
+      // command row is logged there.
+      const queries: Array<Record<string, unknown>> = []
+      const resumed = SessionController.pending(targetAt(launchDir) as never)
+      resumed.registerStartupTask(async () => {
+        await resumed.resumeSession('resumed-session')
+        return true
+      })
+      const second = mountDebug(resumed)
+      await tick()
+      await press(second.stdin, '/permission read-only')
+      await press(second.stdin, '\r')
+      expect(commandRows(resumed)).toEqual([])
+      const fake = makeFakeConnection({
+        'session/resume': () => ({}),
+        'session/history': () => ({ sessionId: 'resumed-session', header: { cwd: resumedDir }, total: 0, events: [] }),
+        'session/working-directory/get': () => ({ cwd: resumedDir }),
+        'session/query': (params: Record<string, unknown>) => {
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { target: { cwd: resumedDir } })
+      await resumed.attach(fake.connection)
+      await vi.waitFor(() => {
+        expect(queries.some(params => params.sessionId === 'resumed-session')).toBe(true)
+      })
+      await tick()
+      expect(commandRows(resumed)).toEqual(['/permission read-only'])
+      const query = queries.find(params => params.sessionId === 'resumed-session')
+      expect(query).toMatchObject({ contentBlocks: [{ type: 'text', text: '/permission read-only' }] })
+      second.app.unmount()
+      await tick()
+    } finally {
+      rmSync(launchDir, { recursive: true, force: true })
+      rmSync(resumedDir, { recursive: true, force: true })
+    }
+  }, 20_000)
+})

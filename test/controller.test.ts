@@ -6225,3 +6225,156 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
   })
 })
+
+describe('native command rows and command/done correlation (v0.6.5 review)', () => {
+  const pendingTarget = (overrides: Record<string, unknown> = {}): {
+    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {}, ...overrides,
+  })
+  const queryTexts = (calls: unknown[][]): string[] =>
+    calls.filter(call => call[0] === 'session/query')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+  const commandRows = (controller: SessionController): string[] =>
+    controller.getSnapshot().items
+      .filter((item): item is Extract<ReturnType<SessionController['getSnapshot']>['items'][number], { kind: 'command' }> => item.kind === 'command')
+      .map(item => item.text)
+
+  it('refuses a native slash command while busy without logging a command row (v0.6.5 review)', async () => {
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.submit('one')
+    notify('session.status', { sessionId, status: 'running' })
+    const before = calls.filter(call => call[0] === 'session/query').length
+
+    await controller.submit('/permission read-only', false, '/Permission read-only')
+    expect(controller.getSnapshot().hint).toBe('still running')
+    expect(calls.filter(call => call[0] === 'session/query')).toHaveLength(before)
+    expect(commandRows(controller)).toEqual([])
+
+    // The refused command never ran, so completing the turn leaves no phantom row either.
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    expect(commandRows(controller)).toEqual([])
+  })
+
+  it('logs a connecting native command only on the session where it dispatches (v0.6.5 review)', async () => {
+    // Failed startup resume: the command never runs, so the transcript keeps no row for it.
+    const failed = SessionController.pending(pendingTarget() as never)
+    failed.registerStartupTask(async () => false)
+    await failed.submit('/permission read-only', false, '/Permission read-only')
+    expect(commandRows(failed)).toEqual([])
+    const failedFx = fakeConnection()
+    await failed.attach(failedFx.connection)
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(commandRows(failed)).toEqual([])
+    expect(failedFx.calls.filter(call => call[0] === 'session/query')).toEqual([])
+    expect(failed.getSnapshot().restoredDraft).toBe('/permission read-only')
+
+    // Successful startup resume: the row appears once the command dispatches, on the
+    // resumed session, with the text the user typed rather than the canonical submission.
+    const controller = SessionController.pending(pendingTarget({ cwd: '/tmp' }) as never)
+    controller.registerStartupTask(async () => { await controller.resumeSession('old-session'); return true })
+    await controller.submit('/permission read-only', false, '/Permission read-only')
+    expect(commandRows(controller)).toEqual([])
+    const { connection, calls } = fakeConnection({
+      'session/query': () => ({ kind: 'command', execution: { commandId: 'cmd-perm' } }),
+    })
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+    expect(controller.getSnapshot().sessionId).toBe('old-session')
+    expect(commandRows(controller)).toEqual(['/Permission read-only'])
+    const query = calls.find(call => call[0] === 'session/query')
+    expect(query?.[1]).toMatchObject({ sessionId: 'old-session', contentBlocks: [{ type: 'text', text: '/permission read-only' }] })
+  })
+
+  it('logs a queued connecting native command when it drains, not while it waits (v0.6.5 review)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('first prompt')
+    await controller.submit('/compact', false, '/Compact')
+    expect(commandRows(controller)).toEqual([])
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/compact'
+          ? { kind: 'command', execution: { commandId: 'cmd-compact' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['first prompt']) })
+    // Still queued: no row yet.
+    expect(commandRows(controller)).toEqual([])
+
+    notify('session.status', { sessionId, status: 'running' })
+    notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+    notify('session.status', { sessionId, status: 'idle' })
+    notify('session.query.completed', { sessionId })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['first prompt', '/compact']) })
+    expect(commandRows(controller)).toEqual(['/Compact'])
+  })
+
+  it('ignores an unrelated or stale command/done so it never parks the queue (v0.6.5 review)', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('/permission read-only', false)
+    await controller.submit('prompt')
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-ours' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+
+    // A failure reported for some other command id (a stale event from another source) must
+    // not mark this command failed: its clean completion still drains the queued prompt.
+    notify('session.event', { sessionId, event: { type: 'command/done', data: { commandId: 'cmd-foreign', kind: 'error', text: 'foreign failed' } } })
+    notify('session.query.completed', { sessionId, commandId: 'cmd-ours' })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('parks the queue when the correlated command/done or an anonymous one reports failure (v0.6.5 review)', async () => {
+    // Correlated by commandId.
+    const correlated = SessionController.pending(pendingTarget() as never)
+    await correlated.submit('/permission invalid-preset', false)
+    await correlated.submit('prompt')
+    const correlatedFx = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission invalid-preset'
+          ? { kind: 'command', execution: { commandId: 'cmd-ours' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const correlatedSession = correlated.getSnapshot().sessionId
+    await correlated.attach(correlatedFx.connection)
+    await vi.waitFor(() => { expect(queryTexts(correlatedFx.calls)).toEqual(['/permission invalid-preset']) })
+    correlatedFx.notify('session.event', { sessionId: correlatedSession, event: { type: 'command/done', data: { commandId: 'cmd-ours', kind: 'error', text: 'unknown preset' } } })
+    correlatedFx.notify('session.query.completed', { sessionId: correlatedSession, commandId: 'cmd-ours' })
+    await new Promise(resolve => { setImmediate(resolve) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(correlatedFx.calls)).toEqual(['/permission invalid-preset'])
+    expect(correlated.getSnapshot().queuedPrompts).toEqual(['prompt'])
+
+    // Anonymous command/done while the command is the only one pending.
+    const anonymous = SessionController.pending(pendingTarget() as never)
+    await anonymous.submit('/permission invalid-preset', false)
+    await anonymous.submit('prompt')
+    const anonymousFx = fakeConnection({ 'session/query': () => ({}) })
+    const anonymousSession = anonymous.getSnapshot().sessionId
+    await anonymous.attach(anonymousFx.connection)
+    await vi.waitFor(() => { expect(queryTexts(anonymousFx.calls)).toEqual(['/permission invalid-preset']) })
+    anonymousFx.notify('session.event', { sessionId: anonymousSession, event: { type: 'command/done', data: { kind: 'error', text: 'unknown preset' } } })
+    anonymousFx.notify('session.query.completed', { sessionId: anonymousSession })
+    await new Promise(resolve => { setImmediate(resolve) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(anonymousFx.calls)).toEqual(['/permission invalid-preset'])
+    expect(anonymous.getSnapshot().queuedPrompts).toEqual(['prompt'])
+  })
+})
