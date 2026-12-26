@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Config, inject, name } from '../index.js';
-import { FlareAdapter, MAX_OUTPUT_TOKENS, validateMaxOutputTokens } from '../src/adapter.js';
+import { FlareAdapter, MAX_OUTPUT_TOKENS, finishReason, validateMaxOutputTokens } from '../src/adapter.js';
+import { getTrunkLeaf } from '../src/state.js';
 import {
   VOLATILE_WRITE,
   applyParallelBudget,
@@ -567,5 +568,95 @@ test('maxTokens outside the uint32 wire range is rejected before any StartTurn (
     );
   }
   assert.equal(starts.length, 2, 'no StartTurn carried a rejected max_output_tokens');
+  adapter.close();
+});
+
+test('finishReason enumerates the known wire reasons and fails closed on the rest (v0.6.4 M12)', () => {
+  for (const raw of ['stop', 'end_turn', 'end-turn', 'stop_sequence', 'completed', 'STOP']) {
+    assert.deepEqual(finishReason(raw, false), { kind: 'stop' }, `${raw} without tool calls stops`);
+    assert.deepEqual(finishReason(raw, true), { kind: 'tool-calls' }, `${raw} with tool calls names the tool stop`);
+  }
+  for (const raw of ['tool_calls', 'tool_use', 'tool-calls']) {
+    assert.deepEqual(finishReason(raw, false), { kind: 'tool-calls' }, raw);
+  }
+  for (const raw of ['length', 'max_tokens', 'max-tokens', 'max_output_tokens', 'max-output-tokens', 'maxtokens', 'token_limit', 'content_filter', 'content-filter', 'MAX_OUTPUT_TOKENS']) {
+    assert.deepEqual(finishReason(raw, false), { kind: 'max-tokens' }, raw);
+    // A truncated turn stays truncated even when its last block was a tool call.
+    assert.deepEqual(finishReason(raw, true), { kind: 'max-tokens' }, `${raw} with tool calls`);
+  }
+  for (const raw of ['cancelled', 'canceled', 'aborted']) {
+    const reason = finishReason(raw, false);
+    assert.equal(reason.kind, 'aborted', raw);
+    assert.equal(reason.failure.code, 'ABORTED');
+    assert.match(reason.failure.message, new RegExp(`Flare turn finished with ${raw}`));
+    assert.equal(finishReason(raw, true).kind, 'aborted', `${raw} is never masked by tool calls`);
+  }
+  for (const raw of ['error', 'failed', 'bogus', 'unknown_reason', '  error  ']) {
+    const reason = finishReason(raw, false);
+    assert.equal(reason.kind, 'error', raw);
+    assert.equal(reason.failure.code, 'FINISH_ERROR');
+    assert.equal(finishReason(raw, true).kind, 'error', `${raw} stays an error even with tool-call blocks`);
+  }
+  const empty = finishReason('', false);
+  assert.equal(empty.kind, 'error', 'a missing finish_reason without tool calls is not a clean stop');
+  assert.equal(empty.failure.code, 'FINISH_ERROR');
+  assert.match(empty.failure.message, /without a finish_reason/);
+  assert.deepEqual(finishReason('', true), { kind: 'tool-calls' }, 'an omitted reason with tool-call blocks names the tool stop');
+  assert.equal(finishReason(undefined, false).kind, 'error');
+  assert.equal(finishReason(null, false).kind, 'error');
+});
+
+/** A one-block turn whose completed event carries an arbitrary wire `finish_reason`. */
+function reasonTurn(raw, continuationId) {
+  return [
+    { text_delta: { text: 'partial answer' } },
+    {
+      completed: {
+        prompt_tokens: 10, reused_tokens: 0, output_tokens: 2,
+        finish_reason: raw, continuation: { continuation_id: continuationId },
+      },
+    },
+  ];
+}
+
+async function collectChunks(generator) {
+  const chunks = [];
+  for await (const chunk of generator) chunks.push(chunk);
+  return chunks;
+}
+
+test('truncated, aborted and error finishes surface their reason and only reusable turns record a trunk leaf (v0.6.4 M12)', async () => {
+  const { adapter } = recordingAdapter([
+    reasonTurn('max_output_tokens', 'cont-trunc'),
+    reasonTurn('cancelled', 'cont-abort'),
+    reasonTurn('error', 'cont-err'),
+    reasonTurn('bogus_reason', 'cont-bogus'),
+  ]);
+
+  // A truncated turn keeps its replay state and trunk leaf: the next turn may fork from it,
+  // and `dst exec` still fails closed on the `max-tokens` finish reason.
+  const truncated = await collectChunks(adapter.generate({ ...MAIN_TURN_INPUT, sessionId: 'sess-trunc' }));
+  const truncatedFinish = truncated.find(chunk => chunk.type === 'finish');
+  assert.deepEqual(truncatedFinish.reason, { kind: 'max-tokens' });
+  assert.equal(truncatedFinish.replayState.response.continuationId, 'cont-trunc');
+  assert.equal(getTrunkLeaf('sess-trunc'), 'cont-trunc');
+
+  // An aborted/cancelled turn reports its failure and becomes neither a trunk leaf nor a replay anchor.
+  const aborted = await collectChunks(adapter.generate({ ...MAIN_TURN_INPUT, sessionId: 'sess-abort' }));
+  const abortedFinish = aborted.find(chunk => chunk.type === 'finish');
+  assert.equal(abortedFinish.reason.kind, 'aborted');
+  assert.equal(abortedFinish.reason.failure.code, 'ABORTED');
+  assert.equal(abortedFinish.replayState, undefined, 'an aborted turn carries no replayState');
+  assert.equal(getTrunkLeaf('sess-abort'), undefined, 'an aborted turn is not the trunk leaf');
+
+  // `error` and any unrecognized reason fail closed the same way instead of reporting `stop`.
+  for (const [sessionId, raw] of [['sess-err', 'error'], ['sess-bogus', 'bogus_reason']]) {
+    const chunks = await collectChunks(adapter.generate({ ...MAIN_TURN_INPUT, sessionId }));
+    const finish = chunks.find(chunk => chunk.type === 'finish');
+    assert.equal(finish.reason.kind, 'error', `${raw} is an error finish`);
+    assert.equal(finish.reason.failure.code, 'FINISH_ERROR');
+    assert.equal(finish.replayState, undefined, `${raw} carries no replayState`);
+    assert.equal(getTrunkLeaf(sessionId), undefined, `${raw} is not recorded as a trunk leaf`);
+  }
   adapter.close();
 });

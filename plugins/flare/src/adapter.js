@@ -224,11 +224,47 @@ function toolNamesFrom(messages) {
   return names;
 }
 
-function finishReason(raw, hasToolCallsValue) {
-  if (raw === 'tool_calls') return { kind: 'tool-calls' };
-  if (raw === 'length' || raw === 'max_tokens') return { kind: 'max-tokens' };
-  if (hasToolCallsValue) return { kind: 'tool-calls' };
-  return { kind: 'stop' };
+/** Wire `finish_reason` values that name a tool-call stop. */
+const FINISH_TOOL_REASONS = new Set(['tool_calls', 'tool_use', 'tool-calls']);
+/** Wire `finish_reason` values that name a token/limit truncation. */
+const FINISH_LIMIT_REASONS = new Set([
+  'length', 'max_tokens', 'max-tokens', 'max_output_tokens', 'max-output-tokens', 'maxtokens',
+  'token_limit', 'content_filter', 'content-filter',
+]);
+/** Wire `finish_reason` values that name an aborted/cancelled turn. */
+const FINISH_ABORT_REASONS = new Set(['cancelled', 'canceled', 'aborted']);
+/** Wire `finish_reason` values that name a clean end of turn. */
+const FINISH_STOP_REASONS = new Set(['stop', 'end_turn', 'end-turn', 'stop_sequence', 'completed']);
+
+/**
+ * Map a wire `finish_reason` onto DSH's {@link FinishReason} vocabulary.
+ *
+ * Every reason outside the enumerated sets is an `error` (v0.6.4 M12): defaulting an
+ * unrecognized or empty `finish_reason` to `stop` reported `finish_reason: 'error'`,
+ * `'cancelled'` or `'max_output_tokens'` as a cleanly completed turn (`dst exec` exit 0).
+ * An empty `finish_reason` still allows the structural tool-call signal to name the stop,
+ * because servers that omit the field rely on the blocks alone.
+ * @param {unknown} raw
+ * @param {boolean} hasToolCallsValue
+ * @returns {{ kind: 'stop' } | { kind: 'tool-calls' } | { kind: 'max-tokens' } | { kind: 'aborted', failure: { code: string, message: string } } | { kind: 'error', failure: { code: string, message: string } }}
+ */
+export function finishReason(raw, hasToolCallsValue) {
+  const norm = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (FINISH_TOOL_REASONS.has(norm)) return { kind: 'tool-calls' };
+  if (FINISH_LIMIT_REASONS.has(norm)) return { kind: 'max-tokens' };
+  if (FINISH_ABORT_REASONS.has(norm)) {
+    return { kind: 'aborted', failure: { code: 'ABORTED', message: `Flare turn finished with ${norm}` } };
+  }
+  if (FINISH_STOP_REASONS.has(norm)) return hasToolCallsValue ? { kind: 'tool-calls' } : { kind: 'stop' };
+  if (norm.length === 0) {
+    return hasToolCallsValue
+      ? { kind: 'tool-calls' }
+      : { kind: 'error', failure: { code: 'FINISH_ERROR', message: 'Flare turn completed without a finish_reason' } };
+  }
+  return {
+    kind: 'error',
+    failure: { code: 'FINISH_ERROR', message: `Flare turn finished with unrecognized reason: ${String(raw)}` },
+  };
 }
 
 function requestInput(options) {
@@ -836,7 +872,11 @@ export class FlareAdapter extends LlmAdapter {
     // server's KV prefix cache still hits). Deferred Lark leaves the user turn untouched
     // here — its instruction is sent with the constrained finalization turn once a
     // tool-free answer arrives (flare-code's `defer_lark_answer`).
-    const answerFormat = typeof options.sessionId === 'string' ? this.answerFormat(options.sessionId) : undefined;
+    // Only the persistent trunk (`purpose === undefined`) carries the session's answer format:
+    // an auxiliary call such as `purpose: 'compaction'` summarizes in handoff prose, and a
+    // schema constraint there makes `FlareCompactionEngine.summarize` return schema JSON
+    // instead of a summary (v0.6.4 M09).
+    const answerFormat = persistent ? this.answerFormat(options.sessionId) : undefined;
     const activeFormat = answerFormat !== undefined && answerFormat.kind !== 'none' ? answerFormat : undefined;
     const deferLark = activeFormat !== undefined && activeFormat.kind === 'lark' && strictToolsEnabled(capabilities);
     if (activeFormat !== undefined && !deferLark) {
@@ -1194,10 +1234,15 @@ export class FlareAdapter extends LlmAdapter {
         totalTokens: promptTokens + outputTokens,
       };
       const continuationId = completed.continuation?.continuation_id ?? '';
-      if (persistent && continuationId.length > 0 && typeof options.sessionId === 'string') {
+      const reason = finishReason(completed.finish_reason, blocks.some(block => block.type === 'tool-call'));
+      // A failed or aborted turn never becomes the session's trunk leaf or replay anchor: the
+      // next turn must not fork from a continuation whose answer was cut off by an error
+      // (v0.6.4 M12).
+      const reusable = persistent && reason.kind !== 'error' && reason.kind !== 'aborted';
+      if (reusable && continuationId.length > 0 && typeof options.sessionId === 'string') {
         recordTrunkLeaf(options.sessionId, continuationId);
       }
-      const replay = persistent && continuationId.length > 0
+      const replay = reusable && continuationId.length > 0
         ? {
             response: {
               v: 1,
@@ -1213,7 +1258,6 @@ export class FlareAdapter extends LlmAdapter {
             },
           }
         : undefined;
-      const reason = finishReason(completed.finish_reason, blocks.some(block => block.type === 'tool-call'));
       if (persistent) recordPromptTokens(options.sessionId, promptTokens, capabilities.max_model_len);
       return [
         ...out,
@@ -1224,21 +1268,33 @@ export class FlareAdapter extends LlmAdapter {
 
     const first = await collectTurn(start);
     const firstHasCalls = first.blocks.some(block => block.type === 'tool-call');
-    // A draft the token budget cut short (`finish_reason: length|max_tokens`) is not a
-    // tool-free answer to constrain: finalizing it would replace the truncation with the
-    // finalization turn's clean `stop`, reporting a truncated run as a successful one
-    // (kahawai audit M1). The draft's `max-tokens` finish is surfaced as-is instead, so
-    // `dst exec` still fails closed as truncated.
-    const firstTruncated = finishReason(first.completed.finish_reason, firstHasCalls).kind === 'max-tokens';
-    if (deferLark && !firstHasCalls && !firstTruncated) {
+    const firstReason = finishReason(first.completed.finish_reason, firstHasCalls);
+    // Only a clean `stop` draft is an answer to constrain (v0.6.4 M10): a draft the token
+    // budget cut short (`length`/`max_tokens`) would have its truncation masked by the
+    // finalization's clean `stop` (kahawai audit M1), and a draft that finished `error`,
+    // `cancelled` or `aborted` must surface that finish as-is instead of being finalized
+    // into a seemingly successful answer.
+    if (deferLark && !firstHasCalls && firstReason.kind === 'stop') {
       // Tool-free unconstrained answer: run one constrained finalization turn with tools
       // disabled (an empty allowed list under strict tools) and emit that answer instead —
       // the unconstrained draft is replaced, and only the finalization's text/replay is
       // surfaced to the caller (flare-code's `defer_lark_answer`).
-      const continuation = first.completed.continuation?.continuation_id ?? turn.parentId;
+      //
+      // The finalization must fork from the draft's own continuation: falling back to
+      // `turn.parentId` would run the constrained turn against the pre-draft trunk, which
+      // holds neither the user prompt delta nor the draft answer (v0.6.4 M10).
+      const draftContId = typeof first.completed.continuation?.continuation_id === 'string'
+        ? first.completed.continuation.continuation_id.trim()
+        : '';
+      if (draftContId.length === 0) {
+        throw new LlmError(
+          'Flare deferred-lark finalization requires a draft continuation id from the unconstrained turn',
+          'DEFERRED_LARK_MISSING_CONTINUATION',
+        );
+      }
       const larkPrompt = answerFormatInstruction(activeFormat) ?? '';
       const finalStart = {
-        parent_continuation_id: continuation,
+        parent_continuation_id: draftContId,
         delta_messages: [{ role: ROLE.user, parts: [{ text: larkPrompt }] }],
         parallel_tool_calls: false,
         require_exact_prefix: false,
@@ -1250,13 +1306,31 @@ export class FlareAdapter extends LlmAdapter {
       if (options.maxTokens !== undefined) finalStart.max_output_tokens = validateMaxOutputTokens(options.maxTokens);
       if (typeof options.temperature === 'number') finalStart.sampling = { temperature: options.temperature };
       const second = await collectTurn(finalStart);
-      if (second.blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
+      // Validate the constrained answer BEFORE retiring the draft or recording any trunk
+      // leaf/replay state (v0.6.4 M11): an unusable finalization must leave the draft intact
+      // so the next turn does not fork from a retired continuation.
+      const secondHasCalls = second.blocks.some(block => block.type === 'tool-call');
+      const secondReason = finishReason(second.completed.finish_reason, secondHasCalls);
+      if (secondHasCalls || secondReason.kind === 'tool-calls') {
+        throw new LlmError('Flare constrained finalization returned unexpected tool calls', 'CONSTRAINED_TOOL_CALL');
+      }
+      if (secondReason.kind === 'stop') {
+        const hasAnswerText = second.blocks.some(
+          block => block.type === 'text' && typeof block.text === 'string' && block.text.length > 0,
+        );
+        if (!hasAnswerText) {
+          throw new LlmError('Flare constrained finalization returned no answer text', 'EMPTY_CONSTRAINED_ANSWER');
+        }
+      }
       // The draft's intermediate continuation is superseded by the finalization's own:
-      // retire it best-effort once the replacement exists (flare-code retires its
+      // retire it best-effort once a usable replacement exists (flare-code retires its
       // `ephemeral_trunk_cont` the same way), never touching the trunk parent it forked from.
+      // A finalization that ended `aborted` or `error` supersedes nothing: `finalChunks`
+      // surfaces its reason without recording a trunk leaf or replay state (v0.6.4 M12).
+      const replaceable = secondReason.kind === 'stop' || secondReason.kind === 'max-tokens';
       const replacedId = first.completed.continuation?.continuation_id;
       const replacementId = second.completed.continuation?.continuation_id;
-      if (typeof replacedId === 'string' && replacedId.length > 0
+      if (replaceable && typeof replacedId === 'string' && replacedId.length > 0
         && replacedId !== turn.parentId && replacedId !== replacementId) {
         this.retireContinuation(replacedId);
       }

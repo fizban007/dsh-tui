@@ -1072,6 +1072,43 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
     expect(parsed[0]!.error).toContain('the answer was truncated')
   })
 
+  it('fails closed on every non-complete finish reason instead of reporting ok (v0.6.4 M12)', async () => {
+    const cases: Array<{ reason: string; status: string; message: string }> = [
+      { reason: 'aborted', status: 'error', message: 'ended incomplete (finish=aborted)' },
+      { reason: 'error', status: 'error', message: 'ended incomplete (finish=error)' },
+      { reason: 'cancelled', status: 'error', message: 'ended incomplete (finish=cancelled)' },
+      { reason: 'bogus_reason', status: 'error', message: 'ended incomplete (finish=bogus_reason)' },
+      { reason: 'max_output_tokens', status: 'truncated', message: 'the answer was truncated' },
+      { reason: 'content_filter', status: 'truncated', message: 'the answer was truncated' },
+    ]
+    for (const { reason, status, message } of cases) {
+      let sid = ''
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return {} },
+        'session/wait': () => {
+          fake.notify('session.event', {
+            sessionId: sid,
+            event: {
+              type: 'assistant/message',
+              data: { message: { content: [{ type: 'text', text: 'the answer' }] } },
+            },
+          })
+          fake.notify('session.query.completed', { sessionId: sid, finishReason: reason })
+          return {}
+        },
+      })
+      const outcome = await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        outputFormat: 'json', resumeId: 'abc123',
+      }))
+      expect(outcome.code, reason).toBe(1)
+      const parsed = parseLines(outcome.out)
+      expect(parsed[0], reason).toMatchObject({ type: 'result', status, finishReason: reason })
+      expect(parsed[0]!.error as string).toContain(message)
+    }
+  })
+
   it('writes a structured error object on pre-turn failures in json and ndjson', async () => {
     const jsonFail = await captureRun(() => runExec({
       target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'json',

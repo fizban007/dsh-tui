@@ -7,6 +7,7 @@ import {
   answerFormatInstruction,
   normalizeAnswerFormat,
 } from '../src/adapter.js';
+import { getTrunkLeaf } from '../src/state.js';
 
 const STRICT_CAPS = {
   strict_tools: true,
@@ -390,6 +391,209 @@ test('an anchored tool-result delta carries no instruction (the user turn alread
   assert.equal(JSON.stringify(starts[1].delta_messages).includes('[OUTPUT FORMAT]'), false);
   assert.deepEqual(starts[1].answer_constraint, { json_object: true });
   adapter.close();
+});
+
+test('answer format applies only to the persistent trunk, never to auxiliary purpose calls (v0.6.4 M09)', async () => {
+  const schema = '{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}';
+  const { adapter, starts } = formatAdapter([
+    textTurn('compaction prose handoff', 'cont-compact'),
+    textTurn('{"answer":"x"}', 'cont-trunk'),
+  ], PLAIN_CAPS);
+  adapter.setAnswerFormat('sess-af', { kind: 'json_schema', schema });
+
+  // An auxiliary compaction call reads the session history but must summarize in prose: a
+  // schema constraint here makes the summarizer answer with schema JSON instead of a handoff.
+  const compactChunks = await collect(adapter.generate({ ...BASE_INPUT, purpose: 'compaction' }));
+  assert.equal(starts.length, 1);
+  assert.equal('answer_constraint' in starts[0], false, 'compaction carries no answer_constraint');
+  assert.equal(starts[0].delta_messages[0].parts[0].text, 'hello', 'no [OUTPUT FORMAT] instruction on compaction');
+  assert.equal(JSON.stringify(starts[0]).includes('[OUTPUT FORMAT]'), false);
+  assert.equal(compactChunks.find(chunk => chunk.type === 'finish').replayState, undefined,
+    'an auxiliary call never becomes the trunk anchor');
+  assert.equal(compactChunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''),
+    'compaction prose handoff');
+
+  // The persistent trunk turn on the same session still carries the constraint and instruction.
+  await collect(adapter.generate({ ...BASE_INPUT }));
+  assert.equal(starts.length, 2);
+  assert.deepEqual(starts[1].answer_constraint, { json_schema: schema });
+  assert.match(starts[1].delta_messages[0].parts[0].text, /\[OUTPUT FORMAT\]/);
+  adapter.close();
+});
+
+/** A single completed turn carrying an arbitrary wire `finish_reason` and continuation id. */
+function finishTurn(events, rawFinish, continuationId, usage = { prompt: 12, reused: 4, output: 3 }) {
+  return [
+    ...events,
+    {
+      completed: {
+        prompt_tokens: usage.prompt,
+        reused_tokens: usage.reused,
+        output_tokens: usage.output,
+        finish_reason: rawFinish,
+        continuation: { continuation_id: continuationId },
+      },
+    },
+  ];
+}
+
+/** An unconstrained draft turn with an explicit continuation payload (or none at all). */
+function draftTurn(continuation, rawFinish = 'stop') {
+  return [
+    { text_delta: { text: 'unconstrained draft' } },
+    {
+      completed: {
+        prompt_tokens: 10,
+        reused_tokens: 0,
+        output_tokens: 5,
+        finish_reason: rawFinish,
+        ...(continuation === undefined ? {} : { continuation }),
+      },
+    },
+  ];
+}
+
+const LARK_GRAMMAR = 'start: "ok"\n';
+
+test('deferred lark requires a nonempty draft continuation id and never falls back to the trunk parent (v0.6.4 M10)', async () => {
+  for (const continuation of [undefined, { continuation_id: '' }, { continuation_id: '   ' }]) {
+    const { adapter, starts, deleted } = formatAdapter([
+      draftTurn(continuation),
+      textTurn('"ok"', 'cont-final-m10'),
+    ], STRICT_CAPS);
+    adapter.setAnswerFormat('sess-m10', { kind: 'lark', grammar: LARK_GRAMMAR });
+
+    await assert.rejects(
+      collect(adapter.generate({ ...BASE_INPUT, sessionId: 'sess-m10' })),
+      (error) => {
+        assert.equal(error.code, 'DEFERRED_LARK_MISSING_CONTINUATION');
+        assert.match(error.message, /draft continuation id/);
+        return true;
+      },
+      `continuation ${JSON.stringify(continuation)} must fail closed`,
+    );
+    assert.equal(starts.length, 1, 'no second StartTurn is issued against the trunk parent');
+    assert.equal(starts[0].parent_continuation_id, 'root-1');
+    assert.equal('answer_constraint' in starts[0], false, 'the draft itself stays unconstrained');
+    assert.deepEqual(deleted, [], 'nothing is retired when the draft cannot be finalized');
+    adapter.close();
+  }
+});
+
+test('a reasoning-only constrained finalization fails closed with EMPTY_CONSTRAINED_ANSWER and leaves the draft intact (v0.6.4 M11)', async () => {
+  const { adapter, starts, deleted } = formatAdapter([
+    draftTurn({ continuation_id: 'cont-draft-m11a' }),
+    finishTurn([{ reasoning_delta: { text: 'thinking only' } }], 'stop', 'cont-final-m11a'),
+  ], STRICT_CAPS);
+  adapter.setAnswerFormat('sess-m11-empty', { kind: 'lark', grammar: LARK_GRAMMAR });
+
+  const emitted = [];
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of adapter.generate({ ...BASE_INPUT, sessionId: 'sess-m11-empty' })) emitted.push(chunk);
+    })(),
+    (error) => {
+      assert.equal(error.code, 'EMPTY_CONSTRAINED_ANSWER');
+      assert.match(error.message, /no answer text/);
+      return true;
+    },
+  );
+  assert.equal(starts.length, 2, 'the constrained finalization did run');
+  assert.deepEqual(starts[1].answer_constraint, { lark: LARK_GRAMMAR });
+  assert.equal(emitted.filter(chunk => chunk.type === 'text-delta').length, 0, 'no text was surfaced');
+  assert.equal(emitted.filter(chunk => chunk.type === 'usage' || chunk.type === 'finish').length, 0,
+    'no usage or finish chunk was emitted for the rejected answer');
+  assert.deepEqual(deleted, [], 'the draft continuation is NOT retired on a rejected finalization');
+  assert.equal(getTrunkLeaf('sess-m11-empty'), undefined, 'no trunk leaf is recorded for a rejected finalization');
+  adapter.close();
+});
+
+test('a constrained finalization that returns tool calls fails closed with CONSTRAINED_TOOL_CALL (v0.6.4 M11)', async () => {
+  const toolCall = {
+    tool_call_delta: {
+      call_index: 0, id: 'call-1', name: 'write_file', arguments_delta: '{"path":"a"}', completed: true, arguments_json: '{"path":"a"}',
+    },
+  };
+  for (const rawFinish of ['tool_calls', 'stop']) {
+    const { adapter, starts, deleted } = formatAdapter([
+      draftTurn({ continuation_id: 'cont-draft-m11b' }),
+      finishTurn([toolCall], rawFinish, 'cont-final-m11b'),
+    ], STRICT_CAPS);
+    adapter.setAnswerFormat('sess-m11-call', { kind: 'lark', grammar: LARK_GRAMMAR });
+
+    const emitted = [];
+    await assert.rejects(
+      (async () => {
+        for await (const chunk of adapter.generate({ ...BASE_INPUT, sessionId: 'sess-m11-call' })) emitted.push(chunk);
+      })(),
+      (error) => {
+        assert.equal(error.code, 'CONSTRAINED_TOOL_CALL', `${rawFinish}: unexpected tool calls are rejected`);
+        assert.match(error.message, /unexpected tool calls/);
+        return true;
+      },
+    );
+    assert.equal(starts.length, 2);
+    assert.equal(emitted.filter(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-end').length, 0,
+      `${rawFinish}: zero tool-call chunks are emitted`);
+    assert.deepEqual(deleted, [], `${rawFinish}: the draft continuation is NOT retired`);
+    assert.equal(getTrunkLeaf('sess-m11-call'), undefined, `${rawFinish}: no trunk leaf is recorded`);
+    adapter.close();
+  }
+});
+
+test('a constrained finalization preserves max-tokens, aborted and error finishes (v0.6.4 M11/M12)', async () => {
+  const cases = [
+    { raw: 'length', kind: 'max-tokens', retires: true },
+    { raw: 'cancelled', kind: 'aborted', retires: false },
+    { raw: 'error', kind: 'error', retires: false },
+  ];
+  for (const { raw, kind, retires } of cases) {
+    const sessionId = `sess-m11-finish-${raw}`;
+    const draftId = `cont-draft-finish-${raw}`;
+    const finalId = `cont-final-finish-${raw}`;
+    const { adapter, starts, deleted } = formatAdapter([
+      draftTurn({ continuation_id: draftId }),
+      finishTurn([{ text_delta: { text: 'partial constrained' } }], raw, finalId),
+    ], STRICT_CAPS);
+    adapter.setAnswerFormat(sessionId, { kind: 'lark', grammar: LARK_GRAMMAR });
+
+    const chunks = await collect(adapter.generate({ ...BASE_INPUT, sessionId }));
+    assert.equal(starts.length, 2, `${raw}: the constrained finalization ran`);
+    const finish = chunks.find(chunk => chunk.type === 'finish');
+    assert.equal(finish.reason.kind, kind, `${raw}: the finalization's finish reason is preserved`);
+    assert.equal(
+      chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''),
+      'partial constrained',
+      `${raw}: the constrained text is what the caller sees`,
+    );
+    assert.deepEqual(deleted, retires ? [draftId] : [], `${raw}: draft retirement`);
+    assert.equal(getTrunkLeaf(sessionId), retires ? finalId : undefined, `${raw}: trunk leaf`);
+    assert.equal(finish.replayState === undefined, !retires, `${raw}: replay state only for reusable finishes`);
+    adapter.close();
+  }
+});
+
+test('deferred lark skips finalization when the draft itself finished error, cancelled or truncated (v0.6.4 M10/M12)', async () => {
+  const cases = [
+    { raw: 'error', kind: 'error' },
+    { raw: 'cancelled', kind: 'aborted' },
+    { raw: 'max_output_tokens', kind: 'max-tokens' },
+  ];
+  for (const { raw, kind } of cases) {
+    const sessionId = `sess-m10-draft-${raw}`;
+    const { adapter, starts, deleted } = formatAdapter([
+      draftTurn({ continuation_id: `cont-draft-${raw}` }, raw),
+      textTurn('"ok"', `cont-final-${raw}`),
+    ], STRICT_CAPS);
+    adapter.setAnswerFormat(sessionId, { kind: 'lark', grammar: LARK_GRAMMAR });
+
+    const chunks = await collect(adapter.generate({ ...BASE_INPUT, sessionId }));
+    assert.equal(starts.length, 1, `${raw}: the draft is not finalized`);
+    assert.equal('answer_constraint' in starts[0], false, `${raw}: the draft stays unconstrained`);
+    assert.equal(chunks.find(chunk => chunk.type === 'finish').reason.kind, kind, `${raw}: the draft finish surfaces`);
+    assert.deepEqual(deleted, [], `${raw}: nothing is retired`);
+    adapter.close();
+  }
 });
 
 test('the flare service exposes setAnswerFormat, answerFormat and clearAnswerFormat', () => {
