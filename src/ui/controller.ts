@@ -758,7 +758,9 @@ export class SessionController {
       if (entry === undefined || entry.mirrored === true) continue
       followUps.push({ text: entry.text, echo: entry.echo, ...(entry.display === undefined ? {} : { display: entry.display }) })
     }
-    const draft = queue[0]?.text
+    // Hand back what the user typed: a mixed-case or aliased native command keeps its own
+    // spelling in the restored draft rather than the canonical submission the backend got.
+    const draft = queue[0]?.display ?? queue[0]?.text
     if (followUps.length > 0) {
       this.queueParked = true
       this.startupParked = true
@@ -1764,7 +1766,15 @@ export class SessionController {
         // receipt under the same id (v0.6.5 review).
         if (this.inFlightCommandText !== undefined) {
           this.inFlightCommandId = commandId
-          if (this.earlyFailedCommandIds.delete(commandId)) this.inFlightCommandFailed = true
+          if (this.earlyFailedCommandIds.delete(commandId)) {
+            // That failure was reported for the command this receipt names: it belongs to
+            // the in-flight command after all.
+            this.inFlightCommandFailed = true
+          } else {
+            // Pre-receipt failures recorded under another id were never ours: drop them so
+            // they cannot be attributed to this command later.
+            this.earlyFailedCommandIds.clear()
+          }
         }
         if (this.earlyCommandCompletions.delete(commandId)) {
           // Its completion arrived before the receipt did (the SDK sends a command's
@@ -1774,6 +1784,15 @@ export class SessionController {
         }
         this.pendingCommandCompletions.add(commandId)
         return
+      }
+      // A command receipt from an older server that names no command id: with exactly one
+      // pre-receipt failure recorded for this command, that failure is the only candidate.
+      if (this.inFlightCommandText !== undefined && this.earlyFailedCommandIds.size === 1) {
+        const only = this.earlyFailedCommandIds.values().next().value
+        if (typeof only === 'string') {
+          this.earlyFailedCommandIds.delete(only)
+          this.inFlightCommandFailed = true
+        }
       }
     }
     // No kind (an older server), or a command without an id: one anonymous completion.
@@ -1817,6 +1836,9 @@ export class SessionController {
       this.inFlightCommandText = undefined
       this.inFlightCommandId = undefined
       this.inFlightCommandFailed = false
+      // The command is over: no pre-receipt id can belong to a later command, which may
+      // not even have been submitted yet.
+      this.earlyFailedCommandIds.clear()
       if (failed) {
         this.lastTurnOutcome = 'error'
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
@@ -3623,16 +3645,20 @@ export class SessionController {
         // A command-reported failure marks the in-flight native command failed, so the
         // queued follow-ups behind it stay parked (v0.6.5 N03).
         if (kind !== 'success' && kind !== 'ok' && correlated) {
-          // The receipt may not have named the command yet: keep the id so the failure is
-          // attributed when it arrives.
           if (doneCommandId !== undefined && this.inFlightCommandId === undefined) {
+            // The receipt has not named our command yet, so a failure carrying an id is
+            // only a candidate: keep the id for `recordQueryReceipt` to match when the
+            // receipt arrives, and do NOT mark the in-flight command failed yet — a stale
+            // or foreign `command/done` must not park this controller's queue (v0.6.5
+            // review).
             this.earlyFailedCommandIds.add(doneCommandId)
             if (this.earlyFailedCommandIds.size > 64) {
               const oldest = this.earlyFailedCommandIds.values().next().value
               if (typeof oldest === 'string') this.earlyFailedCommandIds.delete(oldest)
             }
+          } else {
+            this.inFlightCommandFailed = true
           }
-          this.inFlightCommandFailed = true
         }
         if (text.length > 0) {
           if (kind === 'success' || kind === 'ok') this.addInfo(text.split('\n').map(line => [{ text: line }]))

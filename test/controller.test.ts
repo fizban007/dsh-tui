@@ -6272,7 +6272,8 @@ describe('native command rows and command/done correlation (v0.6.5 review)', () 
     await new Promise(resolve => { setImmediate(resolve) })
     expect(commandRows(failed)).toEqual([])
     expect(failedFx.calls.filter(call => call[0] === 'session/query')).toEqual([])
-    expect(failed.getSnapshot().restoredDraft).toBe('/permission read-only')
+    // The restored draft keeps what the user typed rather than the canonical submission.
+    expect(failed.getSnapshot().restoredDraft).toBe('/Permission read-only')
 
     // Successful startup resume: the row appears once the command dispatches, on the
     // resumed session, with the text the user typed rather than the canonical submission.
@@ -6376,5 +6377,56 @@ describe('native command rows and command/done correlation (v0.6.5 review)', () 
     await new Promise(resolve => { setImmediate(resolve) })
     expect(queryTexts(anonymousFx.calls)).toEqual(['/permission invalid-preset'])
     expect(anonymous.getSnapshot().queuedPrompts).toEqual(['prompt'])
+  })
+
+  it('keeps a pre-receipt foreign command/done out of the in-flight command state (v0.6.5 review)', async () => {
+    // A stale failure for some other command id arrives BEFORE our `session/query` receipt
+    // names our command. Collecting the id must not mark our command failed on its own: our
+    // receipt names a different id, so the clean completion still drains the queued prompt.
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('/permission read-only', false)
+    await controller.submit('prompt')
+    let releaseReceipt: ((value: unknown) => void) | undefined
+    const receipt = new Promise((resolve) => { releaseReceipt = resolve })
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only' ? receipt : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+
+    notify('session.event', { sessionId, event: { type: 'command/done', data: { commandId: 'cmd-foreign', kind: 'error', text: 'foreign failed' } } })
+    releaseReceipt?.({ kind: 'command', execution: { commandId: 'cmd-ours' } })
+    await new Promise(resolve => { setImmediate(resolve) })
+    notify('session.query.completed', { sessionId, commandId: 'cmd-ours' })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+
+    // The same ordering with the matching id DOES mark the command failed and parks the
+    // queued prompt behind it.
+    const parked = SessionController.pending(pendingTarget() as never)
+    await parked.submit('/permission invalid-preset', false)
+    await parked.submit('prompt')
+    let releaseParked: ((value: unknown) => void) | undefined
+    const parkedReceipt = new Promise((resolve) => { releaseParked = resolve })
+    const parkedFx = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission invalid-preset' ? parkedReceipt : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const parkedSession = parked.getSnapshot().sessionId
+    await parked.attach(parkedFx.connection)
+    await vi.waitFor(() => { expect(queryTexts(parkedFx.calls)).toEqual(['/permission invalid-preset']) })
+
+    parkedFx.notify('session.event', { sessionId: parkedSession, event: { type: 'command/done', data: { commandId: 'cmd-ours', kind: 'error', text: 'unknown preset' } } })
+    releaseParked?.({ kind: 'command', execution: { commandId: 'cmd-ours' } })
+    await new Promise(resolve => { setImmediate(resolve) })
+    parkedFx.notify('session.query.completed', { sessionId: parkedSession, commandId: 'cmd-ours' })
+    await new Promise(resolve => { setImmediate(resolve) })
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(queryTexts(parkedFx.calls)).toEqual(['/permission invalid-preset'])
+    expect(parked.getSnapshot().queuedPrompts).toEqual(['prompt'])
   })
 })
