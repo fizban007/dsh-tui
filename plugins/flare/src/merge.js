@@ -5,16 +5,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { writeEscapesRepo } from './containment.js';
-import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
+import { flattenedConflictCandidate } from './conflicts.js';
 
-/** Longest file name one repository path component may have (bytes, POSIX `NAME_MAX`). */
-const MAX_CANDIDATE_LEAF_BYTES = 255;
-/**
- * How many bounded unique names a candidate tries once its suffixed family is exhausted
- * (Round-3 R17): a directory with 100 pre-existing `<rel>.conflict.<n>` files must still
- * preserve the content instead of giving up.
- */
-export const CANDIDATE_UNIQUE_ATTEMPTS = 8;
+/** How many numbered suffixes a conflict candidate tries before giving up. */
+const CANDIDATE_LIMIT = 20;
 
 async function lstatOrUndefined(target) {
   try {
@@ -22,6 +16,51 @@ async function lstatOrUndefined(target) {
   } catch {
     return undefined;
   }
+}
+
+/** Error codes that mean "this candidate name is unusable, try the next one". */
+function candidateRetryable(error) {
+  const code = error?.code;
+  return code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG'
+    || code === 'EACCES' || code === 'EPERM';
+}
+
+/**
+ * Write a conflict candidate beside the path it preserves: `<candidateRel>`, then
+ * `<candidateRel>.1` … `<candidateRel>.20`, each `wx` `0600` so nothing existing is
+ * overwritten and private content is never world-readable. Returns the name written, or
+ * `undefined` when no name could be allocated (the caller reports `unpreserved`).
+ *
+ * Shared by the parallel merge engine and the single workspace's ignored-output walk.
+ *
+ * @param {string} repoRoot canonical repository root
+ * @param {string} candidateRel first candidate name, repository-relative
+ * @param {Buffer | string | undefined} bytes content to preserve
+ * @param {Set<string> | ((rel: string) => boolean) | undefined} [isBlocked] names not to take
+ * @returns {Promise<string | undefined>}
+ */
+export async function writeConflictCandidate(repoRoot, candidateRel, bytes, isBlocked = undefined) {
+  if (bytes === undefined) return undefined;
+  const blocked = typeof isBlocked === 'function'
+    ? isBlocked
+    : (rel) => isBlocked instanceof Set && isBlocked.has(rel);
+  for (let attempt = 0; attempt <= CANDIDATE_LIMIT; attempt += 1) {
+    const rel = attempt === 0 ? candidateRel : `${candidateRel}.${attempt}`;
+    if (blocked(rel)) continue;
+    // A candidate never lands outside the repository: an occupying symlink that points out
+    // is skipped rather than followed.
+    if (writeEscapesRepo(repoRoot, rel, true)) continue;
+    const dest = path.join(repoRoot, rel);
+    try {
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.writeFile(dest, bytes, { flag: 'wx', mode: 0o600 });
+      return rel;
+    } catch (error) {
+      if (candidateRetryable(error)) continue;
+      throw error;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -50,12 +89,7 @@ const ENTRY_KIND_LABEL = {
 
 /**
  * What the live repository currently holds at `rel`, read with `lstat` so a symlink is
- * reported as the link it is rather than as whatever it points at (Round-4 T10/T11).
- *
- * Every side of the unified apply compares this against the recorded base the worker wrote
- * from, so an entry the editor created, replaced or deleted after the worker staged its
- * change is a conflict instead of something the apply silently overwrites.
- *
+ * reported as the link it is rather than what it points at.
  * @param {string} canonicalRoot
  * @param {string} rel repository-relative path
  * @returns {Promise<{ kind: 'absent' | 'file' | 'symlink' | 'dir' | 'other', stat?: any, bytes?: Buffer, mode?: number, link?: string }>}
@@ -80,18 +114,9 @@ async function liveEntryInfo(canonicalRoot, rel) {
 }
 
 /**
- * Whether the live repository entry differs from the recorded base a worker wrote from
- * (Round-4 T13).
- *
- * The recorded base of a path is what the workspace saw at its first mutation: its entry
- * kind, and — for a regular file or a symlink — its bytes or target text. A worker that
- * wrote beneath `f` (`rm f && mkdir f && echo A > f/child`) started from the file `f` held
- * then; if the editor has since saved different bytes there, `f` is a change to conflict
- * with, not an obstruction the apply may remove because its *kind* still matches.
- *
- * A record with no content for its kind (a kind-only record) cannot be compared and counts
- * as unchanged, so the kind rule alone decides those.
- *
+ * Whether the live repository entry differs from the recorded base a worker wrote from:
+ * entry kind, and for a file or symlink its bytes (or digest) or target text. A kind-only
+ * record cannot be compared and counts as unchanged.
  * @param {{ kind?: string, bytes?: Buffer, linkTarget?: string, digest?: string } | undefined} record recorded base
  * @param {{ kind: string, bytes?: Buffer, link?: string }} live current repository entry
  * @returns {boolean}
@@ -137,29 +162,15 @@ async function recordAncestorKinds(canonicalRoot, ancestors, rel) {
 }
 
 /**
- * The first proper ancestor of `rel` whose live repository entry would be destroyed by
- * applying this change: an ancestor that is not a directory on disk any more — a regular
- * file, a symlink or a special file — and that is not what this workspace saw when it
- * wrote beneath it (re-audit H07).
- *
- * `apply` replaces such an ancestor with the directory it needs (`ensureRepoDir`), so a
- * user file saved between the write and the merge would simply disappear. A directory the
- * repository now holds, or an entry untouched since the write, is replaced by design and is
- * not a conflict.
- *
- * "Untouched" covers the entry's own content, not only its kind (Round-4 T13): the worker
- * that staged `rm f && mkdir f && echo A > f/child` saw the regular file `f` and replaced
- * it, so the directory shape is its own doing — but if the editor saved different bytes at
- * `f` meanwhile (`f=old` → `f=user`), the live file is a change to conflict with. The
- * recorded base's bytes (or link target) decide that; a record that carries no content can
- * only compare kinds.
- *
+ * The first proper ancestor of `rel` that is no longer a directory on disk and is not what
+ * this workspace saw when it wrote beneath it: applying the change would replace it with a
+ * directory (`ensureRepoDir`) and destroy whatever the editor saved there. A same-kind
+ * entry whose recorded content changed is reported with `contentChanged` too.
  * @param {string} canonicalRoot
  * @param {string} rel repository-relative path of the change
  * @param {Map<string, string> | undefined} recorded the workspace's own first-write record
  * @param {Map<string, string>} fallback batch-wide pre-batch record
  * @param {((prefix: string) => { kind?: string, bytes?: Buffer, linkTarget?: string } | undefined)} [baseRecordFor]
- *   the recorded base content of an ancestor, when the workspace recorded one
  * @returns {Promise<{ prefix: string, recorded: string, current: string, contentChanged?: boolean } | undefined>}
  */
 async function ancestorTypeChange(canonicalRoot, rel, recorded, fallback, baseRecordFor = undefined) {
@@ -274,20 +285,10 @@ export function mergedMode(theirsStat, oursMode, baseMode) {
 }
 
 /**
- * Record the pre-batch bytes and mode of every file the given workspaces changed, into
- * `snapshot` (`{ bytes: Map<rel, Buffer|undefined>, modes: Map<rel, number|undefined>,
- * ancestors: Map<ancestorRel, string> }`) — plus the entry kind of every ancestor of a
- * changed path, so the merge can later tell an entry the batch replaces by design from one
- * the user changed type beneath it (re-audit H07).
- *
- * A parallel batch can flush with only one accepted sibling, which then applies straight
- * to the repository. Once it has, the live repository no longer holds the state the
- * remaining sibling edited *from* — so the base is captured before that apply, and a
- * straggler that merges later reads it instead of the already-edited file (which would
- * make `base === ours` and let it overwrite the sibling with no conflict).
- *
- * Entries already in the snapshot are kept: they were captured earlier and are the true
- * pre-batch state.
+ * Record the pre-batch bytes, modes, entry kinds and ancestor kinds of every path the given
+ * workspaces changed into `snapshot` (first capture wins). A batch can flush with only one
+ * accepted sibling, so the base must be captured before that apply; a straggler merging
+ * later then reads the true pre-batch state instead of the already-edited file.
  */
 export async function captureBaseSnapshot(repoRoot, workspaces, snapshot) {
   if (snapshot === undefined || snapshot === null) return snapshot;
@@ -403,16 +404,15 @@ async function gitMergeFile(base, ours, theirs) {
  * Every component is inside `canonicalRoot`, which the caller has already proved.
  */
 async function ensureRepoDir(canonicalRoot, dir, dirOptions = {}) {
-  const { dirModeResolver, pendingDirModes } = dirOptions;
+  const { dirModeResolver } = dirOptions;
   /**
-   * Create one missing component `0700` and give it its intended final mode.
+   * Create one missing component `0700` and give it its intended mode.
    *
    * A directory is born private (`0700`), never the umask-derived `0755`, so a worker that
-   * created it `0700` (`mkdir -m 0700 d`) has no window in which its children are visible
-   * under a looser mode (v0.6.6 A06). The intended mode comes from the originating
-   * workspace's staged upper directory (falling back to `0755`). A staged mode that is not
-   * owner-writable (`0500`) is applied after the children land, so populating it never
-   * fails with `EACCES`.
+   * created it `0700` has no window in which its children are visible under a looser mode.
+   * The intended mode comes from the originating workspace's staged upper directory
+   * (falling back to `0755`); a staged read-only mode is left at `0700` so populating the
+   * directory never fails with `EACCES`.
    */
   const createComponent = async (target, relDir) => {
     try {
@@ -423,11 +423,7 @@ async function ensureRepoDir(canonicalRoot, dir, dirOptions = {}) {
     }
     const intended = await dirModeResolver?.(relDir);
     const finalMode = intended === undefined ? 0o755 : intended;
-    if ((finalMode & 0o200) !== 0) {
-      await fs.chmod(target, finalMode);
-      return;
-    }
-    pendingDirModes?.push({ path: target, rel: relDir, mode: finalMode });
+    if ((finalMode & 0o200) !== 0) await fs.chmod(target, finalMode);
   };
   const rel = path.relative(canonicalRoot, dir);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -458,68 +454,9 @@ async function ensureRepoDir(canonicalRoot, dir, dirOptions = {}) {
 }
 
 /**
- * A conflict-candidate file name whose leaf fits one path component (`NAME_MAX`, 255 bytes).
- *
- * A 250-character leaf plus `.conflict` is 259 bytes, and `writeFile` then threw
- * `ENAMETOOLONG` — which is not `EEXIST`, so it aborted the whole merge instead of
- * preserving the conflict copy (Round-3 R17). A name that is too long keeps its extension
- * and a short content hash (taken over the full original name and the trailing suffix, so
- * two long names sharing a prefix still differ), with the stem truncated to fit.
- *
- * @param {string} leaf the candidate's final path component
- * @param {string} trailing an extra suffix appended after the leaf (`.3`, `.u<hex>`)
- * @returns {string}
- */
-function boundedCandidateLeaf(leaf, trailing) {
-  const budget = MAX_CANDIDATE_LEAF_BYTES - Buffer.byteLength(trailing);
-  if (Buffer.byteLength(leaf) <= budget) return `${leaf}${trailing}`;
-  const dot = leaf.lastIndexOf('.');
-  const ext = dot > 0 ? leaf.slice(dot) : '';
-  const keepExt = ext.length > 0 && Buffer.byteLength(ext) <= 24;
-  const stem = keepExt ? leaf.slice(0, dot) : leaf;
-  const hash = createHash('sha256').update(`${leaf}${trailing}`).digest('hex').slice(0, 8);
-  const marker = `.${hash}${keepExt ? ext : ''}`;
-  const stemBudget = Math.max(0, budget - Buffer.byteLength(marker));
-  let head = '';
-  let used = 0;
-  for (const char of stem) {
-    const size = Buffer.byteLength(char);
-    if (used + size > stemBudget) break;
-    head += char;
-    used += size;
-  }
-  return `${head}${marker}${trailing}`;
-}
-
-/**
- * {@link boundedCandidateLeaf} for a repository-relative candidate name: the directory part
- * is untouched, only the leaf is bounded.
- * @param {string} candidateRel
- * @param {string} [trailing]
- */
-export function boundedCandidateName(candidateRel, trailing = '') {
-  const slash = candidateRel.lastIndexOf('/');
-  const dir = slash === -1 ? '' : candidateRel.slice(0, slash + 1);
-  const leaf = slash === -1 ? candidateRel : candidateRel.slice(slash + 1);
-  return `${dir}${boundedCandidateLeaf(leaf, trailing)}`;
-}
-
-/**
- * A candidate name with every `/` turned into `~`, for the repository root.
- *
- * The root only has to exist, so this form can always be attempted where a nested candidate
- * cannot: its parent directories would take a directory that some change (or a live user
- * file) stands in the way of.
- * @param {string} rel
- */
-export function flattenedCandidateName(rel) {
-  return String(rel ?? '').split('/').join('~');
-}
-
-/**
  * How a conflict reason says what became of a piece of content that could not land at its
- * own path: `preserved <subject> as <candidates>`, or — when no candidate name could be
- * allocated at all (Round-3 R17) — an explicit failure instead of a vague "a candidate".
+ * own path: `preserved <subject> as <candidates>`, or an explicit failure when no candidate
+ * name could be allocated.
  *
  * @param {readonly string[]} candidates candidate names actually written
  * @param {string} subject what was preserved (`this file`, `this symlink`)
@@ -531,108 +468,14 @@ function preservedLabel(candidates, subject) {
 }
 
 /**
- * Whether any ancestor of `dirRel` in the live repository is a non-directory — a regular
- * file, a symlink that is not a directory, a special file — that creating the candidate's
- * directories would have to replace.
- *
- * A conflict candidate is only a preserved copy: it may never destroy a live entry (Round-3
- * R10). When the parent is obstructed the caller falls back to a flattened root-level name
- * instead, so a user file `f` saved before a merge that stages `f/g` survives untouched
- * while the candidate lands at `f~g.conflict`.
- * @param {string} canonicalRoot
- * @param {string} dirRel repository-relative directory (`.` or `''` for the root)
- * @returns {Promise<boolean>}
- */
-export async function candidateParentObstructed(canonicalRoot, dirRel) {
-  const rel = String(dirRel ?? '');
-  if (rel.length === 0 || rel === '.') return false;
-  let current = canonicalRoot;
-  for (const part of rel.split('/')) {
-    if (part.length === 0 || part === '.') continue;
-    current = path.join(current, part);
-    const stat = await lstatOrUndefined(current);
-    if (stat === undefined) return false;
-    if (stat.isDirectory()) continue;
-    if (stat.isSymbolicLink()) {
-      const target = await fs.stat(current).catch(() => undefined);
-      if (target?.isDirectory() === true) continue;
-    }
-    return true;
-  }
-  return false;
-}
-
-/**
- * Create the parent directories of a conflict candidate without replacing anything.
- *
- * `ensureRepoDir` swaps a non-directory component for a directory — right for an accepted
- * change, wrong for a candidate: allocating `f/g.conflict` removed a live `f` (Round-3
- * R10). Every component is validated first and only the missing ones are created, so a
- * failure leaves the repository exactly as it was. Returns false when some component is a
- * non-directory (or could not be created), and the caller tries another name.
- * @param {string} canonicalRoot
- * @param {string} dir absolute directory the candidate goes in
- * @returns {Promise<boolean>}
- */
-export async function createCandidateDirs(canonicalRoot, dir) {
-  const rel = path.relative(canonicalRoot, dir);
-  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
-    await fs.mkdir(dir, { recursive: true });
-    return true;
-  }
-  const missing = [];
-  let current = canonicalRoot;
-  for (const part of rel.split(path.sep)) {
-    if (part.length === 0 || part === '.') continue;
-    current = path.join(current, part);
-    const stat = await lstatOrUndefined(current);
-    if (stat === undefined) {
-      missing.push(current);
-      continue;
-    }
-    if (stat.isDirectory()) continue;
-    if (stat.isSymbolicLink()) {
-      const target = await fs.stat(current).catch(() => undefined);
-      if (target?.isDirectory() === true) continue;
-    }
-    return false;
-  }
-  for (const target of missing) {
-    await fs.mkdir(target).catch(() => {});
-    if ((await lstatOrUndefined(target))?.isDirectory() !== true) return false;
-  }
-  return true;
-}
-
-/**
- * Write a merged file into the repository. A directory standing where the file goes (`rm -r
- * d && touch d` by a sibling) is removed first — `writeFile` would hit EISDIR — and a file
- * standing where a parent directory goes is replaced by `ensureRepoDir`. The caller has
- * already proved the path stays inside the repository.
- *
- * A symlink standing at `dest` is removed first too (Round-3 R13): `writeFile` follows it,
- * so a regular-file proposal would land in the link's target — which may be another
- * repository file or, through a sibling's link, a path the change never named — while `dest`
- * kept pointing at it. A regular file replaces the link; it is never written through it.
- *
- * A live file with more than one hard link shares its inode with another name — a backup
- * (`backup=old`) the change never mentions (Round-5 U14). Writing in place would rewrite
- * every link, so the content goes to a sibling temp file with the intended mode and is
- * atomically renamed over `dest`: only the named path takes the new bytes, and the other
- * link keeps the bytes it had.
- *
- * Every removal and write is allowed to throw (Round-5 U21): the callers report the refusal
- * as a conflict instead of claiming the change landed.
- */
-/**
  * Atomically replace `dest` with `content` through a short randomized sibling temp file.
  *
  * The temp name is `.dsh-apply-<16 hex>`: 27 bytes, independent of the destination's
- * basename, so a legal 255-byte leaf name still has room for the sibling (v0.6.4 L02) —
- * prefixing the destination name produced a temp file past `NAME_MAX` (`ENAMETOOLONG`).
- * The temp is created exclusively (`wx`, retrying bounded on collision), gets `mode` when
- * given, and is renamed over `dest`: only the named path takes the new bytes, and any
- * other hard link to the old inode keeps its own bytes and permissions.
+ * basename, so a legal 255-byte leaf name still has room for the sibling. The temp is born
+ * private `0600`, gets `mode` when given, and is renamed over `dest`: only the named path
+ * takes the new bytes, and any other hard link to the old inode keeps its own bytes and
+ * permissions. A failed write or `chmod` cleans the temp up and throws before `dest` is
+ * touched.
  *
  * @param {string} dest absolute path inside the repository
  * @param {Buffer | string} content bytes to write
@@ -640,106 +483,36 @@ export async function createCandidateDirs(canonicalRoot, dir) {
  * @returns {Promise<void>}
  */
 export async function atomicReplaceFile(dest, content, mode) {
-  const tmp = await createApplyTempFile(path.dirname(dest), content, mode);
-  try {
-    await fs.rename(tmp, dest);
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
-/**
- * Create the short randomized replacement temp file beside a destination (v0.6.6 G11).
- *
- * The temp name is `.dsh-apply-<16 hex>` — 27 bytes, independent of the destination — born
- * private `0600` (v0.6.5 N22) and `chmod`ed to `mode` when one is given, with the `chmod`
- * failure cleaning the temp up and rejecting rather than publishing a wrong-mode entry.
- * A failure to create or prepare the temp throws before `dest` is touched at all, so a
- * late `ENOSPC` can never delete what the replacement was meant to supersede.
- *
- * @param {string} dir absolute directory the temp is created in
- * @param {Buffer | string} content bytes to write
- * @param {number | undefined} mode permission bits on the temp (null/undefined leaves 0600)
- * @returns {Promise<string>} the temp path
- */
-async function createApplyTempFile(dir, content, mode) {
-  let lastError;
-  for (let attempt = 0; attempt < 16; attempt += 1) {
-    const tmp = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
-    try {
-      await fs.writeFile(tmp, content, { flag: 'wx', mode: 0o600 });
-    } catch (error) {
-      if (error?.code === 'EEXIST') {
-        lastError = error;
-        continue;
-      }
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw error;
-    }
-    try {
-      if (mode !== undefined) await fs.chmod(tmp, mode);
-      return tmp;
-    } catch (error) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw error;
-    }
-  }
-  throw lastError ?? new Error(`could not allocate a temporary file in ${dir}`);
-}
-
-/**
- * Park the directory at `dest` beside it, install the already-prepared replacement, and
- * remove the parked copy on success — restoring the original directory intact when the
- * install fails (v0.6.6 G11).
- *
- * POSIX `rename` cannot replace a directory with a symlink or a regular file, and removing
- * the directory first would lose the editor's files if the following install failed (a late
- * `ENOSPC`). The backup name is `.dsh-backup-<16 hex>` beside `dest`; the restore rename is
- * same-filesystem so it succeeds even when the disk is full (directory entries only).
- *
- * @param {string} dest absolute destination path currently holding a directory
- * @param {() => Promise<void>} install moves the prepared replacement into `dest`
- * @returns {Promise<void>}
- */
-async function replaceDirectoryReversibly(dest, install) {
   const dir = path.dirname(dest);
-  let backup;
-  for (let attempt = 0; attempt < 16; attempt += 1) {
-    const candidate = path.join(dir, `.dsh-backup-${randomBytes(8).toString('hex')}`);
-    if ((await lstatOrUndefined(candidate)) === undefined) {
-      backup = candidate;
-      break;
-    }
-  }
-  if (backup === undefined) throw new Error(`could not allocate a backup name beside ${dest}`);
-  await fs.rename(dest, backup);
+  let tmp;
   try {
-    await install();
-  } catch (error) {
-    try {
-      await fs.rename(backup, dest);
-    } catch (restoreError) {
-      const reason = restoreError instanceof Error ? restoreError.message : String(restoreError);
-      throw new Error(`replacing the directory at ${dest} failed (${describeFsError(error)}) and restoring it failed (${reason}); the original is kept at ${backup}`);
+    for (let attempt = 0; attempt < 16 && tmp === undefined; attempt += 1) {
+      const candidate = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
+      try {
+        await fs.writeFile(candidate, content, { flag: 'wx', mode: 0o600 });
+        tmp = candidate;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+      }
     }
-    throw error;
+    if (tmp === undefined) throw new Error(`could not allocate a temporary file in ${dir}`);
+    if (mode !== undefined) await fs.chmod(tmp, mode);
+    await fs.rename(tmp, dest);
+    tmp = undefined;
+  } finally {
+    if (tmp !== undefined) await fs.rm(tmp, { force: true }).catch(() => {});
   }
-  await fs.rm(backup, { recursive: true, force: true }).catch(() => {});
 }
 
 /**
- * Atomically replace `dest` with a symlink to `target` (v0.6.6 G11).
+ * Atomically replace `dest` with a symlink to `target`.
  *
  * The replacement link is created first as a short randomized sibling temp
- * (`.dsh-apply-<16 hex>`), so a refused or out-of-space `symlink` (ENOSPC/EACCES) throws
- * before `dest` is touched: the live file or directory survives intact. A non-directory
- * `dest` is then replaced with one atomic `rename`; a live directory is parked beside it
- * and restored if the rename fails, since POSIX `rename` cannot replace a directory with a
- * link. The result is verified (`lstat` + `readlink`) before returning.
+ * (`.dsh-apply-<16 hex>`), so a refused `symlink` throws before `dest` is touched; a live
+ * directory at `dest` is removed first, since POSIX `rename` cannot replace a directory
+ * with a link. The result is verified (`lstat` + `readlink`) before returning.
  *
- * Shared by the merge engine and the overlay walk so neither ever does `rm(dest)` followed
- * by `symlink(target, dest)`.
+ * Shared by the merge engine and the overlay walk.
  *
  * @param {string} dest absolute destination path inside the repository
  * @param {string} target the symlink's target text
@@ -747,38 +520,25 @@ async function replaceDirectoryReversibly(dest, install) {
  */
 export async function atomicReplaceSymlink(dest, target) {
   const dir = path.dirname(dest);
-  // Non-destructive parent creation: a non-directory ancestor throws and the caller reports
-  // the refusal instead of destroying it.
   await fs.mkdir(dir, { recursive: true });
+  const existing = await lstatOrUndefined(dest);
+  if (existing?.isDirectory() === true) await fs.rm(dest, { recursive: true, force: true });
   let tmp;
-  let lastError;
-  for (let attempt = 0; attempt < 16; attempt += 1) {
-    const candidate = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
-    try {
-      await fs.symlink(target, candidate);
-      tmp = candidate;
-      break;
-    } catch (error) {
-      if (error?.code === 'EEXIST') {
-        lastError = error;
-        continue;
-      }
-      // Nothing was created: `dest` is untouched (v0.6.6 G11).
-      throw error;
-    }
-  }
-  if (tmp === undefined) throw lastError ?? new Error(`could not allocate a temporary symlink beside ${dest}`);
   try {
-    const existing = await lstatOrUndefined(dest);
-    if (existing?.isDirectory() === true) {
-      await replaceDirectoryReversibly(dest, async () => { await fs.rename(tmp, dest); });
-    } else {
-      await fs.rename(tmp, dest);
+    for (let attempt = 0; attempt < 16 && tmp === undefined; attempt += 1) {
+      const candidate = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
+      try {
+        await fs.symlink(target, candidate);
+        tmp = candidate;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+      }
     }
+    if (tmp === undefined) throw new Error(`could not allocate a temporary symlink beside ${dest}`);
+    await fs.rename(tmp, dest);
     tmp = undefined;
-  } catch (error) {
+  } finally {
     if (tmp !== undefined) await fs.rm(tmp, { force: true }).catch(() => {});
-    throw error;
   }
   const after = await lstatOrUndefined(dest);
   const liveTarget = after?.isSymbolicLink() === true ? await fs.readlink(dest).catch(() => undefined) : undefined;
@@ -788,123 +548,38 @@ export async function atomicReplaceSymlink(dest, target) {
 }
 
 /**
- * Atomically replace the live directory at `dest` with a regular file (v0.6.6 G11).
+ * Write a merged file into the repository (v0.6.6 G11).
  *
- * The replacement file is created and `chmod`ed as a sibling temp BEFORE the directory is
- * parked, so a failure while preparing it (ENOSPC/EACCES) leaves the directory and every
- * file under it untouched; the parked directory is restored when the install rename fails.
- *
- * @param {string} dest absolute destination path currently holding a directory
- * @param {Buffer | string} content bytes to write
- * @param {number | undefined} mode permission bits for the new file
- * @returns {Promise<void>}
+ * A file standing where a parent directory goes is replaced by `ensureRepoDir`; a directory
+ * at `dest` is removed first. A symlink at `dest` is replaced through `atomicReplaceFile`,
+ * so the rename replaces the link itself and never writes through it into its target. A
+ * multiply linked destination or a mode that tightens the existing file's permissions also
+ * goes through `atomicReplaceFile`, so other hard links keep their bytes and private bytes
+ * never appear at a looser mode. Every write is allowed to throw: the caller reports the
+ * refusal as a conflict instead of claiming the change landed.
  */
-export async function atomicReplaceDirectoryWithFile(dest, content, mode) {
-  const dir = path.dirname(dest);
-  await fs.mkdir(dir, { recursive: true });
-  let tmp = await createApplyTempFile(dir, content, mode);
-  try {
-    await replaceDirectoryReversibly(dest, async () => { await fs.rename(tmp, dest); });
-    tmp = undefined;
-  } catch (error) {
-    if (tmp !== undefined) await fs.rm(tmp, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
-/**
- * Apply a permission-only change to one repository file without touching any hard link
- * that shares its inode (v0.6.4 M08).
- *
- * A plain `chmod` mutates the inode, so an unrelated backup linked to `dest` would lose
- * its permissions too. A multiply linked destination is detached through
- * {@link atomicReplaceFile} — the live bytes move to a private inode that gets `mode` —
- * while a single-link file takes the cheaper in-place `chmod`.
- *
- * @param {string} canonicalRoot canonical repository root (unused by the write itself)
- * @param {string} dest absolute path inside the repository
- * @param {number} mode permission bits to set
- * @returns {Promise<void>}
- */
-export async function applyRepoFileMode(canonicalRoot, dest, mode) {
-  void canonicalRoot;
-  const existing = await lstatOrUndefined(dest);
-  if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
-    const liveBytes = await fs.readFile(dest);
-    await atomicReplaceFile(dest, liveBytes, mode);
-    return;
-  }
-  await fs.chmod(dest, mode);
-}
-
 async function writeRepoFile(canonicalRoot, dest, content, mode, dirOptions = {}) {
   await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptions);
   const existing = await lstatOrUndefined(dest);
-  if (existing?.isDirectory() === true) {
-    // Prepare and chmod the replacement file BEFORE parking the directory, and restore the
-    // directory if the install fails (v0.6.6 G11): a late `ENOSPC` must never delete it.
-    await atomicReplaceDirectoryWithFile(dest, content, mode);
-    return;
-  }
-  if (existing?.isSymbolicLink() === true) {
-    // `rename` replaces the link itself (never writing through it into its target), and the
-    // original link survives a failed replacement write (v0.6.6 G11).
+  if (existing?.isDirectory() === true) await fs.rm(dest, { recursive: true, force: true });
+  const tighten = existing?.isFile() === true && mode !== undefined
+    && ((existing.mode & 0o777) & ~mode & 0o777) !== 0;
+  if (existing?.isSymbolicLink() === true
+    || (existing?.isFile() === true && ((existing.nlink ?? 1) > 1 || tighten))) {
     await atomicReplaceFile(dest, content, mode);
     return;
   }
-  if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
-    // `rename` keeps the mode of the temp file and replaces only `dest`'s directory entry:
-    // the other names for the old inode keep their bytes (Round-5 U14).
-    await atomicReplaceFile(dest, content, mode);
-    return;
-  }
-  if (existing?.isFile() === true && mode !== undefined
-    && ((existing.mode & 0o777) & ~mode & 0o777) !== 0) {
-    // The new mode clears a permission bit of the existing file (`0644` → `0600`): writing in
-    // place would expose the new (potentially private) bytes at the looser mode until the
-    // `chmod` lands, or for good when it fails (v0.6.5 Piece 6 review). The private temp is
-    // `0600` from creation and `chmod`ed before the rename, so nothing is ever exposed.
-    await atomicReplaceFile(dest, content, mode);
-    return;
-  }
-  // A brand-new file with an explicit mode is born private `0600`, so a tight mode never has
-  // a world-readable window before `chmod` (v0.6.5 N22).
-  const fresh = existing === undefined;
+  const fresh = existing === undefined || existing.isDirectory() === true;
   if (fresh && mode !== undefined) await fs.writeFile(dest, content, { mode: 0o600 });
   else await fs.writeFile(dest, content);
-  // The final mode is mandatory on every path: a silently swallowed `chmod` failure would
-  // publish a wrong-mode file (the caller's `mutateOrConflict` turns a throw into a conflict).
   if (mode !== undefined) await fs.chmod(dest, mode);
 }
 
 /**
- * Structural conflicts among the batch's proposed paths: incompatible entry kinds that
- * cannot all land on disk.
- *
- * A sibling that writes the file `f` and another that writes `f/child` cannot both land at
- * their own paths: one of them needs `f` to be a regular file and the other needs it to be a
- * directory. Applied in either order one silently converts (and so destroys) the other's
- * result — `ensureRepoDir` removes the file, `writeRepoFile` removes the directory — so the
- * conflict is decided before any layer is applied.
- *
- * Every non-deleted change a workspace proposes is a path it wants on disk. One workspace's
- * proposed path is an *ancestor conflict* when another workspace proposes a path strictly
- * beneath it; that is returned keyed by the ancestor path: the workspace index that
- * proposed it and the descendants (with the index of the workspace that proposed each).
- *
- * A proposed entry is a regular file **or a symlink**: both need `rel` to be an entry of
- * its own, so a sibling's descendant needs it to be a directory (re-audit H09). Symlinks
- * used to be skipped here, so a sibling's link silently `rm -rf`'d the subtree another
- * sibling had just written there. The link's target — or the file's bytes — is preserved as
- * a candidate, and the directory form owns the path.
- *
- * Two siblings proposing the **same path** as different entry kinds — one a regular file,
- * the other a symlink — clash too (Round-3 R13): the prefix walk below only sees strict
- * ancestors, so the identical-path pairs are returned separately as `typeClashes` (`rel →
- * { files, symlinks }`, the workspace indexes proposing each kind). Neither branch can
- * apply over the other: the symlink branch `rm -rf`s the sibling's file, and the file
- * branch writes *through* the sibling's link into its target.
- *
+ * Incompatible entry-kind proposals across siblings, decided before any layer is applied:
+ * a leaf proposal (regular file or symlink) versus another sibling's descendant
+ * (`ancestors`), a regular file versus a symlink at the same path (`typeClashes`), and
+ * divergent symlink targets at the same path (`symlinkTargets`).
  * @param {Array<Array<{ rel: string, kind?: string, after?: string }>>} changedByWorkspace
  * @returns {Promise<{ ancestors: Map<string, { index: number, descendants: Array<{ rel: string, index: number }> }>, typeClashes: Map<string, { files: number[], symlinks: number[] }>, symlinkTargets: Map<string, Array<{ index: number, target: string }>> }>}
  */
@@ -977,124 +652,43 @@ async function structuralConflicts(changedByWorkspace) {
 }
 
 /**
- * Merge several successful modify workspaces in call order. The first sibling
- * applies cleanly; later siblings three-way merge against the pre-batch base.
+ * Merge several successful modify workspaces in call order. The first sibling applies
+ * cleanly; later siblings three-way merge against the pre-batch base.
  *
- * Returns `{ modified_paths, conflicts, modified_path_owners? }`. `conflicts` entries are
- * `{ rel, kind: 'text' | 'binary' | 'symlink', reason, candidates }` plus `owner` when the
- * caller supplied owners — see {@link mergeModifyWorkspaces}. `modified_path_owners` (present
- * when the caller supplied owners) is a plain `rel → owner` object naming, per landed path,
- * the sibling its change (or preservation candidate) belongs to: a batch carries it into its
- * `landed` record so a late sibling's conflict names the real owner of an already-merged
- * file instead of one sibling for every path (Round-3 R16). A change whose path runs
- * through a symlink that leaves the repository is never written (or read): it becomes a
- * `symlink` conflict and stays out of `modified_paths`. Text conflicts keep
- * the merged file with `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers; binary
- * conflicts never touch the bytes in the repository — `ours` stays in place and
- * the base plus the incoming candidate are written beside it as `<rel>.base` and
- * `<rel>.theirs`, listed in `candidates` and in `modified_paths`. Candidate names
- * never overwrite an existing file: a taken name gets a numbered suffix
- * (`<rel>.base.1`), and `candidates` carries the names actually written.
+ * Returns `{ modified_paths, conflicts, modified_path_owners?, unpreserved? }` (compatible
+ * with `batch.js` and `workspaces.js`):
  *
- * A candidate also never takes a name a sibling in the same merge proposes, nor one a
- * sibling needs as a directory (re-audit H11): every proposed path and every directory
- * prefix it needs is reserved before any candidate is allocated, so a sibling writing
- * `f.conflict/nested` cannot turn the structural conflict's `f.conflict` candidate into a
- * directory. A candidate that overlaps a proposal takes the next free suffixed name, or the
- * flattened root-level name when a sibling's leaf claims the whole suffixed family. After
- * apply, every candidate a conflict reports is verified to exist; one a change still
- * displaced is rewritten and renamed in its record.
- *
- * Allocating a candidate never destroys anything (Round-3 R10): its parent directories are
- * created non-destructively, and when a live non-directory stands where a directory would
- * have to go (`f` saved while the batch staged `f/g`) the copy falls back to the flat
- * `f~g.conflict` name at the repository root instead of replacing `f`. Candidate names are
- * bounded to one path component — a leaf longer than 255 bytes keeps its extension and a
- * short hash of the full name — and once `.conflict.1`…`.conflict.100` are all taken a
- * bounded unique name (`<name>.conflict.u<hex>`) is allocated (Round-3 R17). A conflict
- * whose content could not be preserved at all says so in its reason instead of naming
- * "a candidate".
- *
- * Two siblings proposing the same path as incompatible entry kinds — one a regular file, one
- * a symlink — are a `structural` conflict in either merge order (Round-3 R13): the regular
- * file owns the path, the symlink proposal never lands at it (so the file is never written
- * *through* a sibling's link into its target), both proposals are preserved as candidates
- * (the file's bytes and the link's target text), and both owners are reported. The same rule
- * applies to a late sibling meeting a landed leaf of the other kind (`options.landed`), and
- * a regular-file write replaces a symlink standing at its destination instead of following it.
- *
- * `options.owners` attributes every conflict to the sibling whose change could not
- * be applied cleanly (the incoming side of the merge, i.e. `workspaces[index]`):
- * a `Map` keyed by workspace, or an array parallel to `workspaces`. Without it no
- * conflict carries an owner, which reads as "the reporting worker's own".
- *
- * `options.baseBytes` / `options.baseModes` are the **pre-batch** base for each path
- * (`Map<rel, Buffer|undefined>` and `Map<rel, number|undefined>`), captured before the
- * batch's first sibling landed. Entries already present are reused as-is; missing ones
- * are read from the live repository and recorded back into the maps, so a straggler
- * merging after its siblings applied still sees the base they all started from.
- *
- * `options.baseAncestors` (`Map<ancestorRel, string>`) is the pre-batch entry kind of every
- * ancestor of a changed path, recorded the same way. A change whose ancestor is no longer a
- * directory in the repository — a file the user saved between the write and the merge —
- * cannot be applied without destroying that entry, so it is reported as a `structural`
- * conflict, kept out of `modified_paths`, and its bytes preserved at a root-level
- * `<rel with / → ~>.conflict` candidate (re-audit H07). The workspace's own first-write
- * record (`ancestorSnapshots`) takes precedence over this shared base, as its recorded bytes do.
- *
- * `options.landed` (`Map<rel, owner>` or an iterable of paths) is what earlier settlements of
- * this batch already put in the repository: a sibling that reports after the batch flushed
- * merges alone, so without this record its structural check would only see its own changes
- * and could replace a landed file with a directory (or a landed subtree with a file) with no
- * conflict at all (re-audit H08). A landed leaf takes part in the same leaf-vs-descendant rule
- * as a sibling's proposal: the directory form owns the path, the landed leaf's bytes (or link
- * target) are preserved as `<rel>.conflict` (and `<rel>.base` when the pre-batch base is
- * known) beside it, and both sides are reported.
- *
- * A deletion of a subtree (`kind: 'deleted'` on a directory — an opaque re-created directory
- * or a whiteout of one) is compared against every sibling path that lives beneath it, in this
- * call or landed by an earlier settlement. Its apply is a recursive `rm`, so it would take a
- * sibling's addition or edit with it; when a sibling still lives beneath it the deletion is
- * kept out of the apply, the subtree stays in the repository and both sides are reported
- * (re-audit H10).
- *
- * The destination's own entry kind is revalidated too (Round-3 R12): a workspace's recorded
- * base says whether the repository held a file, a symlink, a directory or nothing at that
- * path, and a directory the editor created there after the staging (`f` vs `f/saved`) is not
- * the directory the workspace replaced (`rm -r d && touch d`). When the live destination is
- * a directory the recorded base does not show as one, the directory is kept, the incoming
- * change is reported as a `structural` conflict and its bytes (or link target) are preserved
- * as `<rel>.conflict`; the recorded directory case still lands.
- *
- * A workspace's own `baseSnapshots` (what it recorded when it first copied a path up,
- * `rel → { bytes, mode, kind }`) takes precedence over that shared base: siblings of one batch
- * recorded the same pre-batch bytes, but a worker started after an earlier sibling landed
- * recorded the post-batch file it actually edited — merging it against the older base
- * would report a conflict where its edit applies cleanly.
- *
- * Permissions are merged alongside bytes: a sibling's `chmod` (a mode that differs from
- * the base) is applied even when its bytes are unchanged, and a later sibling's
- * text-only edit keeps the mode already in the repository.
+ * - `conflicts` entries are `{ rel, kind: 'text' | 'binary' | 'structural' | 'symlink',
+ *   reason, candidates }`, plus `owner` when the caller supplied `options.owners`;
+ * - text conflicts keep a `git merge-file` three-way merge with conflict markers; binary
+ *   conflicts keep the live file and preserve `<rel>.base` / `<rel>.theirs` candidates;
+ * - conflicting content is preserved through {@link writeConflictCandidate}
+ *   (`<rel>.conflict`, `.1` … `.20`, `wx` `0600`), and a conflict whose bytes could not be
+ *   preserved sets `unpreserved: true`;
+ * - a path that runs through a symlink leaving the repository is never written or read
+ *   (`symlink` conflict, kept out of `modified_paths`);
+ * - incompatible entry kinds across siblings (file-vs-dir, dir-vs-file, file-vs-symlink,
+ *   divergent symlink targets) are `structural` conflicts: the directory form owns an
+ *   ancestor path, a regular file owns a same-path clash, and both proposals are preserved;
+ * - a deleted subtree that a sibling (or `options.landed`) still lives beneath is kept;
+ * - `options.baseBytes`/`baseModes`/`baseKinds`/`baseAncestors` carry the pre-batch base so
+ *   a straggler merging after an earlier sibling landed still merges against what the batch
+ *   started from; a workspace's own `baseSnapshots` / `ancestorSnapshots` take precedence;
+ * - `options.landed` is what earlier settlements of the same batch already landed;
+ * - permissions merge alongside bytes (`mergedMode`): a sibling's real `chmod` lands, and a
+ *   later text-only edit keeps the mode already in the repository.
  */
 export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) {
   const canonicalRoot = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
   const base = new Map();
   const baseModes = new Map();
   /**
-   * Directory modes deferred until every child has landed (v0.6.6 A06): a staged directory
-   * the worker made read-only (`0500`) is created `0700`, populated, and tightened after the
-   * merge finishes so writing inside it never fails with `EACCES`.
-   * @type {Array<{ path: string, rel: string, mode: number }>}
-   */
-  const pendingDirModes = [];
-  /**
-   * How `ensureRepoDir` resolves a newly created directory's final mode (v0.6.6 A06): the
-   * originating workspace's staged upper directory when it holds one (so `mkdir -m 0700 d`
-   * lands `0700`, never `0755`), else `undefined` (the helper's `0755` fallback).
+   * How `ensureRepoDir` resolves a newly created directory's final mode: the originating
+   * workspace's staged upper directory when it holds one (so `mkdir -m 0700 d` lands `0700`,
+   * never `0755`), else `undefined` (the helper's `0755` fallback).
    * @param {any} workspace
    */
   const dirOptionsFor = (workspace) => ({
-    pendingDirModes,
     dirModeResolver: async (relDir) => {
       const upper = workspace?.upper;
       if (typeof upper !== 'string' || upper.length === 0) return undefined;
@@ -1226,140 +820,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // sides are reported.
   const landedLeaves = await landedLeafEntries(canonicalRoot, options?.landed);
   /**
-   * The names no conflict candidate may take (re-audit H11).
-   *
-   * A candidate is a path a sibling can propose too. With siblings writing `f`, `f/child`
-   * and `f.conflict/nested`, the structural conflict for `f` preserved its bytes at
-   * `f.conflict`, and the third sibling's `ensureRepoDir` then turned that name into a
-   * directory — the conflict record named a copy that no longer existed. Every path a
-   * sibling still proposes, and every directory a proposal needs to be, is therefore
-   * reserved before any candidate is allocated; a candidate takes the next free suffixed
-   * name (or a flattened root-level one) that overlaps none of them.
+   * Write a conflict candidate that no sibling's proposal claims and that destroys nothing
+   * already in the repository: `firstRel`, then `.1` … `.20`, each `wx` `0600`. Returns the
+   * name actually written, or `undefined` when no name could be allocated.
    */
-  const proposedEntries = new Set();
-  const proposedDirs = new Set();
-  const reserveProposal = (rel) => {
-    if (typeof rel !== 'string' || rel.length === 0) return;
-    proposedEntries.add(rel);
-    const parts = rel.split('/');
-    for (let length = 1; length < parts.length; length += 1) proposedDirs.add(parts.slice(0, length).join('/'));
-  };
-  for (const changes of changedByWorkspace) {
-    for (const change of changes) {
-      if (change.kind !== 'deleted') reserveProposal(change.rel);
-    }
-  }
-  for (const rel of landedLeaves.keys()) reserveProposal(rel);
-  // Every path a workspace's upper layer still holds is about to be copied by the single
-  // workspace's raw walk (v0.6.4 H13): reserving those paths and their ancestor prefixes
-  // keeps a conflict candidate from landing at a name the walk then overwrites, and from
-  // claiming a directory a pending upper path needs.
-  if (options?.reservedPaths !== undefined && options?.reservedPaths !== null) {
-    for (const rel of options.reservedPaths) reserveProposal(rel);
-  }
-  /**
-   * Reserve one pending upper-layer path. A staged directory owns its name as a directory
-   * (the walk creates or keeps a directory there), so it is reserved as a directory — not as
-   * a leaf, which would make every candidate beneath it fall back to the flattened root-level
-   * name. A staged leaf claims its name as an entry (v0.6.4 H13).
-   * @param {any} workspace
-   * @param {string} rel repository-relative path
-   */
-  const reserveUpperPath = async (workspace, rel) => {
-    if (typeof rel !== 'string' || rel.length === 0) return;
-    let isDir = false;
-    if (typeof workspace?.upper === 'string') {
-      const stat = await lstatOrUndefined(path.join(workspace.upper, rel));
-      isDir = stat?.isDirectory() === true;
-    }
-    if (!isDir) {
-      reserveProposal(rel);
-      return;
-    }
-    proposedDirs.add(rel);
-    const parts = rel.split('/');
-    for (let length = 1; length < parts.length; length += 1) proposedDirs.add(parts.slice(0, length).join('/'));
-  };
-  for (const workspace of workspaces) {
-    if (typeof workspace?.listPendingUpperPaths !== 'function') continue;
-    const pending = await workspace.listPendingUpperPaths();
-    if (!Array.isArray(pending)) continue;
-    for (const rel of pending) await reserveUpperPath(workspace, rel);
-  }
-  /** Whether a sibling's own proposal already claims `rel` as an entry, a needed dir, or an ancestor leaf. */
-  const candidateNameReserved = (rel) => {
-    if (proposedEntries.has(rel) || proposedDirs.has(rel)) return true;
-    const parts = rel.split('/');
-    for (let length = 1; length < parts.length; length += 1) {
-      // An ancestor a sibling proposes as a leaf stands where this candidate needs a directory.
-      if (proposedEntries.has(parts.slice(0, length).join('/'))) return true;
-    }
-    return false;
-  };
-  /** The bytes each candidate this merge wrote carries, by candidate name — for the post-apply check. */
-  const candidateBytes = new Map();
-  /**
-   * Try to write `bytes` at one candidate name. `true` only when the file is on disk.
-   *
-   * A candidate is a copy, never a change: it may not destroy anything (Round-3 R10), so
-   * its parent directories are created non-destructively, and a name that is taken, a
-   * directory, or too long for one path component is simply not this attempt's name.
-   */
-  const tryCandidate = async (candidateRel, bytes) => {
-    if (candidateNameReserved(candidateRel)) return false;
-    // A candidate never lands outside the repository: an occupying symlink that points
-    // out is skipped rather than followed.
-    if (writeEscapesRepo(canonicalRoot, candidateRel, true)) return false;
-    const dest = path.join(canonicalRoot, candidateRel);
-    if (!(await createCandidateDirs(canonicalRoot, path.dirname(dest)))) return false;
-    try {
-      // Conflict candidates may carry private file content: created `0600`, never the
-      // umask-derived default (v0.6.5 N22).
-      await fs.writeFile(dest, bytes, { flag: 'wx', mode: 0o600 });
-    } catch (error) {
-      const code = error?.code;
-      // A name this process may not write (a `0555` parent answering EACCES/EPERM) is not
-      // this attempt's name either: skipping it lets the allocator try the writable
-      // root-level fallback instead of throwing the only staged copy away (Round-5 U15).
-      if (code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG'
-        || code === 'EACCES' || code === 'EPERM') {
-        return false;
-      }
-      throw error;
-    }
-    candidateBytes.set(candidateRel, bytes);
-    return true;
-  };
-  /**
-   * Write a conflict candidate that no sibling's proposal claims (re-audit H11) and that
-   * destroys nothing already in the repository (Round-3 R10, R17).
-   *
-   * The first form is `firstRel`, then `<firstRel>.1`, `.2`, … (`wx`, so nothing already on
-   * disk is overwritten). A name a sibling proposes — or needs as a directory — is skipped.
-   * When the whole suffixed family is claimed by one (a sibling's leaf stands above this
-   * path), or its parent directories are obstructed by a live non-directory, the candidate
-   * falls back to the flattened root-level name, which needs no directory along the blocked
-   * path at all. A leaf too long for one path component is bounded, and once `.1`..`.100`
-   * are all taken a bounded unique name is used, so exhaustion preserves the content
-   * instead of returning `undefined`. Returns the name actually written.
-   */
-  const allocateCandidate = async (firstRel, bytes) => {
-    if (bytes === undefined) return undefined;
-    const flat = flattenedCandidateName(firstRel);
-    const bases = flat === firstRel ? [firstRel] : [firstRel, flat];
-    for (const baseRel of bases) {
-      if (await candidateParentObstructed(canonicalRoot, path.dirname(baseRel))) continue;
-      for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
-        const candidateRel = boundedCandidateName(baseRel, attempt === 0 ? '' : `.${attempt}`);
-        if (await tryCandidate(candidateRel, bytes)) return candidateRel;
-      }
-      for (let attempt = 0; attempt < CANDIDATE_UNIQUE_ATTEMPTS; attempt += 1) {
-        const candidateRel = boundedCandidateName(baseRel, `.u${randomBytes(3).toString('hex')}`);
-        if (await tryCandidate(candidateRel, bytes)) return candidateRel;
-      }
-    }
-    return undefined;
-  };
+  const allocateCandidate = async (firstRel, bytes) =>
+    await writeConflictCandidate(canonicalRoot, firstRel, bytes);
   // A leaf-vs-directory conflict across siblings — a regular file or a symlink against a
   // path beneath it (re-audit H09) — is resolved before any layer is applied: applying `f`
   // and `f/child` one after the other silently converts (and destroys) the first result.
@@ -2190,8 +1656,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const state = await liveDirectoryScope();
           if (mayReplaceLiveDirectory(state)) {
             const landed = await mutateOrConflict(async () => {
-              await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
-              await atomicReplaceDirectoryWithFile(dest, theirs, mergedMode(theirsStat, undefined, baseMode));
+              await fs.rm(dest, { recursive: true, force: true });
+              await writeRepoFile(canonicalRoot, dest, theirs, mergedMode(theirsStat, undefined, baseMode), dirOptionsFor(workspace));
             }, 'replace the directory with a file');
             if (landed) addModified(change.rel, owner);
             continue;
@@ -2265,13 +1731,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const landed = await mutateOrConflict(async () => {
           await fs.rm(dest, { recursive: true, force: true });
           await ensureRepoDir(canonicalRoot, path.dirname(dest), dirOptionsFor(workspace));
-          // Born private (`0700`) and given the staged directory's own mode (v0.6.6 A06): a
-          // worker that created `d` `0700` must not land it `0755` under `umask 022`. A
-          // read-only staged mode is applied after the children have landed.
+          // Born private (`0700`) and given the staged directory's own mode when it is
+          // writable: a worker that created `d` `0700` must not land it `0755` under
+          // `umask 022`, and a read-only staged mode stays `0700` so children can land.
           const stagedDirMode = theirsStat.mode & 0o777;
           await fs.mkdir(dest, { mode: 0o700 });
           if ((stagedDirMode & 0o200) !== 0) await fs.chmod(dest, stagedDirMode);
-          else pendingDirModes.push({ path: dest, rel: change.rel, mode: stagedDirMode });
         }, 'replace the entry with a directory');
         if (landed) addModified(change.rel, owner);
         continue;
@@ -2305,7 +1770,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // state — but a `chmod` this worker made is a real change of its own and must land.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           const landed = await mutateOrConflict(
-            () => applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)),
+            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
             'apply the mode to',
           );
           if (landed) addModified(change.rel, owner);
@@ -2318,7 +1783,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // mode still has to follow the incoming sibling's `chmod`.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           const landed = await mutateOrConflict(
-            () => applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)),
+            () => fs.chmod(dest, permissionBits(theirsStat.mode)),
             'apply the mode to',
           );
           if (landed) addModified(change.rel, owner);
@@ -2338,7 +1803,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // A `chmod` this sibling made still belongs to the file, even when its bytes
         // conflict: the modes are independent of the content merge.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
-          await applyRepoFileMode(canonicalRoot, dest, permissionBits(theirsStat.mode)).catch(() => {});
+          await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
         }
         conflicts.push({
           rel: change.rel,
@@ -2395,86 +1860,6 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       }
     }
   }
-  // Directories created `0700` that the worker had staged read-only (`0500`, `0555`): apply
-  // their staged mode now that every child has landed, deepest first so tightening a parent
-  // never blocks a child's own `chmod` (v0.6.6 A06).
-  for (const entry of [...pendingDirModes].sort((left, right) => right.rel.length - left.rel.length)) {
-    await fs.chmod(entry.path, entry.mode).catch(() => {});
-  }
-  // Every candidate a conflict reports has to be on disk, byte-for-byte, when the merge
-  // returns (re-audit H11, v0.6.5 N25): the reservation above keeps the siblings' own
-  // proposals off a candidate name, and this pass checks the bytes that actually landed
-  // anyway — a change this call could not reserve (a landed entry, an earlier merge's
-  // write) may still have taken the name or altered the file. A missing, unreadable or
-  // altered candidate is written again at a fresh name (`wx` skips the taken/altered name),
-  // and every record naming it — the `candidates` list and the reason text — is updated to
-  // the name that survives. When no fresh name can hold the expected bytes the candidate is
-  // dropped from the conflict and the settlement is flagged `unpreserved` so the batch keeps
-  // the workspace's overlay instead of trusting a false claim.
-  const displacedCandidates = new Map();
-  /** Candidates whose expected bytes could not be restored at any fresh name. */
-  const failedCandidates = new Set();
-  let verificationUnpreserved = false;
-  for (const conflict of conflicts) {
-    if (!Array.isArray(conflict.candidates)) continue;
-    for (const candidate of conflict.candidates) {
-      if (displacedCandidates.has(candidate) || failedCandidates.has(candidate)) continue;
-      const expected = candidateBytes.get(candidate);
-      if (expected === undefined) continue;
-      const candidatePath = path.join(canonicalRoot, candidate);
-      const stat = await lstatOrUndefined(candidatePath);
-      const liveBytes = stat?.isFile() === true ? await fs.readFile(candidatePath).catch(() => undefined) : undefined;
-      // Only the exact expected bytes prove the candidate still carries this merge's content.
-      if (liveBytes !== undefined && liveBytes.equals(expected)) continue;
-      const replacement = await allocateCandidate(candidate, expected);
-      if (replacement === undefined) {
-        // Nothing fresh could hold the bytes: never claim they are at `candidate`.
-        failedCandidates.add(candidate);
-        verificationUnpreserved = true;
-        candidateBytes.delete(candidate);
-        continue;
-      }
-      // Rewritten at the exact same name (`wx` succeeded because the file was missing or
-      // removed): the candidate is intact on disk with its expected bytes again, so it stays
-      // in the conflict exactly as reported — no displacement and no failure (v0.6.5 Piece 6
-      // review).
-      if (replacement === candidate) continue;
-      displacedCandidates.set(candidate, replacement);
-      // The displaced name no longer holds this candidate: the map handed to the single
-      // workspace's apply names only candidates that are expected on disk (v0.6.4 H13).
-      candidateBytes.delete(candidate);
-      // The replacement preserves the same content, so it keeps the candidate's owner.
-      addModified(replacement, modifiedOwners.get(candidate));
-    }
-  }
-  if (displacedCandidates.size > 0 || failedCandidates.size > 0) {
-    for (const from of [...displacedCandidates.keys(), ...failedCandidates]) {
-      // A name a sibling itself proposed is reported as that sibling's change, whatever
-      // became of this merge's candidate there.
-      if (!proposedEntries.has(from)) {
-        modifiedPaths.delete(from);
-        modifiedOwners.delete(from);
-      }
-    }
-    for (const conflict of conflicts) {
-      if (!Array.isArray(conflict.candidates)) continue;
-      conflict.candidates = conflict.candidates
-        .filter(candidate => !failedCandidates.has(candidate))
-        .map(candidate => displacedCandidates.get(candidate) ?? candidate);
-      if (typeof conflict.reason !== 'string') continue;
-      for (const [from, to] of displacedCandidates) {
-        const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        conflict.reason = conflict.reason.replace(new RegExp(`${escaped}(?![A-Za-z0-9._-])`, 'g'), to);
-      }
-      for (const failed of failedCandidates) {
-        const escaped = failed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        conflict.reason = conflict.reason.replace(
-          new RegExp(`${escaped}(?![A-Za-z0-9._-])`, 'g'),
-          `${failed} (missing or altered after apply)`,
-        );
-      }
-    }
-  }
   const landedPaths = [...modifiedPaths].sort();
   // Per-path owner attribution (Round-3 R16): a batch copies this into its `landed` record so
   // a late sibling's structural conflict names the sibling that really owns the landed file.
@@ -2490,19 +1875,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // A conflict that could not preserve its content at all leaves the workspace's overlay
   // upper layer as the only copy of it: the settlement is flagged so the batch keeps that
   // workspace alive for recovery instead of disposing it (Round-4 T16/T20).
-  const unpreserved = verificationUnpreserved || conflicts.some(conflict =>
+  const unpreserved = conflicts.some(conflict =>
     Array.isArray(conflict.candidates) && conflict.candidates.length === 0
     && typeof conflict.reason === 'string' && conflict.reason.includes('could not preserve'));
-  // The single workspace's apply keeps walking its raw upper layer after this merge returns
-  // and verifies every candidate it wrote still holds the expected bytes (v0.6.4 H13). The
-  // map is handed out through an opt-in observer so the public return shape is unchanged.
-  if (typeof options?.onCandidateBytes === 'function') {
-    try {
-      options.onCandidateBytes(candidateBytes);
-    } catch {
-      /* an observer never breaks the merge */
-    }
-  }
   return {
     modified_paths: landedPaths,
     conflicts,
