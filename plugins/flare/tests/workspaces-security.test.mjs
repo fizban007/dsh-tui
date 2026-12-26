@@ -441,6 +441,10 @@ test('a file replaced by a directory applies and merges without EEXIST', async (
     await fs.writeFile(path.join(repo, 'd2', 'old.txt'), 'old\n');
     const replacing = makeWorkspace(repo);
     await fs.writeFile(path.join(replacing.upper, 'd2'), 'now a file\n');
+    // A real overlay records the directory's base and the tree it replaced when the upper
+    // layer holds a leaf there (`recordUpperAncestors`); the hand-built upper records the
+    // same base so the engine can verify the live subtree before replacing it (v0.6.4 H09).
+    await replacing.recordBaseSnapshot('d2');
     const replaced = await replacing.applyToRepo();
     assert.deepEqual(replaced.conflicts, []);
     assert.equal((await fs.stat(path.join(repo, 'd2'))).isFile(), true);
@@ -529,6 +533,7 @@ test('a file replacing a repository directory is a change and merges into a file
 
     const workspace = makeWorkspace(repo);
     await fs.writeFile(path.join(workspace.upper, 'zdir'), 'z\n');
+    await workspace.recordBaseSnapshot('zdir');
 
     // Previously neither changedFiles branch matched (a file over a directory is not a
     // file-over-file edit), so the replacement was invisible to diff() and to the merge.
@@ -554,6 +559,7 @@ test('a file replacing a repository directory is a change and merges into a file
     await fs.writeFile(path.join(repo, 'zdir', 'old.txt'), 'old\n');
     const applying = makeWorkspace(repo);
     await fs.writeFile(path.join(applying.upper, 'zdir'), 'applied\n');
+    await applying.recordBaseSnapshot('zdir');
     const applied = await applying.applyToRepo();
     assert.deepEqual(applied.conflicts, []);
     assert.deepEqual(applied.modified_paths, ['zdir']);

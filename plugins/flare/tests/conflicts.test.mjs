@@ -167,6 +167,10 @@ test('an opaque directory deletion reaches the parallel merge the way the single
     // A lower name the worker re-created with identical bytes is not a deletion.
     await fs.writeFile(path.join(workspace.upper, 'd', 'keep.txt'), 'kept byte for byte\n');
     await fs.writeFile(path.join(workspace.upper, 'd', 'sub', 'new.txt'), 'new under a re-created subdirectory\n');
+    // A real overlay captures the tree it dropped when it re-creates the directory
+    // (`recordUpperAncestors`); the hand-built upper records the same scope, so the engine
+    // can verify the live subtree before removing it (v0.6.4 H09).
+    await workspace.captureDeletionScope('d');
     return workspace;
   };
   const expectApplied = async (repo, label) => {
@@ -2003,6 +2007,259 @@ test('a file replaced by an empty directory is a structural change in both apply
         assert.deepEqual(merged.modified_paths, ['f', 'g.txt'], label);
       }
     } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a directory recorded earlier still captures its scope when a later command replaces it with a leaf (v0.6.4 H09)', async (t) => {
+  // The Codex H09 repro, on both apply paths: seed `f/old`; the worker writes `f/tmp` (which
+  // records `f` as a directory base with no scope), then separately replaces the tree with a
+  // leaf (`rm -rf f && echo A > f`); the editor adds `f/new` before the apply. The missing
+  // scope used to let the recursive removal delete the editor's file with no conflict.
+  await onBothApplyPaths(
+    'flare-h09-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const wrote = await workspace.shell('echo x > f/tmp');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.deletionScopes.has('f'), false, 'no scope while f is still a directory');
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, shelled.content);
+      assert.equal(workspace.deletionScopes.has('f'), true, 'the replaced subtree was captured');
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'editor new\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository directory f gained entries after this worker replaced it with a file/, mode);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', mode);
+      const survivor = applied.conflicts.find(entry => entry.rel === 'f/new');
+      assert.ok(survivor !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.match(survivor.reason, /the repository entry f\/new was added after this worker replaced f; kept it/, mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+    },
+    t,
+  );
+});
+
+test('a leaf replacing a live directory fails closed when no deletion scope was captured (v0.6.4 H09)', async (t) => {
+  // No scope means nothing proves the live subtree is the one the worker removed: the engine
+  // must keep the directory and report a structural conflict instead of `rm -rf`-ing it.
+  await onBothApplyPaths(
+    'flare-h09-noscope-leaf-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, shelled.content);
+      assert.equal(workspace.deletionScopes.has('f'), true, 'the scope was captured at mutation time');
+      workspace.deletionScopes.delete('f');
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'editor new\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository directory f gained entries after this worker replaced it with a file/, mode);
+      assert.deepEqual(conflict.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+    },
+    t,
+  );
+});
+
+test('deleting a live directory fails closed when no deletion scope was captured (v0.6.4 H09)', async (t) => {
+  // A directory deletion without a scope used to `rm -rf` whatever the live directory held.
+  await onBothApplyPaths(
+    'flare-h09-noscope-delete-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf f');
+      assert.equal(shelled.isError, false, shelled.content);
+      assert.equal(workspace.baseSnapshots.get('f')?.kind, 'dir', 'f was recorded as a directory');
+      workspace.deletionScopes.delete('f');
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'editor new\n', mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'text', mode);
+      assert.match(conflict.reason, /the repository directory f cannot be verified against the tree this worker removed; kept the directory/, mode);
+      assert.deepEqual(conflict.candidates, [], mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+    },
+    t,
+  );
+});
+
+test('a write beneath a removed tree diffs against the removal base on both apply paths (v0.6.4 H10)', async (t) => {
+  // The Codex H10 repro #1: `rm -rf f` captures the removal scope; the editor then saves an
+  // edit to `f/old` before the worker writes `f/old` itself. Sampling the live repository as
+  // the write's base used to call the editor's bytes the base, silently replacing them.
+  await onBothApplyPaths(
+    'flare-h10-removed-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const removed = await workspace.shell('rm -rf f');
+      assert.equal(removed.isError, false, removed.content);
+      assert.equal(workspace.deletionScopes.has('f'), true, 'the removal captured f');
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'user\n');
+      const wrote = await workspace.write('f/old', 'A\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.baseSnapshots.get('f/old')?.bytes?.toString('utf8'), 'old\n',
+        'the base is the removed file, never the editor save');
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/old');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'text', mode);
+      const merged = await fs.readFile(path.join(repo, 'f', 'old'), 'utf8');
+      assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/,
+        `${mode}: the editor bytes are never silently replaced`);
+      assert.ok(applied.modified_paths.includes('f/old'), `${mode}: ${JSON.stringify(applied.modified_paths)}`);
+    },
+    t,
+  );
+});
+
+test('a write of a path absent at the removal records an absent base on both apply paths (v0.6.4 H10)', async (t) => {
+  // The Codex H10 repro #2: `rm -rf f && mkdir f` leaves a scope that does not name `f/new`
+  // (it was absent at the removal). The editor adds `f/new` before the worker writes it: the
+  // base is absent, so the editor's file is a conflict and is never silently replaced.
+  await onBothApplyPaths(
+    'flare-h10-absent-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf f && mkdir f');
+      assert.equal(shelled.isError, false, shelled.content);
+      assert.equal(workspace.deletionScopes.has('f'), true, 'the re-created tree captured f');
+      await fs.writeFile(path.join(repo, 'f', 'new'), 'user\n');
+      const wrote = await workspace.write('f/new', 'A\n');
+      assert.equal(wrote.isError, false, wrote.content);
+      assert.equal(workspace.baseSnapshots.get('f/new')?.kind, 'absent', 'f/new was absent at the removal');
+    },
+    async (repo, applied, mode) => {
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/new');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      const merged = await fs.readFile(path.join(repo, 'f', 'new'), 'utf8');
+      assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/,
+        `${mode}: the editor bytes are never silently replaced`);
+      assert.ok(applied.modified_paths.includes('f/new'), `${mode}: ${JSON.stringify(applied.modified_paths)}`);
+    },
+    t,
+  );
+});
+
+test('a re-created directory keeps entries inside an always-ignored subdirectory (v0.6.4 H11)', async (t) => {
+  // The Codex H11 repro #1: seed `f/old` and an empty `f/target/` (an always-ignored directory
+  // name). The worker runs `rm -rf f && echo A > f`; the editor adds `f/target/new`. Marking
+  // `f/target` coarse (`ignoredTree: true`) used to classify the whole directory as removable,
+  // silently deleting the editor's file with no conflict.
+  await onBothApplyPaths(
+    'flare-h11-ignored-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.writeFile(path.join(repo, 'f', 'target', 'new'), 'user\n');
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new'), 'utf8'), 'user\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/target');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository entry f\/target was changed after this worker replaced f; kept it/, mode);
+      const leaf = applied.conflicts.find(entry => entry.rel === 'f');
+      assert.ok(leaf !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(leaf.kind, 'structural', mode);
+      assert.deepEqual(leaf.candidates, ['f.conflict'], mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', mode);
+      assert.equal(applied.modified_paths.includes('f'), false, mode);
+    },
+    t,
+  );
+});
+
+test('a permission-only change under a replaced directory keeps the entry (v0.6.4 H11)', async (t) => {
+  // The Codex H11 repro #2: seed `f/old` at 0644; the worker runs `rm -rf f && echo A > f`;
+  // the editor only changes its mode to 0600. The digest is unchanged, so hashing bytes alone
+  // used to delete the editor's entry with no conflict.
+  await onBothApplyPaths(
+    'flare-h11-mode-',
+    async (repo, workspace) => {
+      await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+      await fs.chmod(path.join(repo, 'f', 'old'), 0o644);
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, shelled.content);
+      await fs.chmod(path.join(repo, 'f', 'old'), 0o600);
+    },
+    async (repo, applied, mode) => {
+      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, mode);
+      const stat = await fs.lstat(path.join(repo, 'f', 'old'));
+      assert.equal(stat.mode & 0o777, 0o600, mode);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n', mode);
+      const conflict = applied.conflicts.find(entry => entry.rel === 'f/old');
+      assert.ok(conflict !== undefined, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural', mode);
+      assert.match(conflict.reason, /the repository entry f\/old was changed after this worker replaced f; kept it/, mode);
+      await fs.chmod(path.join(repo, 'f', 'old'), 0o644);
+    },
+    t,
+  );
+});
+
+test('an unreadable live subdirectory under a replaced tree is preserved, not deleted (v0.6.4 H11)', async (t) => {
+  // The Codex H11 repro #3: the live `f/sub` cannot be listed during the apply. Swallowing
+  // the `readdir` error as an empty directory let the removal delete its children silently.
+  const probeRepo = await makeRepo('flare-h11-unreadable-probe-');
+  let available = true;
+  try {
+    const probe = makeWorkspace(probeRepo);
+    available = await requireOverlayShell(t, probe);
+    if (available) await probe.dispose().catch(() => {});
+  } finally {
+    await fs.rm(probeRepo, { recursive: true, force: true });
+  }
+  if (!available) return;
+  for (const mode of ['single', 'parallel']) {
+    const repo = await makeRepo(`flare-h11-unreadable-${mode}-`);
+    const locked = path.join(repo, 'f', 'sub');
+    try {
+      await fs.mkdir(locked, { recursive: true });
+      await fs.writeFile(path.join(repo, 'f', 'sub', 'keep'), 'keep\n');
+      const workspace = makeWorkspace(repo);
+      const shelled = await workspace.shell('rm -rf f && echo A > f');
+      assert.equal(shelled.isError, false, `${mode}: ${shelled.content}`);
+      await fs.chmod(locked, 0o000);
+      const applied = mode === 'single'
+        ? await workspace.applyToRepo()
+        : await mergeModifyWorkspaces(repo, [workspace]);
+      await fs.chmod(locked, 0o755);
+      assert.equal(applied.conflicts.some(entry => entry.rel === 'f/sub'), true, `${mode}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(await fs.readFile(path.join(repo, 'f', 'sub', 'keep'), 'utf8'), 'keep\n', mode);
+      assert.equal(applied.modified_paths.includes('f/sub'), false, mode);
+    } finally {
+      await fs.chmod(locked, 0o755).catch(() => {});
       await fs.rm(repo, { recursive: true, force: true });
     }
   }

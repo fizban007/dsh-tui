@@ -629,6 +629,9 @@ test('a failed nested recreation removes the parents it created and puts the whi
     // `rm -rf f` leaves a whiteout for the whole directory; the worker then tries to write
     // beneath it with a name no filesystem accepts.
     await fs.writeFile(path.join(workspace.upper, '.wh.f'), '');
+    // A real overlay records the dropped tree with the whiteout; the hand-built marker
+    // records the same scope so the apply can verify the live directory (v0.6.4 H09).
+    await workspace.captureDeletionScope('f');
 
     const failed = await workspace.write(`f/sub/${'x'.repeat(300)}`, 'too long\n');
     assert.equal(failed.isError, true);
@@ -1097,6 +1100,219 @@ test('single apply still lands a worker staged index when the repository index d
     assert.equal(applied.conflicts.some(conflict => conflict.rel === '.git/index'), false);
     assert.equal(await exists(path.join(repo, '.git', 'index.conflict')), false);
   } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a directory base recorded by an earlier command still captures its scope when a later command replaces it with a leaf (v0.6.4 H09)', async (t) => {
+  // `echo x > f/tmp` records `f` as a directory base with no deletion scope (f is still a
+  // directory in the upper layer). `rm -rf f && echo A > f` then replaces that subtree with
+  // a leaf: the has-check in `recordBaseSnapshot` used to return before capturing the scope,
+  // so a live `f/new` the editor saved afterwards was `rm -rf`'d with no conflict.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const first = await workspace.shell('echo x > f/tmp');
+    assert.equal(first.isError, false, first.content);
+    assert.equal(workspace.baseSnapshots.get('f')?.kind, 'dir', 'the first command recorded f as a directory');
+    assert.equal(workspace.deletionScopes.has('f'), false, 'the directory stayed a directory, so no scope was owed');
+
+    const second = await workspace.shell('rm -rf f && echo A > f');
+    assert.equal(second.isError, false, second.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the directory -> leaf transition captured the deletion scope');
+
+    // The editor adds a file under the replaced directory after the overlay replaced it.
+    await fs.writeFile(path.join(repo, 'f', 'new'), 'editor new\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'editor new\n', 'the editor file survives');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', 'the worker leaf is preserved');
+    const survivor = applied.conflicts.find(entry => entry.rel === 'f/new');
+    assert.ok(survivor !== undefined, JSON.stringify(applied.conflicts));
+    assert.match(survivor.reason, /the repository entry f\/new was added after this worker replaced f; kept it/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a write beneath a removed tree starts from the removal base, not the live editor save (v0.6.4 H10)', async (t) => {
+  // `rm -rf f` captures f's tree as the deletion scope. The editor then saves an edit to
+  // `f/old` (recreating the directory in the live repository) before the worker writes
+  // `f/old` itself: sampling the live repository as that write's base would call the
+  // editor's bytes the base and silently replace them at apply time.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const removed = await workspace.shell('rm -rf f');
+    assert.equal(removed.isError, false, removed.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the removal captured f');
+
+    // The editor edits the very file the worker removed, before the worker rewrites it.
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'user\n');
+
+    const wrote = await workspace.write('f/old', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f/old')?.kind, 'file', 'the base came from the removal scope');
+    assert.equal(workspace.baseSnapshots.get('f/old')?.bytes?.toString('utf8'), 'old\n', 'the base is the removed file, never the editor save');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/old');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'text');
+    const merged = await fs.readFile(path.join(repo, 'f', 'old'), 'utf8');
+    assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/, 'the editor bytes are never silently replaced');
+    assert.ok(applied.modified_paths.includes('f/old'), JSON.stringify(applied.modified_paths));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a write of a path absent at the removal records an absent base, not the live editor file (v0.6.4 H10)', async (t) => {
+  // `rm -rf f && mkdir f` leaves the scope naming `f` and `f/old` — `f/new` was absent when
+  // the tree was removed. The editor then adds `f/new` before the worker writes it: its base
+  // is absent (an add/add conflict), and the editor's file is never silently replaced.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('rm -rf f && mkdir f');
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the re-created tree captured f');
+
+    await fs.writeFile(path.join(repo, 'f', 'new'), 'user\n');
+
+    const wrote = await workspace.write('f/new', 'A\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    assert.equal(workspace.baseSnapshots.get('f/new')?.kind, 'absent', 'f/new was absent at the removal');
+    assert.equal(workspace.baseSnapshots.get('f/new')?.bytes, undefined);
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/new');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    const merged = await fs.readFile(path.join(repo, 'f', 'new'), 'utf8');
+    assert.match(merged, /<<<<<<< ours\nuser\n=======\nA\n>>>>>>> theirs/, 'the editor bytes are never silently replaced');
+    assert.ok(applied.modified_paths.includes('f/new'), JSON.stringify(applied.modified_paths));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a re-created directory keeps entries inside an always-ignored subdirectory (v0.6.4 H11)', async (t) => {
+  // Seed `f/old` and an empty `f/target/` (an always-ignored directory name). The worker runs
+  // `rm -rf f && echo A > f`; the editor adds `f/target/new` before the apply. The coarse
+  // `ignoredTree: true` entry used to be removed whole, silently deleting the editor's file.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f', 'target'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('rm -rf f && echo A > f');
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.deletionScopes.get('f')?.get('f/target')?.ignoredTree, true,
+      'the always-ignored directory is recorded coarse');
+
+    await fs.writeFile(path.join(repo, 'f', 'target', 'new'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'target', 'new'), 'utf8'), 'user\n', 'the editor file survives');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/target');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry f\/target was changed after this worker replaced f; kept it/);
+    const leaf = applied.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(leaf !== undefined, JSON.stringify(applied.conflicts));
+    assert.deepEqual(leaf.candidates, ['f.conflict']);
+    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'A\n', 'the worker leaf is preserved');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a permission-only change under a replaced directory keeps the entry (v0.6.4 H11)', async (t) => {
+  // The editor changes only `f/old`'s mode (0644 -> 0600). The content digest still matches,
+  // so hashing bytes alone removed the entry with no conflict.
+  const repo = await makeRepo();
+  try {
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'old'), 'old\n');
+    await fs.chmod(path.join(repo, 'f', 'old'), 0o644);
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('rm -rf f && echo A > f');
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.deletionScopes.get('f')?.get('f/old')?.mode, 0o644,
+      'the removal scope recorded the file mode');
+
+    await fs.chmod(path.join(repo, 'f', 'old'), 0o600);
+
+    const applied = await workspace.applyToRepo();
+    const stat = await fs.lstat(path.join(repo, 'f', 'old'));
+    assert.equal(stat.mode & 0o777, 0o600, 'the editor mode survives');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'old'), 'utf8'), 'old\n');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/old');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry f\/old was changed after this worker replaced f; kept it/);
+    assert.equal(applied.modified_paths.includes('f/old'), false, JSON.stringify(applied.modified_paths));
+    await fs.chmod(path.join(repo, 'f', 'old'), 0o644);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a live subdirectory that cannot be listed is preserved instead of treated as empty (v0.6.4 H11)', async (t) => {
+  // Force the `readdir` failure deterministically (independent of the test's uid): the live
+  // `f/sub` throws EACCES during the apply. Swallowing it as `[]` used to remove the
+  // directory and its children with no conflict.
+  const repo = await makeRepo();
+  const locked = path.join(repo, 'f', 'sub');
+  const originalReaddir = fs.readdir;
+  try {
+    await fs.mkdir(locked, { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'sub', 'keep'), 'keep\n');
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const shelled = await workspace.shell('rm -rf f && echo A > f');
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.deletionScopes.has('f'), true, 'the replaced tree was captured');
+
+    fs.readdir = async (target, ...rest) => {
+      if (target === locked) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return await originalReaddir(target, ...rest);
+    };
+    const applied = await workspace.applyToRepo();
+    fs.readdir = originalReaddir;
+
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'sub', 'keep'), 'utf8'), 'keep\n', 'the children survive');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/sub');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry f\/sub was changed after this worker replaced f; kept it/);
+  } finally {
+    fs.readdir = originalReaddir;
     await fs.rm(repo, { recursive: true, force: true });
   }
 });

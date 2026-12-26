@@ -1688,7 +1688,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
        */
       const mayReplaceLiveDirectory = (state) => {
         if (recordedKind !== 'dir') return false;
-        if (state === undefined) return true;
+        // No deletion scope means the repository tree the worker replaced was never
+        // captured: nothing proves the live entries are the ones it removed, so replacing
+        // the directory fails closed and keeps it (v0.6.4 H09).
+        if (state === undefined) return false;
         return (state.preserved ?? []).length === 0;
       };
 
@@ -1797,9 +1800,15 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           }
           // The directory the worker removed: remove it only when its live subtree is what
           // the captured deletion scope holds — an entry the editor added or changed since
-          // keeps the directory and is reported (Round-4 T12).
+          // keeps the directory and is reported (Round-4 T12). With no captured scope at
+          // all nothing proves the live subtree is the one the worker removed, so the
+          // directory is kept and reported instead of `rm -rf`'d (v0.6.4 H09).
           const state = await liveDirectoryScope();
-          if ((state?.preserved ?? []).length > 0) {
+          if (state === undefined) {
+            await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} cannot be verified against the tree this worker removed; kept the directory and ${preservedLabel(candidates, 'this deletion')}`, 'text');
+            continue;
+          }
+          if ((state.preserved ?? []).length > 0) {
             await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker removed it; kept the directory`, 'text');
             continue;
           }

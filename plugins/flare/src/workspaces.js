@@ -1326,9 +1326,14 @@ async function deletionEntryDigest(absPath, stat) {
  * and hashing a dependency tree on every `rm -rf` would cost more than the removal it
  * guards.
  *
+ * Every entry also carries the content a later edit is diffed against (v0.6.4 H10): a
+ * regular file's bytes and permission bits, a symlink's target text and a directory's mode.
+ * A base sampled from a covering scope then never comes from a live repository an editor
+ * has since changed.
+ *
  * @param {string} repoRoot
  * @param {string} rel repository-relative path the overlay removed or re-created
- * @returns {Promise<Map<string, { kind: string, digest: string | undefined, ignoredTree?: boolean }>>}
+ * @returns {Promise<Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>>}
  */
 async function collectDeletionScope(repoRoot, rel) {
   const scope = new Map();
@@ -1336,17 +1341,32 @@ async function collectDeletionScope(repoRoot, rel) {
     const stat = await lstatOrUndefined(absPath);
     if (stat === undefined) return;
     const kind = entryKindOf(stat);
+    const mode = stat.mode & 0o777;
     if (kind !== 'dir') {
-      scope.set(relPath, { kind, digest: await deletionEntryDigest(absPath, stat) });
+      const bytes = kind === 'file' ? await fsp.readFile(absPath).catch(() => undefined) : undefined;
+      const linkTarget = kind === 'symlink' ? await fsp.readlink(absPath).catch(() => undefined) : undefined;
+      const digest = bytes !== undefined
+        ? createHash('sha256').update(bytes).digest('hex')
+        : await deletionEntryDigest(absPath, stat);
+      scope.set(relPath, { kind, digest, mode, ...(bytes === undefined ? {} : { bytes }), ...(linkTarget === undefined ? {} : { linkTarget }) });
       return;
     }
     const name = relPath.split('/').pop() ?? '';
     if (ALWAYS_IGNORED_DIRS.has(name)) {
-      scope.set(relPath, { kind: 'dir', digest: '', ignoredTree: true });
+      scope.set(relPath, { kind: 'dir', digest: '', mode, ignoredTree: true });
       return;
     }
-    scope.set(relPath, { kind: 'dir', digest: '' });
-    for (const child of await fsp.readdir(absPath).catch(() => [])) {
+    scope.set(relPath, { kind: 'dir', digest: '', mode });
+    let children;
+    try {
+      children = await fsp.readdir(absPath);
+    } catch {
+      // An unreadable directory has no verified descendant list (v0.6.4 H11): mark it
+      // rather than treating it as empty.
+      scope.set(relPath, { kind: 'dir', digest: '', mode, unreadable: true });
+      return;
+    }
+    for (const child of children) {
       await walk(`${relPath}/${child}`, path.join(absPath, child));
     }
   };
@@ -1369,7 +1389,7 @@ async function collectDeletionScope(repoRoot, rel) {
  *   pruned only once it is empty (`dirs`, deepest last);
  * - a coarse always-ignored tree is removed whole, as its content was never hashed.
  *
- * @param {Map<string, { kind: string, digest: string | undefined, ignoredTree?: boolean }>} scope
+ * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, ignoredTree?: boolean, unreadable?: boolean }>} scope
  * @param {string} rel repository-relative path to classify
  * @param {string} absPath its absolute path in the repository
  * @returns {Promise<{
@@ -1395,18 +1415,34 @@ async function classifyScopedDeletion(scope, rel, absPath) {
         preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
         return;
       }
-      if (recorded.ignoredTree === true) {
-        removals.push({ rel: relPath, lowerPath: path_, lowerStat: stat });
+      // A coarse entry (an always-ignored tree or an unreadable directory) has no verified
+      // descendant list: nothing proves the live subtree is the one the worker removed, so it
+      // is preserved and reported instead of being `rm -rf`'d (v0.6.4 H11).
+      if (recorded.ignoredTree === true || recorded.unreadable === true) {
+        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
+        return;
+      }
+      if (recorded.mode !== undefined && (stat.mode & 0o777) !== recorded.mode) {
+        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
+        return;
+      }
+      let children;
+      try {
+        children = await fsp.readdir(path_);
+      } catch {
+        // An unreadable live directory cannot be proven unchanged: keep it whole.
+        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
         return;
       }
       dirs.push({ rel: relPath, lowerPath: path_, lowerStat: stat });
-      for (const child of await fsp.readdir(path_).catch(() => [])) {
+      for (const child of children) {
         await walk(`${relPath}/${child}`, path.join(path_, child));
       }
       return;
     }
     if (recorded.kind !== entryKindOf(stat) || recorded.digest === undefined
-      || recorded.digest !== await deletionEntryDigest(path_, stat)) {
+      || recorded.digest !== await deletionEntryDigest(path_, stat)
+      || (recorded.mode !== undefined && (stat.mode & 0o777) !== recorded.mode)) {
       preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
       return;
     }
@@ -1497,7 +1533,7 @@ async function readFileForSnapshot(absPath, size, stopped, keepBytes) {
  * @param {string} repoRoot canonical repository root
  * @param {string} root repository-relative path to snapshot (`''` for the whole repository)
  * @param {{ signal?: AbortSignal, deadlineAt?: number }} [options] cancellation for the walk
- * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, ignoredTree?: boolean }> | undefined>}
+ * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, ignoredTree?: boolean, unreadable?: boolean }> | undefined>}
  *   `undefined` when the snapshot was cancelled before it finished
  */
 async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
@@ -1519,7 +1555,16 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
         return;
       }
       snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
-      for (const child of await fsp.readdir(absPath).catch(() => [])) {
+      let children;
+      try {
+        children = await fsp.readdir(absPath);
+      } catch {
+        // An unreadable directory has no verified descendant list: mark it so a later
+        // scoped deletion preserves it instead of treating it as empty (v0.6.4 H11).
+        snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '', unreadable: true });
+        return;
+      }
+      for (const child of children) {
         if (stopped()) return;
         await walk(relPath.length > 0 ? `${relPath}/${child}` : child, path.join(absPath, child));
       }
@@ -1566,9 +1611,9 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
  * happened while an editor was saving still records what the repository held before the
  * command ran (Round-4 T09).
  *
- * @param {Map<string, { kind: string, digest: string | undefined, ignoredTree?: boolean }>} snapshot
+ * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>} snapshot
  * @param {string} rel repository-relative path the overlay removed or re-created
- * @returns {Map<string, { kind: string, digest: string | undefined, ignoredTree?: boolean }>}
+ * @returns {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>}
  */
 function deletionScopeFromSnapshot(snapshot, rel) {
   const scope = new Map();
@@ -1578,7 +1623,11 @@ function deletionScopeFromSnapshot(snapshot, rel) {
     scope.set(relPath, {
       kind: entry.kind,
       digest: entry.kind === 'dir' ? '' : entry.digest,
+      ...(entry.mode === undefined ? {} : { mode: entry.mode }),
+      ...(entry.bytes === undefined ? {} : { bytes: entry.bytes }),
+      ...(entry.linkTarget === undefined ? {} : { linkTarget: entry.linkTarget }),
       ...(entry.ignoredTree === true ? { ignoredTree: true } : {}),
+      ...(entry.unreadable === true ? { unreadable: true } : {}),
     });
   }
   return scope;
@@ -2191,7 +2240,10 @@ export class OverlayWorkspace {
      * editor saved under `d` after the removal is not one of them, so the deletion is
      * bounded by this scope: what was there then and is unchanged since is removed, what
      * appeared or changed afterwards is kept and reported as a structural conflict.
-     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, ignoredTree?: boolean }>>}
+     * Every entry also carries the bytes, permission bits and symlink target the repository
+     * held then (v0.6.4 H10), so a base sampled for a path beneath a removed tree comes from
+     * that first removal rather than a live repository an editor may have since changed.
+     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredTree?: boolean, unreadable?: boolean }>>}
      */
     this.deletionScopes = new Map();
     /**
@@ -2216,12 +2268,69 @@ export class OverlayWorkspace {
    * @param {string} relative repository-relative path (must be inside the repository)
    * @returns {Promise<void>}
    */
+  /**
+   * The pre-mutation base of `relative` derived from the first covering deletion scope
+   * (v0.6.4 H10).
+   *
+   * A removal (`rm -rf f`) captures `f`'s tree once; a write beneath it afterwards
+   * (`f/old`, `f/new`) has no base of its own, and sampling the live repository would read
+   * an editor save made in the meantime as "what the worker started from". The covering
+   * scope is the tree as it stood at the first removal: a path it names keeps that entry's
+   * bytes, mode, kind and link target; a path it does not name under a fully enumerated
+   * scope was absent then. Returns `undefined` when no scope covers the path, or when an
+   * ancestor inside the scope was recorded coarse (an always-ignored tree or an unreadable
+   * directory), so its descendants were never read.
+   *
+   * @param {string} relative repository-relative path
+   * @returns {{ bytes: Buffer | undefined, mode: number | undefined, kind: string, linkTarget: string | undefined } | undefined}
+   */
+  baseFromCoveringDeletionScope(relative) {
+    const trimmed = String(relative ?? '').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (trimmed.length === 0) return undefined;
+    /** The outermost (shortest root) scope covering the path; ties keep the earliest captured. */
+    let covering;
+    for (const [root, scope] of this.deletionScopes) {
+      if (root !== trimmed && !trimmed.startsWith(`${root}/`)) continue;
+      if (covering === undefined || root.length < covering.root.length) covering = { root, scope };
+    }
+    if (covering === undefined) return undefined;
+    const entry = covering.scope.get(trimmed);
+    if (entry !== undefined) {
+      return {
+        bytes: entry.kind === 'file' ? entry.bytes : undefined,
+        mode: entry.kind === 'file' ? entry.mode : undefined,
+        kind: entry.kind,
+        linkTarget: entry.linkTarget,
+      };
+    }
+    // Not in the scope's listing: absent at the removal, unless an ancestor inside the scope
+    // was recorded coarse (always-ignored tree or unreadable directory).
+    const parts = trimmed.split('/');
+    for (let length = 1; length < parts.length; length += 1) {
+      const ancestor = parts.slice(0, length).join('/');
+      if (ancestor.length < covering.root.length) continue;
+      const recorded = covering.scope.get(ancestor);
+      if (recorded !== undefined && (recorded.ignoredTree === true || recorded.unreadable === true)) {
+        return undefined;
+      }
+    }
+    return { bytes: undefined, mode: undefined, kind: 'absent', linkTarget: undefined };
+  }
+
   async recordAncestorKinds(relative, preCommand = undefined) {
     if (path.isAbsolute(relative)) return;
     const parts = String(relative ?? '').split('/').filter(part => part.length > 0);
     for (let length = 1; length < parts.length; length += 1) {
       const prefix = parts.slice(0, length).join('/');
       if (this.ancestorSnapshots.has(prefix)) continue;
+      // A covering deletion scope is the repository as it stood when this overlay first
+      // removed the path: a later editor save is not the ancestor the worker wrote beneath
+      // (v0.6.4 H10).
+      const fromScope = this.baseFromCoveringDeletionScope(prefix);
+      if (fromScope !== undefined) {
+        this.ancestorSnapshots.set(prefix, fromScope.kind);
+        continue;
+      }
       // A pre-command snapshot is the repository as it stood when the command started: a save
       // an editor made while the command ran is not the ancestor this worker wrote beneath
       // (Round-4 T09).
@@ -2342,7 +2451,27 @@ export class OverlayWorkspace {
   async recordBaseSnapshot(relative, preCommand = undefined) {
     await this.recordAncestorKinds(relative, preCommand);
     if (path.isAbsolute(relative)) return;
-    if (this.baseSnapshots.has(relative)) return;
+    if (this.baseSnapshots.has(relative)) {
+      // A directory base recorded by an earlier write (`echo x > f/tmp` records `f` as a
+      // directory) that this command has since replaced with a leaf or deleted
+      // (`rm -rf f && echo A > f`) still owes the apply its deletion scope: the has-check
+      // below returned before capturing one, so a live `f/new` the editor added afterwards
+      // would be removed with no conflict (v0.6.4 H09). Capture it here, first record wins.
+      if (this.baseSnapshots.get(relative)?.kind === 'dir' && !this.deletionScopes.has(relative)) {
+        const upperStat = await lstatOrUndefined(path.join(this.upper, relative));
+        if (upperStat?.isDirectory() !== true) await this.captureDeletionScope(relative, preCommand);
+      }
+      return;
+    }
+    // A path beneath a tree this overlay already removed (`rm -rf f` then `write('f/old')` or
+    // `write('f/new')`) takes its base from that removal's scope: the live repository may
+    // already hold an editor's save, and sampling it would call the editor's bytes the base
+    // the worker edited from (v0.6.4 H10).
+    const fromScope = this.baseFromCoveringDeletionScope(relative);
+    if (fromScope !== undefined) {
+      this.baseSnapshots.set(relative, fromScope);
+      return;
+    }
     // A path whose repository entry was a directory and which this overlay now holds as a
     // leaf (`rm -rf f && echo A > f`, `ln -s target f`, Round-4 T12) replaced that whole
     // subtree: capture it at mutation time, so the apply can tell the worker's own removal
@@ -3676,7 +3805,24 @@ export class OverlayWorkspace {
   async replacedDirectoryState(rel) {
     const trimmed = String(rel ?? '').replace(/^\/+/, '').replace(/\/+$/, '');
     if (trimmed.length === 0) return undefined;
-    const scope = this.deletionScopes.get(trimmed);
+    // A subdirectory the engine removes with its own deletion change borrows the nearest
+    // enclosing scope the overlay captured (v0.6.4 H09): the scope names every entry by its
+    // full repository path, so classifying the subtree against it answers the same question
+    // without demanding a second, descendant-keyed scope that was never captured.
+    let scope = this.deletionScopes.get(trimmed);
+    if (scope === undefined) {
+      let ancestor = trimmed;
+      for (;;) {
+        const cut = ancestor.lastIndexOf('/');
+        if (cut <= 0) break;
+        ancestor = ancestor.slice(0, cut);
+        const enclosing = this.deletionScopes.get(ancestor);
+        if (enclosing !== undefined) {
+          scope = enclosing;
+          break;
+        }
+      }
+    }
     if (scope === undefined) return undefined;
     const absPath = path.join(this.repoRoot, trimmed);
     const stat = await lstatOrUndefined(absPath);
