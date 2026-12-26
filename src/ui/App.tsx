@@ -611,7 +611,23 @@ export function App({
    */
   const popupChoice = useRef<{ menu: number; mention: number }>({ menu: 0, mention: 0 })
   const [, setPopupTick] = useState(0)
-  const [historyIndex, setHistoryIndex] = useState<number | null>(null)
+  /** Repaint trigger for the history cursor; the authoritative cursor is {@link liveHistoryIndex}. */
+  const [, setHistoryIndex] = useState<number | null>(null)
+  /**
+   * The prompt-history cursor, readable synchronously.
+   *
+   * The history cursor lived only in React state while {@link setDraft} writes the draft
+   * synchronously: on a coalesced stdin chunk (`↑`, `↓`, Enter in one write) `↑` set the live
+   * draft and queued the cursor update, but the following `↓` still read the previous
+   * render's `null` and did nothing, so Enter submitted `!pwd > recalled` instead of the
+   * restored draft (v0.6.5 N02). Every cursor write goes through {@link updateHistoryIndex}
+   * and the arrow handler reads this ref, never the painted value.
+   */
+  const liveHistoryIndex = useRef<number | null>(null)
+  const updateHistoryIndex = (next: number | null): void => {
+    liveHistoryIndex.current = next
+    setHistoryIndex(next)
+  }
   const draft = useRef('')
   const historyWarned = useRef(false)
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
@@ -1130,13 +1146,14 @@ export function App({
     // that stash around let a later `↓` put the old draft back with an emptied paste store,
     // resurrecting a literal `[Pasted #N · M lines]` token whose paste was gone. Put the
     // draft and its pastes back now, so the composer, the store and the cursor agree again.
-    // (`historyIndex` is this render's value: the effect runs for the render that switched.)
+    // The live cursor tells whether a history browse is in progress, synchronously: a switch
+    // landing in the same chunk as `↑` still puts the stashed draft and its pastes back.
     let composer = inputRef.current
-    if (historyIndex !== null) {
+    if (liveHistoryIndex.current !== null) {
       const restoredPills = draftPills.current ?? new Map<number, string>()
       pasteStore.current = restoredPills
       composer = draft.current
-      setHistoryIndex(null)
+      updateHistoryIndex(null)
       setDraft(composer)
     }
     draft.current = ''
@@ -1388,7 +1405,7 @@ export function App({
         setDraft(result.text)
         setMenuDismissed(false)
         setMentionDismissed(false)
-        setHistoryIndex(null)
+        updateHistoryIndex(null)
         setAnchor(null)
         lastEsc.current = undefined
         clearHint()
@@ -1905,7 +1922,7 @@ export function App({
       clearPasteStore()
       bumpPasteIdPast(row.value)
       setDraft(row.value)
-      setHistoryIndex(null)
+      updateHistoryIndex(null)
       setMenuDismissed(true)
       setMentionDismissed(true)
       return
@@ -1948,7 +1965,7 @@ export function App({
           clearPasteStore()
           bumpPasteIdPast(choice.text)
           setDraft(choice.text)
-          setHistoryIndex(null)
+          updateHistoryIndex(null)
           setMenuDismissed(true)
           setMentionDismissed(true)
         }
@@ -2354,14 +2371,23 @@ export function App({
     // never trap the user in the UI.
     const parsed = parseSlash(trimmed)
     const command = parsed === undefined ? undefined : resolveCommand(parsed.name, extraCommands)
-    if (state.switching && command?.name !== '/quit') {
+    // The state as of this key, not the last painted frame (v0.6.5 N13): a chunk carrying
+    // Enter, a paste and a second Enter submits the first prompt synchronously (setting
+    // `inFlight`), so the second Enter must see that turn running and steer instead of
+    // calling `submit`, which refuses with `still running` after the draft was cleared.
+    const liveState = controller.getSnapshot()
+    const liveSwitching = liveState.switching === true
+    const liveConnecting = liveState.connecting === true
+    // Connecting has no turn to steer: a prompt sent then is queued for the connection.
+    const liveBusy = !liveConnecting && (liveState.inFlight === true || liveState.status === 'running')
+    if (liveSwitching && command?.name !== '/quit') {
       // A session switch is still in flight: a turn sent now would land on a session that
       // is being closed, forked or rewinded. Keep what the user typed so it can go out
       // once the switch is over — and keep the folded pastes it still names.
       showFlash('Switching session…', 2)
       return
     }
-    if (state.connecting && trimmed.startsWith('!')) {
+    if (liveConnecting && trimmed.startsWith('!')) {
       // A local shell runs at once in `state.cwd`, which while connecting is still the launch
       // directory — the startup `--resume`/`-c` has not selected the session (and its cwd)
       // yet (v0.6.4 M03). Keep the draft and its folded pastes so Enter runs it once the
@@ -2375,7 +2401,7 @@ export function App({
     setDraft('', 0)
     setMenuDismissed(false)
     setMentionDismissed(false)
-    setHistoryIndex(null)
+    updateHistoryIndex(null)
     setAnchor(null)
     lastEsc.current = undefined
     if (trimmed.startsWith('/')) {
@@ -2427,7 +2453,7 @@ export function App({
       return
     }
     remember(trimmed)
-    if (busy) void controller.steer(trimmed)
+    if (liveBusy) void controller.steer(trimmed)
     else void controller.submit(trimmed)
   }
 
@@ -2469,7 +2495,7 @@ export function App({
     setDraft(reconciled.value, position)
     setMenuDismissed(false)
     setMentionDismissed(false)
-    setHistoryIndex(null)
+    updateHistoryIndex(null)
     // Typing between two Esc presses means the second one is not a double-Esc rewind.
     lastEsc.current = undefined
     return reconciled.value
@@ -2796,7 +2822,7 @@ export function App({
     if (token === undefined) return
     const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
     setDraft(`${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`, token.start + fragment.length)
-    setHistoryIndex(null)
+    updateHistoryIndex(null)
     draftPills.current = undefined
     setMenuDismissed(false)
     setMentionDismissed(false)
@@ -3617,6 +3643,18 @@ export function App({
       if (key.end || chunk === 'G') { scrollTo(overlayMaxScroll); return }
       return
     }
+    const livePickerNow = livePicker.current
+    if (livePickerNow !== undefined && livePickerNow.action !== 'approval') {
+      // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
+      // painted it yet (v0.6.5 N01): `Ctrl+R` opens the history picker through `setPicker`,
+      // which writes the ref in the same tick, so a key coalesced in the same stdin chunk
+      // (`Ctrl+R`, `↓`, Enter) arrives while `activePicker` is still `undefined`. Before the
+      // frame that paints the open instance agrees with the ref, the key is consumed here —
+      // falling through would hand it to the composer and run an unsent `!shell` draft, and
+      // acting against a replaced generation would confirm a row nobody sees.
+      if (activePicker === undefined || activePicker.action === 'approval' || pickerView === undefined
+        || livePickerNow.gen !== activePicker.gen) return
+    }
     if (activePicker !== undefined && pickerView !== undefined) {
       // Every non-approval picker resolves its keys against the instance that is open now
       // (`livePicker`), not the copy this frame painted: a coalesced `↓` + Enter in one
@@ -3973,30 +4011,37 @@ export function App({
 
     // Tab while a turn runs queues the draft as the NEXT prompt (Enter still steers the
     // running one): the queue strip above the input shows it, and its head is submitted
-    // automatically once the turn completes.
-    if (key.tab && !key.ctrl && !key.meta && busy && draftText.trim().length > 0) {
-      // A folded paste queues its verbatim text: the pill is only what the prompt shows.
-      const expanded = expandPastePills(draftText, pasteStore.current).trim()
-      if (expanded.startsWith('/') || expanded.startsWith('!')) {
-        // A slash command or a local shell command runs right now with Enter: queueing it
-        // would hold a command back until the turn ends, or run a shell command later than
-        // the user asked. Refuse and leave the draft as it is.
-        showFlash('Commands run immediately with Enter', 2)
+    // automatically once the turn completes. Read the controller as of this key, not the
+    // painted busy flag (v0.6.5 N13): a submit coalesced into the same chunk already has a
+    // turn running, so Tab must queue against that live turn instead of editing the draft.
+    if (key.tab && !key.ctrl && !key.meta && draftText.trim().length > 0) {
+      const liveSnapshot = controller.getSnapshot()
+      const liveQueueBusy = liveSnapshot.connecting !== true
+        && (liveSnapshot.inFlight === true || liveSnapshot.status === 'running')
+      if (liveQueueBusy) {
+        // A folded paste queues its verbatim text: the pill is only what the prompt shows.
+        const expanded = expandPastePills(draftText, pasteStore.current).trim()
+        if (expanded.startsWith('/') || expanded.startsWith('!')) {
+          // A slash command or a local shell command runs right now with Enter: queueing it
+          // would hold a command back until the turn ends, or run a shell command later than
+          // the user asked. Refuse and leave the draft as it is.
+          showFlash('Commands run immediately with Enter', 2)
+          return
+        }
+        if (controller.enqueuePrompt(expanded)) {
+          remember(expanded)
+          clearPasteStore()
+          setDraft('', 0)
+          setMenuDismissed(false)
+          setMentionDismissed(false)
+          updateHistoryIndex(null)
+          setAnchor(null)
+          lastEsc.current = undefined
+          clearHint()
+          showFlash(`Queued (${(liveSnapshot.queuedPrompts?.length ?? 0) + 1}) · ↑ to edit`, 2)
+        }
         return
       }
-      if (controller.enqueuePrompt(expanded)) {
-        remember(expanded)
-        clearPasteStore()
-        setDraft('', 0)
-        setMenuDismissed(false)
-        setMentionDismissed(false)
-        setHistoryIndex(null)
-        setAnchor(null)
-        lastEsc.current = undefined
-        clearHint()
-        showFlash(`Queued (${(state.queuedPrompts?.length ?? 0) + 1}) · ↑ to edit`, 2)
-      }
-      return
     }
 
     if (fullscreen) {
@@ -4024,10 +4069,14 @@ export function App({
         setMentionDismissed(false)
         return
       }
+      // The history cursor as of this key, not the last render: `↑` and `↓` inside one stdin
+      // chunk both write it synchronously (v0.6.5 N02), so `↑` + `↓` + Enter restores the
+      // draft instead of submitting the history entry the up-arrow just recalled.
+      const currentHistoryIndex = liveHistoryIndex.current
       // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
       // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
       // prompt history as before.
-      if (key.upArrow && draftText.length === 0 && historyIndex === null && livePopups.mentionToken === undefined
+      if (key.upArrow && draftText.length === 0 && currentHistoryIndex === null && livePopups.mentionToken === undefined
         && (state.queuedPrompts?.length ?? 0) > 0) {
         const queued = controller.popQueuedPrompt()
         if (queued !== undefined) {
@@ -4035,7 +4084,7 @@ export function App({
           draft.current = ''
           clearPasteStore()
           setDraft(queued)
-          setHistoryIndex(null)
+          updateHistoryIndex(null)
           setMenuDismissed(false)
           setMentionDismissed(false)
           lastEsc.current = undefined
@@ -4046,7 +4095,7 @@ export function App({
       }
       if (history.length === 0) return
       if (key.upArrow) {
-        if (historyIndex === null) {
+        if (currentHistoryIndex === null) {
           // Entering history: stash the draft's folded pastes and hand the store's place to
           // plain history text. A history entry can mention a literal `[Pasted #1 · 7 lines]`
           // that merely looks like a live pill — with the store empty, submit and Ctrl+G
@@ -4056,28 +4105,28 @@ export function App({
           pasteStore.current = new Map()
           const entry = history[history.length - 1] ?? ''
           bumpPasteIdPast(entry)
-          setHistoryIndex(history.length - 1)
+          updateHistoryIndex(history.length - 1)
           setDraft(entry)
         } else {
-          const next = Math.max(0, historyIndex - 1)
+          const next = Math.max(0, currentHistoryIndex - 1)
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
-          setHistoryIndex(next)
+          updateHistoryIndex(next)
           setDraft(entry)
         }
-      } else if (historyIndex !== null) {
-        const next = historyIndex + 1
+      } else if (currentHistoryIndex !== null) {
+        const next = currentHistoryIndex + 1
         if (next >= history.length) {
           // Back down to the draft: its folded pastes return with its text, so the pills
           // still in the composer expand to the pasted blocks they stood for.
-          setHistoryIndex(null)
+          updateHistoryIndex(null)
           setDraft(draft.current)
           pasteStore.current = draftPills.current ?? new Map()
           draftPills.current = undefined
         } else {
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
-          setHistoryIndex(next)
+          updateHistoryIndex(next)
           setDraft(entry)
         }
       }
@@ -4175,17 +4224,27 @@ export function App({
   // here: pasting a literal `11;rgb:0/0/0` (or a DA1 fragment) lands verbatim in the draft.
   usePaste((text) => {
     const pasted = normalizePaste(text)
-    if (pasted.length === 0 || helpOpen || diffOverlay !== undefined) return
-    if (activePicker !== undefined && pickerView !== undefined) {
-      // The filter field belongs to the picker open now: a paste landing with a key that
-      // moved the selection appends to the live filter, and a paste for a frame whose step
-      // was already replaced is dropped (Round-4 T02).
-      const live = livePicker.current
-      if (live === undefined || live.gen !== activePicker.gen) return
+    // The panel that owns the bottom rows is the one recorded synchronously (`livePanel`),
+    // not the one this frame painted: a coalesced `?` + paste in one chunk must not edit the
+    // composer beneath the help grid (v0.6.5 N01, the same synchronous seam as H02).
+    if (pasted.length === 0 || livePanel.current === 'help' || diffOverlay !== undefined) return
+    const live = livePicker.current
+    if (live !== undefined) {
+      // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
+      // painted it yet (v0.6.5 N01): `Ctrl+R` + bracketed paste + Enter in one stdin write
+      // must never paste into an unsent `!shell` draft. Until the painted frame agrees with
+      // the ref's generation the paste is consumed; once it does, a filterable picker takes
+      // the text as its filter and a paste for a replaced step is dropped (Round-4 T02).
+      if (live.action === 'approval') return
+      if (activePicker === undefined || pickerView === undefined || live.gen !== activePicker.gen) return
       if (live.filterable) {
         const filterText = pasted.replace(/\s+/g, ' ')
         setPicker(pickerWithFilter(live, live.filter + filterText))
       }
+      return
+    }
+    if (activePicker !== undefined && pickerView !== undefined) {
+      // A painted picker whose live instance was already closed: the paste belongs to neither.
       return
     }
     if (livePanel.current === 'search') {

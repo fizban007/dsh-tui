@@ -8650,3 +8650,205 @@ describe('v0.6.4 Piece 2B: inline StaticFeed invalidation on thinking mode (M01)
     expect(occurrences(out, 'REASONLINE7')).toBe(0)
   }, 20_000)
 })
+
+/**
+ * Synchronous picker routing and history cursor (v0.6.5 Piece 1: N01, N02).
+ *
+ * One stdin write delivers several events before React re-renders: every handler must
+ * resolve against the synchronous mirrors (`livePicker`, `liveHistoryIndex`) rather than the
+ * copy the last painted frame carried, or a key coalesced with `Ctrl+R` / `↑` falls through
+ * to the composer and runs an unsent `!shell` draft.
+ */
+describe('v0.6.5 Piece 1: synchronous picker and history cursor (N01, N02)', () => {
+  /** Ink buffers a lone ESC until its escape-sequence timeout flushes it. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 80) })
+
+  let stateHome: string
+  let previousStateHome: string | undefined
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-v065-p1-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  const shellResult = (): LocalShellResult => ({
+    output: '', exitCode: 0, signal: null, cancelled: false, truncated: false, durationMs: 5,
+  })
+
+  function mountInline(
+    controller: SessionController,
+    runShell?: typeof runLocalShell,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(runShell === undefined ? {} : { runShell }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  /** Paste through the bracketed-paste protocol: Ink hands the whole text to `usePaste`. */
+  const paste = async (stdin: PassThrough, text: string): Promise<void> => {
+    stdin.write(`\x1b[200~${text}\x1b[201~`)
+    await tick()
+  }
+
+  it('never runs the unsent !shell draft when Ctrl+R, Down and Enter arrive in one stdin write (N01)', async () => {
+    appendHistory('!pwd > search-cwd #old', 'test')
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-n01-cwd-'))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      writeFileSync(join(cwd, 'search-cwd'), 'ran')
+      return shellResult()
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('!pwd > search-cwd')
+    await tick()
+    // One stdin write: Ctrl+R opens the history picker synchronously while `activePicker`
+    // is still undefined until the next render; Down and Enter must not fall through to the
+    // composer and run the draft as a local shell command.
+    stdin.write('\x12\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(commands).toEqual([])
+    expect(existsSync(join(cwd, 'search-cwd'))).toBe(false)
+    rmSync(cwd, { recursive: true, force: true })
+  }, 20_000)
+
+  it('never pastes into the composer when Ctrl+R and a bracketed paste arrive in one chunk (N01)', async () => {
+    appendHistory('!pwd > search-cwd #old', 'test')
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-n01-paste-'))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      writeFileSync(join(cwd, 'search-cwd'), 'ran')
+      return shellResult()
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('!pwd > search-cwd')
+    await tick()
+    // Ctrl+R, a bracketed paste and Enter in one write: the paste belongs to the picker that
+    // opened synchronously, never to the composer beneath it.
+    stdin.write('\x12\x1b[200~needle\x1b[201~\r')
+    await tick()
+    await tick()
+    expect(commands).toEqual([])
+    expect(existsSync(join(cwd, 'search-cwd'))).toBe(false)
+    // Closing the picker and pressing Enter hands the untouched draft to the shell: the
+    // composer never became `!pwd > search-cwdneedle`.
+    stdin.write('\x1b')
+    await escSettle()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(commands).toEqual(['pwd > search-cwd'])
+    rmSync(cwd, { recursive: true, force: true })
+  }, 20_000)
+
+  it('restores the draft when Up, Down and Enter arrive in one stdin write (N02)', async () => {
+    appendHistory('!pwd > recalled', 'test')
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      return shellResult()
+    }
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('draft here')
+    await tick()
+    // One write: ↑ recalls the history entry into the live draft, ↓ steps back to the saved
+    // draft, Enter submits the draft — not the recalled `!shell` prompt.
+    stdin.write('\x1b[A\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual(['draft here'])
+    expect(commands).toEqual([])
+  }, 20_000)
+
+  it('restores a draft with folded pastes across a coalesced Up, Up, Down, Down, Enter burst (N02)', async () => {
+    appendHistory('older prompt', 'test')
+    appendHistory('newer prompt', 'test')
+    const tenLines = Array.from({ length: 10 }, (_, index) => `burst line ${index + 1}`).join('\n')
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountInline(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    // Walk two entries back and two forward inside one stdin write, then Enter: the draft's
+    // folded pastes return with its text and expand on submit.
+    stdin.write('\x1b[A\x1b[A\x1b[B\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([tenLines])
+  }, 20_000)
+
+  it('steers a prompt pasted and entered in the same write as the first submit (N13)', async () => {
+    const { controller, set } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, switching: false,
+    }))
+    const submitted: string[] = []
+    const steered: string[] = []
+    const refused: string[] = []
+    const stub = controller as unknown as {
+      submit: (text: string) => Promise<void>
+      steer: (text: string) => Promise<void>
+    }
+    // Model the real controller's synchronous admission: `submit` marks the turn in flight
+    // before it yields, so a second Enter in the same stdin write sees a running turn.
+    // `submit` still refuses when a turn is already running (the pre-N13 drop), and `steer`
+    // records what the composer handed it while busy.
+    stub.submit = async (text: string) => {
+      const current = controller.getSnapshot()
+      if (current.inFlight === true || current.status === 'running') {
+        refused.push(text)
+        return
+      }
+      submitted.push(text)
+      set({ ...current, inFlight: true, status: 'running' })
+    }
+    stub.steer = async (text: string) => {
+      steered.push(text)
+    }
+    const { app, stdin } = mountInline(controller)
+    await tick()
+    stdin.write('one')
+    await tick()
+    // Enter, a bracketed paste and a second Enter in one stdin write: the first Enter starts
+    // a turn synchronously, so the second must read that live state and steer `two` instead
+    // of calling `submit` (refused with `still running` after the composer was cleared).
+    stdin.write('\r\x1b[200~two\x1b[201~\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(submitted).toEqual(['one'])
+    expect(steered).toEqual(['two'])
+    expect(refused).toEqual([])
+  }, 20_000)
+})
