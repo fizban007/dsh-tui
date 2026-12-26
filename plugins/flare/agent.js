@@ -21,7 +21,7 @@ import {
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
-import { SafetyScreener, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
+import { SafetyScreener, approvalPolicyIsNever, createWorkerAuthorizer, DEFAULT_SAFE_THRESHOLD } from './src/safety.js';
 import {
   addTouchedFiles,
   clearSessionState,
@@ -630,7 +630,9 @@ export function apply(ctx, config) {
       return merged;
     },
     onApplied: (applied, context) => {
-      addTouchedFiles(context.sessionId, applied?.modified_paths ?? []);
+      if (applied?.discarded === 'read-only') return;
+      const paths = applied?.modified_paths;
+      if (Array.isArray(paths) && paths.length > 0) addTouchedFiles(context.sessionId, paths);
     },
     // A batch that settles with no awaiting sibling (turn end, session dispose, the
     // deadline) has to report its outcome: a silent failure here means an accepted
@@ -683,8 +685,19 @@ export function apply(ctx, config) {
     // (`+unsafe`) bypass so flagged worker actions are screened again. Listening to the
     // durable knob event works uniformly for `/permission`, `session/set-permission` and
     // any future shortcut. Global `--allow-unsafe` config is untouched.
-    if (event?.type === 'approval/policy' && event.data?.policy === 'ask') {
+    if (event?.type === 'approval/policy') {
+      if (event.data?.policy !== 'ask') return;
       revokeSessionUnsafe(sessionId);
+      return;
+    }
+    // Switching between ask-policy presets (`workspace-write` -> `read-only`, for example)
+    // emits `permission/preset` without re-emitting `approval/policy`, because the policy
+    // stayed `ask`. Revoke the `Allow for session` bypass on any preset event that leaves
+    // the session on an asking policy; a `danger-full-access` switch keeps it.
+    if (event?.type === 'permission/preset') {
+      if (!approvalPolicyIsNever(ctx.get('approval'), { session })) {
+        revokeSessionUnsafe(sessionId);
+      }
       return;
     }
     if (event?.type === 'tool/result') {

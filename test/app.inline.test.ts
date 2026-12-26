@@ -9,7 +9,7 @@ import { App, effectiveThemePreference, resolveColor, stripLateTerminalReplies }
 import { SessionController } from '../src/ui/controller.js'
 import type { QuestionAnswer, QuestionItem, SessionState, ShellItem } from '../src/ui/controller.js'
 import * as checkpointState from '../src/state/checkpoints.js'
-import { makeFakeConnection } from './support/fixtures.js'
+import { FLARE_BRIDGE_METHODS, makeFakeConnection } from './support/fixtures.js'
 import { appendHistory } from '../src/state/history.js'
 import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import { editInExternalEditor } from '../src/core/editor.js'
@@ -9435,6 +9435,341 @@ describe('v0.6.6 Piece 1: coalesced native commands and pre-admission steering i
     })
     const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
     expect(notices.some(item => (item as { text?: string }).text?.includes('steer failed') === true)).toBe(false)
+    app.unmount()
+    await tick()
+  }, 20_000)
+})
+
+
+/**
+ * Shift+Tab permission cycling and the `/permission` picker's bridge path (Piece 2B).
+ * Shift+Tab must work both idle and mid-turn, preserve the composer, own no modal keys,
+ * serialize rapid presses, refuse while connecting, and never trigger on Alt+Tab.
+ */
+describe('Shift+Tab permission cycling (Piece 2B)', () => {
+  const CATALOG = {
+    options: [
+      { value: 'read-only', name: 'read-only', description: 'inspect only' },
+      { value: 'workspace-write', name: 'workspace-write' },
+      { value: 'danger-full-access', name: 'Danger Full Access', description: 'no prompts' },
+    ],
+    defaultPreset: 'workspace-write',
+  }
+  const PERMISSION_METHODS = [...FLARE_BRIDGE_METHODS, 'session/set-permission']
+  const pendingTarget = (): Record<string, unknown> => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {},
+  })
+  const permissionFx = (
+    setHandler: (params: any) => unknown = params => ({ preset: params.preset }),
+    methods: readonly string[] = PERMISSION_METHODS,
+  ) => makeFakeConnection({
+    'permission/catalog': () => CATALOG,
+    'session/set-permission': setHandler,
+    'session/close': () => ({ closed: true }),
+  }, { methods })
+  const permissionCalls = (fx: ReturnType<typeof makeFakeConnection>): string[] =>
+    fx.calls.filter(call => call[0] === 'session/set-permission')
+      .map(call => (call[1] as { preset?: string })?.preset ?? '')
+
+  function mountUi(
+    controller: SessionController,
+    options: { loadGitDiff?: typeof readWorkingTreeDiff; columns?: number; rows?: number } = {},
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = options.columns ?? 120
+    stdout.rows = options.rows ?? 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: true,
+      ...(options.loadGitDiff === undefined ? {} : { loadGitDiff: options.loadGitDiff }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const lastScreen = (stdout: Capture): string => (stdout.frames().at(-1) ?? '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  it('cycles all presets, wraps, works idle and mid-turn, and preserves the composer', async () => {
+    const fx = permissionFx()
+    const controller = new SessionController(fx.connection)
+    const { app, stdin, stdout } = mountUi(controller)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await tick()
+    await press(stdin, 'unsent draft')
+    // Idle: three presses walk the catalog and wrap back to the start.
+    await press(stdin, '\x1b[Z')
+    expect(permissionCalls(fx)).toEqual(['danger-full-access'])
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
+    expect(lastScreen(stdout)).toContain('Permission: Danger Full Access')
+    expect(lastScreen(stdout)).toContain('unsent draft')
+    await press(stdin, '\x1b[Z')
+    expect(permissionCalls(fx)).toEqual(['danger-full-access', 'read-only'])
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    await press(stdin, '\x1b[Z')
+    expect(permissionCalls(fx)).toEqual(['danger-full-access', 'read-only', 'workspace-write'])
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    expect(fx.calls.some(call => call[0] === 'session/query')).toBe(false)
+
+    // Busy turn: Shift+Tab still switches, keeps the draft visible, and queues nothing.
+    fx.notify('session.status', { sessionId: controller.getSnapshot().sessionId, status: 'running' })
+    await tick()
+    await press(stdin, '\x1b[Z')
+    expect(permissionCalls(fx)).toEqual(['danger-full-access', 'read-only', 'workspace-write', 'danger-full-access'])
+    const busy = controller.getSnapshot()
+    expect(busy.status).toBe('running')
+    expect(busy.inFlight).toBe(true)
+    expect(busy.permissionPreset).toBe('danger-full-access')
+    expect(busy.queuedPrompts).toEqual([])
+    expect(fx.calls.some(call => call[0] === 'session/query')).toBe(false)
+    expect(lastScreen(stdout)).toContain('unsent draft')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('preserves the cursor position and folded pastes across Shift+Tab', async () => {
+    const { controller, sent } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, bridgeMethods: ['session/set-permission'],
+    }))
+    let cycles = 0
+    ;(controller as unknown as { cyclePermission: () => Promise<unknown> }).cyclePermission = async () => {
+      cycles += 1
+      return { preset: 'read-only', label: 'read-only' }
+    }
+    const { app, stdin, stdout } = mountUi(controller)
+    await tick()
+    await press(stdin, 'abc')
+    await press(stdin, '\x1b[D')
+    await press(stdin, '\x1b[Z')
+    await press(stdin, 'X')
+    await press(stdin, '\r')
+    expect(cycles).toBe(1)
+    expect(sent).toEqual(['abXc'])
+
+    // A folded multiline paste stays a pill through the switch and expands verbatim on send.
+    const pasted = Array.from({ length: 10 }, (_, index) => `pasted line ${index + 1}`).join('\n')
+    await press(stdin, `\x1b[200~${pasted}\x1b[201~`)
+    expect(lastScreen(stdout)).toContain('[Pasted #1 · 10 lines]')
+    await press(stdin, '\x1b[Z')
+    expect(cycles).toBe(2)
+    expect(lastScreen(stdout)).toContain('[Pasted #1 · 10 lines]')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['abXc', pasted])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('serializes coalesced Shift+Tab presses in order across two steps', async () => {
+    let releaseFirst: ((value: unknown) => void) | undefined
+    const first = new Promise(resolve => { releaseFirst = resolve })
+    const seen: string[] = []
+    const fx = permissionFx(params => {
+      seen.push(params.preset)
+      if (seen.length === 1) return first
+      return { preset: params.preset }
+    })
+    const controller = new SessionController(fx.connection)
+    const { app, stdin } = mountUi(controller)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await tick()
+    stdin.write('\x1b[Z\x1b[Z')
+    await vi.waitFor(() => { expect(seen).toEqual(['danger-full-access']) })
+    expect(seen).toHaveLength(1)
+    releaseFirst?.({ preset: 'danger-full-access' })
+    await vi.waitFor(() => {
+      expect(seen).toEqual(['danger-full-access', 'read-only'])
+      expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    })
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('is ignored while an approval modal, picker, help, search, or /diff overlay owns the keyboard', async () => {
+    const ignored = async (
+      initial: SessionState,
+      keys: string,
+      mountOptions: { loadGitDiff?: typeof readWorkingTreeDiff } = {},
+    ): Promise<{ cycles: number; screen: string; stdin: PassThrough }> => {
+      const { controller } = fakeController(initial)
+      let cycles = 0
+      ;(controller as unknown as { cyclePermission: () => Promise<unknown> }).cyclePermission = async () => {
+        cycles += 1
+        return { preset: 'read-only', label: 'read-only' }
+      }
+      const { app, stdin, stdout } = mountUi(controller, mountOptions)
+      await tick()
+      for (const key of keys.split('\u0000')) await press(stdin, key)
+      return { cycles, screen: lastScreen(stdout), stdin }
+    }
+
+    // Approval modal.
+    const approval: NonNullable<SessionState['pendingApproval']> = {
+      id: 'a1', callId: 'c1', toolName: 'bash', reason: 'needs your approval', resolve: () => {},
+    }
+    const approvalRun = await ignored(baseState([], {
+      status: 'idle', inFlight: false, pendingApproval: approval, bridgeMethods: ['session/set-permission'],
+    }), '\x1b[Z')
+    expect(approvalRun.cycles).toBe(0)
+    expect(approvalRun.screen).toContain('Allow bash?')
+    approvalRun.stdin.destroy()
+
+    // Picker (the permission picker itself).
+    const pickerState = baseState([], { status: 'idle', inFlight: false, bridgeMethods: ['session/set-permission'] })
+    const picker = fakeController(pickerState)
+    let pickerCycles = 0
+    ;(picker.controller as unknown as { cyclePermission: () => Promise<unknown> }).cyclePermission = async () => {
+      pickerCycles += 1
+      return { preset: 'read-only', label: 'read-only' }
+    }
+    ;(picker.controller as unknown as { permissionCatalog: () => Promise<unknown> }).permissionCatalog = async () => CATALOG
+    const pickerMount = mountUi(picker.controller)
+    await tick()
+    await press(pickerMount.stdin, '/permission')
+    await press(pickerMount.stdin, '\r')
+    await tick()
+    expect(lastScreen(pickerMount.stdout)).toContain('Permission preset')
+    await press(pickerMount.stdin, '\x1b[Z')
+    expect(pickerCycles).toBe(0)
+    expect(lastScreen(pickerMount.stdout)).toContain('Permission preset')
+    pickerMount.app.unmount()
+    await tick()
+
+    // Help overlay.
+    const helpRun = await ignored(baseState([], {
+      status: 'idle', inFlight: false, bridgeMethods: ['session/set-permission'],
+    }), '?\u0000\x1b[Z')
+    expect(helpRun.cycles).toBe(0)
+
+    // Search bar.
+    const searchRun = await ignored(baseState([], {
+      status: 'idle', inFlight: false, bridgeMethods: ['session/set-permission'],
+    }), '\x06\u0000\x1b[Z')
+    expect(searchRun.cycles).toBe(0)
+
+    // `/diff` overlay.
+    const diff: WorkingTreeDiffOk = {
+      ok: true, repoRoot: '/tmp', branch: 'main',
+      files: [{ path: 'src/a.ts', added: 1, removed: 1, staged: false, unstaged: true }],
+      stagedDiff: '', unstagedDiff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n',
+      untrackedFiles: [], truncated: false,
+    }
+    const diffRun = await ignored(baseState([], {
+      status: 'idle', inFlight: false, bridgeMethods: ['session/set-permission'],
+    }), '/diff\u0000\r\u0000\x1b[Z', { loadGitDiff: async () => diff })
+    expect(diffRun.cycles).toBe(0)
+    expect(diffRun.screen).toContain('Diff · main')
+    diffRun.stdin.destroy()
+  }, 20_000)
+
+  it('flashes Connecting… and queues no RPC when still connecting', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const { app, stdin, stdout } = mountUi(controller)
+    await tick()
+    await press(stdin, '\x1b[Z')
+    expect(lastScreen(stdout)).toContain('Connecting…')
+    const fx = permissionFx()
+    await controller.attach(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(false)
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('flashes cleanly when the bridge lacks session/set-permission and ignores Alt+Tab', async () => {
+    const { controller, sent } = fakeController(baseState([], {
+      status: 'running', inFlight: true, bridgeMethods: ['session/set-permission'],
+    }))
+    let cycles = 0
+    ;(controller as unknown as { cyclePermission: () => Promise<unknown> }).cyclePermission = async () => {
+      cycles += 1
+      return { preset: 'read-only', label: 'read-only' }
+    }
+    const { app, stdin, stdout } = mountUi(controller)
+    await tick()
+    await press(stdin, 'draft')
+    // Alt+Tab (legacy ESC+TAB and CSI-u) neither cycles nor queues the draft.
+    await press(stdin, '\x1b\t')
+    await press(stdin, '\x1b[9;3u')
+    expect(cycles).toBe(0)
+    expect(sent).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts ?? []).toEqual([])
+    expect(lastScreen(stdout)).toContain('draft')
+    // Plain Tab still queues while busy after the hardening.
+    await press(stdin, '\t')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['draft'])
+    app.unmount()
+    await tick()
+
+    // Bridge without the verb: Shift+Tab flashes unavailable and calls no cycle method.
+    const bare = fakeController(baseState([], {
+      status: 'idle', inFlight: false, bridgeMethods: [],
+    }))
+    let bareCycles = 0
+    ;(bare.controller as unknown as { cyclePermission: () => Promise<unknown> }).cyclePermission = async () => {
+      bareCycles += 1
+      return { preset: 'read-only', label: 'read-only' }
+    }
+    const bareMount = mountUi(bare.controller)
+    await tick()
+    await press(bareMount.stdin, '\x1b[Z')
+    expect(bareCycles).toBe(0)
+    expect(lastScreen(bareMount.stdout)).toContain('unavailable')
+    bareMount.app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('reports an RPC failure as a notice and keeps the draft intact', async () => {
+    const fx = permissionFx(() => Promise.reject(new Error('bridge refused')))
+    const controller = new SessionController(fx.connection)
+    const { app, stdin, stdout } = mountUi(controller)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await tick()
+    await press(stdin, 'still here')
+    await press(stdin, '\x1b[Z')
+    await vi.waitFor(() => {
+      const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+      expect(notices.some(item => item.kind === 'notice' && item.text.includes('permission switch failed: bridge refused'))).toBe(true)
+    })
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+    expect(lastScreen(stdout)).toContain('still here')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('/permission picker switches mid-turn through session/set-permission', async () => {
+    const fx = permissionFx()
+    const controller = new SessionController(fx.connection)
+    const { app, stdin, stdout } = mountUi(controller)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    fx.notify('session.status', { sessionId: controller.getSnapshot().sessionId, status: 'running' })
+    await tick()
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    await press(stdin, '/permission')
+    await press(stdin, '\r')
+    await tick()
+    expect(lastScreen(stdout)).toContain('Permission preset')
+    // Current preset (workspace-write, row 1) -> Down to danger-full-access (row 2) -> Enter.
+    await press(stdin, '\x1b[B')
+    await press(stdin, '\r')
+    await tick()
+    expect(permissionCalls(fx)).toEqual(['danger-full-access'])
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    expect(fx.calls.some(call => call[0] === 'session/query')).toBe(false)
     app.unmount()
     await tick()
   }, 20_000)

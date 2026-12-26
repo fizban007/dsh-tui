@@ -77,6 +77,19 @@ interface SessionLogEntry {
   index: number
 }
 
+/** One option in the bridge's permission catalog, normalized for the picker and cycling. */
+interface PermissionCatalogOption {
+  value: string
+  name: string
+  description?: string
+}
+
+/** The permission catalog a connection reported; cached per attached connection. */
+interface PermissionCatalogData {
+  options: PermissionCatalogOption[]
+  defaultPreset?: string
+}
+
 /**
  * The follow-up queue's parking state (v0.7.0 Pass 5).
  *
@@ -530,6 +543,25 @@ export class SessionController {
   profile: ProfileExtension
   /** The live connection: the real one, or the deferred placeholder until `attach()`. */
   private connection: Connection
+  /**
+   * The permission catalog fetched for the attached connection. The bridge's catalog is
+   * static for a connection, so `seedDefaultPermission`, `/permission`, and Shift+Tab share
+   * one `permission/catalog` round trip; attach/rebind/exit/close clears it.
+   */
+  private permissionCatalogCache: PermissionCatalogData | undefined
+  private permissionCatalogPromise: Promise<PermissionCatalogData> | undefined
+  /** Bumped whenever the catalog cache is reset, so an old in-flight answer cannot fill it. */
+  private permissionCatalogGen = 0
+  /** Bumped per catalog fetch, so only the newest request may fill the cache. */
+  private permissionCatalogRequestSeq = 0
+  /**
+   * Optimistic permission target while one or more Shift+Tab switches are queued, tied to the
+   * session it was chosen for. Rapid presses advance from this target in order; the target is
+   * cleared on completion, RPC failure, or a session switch.
+   */
+  private permissionCycleTarget: { sessionId: string; preset: string } | undefined
+  /** Tail of the serialized Shift+Tab permission-switch chain. */
+  private permissionCycleTail: Promise<void> = Promise.resolve()
 
   constructor(connection: Connection, deferred = false) {
     this.connection = connection
@@ -636,6 +668,20 @@ export class SessionController {
     }
   }
 
+  /** Forget the permission catalog cache when the connection changes or dies. */
+  private resetPermissionCatalog(): void {
+    this.permissionCatalogGen += 1
+    this.permissionCatalogCache = undefined
+    this.permissionCatalogPromise = undefined
+    this.resetPermissionCycle()
+  }
+
+  /** Drop a pending optimistic permission cycle when the session changes or the pipe closes. */
+  private resetPermissionCycle(): void {
+    this.permissionCycleTarget = undefined
+    this.permissionCycleTail = Promise.resolve()
+  }
+
   /** Kick off the capability-gated initial reads a connection makes at startup. */
   private afterConnectionBound(capabilities: ConnectionFacts['capabilities']): void {
     this.announceBridgeVersion(capabilities)
@@ -690,6 +736,7 @@ export class SessionController {
       await connection.close().catch(() => {})
       return
     }
+    this.resetPermissionCatalog()
     this.connection = connection
     proxy.bind(connection)
     const facts = this.connectionFacts(connection)
@@ -943,7 +990,7 @@ export class SessionController {
   private async seedDefaultPermission(sessionId: string = this.state.sessionId): Promise<void> {
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) return
     try {
-      const catalog = await this.permissionCatalog()
+      const catalog = await this.loadPermissionCatalog(true)
       const preset = catalog.defaultPreset
       if (typeof preset !== 'string' || preset.length === 0) return
       if (this.closing || this.childTerminated) return
@@ -963,6 +1010,7 @@ export class SessionController {
     // dead pipe, its unsent echo leaves the transcript and any title it assigned is rolled
     // back — all synchronously, before the capture tracking is cleared (Round-5 U18).
     this.childTerminated = true
+    this.resetPermissionCatalog()
     this.abandonPendingEchoes()
     this.cancelApprovals()
     // No further turn can arrive: a capture still running is cancelled with it.
@@ -2197,6 +2245,7 @@ export class SessionController {
         queuedPrompts: [],
         restoredDraft: undefined,
       })
+      this.resetPermissionCycle()
       this.queuedEntries = []
       this.lastTurnOutcome = undefined
       this.resetQueryCompletionTracking()
@@ -2528,6 +2577,7 @@ export class SessionController {
       queuedPrompts: deferredFollowUps.map(entry => entry.text),
       restoredDraft: undefined,
     })
+    this.resetPermissionCycle()
     this.queuedEntries = deferredFollowUps
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
@@ -3233,22 +3283,142 @@ export class SessionController {
     return preset
   }
 
-  async permissionCatalog(): Promise<{ options: Array<{ value: string; name: string; description?: string }>; defaultPreset?: string }> {
-    const result = await this.connection.client.request(BRIDGE_METHODS.permissionCatalog, {}) as {
-      options?: Array<{ value?: unknown; name?: unknown; description?: unknown }>
-      defaultPreset?: unknown
+  async permissionCatalog(): Promise<PermissionCatalogData> {
+    return await this.loadPermissionCatalog(false)
+  }
+
+  /**
+   * Load the permission catalog once per connection. `ignoreInFlight` lets a session seed
+   * start its own fetch while an older session's answer is still pending (a slow first
+   * catalog request must not hold a fresh /new session's default hostage); every other
+   * caller joins the in-flight request.
+   */
+  private async loadPermissionCatalog(ignoreInFlight: boolean): Promise<PermissionCatalogData> {
+    if (this.permissionCatalogCache !== undefined) return this.permissionCatalogCache
+    if (!ignoreInFlight && this.permissionCatalogPromise !== undefined) return this.permissionCatalogPromise
+    const gen = this.permissionCatalogGen
+    const requestSeq = ++this.permissionCatalogRequestSeq
+    const request = (async (): Promise<PermissionCatalogData> => {
+      const result = await this.connection.client.request(BRIDGE_METHODS.permissionCatalog, {}) as {
+        options?: Array<{ value?: unknown; name?: unknown; description?: unknown }>
+        defaultPreset?: unknown
+      }
+      const options = Array.isArray(result?.options)
+        ? result.options.map(option => ({
+            value: String(option?.value ?? ''),
+            name: String(option?.name ?? option?.value ?? ''),
+            ...(typeof option?.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
+          })).filter(option => option.value.length > 0)
+        : []
+      return {
+        options,
+        ...(typeof result?.defaultPreset === 'string' ? { defaultPreset: result.defaultPreset } : {}),
+      }
+    })()
+    const tracked = request.then(
+      (catalog) => {
+        if (this.permissionCatalogGen === gen && this.permissionCatalogRequestSeq === requestSeq) {
+          this.permissionCatalogCache = catalog
+        }
+        return catalog
+      },
+    )
+    const promise = tracked.finally(() => {
+      if (this.permissionCatalogPromise === promise) this.permissionCatalogPromise = undefined
+    })
+    this.permissionCatalogPromise = promise
+    return promise
+  }
+
+  /**
+   * Switch the current session's permission preset through the bridge's
+   * `session/set-permission` verb (works mid-turn, unlike the `/permission` slash command).
+   */
+  async setPermission(preset: string): Promise<string> {
+    if (this.state.connecting) throw new Error('permission switch is unavailable while connecting')
+    this.refuseWhileSwitching()
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission)) {
+      throw new Error('session/set-permission is not available in this profile')
     }
-    const options = Array.isArray(result?.options)
-      ? result.options.map(option => ({
-          value: String(option?.value ?? ''),
-          name: String(option?.name ?? option?.value ?? ''),
-          ...(typeof option?.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
-        })).filter(option => option.value.length > 0)
-      : []
-    return {
-      options,
-      ...(typeof result?.defaultPreset === 'string' ? { defaultPreset: result.defaultPreset } : {}),
+    const sessionId = this.state.sessionId
+    const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetPermission, {
+      sessionId,
+      preset,
+    }) as { preset?: unknown }
+    const applied = typeof result?.preset === 'string' && result.preset.length > 0 ? result.preset : preset
+    if (this.state.sessionId === sessionId) this.set({ permissionPreset: applied })
+    return applied
+  }
+
+  /**
+   * Advance to the next permission preset in the cached catalog, wrapping around.
+   *
+   * Rapid Shift+Tab presses share a promise chain and an optimistic target so two presses in
+   * one input chunk advance two steps in order, without either reading the pre-switch state.
+   * Returns the applied preset and its display label, or `undefined` when no cycle is
+   * possible (connecting, bridge lacks the verb, or fewer than two catalog options).
+   */
+  async cyclePermission(): Promise<{ preset: string; label: string } | undefined> {
+    if (this.state.connecting) return undefined
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission)) return undefined
+    this.refuseWhileSwitching()
+    let catalog = this.permissionCatalogCache
+    if (catalog === undefined) {
+      if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) return undefined
+      catalog = await this.permissionCatalog()
+      if (this.state.connecting) return undefined
+      if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission)) return undefined
+      this.refuseWhileSwitching()
     }
+    const options = catalog.options
+    if (options.length < 2) return undefined
+    const sessionId = this.state.sessionId
+    const optimistic = this.permissionCycleTarget?.sessionId === sessionId
+      ? this.permissionCycleTarget.preset
+      : undefined
+    const current = optimistic ?? this.state.permissionPreset
+    let index = options.findIndex(option => option.value === current)
+    if (index < 0) {
+      // An unknown/custom preset advances from the catalog default when it names one of
+      // the offered options; without a usable default the cycle starts at options[0].
+      const defaultIndex = catalog.defaultPreset === undefined
+        ? -1
+        : options.findIndex(option => option.value === catalog.defaultPreset)
+      index = defaultIndex
+    }
+    const next = index >= 0 ? options[(index + 1) % options.length] : options[0]
+    if (next === undefined) return undefined
+    const targetPreset = next.value
+    this.permissionCycleTarget = { sessionId, preset: targetPreset }
+    const previous = this.permissionCycleTail
+    const run = previous.then(async (): Promise<{ preset: string; label: string } | undefined> => {
+      if (this.state.sessionId !== sessionId || this.state.connecting
+        || !this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission)) {
+        if (this.permissionCycleTarget?.sessionId === sessionId) this.permissionCycleTarget = undefined
+        return undefined
+      }
+      try {
+        const applied = await this.setPermission(targetPreset)
+        if (this.state.sessionId !== sessionId) {
+          if (this.permissionCycleTarget?.sessionId === sessionId) this.permissionCycleTarget = undefined
+          return undefined
+        }
+        if (this.permissionCycleTarget?.sessionId === sessionId
+          && this.permissionCycleTarget.preset === targetPreset) {
+          this.permissionCycleTarget = undefined
+        }
+        const option = options.find(candidate => candidate.value === applied)
+        return {
+          preset: applied,
+          label: option !== undefined && option.name.length > 0 ? option.name : applied,
+        }
+      } catch (error) {
+        if (this.permissionCycleTarget?.sessionId === sessionId) this.permissionCycleTarget = undefined
+        throw error
+      }
+    })
+    this.permissionCycleTail = run.then(() => undefined, () => undefined)
+    return run
   }
 
   async setWorkingDirectory(path: string): Promise<string> {
@@ -3672,6 +3842,7 @@ export class SessionController {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.resetPermissionCatalog()
     // A switch still in flight has no session left to finish against: release the lock.
     this.switchDepth = 0
     this.switchingAway = false

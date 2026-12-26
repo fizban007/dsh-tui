@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { apply as applyAgent } from '../agent.js';
 import { READ_ONLY_DISCARD_SUMMARY, READ_ONLY_TOOL_ERROR, runWorker } from '../src/worker.js';
+import { clearSessionState, getTouchedFiles } from '../src/state.js';
 
 const CAPABILITIES = {
   strict_tools: true,
@@ -223,6 +224,8 @@ test('agent.js passes a live isReadOnly callback to a single modify worker and d
     for (const name of ['a.txt', 'b.txt', 'c.txt']) {
       assert.equal(await fs.readFile(path.join(repo, name), 'utf8'), 'one\n');
     }
+    assert.deepEqual([...getTouchedFiles(session.id)], [], 'a read-only discard records no touched files');
+    clearSessionState(session.id);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -261,6 +264,8 @@ test('a queued modify sibling is discarded rather than applied after the session
     assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'one\n');
     assert.equal(await fs.readFile(path.join(repo, 'b.txt'), 'utf8'), 'one\n');
     assert.equal(await fs.readFile(path.join(repo, 'c.txt'), 'utf8'), 'one\n');
+    assert.deepEqual([...getTouchedFiles(session.id)], [], 'a read-only batch apply records no touched files');
+    clearSessionState(session.id);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -308,7 +313,39 @@ test('queued parallel modify workspaces are discarded rather than merged after t
     for (const name of ['a.txt', 'b.txt', 'c.txt']) {
       assert.equal(await fs.readFile(path.join(repo, name), 'utf8'), 'one\n');
     }
+    assert.deepEqual([...getTouchedFiles(session.id)], [], 'a read-only batch merge records no touched files');
+    clearSessionState(session.id);
   } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a single accepted modify worker records its touched files after the apply lands', async () => {
+  const repo = await makeRepo('flare-touched-files-');
+  const sessionId = 'sess-touched-files';
+  clearSessionState(sessionId);
+  try {
+    const { service } = serviceFor((round) => {
+      if (round === 1) {
+        return { calls: [{ name: 'write', args: { path: 'a.txt', content: 'two\n' } }] };
+      }
+      return { calls: [FINISH] };
+    });
+    const result = await runWorker({
+      service,
+      kind: 'modify',
+      assignment: 'change a.txt',
+      allTurnCalls: [{ id: 'call-modify', name: 'modify', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-modify',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+      sessionId,
+    });
+    assert.match(result, /^success: true/);
+    assert.deepEqual([...getTouchedFiles(sessionId)], ['a.txt']);
+    assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'two\n');
+  } finally {
+    clearSessionState(sessionId);
     await fs.rm(repo, { recursive: true, force: true });
   }
 });

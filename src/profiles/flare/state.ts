@@ -670,8 +670,11 @@ export function applyFlareSessionEvent(
   event: { type?: string; data?: Record<string, any> } | undefined,
   host: ProfileNotificationHost,
 ): void {
-  if (event?.type === 'approval/policy') {
-    if (event.data?.policy !== 'ask') return
+  if (event?.type === 'approval/policy' || event?.type === 'permission/preset') {
+    const clearsGrant = event.type === 'approval/policy'
+      ? event.data?.policy === 'ask'
+      : event.data?.preset !== 'danger-full-access'
+    if (!clearsGrant) return
     const current = flareState(host.state)
     if (current.sessionUnsafeGrant !== true) return
     const next = { ...current }

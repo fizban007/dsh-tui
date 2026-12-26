@@ -26,7 +26,7 @@ export type { ActivityStatus } from '../profiles/types.js'
 /** The core shortcut grid. A profile may replace entries (`shortcutOverrides`) or add rows. */
 export const SHORTCUTS: Array<[string, string]> = [
   ['/', 'commands'], ['@', 'mention a file'], ['!', 'shell command'],
-  ['enter', 'send'], ['alt+enter', 'new line'], ['tab', 'queue while busy'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
+  ['enter', 'send'], ['alt+enter', 'new line'], ['tab', 'queue while busy'], ['shift+tab', 'cycle permission'], ['↑ ↓', 'history'], ['ctrl+r', 'search history'],
   ['ctrl+g', 'edit in $EDITOR'], ['alt+p', 'switch model'],
   ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
   ['ctrl+t', 'toggle thinking'],

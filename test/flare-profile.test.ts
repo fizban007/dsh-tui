@@ -2487,6 +2487,23 @@ describe('permission footer badge reflects allowUnsafe (v0.6.1)', () => {
       .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
   })
 
+  it('clears the Allow for session grant on an ask-policy preset switch but keeps it for danger-full-access', async () => {
+    const { host, snapshot } = fakeHost(stateWith({
+      bridgeMethods: ['flare/allow-session'], permissionPreset: 'workspace-write',
+    }))
+    await grantFlareSession(host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBe(true)
+    // workspace-write -> read-only leaves approval at ask and emits only permission/preset.
+    applyFlareSessionEvent({ type: 'permission/preset', data: { preset: 'read-only' } }, host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBeUndefined()
+    expect(flareProfile.chrome?.footerBadges?.(snapshot(), 115))
+      .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+    // Switching to danger-full-access does not clear the grant.
+    await grantFlareSession(host)
+    applyFlareSessionEvent({ type: 'permission/preset', data: { preset: 'danger-full-access' } }, host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBe(true)
+  })
+
   it('keeps the plain badge when allowUnsafe is off and hides it below 115 columns', () => {
     expect(badge({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: false } }))
       .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])

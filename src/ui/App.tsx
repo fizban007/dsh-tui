@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } fro
 import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
+import { BRIDGE_METHODS } from '../core/bridge-contract.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate, type MentionToken } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
@@ -1188,6 +1189,42 @@ export function App({
   const overlayScroll = Math.min(diffOverlay?.scroll ?? 0, overlayMaxScroll)
   const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
 
+  /** Shift+Tab: cycle the session's permission preset without touching the composer. */
+  const cyclePermissionFromKeyboard = (): void => {
+    const live = controller.getSnapshot()
+    if (live.connecting === true) {
+      showFlash('Connecting…', 2)
+      return
+    }
+    if (!live.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission)) {
+      showFlash('Permission presets unavailable here', 2)
+      return
+    }
+    const cyclePermission = (controller as Partial<SessionController>).cyclePermission
+    if (typeof cyclePermission !== 'function') {
+      showFlash('Permission presets unavailable here', 2)
+      return
+    }
+    let pending: Promise<{ preset: string; label: string } | undefined>
+    try {
+      pending = Promise.resolve(cyclePermission.call(controller))
+    } catch (error) {
+      showFlash('Permission switch failed', 3)
+      controller.addNotice(`permission switch failed: ${typeError(error)}`, 'err')
+      return
+    }
+    void pending.then((result) => {
+      if (result === undefined) {
+        showFlash('Permission presets unavailable here', 2)
+        return
+      }
+      showFlash(`Permission: ${result.label}`, 2)
+    }, (error: unknown) => {
+      showFlash('Permission switch failed', 3)
+      controller.addNotice(`permission switch failed: ${typeError(error)}`, 'err')
+    })
+  }
+
   /**
    * Drop a controller hint once the user acts on it. `state.hint` is set by refusals
    * (`still running`, `switching session`), so it belongs to that moment only — typing,
@@ -1882,6 +1919,28 @@ export function App({
       setPicker(undefined)
       const command = `/permission ${row.value}`
       remember(command)
+      const live = controller.getSnapshot()
+      const setPermission = (controller as Partial<SessionController>).setPermission
+      if (live.bridgeMethods.includes(BRIDGE_METHODS.sessionSetPermission) && typeof setPermission === 'function') {
+        // The bridge verb switches the live session directly, so the picker works mid-turn
+        // and before the first prompt; the slash command fallback stays for stock servers.
+        let pending: Promise<string>
+        try {
+          pending = Promise.resolve(setPermission.call(controller, row.value))
+        } catch (error) {
+          showFlash('Permission switch failed', 3)
+          controller.addNotice(`permission switch failed: ${typeError(error)}`, 'err')
+          return
+        }
+        void pending.then(
+          (preset) => { showFlash(`Permission: ${preset}`, 2) },
+          (error: unknown) => {
+            showFlash('Permission switch failed', 3)
+            controller.addNotice(`permission switch failed: ${typeError(error)}`, 'err')
+          },
+        )
+        return
+      }
       // The controller logs the command row when it actually dispatches onto the session
       // (v0.6.5 review): logging here double-counted the row on an attached session and left
       // a phantom row behind when a connecting submit was parked by a failed startup resume.
@@ -3612,6 +3671,19 @@ export function App({
         ? { menu: menuDismissed, mention: mentionDismissed }
         : { menu: false, mention: false },
     )
+    // Shift+Tab cycles the session's permission preset (never Alt+Tab). It is claimed before
+    // every other key handler, but a modal owns the keyboard while open and consumes it.
+    if (key.tab && key.shift && !key.meta && !key.ctrl && key.eventType !== 'release') {
+      const live = controller.getSnapshot()
+      const panel = ui.getPanel()
+      const modalOwnsKeyboard = diffOverlay !== undefined
+        || ui.get().picker !== undefined
+        || ui.get().pendingPickerToken !== null
+        || panel === 'picker' || panel === 'search' || panel === 'help'
+        || state.pendingApproval !== undefined || live.pendingApproval !== undefined
+      if (!modalOwnsKeyboard) cyclePermissionFromKeyboard()
+      return
+    }
     if (diffOverlay !== undefined) {
       // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
       // all sit behind it, so nothing typed here can leak into the prompt or steer a turn.
@@ -3621,7 +3693,7 @@ export function App({
           ? current
           : { ...current, scroll: Math.max(0, Math.min(overlayMaxScroll, next)) })
       }
-      if (key.tab) {
+      if (key.tab && !key.shift && !key.meta && !key.ctrl) {
         const nextTab = DIFF_TABS[(DIFF_TABS.indexOf(diffOverlay.tab) + 1) % DIFF_TABS.length] ?? 'all'
         // A new tab is new content: reading it starts at the top.
         setDiffOverlay(current => current === undefined ? current : { ...current, tab: nextTab, scroll: 0 })
@@ -3988,7 +4060,7 @@ export function App({
       const count = livePopups.mentionMatches.length
       if (key.upArrow || (key.ctrl && chunk === 'p')) { selectPopupRow('mention', (livePopups.mentionSelection - 1 + count) % count); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { selectPopupRow('mention', (livePopups.mentionSelection + 1) % count); return }
-      if (key.tab || (key.return && !key.ctrl && !key.meta)) {
+      if ((key.tab && !key.shift && !key.meta && !key.ctrl) || (key.return && !key.ctrl && !key.meta)) {
         const candidate = livePopups.mentionMatches[livePopups.mentionSelection]
         if (candidate !== undefined) acceptMention(candidate)
         return
@@ -3999,7 +4071,7 @@ export function App({
       const count = livePopups.menu.length
       if (key.upArrow || (key.ctrl && chunk === 'p')) { selectPopupRow('menu', (livePopups.menuSelection - 1 + count) % count); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { selectPopupRow('menu', (livePopups.menuSelection + 1) % count); return }
-      if (key.tab) {
+      if (key.tab && !key.shift && !key.meta && !key.ctrl) {
         const match = livePopups.menu[livePopups.menuSelection]
         if (match !== undefined) { setDraft(match.name); setMenuDismissed(true) }
         return
@@ -4017,7 +4089,7 @@ export function App({
     // automatically once the turn completes. Read the controller as of this key, not the
     // painted busy flag (v0.6.5 N13): a submit coalesced into the same chunk already has a
     // turn running, so Tab must queue against that live turn instead of editing the draft.
-    if (key.tab && !key.ctrl && !key.meta && draftText.trim().length > 0) {
+    if (key.tab && !key.shift && !key.ctrl && !key.meta && draftText.trim().length > 0) {
       const liveSnapshot = controller.getSnapshot()
       const liveQueueBusy = liveSnapshot.connecting !== true
         && (liveSnapshot.inFlight === true || liveSnapshot.status === 'running')

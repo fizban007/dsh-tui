@@ -392,6 +392,85 @@ test('returning approval policy to ask revokes the session grant and screening r
   clearSessionState(sessionId);
 });
 
+test('switching between ask-policy presets revokes the session grant without an approval/policy event', async () => {
+  const sessionId = 'safety-preset-ask-revokes';
+  clearSessionState(sessionId);
+  const handlers = new Map();
+  let policy = 'ask';
+  const requests = [];
+  const approval = {
+    effectivePolicy: () => policy,
+    async request(req) {
+      requests.push(req);
+      return 'rejected';
+    },
+  };
+  const flareService = {
+    client: { baseURL: 'http://127.0.0.1:8001' },
+    configuredBaseURL: 'http://127.0.0.1:8001',
+    adapter: { async capabilities() { return {}; } },
+    emitWorkerProgress() {},
+  };
+  applyAgent({
+    get: name => (name === 'flare' ? flareService : name === 'approval' ? approval : undefined),
+    on: (name, handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+  }, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: true,
+    allowUnsafe: false,
+    safetyThreshold: 0.9,
+  });
+  allowUnsafe(sessionId);
+  let screens = 0;
+  const authorizer = createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? approval
+        : name === 'agents'
+          ? { turnBoundaryOf: () => ({ openTurnStartSeq: 1 }) }
+          : undefined),
+    },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      async screen() {
+        screens += 1;
+        return { verdict: 'requires_approval', reason: 'low score' };
+      },
+    },
+    config: { safetyEnabled: true, allowUnsafe: false },
+    callId: 'call-preset-ask-again',
+    untrustedEndpoint: () => false,
+  });
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  assert.deepEqual(await authorizer(action), { ok: true });
+  assert.equal(screens, 0, 'the session grant bypassed screening before the preset switch');
+
+  // workspace-write -> read-only keeps approval at `ask`, so dsh emits only permission/preset.
+  for (const handler of handlers.get('session/event') ?? []) {
+    handler({ id: sessionId }, { type: 'permission/preset', data: { preset: 'read-only' } });
+  }
+  assert.equal(isUnsafeAllowed(sessionId), false, 'the session grant is revoked on an ask-policy preset switch');
+  const after = await authorizer(action);
+  assert.equal(after.ok, false);
+  assert.equal(screens, 1, 'screening runs again after the ask-policy preset switch');
+  assert.equal(requests.length, 1, 'a flagged action asks for approval again');
+
+  // A danger-full-access preset keeps the grant: the policy is `never` when the event lands.
+  allowUnsafe(sessionId);
+  policy = 'never';
+  for (const handler of handlers.get('session/event') ?? []) {
+    handler({ id: sessionId }, { type: 'permission/preset', data: { preset: 'danger-full-access' } });
+  }
+  assert.equal(isUnsafeAllowed(sessionId), true);
+  clearSessionState(sessionId);
+});
+
 test('revoking the session grant leaves the global allowUnsafe config in force', async () => {
   const sessionId = 'safety-global-allow-unsafe';
   clearSessionState(sessionId);

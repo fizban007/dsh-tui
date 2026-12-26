@@ -9,7 +9,7 @@ import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { checkpointMetaPath, checkpointMissReason, checkpointPinRef, checkpointsPath, ensureCheckpointTreeAvailable, gitTreeSnapshot, loadCheckpoints, MAX_CHECKPOINTS_PER_SESSION, recordCaptureFailure, resetCaptureFailures, saveCheckpoint, saveRewindState, unpinSessionCheckpointTrees } from '../src/state/checkpoints.js'
 import * as checkpointState from '../src/state/checkpoints.js'
-import { makeFakeConnection as fakeConnection } from './support/fixtures.js'
+import { FLARE_BRIDGE_METHODS, makeFakeConnection as fakeConnection } from './support/fixtures.js'
 
 describe('SessionController', () => {
   it('turns a prompt and stream deltas into transcript items', async () => {
@@ -5688,5 +5688,273 @@ describe('v0.6.6 Piece 1: native-command steering, admission and completion corr
 
     releaseQuery?.({ kind: 'prompt', messageId: 'm1' })
     await Promise.all([submitting, cancelling])
+  })
+})
+
+
+describe('Shift+Tab permission switching (Piece 2B)', () => {
+  const CATALOG = {
+    options: [
+      { value: 'read-only', name: 'Read only', description: 'inspect only' },
+      { value: 'workspace-write', name: 'workspace-write' },
+      { value: 'danger-full-access', name: 'Danger Full Access', description: 'no prompts' },
+    ],
+    defaultPreset: 'workspace-write',
+  }
+  const PERMISSION_METHODS = [...FLARE_BRIDGE_METHODS, 'session/set-permission']
+  const pendingTarget = (): {
+    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({ name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {} })
+
+  const permissionFx = (
+    setHandler: (params: any) => unknown = params => ({ preset: params.preset }),
+    catalog: unknown = CATALOG,
+    methods: readonly string[] = PERMISSION_METHODS,
+  ) => {
+    let catalogCalls = 0
+    const fx = fakeConnection({
+      'permission/catalog': () => {
+        catalogCalls += 1
+        return catalog
+      },
+      'session/set-permission': setHandler,
+      'session/close': () => ({ closed: true }),
+    }, { methods })
+    return { ...fx, catalogCalls: () => catalogCalls }
+  }
+
+  it('caches permission/catalog per attached connection and refetches after the connection dies', async () => {
+    const fx = permissionFx()
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    expect(fx.catalogCalls()).toBe(1)
+    await controller.permissionCatalog()
+    await controller.permissionCatalog()
+    expect(fx.catalogCalls()).toBe(1)
+
+    // A connecting controller reuses the fetch afterConnectionBound starts on attach.
+    const deferred = SessionController.pending(pendingTarget() as never)
+    const live = permissionFx()
+    await deferred.attach(live.connection)
+    await vi.waitFor(() => { expect(deferred.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await deferred.permissionCatalog()
+    expect(live.catalogCalls()).toBe(1)
+    expect(live.calls.filter(call => call[0] === 'permission/catalog')).toHaveLength(1)
+
+    // Disconnect clears the cache: a later catalog read reaches the bridge again.
+    fx.exit({ code: 0, signal: null })
+    await controller.permissionCatalog()
+    expect(fx.catalogCalls()).toBe(2)
+  })
+
+  it('switches permissions mid-turn through session/set-permission and reports the applied preset', async () => {
+    const fx = permissionFx(params => ({ preset: params.preset === 'workspace-write' ? 'read-only' : params.preset }))
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    const sessionId = controller.getSnapshot().sessionId
+    fx.notify('session.status', { sessionId, status: 'running' })
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    const applied = await controller.setPermission('workspace-write')
+    expect(applied).toBe('read-only')
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    expect(controller.getSnapshot().inFlight).toBe(true)
+    expect(fx.calls.find(call => call[0] === 'session/set-permission')).toEqual([
+      'session/set-permission', { sessionId, preset: 'workspace-write' },
+    ])
+  })
+
+  it('does not apply a late set-permission answer to the session that replaced it', async () => {
+    let release: ((value: unknown) => void) | undefined
+    const gated = new Promise(resolve => { release = resolve })
+    const fx = permissionFx(params => params.preset === 'danger-full-access' ? gated : { preset: params.preset })
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    const before = controller.getSnapshot().sessionId
+    const switching = controller.setPermission('danger-full-access')
+    await vi.waitFor(() => { expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(true) })
+    await controller.newSession()
+    const after = controller.getSnapshot().sessionId
+    expect(after).not.toBe(before)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    release?.({ preset: 'danger-full-access' })
+    await expect(switching).resolves.toBe('danger-full-access')
+    expect(controller.getSnapshot().sessionId).toBe(after)
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+  })
+
+  it('refuses setPermission while a session switch is in flight', async () => {
+    const fx = permissionFx()
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    // Hold a switch open with a gated session/close, then call setPermission while switching.
+    let releaseClose: ((value: unknown) => void) | undefined
+    const closeGate = new Promise(resolve => { releaseClose = resolve })
+    const original = fx.connection.client.request.bind(fx.connection.client)
+    ;(fx.connection.client as { request: typeof original }).request = (method: string, params: unknown, options?: { signal?: AbortSignal }) => (
+      method === 'session/close' ? closeGate : original(method, params, options)
+    )
+    const switching = controller.newSession()
+    await vi.waitFor(() => { expect(controller.getSnapshot().switching).toBe(true) })
+    await expect(controller.setPermission('read-only')).rejects.toThrow('session switch already in progress')
+    expect(controller.getSnapshot().hint).toBe('switching session')
+    expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(false)
+    releaseClose?.({ closed: true })
+    await switching
+    expect(controller.getSnapshot().switching).toBe(false)
+  })
+
+  it('serializes coalesced cyclePermission calls that arrive while the catalog is still loading', async () => {
+    let releaseCatalog: ((value: unknown) => void) | undefined
+    const catalogGate = new Promise(resolve => { releaseCatalog = resolve })
+    const fx = fakeConnection({
+      'permission/catalog': () => catalogGate,
+      'session/set-permission': (params: any) => ({ preset: params.preset }),
+    }, { methods: PERMISSION_METHODS })
+    const controller = new SessionController(fx.connection)
+    const one = controller.cyclePermission()
+    const two = controller.cyclePermission()
+    releaseCatalog?.(CATALOG)
+    await expect(one).resolves.toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    await expect(two).resolves.toEqual({ preset: 'read-only', label: 'Read only' })
+    expect(fx.calls.filter(call => call[0] === 'permission/catalog')).toHaveLength(1)
+    expect(fx.calls.filter(call => call[0] === 'session/set-permission').map(call => (call[1] as { preset: string }).preset))
+      .toEqual(['danger-full-access', 'read-only'])
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+  })
+
+  it('clears the optimistic target on a session switch so a new session cycles from its own default', async () => {
+    let releaseOld: ((value: unknown) => void) | undefined
+    const oldGate = new Promise(resolve => { releaseOld = resolve })
+    let calls = 0
+    const fx = permissionFx((params: any) => {
+      calls += 1
+      return calls === 1 ? oldGate : { preset: params.preset }
+    })
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    const oldSession = controller.getSnapshot().sessionId
+    const staleCycle = controller.cyclePermission()
+    await vi.waitFor(() => { expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(true) })
+    await controller.newSession()
+    const newSession = controller.getSnapshot().sessionId
+    expect(newSession).not.toBe(oldSession)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    releaseOld?.({ preset: 'danger-full-access' })
+    await expect(staleCycle).resolves.toBeUndefined()
+    // New session starts its own cycle from its own default, not from the old optimistic target.
+    await expect(controller.cyclePermission()).resolves.toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    expect(controller.getSnapshot().sessionId).toBe(newSession)
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
+  })
+
+  it('refuses setPermission while connecting and queues nothing on DeferredConnection', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await expect(controller.setPermission('read-only')).rejects.toThrow(/connecting/i)
+    expect(await controller.cyclePermission()).toBeUndefined()
+    const fx = permissionFx()
+    await controller.attach(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(false)
+  })
+
+  it('refuses setPermission when the bridge does not advertise session/set-permission', async () => {
+    const fx = permissionFx(undefined, CATALOG, FLARE_BRIDGE_METHODS)
+    const controller = new SessionController(fx.connection)
+    await expect(controller.setPermission('read-only')).rejects.toThrow(/session\/set-permission/)
+    await expect(controller.cyclePermission()).resolves.toBeUndefined()
+    expect(fx.calls.some(call => call[0] === 'session/set-permission')).toBe(false)
+  })
+
+  it('cyclePermission advances through every preset in order, wraps, and uses display labels', async () => {
+    const fx = permissionFx()
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    expect(await controller.cyclePermission()).toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
+    expect(await controller.cyclePermission()).toEqual({ preset: 'read-only', label: 'Read only' })
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+    expect(await controller.cyclePermission()).toEqual({ preset: 'workspace-write', label: 'workspace-write' })
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+    expect(fx.calls.filter(call => call[0] === 'session/set-permission').map(call => call[1])).toEqual([
+      { sessionId: expect.any(String), preset: 'danger-full-access' },
+      { sessionId: expect.any(String), preset: 'read-only' },
+      { sessionId: expect.any(String), preset: 'workspace-write' },
+    ])
+    expect(fx.catalogCalls()).toBe(1)
+  })
+
+  it('cyclePermission advances from the catalog default for a custom or unknown preset, and needs two options', async () => {
+    const fx = permissionFx(undefined, CATALOG, [...FLARE_BRIDGE_METHODS, 'session/set-permission'])
+    // Drop catalog seeding by asking for the catalog manually while no preset is known.
+    ;(fx.connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/cancel', 'session/set-permission'] },
+    }
+    const controller = new SessionController(fx.connection)
+    await controller.permissionCatalog()
+    expect(controller.getSnapshot().permissionPreset).toBeUndefined()
+    // undefined -> defaultPreset (workspace-write) is the anchor, so advance to the next tier.
+    expect(await controller.cyclePermission()).toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    fx.notify('session.event', {
+      sessionId: controller.getSnapshot().sessionId,
+      event: { type: 'permission/preset', data: { preset: 'custom' } },
+    })
+    expect(await controller.cyclePermission()).toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+
+    // No usable default and an unknown preset: the cycle starts at options[0].
+    const noDefault = { options: CATALOG.options }
+    const bareFx = permissionFx(undefined, noDefault)
+    const bare = new SessionController(bareFx.connection)
+    await vi.waitFor(() => { expect(bare.getSnapshot().permissionPreset).toBeUndefined() })
+    expect(await bare.cyclePermission()).toEqual({ preset: 'read-only', label: 'Read only' })
+
+    // A single-option catalog cannot cycle and sends no RPC.
+    const oneFx = permissionFx(undefined, { options: [{ value: 'read-only', name: 'Read only' }], defaultPreset: 'read-only' })
+    const one = new SessionController(oneFx.connection)
+    await vi.waitFor(() => { expect(one.getSnapshot().permissionPreset).toBe('read-only') })
+    expect(await one.cyclePermission()).toBeUndefined()
+    expect(oneFx.calls.some(call => call[0] === 'session/set-permission')).toBe(false)
+  })
+
+  it('serializes coalesced cyclePermission calls so each advances one step in order', async () => {
+    const seen: string[] = []
+    let releaseFirst: ((value: unknown) => void) | undefined
+    const first = new Promise(resolve => { releaseFirst = resolve })
+    const fx = permissionFx(params => {
+      seen.push(params.preset)
+      if (seen.length === 1) return first
+      return { preset: params.preset }
+    })
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    const one = controller.cyclePermission()
+    const two = controller.cyclePermission()
+    await vi.waitFor(() => { expect(seen).toEqual(['danger-full-access']) })
+    // The second press is queued behind the first RPC and does not overtake it.
+    expect(seen).toHaveLength(1)
+    releaseFirst?.({ preset: 'danger-full-access' })
+    await expect(one).resolves.toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    await expect(two).resolves.toEqual({ preset: 'read-only', label: 'Read only' })
+    expect(seen).toEqual(['danger-full-access', 'read-only'])
+    expect(controller.getSnapshot().permissionPreset).toBe('read-only')
+  })
+
+  it('clears the optimistic cycle target on an RPC failure so the next press retries the same step', async () => {
+    const seen: string[] = []
+    let failed = false
+    const fx = permissionFx(params => {
+      seen.push(params.preset)
+      if (!failed) {
+        failed = true
+        return Promise.reject(new Error('bridge refused'))
+      }
+      return { preset: params.preset }
+    })
+    const controller = new SessionController(fx.connection)
+    await vi.waitFor(() => { expect(controller.getSnapshot().permissionPreset).toBe('workspace-write') })
+    await expect(controller.cyclePermission()).rejects.toThrow('bridge refused')
+    expect(controller.getSnapshot().permissionPreset).toBe('workspace-write')
+    await expect(controller.cyclePermission()).resolves.toEqual({ preset: 'danger-full-access', label: 'Danger Full Access' })
+    expect(seen).toEqual(['danger-full-access', 'danger-full-access'])
+    expect(controller.getSnapshot().permissionPreset).toBe('danger-full-access')
   })
 })

@@ -144,7 +144,7 @@ Key `dst exec` flags:
 - **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos` (`dsh-tui` profile); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
-- `Enter` send / steer while busy · `Tab` complete / queue while busy · `Alt+Enter` / `Ctrl+J` newline
+- `Enter` send / steer while busy · `Tab` complete / queue while busy · `Shift+Tab` cycle permission preset · `Alt+Enter` / `Ctrl+J` newline
 - `↑↓` history (navigates lines first in multi-line drafts) · `Ctrl+R` searchable prompt history
 - `@` ranked workspace file mentions · `!` local shell passthrough
 - `Ctrl+A`/`Home`, `Ctrl+E`/`End`, `Ctrl+K` line editing · `Ctrl+G` edit in `$EDITOR`

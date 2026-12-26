@@ -1907,7 +1907,6 @@ export async function runWorker({
       const partial = workerReturn.partial === true;
       if (diff !== undefined) {
         if (readOnlyNow()) return await discardReadOnly();
-        if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         // The batch merge reports its conflicts back through the join; only the last
         // joiner awaits it, so only that sibling sees them.
         // Handing the worktree to the batch hands over its lifetime too: an early
@@ -1923,6 +1922,13 @@ export async function runWorker({
         if (applied?.discarded === 'read-only') {
           completion = { outcome: 'failed', reason: READ_ONLY_DISCARD_SUMMARY };
           return `success: false\nSummary: ${READ_ONLY_DISCARD_SUMMARY}\n\n[0 file changes were applied to the repository; overlay changes were discarded]`;
+        }
+        // Record touched files only once the single apply actually accepted the overlay:
+        // a read-only discard must not leave the session's touched-file set naming paths
+        // that never reached the repository. Parallel batches record accepted
+        // `modified_paths` through the batcher's `onApplied` callback instead.
+        if (onModifyResult === undefined && sessionId !== undefined) {
+          addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         }
         // An early joiner gets `undefined` back: its worktree is queued with the batch
         // and applied only when the last sibling reports, so its result must not imply

@@ -256,7 +256,7 @@ function approvalReason(verdictReason, action, structured) {
  * preset). DSH's approval service rejects requests before dispatch under this
  * policy, so a flare worker must honor full access itself instead of asking.
  */
-function approvalPolicyIsNever(approval, agent) {
+export function approvalPolicyIsNever(approval, agent) {
   if (approval === undefined || agent?.session === undefined) return false;
   try {
     const policy = typeof approval.effectivePolicy === 'function'
@@ -367,7 +367,7 @@ export function createWorkerAuthorizer({
         }
       : await screener.screen(action, capabilities, signal);
     // The approval policy can switch while SystemOne screening is in flight (for
-    // example Alt+Tab to danger-full-access). Re-read it here so a full-access
+    // example Shift+Tab to danger-full-access). Re-read it here so a full-access
     // switch auto-allows instead of falling through to `approval.request`, which
     // dsh-user-approval auto-rejects under `never`. An untrusted endpoint still
     // requires manual approval: `!untrusted` is mandatory for the auto-allow.
