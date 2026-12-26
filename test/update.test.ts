@@ -3474,9 +3474,11 @@ describe('runUpdate: interrupt-time rollback and rollback reinstall failures (M3
     })).toBe(1)
     // The verification caught the re-attach that claimed success while leaving HEAD where it
     // was (v0.6.5 N26): the live post-failure HEAD is reported, both completed mutations are
-    // named, and the repair is the guarded protected checkout — no unconditional update-ref.
+    // named, and a HEAD left off the target is flagged diverged (v0.6.5 Piece 7 review) so
+    // the guidance asks for reconciliation and names the guarded retry — no unconditional
+    // update-ref.
     expect(io.errors).toEqual([
-      `update failed: npm run build failed: tsc failed; rollback failed (after rollback HEAD is at ${MOVED.slice(0, 12)} (detached HEAD) instead of ${HEAD.slice(0, 12)} on main — the worktree was moved to ${HEAD.slice(0, 12)} and refs/heads/main is already at ${HEAD.slice(0, 12)}, but re-attaching HEAD to main did not land; rebuild dist/ after re-attaching) — HEAD is at ${MOVED.slice(0, 12)} (detached HEAD) and the previous commit is ${HEAD.slice(0, 12)}; recover with: cd ${root} && git checkout --no-overwrite-ignore main && npm run build`,
+      `update failed: npm run build failed: tsc failed; rollback failed (after rollback HEAD is at ${MOVED.slice(0, 12)} (detached HEAD) instead of ${HEAD.slice(0, 12)} on main — the worktree was moved to ${HEAD.slice(0, 12)} and refs/heads/main is already at ${HEAD.slice(0, 12)}, but re-attaching HEAD to main did not land; rebuild dist/ after re-attaching) — HEAD is at ${MOVED.slice(0, 12)} (detached HEAD) and the previous commit is ${HEAD.slice(0, 12)}; branch main and HEAD must be reconciled before rolling back (inspect with git log, preserve the moved tip with git branch before-rollback ${HEAD.slice(0, 12)}), then retry: dst update --rollback ${HEAD}`,
     ])
     expect(io.errors.join('\n')).not.toContain('rolled back to')
     expect(io.errors.join('\n')).not.toContain('git update-ref')
@@ -5166,6 +5168,41 @@ describe('runUpdate: rollback phase, occupancy and tip verification (v0.6.5 N08,
     const message = io.errors.join('\n')
     expect(message).toContain('another worktree')
     expect(message).toContain(other)
+    // Occupied branch: the guidance switches/detaches the branch in the other worktree first
+    // and retries the guarded rollback — never a `git update-ref` or a `git checkout` of the
+    // branch another worktree holds (v0.6.5 Piece 7 review).
+    expect(message).toContain('switch or detach main in that worktree first')
+    expect(message).toContain(`dst update --rollback ${previous}`)
+    expect(message).not.toContain('git update-ref')
+    expect(message).not.toContain('git checkout --no-overwrite-ignore')
+  }, 30_000)
+
+  it('fails closed when git worktree list cannot report occupancy (N10 review)', async () => {
+    const { source, checkout, previous, env, git } = realRollbackFixture()
+    await advanceToIncoming(checkout, source, env)
+    const moved = git(['rev-parse', 'main'], checkout)
+    const runner: UpdateRunner = async (cmd, args, opts) => {
+      if (cmd === 'npm' || cmd === 'pnpm') {
+        if (args[0] === 'run' && args[1] === 'build') touchDist(checkout)
+        return { ...OK }
+      }
+      if (cmd === 'git' && args.join(' ') === 'worktree list --porcelain') {
+        return { ok: false, status: 128, stdout: '', stderr: 'fatal: worktree list failed' }
+      }
+      return await defaultRunner(cmd, args, { ...opts, env })
+    }
+    const io = collect()
+    expect(await runUpdate({
+      packageRoot: checkout, currentVersion: '0.6.0', repo: source, env, runner,
+      stdout: io.stdout, stderr: io.stderr, rollback: previous,
+    })).toBe(1)
+    // The probe failed closed before the CAS: the branch tip was never moved and the
+    // checkout is still detached at the rollback target.
+    expect(git(['rev-parse', 'refs/heads/main'], checkout)).toBe(moved)
+    expect(git(['rev-parse', 'HEAD'], checkout)).toBe(previous)
+    const message = io.errors.join('\n')
+    expect(message).toContain('cannot verify worktree occupancy for branch main')
+    expect(message).toContain('git worktree list failed')
   }, 30_000)
 
   it('reports completed mutations and a guarded repair when reattaching HEAD fails (N26)', async () => {
@@ -5197,7 +5234,10 @@ describe('runUpdate: rollback phase, occupancy and tip verification (v0.6.5 N08,
     expect(message).toContain(`worktree detached at ${previous.slice(0, 12)} and refs/heads/main already moved to ${previous.slice(0, 12)}`)
     expect(message).toContain('re-attaching HEAD to branch main failed')
     expect(message).toContain('still needs rebuilding')
-    expect(message).toContain('git checkout --no-overwrite-ignore main && npm run build')
+    // The guarded repair command is printed ONCE — by the caller's guidance, never also
+    // duplicated inside the phase summary (v0.6.5 Piece 7 review).
+    expect(message.split('git checkout --no-overwrite-ignore main && npm run build')).toHaveLength(2)
+    expect(message.split('git checkout --no-overwrite-ignore main')).toHaveLength(2)
     // The guarded repair never prints an unconditional `git update-ref`.
     expect(message).not.toContain('git update-ref')
   }, 30_000)
@@ -5239,6 +5279,12 @@ describe('runUpdate: rollback phase, occupancy and tip verification (v0.6.5 N08,
     expect(message).toContain(`HEAD is now at ${previous.slice(0, 12)} (detached HEAD)`)
     expect(message).toContain(`refs/heads/main is at ${moved.slice(0, 12)}`)
     expect(message).toContain('reconciled')
+    // The preserved tip is the moved branch tip (B), and the guarded retry targets the
+    // rollback target (A) — never `currentHead` (v0.6.5 Piece 7 review).
+    expect(message).toContain(`git branch before-rollback ${moved.slice(0, 12)}`)
+    expect(message).not.toContain(`git branch before-rollback ${previous.slice(0, 12)}`)
+    expect(message).toContain(`dst update --rollback ${previous}`)
+    expect(message).not.toContain(`dst update --rollback ${moved}`)
     expect(message).not.toContain('git update-ref')
   }, 30_000)
 })

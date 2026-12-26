@@ -2016,24 +2016,30 @@ function canonicalDirectoryPath(dir: string): string {
   }
 }
 
+/** Result of one worktree-occupancy probe: fail closed when git cannot answer (v0.6.5 N10). */
+type BranchOccupancy =
+  | { ok: true; occupiedBy?: string }
+  | { ok: false; error: string }
+
 /**
- * The OTHER worktree that has `branchRef` checked out, or `undefined` when none does
- * (v0.6.5 N10).
+ * Whether ANOTHER worktree has `branchRef` checked out (v0.6.5 N10).
  *
  * Moving a branch another worktree has checked out leaves that worktree's `HEAD`, index and
  * working tree describing a commit its ref no longer names. `git worktree list --porcelain`
  * is the only occupancy view Git offers without touching the branch, so both the rollback's
  * ref move and its reattachment consult it first. The checkout itself is excluded by
- * canonical path (`realpath` so a symlinked parent does not read as another worktree).
+ * canonical path (`realpath` so a symlinked parent does not read as another worktree). When
+ * the listing itself fails the probe FAILS CLOSED (`{ ok: false }`): a branch whose occupancy
+ * cannot be verified is never moved.
  */
 async function branchOccupiedByOtherWorktree(
   plainRunner: UpdateRunner,
   packageRoot: string,
   env: NodeJS.ProcessEnv,
   branchRef: string,
-): Promise<string | undefined> {
+): Promise<BranchOccupancy> {
   const listed = await plainRunner('git', ['worktree', 'list', '--porcelain'], { cwd: packageRoot, env, timeoutMs: 30_000 })
-  if (!listed.ok) return undefined
+  if (!listed.ok) return { ok: false, error: describeFailure(listed) }
   const self = canonicalDirectoryPath(packageRoot)
   let worktree: string | undefined
   for (const rawLine of listed.stdout.split('\n')) {
@@ -2044,9 +2050,9 @@ async function branchOccupiedByOtherWorktree(
     }
     if (!line.startsWith('branch ') || worktree === undefined || worktree.length === 0) continue
     if (line.slice('branch '.length).trim() !== branchRef) continue
-    if (canonicalDirectoryPath(worktree) !== self) return worktree
+    if (canonicalDirectoryPath(worktree) !== self) return { ok: true, occupiedBy: worktree }
   }
-  return undefined
+  return { ok: true }
 }
 
 /** The checkout's live HEAD commit and symbolic branch, read through a runner. */
@@ -2168,11 +2174,17 @@ async function rollbackWorktreeProtected(params: {
       )
     }
     const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
-    if (occupied !== undefined) {
+    if (!occupied.ok) {
       return settle(
         false,
-        `branch ${branch} is checked out in another worktree (${occupied}) — HEAD was left detached at ${at} rather than attached to ${branch}`,
-        { branchOccupiedBy: occupied },
+        `cannot verify worktree occupancy for branch ${branch} (git worktree list failed: ${occupied.error}) — ${branchRef} was left untouched and HEAD was left where it was rather than attached to ${branch}`,
+      )
+    }
+    if (occupied.occupiedBy !== undefined) {
+      return settle(
+        false,
+        `branch ${branch} is checked out in another worktree (${occupied.occupiedBy}) — HEAD was left where it was rather than attached to ${branch}`,
+        { branchOccupiedBy: occupied.occupiedBy },
       )
     }
     const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
@@ -2192,11 +2204,17 @@ async function rollbackWorktreeProtected(params: {
       return settle(false, `branch ${branch} moved to ${liveTip.slice(0, 12)} instead of ${at}`, { diverged: true })
     }
     const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
-    if (occupied !== undefined) {
+    if (!occupied.ok) {
       return settle(
         false,
-        `branch ${branch} is checked out in another worktree (${occupied}) — HEAD was left detached at ${at}`,
-        { branchOccupiedBy: occupied },
+        `cannot verify worktree occupancy for branch ${branch} (git worktree list failed: ${occupied.error}) — HEAD was left where it was rather than attached to ${branch}`,
+      )
+    }
+    if (occupied.occupiedBy !== undefined) {
+      return settle(
+        false,
+        `branch ${branch} is checked out in another worktree (${occupied.occupiedBy}) — HEAD was left where it was rather than attached to ${branch}`,
+        { branchOccupiedBy: occupied.occupiedBy },
       )
     }
     const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
@@ -2213,11 +2231,17 @@ async function rollbackWorktreeProtected(params: {
   // Occupancy before the ref move (v0.6.5 N10): another worktree that acquired the branch
   // must not have it moved out from under its HEAD/index.
   const occupiedBeforeMove = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
-  if (occupiedBeforeMove !== undefined) {
+  if (!occupiedBeforeMove.ok) {
     return settle(
       false,
-      `branch ${branch} was checked out in another worktree (${occupiedBeforeMove}) before ${branchRef} could be moved — ${branchRef} stays at ${expected.slice(0, 12)} and HEAD is detached at ${at}`,
-      { branchOccupiedBy: occupiedBeforeMove },
+      `cannot verify worktree occupancy for branch ${branch} (git worktree list failed: ${occupiedBeforeMove.error}) before ${branchRef} could be moved — ${branchRef} stays at ${expected.slice(0, 12)} and HEAD is detached at ${at}`,
+    )
+  }
+  if (occupiedBeforeMove.occupiedBy !== undefined) {
+    return settle(
+      false,
+      `branch ${branch} was checked out in another worktree (${occupiedBeforeMove.occupiedBy}) before ${branchRef} could be moved — ${branchRef} stays at ${expected.slice(0, 12)} and HEAD is detached at ${at}`,
+      { branchOccupiedBy: occupiedBeforeMove.occupiedBy },
     )
   }
   // Step B: move the branch to the target only when its tip is still the commit the caller
@@ -2227,11 +2251,13 @@ async function rollbackWorktreeProtected(params: {
   if (!update.ok) {
     const liveTip = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
     const occupied = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
-    const restore = occupied === undefined
+    const restore = occupied.ok && occupied.occupiedBy === undefined
       ? await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
       : undefined
     const note = restore === undefined
-      ? ` (HEAD stays detached at ${at}: branch ${branch} is checked out in ${occupied})`
+      ? occupied.ok
+        ? ` (HEAD stays detached at ${at}: branch ${branch} is checked out in ${occupied.occupiedBy})`
+        : ` (HEAD stays detached at ${at}: could not verify worktree occupancy for ${branch}: ${occupied.error})`
       : restore.ok ? '' : ` (restoring HEAD to ${branch} also failed: ${describeFailure(restore)})`
     return settle(
       false,
@@ -2244,7 +2270,19 @@ async function rollbackWorktreeProtected(params: {
   phases.refUpdated = true
   // Step C: re-verify occupancy and the branch tip before re-attaching (v0.6.5 N10, N27).
   const occupiedAfterMove = await branchOccupiedByOtherWorktree(plainRunner, packageRoot, env, branchRef)
-  if (occupiedAfterMove !== undefined) {
+  if (!occupiedAfterMove.ok) {
+    // Occupancy could not be verified after the CAS: put the branch back (CAS against the
+    // target we just wrote) so no unverifiable worktree is left with a moved branch.
+    const revert = await plainRunner('git', ['update-ref', '-m', 'dst update rollback revert', branchRef, expected, target], { cwd: packageRoot, env })
+    const revertNote = revert.ok
+      ? `reverted ${branchRef} to ${expected.slice(0, 12)}`
+      : `could not revert ${branchRef} to ${expected.slice(0, 12)} (${describeFailure(revert)})`
+    return settle(
+      false,
+      `could not verify worktree occupancy for branch ${branch} before HEAD could re-attach (git worktree list failed: ${occupiedAfterMove.error}) — ${revertNote}; HEAD stays detached at ${at}`,
+    )
+  }
+  if (occupiedAfterMove.occupiedBy !== undefined) {
     // Another worktree acquired the branch right after the CAS: put the branch back (CAS
     // against the target we just wrote) so that worktree's HEAD/index are not left mismatched.
     const revert = await plainRunner('git', ['update-ref', '-m', 'dst update rollback revert', branchRef, expected, target], { cwd: packageRoot, env })
@@ -2253,8 +2291,8 @@ async function rollbackWorktreeProtected(params: {
       : `could not revert ${branchRef} to ${expected.slice(0, 12)} (${describeFailure(revert)})`
     return settle(
       false,
-      `another worktree (${occupiedAfterMove}) acquired branch ${branch} before HEAD could re-attach — ${revertNote}; HEAD stays detached at ${at}`,
-      { branchOccupiedBy: occupiedAfterMove },
+      `another worktree (${occupiedAfterMove.occupiedBy}) acquired branch ${branch} before HEAD could re-attach — ${revertNote}; HEAD stays detached at ${at}`,
+      { branchOccupiedBy: occupiedAfterMove.occupiedBy },
     )
   }
   const tipBeforeAttach = await readLiveRefTip(plainRunner, packageRoot, env, branchRef)
@@ -2267,9 +2305,11 @@ async function rollbackWorktreeProtected(params: {
   }
   const reattach = await plainRunner('git', ['checkout', '--no-overwrite-ignore', '--quiet', branch], { cwd: packageRoot, env })
   if (!reattach.ok) {
+    // The guarded repair command is appended ONCE by the caller's guidance
+    // (`manualRollbackCommand`), so the phase summary here does not repeat it (v0.6.5 N26).
     return settle(
       false,
-      `worktree detached at ${at} and ${branchRef} already moved to ${at}, but re-attaching HEAD to branch ${branch} failed (${describeFailure(reattach)}) — the dist/ for ${at} still needs rebuilding; once the cause is cleared re-attach with: cd ${shellQuote(packageRoot)} && git checkout --no-overwrite-ignore ${shellQuote(branch)} && npm run build`,
+      `worktree detached at ${at} and ${branchRef} already moved to ${at}, but re-attaching HEAD to branch ${branch} failed (${describeFailure(reattach)}) — the dist/ for ${at} still needs rebuilding`,
     )
   }
   phases.attached = true
@@ -2279,7 +2319,14 @@ async function rollbackWorktreeProtected(params: {
     const detail = phases.refUpdated && branchRef !== undefined
       ? ` — the worktree was moved to ${at} and ${branchRef} is already at ${at}, but re-attaching HEAD to ${branch} did not land; rebuild dist/ after re-attaching`
       : ''
-    return settle(false, `after rollback HEAD is at ${where} instead of ${at} on ${branch}${detail}`)
+    // A microsecond race moving the branch between the tip check and the checkout lands
+    // here with HEAD off the target: flag it diverged so the caller prints reconciliation
+    // guidance instead of a `git update-ref` recipe (v0.6.5 N27).
+    return settle(
+      false,
+      `after rollback HEAD is at ${where} instead of ${at} on ${branch}${detail}`,
+      final.head !== target ? { diverged: true } : {},
+    )
   }
   return settle(true, '')
 }
@@ -2393,9 +2440,20 @@ async function updateRollbackTo(ctx: {
       : ''
     const diverged = move.diverged === true
       || (branch !== null && liveTip !== undefined && liveTip.length > 0 && liveTip !== target && liveTip !== currentHead)
-    const guidance = diverged
-      ? ` branch ${branch ?? 'HEAD'} and HEAD must be reconciled before re-attaching (inspect with git log, preserve the moved tip with git branch before-rollback ${liveHead}, then retry: dst update --rollback ${shellQuote(currentHead)})`
-      : ` recover with: ${manualRollbackCommand(packageRoot, branch, target, liveTip)}`
+    // The moved tip the user must preserve is the branch tip when one exists, else HEAD:
+    // when HEAD stays detached at the target while `refs/heads/<branch>` moved, the tip to
+    // preserve is the branch tip, and the retry targets the ROLLBACK TARGET, not the commit
+    // being rolled back from (v0.6.5 Piece 7 review).
+    const preservedRaw = liveTip !== undefined && liveTip.length > 0 ? liveTip : liveHeadRaw
+    const preservedTip = preservedRaw.length > 0 ? preservedRaw.slice(0, 12) : liveHead
+    // A branch another worktree holds must be switched off there first: no `git update-ref`
+    // or `git checkout <branch>` recipe may run against an occupied branch (v0.6.5 N10).
+    const occupiedBy = move.branchOccupiedBy
+    const guidance = occupiedBy !== undefined && branch !== null
+      ? ` branch ${branch} is checked out in another worktree (${occupiedBy}) — switch or detach ${branch} in that worktree first, then retry: dst update --rollback ${shellQuote(target)}`
+      : diverged
+        ? ` branch ${branch ?? 'HEAD'} and HEAD must be reconciled before re-attaching (inspect with git log, preserve the moved tip with git branch before-rollback ${preservedTip}, then retry: dst update --rollback ${shellQuote(target)})`
+        : ` recover with: ${manualRollbackCommand(packageRoot, branch, target, liveTip)}`
     return failed(`cannot roll back to ${at}: ${failure}; HEAD is now at ${liveWhere}${tipNote};${guidance} — the checkout's previous HEAD was ${current}`)
   }
 
@@ -2802,9 +2860,16 @@ async function updateCheckout(ctx: ModeContext): Promise<number> {
       const tipNote = liveTip !== undefined && liveTip.length > 0 && liveTip !== previousHead
         ? ` and refs/heads/${previousBranch} is at ${liveTip.slice(0, 12)}`
         : ''
-      const guidance = diverged
-        ? ` branch ${previousBranch} and HEAD must be reconciled before rolling back (inspect with git log, preserve the moved tip with git branch before-rollback ${(liveTip ?? '').slice(0, 12)}), then retry: dst update --rollback ${shellQuote(previousHead)}`
-        : ` recover with: ${manualRollbackCommand(packageRoot, previousBranch, previousHead, liveTip)}`
+      // A branch another worktree holds must be switched off there first: no `git update-ref`
+      // or `git checkout <branch>` recipe may run against an occupied branch (v0.6.5 N10).
+      const occupiedBy = restoreMove.branchOccupiedBy
+      const preservedTipRaw = liveTip !== undefined && liveTip.length > 0 ? liveTip : liveState.head
+      const preservedTip = preservedTipRaw.length > 0 ? preservedTipRaw.slice(0, 12) : 'an unknown commit'
+      const guidance = occupiedBy !== undefined && previousBranch !== null
+        ? ` branch ${previousBranch} is checked out in another worktree (${occupiedBy}) — switch or detach ${previousBranch} in that worktree first, then retry: dst update --rollback ${shellQuote(previousHead)}`
+        : diverged
+          ? ` branch ${previousBranch} and HEAD must be reconciled before rolling back (inspect with git log, preserve the moved tip with git branch before-rollback ${preservedTip}), then retry: dst update --rollback ${shellQuote(previousHead)}`
+          : ` recover with: ${manualRollbackCommand(packageRoot, previousBranch, previousHead, liveTip)}`
       reportRollback(`${label}; rollback failed (${gitFailure}) — HEAD is at ${describeHead(liveState)}${tipNote} and the previous commit is ${restoreLabel};${guidance}${distNote}`)
       return code
     }
