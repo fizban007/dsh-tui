@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -65,7 +65,10 @@ describe('NODE_ENV before React/Ink load (v0.5.6 Phase 1, deliverable 4)', () =>
     delete process.env.NODE_ENV
     const version = await runCli(['--version'])
     expect(version.code).toBe(0)
-    expect(version.out).toBe('0.5.5')
+    // `--version` reports the package's own version, so the expectation tracks a release
+    // bump instead of pinning a stale literal.
+    const released = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
+    expect(version.out).toBe(released)
     // A non-TUI command leaves the caller's environment alone: it never needed React.
     expect(process.env.NODE_ENV).toBeUndefined()
     expect(probe.moduleLoads).toBe(0)
