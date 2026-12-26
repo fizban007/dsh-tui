@@ -5819,3 +5819,167 @@ describe('rewind refuses a pruned checkpoint tree before forking (review B11)', 
     }
   })
 })
+
+/**
+ * The connecting TUI shell (v0.6.2 Pass 2 P4): a `SessionController.pending(target)` exists
+ * before `connect()` resolves. Its state names the target (`connecting: true`), the
+ * composer accepts input that queues and dispatches once `attach(connection)` adopts the
+ * live connection, and a controller closed before the connection arrives never leaks it.
+ */
+describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 P4)', () => {
+  const pendingTarget = (overrides: Record<string, unknown> = {}): {
+    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({
+    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {}, ...overrides,
+  })
+
+  it('exists before any connection with a connecting state that names the target', () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const state = controller.getSnapshot()
+    expect(state.connecting).toBe(true)
+    expect(state.target).toBe('flare')
+    expect(state.profile).toBe('flare')
+    expect(state.cwd).toBe('/tmp')
+    // A provisional banner is there from the first frame (rendered in the live region
+    // while connecting) and the profile resolves by the target's profile name.
+    expect(state.items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare' })
+    expect(state.bridgeMethods).toEqual([])
+    expect(controller.profile.id).toBe('flare')
+    expect(controller.nativeCommandNames()).toBeUndefined()
+  })
+
+  it('queues an early prompt and dispatches it on attach, hydrating in place', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const before = controller.getSnapshot()
+    const sessionId = before.sessionId
+    const bannerId = before.items[0]!.id
+
+    // Typing + Enter while still connecting: resolves immediately, shows the echo in the
+    // live tail (a pending echo) and reaches no RPC.
+    await controller.submit('early prompt')
+    const queued = controller.getSnapshot()
+    const echo = queued.items.find(item => item.kind === 'user')
+    expect(echo).toMatchObject({ kind: 'user', text: 'early prompt' })
+    expect(queued.pendingEchoIds).toContain(echo!.id)
+    expect(queued.connecting).toBe(true)
+
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    const attached = controller.getSnapshot()
+    expect(attached.connecting).toBe(false)
+    // Hydrated in place: same session, same banner item, real route/model from the bridge.
+    expect(attached.sessionId).toBe(sessionId)
+    expect(attached.items[0]).toMatchObject({ kind: 'banner', id: bannerId, model: 'local-model', provider: 'flare' })
+    // The connection's capabilities and profile resolution took effect on attach.
+    expect(attached.bridgeMethods).toContain('permission/catalog')
+    expect(controller.profile.id).toBe('flare')
+    // The queued prompt was dispatched against the attached connection.
+    await vi.waitFor(() => {
+      expect(calls.some(call => call[0] === 'session/query')).toBe(true)
+    })
+    const query = calls.find(call => call[0] === 'session/query')
+    expect(query?.[1]).toMatchObject({ sessionId, contentBlocks: [{ type: 'text', text: 'early prompt' }] })
+    // The prompt is now a settled user row (no longer a pending echo), and live
+    // notifications from the attached child reach the controller.
+    expect(controller.getSnapshot().pendingEchoIds ?? []).toEqual([])
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.getSnapshot().status).toBe('running')
+  })
+
+  it('holds a second early prompt as a queued follow-up instead of dropping it', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('first prompt')
+    await controller.submit('second prompt')
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+    const { connection, calls } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    await vi.waitFor(() => {
+      const queries = calls.filter(call => call[0] === 'session/query')
+      expect(queries).toHaveLength(1)
+      expect(queries[0]?.[1]).toMatchObject({ contentBlocks: [{ type: 'text', text: 'first prompt' }] })
+    })
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['second prompt'])
+  })
+
+  it('runs a registered startup resume before the queued prompt, which lands in the resumed session', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    controller.registerStartupTask(async () => { await controller.resumeSession('old-session') })
+    const { connection, calls } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.submit('early prompt')
+    await controller.attach(connection)
+    // The resume ran first: the session is the resumed one, not the provisional uuid.
+    expect(controller.getSnapshot().sessionId).toBe('old-session')
+    await vi.waitFor(() => {
+      expect(calls.some(call => call[0] === 'session/query')).toBe(true)
+    })
+    const query = calls.find(call => call[0] === 'session/query')
+    expect(query?.[1]).toMatchObject({ sessionId: 'old-session', contentBlocks: [{ type: 'text', text: 'early prompt' }] })
+    expect(controller.getSnapshot().items.some(item => item.kind === 'user' && item.text === 'early prompt')).toBe(true)
+  })
+
+  it('drops queued prompts and echoes when cancel arrives while connecting', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    await controller.submit('cancel me')
+    expect(controller.getSnapshot().items.some(item => item.kind === 'user')).toBe(true)
+    await controller.cancel()
+    expect(controller.getSnapshot().items.some(item => item.kind === 'user')).toBe(false)
+    expect(controller.getSnapshot().pendingEchoIds ?? []).toEqual([])
+    expect(controller.getSnapshot().stopping).toBe(false)
+    const { connection, calls } = fakeConnection({
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+    })
+    await controller.attach(connection)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(calls.filter(call => call[0] === 'session/query')).toEqual([])
+  })
+
+  it('closes a late connection and rejects queued RPCs when closed before attach', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const pendingList = controller.listSessions({ limit: 1 })
+    await controller.close()
+    await expect(pendingList).rejects.toThrow(/connection closed/)
+    const { connection, calls } = fakeConnection()
+    let closed = 0
+    connection.close = async () => { closed += 1 }
+    await controller.attach(connection)
+    expect(closed).toBe(1)
+    expect(calls).toEqual([])
+    expect(controller.getSnapshot().connecting).toBe(false)
+  })
+
+  it('flushes an RPC queued while connecting onto the attached connection', async () => {
+    const controller = SessionController.pending(pendingTarget() as never)
+    const { connection, calls } = fakeConnection({
+      'session/list': () => ({ sessions: [{ sessionId: 's1', cwd: '/tmp', createdAt: 1, title: 'earlier', preview: 'p' }], total: 1 }),
+    })
+    const listing = controller.listSessions({ limit: 1 })
+    await Promise.resolve()
+    // The placeholder holds the request until the real connection exists.
+    expect(calls).toEqual([])
+    await controller.attach(connection)
+    await expect(listing).resolves.toHaveLength(1)
+    expect(calls.find(call => call[0] === 'session/list')).toEqual(['session/list', { limit: 1 }])
+  })
+
+  it('re-resolves the profile capability-first and native commands on attach', async () => {
+    const controller = SessionController.pending(pendingTarget({ name: 'dsh-tui', profile: 'dsh-tui' }) as never)
+    expect(controller.profile.id).toBe('dst')
+    const { connection } = fakeConnection({}, { target: { name: 'dsh-tui', profile: 'dsh-tui' } })
+    ;(connection as unknown as { rows: unknown }).rows = [
+      { id: 'permission-presets', name: '@deepseek-ai/dsh-permission-presets', disabled: false, config: {} },
+    ]
+    await controller.attach(connection)
+    // The bridge advertises flare/* verbs, so the capability-first rule wins over the name.
+    expect(controller.profile.id).toBe('flare')
+    expect((controller.getSnapshot().profileExtension as { id?: string }).id).toBe('flare')
+    expect(controller.nativeCommandNames()?.has('/permission')).toBe(true)
+    expect(controller.getSnapshot().bridgeMethods).toContain('flare/btw')
+  })
+})

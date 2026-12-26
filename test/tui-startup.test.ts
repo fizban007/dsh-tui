@@ -1,0 +1,295 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { runTui, type TuiRenderHandle } from '../src/tui.js'
+import { footerLine } from '../src/ui/chrome.js'
+import { SessionController } from '../src/ui/controller.js'
+import { plain } from '../src/ui/lines.js'
+import { resetTuiExiting } from '../src/ui/shutdown.js'
+import { PALETTES } from '../src/ui/theme.js'
+import type { Connection } from '../src/dsh/connection.js'
+import type { ResolvedTarget } from '../src/types.js'
+import { makeFakeConnection } from './support/fixtures.js'
+
+/**
+ * Startup overlap and the connecting shell (v0.6.2 Pass 2 P2 + P4).
+ *
+ * `runTui` starts `connect()` in parallel with the theme probe, mounts `<App />` on a
+ * `SessionController.pending` shell before the connection resolves, queues any early prompt
+ * until `attach()`, hydrates the banner in place, and tears everything down cleanly on a
+ * signal or a failed connect.
+ */
+
+const target: ResolvedTarget = {
+  name: 'flare',
+  profile: 'flare',
+  cwd: '/tmp',
+  dshHome: '/tmp/.dsh',
+  patches: [],
+  env: { FLARE_API_KEY: 'sk-connect-secret-12345678' },
+}
+
+const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 20) })
+
+async function waitFor(condition: () => boolean, attempts = 800): Promise<void> {
+  for (let attempt = 0; attempt < attempts && !condition(); attempt += 1) {
+    await new Promise(resolve => { setTimeout(resolve, 5) })
+  }
+  if (!condition()) throw new Error('condition was not met in time')
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+interface MountedApp {
+  controller: SessionController
+  options: { exitOnCtrlC?: boolean; maxFps?: number }
+  unmounts: number
+  handle: TuiRenderHandle
+}
+
+/** A `renderApp` stand-in: records every mount so remounts are visible, unmount resolves. */
+function fakeRenderApp(): { mounts: MountedApp[]; renderApp: (element: React.ReactElement, options: { exitOnCtrlC: boolean; maxFps: number }) => TuiRenderHandle } {
+  const mounts: MountedApp[] = []
+  return {
+    mounts,
+    renderApp: (element, options) => {
+      const props = element.props as { controller: SessionController }
+      let finish: () => void = () => {}
+      const exit = new Promise<unknown>((resolve) => { finish = () => resolve(undefined) })
+      const entry: MountedApp = {
+        controller: props.controller,
+        options,
+        unmounts: 0,
+        handle: {
+          waitUntilExit: () => exit,
+          unmount: () => {
+            entry.unmounts += 1
+            finish()
+          },
+        },
+      }
+      mounts.push(entry)
+      return entry.handle
+    },
+  }
+}
+
+/** Pretend stdin/stdout are a TTY for one test, restoring the real values afterwards. */
+function stubTty(): () => void {
+  const undo: Array<() => void> = []
+  for (const stream of [process.stdin, process.stdout] as unknown as Array<Record<string, unknown>>) {
+    const had = Object.prototype.hasOwnProperty.call(stream, 'isTTY')
+    const before = stream.isTTY
+    Object.defineProperty(stream, 'isTTY', { value: true, configurable: true, writable: true })
+    undo.push(() => {
+      if (had) Object.defineProperty(stream, 'isTTY', { value: before, configurable: true, writable: true })
+      else delete stream.isTTY
+    })
+  }
+  return () => { for (const step of undo.reverse()) step() }
+}
+
+let configHome = ''
+let savedConfigHome: string | undefined
+let savedProgramStatus: string | undefined
+
+beforeEach(() => {
+  configHome = mkdtempSync(join(tmpdir(), 'dsh-tui-startup-'))
+  savedConfigHome = process.env.XDG_CONFIG_HOME
+  savedProgramStatus = process.env.DSH_TUI_PROGRAM_STATUS
+  process.env.XDG_CONFIG_HOME = configHome
+  process.env.DSH_TUI_PROGRAM_STATUS = '0'
+  resetTuiExiting()
+})
+
+afterEach(() => {
+  if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME
+  else process.env.XDG_CONFIG_HOME = savedConfigHome
+  if (savedProgramStatus === undefined) delete process.env.DSH_TUI_PROGRAM_STATUS
+  else process.env.DSH_TUI_PROGRAM_STATUS = savedProgramStatus
+  resetTuiExiting()
+  vi.restoreAllMocks()
+  rmSync(configHome, { recursive: true, force: true })
+})
+
+describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P4)', () => {
+  it('mounts the Connecting… shell before connect resolves, queues an early prompt and hydrates in place', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const mount = mounts[0]!
+      const controller = mount.controller
+      // The shell is up while `connect()` is still pending.
+      expect(controller.getSnapshot().connecting).toBe(true)
+      expect(mounts).toHaveLength(1)
+      // 60 fps, Ctrl+C handled by the app (unchanged Ink options).
+      expect(mount.options).toEqual({ exitOnCtrlC: false, maxFps: 60 })
+
+      // The footer carries the connecting status instead of the idle hint.
+      const footer = plain(footerLine(
+        controller.getSnapshot(), PALETTES.dark, 120, { text: '? for shortcuts', flash: false },
+      ).spans)
+      expect(footer).toContain('Connecting to flare…')
+      expect(footer).not.toContain('? for shortcuts')
+
+      // A provisional banner is on screen, and its id is the one hydration must keep.
+      const banner = controller.getSnapshot().items[0]
+      expect(banner?.kind).toBe('banner')
+      const bannerId = banner?.id
+
+      // The composer is live: a prompt submitted while connecting is held, not sent.
+      const queries: Array<Record<string, any>> = []
+      await controller.submit('early prompt')
+      expect(queries).toHaveLength(0)
+      expect(mount.unmounts).toBe(0)
+
+      // `connect()` resolves: the prompt dispatches, the state stops connecting, and the
+      // banner is hydrated IN PLACE (same item id, same mount — no Ink remount).
+      const fake = makeFakeConnection({
+        'session/query': (params) => { queries.push(params); return { kind: 'prompt', messageId: 'm1' } },
+      }, { target })
+      connection.resolve(fake.connection)
+      await waitFor(() => controller.getSnapshot().connecting !== true && queries.length === 1)
+      expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'early prompt' })
+      const hydrated = controller.getSnapshot().items[0]
+      expect(hydrated?.kind).toBe('banner')
+      expect(hydrated?.id).toBe(bannerId)
+      expect(mounts).toHaveLength(1)
+      expect(mount.unmounts).toBe(0)
+
+      mount.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('starts the connection itself before the theme probe when cli.ts passed none', async () => {
+    const restoreTty = stubTty()
+    const order: string[] = []
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const run = runTui({
+      target,
+      mode: 'stock',
+      connect: (() => {
+        order.push('connect')
+        return connection.promise
+      }) as unknown as Parameters<typeof runTui>[0]['connect'],
+      probeTheme: async () => {
+        order.push('probe')
+        return 'dark'
+      },
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      // The connection started before the probe ran: they overlapped instead of serialising.
+      expect(order).toEqual(['connect', 'probe'])
+      const fake = makeFakeConnection({}, { target })
+      connection.resolve(fake.connection)
+      await waitFor(() => mounts[0]!.controller.getSnapshot().connecting !== true)
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('tears the shell down, prints a redacted error and exits 1 when connect rejects', async () => {
+    const restoreTty = stubTty()
+    const { mounts, renderApp } = fakeRenderApp()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const connection = deferred<Connection>()
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      connection.reject(new Error('bridge refused: FLARE_API_KEY=sk-connect-secret-12345678 rejected'))
+      await waitFor(() => mounts[0]!.unmounts === 1)
+      await expect(run).resolves.toBe(1)
+      const printed = error.mock.calls.flat().map(part => String(part)).join('\n')
+      expect(printed).toContain('could not connect to flare:')
+      expect(printed).toContain('[redacted]')
+      expect(printed).not.toContain('sk-connect-secret-12345678')
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('never mounts the shell when connect already failed during the theme probe', async () => {
+    const restoreTty = stubTty()
+    const { mounts, renderApp } = fakeRenderApp()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const connection = deferred<Connection>()
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => {
+        connection.reject(new Error('no such profile'))
+        await tick()
+        return 'dark'
+      },
+      renderApp,
+    })
+    try {
+      await expect(run).resolves.toBe(1)
+      expect(mounts).toHaveLength(0)
+      expect(error.mock.calls.flat().join('\n')).toContain('could not connect to flare: no such profile')
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('closes a pending connection and exits when a signal lands while connecting', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const fake = makeFakeConnection({}, { target })
+      const closeSpy = vi.fn(async () => {})
+      ;(fake.connection as unknown as { close: () => Promise<void> }).close = closeSpy
+      process.emit('SIGTERM', 'SIGTERM' as never)
+      // A connection that resolves AFTER the signal is closed, never attached.
+      connection.resolve(fake.connection)
+      await waitFor(() => closeSpy.mock.calls.length >= 1 && exit.mock.calls.length >= 1)
+      expect(exit).toHaveBeenCalledWith(1)
+      expect(closeSpy.mock.calls.length).toBeGreaterThanOrEqual(1)
+      mounts[0]!.handle.unmount?.()
+      await run
+    } finally {
+      restoreTty()
+    }
+  })
+})

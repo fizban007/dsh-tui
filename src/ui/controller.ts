@@ -49,9 +49,10 @@ import {
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
-import type { ModelRoute, SessionSummary } from '../types.js'
+import type { ModelRoute, ResolvedTarget, SessionSummary } from '../types.js'
 import { resolveProfile } from '../profiles/resolve.js'
 import type { ProfileExtension, ProfileNotificationHost } from '../profiles/types.js'
+import { DeferredConnection } from './deferred-connection.js'
 
 // The session data types (items, state, rewind and question shapes) live in
 // `src/core/session.ts` so the renderer, the replayer and the profiles can read them
@@ -222,6 +223,21 @@ function accumulateSessionUsage(previous: SessionUsage | undefined, usage: Usage
   }
 }
 
+/**
+ * The connection-derived facts the controller's state and active profile are built from:
+ * parse once in the constructor for a live connection, and again in `attach()` when a
+ * deferred (connecting-shell) controller adopts the real one.
+ */
+interface ConnectionFacts {
+  capabilities: { dshTui?: { version?: number; methods?: string[]; profile?: unknown } } | undefined
+  route: ModelRoute
+  bridgeMethods: string[]
+  /** Opaque, profile-owned facts the bridge advertised (`capabilities.dshTui.profile`). */
+  bridgeProfile: Record<string, unknown> | undefined
+  nativeCommands: ReadonlySet<string> | undefined
+  profile: ProfileExtension
+}
+
 /** One session's conversation state, fed by the bridge's notifications and server requests. */
 export class SessionController {
   private state: SessionState
@@ -364,7 +380,26 @@ export class SessionController {
    * its RPC promise hanging forever, so they queue and are answered in turn.
    */
   private questionQueue: PendingQuestion[] = []
-  private readonly nativeCommands: ReadonlySet<string> | undefined
+  private nativeCommands: ReadonlySet<string> | undefined
+  /**
+   * The placeholder connection a deferred controller was built with, until `attach()`
+   * adopts the real one (v0.6.2 Pass 2 P4). `undefined` once attached — or for a
+   * controller constructed directly from a live connection.
+   */
+  private deferredProxy: DeferredConnection | undefined
+  /**
+   * Prompts and slash commands submitted while `state.connecting` was true, oldest first.
+   * They are dispatched in order once the connection attaches and any startup
+   * resume/continue has finished; while they wait, an echoed prompt is a pending echo
+   * (`pendingEchoIds`), so no renderer commits it to an append-only `<Static>`.
+   */
+  private connectingQueue: Array<{ text: string; echo: boolean; echoId?: number }> = []
+  /**
+   * Startup work registered before the connection attaches (a `--resume <id>` or
+   * `-c`/`--continue` resume): `attach()` awaits it before releasing the connecting
+   * queue, so an early prompt lands in the resumed session.
+   */
+  private startupTask: (() => Promise<void>) | undefined
   /**
    * Completed turns in the current session: a rewind checkpoint is keyed by it.
    * Seeded from a replayed log on resume, reset by `/new`.
@@ -449,48 +484,51 @@ export class SessionController {
    * (the advertised `flare/*` methods or the composed profile rows), never the profile
    * name alone. The core calls its hooks instead of knowing Flare's surface itself.
    */
-  readonly profile: ProfileExtension
+  profile: ProfileExtension
+  /** The live connection: the real one, or the deferred placeholder until `attach()`. */
+  private connection: Connection
 
-  constructor(private readonly connection: Connection) {
-    this.nativeCommands = connection.rows === undefined ? undefined : availableNativeCommands(connection.rows)
-    const capabilities = connection.capabilities as
-      { dshTui?: { version?: number; methods?: string[]; profile?: unknown } } | undefined
-    const route = connection.route
-    const bridgeMethods = capabilities?.dshTui?.methods ?? []
-    // Opaque, profile-owned facts the bridge advertised (never read by the core): kept on the
-    // state so the active profile can show provider facts such as an active `allowUnsafe`.
-    const advertisedProfile = capabilities?.dshTui?.profile
-    const bridgeProfile = advertisedProfile !== null && typeof advertisedProfile === 'object' && !Array.isArray(advertisedProfile)
-      ? advertisedProfile as Record<string, unknown>
-      : undefined
-    this.profile = resolveProfile({
-      bridgeMethods,
-      ...(connection.rows === undefined ? {} : { rows: connection.rows }),
-      profile: connection.target.profile,
-    })
+  constructor(connection: Connection, deferred = false) {
+    this.connection = connection
+    // A deferred controller has no capabilities or rows yet: resolve the profile by the
+    // target's profile name only, and let `attach()` make the capability-first decision.
+    const facts: ConnectionFacts = deferred
+      ? {
+          capabilities: undefined,
+          route: connection.route,
+          bridgeMethods: [],
+          bridgeProfile: undefined,
+          nativeCommands: undefined,
+          profile: resolveProfile({ profile: connection.target.profile }),
+        }
+      : this.connectionFacts(connection)
+    this.nativeCommands = facts.nativeCommands
+    this.profile = facts.profile
     this.state = {
       sessionId: randomUUID(),
       target: connection.target.name,
       profile: connection.target.profile,
       cwd: connection.target.cwd,
       title: '',
-      route,
+      route: facts.route,
       status: 'idle',
       inFlight: false,
       switching: false,
+      ...(deferred ? { connecting: true } : {}),
       items: [this.bannerItem()],
       live: emptyLive(),
       workerProgress: {},
       hint: '',
       thinking: 'titles',
-      bridgeMethods,
-      ...(bridgeProfile === undefined ? {} : { bridgeProfile }),
+      bridgeMethods: facts.bridgeMethods,
+      ...(facts.bridgeProfile === undefined ? {} : { bridgeProfile: facts.bridgeProfile }),
       profileExtension: this.profile,
       stepChars: 0,
       streamChars: 0,
       stopping: false,
       queuedPrompts: [],
     }
+    if (deferred && connection instanceof DeferredConnection) this.deferredProxy = connection
     const self = this
     this.profileHost = {
       get state() { return self.state },
@@ -500,16 +538,182 @@ export class SessionController {
       nextItemId: () => self.nextId++,
       request: (method, params) => self.connection.client.request(method, params as object | undefined) as Promise<unknown>,
     }
+    // Registered once: on a deferred controller these land on the placeholder, which
+    // forwards them to the real client when `attach()` binds it.
     connection.client.onNotification((method, params) => { this.onNotification(method, params) })
     connection.client.onRequest((method, params) => this.onRequest(method, params))
     connection.onExit?.((exit) => { this.onChildExit(exit) })
+    if (!deferred) this.afterConnectionBound(facts.capabilities)
+  }
+
+  /**
+   * A controller for the connecting shell (v0.6.2 Pass 2 P4).
+   *
+   * The TUI mounts before `connect()` resolves, so it needs a controller whose state
+   * already names the target (`state.connecting: true`, `state.target`, `state.profile`,
+   * `state.cwd`, a provisional banner and route) and whose composer is live. It is backed
+   * by a {@link DeferredConnection}: local reads work, RPCs queue until {@link attach}
+   * adopts the real connection, and prompts or slash commands submitted meanwhile queue
+   * and dispatch once it is attached (after any startup resume/continue registered
+   * through {@link registerStartupTask}).
+   */
+  static pending(target: ResolvedTarget): SessionController {
+    return new SessionController(new DeferredConnection(target), true)
+  }
+
+  /** Everything a live connection contributes to the controller's state and profile. */
+  private connectionFacts(connection: Connection): ConnectionFacts {
+    const capabilities = connection.capabilities as ConnectionFacts['capabilities']
+    const bridgeMethods = capabilities?.dshTui?.methods ?? []
+    // Opaque, profile-owned facts the bridge advertised (never read by the core): kept on the
+    // state so the active profile can show provider facts such as an active `allowUnsafe`.
+    const advertisedProfile = capabilities?.dshTui?.profile
+    const bridgeProfile = advertisedProfile !== null && typeof advertisedProfile === 'object' && !Array.isArray(advertisedProfile)
+      ? advertisedProfile as Record<string, unknown>
+      : undefined
+    return {
+      capabilities,
+      route: connection.route,
+      bridgeMethods,
+      bridgeProfile,
+      nativeCommands: connection.rows === undefined ? undefined : availableNativeCommands(connection.rows),
+      profile: resolveProfile({
+        bridgeMethods,
+        ...(connection.rows === undefined ? {} : { rows: connection.rows }),
+        profile: connection.target.profile,
+      }),
+    }
+  }
+
+  /** Warn once when the attached bridge speaks a different protocol version. */
+  private announceBridgeVersion(capabilities: ConnectionFacts['capabilities']): void {
     const bridgeVersion = capabilities?.dshTui?.version
     if (bridgeVersion !== undefined && bridgeVersion !== BRIDGE_PROTOCOL_VERSION) {
       this.addNotice(`bridge protocol v${bridgeVersion} (dsh-tui expects v${BRIDGE_PROTOCOL_VERSION}) — continuing with feature negotiation`, 'warn')
     }
+  }
+
+  /** Kick off the capability-gated initial reads a connection makes at startup. */
+  private afterConnectionBound(capabilities: ConnectionFacts['capabilities']): void {
+    this.announceBridgeVersion(capabilities)
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.llmModel)) void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) void this.seedDefaultPermission()
+  }
+
+  /**
+   * Register the startup work `attach()` awaits before releasing the connecting queue —
+   * a `--resume <id>` or `-c`/`--continue` resume — so an early prompt lands in the
+   * resumed session instead of a fresh one. On an already-attached controller the task
+   * runs at once.
+   */
+  registerStartupTask(task: () => Promise<void>): void {
+    if (this.deferredProxy === undefined) {
+      void task().catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!this.closing) this.addNotice(`startup failed: ${message}`, 'err')
+      })
+      return
+    }
+    this.startupTask = task
+  }
+
+  /**
+   * Adopt the live connection for a deferred controller (v0.6.2 Pass 2 P4).
+   *
+   * Everything the constructor's connection-dependent setup did happens here: the real
+   * connection replaces the placeholder (bound first, so the handlers and any RPCs queued
+   * while connecting reach it), the active profile is re-resolved capability-first,
+   * `state.route`/`bridgeMethods`/`bridgeProfile` and the banner item are hydrated IN
+   * PLACE (same `sessionId`, same banner item id — no Ink remount), the bridge-version
+   * notice and capability-gated reads fire, then any registered startup resume/continue
+   * task runs. Only then does `state.connecting` clear and the prompts/commands queued
+   * while connecting dispatch, in order.
+   *
+   * A controller closed (or whose child exited) before `attach()` ran abandons the late
+   * connection instead: the placeholder rejects what was queued on it and the real
+   * connection is closed, so a signal during startup never leaks a `dsh` child or its
+   * `/tmp/dsh-tui-*` overlay directory.
+   */
+  async attach(connection: Connection): Promise<void> {
+    const proxy = this.deferredProxy
+    if (proxy === undefined) return
+    this.deferredProxy = undefined
+    if (this.closing || this.childTerminated) {
+      proxy.abandon()
+      await connection.close().catch(() => {})
+      return
+    }
+    this.connection = connection
+    proxy.bind(connection)
+    const facts = this.connectionFacts(connection)
+    this.nativeCommands = facts.nativeCommands
+    this.profile = facts.profile
+    this.set({
+      route: facts.route,
+      bridgeMethods: facts.bridgeMethods,
+      profileExtension: this.profile,
+      ...(facts.bridgeProfile === undefined ? {} : { bridgeProfile: facts.bridgeProfile }),
+    })
+    // Hydrate the banner in place: the item keeps its id, so nothing remounts.
+    const items = this.state.items.map(item => item.kind === 'banner' ? this.bannerItem(this.state.cwd, item.id) : item)
+    this.set({ items: items.length === 0 ? [this.bannerItem()] : items })
+    this.afterConnectionBound(facts.capabilities)
+    const task = this.startupTask
+    this.startupTask = undefined
+    if (task !== undefined) {
+      try {
+        await task()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!this.closing) this.addNotice(`startup failed: ${message}`, 'err')
+      }
+    }
+    if (this.closing || this.childTerminated) return
+    this.set({ connecting: false })
+    this.flushConnectingQueue()
+  }
+
+  /**
+   * Dispatch the prompts and slash commands submitted while `state.connecting` was true.
+   *
+   * The placeholder echoes are dropped first: the first prompt's real `submit` re-appends
+   * its own echo (now a settled row of the attached session), and every later prompt
+   * joins the normal follow-up queue so it runs after that turn instead of being refused
+   * as `still running` at dispatch time.
+   */
+  private flushConnectingQueue(): void {
+    const queue = this.connectingQueue
+    this.connectingQueue = []
+    for (const entry of queue) {
+      if (entry.echoId === undefined) continue
+      this.removeEchoItem(entry.echoId)
+      this.untrackPendingEcho(entry.echoId)
+    }
+    void (async () => {
+      for (let index = 0; index < queue.length; index += 1) {
+        const entry = queue[index]
+        if (entry === undefined) continue
+        if (index > 0 && entry.echo) {
+          this.enqueuePrompt(entry.text)
+          continue
+        }
+        await this.submit(entry.text, entry.echo)
+      }
+    })()
+  }
+
+  /** Hold a prompt or slash command submitted while `state.connecting` was true. */
+  private queueConnectingSubmit(clean: string, echo: boolean): void {
+    if (this.connectingQueue.length > 0 && echo) {
+      // A second prompt typed while still connecting becomes a queued follow-up: it runs
+      // after the first turn instead of being refused as "still running" at dispatch time.
+      this.enqueuePrompt(clean)
+      return
+    }
+    const echoId = echo ? this.nextId++ : undefined
+    if (echoId !== undefined) this.appendPendingEcho(echoId, clean, this.state.sessionId, this.admissionGen, true)
+    this.connectingQueue.push({ text: clean, echo, ...(echoId === undefined ? {} : { echoId }) })
   }
 
   private async refreshPreset(): Promise<void> {
@@ -773,10 +977,18 @@ export class SessionController {
     this.addNotice(`checkpoint not recorded for turn ${turn}: ${error}`, 'warn')
   }
 
-  private bannerItem(cwd: string = this.state?.cwd ?? this.connection.target.cwd): Item {
+  /**
+   * The banner item for this connection's target. `id` lets `attach()` hydrate the banner
+   * of a connecting shell IN PLACE (same item id, same session) instead of appending a
+   * second banner (v0.6.2 Pass 2 P4).
+   */
+  private bannerItem(
+    cwd: string = this.state?.cwd ?? this.connection.target.cwd,
+    id: number = this.nextId++,
+  ): Item {
     const route = this.state?.route ?? this.connection.route
     return {
-      id: this.nextId++, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
+      id, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
       model: route.model, provider: route.provider, cwd, version: VERSION,
       ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
     }
@@ -1240,6 +1452,13 @@ export class SessionController {
   async submit(text: string, echo = true): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
+    // The connecting shell is live before `connect()` resolves (v0.6.2 Pass 2 P4): hold the
+    // prompt (or slash command) and dispatch it once the connection attaches — after any
+    // startup resume/continue — rather than refusing or sending it to an unbound stream.
+    if (this.state.connecting) {
+      this.queueConnectingSubmit(clean, echo)
+      return
+    }
     if (this.state.switching) {
       // A switch is still closing, forking or restoring: a turn sent now would land on a
       // session that is going away (or on a working tree mid-restore).
@@ -1428,6 +1647,11 @@ export class SessionController {
   async steer(text: string): Promise<void> {
     const clean = text.trim()
     if (clean.length === 0) return
+    // Nobody is running yet on the connecting shell: a steer is a prompt to queue.
+    if (this.state.connecting) {
+      this.queueConnectingSubmit(clean, true)
+      return
+    }
     if (this.state.switching) {
       this.set({ hint: 'switching session' })
       return
@@ -1502,6 +1726,15 @@ export class SessionController {
     // its optimistic echo leaves the transcript at once, and since no server turn is behind
     // it the `stopping` flag below would never be cleared by a reply (Round-3 R21).
     const invalidated = this.invalidatePendingEchoes()
+    if (this.state.connecting) {
+      // No session exists on the server yet: cancel means "drop what I typed while
+      // connecting" — its echoes are already gone (`invalidatePendingEchoes`) and the queue
+      // must not fire after the connection attaches (v0.6.2 Pass 2 P4).
+      this.connectingQueue = []
+      if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
+      this.set({ stopping: false })
+      return
+    }
     this.set({ stopping: !invalidated.prompt })
     try {
       await this.connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId: this.state.sessionId })
@@ -3276,6 +3509,11 @@ export class SessionController {
     this.resetQueryCompletionTracking()
     this.queueParked = false
     this.pendingTurnPrompt = undefined
+    // Prompts queued while the shell was still connecting never reached a session: drop
+    // them with it (their echoes go with `abandonPendingEchoes` below).
+    this.connectingQueue = []
+    this.startupTask = undefined
+    if (this.state.connecting === true) this.set({ connecting: false })
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })
     // A prompt still waiting on a checkpoint capture belongs to a session that is closing:

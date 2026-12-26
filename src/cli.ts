@@ -702,6 +702,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error('choose either -c/--continue or --resume [id]')
     return 2
   }
+  // The interactive UI needs a TTY: checked BEFORE anything is spawned or the TUI graph is
+  // imported, so `echo hi | dst` still exits 2 without loading react/ink or starting `dsh`
+  // (v0.6.2 Pass 2 P2).
+  if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
+    console.error('the interactive UI needs a TTY (try `dst raw <prompt>`)')
+    return 2
+  }
   // React and Ink pick their production or development build from `NODE_ENV` the moment
   // they are first imported (React's entry point branches on it to pick `react.production.js`
   // or `react.development.js`, and the reconciler follows). A static `import { runTui } from
@@ -712,17 +719,57 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   // of react/ink: an explicit NODE_ENV the user set still wins, and the non-TUI commands
   // (`--version`, `probe`, `raw`, `setup`, `update`) never load react or ink at all.
   process.env.NODE_ENV ??= 'production'
-  const { runTui } = await import('./tui.js')
-  return runTui({
-    target,
-    mode,
-    fullscreen: values.inline !== true,
-    ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
-    ...overrides,
-    ...(values['continue'] === true ? { continueSession: true } : {}),
-    ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
-    ...(resume.resumePicker ? { resumePicker: true } : {}),
-  })
+  // Parallel startup (v0.6.2 Pass 2 P2): start the connection BEFORE `import('./tui.js')`,
+  // so the dsh boot (`dsh --dump-config` + spawn + `initialize`) overlaps the ~120 ms module
+  // graph load and the OSC 11 theme probe instead of following them serially.
+  // A signal while the theme probe holds raw mode (and the connection is still starting)
+  // restores the terminal first: `connect()`'s own startup handler then exits on the signal,
+  // and `exit()` skips listeners registered after it.
+  const restoreRawMode = (): void => {
+    try {
+      const stdin = process.stdin as { isRaw?: boolean; setRawMode?: (mode: boolean) => void }
+      if (stdin.isRaw === true) stdin.setRawMode?.(false)
+    } catch { /* the terminal is already gone */ }
+  }
+  process.on('SIGINT', restoreRawMode)
+  process.on('SIGTERM', restoreRawMode)
+  process.on('SIGHUP', restoreRawMode)
+  let pendingConnection: Promise<import('./dsh/connection.js').Connection> | undefined
+  try {
+    const { connect } = await import('./dsh/connection.js')
+    pendingConnection = connect({
+      target,
+      mode,
+      ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      ...overrides,
+    })
+    // `runTui` observes this promise; catching here keeps an aborted boot from surfacing an
+    // unhandled rejection if the TUI module never gets to attach it.
+    void pendingConnection.catch(() => {})
+    const { runTui } = await import('./tui.js')
+    return await runTui({
+      target,
+      mode,
+      fullscreen: values.inline !== true,
+      pendingConnection,
+      ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
+      ...overrides,
+      ...(values['continue'] === true ? { continueSession: true } : {}),
+      ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
+      ...(resume.resumePicker ? { resumePicker: true } : {}),
+    })
+  } catch (error) {
+    // `import('./tui.js')` (or anything before `runTui` took ownership) failed: close the
+    // connection that was already starting so no dsh child or overlay temp dir leaks.
+    if (pendingConnection !== undefined) {
+      void pendingConnection.then(connection => connection.close().catch(() => {}), () => {})
+    }
+    throw error
+  } finally {
+    process.off('SIGINT', restoreRawMode)
+    process.off('SIGTERM', restoreRawMode)
+    process.off('SIGHUP', restoreRawMode)
+  }
 }
 
 if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === (await import('node:fs')).realpathSync(process.argv[1])) {

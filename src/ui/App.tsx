@@ -3839,6 +3839,11 @@ export function App({
   // on a resize is what re-emitted a settled answer — and only rows for transcript items that
   // settled since are appended.
   let staticRows: RenderedLine[] = []
+  // While the connecting shell is up (v0.6.2 Pass 2 P4) the transcript is still provisional —
+  // the banner hydrates in place when `connect()` resolves — so nothing may be committed to
+  // `<Static>` yet: Ink prints a `<Static>` row once and can never take it back. The connecting
+  // indicator lives in the mutable live region (the footer) until the real banner settles.
+  const connectingShell = state.connecting === true
   if (!fullscreen) {
     // The same boundary `buildLogLinesSplit` used: the first item whose rows can still change.
     const liveItem = mutableTailStart(state, profile)
@@ -3855,7 +3860,7 @@ export function App({
       }
     }
     const current = staticFeed.current
-    if (liveItem > current.items) {
+    if (!connectingShell && liveItem > current.items) {
       let printedRows: number
       if (current.width === contentWidth) {
         // Same width: the items already printed occupy exactly `prefixRows` rows of the
@@ -3899,7 +3904,10 @@ export function App({
     }
     staticRows = current.rows
   }
-  const liveTailView = inlineView(fullscreen, liveTail, width)
+  // Inline connecting shell: the provisional banner is kept out of the live tail too, so when
+  // the real banner commits to `<Static>` it is the only banner the user ever sees (no
+  // transient duplicate from a live row cleared as the static row prints).
+  const liveTailView = inlineView(fullscreen, connectingShell ? [] : liveTail, width)
   const pickerRender = activePicker !== undefined && pickerView !== undefined ? safeRows(pickerView.lines, width) : []
   const activityView = safeRows(activity, width)
   const queueRender = safeRows(queueView, width)

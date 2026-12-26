@@ -356,9 +356,10 @@ export function footerLine(
 
   // The optional segments. They start at the full wide layout and are shed — lowest priority
   // first — only when the row does not fit, so every span keeps its colour on a phone.
+  const connecting = state.connecting === true
   const cfg = {
     repo: width >= 100 && repo.length > 0,
-    idleHint: !busy && !hint.flash,
+    idleHint: !busy && !connecting && !hint.flash,
     esc: width >= 96,
     hit: true,
     rate: true,
@@ -388,7 +389,16 @@ export function footerLine(
     if (cfg.badges) for (const badge of badges) left.push(badge)
 
     const right: Span[] = []
-    if (busy) {
+    if (connecting) {
+      // The shell is up before `connect()` resolved (v0.6.2 Pass 2 P4): the footer names the
+      // profile being connected to instead of the idle hint, and the composer stays live.
+      right.push({
+        text: cfg.compactSpinner
+          ? `${frame} connecting…`
+          : `${frame} Connecting to ${fitText(state.profile, 24)}…`,
+        color: 'code', bold: true,
+      })
+    } else if (busy) {
       const label = state.stopping ? 'Stopping' : 'Working'
       right.push({
         text: cfg.compactSpinner

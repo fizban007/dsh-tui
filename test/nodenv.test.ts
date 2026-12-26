@@ -11,6 +11,8 @@ const probe = vi.hoisted(() => ({
   moduleLoadEnv: undefined as string | undefined,
   moduleLoads: 0,
   runEnvs: [] as Array<string | undefined>,
+  connects: 0,
+  closed: 0,
 }))
 
 vi.mock('../src/tui.js', () => {
@@ -23,6 +25,15 @@ vi.mock('../src/tui.js', () => {
     },
   }
 })
+
+// `cli.ts` starts `connect()` in parallel with `import('./tui.js')` (v0.6.2 Pass 2 P2): a
+// stand-in connection keeps these tests from spawning a real `dsh` child.
+vi.mock('../src/dsh/connection.js', () => ({
+  connect: async () => {
+    probe.connects += 1
+    return { close: async () => { probe.closed += 1 } }
+  },
+}))
 
 import { main } from '../src/cli.js'
 
@@ -38,6 +49,24 @@ afterEach(() => {
 /** A scratch DSH_HOME so target resolution never reads the developer's real profiles. */
 function scratchHome(): string {
   return mkdtempSync(join(tmpdir(), 'dsh-tui-nodenv-'))
+}
+
+/**
+ * Pretend stdin/stdout are a TTY for one test (the interactive path checks `isTTY` before it
+ * starts `connect()` or imports the TUI graph, v0.6.2 Pass 2 P2), restoring the real values.
+ */
+function stubTty(): () => void {
+  const undo: Array<() => void> = []
+  for (const stream of [process.stdin, process.stdout] as unknown as Array<Record<string, unknown>>) {
+    const had = Object.prototype.hasOwnProperty.call(stream, 'isTTY')
+    const before = stream.isTTY
+    Object.defineProperty(stream, 'isTTY', { value: true, configurable: true, writable: true })
+    undo.push(() => {
+      if (had) Object.defineProperty(stream, 'isTTY', { value: before, configurable: true, writable: true })
+      else delete stream.isTTY
+    })
+  }
+  return () => { for (const step of undo.reverse()) step() }
 }
 
 /** Run `main` with console output captured. */
@@ -77,6 +106,7 @@ describe('NODE_ENV before React/Ink load (v0.5.6 Phase 1, deliverable 4)', () =>
   it('sets NODE_ENV=production before the TUI module loads when it is unset', async () => {
     delete process.env.NODE_ENV
     const home = scratchHome()
+    const restoreTty = stubTty()
     try {
       const result = await runCli(['tui', '--profile', 'dsh-tui', '--dsh-home', home])
       expect(result.code).toBe(0)
@@ -86,7 +116,10 @@ describe('NODE_ENV before React/Ink load (v0.5.6 Phase 1, deliverable 4)', () =>
       expect(probe.moduleLoadEnv).toBe('production')
       expect(probe.runEnvs).toEqual(['production'])
       expect(process.env.NODE_ENV).toBe('production')
+      // The connection was started for the interactive path (parallel with the import).
+      expect(probe.connects).toBe(1)
     } finally {
+      restoreTty()
       rmSync(home, { recursive: true, force: true })
     }
   })
@@ -94,12 +127,34 @@ describe('NODE_ENV before React/Ink load (v0.5.6 Phase 1, deliverable 4)', () =>
   it('leaves an explicit NODE_ENV set by the caller in place', async () => {
     process.env.NODE_ENV = 'development'
     const home = scratchHome()
+    const restoreTty = stubTty()
     try {
       const result = await runCli(['tui', '--profile', 'dsh-tui', '--dsh-home', home])
       expect(result.code).toBe(0)
       expect(probe.runEnvs).toEqual(['production', 'development'])
       expect(process.env.NODE_ENV).toBe('development')
     } finally {
+      restoreTty()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('exits 2 on a non-TTY interactive launch before loading the TUI graph or connecting', async () => {
+    // v0.6.2 Pass 2 P2: the TTY guard moved ahead of `connect()` and `import('./tui.js')`, so
+    // `echo hi | dst` neither spawns `dsh` nor pays for react/ink.
+    const home = scratchHome()
+    const before = { loads: probe.moduleLoads, connects: probe.connects }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      delete (process.stdin as unknown as { isTTY?: boolean }).isTTY
+      delete (process.stdout as unknown as { isTTY?: boolean }).isTTY
+      const result = await runCli(['tui', '--profile', 'dsh-tui', '--dsh-home', home])
+      expect(result.code).toBe(2)
+      expect(result.err).toContain('needs a TTY')
+      expect(probe.moduleLoads - before.loads).toBe(0)
+      expect(probe.connects - before.connects).toBe(0)
+    } finally {
+      error.mockRestore()
       rmSync(home, { recursive: true, force: true })
     }
   })

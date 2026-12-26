@@ -2,7 +2,7 @@ import React from 'react'
 import { writeSync } from 'node:fs'
 import { render } from 'ink'
 import { connect } from './dsh/connection.js'
-import type { ConnectionMode } from './dsh/connection.js'
+import type { Connection, ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
 import { plainTranscript } from './ui/lines.js'
@@ -12,7 +12,15 @@ import { cleanupExternalEditorTempDirs, isExternalEditorOpen, terminateExternalE
 import { markTuiExiting } from './ui/shutdown.js'
 import { loadPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
+import { effectiveSecretValues, redactSecrets } from './core/redact.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
+
+/** What a rendered TUI app exposes: Ink's `Instance`, or a test stand-in. */
+export interface TuiRenderHandle {
+  waitUntilExit(): Promise<unknown>
+  /** Tear the app down from outside (a failed `connect()` while the connecting shell is up). */
+  unmount?: () => void
+}
 
 export interface TuiOptions {
   target: ResolvedTarget
@@ -28,6 +36,18 @@ export interface TuiOptions {
   resumeSessionId?: string
   /** Open the resume picker on mount (`--resume` without an id). */
   resumePicker?: boolean
+  /**
+   * The connection promise `cli.ts` already started in parallel with `import('./tui.js')`
+   * (v0.6.2 Pass 2 P2). When absent, `runTui` starts `connect()` itself, before the theme
+   * probe, so the dsh boot overlaps the OSC 11 round-trip.
+   */
+  pendingConnection?: Promise<Connection>
+  /** Test seam replacing `connect()` (v0.6.2 Pass 2). */
+  connect?: typeof connect
+  /** Test seam replacing {@link probeTerminalTheme}. */
+  probeTheme?: typeof probeTerminalTheme
+  /** Test seam replacing Ink's `render()`. */
+  renderApp?: (element: React.ReactElement, options: { exitOnCtrlC: boolean; maxFps: number }) => TuiRenderHandle
 }
 
 /** Enter the alternate screen; mouse reporting is a separate, persisted choice. */
@@ -126,59 +146,132 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Preferences are a convenience like history: a missing, corrupt or unwritable
   // file yields defaults here and is reported only when the user changes something.
   const { prefs } = loadPreferences()
-  // Theme: `DSH_TUI_THEME` > saved preference > auto. An `auto` theme probes the
-  // terminal's background with OSC 11 (plus a DA1 sentinel), which takes raw mode and
-  // reads stdin. It runs BEFORE `connect()`: a signal arriving during the probe then finds
-  // no dsh child or overlay temp dir to leak (the probe restores raw mode itself and
-  // re-raises), and the terminal is still untouched when the first frame paints.
+  const fullscreen = options.fullscreen === true
   const themePreference = envThemeOverride() ?? prefs.theme ?? 'auto'
+  const connectFn = options.connect ?? connect
+  const probeFn = options.probeTheme ?? probeTerminalTheme
+  const renderApp = options.renderApp
+    ?? ((element: React.ReactElement, renderOptions: { exitOnCtrlC: boolean; maxFps: number }): TuiRenderHandle =>
+      render(element, renderOptions))
+  /** A connect failure's message, with the target's own secrets redacted out of it. */
+  const describeConnectError = (error: unknown): string =>
+    redactSecrets(
+      error instanceof Error ? error.message : String(error),
+      effectiveSecretValues(options.target.env, process.env),
+    )
+
+  // Start connecting immediately (v0.6.2 Pass 2 P2): from `cli.ts` the promise is already in
+  // flight, overlapping `import('./tui.js')`; otherwise it starts here, before the theme
+  // probe, so the dsh boot overlaps the OSC 11 round-trip too.
+  let connectionPromise: Promise<Connection>
+  if (options.pendingConnection !== undefined) {
+    connectionPromise = options.pendingConnection
+  } else {
+    try {
+      connectionPromise = connectFn({
+        target: options.target,
+        mode: options.mode,
+        ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+        ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+        ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
+        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      })
+    } catch (error) {
+      connectionPromise = Promise.reject(error)
+    }
+  }
+  let connectOutcome: { connection: Connection } | { error: unknown } | undefined
+  const connected: Promise<Connection | undefined> = connectionPromise.then(
+    (connection): Connection | undefined => { connectOutcome = { connection }; return connection },
+    (error: unknown): undefined => { connectOutcome = { error }; return undefined },
+  )
+  // Observe the promise so an aborted boot never leaves an unhandled rejection behind.
+  void connected
+
+  // ---- boot phase: before the App exists (v0.6.2 Pass 2 P2) -------------------------------
+  let bootExiting = false
+  let shuttingDown = false
+  const restoreRawMode = (): void => {
+    try {
+      const stdin = process.stdin as { isRaw?: boolean; setRawMode?: (mode: boolean) => void }
+      if (stdin.isRaw === true) stdin.setRawMode?.(false)
+    } catch { /* the terminal is already gone */ }
+  }
+  /** Close the connection whether it already arrived or arrives later; never throws. */
+  const closePendingConnection = async (): Promise<void> => {
+    const connection = await connected
+    if (connection !== undefined) await connection.close().catch(() => {})
+  }
+  /**
+   * A signal before the App owns the terminal must restore raw mode, close a pending or late
+   * connection (killing the spawned dsh child and removing its overlay temp dir) and exit.
+   */
+  const abortBoot = (): void => {
+    if (bootExiting) return
+    bootExiting = true
+    restoreRawMode()
+    const timer = setTimeout(() => { process.exit(1) }, 5000)
+    timer.unref?.()
+    void closePendingConnection().finally(() => { clearTimeout(timer); process.exit(1) })
+  }
+  const onBootSigint = (): void => { abortBoot() }
+  const onBootSigterm = (): void => { abortBoot() }
+  const onBootSighup = (): void => { abortBoot() }
+  const detachBootSignals = (): void => {
+    process.off('SIGINT', onBootSigint)
+    process.off('SIGTERM', onBootSigterm)
+    process.off('SIGHUP', onBootSighup)
+  }
+  process.on('SIGTERM', onBootSigterm)
+  process.on('SIGHUP', onBootSighup)
+  process.on('SIGINT', onBootSigint)
+
+  // Theme: `DSH_TUI_THEME` > saved preference > auto. The probe holds raw mode until the DA1
+  // sentinel lands (or its timeout expires), so it must settle before Ink attaches stdin; it
+  // runs in parallel with the connection started above.
   const detected = themePreference === 'auto'
-    ? await probeTerminalTheme({ timeoutMs: 400 })
+    ? await probeFn({ timeoutMs: 400 })
     : undefined
-  let connection
-  try {
-    connection = await connect({
-      target: options.target,
-      mode: options.mode,
-      ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
-      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
-      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
-      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-    })
-  } catch (error) {
-    console.error(`could not connect to ${options.target.name}: ${error instanceof Error ? error.message : String(error)}`)
+  if (bootExiting) {
+    await closePendingConnection()
+    detachBootSignals()
     return 1
   }
-  const controller = new SessionController(connection)
-  // The saved reasoning-summary verbosity applies from the first frame, so a resumed
-  // session and a fresh one start folded the way the user left them.
+  // A connect that already failed while the probe ran never paints the connecting shell.
+  if (connectOutcome !== undefined && 'error' in connectOutcome) {
+    detachBootSignals()
+    console.error(`could not connect to ${options.target.name}: ${describeConnectError(connectOutcome.error)}`)
+    return 1
+  }
+
+  // ---- the connecting shell (v0.6.2 Pass 2 P4) ---------------------------------------------
+  // Mount immediately with the deferred controller: the banner, composer and footer paint at
+  // once (`Connecting to <profile>…`), the composer is editable, and input submitted now is
+  // queued by the controller and dispatched when `attach()` adopts the connection.
+  const controller = SessionController.pending(options.target)
+  // The saved reasoning-summary verbosity applies from the first frame, so a resumed session
+  // and a fresh one start folded the way the user left them.
   if (prefs.thinking !== undefined) controller.setThinking(prefs.thinking)
-  if (options.resumeSessionId !== undefined) {
-    try {
-      await controller.resumeSession(options.resumeSessionId)
-    } catch (error) {
-      controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+  // `--resume <id>` / `-c` run once the connection is attached, BEFORE any early prompt is
+  // dispatched, so a prompt typed while connecting lands in the resumed session.
+  controller.registerStartupTask(async () => {
+    if (options.resumeSessionId !== undefined) {
+      try {
+        await controller.resumeSession(options.resumeSessionId)
+      } catch (error) {
+        controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+      }
+    } else if (options.continueSession === true) {
+      try {
+        const sessions = await controller.listSessions({ cwd: options.target.cwd, limit: 1 })
+        const latest = sessions[0]
+        if (latest === undefined) controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
+        else await controller.resumeSession(latest.sessionId)
+      } catch (error) {
+        controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+      }
     }
-  } else if (options.continueSession === true) {
-    try {
-      const sessions = await controller.listSessions({ cwd: options.target.cwd, limit: 1 })
-      const latest = sessions[0]
-      if (latest === undefined) controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
-      else await controller.resumeSession(latest.sessionId)
-    } catch (error) {
-      controller.addNotice(`continue failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
-    }
-  }
-  // Config overrides only apply to rows the composed profile actually mounts: a flag
-  // naming a row this target does not have (say `--url` on a profile without `llm-flare`)
-  // is ignored rather than written as a stray row, so say so once instead of staying silent.
-  const ignoredOverrides = connection.overlaySummary?.ignoredOverrides ?? []
-  if (ignoredOverrides.length > 0) {
-    controller.addNotice(
-      `ignored config override${ignoredOverrides.length === 1 ? '' : 's'} for profile ${options.target.profile} (no such row): ${ignoredOverrides.join(', ')}`,
-      'warn',
-    )
-  }
+  })
   const programStatus = new ProgramStatusReporter({
     enabled: process.stdout.isTTY === true && process.env.DSH_TUI_PROGRAM_STATUS !== '0',
     write: sequence => { process.stdout.write(sequence) },
@@ -191,13 +284,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const stopProgramStatus = controller.subscribe(syncProgramStatus)
   const clearOnExit = (): void => { programStatus.clear() }
   process.once('exit', clearOnExit)
-  const fullscreen = options.fullscreen === true
   // The palette the app is showing right now, so the exiting transcript matches it.
   let activeTheme: ThemeName = resolveTheme(themePreference, detected).resolved
   const altScreen = createAltScreenSession(sequence => { process.stdout.write(sequence) })
   if (fullscreen) {
-    // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen
-    // is entered either way, so leaving still restores the terminal.
+    // Mouse reporting is a persisted choice (`/mouse`, `/config`): the alternate screen is
+    // entered either way, so leaving still restores the terminal.
     altScreen.enter(prefs.mouse !== false)
     // The exit hook is unconditional: the final `\x1b[?1049l` is written whenever the alt
     // screen was ever entered, even if shutdown's own leave was already spent and something
@@ -213,6 +305,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     },
     shutdown: (): void => {
       exiting = true
+      shuttingDown = true
       // The terminal is being handed back to the shell: from here on nothing may re-enter
       // the alternate screen, re-enable mouse/paste reporting or repaint — a `Ctrl+G`
       // editor handover still in flight reads this in its `resume()`.
@@ -221,7 +314,13 @@ export async function runTui(options: TuiOptions): Promise<number> {
       altScreen.leave()
       const timer = setTimeout(() => { process.exit(1) }, 5000)
       timer.unref?.()
-      void controller.close().finally(() => { clearTimeout(timer); process.exit(1) })
+      // Close a connection that is still booting (or already attached) BEFORE exiting: a
+      // signal landing while the connecting shell is up must not strand the dsh child or its
+      // `/tmp/dsh-tui-*` overlay directory (v0.6.2 Pass 2 P2).
+      void closePendingConnection()
+        .then(() => controller.close())
+        .catch(() => {})
+        .finally(() => { clearTimeout(timer); process.exit(1) })
     },
   }
   const onSigint = (): void => {
@@ -231,6 +330,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   }
   const onSigterm = (): void => { applyTuiSignal('SIGTERM', { exiting }, shutdownActions) }
   const onSighup = (): void => { applyTuiSignal('SIGHUP', { exiting }, shutdownActions) }
+  detachBootSignals()
   // `on` rather than `once`: a `once` listener removes itself before it runs, which makes
   // Ink's `signal-exit` see itself as the only remaining listener and re-raise the signal —
   // killing the process before the handler can close the controller and remove the overlay.
@@ -238,7 +338,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   process.on('SIGTERM', onSigterm)
   process.on('SIGHUP', onSighup)
   process.on('SIGINT', onSigint)
-  const app = render(React.createElement(App, {
+  const appHandle = renderApp(React.createElement(App, {
     controller, targetName: options.target.name, fullscreen,
     startResumePicker: options.resumePicker === true,
     initialPreferences: prefs,
@@ -250,8 +350,47 @@ export async function runTui(options: TuiOptions): Promise<number> {
     // Phase 1, deliverable 5). The activity tick still runs at 50 ms — this only removes
     // the extra frame-queue delay around input.
   }), { exitOnCtrlC: false, maxFps: 60 })
+  let appClosed = false
+  let connectFailure: string | undefined
+  /** Attach the connection once it resolves (or tear the shell down when it fails). */
+  const attachFlow = (async (): Promise<void> => {
+    const connection = await connected
+    if (connection === undefined) {
+      const outcome = connectOutcome
+      connectFailure = describeConnectError(outcome !== undefined && 'error' in outcome ? outcome.error : 'unknown error')
+      if (!appClosed) {
+        appClosed = true
+        appHandle.unmount?.()
+      }
+      return
+    }
+    if (bootExiting || shuttingDown) {
+      await connection.close().catch(() => {})
+      return
+    }
+    await controller.attach(connection)
+    if (shuttingDown) return
+    // Config overrides only apply to rows the composed profile actually mounts: a flag
+    // naming a row this target does not have (say `--url` on a profile without `llm-flare`)
+    // is ignored rather than written as a stray row, so say so once instead of staying silent.
+    const ignoredOverrides = connection.overlaySummary?.ignoredOverrides ?? []
+    if (ignoredOverrides.length > 0) {
+      controller.addNotice(
+        `ignored config override${ignoredOverrides.length === 1 ? '' : 's'} for profile ${options.target.profile} (no such row): ${ignoredOverrides.join(', ')}`,
+        'warn',
+      )
+    }
+  })().catch((error: unknown) => {
+    connectFailure = describeConnectError(error)
+    if (!appClosed) {
+      appClosed = true
+      appHandle.unmount?.()
+    }
+  })
+  void attachFlow
   try {
-    await app.waitUntilExit()
+    await appHandle.waitUntilExit()
+    appClosed = true
   } finally {
     // The TUI is over: a late editor `resume()` must not touch the terminal either.
     markTuiExiting()
@@ -265,9 +404,15 @@ export async function runTui(options: TuiOptions): Promise<number> {
     if (fullscreen) {
       process.off('exit', altScreen.leaveOnExit)
       altScreen.leave()
-      const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[activeTheme])
-      if (dump.length > 0) process.stdout.write(dump + '\n')
+      if (connectFailure === undefined) {
+        const dump = plainTranscript(controller.getSnapshot(), process.stdout.columns ?? 100, PALETTES[activeTheme])
+        if (dump.length > 0) process.stdout.write(dump + '\n')
+      }
     }
+  }
+  if (connectFailure !== undefined) {
+    console.error(`could not connect to ${options.target.name}: ${connectFailure}`)
+    return 1
   }
   return 0
 }

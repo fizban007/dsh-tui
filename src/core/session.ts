@@ -343,6 +343,14 @@ export interface SessionState<P = unknown> {
    * during a resume against a session that is being closed.
    */
   switching: boolean
+  /**
+   * True while the interactive shell is up before `connect()` has resolved (v0.6.2
+   * Pass 2 P4): `state.target`, `state.profile` and `state.cwd` already name the target
+   * being connected to, the composer is editable, and a prompt or slash command submitted
+   * now is queued and dispatched once the connection attaches (after any startup
+   * resume/continue). Absent (or false) once the connection is live.
+   */
+  connecting?: boolean
   items: Item[]
   /**
    * Transcript ids of optimistic `user` echoes of prompts (or steers) that are still waiting
